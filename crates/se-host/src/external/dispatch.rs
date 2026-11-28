@@ -47,6 +47,8 @@ pub(crate) async fn execute(
                 agent_id: handle.agent_id,
                 agent_name: handle.agent_name,
                 scope: EXTERNAL_SEAT_SCOPE.to_owned(),
+                peer_executable: handle.peer_executable,
+                peer_image_sha256: se_types::hex_lower(&handle.peer_image_sha256),
                 expires_at_us: handle.expires_at_us,
             },
         )?)),

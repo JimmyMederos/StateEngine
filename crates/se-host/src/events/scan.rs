@@ -85,7 +85,10 @@ pub(crate) async fn verify_live_authority(
 ) -> Result<()> {
     router.check_open()?;
     let SubscribePrincipal::Session {
-        secret, purpose, ..
+        secret,
+        purpose,
+        external_peer,
+        ..
     } = &sub.principal
     else {
         return Ok(());
@@ -93,6 +96,7 @@ pub(crate) async fn verify_live_authority(
     let context = router.context.clone();
     let secret = Arc::clone(secret);
     let purpose = *purpose;
+    let external_peer = external_peer.clone();
     let deadline = crate::runtime::serve::options(Duration::from_secs(SCAN_DEADLINE_SECS))?;
     router
         .execution
@@ -102,7 +106,15 @@ pub(crate) async fn verify_live_authority(
             let res = (|| {
                 context.check_generation(&phase)?;
                 if purpose == crate::external::EXTERNAL_SESSION_CAPABILITY {
-                    context.external_session(&phase, &secret).map(drop)
+                    let peer = external_peer.as_ref().ok_or_else(|| {
+                        se_types::SeError::invalid(
+                            "external seat",
+                            "native peer identity proof for external session subscription",
+                        )
+                    })?;
+                    context
+                        .external_session_for_peer(&phase, peer, &secret)
+                        .map(drop)
                 } else {
                     context.verify_session(&phase, &secret).map(drop)
                 }
@@ -230,11 +242,20 @@ fn verify_scan_phase(
 ) -> Result<()> {
     context.check_generation(phase)?;
     if let SubscribePrincipal::Session {
-        secret, purpose, ..
+        secret,
+        purpose,
+        external_peer,
+        ..
     } = principal
     {
         if *purpose == crate::external::EXTERNAL_SESSION_CAPABILITY {
-            context.external_session(phase, secret)?;
+            let peer = external_peer.as_ref().ok_or_else(|| {
+                se_types::SeError::invalid(
+                    "external seat",
+                    "native peer identity proof for external session subscription",
+                )
+            })?;
+            context.external_session_for_peer(phase, peer, secret)?;
         } else {
             context.verify_session(phase, secret)?;
         }

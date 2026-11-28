@@ -168,7 +168,7 @@ impl AdmissionContext {
                         Ok(ConnectionGrant::empty())
                     }
                     PresentedAuthority::ExternalSession(secret) => {
-                        self.external_session(&phase, secret)?;
+                        self.external_session(&phase, pending.peer(), secret)?;
                         Ok(ConnectionGrant::empty())
                     }
                     PresentedAuthority::ExternalClaim(_)
@@ -218,7 +218,7 @@ impl AdmissionContext {
         grant: &ConnectionGrant,
         presence: Option<&crate::client::presence::OwnerPresence>,
     ) -> Result<(Admission, HumanTerminal)> {
-        if let Some(res) = self.external_caller(phase, connection, override_authority) {
+        if let Some(res) = self.external_caller(phase, peer, connection, override_authority) {
             return res;
         }
         Ok(match override_authority {

@@ -30,6 +30,7 @@ pub(crate) enum SubscribePrincipal {
     Session {
         secret: Arc<Secret>,
         purpose: &'static str,
+        external_peer: Option<crate::runtime::admission::external::ExternalPeerIdentity>,
         project: ProjectId,
         agent: AgentId,
         session: SessionId,
@@ -117,32 +118,26 @@ pub(crate) fn admit_subscribe(
                     max_batch_bytes,
                 })
             }
-            PresentedAuthority::Session(secret) => admit_session_subscribe(
-                context,
-                &phase,
-                SessionAdmit {
-                    secret,
-                    purpose: SESSION_CAPABILITY,
-                    requested_project: request.project_id,
-                    requested_agent: request.agent_id,
-                    after_cursor: request.after_cursor,
-                    filter,
-                    max_batch_bytes,
-                },
-            ),
-            PresentedAuthority::ExternalSession(secret) => admit_session_subscribe(
-                context,
-                &phase,
-                SessionAdmit {
-                    secret,
-                    purpose: EXTERNAL_SESSION_CAPABILITY,
-                    requested_project: request.project_id,
-                    requested_agent: request.agent_id,
-                    after_cursor: request.after_cursor,
-                    filter,
-                    max_batch_bytes,
-                },
-            ),
+            PresentedAuthority::Session(secret) | PresentedAuthority::ExternalSession(secret) => {
+                let purpose = match effective {
+                    PresentedAuthority::ExternalSession(_) => EXTERNAL_SESSION_CAPABILITY,
+                    _ => SESSION_CAPABILITY,
+                };
+                admit_session_subscribe(
+                    context,
+                    &phase,
+                    SessionAdmit {
+                        peer,
+                        secret,
+                        purpose,
+                        requested_project: request.project_id,
+                        requested_agent: request.agent_id,
+                        after_cursor: request.after_cursor,
+                        filter,
+                        max_batch_bytes,
+                    },
+                )
+            }
             _ => Err(SeError::invalid(
                 "events.subscribe authority",
                 "an authenticated Owner, managed session, or approved external seat capability",
@@ -153,6 +148,7 @@ pub(crate) fn admit_subscribe(
 }
 
 struct SessionAdmit<'a> {
+    peer: &'a PeerProof,
     secret: &'a Secret,
     purpose: &'static str,
     requested_project: Option<ProjectId>,
@@ -168,6 +164,7 @@ fn admit_session_subscribe(
     params: SessionAdmit<'_>,
 ) -> Result<AdmittedSubscribe> {
     let SessionAdmit {
+        peer,
         secret,
         purpose,
         requested_project,
@@ -177,10 +174,13 @@ fn admit_session_subscribe(
         max_batch_bytes,
     } = params;
     let secret = Arc::new(Secret::new(secret.expose().to_vec())?);
-    let admission = if purpose == EXTERNAL_SESSION_CAPABILITY {
-        context.external_session(phase, &secret)?
+    let (admission, external_peer) = if purpose == EXTERNAL_SESSION_CAPABILITY {
+        (
+            context.external_session(phase, peer, &secret)?,
+            Some(crate::runtime::admission::external::ExternalPeerIdentity::from_peer(peer)),
+        )
     } else {
-        context.verify_session(phase, &secret)?
+        (context.verify_session(phase, &secret)?, None)
     };
     let Scope::Project(bound_project) = admission.scope else {
         return Err(SeError::invalid(
@@ -218,6 +218,7 @@ fn admit_session_subscribe(
         principal: SubscribePrincipal::Session {
             secret,
             purpose,
+            external_peer,
             project: bound_project.clone(),
             agent: bound_agent.clone(),
             session,

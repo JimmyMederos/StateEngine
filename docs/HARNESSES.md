@@ -251,9 +251,43 @@ instead of losing the saved selection.
 
 ## Waking external agents
 
-An external seat (`se agent add NAME --external`, connected through
-`se mcp --as NAME`) is driven by your own runner, so StateEngine cannot see its
-turns. Give the runner this loop:
+An external seat (`se agent add NAME --external`, connected either through
+`se mcp --as NAME` or directly by a native external harness binary over local
+IPC v1) is driven by your own runner, so StateEngine cannot see its turns.
+
+### Native external harness binaries
+
+On Linux (`/proc/<pid>/exe`) and Windows (`PROCESS_IMAGE_FILE_MAPPING`), a
+standalone harness binary does not need Owner credentials or a child `se mcp`
+process to bind an `--external` seat. On macOS, peer hashing still checks the
+file at the peer's reported path rather than proving a live mapped image
+backing, so claims whose observed digest differs from the host digest are
+refused; use the installed `se mcp --as NAME` bridge as the supported macOS
+workflow:
+
+1. Connect to the local host over IPC v1 with `external_claim`
+   (`ExternalClaimBootstrap`) from the same OS user account as the host, then
+   send `claim_open` and park on `claim_wait`.
+2. Review the pending claim with `se external list`, which displays the
+   claiming binary's observed executable path and `peer_image_sha256` digest,
+   and approve it out of band with `se external approve <claim-id>`.
+3. Approval pins that exact `peer_image_sha256` onto the active lease and
+   delivers an `external_session` capability over the parked claim connection
+   (keep that witness connection open for the lifetime of the seat).
+4. Present `external_session` on subsequent IPC connections for the external
+   seat allowlist (including `session.publish_turn`), `mail_wait`,
+   `session_activity`, and `events.subscribe`. Every connection establishment
+   verifies both the native OS principal and `peer_image_sha256` (from the
+   live mapped executable on Linux and Windows, or the file at the peer's
+   reported path on macOS), reuses that handshake `PeerProof` across the open
+   connection's requests/streams, and re-verifies on every new connection, so
+   an observed digest mismatch refuses admission.
+
+See [docs/IPC.md](IPC.md) for the exact wire frames.
+
+### Runner mail-wait loop
+
+Give the runner this loop:
 
 1. Wait for mail: `se msg wait --as NAME --after CURSOR --json`. Pass the cursor
    from the previous `messages` result; omit `--after` the first time.

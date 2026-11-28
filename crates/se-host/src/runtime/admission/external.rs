@@ -44,6 +44,7 @@ impl AdmissionContext {
     pub(super) fn external_caller(
         &self,
         phase: &se_store::ReadPhase,
+        peer: &PeerProof,
         connection: &PresentedAuthority,
         override_authority: Option<&PresentedAuthority>,
     ) -> Option<Result<(Admission, HumanTerminal)>> {
@@ -60,7 +61,7 @@ impl AdmissionContext {
         match (override_authority, connection) {
             (Some(PresentedAuthority::ExternalSession(secret)), _)
             | (None, PresentedAuthority::ExternalSession(secret)) => {
-                Some(self.external_session(phase, secret).map(|admission| {
+                Some(self.external_session(phase, peer, secret).map(|admission| {
                     (
                         admission,
                         HumanTerminal::Refused {
@@ -78,9 +79,10 @@ impl AdmissionContext {
         }
     }
 
-    /// Authenticate a dedicated stdio MCP bridge opening a pending external claim.
-    /// Verifies same OS account, installed executable image, current host generation,
-    /// registered project, and external-eligible agent.
+    /// Authenticate a local external harness or bridge opening a pending external claim.
+    /// Verifies same OS account, current host generation, registered project, and
+    /// external-eligible agent, and records the peer's observed executable path and
+    /// `peer_image_sha256` for Owner review and lease pinning on approval.
     pub(crate) fn external_claim_handshake(
         &self,
         peer: &PeerProof,
@@ -96,10 +98,11 @@ impl AdmissionContext {
                 "the same native OS account as the host",
             ));
         }
+        #[cfg(target_os = "macos")]
         if peer.native().image_sha256() != self.image_sha256 {
             return Err(SeError::invalid(
                 "external seat bridge",
-                "the installed StateEngine executable",
+                "the installed StateEngine executable (mapped-image pinning for non-`se` external harnesses is supported on Linux and Windows; macOS does not yet prove a mapped image backing)",
             ));
         }
         let project = match &claim.project {
@@ -133,6 +136,8 @@ impl AdmissionContext {
                 agent_name,
                 peer_binding: peer.native().binding(),
                 peer_pid: peer.native().pid(),
+                peer_executable: peer_executable_display(peer),
+                peer_image_sha256: *peer.native().image_sha256().as_bytes(),
                 connection_nonce: claim.connection_nonce,
                 host_generation: self.generation,
                 now_us,
@@ -146,10 +151,23 @@ impl AdmissionContext {
         })
     }
 
-    /// Authenticate an active external seat capability and verify host-generation binding.
+    /// Authenticate an active external seat capability and verify host-generation
+    /// binding, same native OS principal, and exact `peer_image_sha256` pinning.
     pub(crate) fn external_session(
         &self,
         phase: &se_store::ReadPhase,
+        peer: &PeerProof,
+        secret: &se_types::Secret,
+    ) -> Result<Admission> {
+        self.external_session_for_peer(phase, &ExternalPeerIdentity::from_peer(peer), secret)
+    }
+
+    /// Authenticate an active external seat capability against a previously
+    /// observed native peer identity (for parked async waits and event streams).
+    pub(crate) fn external_session_for_peer(
+        &self,
+        phase: &se_store::ReadPhase,
+        peer: &ExternalPeerIdentity,
         secret: &se_types::Secret,
     ) -> Result<Admission> {
         let admission = self.credential(phase, secret, EXTERNAL_SESSION_CAPABILITY)?;
@@ -163,7 +181,8 @@ impl AdmissionContext {
             .map_err(|e| store_error(&e))?;
         let checked = (|| {
             let rec = se_core::scope::require_present(
-                snap.session(session_id).map_err(|e| store_error(&e))?,
+                snap.session(session_id.clone())
+                    .map_err(|e| store_error(&e))?,
                 "external seat session",
                 "Reconnect your external bridge and re-approve with `se external approve`.",
             )?;
@@ -201,6 +220,51 @@ impl AdmissionContext {
             Ok(())
         })();
         crate::runtime::executor::close_read(checked, snap.close())?;
+        let local = se_proc::native_ipc::observe_ipc_self().map_err(|error| {
+            se_core::scope::unreadable("native host identity", &error.to_string())
+        })?;
+        if peer.principal != *local.principal() {
+            return Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                se_types::details::CapabilityInvalid {
+                    subject: "external seat".into(),
+                    reason: "presenting process belongs to a different OS account than the host"
+                        .into(),
+                    next_step: "Present this external seat capability from the same native OS user and approved binary.".into(),
+                },
+            )));
+        }
+        let (Scope::Project(project_id), Actor::Agent(agent_id)) =
+            (&admission.scope, &admission.actor)
+        else {
+            return Err(SeError::invalid(
+                "external seat",
+                "a project-scoped external agent session",
+            ));
+        };
+        let now_us = super::super::start::now_unix_micros()?;
+        let lease = self
+            .external
+            .active_lease(project_id, agent_id, now_us)?
+            .filter(|lease| lease.session_id == session_id)
+            .ok_or_else(|| {
+                SeError::new(se_types::Detail::CapabilityInvalid(
+                    se_types::details::CapabilityInvalid {
+                        subject: "external seat".into(),
+                        reason: "external seat lease is no longer active".into(),
+                        next_step: "Reconnect your external bridge and approve a fresh claim."
+                            .into(),
+                    },
+                ))
+            })?;
+        if peer.image_sha256 != lease.peer_image_sha256 {
+            return Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                se_types::details::CapabilityInvalid {
+                    subject: "external seat".into(),
+                    reason: "presenting executable image does not match the binary approved for this external seat".into(),
+                    next_step: "Present this external seat capability only from the exact binary that opened and received approval for the claim.".into(),
+                },
+            )));
+        }
         Ok(admission)
     }
 
@@ -326,6 +390,7 @@ impl AdmissionContext {
             )
         })?;
         if handle.peer_binding != peer.native().binding()
+            || handle.peer_image_sha256 != *peer.native().image_sha256().as_bytes()
             || handle.host_generation != self.generation
         {
             return Err(SeError::invalid(
@@ -358,7 +423,10 @@ impl AdmissionContext {
                 "an active pending claim on this connection",
             )
         })?;
-        if handle.claim_id != claim_id || handle.peer_binding != peer.native().binding() {
+        if handle.claim_id != claim_id
+            || handle.peer_binding != peer.native().binding()
+            || handle.peer_image_sha256 != *peer.native().image_sha256().as_bytes()
+        {
             return Err(SeError::invalid(
                 "external claim binding",
                 "the exact claim ID and bridge process bound to this connection",
@@ -411,12 +479,13 @@ impl AdmissionContext {
         match effective {
             PresentedAuthority::ExternalSession(secret) => {
                 let secret = Arc::new(se_types::Secret::new(secret.expose().to_vec())?);
-                let admission = self.external_session(phase, &secret)?;
+                let admission = self.external_session(phase, peer, &secret)?;
                 check_bound_project(&admission, project.as_ref())?;
                 Ok(ExternalCall::MailWait {
                     principal: WaitPrincipal::Credential {
                         secret,
                         purpose: EXTERNAL_SESSION_CAPABILITY,
+                        external_peer: Some(ExternalPeerIdentity::from_peer(peer)),
                     },
                     after,
                     timeout_ms,
@@ -430,6 +499,7 @@ impl AdmissionContext {
                     principal: WaitPrincipal::Credential {
                         secret,
                         purpose: SESSION_CAPABILITY,
+                        external_peer: None,
                     },
                     after,
                     timeout_ms,
@@ -521,7 +591,7 @@ impl AdmissionContext {
                         "no `--as`: an external seat reports only its own turns",
                     ));
                 }
-                let admission = self.external_session(phase, secret)?;
+                let admission = self.external_session(phase, peer, secret)?;
                 check_bound_project(&admission, project.as_ref())?;
                 let (Scope::Project(project), Actor::Agent(agent), Some(session)) =
                     (&admission.scope, &admission.actor, &admission.session)
@@ -642,6 +712,65 @@ type OwnerCaller<'a> = (
 
 /// Active external lease binding attached to a bridge's connection grant.
 pub(crate) type ActiveConnectionBinding = BridgeBinding;
+
+/// Observed native peer identity retained from `PeerProof` for pinned
+/// `ExternalSession` rechecks on parked waits and event streams.
+#[derive(Clone, Debug)]
+pub(crate) struct ExternalPeerIdentity {
+    pub(crate) principal: se_proc::native_ipc::IpcPrincipal,
+    pub(crate) image_sha256: [u8; 32],
+}
+
+impl ExternalPeerIdentity {
+    pub(crate) fn from_peer(peer: &PeerProof) -> Self {
+        Self {
+            principal: peer.native().principal().clone(),
+            image_sha256: *peer.native().image_sha256().as_bytes(),
+        }
+    }
+}
+
+/// Format the observed native executable path losslessly without silently
+/// dropping non-UTF-8 paths or collapsing distinct byte/code-unit sequences.
+fn peer_executable_display(peer: &PeerProof) -> Option<String> {
+    Some(match peer.native().image().encoded() {
+        se_types::PathEncoding::UnixBytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_owned(),
+            Err(_) => {
+                let mut out = String::from("unix-bytes:");
+                for &b in bytes {
+                    if b.is_ascii_graphic() && b != b'\\' {
+                        out.push(char::from(b));
+                    } else {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "\\x{b:02x}");
+                    }
+                }
+                out
+            }
+        },
+        se_types::PathEncoding::WindowsUtf16(units) => match String::from_utf16(units) {
+            Ok(text) => text,
+            Err(_) => {
+                let mut out = String::from("windows-utf16:");
+                for decoded in char::decode_utf16(units.iter().copied()) {
+                    match decoded {
+                        Ok(c) if !c.is_control() && c != '\\' => out.push(c),
+                        Ok(c) => {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+                        }
+                        Err(err) => {
+                            use std::fmt::Write as _;
+                            let _ = write!(out, "\\u{{{:04x}}}", err.unpaired_surrogate());
+                        }
+                    }
+                }
+                out
+            }
+        },
+    })
+}
 
 fn check_bound_project(admission: &Admission, requested: Option<&ProjectId>) -> Result<()> {
     if let Some(project) = requested

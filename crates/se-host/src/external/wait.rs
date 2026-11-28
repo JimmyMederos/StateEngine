@@ -17,6 +17,7 @@ pub(crate) enum WaitPrincipal {
     Credential {
         secret: Arc<Secret>,
         purpose: &'static str,
+        external_peer: Option<crate::runtime::admission::external::ExternalPeerIdentity>,
     },
     /// Authenticated by OwnerProof pinned to one exact external seat lease.
     OwnerForExternal {
@@ -217,14 +218,24 @@ async fn read_page(
     router.check_open()?;
     let context = router.context.clone();
     match principal {
-        WaitPrincipal::Credential { secret, purpose } => {
+        WaitPrincipal::Credential {
+            secret,
+            purpose,
+            external_peer,
+        } => {
             let secret = Arc::clone(secret);
             let purpose = *purpose;
+            let external_peer = external_peer.clone();
             router
                 .execution
                 .blocking
                 .run_owned(deadline, move || {
-                    context.mail_page_for_purpose(&secret, purpose, after.as_ref())
+                    context.mail_page_for_purpose(
+                        &secret,
+                        purpose,
+                        external_peer.as_ref(),
+                        after.as_ref(),
+                    )
                 })
                 .await
         }

@@ -507,6 +507,12 @@ fn render_external_output(
                         claim.peer_pid,
                         claim.scope
                     )?;
+                    write_peer_binary(
+                        stdout,
+                        "    ",
+                        claim.peer_executable.as_deref(),
+                        &claim.peer_image_sha256,
+                    )?;
                 }
                 writeln!(
                     stdout,
@@ -523,6 +529,12 @@ fn render_external_output(
                         lease.lease_generation,
                         lease.peer_pid
                     )?;
+                    write_peer_binary(
+                        stdout,
+                        "    ",
+                        lease.peer_executable.as_deref(),
+                        &lease.peer_image_sha256,
+                    )?;
                 }
             }
         }
@@ -533,6 +545,12 @@ fn render_external_output(
                     stdout,
                     "Approved external seat {} (session {}, lease generation {})",
                     approved.agent_name, approved.session_id, approved.lease_generation
+                )?;
+                write_peer_binary(
+                    stdout,
+                    "  ",
+                    approved.peer_executable.as_deref(),
+                    &approved.peer_image_sha256,
                 )?;
             }
         }
@@ -548,4 +566,49 @@ fn render_external_output(
         _ => writeln!(stdout, "{}", out.value)?,
     }
     Ok(())
+}
+
+fn quote_terminal_text(raw: &str) -> String {
+    format!("{raw:?}")
+}
+
+fn write_peer_binary(
+    stdout: &mut impl Write,
+    indent: &str,
+    executable: Option<&str>,
+    image_sha256: &str,
+) -> io::Result<()> {
+    let safe_path = executable.map(quote_terminal_text);
+    match (safe_path.as_deref(), !image_sha256.is_empty()) {
+        (Some(path), true) => writeln!(stdout, "{indent}binary: {path} (sha256: {image_sha256})"),
+        (None, true) => writeln!(stdout, "{indent}sha256: {image_sha256}"),
+        (Some(path), false) => writeln!(stdout, "{indent}binary: {path}"),
+        (None, false) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_terminal_text;
+
+    #[test]
+    fn quote_terminal_text_escapes_controls_bidi_and_prevents_collisions() {
+        let with_newline = quote_terminal_text("/tmp/a\nb");
+        let with_literal_backslash_n = quote_terminal_text(r"/tmp/a\nb");
+        assert_ne!(with_newline, with_literal_backslash_n);
+        assert_eq!(with_newline, r#""/tmp/a\nb""#);
+        assert_eq!(with_literal_backslash_n, r#""/tmp/a\\nb""#);
+
+        let tricky = quote_terminal_text("/tmp/\u{202E}\u{200B}\u{2028}\u{2029}fake\x1b[31m\"x");
+        assert!(!tricky.contains('\u{202E}'));
+        assert!(!tricky.contains('\u{200B}'));
+        assert!(!tricky.contains('\u{2028}'));
+        assert!(!tricky.contains('\u{2029}'));
+        assert!(!tricky.contains('\x1b'));
+        assert!(tricky.contains(r"\u{202e}"));
+        assert!(tricky.contains(r"\u{200b}"));
+        assert!(tricky.contains(r"\u{2028}"));
+        assert!(tricky.contains(r"\u{2029}"));
+        assert!(tricky.contains(r#"\""#));
+    }
 }

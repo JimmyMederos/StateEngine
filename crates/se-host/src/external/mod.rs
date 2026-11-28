@@ -201,6 +201,10 @@ pub struct PendingClaimView {
     pub agent_name: String,
     pub scope: String,
     pub peer_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_executable: Option<String>,
+    #[serde(default)]
+    pub peer_image_sha256: String,
     pub host_generation: Generation,
     pub expires_at_us: i64,
 }
@@ -213,6 +217,10 @@ pub struct ActiveExternalLeaseView {
     pub session_id: SessionId,
     pub lease_generation: u64,
     pub peer_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_executable: Option<String>,
+    #[serde(default)]
+    pub peer_image_sha256: String,
     pub host_generation: Generation,
     pub expires_at_us: i64,
 }
@@ -230,6 +238,10 @@ pub struct ExternalClaimOpenOutput {
     pub agent_id: AgentId,
     pub agent_name: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_executable: Option<String>,
+    #[serde(default)]
+    pub peer_image_sha256: String,
     pub expires_at_us: i64,
 }
 
@@ -254,6 +266,10 @@ pub struct ExternalApproveOutput {
     pub agent_name: String,
     pub session_id: SessionId,
     pub lease_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_executable: Option<String>,
+    #[serde(default)]
+    pub peer_image_sha256: String,
     pub expires_at_us: i64,
 }
 

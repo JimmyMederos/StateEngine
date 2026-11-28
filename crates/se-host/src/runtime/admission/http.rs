@@ -9,7 +9,7 @@ use std::time::Duration;
 
 impl AdmissionContext {
     pub(crate) fn mail_page(&self, secret: &se_types::Secret) -> Result<crate::http::mail::Page> {
-        self.mail_page_for_purpose(secret, crate::MCP_BEARER_PURPOSE, None)
+        self.mail_page_for_purpose(secret, crate::MCP_BEARER_PURPOSE, None, None)
     }
 
     /// `after`, when given, must decode as a mail cursor for this recipient's scope.
@@ -17,13 +17,20 @@ impl AdmissionContext {
         &self,
         secret: &se_types::Secret,
         purpose: &'static str,
+        external_peer: Option<&external::ExternalPeerIdentity>,
         after: Option<&se_types::Cursor>,
     ) -> Result<crate::http::mail::Page> {
         let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
         let admitted = (|| {
             self.check_generation(&phase)?;
             let admission = if purpose == crate::external::EXTERNAL_SESSION_CAPABILITY {
-                self.external_session(&phase, secret)?
+                let peer = external_peer.ok_or_else(|| {
+                    SeError::invalid(
+                        "external seat",
+                        "native peer identity proof for external session mail wait",
+                    )
+                })?;
+                self.external_session_for_peer(&phase, peer, secret)?
             } else {
                 self.credential(&phase, secret, purpose)?
             };

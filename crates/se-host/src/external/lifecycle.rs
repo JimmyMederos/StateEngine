@@ -175,6 +175,8 @@ pub(crate) async fn approve_claim(
         credential_id,
         lease_generation,
         peer_pid: consumed.peer_pid,
+        peer_executable: consumed.peer_executable.clone(),
+        peer_image_sha256: consumed.peer_image_sha256,
         host_generation,
         expires_at_us,
         reconcile_required: false,
@@ -341,6 +343,8 @@ async fn handoff_to_bridge_locked(
         agent_name: consumed.agent_name,
         session_id,
         lease_generation,
+        peer_executable: consumed.peer_executable,
+        peer_image_sha256: se_types::hex_lower(&consumed.peer_image_sha256),
         expires_at_us,
     })
 }
