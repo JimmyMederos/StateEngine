@@ -479,6 +479,14 @@ pub(crate) fn options(timeout: std::time::Duration) -> Result<Deadline> {
     })
 }
 
+pub(crate) fn long_poll_options(timeout: std::time::Duration) -> Result<Deadline> {
+    Deadline::from_long_poll_options(&ClientOptions {
+        expected_generation: None,
+        timeout,
+        cancelled: Arc::new(AtomicBool::new(false)),
+    })
+}
+
 fn transient_accept(error: &SeError) -> bool {
     use std::error::Error;
     let mut cause = error.source();

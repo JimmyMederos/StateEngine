@@ -38,7 +38,7 @@ pub(crate) async fn wait_mail(
     router.check_open()?;
     let bounded_ms = timeout_ms.clamp(1, MAX_WAIT_TIMEOUT_MS);
     let stage = Duration::from_millis(bounded_ms.saturating_add(5_000));
-    let deadline = crate::runtime::serve::options(stage)?;
+    let deadline = crate::runtime::serve::long_poll_options(stage)?;
     let until = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
 
     let first = read_page(router, &principal, &deadline, after.as_ref()).await?;

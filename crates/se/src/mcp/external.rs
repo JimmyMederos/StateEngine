@@ -18,9 +18,34 @@ use std::{
     io::Write as _,
     num::NonZeroU32,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
+
+struct ExternalSeatSpec {
+    state_home: PathBuf,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    cwd: NativePath,
+}
+
+struct OpenedClaim {
+    endpoint: EndpointRecord,
+    claim_id: String,
+    project_id: ProjectId,
+    agent_id: AgentId,
+    state: Arc<Mutex<ClaimState>>,
+    watcher: ClaimWatcher,
+}
+
+enum CapabilitySnapshot {
+    Approved(Arc<Secret>),
+    Pending(String),
+    Failed(String),
+}
 
 struct ApprovedSeat {
     project: ProjectId,
@@ -34,24 +59,36 @@ enum ClaimState {
     Failed(String),
 }
 
+struct ClaimWatcher {
+    handle: std::thread::JoinHandle<()>,
+    retire: Arc<AtomicBool>,
+}
+
+impl ClaimWatcher {
+    fn retire(self) {
+        self.retire.store(true, Ordering::Release);
+        self.handle.thread().unpark();
+    }
+}
+
 pub struct ExternalBackend {
+    spec: ExternalSeatSpec,
     endpoint: EndpointRecord,
     state: Arc<Mutex<ClaimState>>,
     /// Kept alive for the bridge's lifetime so host-side connection drop
     /// triggers lease-generation-fenced cleanup on stdio EOF.
-    _watcher: Option<std::thread::JoinHandle<()>>,
+    watcher: Option<ClaimWatcher>,
+}
+
+impl Drop for ExternalBackend {
+    fn drop(&mut self) {
+        self.retire_watcher();
+    }
 }
 
 impl ExternalBackend {
     pub fn connect(home: Option<PathBuf>, agent: String, project: Option<String>) -> Result<Self> {
         let state_home = crate::bootstrap::state_home(home)?;
-        let files = se_host::state_files::Files::open(&state_home)
-            .map_err(|e| se_core::store_error::store_error(&e))?;
-        let endpoint = se_core::scope::require_present(
-            crate::route::execute::endpoint(&files)?,
-            "external seat host",
-            "Start the local StateEngine host (`se up`) before connecting an external MCP bridge.",
-        )?;
         let cwd = std::env::current_dir()
             .map_err(|e| se_core::scope::unreadable("current directory", &e.to_string()))?;
         let cwd = NativePath::from_local(cwd)?;
@@ -59,82 +96,208 @@ impl ExternalBackend {
             .as_deref()
             .map(|p| crate::route::select::resolve_project_selector(&state_home, p))
             .transpose()?;
-        let connection_nonce = se_host::client::auth::fresh_nonce()?;
-        let bootstrap = ExternalClaimBootstrap {
-            project,
+        let opened = open_claim(&state_home, project, &agent, &cwd)?;
+        // Pin canonical (ProjectId, AgentId) from the first successful ClaimOpen
+        // so reconnects can never re-resolve a renamed/reused agent name.
+        let spec = ExternalSeatSpec {
+            state_home,
+            project_id: opened.project_id,
+            agent_id: opened.agent_id,
             cwd,
-            agent: agent.clone(),
-            connection_nonce,
         };
-        let options = ClientOptions {
-            expected_generation: Some(endpoint.generation),
-            timeout: Duration::from_secs(30),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
-        let mut conn = BlockingIpcClient::connect_authenticated(
-            &endpoint,
-            ClientCredential::ExternalClaim(Box::new(bootstrap)),
-            NonZeroU32::new(DEFAULT_REPLY_BYTES)
-                .ok_or_else(|| SeError::invalid("reply budget", "positive"))?,
-            &options,
-        )?;
-        let open_env = IpcEnvelope {
-            version: se_types::API_VERSION,
-            request_id: 1,
-            generation: endpoint.generation,
-            authority: None,
-            presence: None,
-            cli_selections: None,
-            request: IpcRequest::External(Box::new(ExternalRequest::ClaimOpen)),
-        };
-        let open_out = conn.exchange(open_env, &options)?;
-        let opened: ExternalClaimOpenOutput = serde_json::from_value(open_out.value)
-            .map_err(|e| se_core::scope::unreadable("external claim open", &e.to_string()))?;
-
-        let claim_id = opened.claim_id.clone();
-        let state = Arc::new(Mutex::new(ClaimState::Pending {
-            claim_id: claim_id.clone(),
-        }));
-        // Start the ClaimWait waiter before printing the actionable claim ID so
-        // an immediate Owner approval can be delivered without a race.
-        let watcher = spawn_claim_watcher(conn, endpoint.generation, claim_id, Arc::clone(&state));
-
-        // Stderr only — stdout is strictly reserved for MCP JSON-RPC frames.
-        let mut stderr = std::io::stderr().lock();
-        let _ = writeln!(
-            stderr,
-            "Pending external seat claim {} for {} — approve with: se external approve {}",
-            opened.claim_id, opened.agent_name, opened.claim_id
-        );
-        let _ = stderr.flush();
-        drop(stderr);
-
         Ok(Self {
-            endpoint,
-            state,
-            _watcher: Some(watcher),
+            spec,
+            endpoint: opened.endpoint,
+            state: opened.state,
+            watcher: Some(opened.watcher),
         })
     }
 
-    fn call_sync(&self, capability: &Secret, operation: AnyOp) -> Result<Value> {
+    fn retire_watcher(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.retire();
+        }
+    }
+
+    /// Clear stale claim/seat state and open a fresh pending claim for the same
+    /// canonical `(ProjectId, AgentId)` without restarting the stdio MCP bridge.
+    /// Never auto-approves.
+    fn reopen_claim(&mut self, previous_reason: &str) -> SeError {
+        self.retire_watcher();
+        match open_claim(
+            &self.spec.state_home,
+            Some(self.spec.project_id.clone()),
+            self.spec.agent_id.as_str(),
+            &self.spec.cwd,
+        ) {
+            Ok(opened) => {
+                if opened.project_id != self.spec.project_id
+                    || opened.agent_id != self.spec.agent_id
+                {
+                    opened.watcher.retire();
+                    let err = SeError::invalid(
+                        "external seat bridge",
+                        "the original canonical (project_id, agent_id); seat identity cannot change across reconnect",
+                    );
+                    self.state = Arc::new(Mutex::new(ClaimState::Failed(err.to_string())));
+                    return err;
+                }
+                self.endpoint = opened.endpoint;
+                self.state = opened.state;
+                self.watcher = Some(opened.watcher);
+                SeError::invalid(
+                    "external seat approval",
+                    &format!(
+                        "out-of-band Owner approval first (previous seat or claim ended: {previous_reason}); opened fresh claim {} — run `se external approve {}`",
+                        opened.claim_id, opened.claim_id
+                    ),
+                )
+            }
+            Err(err) => {
+                self.state = Arc::new(Mutex::new(ClaimState::Failed(err.to_string())));
+                err
+            }
+        }
+    }
+
+    fn call_sync(&mut self, capability: &Secret, operation: AnyOp) -> Result<Value> {
         let options = ClientOptions {
             expected_generation: Some(self.endpoint.generation),
             timeout: Duration::from_secs(30),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         let secret = Secret::new(capability.expose().to_vec())?;
-        let output = crate::ipc::forward_owned(
+        let output = match crate::ipc::forward_owned(
             &self.endpoint,
             ClientCredential::ExternalSession(secret),
             operation,
             &Default::default(),
             None,
             &options,
-        )?;
+        ) {
+            Ok(output) => output,
+            Err(err)
+                if should_reopen_seat(&err, || {
+                    endpoint_changed(&self.spec.state_home, &self.endpoint)
+                }) =>
+            {
+                return Err(self.reopen_claim(&err.to_string()));
+            }
+            Err(err) => return Err(err),
+        };
         serde_json::to_value(output).map_err(|_| {
             SeError::invalid("MCP result", "the complete registered core output family")
         })
     }
+}
+
+/// Reopen only when the host proved the seat ended (`CapabilityInvalid`,
+/// `SessionAlreadyEnded`, `SessionNotActive`) or when a transport failure is
+/// backed by an absent/restarted host endpoint. Transient transport errors or
+/// handovers keep the live watcher and approved seat intact.
+fn should_reopen_seat(error: &SeError, host_endpoint_changed: impl FnOnce() -> bool) -> bool {
+    match error.code() {
+        se_types::Code::CapabilityInvalid
+        | se_types::Code::SessionAlreadyEnded
+        | se_types::Code::SessionNotActive => true,
+        se_types::Code::IpcUnavailable
+        | se_types::Code::RuntimeNotRunning
+        | se_types::Code::ListenerUnavailable => host_endpoint_changed(),
+        _ => false,
+    }
+}
+
+fn endpoint_changed(state_home: &std::path::Path, current: &EndpointRecord) -> bool {
+    let Ok(files) = se_host::state_files::Files::open(state_home) else {
+        return false;
+    };
+    match crate::route::execute::endpoint(&files) {
+        Ok(se_types::Read::Present { value: live }) => {
+            live.generation != current.generation || live.epoch != current.epoch
+        }
+        Ok(se_types::Read::Absent { .. }) => true,
+        Ok(se_types::Read::Unreadable { .. } | se_types::Read::Unknown { .. }) | Err(_) => false,
+    }
+}
+
+fn open_claim(
+    state_home: &std::path::Path,
+    project: Option<ProjectId>,
+    agent: &str,
+    cwd: &NativePath,
+) -> Result<OpenedClaim> {
+    let files = se_host::state_files::Files::open(state_home)
+        .map_err(|e| se_core::store_error::store_error(&e))?;
+    let endpoint = se_core::scope::require_present(
+        crate::route::execute::endpoint(&files)?,
+        "external seat host",
+        "Start the local StateEngine host (`se up`) before connecting an external MCP bridge.",
+    )?;
+    let connection_nonce = se_host::client::auth::fresh_nonce()?;
+    let bootstrap = ExternalClaimBootstrap {
+        project,
+        cwd: cwd.clone(),
+        agent: agent.to_owned(),
+        connection_nonce,
+    };
+    let options = ClientOptions {
+        expected_generation: Some(endpoint.generation),
+        timeout: Duration::from_secs(30),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    let mut conn = BlockingIpcClient::connect_authenticated(
+        &endpoint,
+        ClientCredential::ExternalClaim(Box::new(bootstrap)),
+        NonZeroU32::new(DEFAULT_REPLY_BYTES)
+            .ok_or_else(|| SeError::invalid("reply budget", "positive"))?,
+        &options,
+    )?;
+    let open_env = IpcEnvelope {
+        version: se_types::API_VERSION,
+        request_id: 1,
+        generation: endpoint.generation,
+        authority: None,
+        presence: None,
+        cli_selections: None,
+        request: IpcRequest::External(Box::new(ExternalRequest::ClaimOpen)),
+    };
+    let open_out = conn.exchange(open_env, &options)?;
+    let opened: ExternalClaimOpenOutput = serde_json::from_value(open_out.value)
+        .map_err(|e| se_core::scope::unreadable("external claim open", &e.to_string()))?;
+
+    let claim_id = opened.claim_id.clone();
+    let state = Arc::new(Mutex::new(ClaimState::Pending {
+        claim_id: claim_id.clone(),
+    }));
+    let retire = Arc::new(AtomicBool::new(false));
+    // Start the ClaimWait waiter before printing the actionable claim ID so
+    // an immediate Owner approval can be delivered without a race.
+    let handle = spawn_claim_watcher(
+        conn,
+        endpoint.generation,
+        claim_id.clone(),
+        Arc::clone(&state),
+        Arc::clone(&retire),
+    );
+
+    // Stderr only — stdout is strictly reserved for MCP JSON-RPC frames.
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "Pending external seat claim {} for {} — approve with: se external approve {}",
+        opened.claim_id, opened.agent_name, opened.claim_id
+    );
+    let _ = stderr.flush();
+    drop(stderr);
+
+    Ok(OpenedClaim {
+        endpoint,
+        claim_id,
+        project_id: opened.project_id,
+        agent_id: opened.agent_id,
+        state,
+        watcher: ClaimWatcher { handle, retire },
+    })
 }
 
 impl McpBackend for ExternalBackend {
@@ -157,22 +320,26 @@ impl McpBackend for ExternalBackend {
                 "one immutable seat per bridge connection; in-band capability switching is refused",
             ));
         }
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| se_core::scope::unreadable("external seat state", "lock poisoned"))?;
-        match &*guard {
-            ClaimState::Approved(seat) => Ok(Some(Arc::clone(&seat.secret))),
-            ClaimState::Pending { claim_id } => Err(SeError::invalid(
+        let snapshot = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| se_core::scope::unreadable("external seat state", "lock poisoned"))?;
+            match &*guard {
+                ClaimState::Approved(seat) => {
+                    CapabilitySnapshot::Approved(Arc::clone(&seat.secret))
+                }
+                ClaimState::Pending { claim_id } => CapabilitySnapshot::Pending(claim_id.clone()),
+                ClaimState::Failed(reason) => CapabilitySnapshot::Failed(reason.clone()),
+            }
+        };
+        match snapshot {
+            CapabilitySnapshot::Approved(secret) => Ok(Some(secret)),
+            CapabilitySnapshot::Pending(claim_id) => Err(SeError::invalid(
                 "external seat approval",
-                &format!(
-                    "out-of-band Owner approval first; run `se external approve {claim_id}` in an Owner terminal"
-                ),
+                &format!("out-of-band Owner approval first; run `se external approve {claim_id}`"),
             )),
-            ClaimState::Failed(reason) => Err(SeError::invalid(
-                "external seat claim",
-                &format!("a valid approved claim; previous claim failed: {reason}"),
-            )),
+            CapabilitySnapshot::Failed(reason) => Err(self.reopen_claim(&reason)),
         }
     }
 
@@ -212,12 +379,13 @@ fn spawn_claim_watcher(
     generation: se_types::Generation,
     claim_id: String,
     state_bg: Arc<Mutex<ClaimState>>,
+    retire: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let wait_opts = ClientOptions {
             expected_generation: Some(generation),
             timeout: Duration::from_secs(se_host::external::CLAIM_TTL_SECS + 10),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancelled: Arc::clone(&retire),
         };
         let wait_env = IpcEnvelope {
             version: se_types::API_VERSION,
@@ -228,7 +396,7 @@ fn spawn_claim_watcher(
             cli_selections: None,
             request: IpcRequest::External(Box::new(ExternalRequest::ClaimWait { claim_id })),
         };
-        match conn.exchange(wait_env, &wait_opts) {
+        match conn.exchange_long_poll(wait_env, &wait_opts) {
             Ok(out) => match serde_json::from_value::<ExternalClaimApproved>(out.value) {
                 Ok(approved) => match Secret::new(approved.capability.into_bytes()) {
                     Ok(secret) => {
@@ -239,7 +407,7 @@ fn spawn_claim_watcher(
                                 secret: Arc::new(secret),
                             });
                         }
-                        loop {
+                        while !retire.load(Ordering::Acquire) {
                             std::thread::park();
                         }
                     }
@@ -262,4 +430,47 @@ fn spawn_claim_watcher(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_transport_errors_preserve_approved_seat_while_revocation_or_restart_reopens() {
+        let cap_invalid = SeError::new(se_types::Detail::CapabilityInvalid(
+            se_types::details::CapabilityInvalid {
+                subject: "external seat".into(),
+                reason: "revoked".into(),
+                next_step: "re-approve".into(),
+            },
+        ));
+        assert!(should_reopen_seat(&cap_invalid, || false));
+
+        let handover = SeError::new(se_types::Detail::RuntimeHandoverInProgress(
+            se_types::details::RuntimeHandoverInProgress {
+                generation: "2".into(),
+            },
+        ));
+        assert!(!should_reopen_seat(&handover, || true));
+
+        let ipc_err = SeError::new(se_types::Detail::IpcUnavailable(
+            se_types::details::IpcUnavailable {
+                endpoint: "local".into(),
+                reason: "transient busy".into(),
+            },
+        ));
+        // Same host generation on disk -> transient error, keep live seat.
+        assert!(!should_reopen_seat(&ipc_err, || false));
+        // Host restarted / endpoint changed or absent -> reopen fresh claim.
+        assert!(should_reopen_seat(&ipc_err, || true));
+
+        let timeout = SeError::new(se_types::Detail::DeadlineExceeded(
+            se_types::details::DeadlineExceeded {
+                op: "message.list".into(),
+                deadline_ms: 30_000,
+            },
+        ));
+        assert!(!should_reopen_seat(&timeout, || true));
+    }
 }

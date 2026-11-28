@@ -389,6 +389,7 @@ fn send_seat_request(
         .owner
         .as_ref()
         .map(|owner| OwnerPresence::from_observation(owner.native_observation()));
+    let is_mail_wait = matches!(request, ExternalRequest::MailWait { .. });
     let call = IpcEnvelope {
         version: se_types::API_VERSION,
         request_id: 1,
@@ -398,13 +399,14 @@ fn send_seat_request(
         cli_selections: None,
         request: IpcRequest::External(Box::new(request)),
     };
-    let _ = Deadline::from_options(&options)?;
-    crate::ipc::exchange_output(
-        &endpoint,
-        crate::route::execute::credential(cx, &files)?,
-        call,
-        &options,
-    )
+    let credential = crate::route::execute::credential(cx, &files)?;
+    if is_mail_wait {
+        let _ = Deadline::from_long_poll_options(&options)?;
+        crate::ipc::exchange_long_poll_output(&endpoint, credential, call, &options)
+    } else {
+        let _ = Deadline::from_options(&options)?;
+        crate::ipc::exchange_output(&endpoint, credential, call, &options)
+    }
 }
 
 fn resolve_optional_project(

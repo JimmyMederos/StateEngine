@@ -11,7 +11,9 @@ mod follow;
 pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(15);
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);
-pub use se_harness::{CALL_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, WRITE_TIMEOUT};
+pub use se_harness::{
+    CALL_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, LONG_POLL_TIMEOUT, WRITE_TIMEOUT,
+};
 
 #[cfg(unix)]
 type NativeStream = se_proc::native_ipc::NativeUnixStream;
@@ -451,8 +453,50 @@ impl BlockingConnection {
     }
     pub fn exchange_with_progress(
         &mut self,
+        call: crate::IpcEnvelope,
+        options: &ClientOptions,
+        progress: &mut ExchangeProgress,
+    ) -> Result<crate::OperationOutput> {
+        let deadline = Deadline::from_options(options)?;
+        self.exchange_with_deadline(call, options, deadline, progress)
+    }
+    /// Bounded long-poll exchange for `ExternalRequest::ClaimWait` and `MailWait` only.
+    /// Ordinary RPCs must continue using `exchange` (30s `CALL_TIMEOUT` cap).
+    pub fn exchange_long_poll(
+        &mut self,
+        call: crate::IpcEnvelope,
+        options: &ClientOptions,
+    ) -> Result<crate::OperationOutput> {
+        self.exchange_long_poll_with_progress(call, options, &mut ExchangeProgress::NotSent)
+    }
+    pub fn exchange_long_poll_with_progress(
+        &mut self,
+        call: crate::IpcEnvelope,
+        options: &ClientOptions,
+        progress: &mut ExchangeProgress,
+    ) -> Result<crate::OperationOutput> {
+        if !matches!(
+            &call.request,
+            crate::IpcRequest::External(req)
+                if matches!(
+                    req.as_ref(),
+                    crate::external::ExternalRequest::ClaimWait { .. }
+                        | crate::external::ExternalRequest::MailWait { .. }
+                )
+        ) {
+            return Err(SeError::invalid(
+                "IPC long-poll call",
+                "a ClaimWait or MailWait external request",
+            ));
+        }
+        let deadline = Deadline::from_long_poll_options(options)?;
+        self.exchange_with_deadline(call, options, deadline, progress)
+    }
+    fn exchange_with_deadline(
+        &mut self,
         mut call: crate::IpcEnvelope,
         options: &ClientOptions,
+        deadline: Deadline,
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
         *progress = ExchangeProgress::NotSent;
@@ -468,7 +512,6 @@ impl BlockingConnection {
                 "the exact negotiated API and generation",
             ));
         }
-        let deadline = Deadline::from_options(options)?;
         let bound = if let Some(crate::PresentedAuthority::Lease(secret)) = &call.authority {
             let guest = self.hello.lease.as_ref().ok_or_else(|| {
                 SeError::invalid("guest connection", "the ticket issued to this channel")

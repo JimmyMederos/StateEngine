@@ -30,7 +30,8 @@ mod test_directory;
 pub mod version;
 
 pub use deadline::{
-    CALL_TIMEOUT, ClientOptions, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, WRITE_TIMEOUT,
+    CALL_TIMEOUT, ClientOptions, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, LONG_POLL_TIMEOUT,
+    WRITE_TIMEOUT,
 };
 pub use harness::*;
 pub use model::*;

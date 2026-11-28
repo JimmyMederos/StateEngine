@@ -18,6 +18,9 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded ceiling for dedicated long-poll IPC waits (`ClaimWait` / `MailWait`):
+/// 300s claim/wait TTL plus 10s transport headroom. Ordinary RPCs still clamp to `CALL_TIMEOUT`.
+pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(310);
 
 #[derive(Clone)]
 pub struct Deadline {
@@ -28,7 +31,15 @@ pub struct Deadline {
 }
 impl Deadline {
     pub fn from_options(options: &ClientOptions) -> Result<Self> {
-        let timeout = options.timeout.min(CALL_TIMEOUT);
+        Self::from_options_capped(options, CALL_TIMEOUT)
+    }
+    /// Bounded deadline for long-poll waits (`ClaimWait` and `MailWait` only),
+    /// capped at `LONG_POLL_TIMEOUT` rather than the 30s ordinary RPC `CALL_TIMEOUT`.
+    pub fn from_long_poll_options(options: &ClientOptions) -> Result<Self> {
+        Self::from_options_capped(options, LONG_POLL_TIMEOUT)
+    }
+    fn from_options_capped(options: &ClientOptions, cap: Duration) -> Result<Self> {
+        let timeout = options.timeout.min(cap);
         if timeout.is_zero() {
             return Err(SeError::invalid(
                 "IPC timeout",
@@ -150,5 +161,42 @@ impl se_remote::broker::Budget for Deadline {
     }
     fn write_timeout(&self) -> Duration {
         WRITE_TIMEOUT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_options_clamps_to_call_timeout_while_long_poll_allows_310s() -> Result<()> {
+        let opts = ClientOptions {
+            expected_generation: None,
+            timeout: Duration::from_secs(310),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(Deadline::from_options(&opts)?.budget(), CALL_TIMEOUT);
+        assert_eq!(
+            Deadline::from_long_poll_options(&opts)?.budget(),
+            LONG_POLL_TIMEOUT
+        );
+
+        let oversized = ClientOptions {
+            expected_generation: None,
+            timeout: Duration::from_secs(999),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(
+            Deadline::from_long_poll_options(&oversized)?.budget(),
+            LONG_POLL_TIMEOUT
+        );
+
+        let zero = ClientOptions {
+            expected_generation: None,
+            timeout: Duration::ZERO,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(Deadline::from_long_poll_options(&zero).is_err());
+        Ok(())
     }
 }
