@@ -23,10 +23,30 @@ fn ipc_native_boundary_client() -> Check {
     let endpoint = endpoint::decode_endpoint(&fs::read(root.join("endpoint"))?)?;
     if std::env::var_os("SE_IPC_NATIVE_OVERSIZED").is_some() {
         let mut stream = raw_connect(&endpoint)?;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header) as usize;
+        assert!(
+            len > 0 && len <= 16_384,
+            "unexpected pre-challenge frame length: {len}"
+        );
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload)?;
+        let Err(refused) = se_host::client::auth::decode_challenge(&payload, &endpoint) else {
+            return Err("oversized peer received a challenge instead of a typed refusal".into());
+        };
+        assert!(
+            matches!(refused.body.detail(), se_types::Detail::IpcUnavailable(_)),
+            "oversized peer received unexpected refusal detail: {refused}"
+        );
+        assert!(
+            !refused.to_string().contains("512 MiB"),
+            "raw host diagnostic leaked to unauthenticated peer: {refused}"
+        );
         assert_eq!(
             stream.read(&mut [0])?,
             0,
-            "oversized peer received a challenge"
+            "oversized peer received extra bytes after refusal"
         );
         return Ok(());
     }

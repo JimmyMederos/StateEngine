@@ -15,7 +15,7 @@ mod connection;
 mod refusal;
 #[path = "listener/retirement.rs"]
 mod retirement;
-use refusal::send_refusal;
+use refusal::{send_prechallenge_refusal, send_refusal};
 #[cfg(windows)]
 #[path = "listener/startup.rs"]
 mod startup;
@@ -237,14 +237,22 @@ impl AcceptedIpcStream {
             send_refusal(&stream, &auth::encode_hello_refusal(&envelope)?, &deadline).await?;
             return Err(error);
         };
-        let permit = bounded(&deadline, self.blocking.clone().acquire_owned())
-            .await?
-            .map_err(|_| {
-                SeError::invalid("IPC native admission", "an open bounded blocking pool")
-            })?;
+        let permit = match bounded(&deadline, self.blocking.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                let error =
+                    SeError::invalid("IPC native admission", "an open bounded blocking pool");
+                send_prechallenge_refusal(&stream, &error, &deadline).await;
+                return Err(error);
+            }
+            Err(error) => {
+                send_prechallenge_refusal(&stream, &error, &deadline).await;
+                return Err(error);
+            }
+        };
         let observed = Arc::clone(&stream);
         let native_bound = deadline.native_bound();
-        let proof = bounded(
+        let proof = match bounded(
             &deadline,
             self.runtime.spawn_blocking(move || {
                 let _permit = permit;
@@ -261,14 +269,33 @@ impl AcceptedIpcStream {
                 NativeIpcPlatform.peer_bounded(channel, &native_bound)
             }),
         )
-        .await?
-        .map_err(|_| {
-            SeError::invalid(
-                "IPC native observation",
-                "a successfully joined native peer check",
-            )
-        })??;
-        let challenge = auth::OwnerChallenge::begin(&self.record, auth::ProofDomain::Owner)?;
+        .await
+        {
+            Ok(Ok(Ok(proof))) => proof,
+            Ok(Ok(Err(error))) => {
+                send_prechallenge_refusal(&stream, &error, &deadline).await;
+                return Err(error);
+            }
+            Ok(Err(_)) => {
+                let error = SeError::invalid(
+                    "IPC native observation",
+                    "a successfully joined native peer check",
+                );
+                send_prechallenge_refusal(&stream, &error, &deadline).await;
+                return Err(error);
+            }
+            Err(error) => {
+                send_prechallenge_refusal(&stream, &error, &deadline).await;
+                return Err(error);
+            }
+        };
+        let challenge = match auth::OwnerChallenge::begin(&self.record, auth::ProofDomain::Owner) {
+            Ok(challenge) => challenge,
+            Err(error) => {
+                send_prechallenge_refusal(&stream, &error, &deadline).await;
+                return Err(error);
+            }
+        };
         send(
             &stream,
             &auth::encode_challenge(challenge.challenge()?)?,

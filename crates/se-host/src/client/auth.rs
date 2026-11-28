@@ -455,3 +455,68 @@ impl From<AuthorityWire> for crate::PresentedAuthority {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{ClientOptions, lease::Deadline, wire};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    #[test]
+    fn hello_refusal_roundtrips_through_challenge_reader() -> Result<()> {
+        let peer_error = SeError::new(se_types::Detail::IpcUnavailable(
+            se_types::details::IpcUnavailable {
+                endpoint: "protected local endpoint".into(),
+                reason: "access denied inspecting IPC peer process; run from the same non-elevated user session".into(),
+            },
+        ));
+        let envelope =
+            se_types::ErrorEnvelope::new(peer_error.body.clone(), &se_types::RenderCx::default())?;
+        let frame = encode_hello_refusal(&envelope)?;
+        let deadline = Deadline::from_options(&ClientOptions {
+            expected_generation: None,
+            timeout: std::time::Duration::from_secs(5),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        })?;
+        let mut reader = std::io::Cursor::new(frame.as_bytes());
+        let payload = wire::read_payload_bounded(&mut reader, MAX_ENDPOINT_BYTES, &deadline)?;
+        let owner = se_types::ProcessInstance::from_observation(se_types::ProcessFields {
+            machine: se_types::MachineId::new("machine-test")?,
+            boot: se_types::BootId::new("boot-test")?,
+            pid: NonZeroU32::new(1).ok_or_else(|| SeError::invalid("pid", "nonzero"))?,
+            started: se_types::StartIdentity::Linux { start_ticks: 1 },
+            executable: se_types::NativePath::from_encoded(se_types::PathEncoding::UnixBytes(
+                b"/usr/bin/se".to_vec(),
+            ))?,
+            argv_sha256: se_types::Sha256::from_bytes([1; 32]),
+        })?;
+        let endpoint = EndpointRecord {
+            schema: 1,
+            address: crate::IpcEndpoint::UnixSocket(se_types::NativePath::from_encoded(
+                se_types::PathEncoding::UnixBytes(b"/tmp/se-test.sock".to_vec()),
+            )?),
+            epoch: se_types::HostEpoch {
+                owner,
+                generation: se_types::HostGeneration::new(1)?,
+            },
+            generation: se_types::Generation::new(1)?,
+            kind: crate::HostKind::Standalone,
+            listener_port: None,
+            api: se_types::API_VERSION,
+            package_version: "0.1.3".into(),
+            image_sha256: se_types::Sha256::from_bytes([7; 32]),
+        };
+        let Err(err) = decode_challenge(payload.as_bytes(), &endpoint) else {
+            return Err(SeError::invalid(
+                "challenge decode",
+                "a typed refusal error instead of a challenge",
+            ));
+        };
+        assert!(matches!(
+            err.body.detail(),
+            se_types::Detail::IpcUnavailable(_)
+        ));
+        assert!(err.to_string().contains("non-elevated user session"));
+        Ok(())
+    }
+}
