@@ -62,7 +62,11 @@ impl ValidatedLaunch {
         if !self.spec.mode.is_headless()
             && !matches!(
                 self.spec.window,
-                Some(WindowSpec::UnixTerminalWithBackend { .. })
+                Some(
+                    WindowSpec::UnixTerminalWithBackend { .. }
+                        | WindowSpec::UnixPtyBridge
+                        | WindowSpec::UnixPtyBridgeWithBackend { .. }
+                )
             )
         {
             return Err(input(

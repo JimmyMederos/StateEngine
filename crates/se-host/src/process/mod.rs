@@ -26,6 +26,11 @@ mod nudge;
 mod owned;
 mod provider_status;
 #[cfg(unix)]
+pub mod pty_attach;
+#[cfg(unix)]
+pub mod pty_bridge;
+mod pty_launch;
+#[cfg(unix)]
 mod reactor;
 mod readiness;
 mod recovery;

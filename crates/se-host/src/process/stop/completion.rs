@@ -184,6 +184,10 @@ impl LaunchCoordinator {
         work.released = true;
         work.active = false;
         work.binding = None;
+        #[cfg(unix)]
+        {
+            work.pty_bridge = None;
+        }
         if work.meta.provider == se_store::Provider::SeCode {
             self.secode.retire(&work.meta.session)?;
         }

@@ -51,12 +51,12 @@ impl Driver {
     pub fn capabilities(&self) -> PlatformCapabilities {
         let unavailable = || Capability::Unavailable {
             error: Box::new(unsupported(
-                "Darwin supports headless tracked groups; strict kernel containment and terminal windows are not implemented",
+                "Darwin supports tracked groups and contained PTY bridge windows; strict kernel containment is not implemented",
             )),
         };
         PlatformCapabilities {
             headless: Capability::Supported,
-            window: unavailable(),
+            window: Capability::Supported,
             kernel_scope: unavailable(),
             tracked_tree: Capability::Supported,
             kernel_exit_notification: Capability::Supported,
@@ -71,11 +71,14 @@ impl Driver {
     ) -> ProcResult<Scope> {
         let reservation = validated.reservation();
         let spec = validated.spec();
-        if !spec.mode.is_headless()
-            || spec.policy.containment == ContainmentRequirement::KernelScope
-        {
+        if spec.policy.containment == ContainmentRequirement::KernelScope {
             return Err(unsupported(
-                "Darwin currently supports only headless tracked-tree creation; strict kernel scope and windows remain unavailable",
+                "Darwin currently supports tracked-tree creation; strict kernel scope remains unavailable",
+            ));
+        }
+        if spec.mode == LaunchMode::Window && spec.window != Some(WindowSpec::UnixPtyBridge) {
+            return Err(unsupported(
+                "Darwin window launch requires the contained PTY bridge",
             ));
         }
         if reservation.parent != ReservationParent::MacOs {

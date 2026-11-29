@@ -247,6 +247,15 @@ pub enum WindowSpec {
         executable: PathBuf,
         adapter: TerminalAdapter,
     },
+    /// Provider owns a private PTY slave inside StateEngine's native scope;
+    /// the host bridges that PTY master to an external terminal viewer over
+    /// an authenticated owner-only Unix socket.
+    UnixPtyBridge,
+    /// Same as `UnixPtyBridge` with a pipe-bound backend (e.g. Codex), where
+    /// `slave_path` is the host-created private PTY slave path for console FDs.
+    UnixPtyBridgeWithBackend {
+        slave_path: PathBuf,
+    },
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TerminalAdapter {

@@ -79,6 +79,8 @@ mod stdio;
 #[cfg(windows)]
 pub use stdio::*;
 
+#[cfg(unix)]
+pub use se_native_proc::pty_bridge;
 pub use se_native_proc::{
     AgentTreeBasis, AgentTreeMatch, AncestryBound, ArenaEntry, ArenaSnapshot, BootIdentity,
     Capability, ContainedChild, ContainedChildSpec, ContainedExit, ContainedKiller,

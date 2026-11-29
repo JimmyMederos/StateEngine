@@ -368,7 +368,7 @@ impl LaunchCoordinator {
         work: &mut owned::Work,
         job: &Job,
         deadline: &Deadline,
-    ) -> bool {
+    ) -> super::monitor::StopOutcome {
         if !work.meta.ephemeral_one_shot
             || !work.active
             || !work.activated
@@ -377,36 +377,9 @@ impl LaunchCoordinator {
             || !work.mail.idle
             || work.mail.flight.is_some()
         {
-            return false;
+            return super::monitor::StopOutcome::NotNeeded;
         }
-        let Ok(bound) = deadline.stage(Duration::from_secs(30)) else {
-            return false;
-        };
-        work.admission = work.cleanup_admission.clone();
-        match self.stop_native(work, &bound).await {
-            Ok(witness) => {
-                work.last_witness = Some(witness.clone());
-                match self.finish(work, witness, &bound).await {
-                    Ok(()) => {
-                        if !job.settled.swap(true, Ordering::AcqRel) {
-                            self.activity
-                                .send_modify(|count| *count = count.saturating_sub(1));
-                        }
-                        work.wake.event.notify_waiters();
-                        work.wake.event.notify_one();
-                        true
-                    }
-                    Err(failure) => {
-                        work.cleanup_failure = Some(failure.body);
-                        false
-                    }
-                }
-            }
-            Err(failure) => {
-                work.cleanup_failure = Some(failure.body);
-                false
-            }
-        }
+        self.stop_and_settle(work, job, deadline).await
     }
 
     /// Commit the single atomic `Door::Host` / owner batch containing both the

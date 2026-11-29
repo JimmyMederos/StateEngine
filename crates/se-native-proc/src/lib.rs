@@ -47,6 +47,8 @@ mod stdio;
 pub use stdio::*;
 
 pub mod notify;
+#[cfg(unix)]
+pub mod pty_bridge;
 
 #[cfg(windows)]
 mod child_pipe;

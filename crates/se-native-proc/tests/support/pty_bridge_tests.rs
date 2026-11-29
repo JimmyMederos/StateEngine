@@ -1,0 +1,231 @@
+use super::*;
+
+#[test]
+fn raw_terminal_and_sigterm_pipe_restore_original_termios() -> io::Result<()> {
+    let pair = open_pty_pair()?;
+    let slave_fd = pair.slave.as_raw_fd();
+    set_winsize(pair.master.as_raw_fd(), 100, 30)?;
+    assert_eq!(require_tty_winsize(slave_fd)?, (100, 30));
+
+    // SAFETY: termios is POD; tcgetattr initializes it on the live PTY slave fd.
+    let mut before: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: slave_fd is an open PTY slave owned by `pair`.
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut before) }, 0);
+
+    {
+        let _raw = RawTerminal::enter(slave_fd)?;
+        // SAFETY: verify raw mode actually cleared canonical/echo flags.
+        let mut during: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: slave_fd is an open PTY slave owned by `pair`.
+        assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut during) }, 0);
+        assert_eq!(during.c_lflag & (libc::ICANON | libc::ECHO), 0);
+
+        let signals = SignalPipe::install()?;
+        // SAFETY: deliver SIGTERM to our own process; handler writes 'T' to self-pipe.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert!(poll_readable(signals.read_fd(), 1000)?);
+        let (resize, terminate) = signals.drain();
+        assert!(!resize);
+        assert!(terminate);
+    }
+
+    // SAFETY: termios is POD; tcgetattr initializes it on the live PTY slave fd.
+    let mut after: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: slave_fd is an open PTY slave owned by `pair`.
+    assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut after) }, 0);
+    // Assert exact restoration of every flag group `cfmakeraw` mutates (ignoring
+    // kernel-managed bits such as Darwin's PENDIN on canonical re-entry).
+    let lmask = libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
+    let imask = libc::ICRNL | libc::IXON | libc::ISTRIP | libc::INLCR | libc::IGNCR;
+    assert_eq!(before.c_lflag & lmask, after.c_lflag & lmask);
+    assert_eq!(before.c_iflag & imask, after.c_iflag & imask);
+    assert_eq!(before.c_oflag & libc::OPOST, after.c_oflag & libc::OPOST);
+    assert_eq!(before.c_cflag & libc::CSIZE, after.c_cflag & libc::CSIZE);
+    Ok(())
+}
+
+#[test]
+fn sigterm_interrupts_attach_loop_under_stdout_backpressure() -> io::Result<()> {
+    let pair = open_pty_pair()?;
+    let slave_fd = pair.slave.as_raw_fd();
+    set_winsize(pair.master.as_raw_fd(), 80, 24)?;
+
+    // Create a pipe for stdout and fill it completely so writes would block.
+    let mut pipe_fds = [-1i32; 2];
+    // SAFETY: pipe creates two fresh descriptors.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: freshly created owned pipe ends.
+    let _pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+    set_nonblocking(pipe_write.as_raw_fd())?;
+    let chunk = [b'x'; 4096];
+    loop {
+        // SAFETY: nonblocking write until pipe buffer is completely full.
+        let n = unsafe { libc::write(pipe_write.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+
+    let (mut client, mut server) = UnixStream::pair()?;
+    let mut frame = Vec::new();
+    push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &[b'A'; 4096]);
+    server.write_all(&frame)?;
+
+    let signals = SignalPipe::install()?;
+    let _raw = RawTerminal::enter(slave_fd)?;
+    // SAFETY: deliver SIGTERM to our own process while stdout is completely backpressured.
+    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    let started = Instant::now();
+    run_tty_attach_loop_fds(slave_fd, pipe_write.as_raw_fd(), &mut client, &signals)?;
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    Ok(())
+}
+
+#[test]
+fn attach_loop_drains_socket_tail_after_host_close_under_stdout_backpressure() -> io::Result<()> {
+    let pair = open_pty_pair()?;
+    let slave_fd = pair.slave.as_raw_fd();
+    set_winsize(pair.master.as_raw_fd(), 80, 24)?;
+
+    let mut pipe_fds = [-1i32; 2];
+    // SAFETY: pipe creates two fresh descriptors.
+    assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+    // SAFETY: freshly created owned pipe ends.
+    let mut pipe_read = unsafe { File::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let pipe_write = unsafe { File::from_raw_fd(pipe_fds[1]) };
+
+    let (mut client, mut server) = UnixStream::pair()?;
+    let marker = b"TAIL-MARKER-AFTER-CLOSE";
+    // Push > HIGH_WATER (64 KiB) of DATA frames plus final marker and EOF, then
+    // close the host side immediately so POLLHUP arrives while tty_out is full.
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let block = vec![b'B'; PTY_BRIDGE_MAX_CHUNK];
+        let mut frame = Vec::with_capacity(5 + block.len());
+        for _ in 0..8 {
+            frame.clear();
+            push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &block);
+            server.write_all(&frame)?;
+        }
+        frame.clear();
+        push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, marker);
+        push_frame(&mut frame, PTY_BRIDGE_TAG_EOF, &[]);
+        server.write_all(&frame)?;
+        drop(server);
+        Ok(())
+    });
+
+    let signals = SignalPipe::install()?;
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        // Delay briefly so stdout pipe fills and triggers HIGH_WATER backpressure.
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let mut out = Vec::new();
+        pipe_read.read_to_end(&mut out)?;
+        Ok(out)
+    });
+
+    run_tty_attach_loop_fds(slave_fd, pipe_write.as_raw_fd(), &mut client, &signals)?;
+    drop(pipe_write);
+    sender
+        .join()
+        .map_err(|_| io::Error::other("sender panicked"))??;
+    let drained = reader
+        .join()
+        .map_err(|_| io::Error::other("reader panicked"))??;
+    assert_eq!(drained.len(), 8 * PTY_BRIDGE_MAX_CHUNK + marker.len());
+    assert!(drained.ends_with(marker));
+    Ok(())
+}
+
+#[test]
+fn attach_loop_drains_tail_when_outbound_write_fails_after_host_close() -> io::Result<()> {
+    let mut in_pipe = [-1i32; 2];
+    let mut out_pipe = [-1i32; 2];
+    // SAFETY: pipe creates fresh descriptors for stdin and stdout.
+    assert_eq!(unsafe { libc::pipe(in_pipe.as_mut_ptr()) }, 0);
+    // SAFETY: pipe creates fresh descriptors for stdin and stdout.
+    assert_eq!(unsafe { libc::pipe(out_pipe.as_mut_ptr()) }, 0);
+    // SAFETY: freshly created owned pipe ends.
+    let in_read = unsafe { File::from_raw_fd(in_pipe[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let mut in_write = unsafe { File::from_raw_fd(in_pipe[1]) };
+    // SAFETY: freshly created owned pipe ends.
+    let mut out_read = unsafe { File::from_raw_fd(out_pipe[0]) };
+    // SAFETY: freshly created owned pipe ends.
+    let out_write = unsafe { File::from_raw_fd(out_pipe[1]) };
+
+    // Queue readable stdin input so the attach loop queues outbound sock_out
+    // frames that will hit EPIPE/ECONNRESET once the host side closes.
+    in_write.write_all(b"viewer-input-after-host-close\n")?;
+    in_write.flush()?;
+
+    let (mut client, mut server) = UnixStream::pair()?;
+    let marker = b"FINAL-TAIL-DESPITE-OUTBOUND-EPIPE";
+    let sender = std::thread::spawn(move || -> io::Result<()> {
+        let block = vec![b'C'; PTY_BRIDGE_MAX_CHUNK];
+        let mut frame = Vec::with_capacity(5 + block.len());
+        for _ in 0..8 {
+            frame.clear();
+            push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &block);
+            server.write_all(&frame)?;
+        }
+        frame.clear();
+        push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, marker);
+        push_frame(&mut frame, PTY_BRIDGE_TAG_EOF, &[]);
+        server.write_all(&frame)?;
+        drop(server);
+        Ok(())
+    });
+
+    let signals = SignalPipe::install()?;
+    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let mut out = Vec::new();
+        out_read.read_to_end(&mut out)?;
+        Ok(out)
+    });
+
+    run_tty_attach_loop_fds(
+        in_read.as_raw_fd(),
+        out_write.as_raw_fd(),
+        &mut client,
+        &signals,
+    )?;
+    drop(out_write);
+    drop(in_write);
+    sender
+        .join()
+        .map_err(|_| io::Error::other("sender panicked"))??;
+    let drained = reader
+        .join()
+        .map_err(|_| io::Error::other("reader panicked"))??;
+    assert_eq!(drained.len(), 8 * PTY_BRIDGE_MAX_CHUNK + marker.len());
+    assert!(drained.ends_with(marker));
+    Ok(())
+}
+
+#[test]
+fn read_exact_until_rejects_expired_deadline_with_queued_bytes() -> io::Result<()> {
+    let (mut a, mut b) = UnixStream::pair()?;
+    a.set_nonblocking(true)?;
+    b.write_all(b"already-queued")?;
+    let mut buf = [0u8; 14];
+    let expired = Instant::now()
+        .checked_sub(std::time::Duration::from_millis(10))
+        .unwrap_or_else(Instant::now);
+    let err = read_exact_until(&mut a, &mut buf, expired)
+        .err()
+        .ok_or_else(|| io::Error::other("expected TimedOut on expired deadline"))?;
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    Ok(())
+}
+
+#[test]
+fn non_tty_fd_is_refused_for_raw_mode_and_winsize() -> io::Result<()> {
+    let (a, _b) = UnixStream::pair()?;
+    assert!(RawTerminal::enter(a.as_raw_fd()).is_err());
+    assert!(require_tty_winsize(a.as_raw_fd()).is_err());
+    Ok(())
+}

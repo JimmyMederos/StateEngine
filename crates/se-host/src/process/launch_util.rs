@@ -179,7 +179,7 @@ pub(super) fn route_temporary_files(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn resolve_command(command: &str) -> Result<PathBuf> {
     let found = find_command(command, |path| {
         se_provider_image::native_executable(path, None)

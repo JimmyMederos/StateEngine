@@ -14,6 +14,8 @@ pub fn dispatch_install_hold(args: &[OsString]) -> Option<Result<i32>> {
         Some("__install-recovery-check") => Some(crate::installer::check_recovery(args)),
         Some("__install-replace") => Some(crate::installer::replace_installation(args)),
         Some("__install-replace-custody") => Some(crate::installer::read_replace_custody(args)),
+        #[cfg(unix)]
+        Some("__pty-attach") => Some(se_host::pty_attach::run(args)),
         _ => None,
     }
 }

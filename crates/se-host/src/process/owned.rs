@@ -75,6 +75,8 @@ pub(super) struct Work {
     pub binding: Option<crate::HarnessBinding>,
     /// Streams opened before a harness binding exists, retained for rollback.
     pub pending_transport: Option<crate::ProviderTransport>,
+    #[cfg(unix)]
+    pub pty_bridge: Option<super::pty_bridge::PtyBridgeHandle>,
     pub secode: Option<super::secode::Prepared>,
     #[cfg(feature = "remote")]
     pub remote_live: Option<crate::remote::publish::LiveSource>,
@@ -150,6 +152,8 @@ impl Work {
             process_view: None,
             binding: None,
             pending_transport: None,
+            #[cfg(unix)]
+            pty_bridge: None,
             secode: None,
             #[cfg(feature = "remote")]
             remote_live: None,

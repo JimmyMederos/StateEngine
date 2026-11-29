@@ -115,6 +115,7 @@ struct ChildPlan<'a> {
     error_fd: i32,
     authorization_fd: i32,
     deferred: bool,
+    acquire_ctty: bool,
     terminal: Option<&'a super::terminal::Terminal>,
     terminal_arguments: Option<&'a [*const libc::c_char]>,
 }
@@ -281,6 +282,8 @@ unsafe fn run_fork_child(plan: &ChildPlan<'_>) -> ! {
             if number != 0 {
                 die(number);
             }
+        } else if plan.acquire_ctty && libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            die(*libc::__errno_location());
         }
         if plan.deferred {
             let number = super::deferred::start_backend(
@@ -352,6 +355,7 @@ fn prepare_exec_strings(spec: &LaunchSpec) -> ProcResult<ExecStrings> {
 fn prepare_streams(
     stdio: [Option<File>; 3],
     terminal: Option<&super::terminal::Terminal>,
+    bridge_slave: Option<&File>,
     deferred: bool,
 ) -> ProcResult<([File; 3], [i32; 3], [i32; 3])> {
     let null = File::options()
@@ -368,20 +372,47 @@ fn prepare_streams(
     let streams = [stdin?, stdout?, stderr?];
     let stream_fds = streams.each_ref().map(AsRawFd::as_raw_fd);
     let console_fds = if deferred {
-        [terminal
-            .ok_or_else(|| input("console backend", "requires a terminal"))?
-            .slave
-            .as_raw_fd(); 3]
+        let slave_fd = if let Some(window) = terminal {
+            window.slave.as_raw_fd()
+        } else if let Some(slave) = bridge_slave {
+            slave.as_raw_fd()
+        } else {
+            return Err(input("console backend", "requires a terminal"));
+        };
+        [slave_fd; 3]
     } else {
         stream_fds
     };
     Ok((streams, stream_fds, console_fds))
 }
+fn open_bridge_slave(window: Option<&WindowSpec>) -> ProcResult<Option<File>> {
+    let Some(WindowSpec::UnixPtyBridgeWithBackend { slave_path }) = window else {
+        return Ok(None);
+    };
+    let path = cstring(slave_path.as_os_str().as_bytes(), "PTY slave path")?;
+    // SAFETY: NUL-terminated private slave path opened without acquiring ctty in host.
+    let raw = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    Ok(Some(fd(raw, "open bridge PTY slave")?))
+}
+
 pub(super) fn begin(spec: LaunchSpec) -> ProcResult<Child> {
     let deferred = matches!(
         spec.window,
-        Some(WindowSpec::UnixTerminalWithBackend { .. })
+        Some(
+            WindowSpec::UnixTerminalWithBackend { .. }
+                | WindowSpec::UnixPtyBridgeWithBackend { .. }
+        )
     );
+    let acquire_ctty = matches!(
+        spec.window,
+        Some(WindowSpec::UnixPtyBridge | WindowSpec::UnixPtyBridgeWithBackend { .. })
+    );
+    let bridge_slave = open_bridge_slave(spec.window.as_ref())?;
     let terminal = super::terminal::Terminal::prepare(&spec)?;
     let viewer_image = match &spec.window {
         Some(WindowSpec::UnixTerminal { executable, .. }) if terminal.is_some() => {
@@ -401,6 +432,7 @@ pub(super) fn begin(spec: LaunchSpec) -> ProcResult<Child> {
     let (streams, stream_fds, console_fds) = prepare_streams(
         [spec.stdio.stdin, spec.stdio.stdout, spec.stdio.stderr],
         terminal.as_ref(),
+        bridge_slave.as_ref(),
         deferred,
     )?;
     let (events, error) = pipe()?;
@@ -431,6 +463,7 @@ pub(super) fn begin(spec: LaunchSpec) -> ProcResult<Child> {
         error_fd,
         authorization_fd,
         deferred,
+        acquire_ctty,
         terminal: terminal.as_ref(),
         terminal_arguments: terminal_arguments.as_deref(),
     };

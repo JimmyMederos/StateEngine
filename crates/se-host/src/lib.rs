@@ -84,6 +84,8 @@ pub use process::{
     ProcessConfiguration, ProcessDrain, ProcessOptions, Reconciliation, mail_wake_interval,
 };
 #[cfg(all(unix, feature = "listener"))]
+pub use process::{pty_attach, pty_bridge};
+#[cfg(all(unix, feature = "listener"))]
 pub use process_io::UnixProviderIo;
 #[cfg(all(windows, feature = "listener"))]
 pub use process_io::WindowsProviderIo;

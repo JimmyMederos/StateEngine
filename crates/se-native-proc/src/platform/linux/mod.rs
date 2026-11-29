@@ -81,12 +81,13 @@ impl Driver {
                     } | WindowSpec::UnixTerminalWithBackend {
                         adapter: TerminalAdapter::Xterm,
                         ..
-                    }
+                    } | WindowSpec::UnixPtyBridge
+                        | WindowSpec::UnixPtyBridgeWithBackend { .. }
                 )
             )
         {
             return Err(unsupported(
-                "Linux window launch requires the xterm PTY adapter",
+                "Linux window launch requires the xterm PTY adapter or contained PTY bridge",
             ));
         }
         if !matches!(

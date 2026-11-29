@@ -9,9 +9,8 @@ use crate::{
 use se_core::ops::{LaunchResult, agent_launch::LaunchPlan, process_commit};
 use se_core::scope::unreadable;
 use se_proc::{
-    CheckpointKind, LaunchMode, LaunchProgress, LaunchReservation, LaunchSpec, LaunchStart,
-    LaunchTicket, OwnedProcess, PreparedLaunch, ProcessRecord, ProcessRuntime, ReservationParent,
-    StandardIo,
+    CheckpointKind, LaunchProgress, LaunchReservation, LaunchSpec, LaunchTicket, OwnedProcess,
+    PreparedLaunch, ProcessRecord, ProcessRuntime, ReservationParent,
 };
 use se_store::{EventBody, ProcessState, ProjectionRecord, Snapshot};
 use se_types::{Body, BootId, Detail, Result, SeError};
@@ -22,7 +21,7 @@ pub(super) use super::owned::Work;
 /// relaunch before it stops the live agent.
 pub(super) struct Qualified {
     pub command: super::launch_util::ProviderExecutable,
-    pub window: Option<se_proc::WindowSpec>,
+    pub window: Option<super::window::SelectedWindow>,
     pub mode: se_proc::LaunchMode,
     pub policy: se_proc::LaunchPolicy,
 }
@@ -30,13 +29,6 @@ pub(super) struct Qualified {
 /// only this file can make one, so no later reader can consult the host.
 pub(super) struct NewLaunch(());
 
-fn empty_stdio() -> StandardIo {
-    StandardIo {
-        stdin: None,
-        stdout: None,
-        stderr: None,
-    }
-}
 struct LaunchHashes {
     session: [u8; 32],
     http: [u8; 32],
@@ -46,6 +38,11 @@ struct PreparedScope {
     prepared: PreparedLaunch,
     argv_sha256: [u8; 32],
     provider_pipes: bool,
+    #[cfg(unix)]
+    pty: Option<(
+        Vec<super::window::TerminalViewer>,
+        super::pty_bridge::PtyPair,
+    )>,
 }
 struct LaunchMaterial {
     request: HarnessRequest,
@@ -145,13 +142,7 @@ impl LaunchCoordinator {
                     .await?;
             }
         }
-        if qualified.mode == LaunchMode::Window && cfg!(target_os = "linux") {
-            invocation.environment.entries.retain(|(k, _)| k != "TERM");
-            invocation
-                .environment
-                .entries
-                .push(("TERM".into(), "xterm-256color".into()));
-        }
+        super::pty_launch::set_window_term_env(&mut invocation.environment, qualified.mode);
         Ok((configuration, invocation))
     }
 
@@ -247,6 +238,11 @@ impl LaunchCoordinator {
         };
         let provider_pipes =
             qualified.mode.is_headless() || plan.profile.provider == se_store::Provider::Codex;
+        let resolved = self
+            .on_pool(deadline, move || {
+                super::pty_launch::resolve_window(qualified.window)
+            })
+            .await?;
         let spec = LaunchSpec {
             executable_custody,
             lifecycle: plan.lifecycle.clone(),
@@ -255,9 +251,9 @@ impl LaunchCoordinator {
             arguments: invocation.arguments,
             cwd: plan.cwd.to_local()?,
             environment: invocation.environment,
-            stdio: empty_stdio(),
+            stdio: super::pty_launch::empty_stdio(),
             mode: qualified.mode,
-            window: qualified.window,
+            window: resolved.spec,
             policy: qualified.policy,
             deadline: deadline.at(),
             notifications: work.wake.clone(),
@@ -292,6 +288,8 @@ impl LaunchCoordinator {
             prepared: prepared.prepared,
             argv_sha256: prepared.argv_sha256,
             provider_pipes,
+            #[cfg(unix)]
+            pty: resolved.pty,
         })
     }
 
@@ -363,7 +361,7 @@ impl LaunchCoordinator {
         );
         let io = if !provider_pipes {
             crate::ProviderIo {
-                child: empty_stdio(),
+                child: super::pty_launch::empty_stdio(),
                 host: ProviderTransport::console(),
             }
         } else {
@@ -378,21 +376,72 @@ impl LaunchCoordinator {
         if provider_pipes {
             work.pending_transport = Some(io.host.clone());
         }
-        let native = self.native.clone();
-        let (ticket, transport, argv) = self
+        let (ticket, transport, argv) = super::pty_launch::start_and_begin(
+            self,
+            work,
+            super::pty_launch::BeginInput {
+                prepared: scope.prepared,
+                #[cfg(unix)]
+                pty: scope.pty,
+                io,
+                provider_pipes,
+                argv_sha256: scope.argv_sha256,
+                #[cfg(unix)]
+                agent_name: plan.agent.name.clone(),
+            },
+            deadline,
+        )
+        .await?;
+        Ok((request, ticket, transport, argv))
+    }
+
+    /// Whether the provider's invoked path must be kept as an alias: a script,
+    /// or a link whose resolved image does not qualify on its own.
+    #[cfg(unix)]
+    async fn alias_parent(
+        &self,
+        harness: &dyn crate::Harness,
+        executable: &std::path::Path,
+        deadline: &Deadline,
+    ) -> Result<bool> {
+        let selected = executable.to_path_buf();
+        let (image, script) = self
             .on_pool(deadline, move || {
-                if provider_pipes {
-                    native
-                        .bind_stdio(&scope.prepared, io.child)
-                        .map_err(|e| error("provider stream binding", e))?;
-                }
-                match native.begin_launch(scope.prepared) {
-                    LaunchStart::Pending { ticket, .. } => Ok((ticket, io.host, scope.argv_sha256)),
-                    LaunchStart::Failed(failure) => Err(error("native launch", failure.error)),
-                }
+                let image = se_proc::canonicalize_path(&selected)
+                    .map_err(|e| error("provider alias image", e))?;
+                let script = super::launch_util::script_launcher(&selected)?;
+                Ok((image, script))
             })
             .await?;
-        Ok((request, ticket, transport, argv))
+        if script {
+            // A successful version probe does not make a script's image
+            // stable: its shebang interpreter can exec another runtime.
+            return Ok(true);
+        }
+        if image == executable {
+            return Ok(false);
+        }
+        // A plain native-provider symlink qualifies through its image
+        // too. Multicall dispatch still needs its invoked path.
+        let probe = ProbeRequest {
+            kind: harness.kind(),
+            command: image,
+        };
+        match harness
+            .probe(probe, call(self.store.generation, deadline)?)
+            .await
+        {
+            Ok(_) => Ok(false),
+            Err(e)
+                if matches!(
+                    e.body.detail(),
+                    Detail::ProviderIncompatible(_) | Detail::UsageInvalidValue(_)
+                ) =>
+            {
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) async fn start(
@@ -592,7 +641,7 @@ impl LaunchCoordinator {
                         })
                         .await?;
                     #[cfg(target_os = "linux")]
-                    if request.mode == LaunchMode::Window
+                    if request.mode == se_proc::LaunchMode::Window
                         && work.meta.provider == se_store::Provider::Codex
                     {
                         let backend = transport.take().ok_or_else(|| {
@@ -745,54 +794,5 @@ impl LaunchCoordinator {
             mode,
             policy,
         })
-    }
-
-    /// Whether the provider's invoked path must be kept as an alias: a script,
-    /// or a link whose resolved image does not qualify on its own.
-    #[cfg(unix)]
-    pub(super) async fn alias_parent(
-        &self,
-        harness: &dyn crate::Harness,
-        executable: &std::path::Path,
-        deadline: &Deadline,
-    ) -> Result<bool> {
-        let selected = executable.to_path_buf();
-        let (image, script) = self
-            .on_pool(deadline, move || {
-                let image = se_proc::canonicalize_path(&selected)
-                    .map_err(|e| error("provider alias image", e))?;
-                let script = super::launch_util::script_launcher(&selected)?;
-                Ok((image, script))
-            })
-            .await?;
-        if script {
-            // A successful version probe does not make a script's image
-            // stable: its shebang interpreter can exec another runtime.
-            return Ok(true);
-        }
-        if image == executable {
-            return Ok(false);
-        }
-        // A plain native-provider symlink qualifies through its image
-        // too. Multicall dispatch still needs its invoked path.
-        let probe = ProbeRequest {
-            kind: harness.kind(),
-            command: image,
-        };
-        match harness
-            .probe(probe, call(self.store.generation, deadline)?)
-            .await
-        {
-            Ok(_) => Ok(false),
-            Err(e)
-                if matches!(
-                    e.body.detail(),
-                    Detail::ProviderIncompatible(_) | Detail::UsageInvalidValue(_)
-                ) =>
-            {
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
     }
 }

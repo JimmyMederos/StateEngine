@@ -75,7 +75,12 @@ fn open_pty_pair() -> ProcResult<(File, File, CString, libc::termios)> {
 }
 impl Terminal {
     pub fn prepare(spec: &LaunchSpec) -> ProcResult<Option<Self>> {
-        if spec.mode.is_headless() {
+        if spec.mode.is_headless()
+            || matches!(
+                spec.window,
+                Some(WindowSpec::UnixPtyBridge | WindowSpec::UnixPtyBridgeWithBackend { .. })
+            )
+        {
             return Ok(None);
         }
         let Some(

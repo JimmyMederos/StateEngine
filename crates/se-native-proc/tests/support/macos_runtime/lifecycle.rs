@@ -52,6 +52,15 @@ pub fn prepare(
     containment: ContainmentRequirement,
     mode: LaunchMode,
 ) -> Check<PreparedScope> {
+    prepare_with_window(runtime, root, containment, mode, None)
+}
+pub fn prepare_with_window(
+    runtime: &NativeProcessRuntime,
+    root: &Path,
+    containment: ContainmentRequirement,
+    mode: LaunchMode,
+    window: Option<WindowSpec>,
+) -> Check<PreparedScope> {
     let nonce: [u8; 16] = random_secret()?.expose()[..16].try_into()?;
     let lifecycle = LifecycleId::from_parts(1_700_000_000_000, nonce[..10].try_into()?)?;
     let generation = GenerationId::new(1)?;
@@ -97,7 +106,7 @@ pub fn prepare(
                     stderr: None,
                 },
                 mode,
-                window: None,
+                window,
                 policy: LaunchPolicy {
                     containment,
                     writes: WritePolicy::Workspace {

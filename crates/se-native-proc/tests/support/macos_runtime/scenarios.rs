@@ -140,13 +140,28 @@ pub fn strict_refusals(home: &Home) -> Check {
         capability.kernel_scope,
         Capability::Unavailable { .. }
     ));
-    assert!(matches!(capability.window, Capability::Unavailable { .. }));
+    assert!(matches!(capability.window, Capability::Supported));
     for (containment, mode) in [
         (ContainmentRequirement::KernelScope, LaunchMode::Headless),
         (ContainmentRequirement::TrackedTree, LaunchMode::Window),
     ] {
         assert!(lifecycle::prepare(&runtime, &home.0, containment, mode).is_err());
     }
+    let prepared = lifecycle::prepare_with_window(
+        &runtime,
+        &home.0,
+        ContainmentRequirement::TrackedTree,
+        LaunchMode::Window,
+        Some(WindowSpec::UnixPtyBridge),
+    )?;
+    let StopObservation::Complete(witness) =
+        lifecycle::stop(&runtime, &prepared.process, GenerationId::new(1)?)?
+    else {
+        return Err("prepared window scope did not close".into());
+    };
+    runtime
+        .release(&prepared.process, &witness)
+        .map_err(error)?;
     assert!(!home.0.join("executions").exists());
     assert!(!home.0.join("pin-helper.json").exists());
     Ok(())
