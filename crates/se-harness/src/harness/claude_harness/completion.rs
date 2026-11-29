@@ -57,11 +57,14 @@ impl Completion {
             .and_then(|frame| {
                 if frame.kind != "result" {
                     if frame.session_id.as_deref() == Some(conversation.as_str()) {
-                        self.progress.lock().map_err(|_| poisoned())?.event();
+                        let mut progress = self.progress.lock().map_err(|_| poisoned())?;
                         if frame.kind == "assistant" {
+                            progress.turn_output();
+                            drop(progress);
                             self.observe_context(line, conversation);
                             return Ok(Some(false));
                         }
+                        progress.event();
                     }
                     return Ok(None);
                 }
@@ -181,5 +184,37 @@ impl Frames {
                 self.observed_at = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_claude_starts_itself_reads_as_active() -> Result<()> {
+        let conversation = ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?;
+        let frame = |kind: &str| {
+            format!(
+                r#"{{"type":"{kind}","session_id":"{}"}}"#,
+                conversation.as_str()
+            )
+            .into_bytes()
+        };
+        let completion = Completion::default();
+        completion.offered()?;
+        completion.inspect(&frame("result"), &conversation);
+        assert_eq!(completion.activity()?.activity, "turn-completed");
+        // A finished background task starts a turn with no input from us.
+        completion.inspect(&frame("system"), &conversation);
+        assert_eq!(completion.activity()?.activity, "turn-completed");
+        completion.inspect(&frame("assistant"), &conversation);
+        assert_eq!(completion.activity()?.activity, "awaiting-provider");
+        assert!(
+            completion
+                .take()?
+                .is_some_and(|observed| !observed.completed)
+        );
+        Ok(())
     }
 }

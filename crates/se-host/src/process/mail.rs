@@ -30,6 +30,20 @@ pub(super) struct Flight {
     evidence: Option<se_store::mail::OfferObservation>,
     observed: bool,
 }
+impl Flight {
+    /// Whether the transport or provider positively reported this offer.
+    pub(super) fn offered(&self) -> bool {
+        use se_store::mail::OfferReport;
+        self.evidence.as_ref().is_some_and(|evidence| {
+            matches!(
+                evidence.report,
+                OfferReport::TransportWritten { .. }
+                    | OfferReport::VendorReported { .. }
+                    | OfferReport::NativeAdmitted { .. }
+            )
+        })
+    }
+}
 /// A retained-notice offer failure and how it was witnessed.
 enum OfferFailure {
     /// The retained flight vanished before the SE Code offer crossed the boundary.

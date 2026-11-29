@@ -7,7 +7,7 @@ use crate::client::lease::Deadline;
 use se_core::{
     commit::Cx,
     ops::{
-        WakeResult,
+        AgentCommand, WakeResult,
         agent_wake::{WakeLifecycle, WakeOffer, WakeOutcome, WakePlan},
     },
     scope,
@@ -196,12 +196,23 @@ impl LaunchCoordinator {
             if !wait.job.mail_pending.load(Ordering::Acquire)
                 && wait.notified.elapsed() >= Duration::from_millis(1000)
             {
-                return Ok(pending(
+                // Committed negative or unknown evidence outranks the
+                // supervisor's view of why nothing new was offered.
+                let explain = latest_negative.is_none();
+                let mut result = pending(
                     wait.plan.agent.clone(),
                     wait.lifecycle.clone(),
                     latest_negative,
                     "no positive mail offer was committed after the delivery pass finished; the mail stays queued for the agent's next read",
-                ));
+                );
+                if explain
+                    && let Ok(state) = wait.job.state.try_lock()
+                    && let Some((detail, remedy)) = unoffered_reason(&state, wait.plan)
+                {
+                    result.detail = Some(detail);
+                    result.remedy = Some(remedy);
+                }
+                return Ok(result);
             }
             match wait.stage.remaining() {
                 Ok(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -214,6 +225,37 @@ impl LaunchCoordinator {
             latest_negative,
             "no positive mail offer was committed within the wait window; the mail stays queued for the agent's next read",
         ))
+    }
+}
+/// Why the finished delivery pass left headless provider mail unoffered,
+/// read from the supervisor's own delivery state.
+fn unoffered_reason(state: &owned::Work, plan: &WakePlan) -> Option<(String, String)> {
+    let attended = state
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.get::<crate::harness::ClaudeBinding>())
+        .is_some_and(|binding| binding.attended);
+    if state.secode.is_some() || attended {
+        return None;
+    }
+    let (agent, project) = (&plan.agent.id, &plan.project.id);
+    let stop = AgentCommand::stop(agent, None, Some(project)).command;
+    let launch = AgentCommand::launch(agent, None, Some(project), false).command;
+    match &state.mail.flight {
+        Some(flight) if flight.offered() => Some((
+            "an earlier mail notice was offered and neither its receipt nor a read of that mail is recorded yet; newer mail is offered after that".into(),
+            format!(
+                "Wait for the agent to read its inbox, or run `{stop}` then `{launch}` to offer all unread mail again."
+            ),
+        )),
+        Some(_) => None,
+        None if !state.mail.idle => Some((
+            "the provider is in the middle of a turn; mail is offered when that turn ends".into(),
+            format!(
+                "Wait for the turn to end, or run `{stop}` then `{launch}` to end the turn and offer the mail; the stop interrupts its current work."
+            ),
+        )),
+        None => None,
     }
 }
 struct WakeWait<'a> {

@@ -38,6 +38,12 @@ impl Progress {
             self.enter(Phase::Active);
         }
     }
+    /// Output only a running turn produces. A provider can start a turn
+    /// without our input, such as when its background task finishes, so this
+    /// marks the turn active even after the previous one ended.
+    pub fn turn_output(&mut self) {
+        self.enter(Phase::Active);
+    }
     pub fn retrying_authentication(&mut self) {
         self.enter(Phase::RetryingAuthentication);
     }
