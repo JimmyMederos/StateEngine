@@ -1,6 +1,7 @@
 //! Incremental canonical completions from the already validated Codex rollout.
 use super::*;
-use se_core::ops::hook::CaptureRequest;
+use crate::codex_capture as capture;
+use se_core::ops::{hook::CaptureRequest, transcript::Position};
 
 pub(super) fn next(
     source: &mut BoundTranscript,
@@ -9,13 +10,14 @@ pub(super) fn next(
     deadline: &Deadline,
     final_capture: bool,
 ) -> Result<Option<TrustedCapture>> {
-    let mut position = offset;
+    let conversation = &source.binding.conversation;
+    let incarnation = source.pin.identity();
     let mut consumed = offset;
     let mut line = Vec::new();
     let mut digest = Sha256::new();
     loop {
         deadline.remaining()?;
-        let chunk = source.pin.read_at(position, CHUNK).map_err(native_error)?;
+        let chunk = source.pin.read_at(consumed, CHUNK).map_err(native_error)?;
         for byte in chunk.bytes {
             consumed = consumed.checked_add(1).ok_or_else(|| {
                 SeError::invalid("Codex capture offset", "a representable native range")
@@ -28,10 +30,10 @@ pub(super) fn next(
                 continue;
             }
             digest.update(&line);
-            let tool =
-                crate::harness::tool_capture::codex::decode(&line, &source.binding.conversation)?;
+            let start = consumed - line.len() as u64;
+            let tool = crate::harness::tool_capture::codex::decode(&line, conversation)?;
             let completed = match tool {
-                Some(fact) => Some(crate::codex_capture::Completed {
+                Some(fact) => Some(capture::Completed {
                     vendor: fact.vendor(&source.binding.identity.session),
                     role: se_store::Role::System,
                     text: fact
@@ -39,27 +41,25 @@ pub(super) fn next(
                             source.binding.identity.session_agent(),
                             se_store::Provider::Codex,
                             source.source,
-                            se_core::ops::transcript::Position {
-                                offset: consumed - line.len() as u64,
-                                length: line.len() as u64,
+                            Position {
+                                offset: start,
+                                length: consumed - start,
                             },
                         )?
                         .body()?,
                 }),
-                None => crate::codex_capture::decode(&line, &source.binding.conversation)?,
+                None => capture::decode(&line, conversation, start, &incarnation)?,
             };
             if let Some(record) = completed {
                 let mut allocated = facts()?;
-                allocated.turn = crate::codex_capture::turn_id(
-                    &source.binding.identity.session,
-                    &record.vendor,
-                )?;
+                allocated.turn =
+                    capture::turn_id(&source.binding.identity.session, &record.vendor)?;
                 return Ok(Some(TrustedCapture {
                     request: CaptureRequest {
                         recovery_owner: None,
                         source: source.source,
                         expected: revision,
-                        conversation: source.binding.conversation.clone(),
+                        conversation: conversation.clone(),
                         provider: se_store::Provider::Codex,
                         vendor_turn: record.vendor,
                         role: record.role,
@@ -67,7 +67,7 @@ pub(super) fn next(
                         metadata: Vec::new(),
                         evidence: se_store::SourceEvidence {
                             path: Some(source.binding.path.clone()),
-                            incarnation: source.pin.identity().to_vec(),
+                            incarnation: incarnation.to_vec(),
                             offset,
                             length: consumed - offset,
                             sha256: Some(digest.finalize().into()),
@@ -79,7 +79,6 @@ pub(super) fn next(
             }
             line.clear();
         }
-        position = chunk.next_offset;
         if chunk.end_of_file {
             if final_capture && !line.is_empty() {
                 return Err(SeError::invalid(

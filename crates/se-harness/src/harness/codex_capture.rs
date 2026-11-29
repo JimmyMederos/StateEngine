@@ -1,5 +1,6 @@
 //! Canonical completed Codex items, from one retained app-server connection or
 //! its pinned native rollout. Response items and deltas never become chat.
+use se_core::ops::transcript::{Position, Record};
 use se_types::{Body, ProviderSessionId, Result, SeError, SessionId};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
@@ -175,7 +176,12 @@ pub fn notification(value: &Value, conversation: &ProviderSessionId) -> Result<O
 }
 /// Native rollout item_completed is the persisted canonical item, with native
 /// enum tags. Raw response_item messages are duplicate model traffic.
-pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<Completed>> {
+pub fn decode(
+    bytes: &[u8],
+    conversation: &ProviderSessionId,
+    line_offset: u64,
+    incarnation: &[u8; 32],
+) -> Result<Option<Completed>> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|_| invalid("a complete JSON rollout record"))?;
     let kind = value
@@ -215,9 +221,24 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<C
                 None => Err(invalid("a native event type")),
             }
         }
-        "response_item" | "turn_context" | "world_state" | "compacted" | "token_usage_record" => {
-            Ok(None)
+        "compacted" if payload.is_object() => {
+            let mut notice = Record::new(kind, None);
+            notice.position = Position {
+                offset: line_offset,
+                length: bytes.len() as u64,
+            };
+            Ok(Some(Completed {
+                vendor: se_store::transcript_notice_identity(
+                    "compact",
+                    line_offset,
+                    "codex",
+                    incarnation,
+                ),
+                role: se_store::Role::System,
+                text: notice.body()?,
+            }))
         }
+        "response_item" | "turn_context" | "world_state" | "token_usage_record" => Ok(None),
         _ => Err(invalid(
             "a supported rollout record; preserve the cursor on schema drift",
         )),
@@ -335,6 +356,8 @@ mod tests {
         let live = json!({"method":"item/completed","params":{"threadId":"provider-thread","turnId":"t","item":{"id":"i","type":"agentMessage","text":"actual reply"}}});
         let native = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"provider-thread","turn_id":"t","item":{"id":"i","type":"AgentMessage","content":[{"type":"Text","text":"actual reply"}]}}});
         let a = notification(&live, &thread)?.ok_or("live reply absent")?;
+        let decode =
+            |bytes: &[u8], thread: &ProviderSessionId| super::decode(bytes, thread, 0, &[0; 32]);
         let b = decode(&serde_json::to_vec(&native)?, &thread)?.ok_or("native reply absent")?;
         assert_eq!(a.vendor, b.vendor);
         assert_eq!(a.role, b.role);

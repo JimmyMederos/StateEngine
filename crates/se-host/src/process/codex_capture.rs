@@ -5,6 +5,20 @@ use crate::client::lease::Deadline;
 use se_store::{EventBody, Snapshot, StoredText};
 use se_types::{Read, Result};
 impl LaunchCoordinator {
+    pub(super) async fn report_codex_capture_overflow(&self, work: &Work) -> Result<()> {
+        if work.meta.capture
+            && work.activated
+            && let Some(binding) = work
+                .binding
+                .as_ref()
+                .and_then(|binding| binding.get::<crate::codex_rpc::Binding>())
+            && let Some(failure) = binding.capture_overflow()?
+        {
+            self.report_capture_failure(work, &failure.into()).await?;
+            binding.acknowledge_capture_overflow()?;
+        }
+        Ok(())
+    }
     pub(super) async fn acknowledge_codex_capture(
         &self,
         work: &Work,

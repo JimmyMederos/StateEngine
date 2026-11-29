@@ -244,11 +244,7 @@ fn count(noise: &mut BTreeMap<String, Record>, mut notice: Record) -> Result<()>
     Ok(())
 }
 fn identity(source: &BoundTranscript, category: &str, offset: u64, kind: &str) -> String {
-    format!(
-        "{}{category}/{offset}/{kind}/{}",
-        se_store::TRANSCRIPT_EVENT_PREFIX,
-        se_types::hex_lower(&source.pin.identity())
-    )
+    se_store::transcript_notice_identity(category, offset, kind, &source.pin.identity())
 }
 struct Pending {
     noise: BTreeMap<String, Record>,

@@ -55,31 +55,19 @@ impl SqliteSnapshot {
             }
             events.push(event);
         }
-        let left = |name: &str| -> StoreResult<ReadBudget> {
-            let mut b = budget.clone();
-            b.deadline = until
-                .checked_duration_since(Instant::now())
-                .ok_or_else(|| {
-                    fail(
-                        StoreErrorCode::ReadIncomplete,
-                        format!("{name} exceeded the original metadata read deadline"),
-                    )
-                })?;
-            Ok(b)
-        };
-        let count = self.query_seqs(
+        let count = self.query_seqs_before(
             &format!("SELECT 1,count(*),1 FROM turn_data t INDEXED BY {index} WHERE {filter}"),
             params.clone(),
-            &left("metadata count")?,
+            until,
         )?;
         let count = count.first().map_or(0, |r| r.1 as u64);
-        let latest = self.query_seqs(
+        let latest = self.query_seqs_before(
             &format!(
                 "SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY {index} WHERE {filter} AND {} ORDER BY t.event_seq DESC LIMIT 1",
                 crate::COMPACTION_NOTICE_SQL
             ),
             params,
-            &left("latest compaction")?,
+            until,
         )?;
         let last_compaction = match latest.first() {
             Some((_, seq, _)) => Read::Present {

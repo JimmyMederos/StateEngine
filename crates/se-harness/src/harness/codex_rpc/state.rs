@@ -32,6 +32,7 @@ pub(super) struct State {
     pub completed: VecDeque<String>,
     pub canonical: VecDeque<Value>,
     pub canonical_bytes: usize,
+    pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
 }
 #[derive(Default)]
@@ -93,14 +94,17 @@ impl Binding {
         }
         Ok(state.active_turn.clone())
     }
-    /// Capture peeks until its durable commit succeeds, then acknowledges the
-    /// exact prefix. A failed consumer never loses provider events on read.
-    pub fn notifications(&self) -> Result<Vec<Value>> {
-        let state = self.state.lock().map_err(|_| poisoned())?;
-        if let Some(error) = &state.failure {
-            return Err(error.clone().into());
-        }
-        Ok(state.canonical.iter().cloned().collect())
+    pub fn capture_overflow(&self) -> Result<Option<se_types::ErrorBody>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| poisoned())?
+            .capture_overflow
+            .clone())
+    }
+    pub fn acknowledge_capture_overflow(&self) -> Result<()> {
+        self.state.lock().map_err(|_| poisoned())?.capture_overflow = None;
+        Ok(())
     }
     /// Retained source bytes only, including after EOF or a failed transport.
     /// Final capture must independently prove them against the pinned rollout
@@ -164,10 +168,18 @@ impl State {
         if self.canonical.len() >= 128
             || size > (2 * wire::MAX_LINE_BYTES).saturating_sub(self.canonical_bytes)
         {
-            return Err(se_core::scope::unreadable(
+            let failure = se_core::scope::unreadable(
                 "Codex capture queue",
-                "canonical notification capacity reached; preserve the trusted rollout and committed cursor for catch-up",
-            ));
+                "canonical notification capacity reached; use the pinned rollout and committed cursor for catch-up",
+            );
+            if self.restoring {
+                return Err(failure);
+            }
+            // Keep the prefix for acknowledgement and service RPC; native
+            // capture reads the remainder from the pinned rollout.
+            self.capture = false;
+            self.capture_overflow = Some(failure.body);
+            return Ok(());
         }
         self.canonical_bytes += size;
         self.canonical.push_back(event);
@@ -341,59 +353,47 @@ impl State {
         }
     }
     fn observe_turn(&mut self, method: &str, params: &Value) -> Result<bool> {
-        let state = self;
         let id = params
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 512)
-            .ok_or_else(|| SeError::invalid("Codex event turn", "a bounded actual turn.id"))?
-            .to_owned();
-        if method == "turn/started" {
-            if state
-                .active_turn
-                .as_ref()
-                .is_some_and(|active| active != &id)
-            {
-                state.ignored.foreign_turns = state.ignored.foreign_turns.saturating_add(1);
-                return Ok(false);
-            }
-            state.active_turn = Some(id);
-            state.progress.offered();
-        } else {
-            if !matches!(
-                params.pointer("/turn/status").and_then(Value::as_str),
-                Some("completed" | "interrupted" | "failed")
-            ) {
+            .ok_or_else(|| SeError::invalid("Codex event turn", "a bounded actual turn.id"))?;
+        let status = match (
+            method,
+            params.pointer("/turn/status").and_then(Value::as_str),
+        ) {
+            ("turn/started", _) => None,
+            (_, status @ Some("completed" | "interrupted" | "failed")) => status,
+            _ => {
                 return Err(SeError::invalid(
                     "Codex turn completion",
                     "an actual terminal provider status",
                 ));
             }
-            if state
-                .active_turn
-                .as_ref()
-                .is_some_and(|active| active != &id)
-            {
-                state.ignored.foreign_turns = state.ignored.foreign_turns.saturating_add(1);
+        };
+        if let Some(active) = self.active_turn.as_deref()
+            && active != id
+        {
+            self.ignored.foreign_turns = self.ignored.foreign_turns.saturating_add(1);
+            return Ok(false);
+        }
+        if let Some(status) = status {
+            let Some(completed) = self.active_turn.take() else {
+                self.ignored.untracked_own_turns =
+                    self.ignored.untracked_own_turns.saturating_add(1);
                 return Ok(false);
-            }
-            if state.active_turn.as_ref() != Some(&id) {
-                state.ignored.untracked_own_turns =
-                    state.ignored.untracked_own_turns.saturating_add(1);
-                return Ok(false);
-            }
-            state.active_turn = None;
-            state.progress.terminal(
-                params
-                    .pointer("/turn/status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("failed"),
+            };
+            self.progress.terminal(
+                status,
                 crate::harness::progress::codex_authentication(&params["turn"]["error"]),
             );
-            if state.completed.len() >= 64 {
-                state.completed.pop_front();
+            if self.completed.len() >= 64 {
+                self.completed.pop_front();
             }
-            state.completed.push_back(id);
+            self.completed.push_back(completed);
+        } else {
+            self.active_turn = Some(id.into());
+            self.progress.offered();
         }
         Ok(true)
     }
@@ -524,14 +524,11 @@ mod tests {
         for n in 0..128 {
             state.observe("item/completed".into(), json!({"threadId":"main-thread","turnId":"main-turn","item":{"id":format!("item-{n}")}}))?;
         }
-        assert!(
-            state
-                .observe(
-                    "item/completed".into(),
-                    json!({"threadId":"main-thread","turnId":"main-turn","item":{"id":"overflow"}})
-                )
-                .is_err()
-        );
+        assert!(state.observe(
+            "item/completed".into(),
+            json!({"threadId":"main-thread","turnId":"main-turn","item":{"id":"overflow"}})
+        )?);
+        assert!(state.capture_overflow.is_some());
         assert_eq!(state.canonical.len(), 128);
         Ok(())
     }

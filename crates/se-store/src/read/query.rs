@@ -72,14 +72,6 @@ impl SqliteSnapshot {
             },
         )
     }
-    pub(super) fn query_seqs(
-        &mut self,
-        sql: &str,
-        params: Vec<rusqlite::types::Value>,
-        budget: &ReadBudget,
-    ) -> StoreResult<Vec<(u64, i64, u64)>> {
-        self.query_seqs_before(sql, params, deadline(budget)?)
-    }
     pub(super) fn query_seqs_before(
         &mut self,
         sql: &str,

@@ -124,7 +124,7 @@ impl Record {
         Ok(())
     }
     pub fn is_compaction(&self) -> bool {
-        self.kind == "compact_boundary"
+        matches!(self.kind.as_str(), "compact_boundary" | "compacted")
             || self.kind == "system" && self.subtype.as_deref() == Some("compact_boundary")
     }
     pub fn body(&self) -> Result<Body> {

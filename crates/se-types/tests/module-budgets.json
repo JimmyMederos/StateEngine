@@ -4,7 +4,7 @@
  "default_crate_lines": 40000,
  "default_directory_lines": 10000,
  "crates": {
-  "se-host": 62815,
+  "se-host": 62829,
   "se-adoption": 3471,
   "se-agent-observation": 1466,
   "se-proc": 3921,
@@ -46,7 +46,7 @@
   "se-types": 5686,
   "se-cli-spec": 2880,
   "se-atlas-host": 2548,
-  "se-harness": 19990,
+  "se-harness": 20010,
   "se-tool-capture": 1083,
   "se-remote-host": 7701,
   "se-state-files": 10635
@@ -54,7 +54,7 @@
  "directories": {
   "crates/se-host/src/runtime": 22204,
   "crates/se-core/src/ops": 23735,
-  "crates/se-host/src/process": 18251,
+  "crates/se-host/src/process": 18270,
   "crates/se-harness/src/harness": 12242,
   "crates/se-host/src/remote": 4210,
   "crates/se/src/route": 12033,

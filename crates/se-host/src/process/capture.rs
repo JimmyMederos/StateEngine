@@ -99,12 +99,11 @@ impl LaunchCoordinator {
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
         work.capture_failure = None;
+        self.report_codex_capture_overflow(work).await?;
         let result = self.capture_progress_inner(work, deadline, capture).await;
         if let Err(error) = &result {
             self.report_capture_failure(work, error).await?;
             work.capture_failure = Some(error.body.clone());
-        } else {
-            work.capture_failure = None;
         }
         result
     }
@@ -234,18 +233,14 @@ impl LaunchCoordinator {
             ));
         };
         if let Some(failure) = output.value.failure {
-            return Err(se_types::SeError {
-                body: failure,
-                cause: None,
-            });
+            return Err(failure.into());
         }
         match output.value.captured {
             Read::Present { value } => work.last_capture = Some(value),
             Read::Absent { .. } => {}
-            Read::Unreadable { reason, .. } => {
+            Read::Unreadable { reason, .. } | Read::Unknown { what: reason } => {
                 return Err(error("final transcript capture", reason));
             }
-            Read::Unknown { what } => return Err(error("final transcript capture", what)),
         }
         if work.meta.provider == se_store::Provider::Codex {
             self.acknowledge_codex_capture(work, deadline).await?;

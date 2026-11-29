@@ -2,6 +2,18 @@
 use crate::StoredEvent;
 use se_types::Read;
 pub const TRANSCRIPT_EVENT_PREFIX: &str = "se.notice.v1/";
+/// Stable identity for a notice at a byte offset in a pinned transcript.
+pub fn transcript_notice_identity(
+    category: &str,
+    offset: u64,
+    kind: &str,
+    incarnation: &[u8],
+) -> String {
+    format!(
+        "{TRANSCRIPT_EVENT_PREFIX}{category}/{offset}/{kind}/{}",
+        se_types::hex_lower(incarnation)
+    )
+}
 /// SQL for a notice row of `turn_data t`: the prefix as a binary range, so it
 /// agrees with `starts_with` and matches the `turn_data_agent_notice` index
 /// predicate term for term. Keep the two texts identical.
