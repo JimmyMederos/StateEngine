@@ -13,7 +13,7 @@ use se_proc::{
     PreparedLaunch, ProcessRecord, ProcessRuntime, ReservationParent,
 };
 use se_store::{EventBody, ProcessState, ProjectionRecord, Snapshot};
-use se_types::{Body, BootId, Detail, Result, SeError};
+use se_types::{BootId, Detail, Result, SeError};
 use sha2::{Digest, Sha256};
 
 pub(super) use super::owned::Work;
@@ -507,9 +507,7 @@ impl LaunchCoordinator {
             replay: self
                 .canonical_replay(&plan, &work.admission, deadline)
                 .await?,
-            initial_input: Body::new(plan.input.task.clone().unwrap_or_else(|| {
-                "Read your StateEngine context and continue your assigned work.".into()
-            }))?,
+            initial_input: se_mcp::prompt::initial_input(plan.input.task.as_deref())?,
             launch_credential: pin,
             mcp_bearer: bearer,
             key: plan.input.idempotency_key.clone(),

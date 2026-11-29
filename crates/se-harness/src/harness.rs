@@ -143,16 +143,14 @@ pub struct HarnessRequest {
 }
 /// Credential purpose the loopback HTTP route accepts, and only it.
 pub const MCP_BEARER_PURPOSE: &str = "http";
-/// What a launched agent is told when Atlas is enabled, so it reaches for the
-/// index before an edit instead of reading whole files to find callers.
-pub const ATLAS_GUIDANCE: &str = "Before editing a file or symbol, or reading a large file end to end, call stateengine_atlas_inspect with its path, path:line or name: one call returns its declarations, callers, dependents, possible covering tests, recent agent edits and linked project messages. Use stateengine_atlas_find to locate code, text and messages by query.";
-/// The first input of a launch that has no separate instruction channel.
-pub fn with_atlas_guidance(enabled: bool, input: &str) -> String {
-    if enabled {
-        format!("{ATLAS_GUIDANCE}\n\n{input}")
-    } else {
-        input.to_owned()
-    }
+/// Prepend the seat operating prompt to the first input of a launch for a
+/// harness that does not inject MCP `initialize` `instructions` (sent once at
+/// startup, not every turn).
+pub fn with_seat_prompt(atlas_enabled: bool, input: &str) -> String {
+    format!(
+        "{}\n\n{input}",
+        se_mcp::prompt::seat_operating_prompt(atlas_enabled)
+    )
 }
 /// The host's retained ends of one provider's streams. Only the platform that
 /// opened it can operate on it; the last reference owns the host ends.

@@ -107,6 +107,9 @@ impl McpBackend for HttpBackend<'_> {
         self.check_session(capability).await?;
         Ok(self.router.execution.atlas.is_available())
     }
+    fn initialize_atlas(&mut self) -> bool {
+        self.router.execution.atlas.is_available()
+    }
     async fn bound_principal(
         &mut self,
         capability: Arc<Secret>,

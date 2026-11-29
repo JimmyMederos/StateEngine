@@ -333,7 +333,7 @@ impl Harness for AcpHarness {
                 identity: request.identity.clone(),
                 initial: Mutex::new(Some((
                     request.key.as_str().into(),
-                    crate::harness::with_atlas_guidance(
+                    crate::harness::with_seat_prompt(
                         self.configuration.atlas.enabled,
                         request.initial_input.as_str(),
                     ),

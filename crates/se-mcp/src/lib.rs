@@ -10,6 +10,7 @@ mod arguments;
 mod atlas;
 pub mod client;
 pub mod presentation;
+pub mod prompt;
 mod resume;
 pub mod wire;
 pub use presentation::presented;
@@ -112,6 +113,14 @@ pub trait McpBackend {
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
         None
     }
+    /// Whether Atlas guidance should be included in the MCP `initialize`
+    /// `instructions` field. Must stay strictly host-less (local configuration
+    /// or in-process state only; never start or attach a host).
+    fn initialize_atlas(&mut self) -> bool {
+        self.configured_atlas()
+            .and_then(std::result::Result::ok)
+            .unwrap_or(false)
+    }
     /// Whether this transport is a dedicated external-seat bridge. It offers
     /// the same tools as a launched agent.
     fn is_external_seat(&self) -> bool {
@@ -169,7 +178,10 @@ pub async fn dispatch(
     match method {
         "initialize" => {
             return McpReply::Json(match backend.witness_initialization(capability).await {
-                Ok(()) => success(id, initialize(&params)),
+                Ok(()) => {
+                    let atlas = backend.initialize_atlas();
+                    success(id, initialize(&params, atlas))
+                }
                 Err(error) => rpc_error(
                     id,
                     SESSION_REQUIRED,
@@ -228,7 +240,7 @@ fn valid_id(id: &Value) -> bool {
     matches!(id, Value::String(_)) || id.as_i64().is_some() || id.as_u64().is_some()
 }
 
-fn initialize(params: &Value) -> Value {
+fn initialize(params: &Value, atlas_enabled: bool) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = PROTOCOLS
         .iter()
@@ -238,6 +250,7 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "stateengine", "version": env!("CARGO_PKG_VERSION")},
+        "instructions": crate::prompt::seat_operating_prompt(atlas_enabled),
     })
 }
 

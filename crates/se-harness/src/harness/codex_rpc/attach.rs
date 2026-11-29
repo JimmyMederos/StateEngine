@@ -188,7 +188,7 @@ impl CodexHarness {
             *binding.rollout.lock().map_err(|_| poisoned())? =
                 Some(NativePath::from_local(PathBuf::from(path))?);
         }
-        let text = crate::harness::with_atlas_guidance(
+        let text = crate::harness::with_seat_prompt(
             self.configuration.atlas.enabled,
             request.initial_input.as_str(),
         );
