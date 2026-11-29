@@ -9,16 +9,60 @@ use se_store::{
 };
 use se_types::Result;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OwnerInventoryMode {
+    /// Strict custody check: live-host pending launch custody refuses with
+    /// retryable `StateConflict("native launch custody")`.
+    Strict,
+    /// Read-only Owner inspection (`Effect::Read` with `HumanPolicy::Never`):
+    /// all published records are still verified and returned for ancestry
+    /// checks, and corrupt, unreadable, or dead-host-unpublished custody still
+    /// refuses; only an in-flight `Reservation` / `Scope` / `Root` owned by a
+    /// verified live host is tolerated without blocking read-only inspection.
+    ReadOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct DecodedOwnerInventory {
+    pub records: Vec<ProcessRecord>,
+    pub has_live_pending_custody: bool,
+}
+
+enum PendingOwnerDecision {
+    Continue,
+    SkipDeadReservation,
+    SkipLivePendingReadOnly,
+    EmitLivePendingRoot(Box<ProcessRecord>),
+}
+
 pub fn decode_owner_inventory(inventory: &OwnerGuardInventory) -> Result<Vec<ProcessRecord>> {
+    Ok(decode_owner_inventory_with_mode(inventory, OwnerInventoryMode::Strict)?.records)
+}
+
+pub fn decode_owner_inventory_with_mode(
+    inventory: &OwnerGuardInventory,
+    mode: OwnerInventoryMode,
+) -> Result<DecodedOwnerInventory> {
     let mut records = Vec::with_capacity(inventory.processes.len());
+    let mut has_live_pending_custody = false;
     for entry in &inventory.processes {
         let identity = &entry.identity;
         let checkpoint =
             se_proc::decode_checkpoint(identity.custody.format_version, &identity.custody.record)
                 .map_err(|error| unreadable(&error.to_string()))?;
         verify_checkpoint_header(&checkpoint, identity)?;
-        if check_pending_owner(&checkpoint, entry.state, identity)? {
-            continue;
+        match check_pending_owner(&checkpoint, entry.state, identity, mode)? {
+            PendingOwnerDecision::Continue => {}
+            PendingOwnerDecision::SkipDeadReservation => continue,
+            PendingOwnerDecision::SkipLivePendingReadOnly => {
+                has_live_pending_custody = true;
+                continue;
+            }
+            PendingOwnerDecision::EmitLivePendingRoot(record) => {
+                has_live_pending_custody = true;
+                records.push(*record);
+                continue;
+            }
         }
         #[cfg(windows)]
         if check_windows_prepared_job(&checkpoint, entry.state, identity)? {
@@ -39,7 +83,10 @@ pub fn decode_owner_inventory(inventory: &OwnerGuardInventory) -> Result<Vec<Pro
         // by that label or by PID-only discovery here.
         records.push(record.clone());
     }
-    Ok(records)
+    Ok(DecodedOwnerInventory {
+        records,
+        has_live_pending_custody,
+    })
 }
 fn verify_checkpoint_header(
     checkpoint: &se_proc::Checkpoint,
@@ -74,7 +121,8 @@ fn check_pending_owner(
     checkpoint: &se_proc::Checkpoint,
     state: ProcessState,
     identity: &se_store::ProcessIdentityRecord,
-) -> Result<bool> {
+    mode: OwnerInventoryMode,
+) -> Result<PendingOwnerDecision> {
     let pending_owner = match &checkpoint.checkpoint {
         CheckpointKind::Reservation(value) => Some(&value.owner),
         CheckpointKind::Scope(value) => Some(&value.reservation.owner),
@@ -82,7 +130,7 @@ fn check_pending_owner(
         _ => None,
     };
     let Some(owner) = pending_owner else {
-        return Ok(false);
+        return Ok(PendingOwnerDecision::Continue);
     };
     let observed = se_proc::read_process(owner.machine.clone(), owner.pid)
         .map_err(|error| unreadable(&format!("{error:?}")))?;
@@ -90,15 +138,10 @@ fn check_pending_owner(
         if value.identity == *owner
             && matches!(value.state, se_proc::NativeState::Running | se_proc::NativeState::Stopped))
     {
-        return Err(se_types::ErrorBody::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: "native launch custody".into(),
-                reason: "The original host is still alive and launch custody has not finished publication or retirement; owner admission remains withheld.".into(),
-                next_step: "Wait one second, then retry the same command with its original request key. If this persists, inspect the original host; do not delete custody records.".into(),
-            },
-        ))
-        .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
-        .into());
+        if mode == OwnerInventoryMode::ReadOnly {
+            return classify_live_pending_readonly(checkpoint, state, identity);
+        }
+        return Err(live_pending_conflict());
     }
     let owner_gone = match &observed {
         se_proc::ProcessRead::Absent { .. } | se_proc::ProcessRead::ExitedRecord { .. } => true,
@@ -117,11 +160,196 @@ fn check_pending_owner(
     // A different native birth or executable is not the original
     // owner. This grants no signal rights over that successor;
     // scope/root custody and unreadable observations still refuse.
-    Ok(owner_gone
+    if owner_gone
         && matches!(checkpoint.checkpoint, CheckpointKind::Reservation(_))
         && state == ProcessState::Reserved
         && matches!(identity.instance, RecordedIdentity::Absent { .. })
-        && matches!(identity.containment, ContainmentFact::NotLaunched))
+        && matches!(identity.containment, ContainmentFact::NotLaunched)
+    {
+        Ok(PendingOwnerDecision::SkipDeadReservation)
+    } else {
+        Ok(PendingOwnerDecision::Continue)
+    }
+}
+
+fn live_pending_conflict() -> se_types::SeError {
+    se_types::ErrorBody::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: "native launch custody".into(),
+            reason: "The original host is still alive and launch custody has not finished publication or retirement; owner admission remains withheld.".into(),
+            next_step: "Wait one second, then retry the same command with its original request key. If this persists, inspect the original host; do not delete custody records.".into(),
+        },
+    ))
+    .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
+    .into()
+}
+
+fn classify_live_pending_readonly(
+    checkpoint: &se_proc::Checkpoint,
+    state: ProcessState,
+    identity: &se_store::ProcessIdentityRecord,
+) -> Result<PendingOwnerDecision> {
+    match &checkpoint.checkpoint {
+        CheckpointKind::Reservation(_) => {
+            if state == ProcessState::Reserved
+                && matches!(identity.instance, RecordedIdentity::Absent { .. })
+                && matches!(identity.containment, ContainmentFact::NotLaunched)
+            {
+                Ok(PendingOwnerDecision::SkipLivePendingReadOnly)
+            } else {
+                Err(unreadable(
+                    "pending reservation custody differs from the protected process index",
+                ))
+            }
+        }
+        CheckpointKind::Scope(scope) => {
+            if state != ProcessState::Starting
+                || !matches!(identity.instance, RecordedIdentity::Absent { .. })
+                || !containment_matches_scope(&scope.scope, scope.guarantee, &identity.containment)
+            {
+                return Err(unreadable(
+                    "pending scope custody differs from the protected process index",
+                ));
+            }
+            // Windows spawns runnable children atomically inside the Job object
+            // without a separate CheckpointKind::Root; never skip a live Job scope.
+            if matches!(scope.scope, se_proc::ScopeIdentity::WindowsJob { .. }) {
+                return Err(live_pending_conflict());
+            }
+            Ok(PendingOwnerDecision::SkipLivePendingReadOnly)
+        }
+        CheckpointKind::Root(root) => {
+            if state != ProcessState::Starting
+                || !containment_matches_scope(
+                    &root.scope.scope,
+                    root.scope.guarantee,
+                    &identity.containment,
+                )
+            {
+                return Err(unreadable(
+                    "pending root custody differs from the protected process index",
+                ));
+            }
+            let record = pending_root_record(checkpoint, root, identity)?;
+            Ok(PendingOwnerDecision::EmitLivePendingRoot(Box::new(record)))
+        }
+        _ => Ok(PendingOwnerDecision::Continue),
+    }
+}
+
+fn containment_matches_scope(
+    scope: &se_proc::ScopeIdentity,
+    guarantee: se_proc::ContainmentGuarantee,
+    containment: &ContainmentFact,
+) -> bool {
+    match (guarantee, containment) {
+        (
+            se_proc::ContainmentGuarantee::KernelScope { .. },
+            ContainmentFact::Contained { kind, .. },
+        ) => matches!(
+            (scope, kind),
+            (
+                se_proc::ScopeIdentity::WindowsJob { .. },
+                se_store::ContainmentKind::Job
+            ) | (
+                se_proc::ScopeIdentity::LinuxCgroup { .. },
+                se_store::ContainmentKind::Cgroup
+            )
+        ),
+        (
+            se_proc::ContainmentGuarantee::TrackedTree { .. },
+            ContainmentFact::Uncontained {
+                cause: se_store::ContainmentCause::NoDelegation,
+                ..
+            },
+        ) => true,
+        (
+            se_proc::ContainmentGuarantee::Uncontained { reason },
+            ContainmentFact::Uncontained { cause, .. },
+        ) => matches!(
+            (reason, cause),
+            (
+                se_proc::UncontainedReason::NoUserManager,
+                se_store::ContainmentCause::NoUserManager
+            ) | (
+                se_proc::UncontainedReason::NoDelegation,
+                se_store::ContainmentCause::NoDelegation
+            ) | (
+                se_proc::UncontainedReason::CgroupV2Absent,
+                se_store::ContainmentCause::CgroupV2Absent
+            ) | (
+                se_proc::UncontainedReason::CgroupUnreadable,
+                se_store::ContainmentCause::CgroupUnreadable
+            ) | (
+                se_proc::UncontainedReason::ScopeCreateFailed,
+                se_store::ContainmentCause::ScopeCreateFailed
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn pending_root_record(
+    checkpoint: &se_proc::Checkpoint,
+    root: &se_proc::RootCheckpoint,
+    identity: &se_store::ProcessIdentityRecord,
+) -> Result<ProcessRecord> {
+    let RecordedIdentity::Present(instance) = &identity.instance else {
+        return Err(unreadable(
+            "pending root custody has no readable recorded root identity",
+        ));
+    };
+    let (scope, entry) = match &root.scope.scope {
+        se_proc::ScopeIdentity::WindowsJob { .. } => (
+            root.scope.scope.clone(),
+            se_proc::EntryMethod::WindowsJobList,
+        ),
+        se_proc::ScopeIdentity::LinuxCgroup { .. } => {
+            (root.scope.scope.clone(), se_proc::EntryMethod::LinuxClone3)
+        }
+        se_proc::ScopeIdentity::LinuxTracked { .. } => (
+            root.scope.scope.clone(),
+            se_proc::EntryMethod::LinuxProcessGroup,
+        ),
+        se_proc::ScopeIdentity::LinuxPrepared { .. } => (
+            se_proc::ScopeIdentity::LinuxTracked {
+                process_group: root.pre_exec.pid,
+                root: root.pre_exec.clone(),
+            },
+            se_proc::EntryMethod::LinuxProcessGroup,
+        ),
+        se_proc::ScopeIdentity::MacOsTracked { .. } => (
+            root.scope.scope.clone(),
+            se_proc::EntryMethod::TerminalAttach,
+        ),
+        se_proc::ScopeIdentity::MacOsPrepared { .. } => (
+            se_proc::ScopeIdentity::MacOsTracked {
+                process_group: root.pre_exec.pid,
+                root: root.pre_exec.clone(),
+            },
+            se_proc::EntryMethod::TerminalAttach,
+        ),
+    };
+    let record = ProcessRecord {
+        format_version: checkpoint.format_version,
+        lifecycle: checkpoint.lifecycle.clone(),
+        host: root.scope.reservation.host,
+        owner: root.scope.reservation.owner.clone(),
+        generation: root.scope.reservation.generation,
+        root: root.pre_exec.clone(),
+        macos_boot_session: root.macos_boot_session.clone(),
+        scope,
+        tracked_obligations: None,
+        guarantee: root.scope.guarantee,
+        entry,
+        state: LifecycleState::Starting,
+        ownership_release: None,
+        exit_status: None,
+        observed_at_unix_ns: root.scope.reservation.created_at_unix_ns,
+        argv_sha256: *instance.fields().argv_sha256.as_bytes(),
+    };
+    verify_recorded_root(&record, identity)?;
+    Ok(record)
 }
 #[cfg(windows)]
 fn check_windows_prepared_job(
@@ -242,4 +470,141 @@ fn state_matches(native: LifecycleState, stored: ProcessState) -> bool {
 }
 fn unreadable(reason: &str) -> se_types::SeError {
     se_core::scope::unreadable("protected native custody inventory", reason)
+}
+
+#[cfg(feature = "runtime")]
+pub(crate) fn verify_owner_peer(
+    inventory: &OwnerGuardInventory,
+    expected_owner: &se_types::HumanId,
+    peer: &crate::PeerProof,
+    mode: OwnerInventoryMode,
+) -> Result<bool> {
+    if inventory.owners.as_slice() != [expected_owner.clone()] {
+        return Err(se_types::SeError::invalid(
+            "host owner",
+            "the same current protected store owner",
+        ));
+    }
+    let decoded = decode_owner_inventory_with_mode(inventory, mode)?;
+    let native = peer.native();
+    let start = crate::host_process::proc_start(native.started());
+    let observed = se_proc::observe_owner(
+        se_proc::OwnerTarget::Process {
+            pid: se_proc::ProcessId(native.pid()),
+            start: &start,
+        },
+        &decoded.records,
+    )
+    .map_err(|e| se_core::scope::unreadable("native IPC peer ancestry", &e.to_string()))?;
+    let owner = match observed.owner() {
+        se_proc::NativeOwner::Unix {
+            real_uid,
+            effective_uid,
+        } if real_uid == effective_uid => effective_uid.to_string(),
+        se_proc::NativeOwner::Windows { sid } => sid.clone(),
+        _ => {
+            return Err(se_types::SeError::invalid(
+                "native peer owner",
+                "matching real and effective OS users",
+            ));
+        }
+    };
+    let expected = match native.principal() {
+        se_proc::native_ipc::IpcPrincipal::Unix { uid } => uid.to_string(),
+        se_proc::native_ipc::IpcPrincipal::Windows { sid } => sid.clone(),
+    };
+    if owner != expected {
+        return Err(se_types::SeError::new(se_types::Detail::OsUserMismatch(
+            se_types::details::OsUserMismatch {
+                expected,
+                actual: owner,
+            },
+        )));
+    }
+    if !observed.agent_trees().is_empty() {
+        return Err(se_types::SeError::new(se_types::Detail::OwnerRequired(
+            se_types::details::OwnerRequired {
+                op: "IPC owner".into(),
+            },
+        )));
+    }
+    Ok(decoded.has_live_pending_custody)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn live_windows_job_scope_never_skips_in_readonly_mode() -> Result<()> {
+        let lifecycle = se_proc::LifecycleId::from_parts(1_700_000_000_001, [9; 10])
+            .map_err(|e| unreadable(&e.to_string()))?;
+        let agent = se_types::AgentId::from_parts(1_700_000_000_002, [8; 10])?;
+        let host = se_proc::HostInstanceId([7; 16]);
+        let owner = se_proc::ProcessIdentity {
+            machine: se_types::MachineId::new("machine-win")?,
+            pid: se_proc::ProcessId(4242),
+            boot: se_proc::BootIdentity::WindowsAbsoluteCreationClock,
+            start: se_proc::StartIdentity::Windows {
+                creation_filetime: 1,
+            },
+            image: std::path::PathBuf::from(r"C:\Program Files\se\se.exe"),
+        };
+        let reservation = se_proc::LaunchReservation {
+            format_version: 1,
+            lifecycle: lifecycle.clone(),
+            host,
+            owner,
+            generation: se_proc::GenerationId::new(1).map_err(|e| unreadable(&e.to_string()))?,
+            scope_nonce: [5; 16],
+            parent: se_proc::ReservationParent::Windows,
+            created_at_unix_ns: 1,
+        };
+        let checkpoint = se_proc::Checkpoint {
+            format_version: 1,
+            lifecycle: lifecycle.clone(),
+            principal: CheckpointPrincipal::Agent(agent.clone()),
+            session: None,
+            root_identity: RootPublication::Unpublished,
+            checkpoint: CheckpointKind::Scope(se_proc::ScopeCheckpoint {
+                reservation,
+                parent: se_proc::ReservationParent::Windows,
+                scope: se_proc::ScopeIdentity::WindowsJob {
+                    host,
+                    name: r"Local\se-job-test".into(),
+                    persistent: false,
+                },
+                guarantee: se_proc::ContainmentGuarantee::KernelScope {
+                    explicit_breakaway: false,
+                },
+            }),
+        };
+        let identity = se_store::ProcessIdentityRecord {
+            record: lifecycle,
+            principal: Actor::Agent(agent),
+            session: None,
+            root_identity: RootIdentityState::Unpublished,
+            instance: RecordedIdentity::Absent {
+                reason: "not published yet".into(),
+            },
+            custody: se_store::NativeCustody {
+                format_version: 1,
+                record: Vec::new(),
+            },
+            containment: ContainmentFact::Contained {
+                kind: se_store::ContainmentKind::Job,
+                observed_at_us: 1,
+            },
+        };
+        let err = classify_live_pending_readonly(&checkpoint, ProcessState::Starting, &identity)
+            .err()
+            .ok_or_else(|| unreadable("live WindowsJob scope unexpectedly skipped"))?;
+        assert_eq!(err.body.code(), se_types::Code::StateConflict);
+        assert_eq!(
+            err.body.retry(),
+            &se_types::Retry::After(Duration::from_secs(1))
+        );
+        Ok(())
+    }
 }

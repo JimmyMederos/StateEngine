@@ -84,7 +84,12 @@ fn prepare(
     else {
         return Err(setup::required(cx));
     };
-    let mut caller = admit::observe(cx, &mut phase, &files)?;
+    let mut caller = admit::observe_with_mode(
+        cx,
+        &mut phase,
+        &files,
+        se_host::OwnerInventoryMode::ReadOnly,
+    )?;
     if !matches!(caller.admission.actor, Actor::Human(_)) {
         phase.close().map_err(|e| store_error(&e))?;
         return Err(SeError::new(se_types::Detail::OwnerRequired(

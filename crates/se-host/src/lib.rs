@@ -26,7 +26,10 @@ pub use se_agent_observation::{
 pub(crate) use se_harness::harness;
 pub mod harness_setup;
 mod owner_inventory;
-pub use owner_inventory::decode_owner_inventory;
+pub use owner_inventory::{
+    DecodedOwnerInventory, OwnerInventoryMode, decode_owner_inventory,
+    decode_owner_inventory_with_mode,
+};
 #[cfg(feature = "runtime")]
 mod launch_proofs;
 #[cfg(feature = "runtime")]

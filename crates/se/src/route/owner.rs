@@ -36,8 +36,14 @@ pub struct FileOwner {
 /// reservation remains in the store for startup reconciliation, without an
 /// identified root to contribute to caller ancestry.
 pub fn from_inventory(inventory: &OwnerGuardInventory) -> Result<FileOwner> {
-    let records = se_host::decode_owner_inventory(inventory)?;
-    observe(&records)
+    Ok(from_inventory_with_mode(inventory, se_host::OwnerInventoryMode::Strict)?.0)
+}
+pub fn from_inventory_with_mode(
+    inventory: &OwnerGuardInventory,
+    mode: se_host::OwnerInventoryMode,
+) -> Result<(FileOwner, bool)> {
+    let decoded = se_host::decode_owner_inventory_with_mode(inventory, mode)?;
+    Ok((observe(&decoded.records)?, decoded.has_live_pending_custody))
 }
 impl FileOwner {
     /// Exact result of the complete-inventory native self-check, consumed by

@@ -151,3 +151,56 @@ fn console_diagnostics_preserve_owner_policy() -> Check {
     assert_eq!(error.code(), Code::OsUserMismatch);
     Ok(())
 }
+
+#[test]
+fn allows_live_pending_custody_only_for_readonly_non_presence_ops() -> Check {
+    use se_core::admission::allows_live_pending_custody;
+    use se_core::registry::{Effect, HumanPolicy};
+
+    let mut seen_readonly = 0usize;
+    let mut seen_strict = 0usize;
+    for row in se_core::ops::CATALOGUE {
+        let allowed = allows_live_pending_custody(row);
+        assert_eq!(
+            allowed,
+            row.effect == Effect::Read && row.human_only == HumanPolicy::Never,
+            "unexpected pending-custody policy for {}",
+            row.name
+        );
+        if matches!(
+            row.name,
+            "agent.show"
+                | "agent.list"
+                | "project.status"
+                | "message.list"
+                | "history.list"
+                | "doctor.inspect"
+                | "config.get"
+        ) {
+            assert!(allowed, "{} must allow read-only inspection", row.name);
+            seen_readonly += 1;
+        }
+        if matches!(
+            row.name,
+            "message.send"
+                | "message.read"
+                | "agent.create"
+                | "agent.launch"
+                | "agent.stop"
+                | "config.set"
+                | "doctor.repair"
+                | "store.forget"
+                | "store.restore"
+                | "project.remove"
+                | "installation.uninstall"
+                | "runtime.up"
+                | "runtime.down"
+        ) {
+            assert!(!allowed, "{} must stay strict", row.name);
+            seen_strict += 1;
+        }
+    }
+    assert_eq!(seen_readonly, 7);
+    assert_eq!(seen_strict, 13);
+    Ok(())
+}

@@ -102,7 +102,7 @@ impl AdmissionContext {
                     "the same current protected machine credential",
                 ));
             }
-            self.owner_peer(&mut phase, peer)?;
+            self.owner_peer(&mut phase, peer, OwnerInventoryMode::Strict)?;
             Ok(())
         })();
         super::super::executor::close_read(result, phase.close())

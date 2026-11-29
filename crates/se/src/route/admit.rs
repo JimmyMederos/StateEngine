@@ -88,6 +88,14 @@ pub struct Caller {
     pub owner: Option<owner::FileOwner>,
 }
 pub fn observe(cx: &Bootstrap, phase: &mut ReadPhase, files: &Files) -> Result<Caller> {
+    observe_with_mode(cx, phase, files, se_host::OwnerInventoryMode::Strict)
+}
+pub fn observe_with_mode(
+    cx: &Bootstrap,
+    phase: &mut ReadPhase,
+    files: &Files,
+    mode: se_host::OwnerInventoryMode,
+) -> Result<Caller> {
     if let Some(secret) = &cx.session {
         let record = scope::require_present(
             phase
@@ -136,13 +144,19 @@ pub fn observe(cx: &Bootstrap, phase: &mut ReadPhase, files: &Files) -> Result<C
             "expected exactly one protected owner registration; empty or ambiguous identity cannot grant authority",
         ));
     };
-    let observed = owner::from_inventory(&inventory)?;
+    let (observed, has_live_pending) = owner::from_inventory_with_mode(&inventory, mode)?;
     observed.authorize("CLI owner admission", observed.os_owner(), false, false)?;
-    let terminal = match observed.authorize("human presence", observed.os_owner(), false, true) {
-        Ok(()) => HumanTerminal::OutsideAgentTree,
-        Err(error) => HumanTerminal::Refused {
-            reason: error.to_string(),
-        },
+    let terminal = if has_live_pending {
+        HumanTerminal::Refused {
+            reason: "native launch custody is pending publication; human-terminal operations remain withheld".into(),
+        }
+    } else {
+        match observed.authorize("human presence", observed.os_owner(), false, true) {
+            Ok(()) => HumanTerminal::OutsideAgentTree,
+            Err(error) => HumanTerminal::Refused {
+                reason: error.to_string(),
+            },
+        }
     };
     Ok(Caller {
         admission: Admission {

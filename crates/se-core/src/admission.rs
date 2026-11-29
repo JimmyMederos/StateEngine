@@ -27,6 +27,13 @@ pub fn authorize_external_seat(meta: &OpMeta, admission: &Admission) -> Result<(
     Ok(())
 }
 
+/// Operations that are strictly read-only inspection with no human-terminal
+/// presence requirement may tolerate an in-flight live-host launch-custody
+/// checkpoint while still verifying all published agent trees.
+pub fn allows_live_pending_custody(meta: &OpMeta) -> bool {
+    meta.effect == Effect::Read && meta.human_only == crate::registry::HumanPolicy::Never
+}
+
 /// Check principal, session and scope binding. Kernel::plan separately applies
 /// the operation's presence policy to the verified HumanTerminal observation.
 pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {

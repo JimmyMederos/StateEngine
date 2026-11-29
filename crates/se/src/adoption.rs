@@ -323,7 +323,7 @@ mod tests {
     /// must fail here instead of silently resurfacing the refusal.
     #[test]
     fn classifier_matches_the_admission_producer_literal() {
-        let producer = include_str!("../../se-host/src/runtime/admission.rs");
+        let producer = include_str!("../../se-host/src/owner_inventory.rs");
         assert_eq!(producer.matches("\"IPC owner\"").count(), 1);
         assert!(producer.contains("op: \"IPC owner\".into()"));
         assert!(managed_ancestry_refusal(&owner("IPC owner")));
