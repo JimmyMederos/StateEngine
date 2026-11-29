@@ -2,7 +2,7 @@ use crate::{error::*, identity, *};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, functions::FunctionFlags};
 use std::{path::Path, time::Duration};
 pub const APP: u32 = 0x53454e47;
-pub const SCHEMA: u32 = 18;
+pub const SCHEMA: u32 = 19;
 /// Oldest schema still served: 002 only adds indexes, so the same SQL reads
 /// schema 1 correctly while its host migrates it.
 pub const MIN_SCHEMA: u32 = 1;

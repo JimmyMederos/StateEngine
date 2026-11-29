@@ -11,8 +11,16 @@ impl SqliteSnapshot {
         let p = self.project_bytes()?;
         let a = self.agent_bytes(&agent)?;
         let (head, _) = self.window(&budget, &format!("transcript-events:{agent}"), false)?;
-        let mut filter = String::from(
-            "t.project_id=? AND t.agent_id=? AND t.event_seq<=? AND t.role='system' AND t.vendor_ref LIKE 'se.notice.v1/%'",
+        // Schema 19 indexes notice rows alone; an older store being migrated
+        // by its host still answers through the agent index.
+        let index = if self.info.schema_version >= 19 {
+            "turn_data_agent_notice"
+        } else {
+            "turn_data_agent_seq"
+        };
+        let mut filter = format!(
+            "t.project_id=? AND t.agent_id=? AND t.event_seq<=? AND {}",
+            crate::NOTICE_ROW_SQL
         );
         let mut params = vec![
             rusqlite::types::Value::Blob(p),
@@ -30,7 +38,7 @@ impl SqliteSnapshot {
             budget.page.limit.get(),
         )));
         let select = format!(
-            "SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY turn_data_agent_seq WHERE {filter} ORDER BY t.event_seq DESC LIMIT ?"
+            "SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY {index} WHERE {filter} ORDER BY t.event_seq DESC LIMIT ?"
         );
         let rows = self.query_seqs_before(&select, limited, until)?;
         let mut bytes = 0;
@@ -60,14 +68,19 @@ impl SqliteSnapshot {
             Ok(b)
         };
         let count = self.query_seqs(
-            &format!(
-                "SELECT 1,count(*),1 FROM turn_data t INDEXED BY turn_data_agent_seq WHERE {filter}"
-            ),
+            &format!("SELECT 1,count(*),1 FROM turn_data t INDEXED BY {index} WHERE {filter}"),
             params.clone(),
             &left("metadata count")?,
         )?;
         let count = count.first().map_or(0, |r| r.1 as u64);
-        let latest=self.query_seqs(&format!("SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY turn_data_agent_seq WHERE {filter} AND t.vendor_ref LIKE 'se.notice.v1/compact/%' ORDER BY t.event_seq DESC LIMIT 1"),params,&left("latest compaction")?)?;
+        let latest = self.query_seqs(
+            &format!(
+                "SELECT 1,t.event_seq,t.event_seq FROM turn_data t INDEXED BY {index} WHERE {filter} AND {} ORDER BY t.event_seq DESC LIMIT 1",
+                crate::COMPACTION_NOTICE_SQL
+            ),
+            params,
+            &left("latest compaction")?,
+        )?;
         let last_compaction = match latest.first() {
             Some((_, seq, _)) => Read::Present {
                 value: self.record(*seq)?,

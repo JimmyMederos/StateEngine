@@ -43,7 +43,10 @@ impl SqliteSnapshot {
             ]
         };
         let rows = self.query_seqs_before(
-            "SELECT e.entity_revision,t.event_seq,t.event_seq FROM turn_data t INDEXED BY turn_data_agent_seq JOIN events e ON e.seq=t.event_seq WHERE NOT (t.role='system' AND t.vendor_ref LIKE 'se.notice.v1/%') AND t.project_id=? AND t.agent_id=? AND t.event_seq>? AND t.event_seq<=? ORDER BY t.event_seq DESC LIMIT ?",
+            &format!(
+                "SELECT e.entity_revision,t.event_seq,t.event_seq FROM turn_data t INDEXED BY turn_data_agent_seq JOIN events e ON e.seq=t.event_seq WHERE NOT ({}) AND t.project_id=? AND t.agent_id=? AND t.event_seq>? AND t.event_seq<=? ORDER BY t.event_seq DESC LIMIT ?",
+                crate::NOTICE_ROW_SQL
+            ),
             params(i64::from(budget.page.limit.get())),
             deadline,
         )?;
@@ -104,10 +107,32 @@ impl SqliteSnapshot {
         oldest: u64,
         deadline: Instant,
     ) -> StoreResult<u64> {
-        let counts = self.query_seqs_before(
-            "SELECT 1,count(*),1 FROM turn_data INDEXED BY turn_data_agent_seq WHERE NOT (role='system' AND vendor_ref LIKE 'se.notice.v1/%') AND project_id=? AND agent_id=? AND event_seq>? AND event_seq<?",
-            vec![rusqlite::types::Value::Blob(p), rusqlite::types::Value::Blob(a),
-                rusqlite::types::Value::Integer(floor as i64), rusqlite::types::Value::Integer(oldest as i64)], deadline)?;
+        let range = "t.project_id=? AND t.agent_id=? AND t.event_seq>? AND t.event_seq<?";
+        let notice = crate::NOTICE_ROW_SQL;
+        // Schema 19 counts both sides from indexes alone: every turn, less
+        // the notice rows. Older stores read each row in the range.
+        let bounds = vec![
+            rusqlite::types::Value::Blob(p),
+            rusqlite::types::Value::Blob(a),
+            rusqlite::types::Value::Integer(floor as i64),
+            rusqlite::types::Value::Integer(oldest as i64),
+        ];
+        let (sql, params) = if self.info.schema_version >= 19 {
+            (
+                format!(
+                    "SELECT 1,(SELECT count(*) FROM turn_data t INDEXED BY turn_data_agent_seq WHERE {range})-(SELECT count(*) FROM turn_data t INDEXED BY turn_data_agent_notice WHERE {range} AND {notice}),1"
+                ),
+                [bounds.clone(), bounds].concat(),
+            )
+        } else {
+            (
+                format!(
+                    "SELECT 1,count(*),1 FROM turn_data t INDEXED BY turn_data_agent_seq WHERE NOT ({notice}) AND {range}"
+                ),
+                bounds,
+            )
+        };
+        let counts = self.query_seqs_before(&sql, params, deadline)?;
         u64::try_from(
             counts
                 .first()

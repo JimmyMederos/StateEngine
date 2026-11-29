@@ -2,6 +2,14 @@
 use crate::StoredEvent;
 use se_types::Read;
 pub const TRANSCRIPT_EVENT_PREFIX: &str = "se.notice.v1/";
+/// SQL for a notice row of `turn_data t`: the prefix as a binary range, so it
+/// agrees with `starts_with` and matches the `turn_data_agent_notice` index
+/// predicate term for term. Keep the two texts identical.
+pub(crate) const NOTICE_ROW_SQL: &str =
+    "t.role='system' AND t.vendor_ref>='se.notice.v1/' AND t.vendor_ref<'se.notice.v10'";
+/// The compaction notices among [`NOTICE_ROW_SQL`] rows.
+pub(crate) const COMPACTION_NOTICE_SQL: &str =
+    "t.vendor_ref>='se.notice.v1/compact/' AND t.vendor_ref<'se.notice.v1/compact0'";
 pub struct TranscriptRecords {
     pub events: Vec<StoredEvent>,
     pub last_compaction: Read<StoredEvent>,
