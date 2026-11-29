@@ -26,8 +26,10 @@ mod adoption;
 mod codex;
 pub(crate) mod external;
 mod http;
+pub(crate) use http::Inbox;
 #[cfg(feature = "remote")]
 mod remote;
+mod selection;
 
 /// Whether a still-prepared credential may be used: only for read-only tool
 /// discovery during its launch, never for an operation.
@@ -364,18 +366,12 @@ impl AdmissionContext {
                 grant,
                 metadata.presence.as_ref(),
             )?;
-            if let Some(project) = selections.as_ref().and_then(|value| value.project.as_ref()) {
-                match (&admission.actor, &admission.scope) {
-                    (Actor::Agent(_), Scope::Project(bound)) if bound != project => {
-                        return Err(SeError::invalid(
-                            "CLI project selection",
-                            "the authenticated session's exact project",
-                        ));
-                    }
-                    (Actor::Human(_), _) => admission.scope = Scope::Project(project.clone()),
-                    _ => (),
-                }
-            }
+            self.apply_selections(
+                &mut admission,
+                &operation,
+                selections.as_ref(),
+                (peer, metadata.presence.as_ref()),
+            )?;
             // Principal/scope admission precedes execution; Kernel::plan applies
             // presence policy to this verified terminal fact before any effects.
             let is_external_seat = matches!(

@@ -330,6 +330,15 @@ join a project's mail, status, history and Atlas tools over stdio MCP.
 6. Report turns so waits never wake a busy agent:
    se msg activity busy --as NAME    (when a turn starts)
    se msg activity idle --as NAME    (when it ends)
+7. Act as the seat from an agent or terminal that is already running, with no
+   MCP configuration change or restart (Owner only, outside StateEngine-managed
+   agent trees):
+   se whoami --as NAME
+   se msg list|read|ack|dismiss|send ... --as NAME
+   se working-state [set] ... --as NAME
+   se atlas inspect|find|changes ... --as NAME
+   Mail sent this way comes from NAME. Without a connected bridge the seat acts
+   with no session; session publish-turn needs the bridge connected.
 "#,
     },
 ];

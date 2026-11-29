@@ -132,6 +132,7 @@ fn render_human(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
         | HumanKind::Status => render_project(kind, value, out),
         HumanKind::Assignment => render_assignment(kind, value, out),
         HumanKind::PublishTurn => render_publish_turn(value, out),
+        HumanKind::Principal => render_principal(value, out),
         HumanKind::Captain => render_captain(kind, value, out),
         HumanKind::ConfigReceipt
         | HumanKind::ConfigValue
@@ -252,6 +253,29 @@ fn render_assignment(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -
             read::assignments(&value.value, out)
         }
         _ => Err(renderer_disagreement()),
+    }
+}
+fn render_principal(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
+    let AnyOutput::IdentityWhoami(value) = value else {
+        return Err(renderer_disagreement());
+    };
+    let value = &value.value;
+    writeln!(
+        out,
+        "Agent {} ({}) in project {} ({})",
+        value.agent.name, value.agent.id, value.project.name, value.project.id
+    )?;
+    match &value.session {
+        Some(session) => writeln!(
+            out,
+            "Session {} ({}), generation {}",
+            session.id, value.binding.state, session.generation
+        ),
+        None => writeln!(
+            out,
+            "No session: the Owner is acting as this external seat ({})",
+            value.binding.auth
+        ),
     }
 }
 fn render_publish_turn(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {

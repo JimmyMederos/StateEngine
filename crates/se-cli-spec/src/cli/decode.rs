@@ -115,6 +115,7 @@ fn decode_leaf(
 }
 fn decode_session(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
     let op = match name {
+        "identity.whoami" => AnyOp::IdentityWhoami(Default::default()),
         "continuity.resume" => AnyOp::Resume(Resume {
             source_failure: None,
             limit: required(m, "limit")?

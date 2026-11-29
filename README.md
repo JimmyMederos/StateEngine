@@ -197,6 +197,15 @@ se external approve CLAIM_ID           # one-shot Owner approval over native IPC
 se msg wait --as editor                # zero-polling blocking mail wait
 ```
 
+Already running an agent or terminal outside StateEngine-managed agent trees? Act as the
+seat straight away, with no MCP configuration change or restart:
+
+```sh
+se msg list --as editor                # the seat's inbox
+se msg send lead "done" --as editor    # sent from editor; replies go to its inbox
+se working-state --as editor
+```
+
 </details>
 
 ---

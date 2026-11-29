@@ -101,13 +101,15 @@ pub(crate) async fn execute(
             principal,
             after,
             timeout_ms,
-        } => {
-            let output = wait::wait_mail(router, principal, after, timeout_ms, shutdown).await?;
-            Ok(DispatchOutput::plain(encode(
-                "se.external-mail-wait/v1",
-                &output,
-            )?))
-        }
+        } => mail_waited(wait::wait_mail(router, principal, after, timeout_ms, shutdown).await?),
+        ExternalCall::SeatMailWait {
+            project,
+            agent,
+            after,
+            timeout_ms,
+        } => mail_waited(
+            wait::wait_seat_mail(router, (project, agent), after, timeout_ms, shutdown).await?,
+        ),
         ExternalCall::SessionActivity { lease, state } => {
             let now_us = crate::runtime::start::now_unix_micros()?;
             let previous = router
@@ -386,4 +388,11 @@ fn encode<T: serde::Serialize>(schema: &str, value: &T) -> Result<OperationOutpu
             .map_err(|e| se_core::scope::unreadable("external seat output", &e.to_string()))?,
         window: None,
     })
+}
+
+fn mail_waited(output: ExternalMailWaitOutput) -> Result<DispatchOutput> {
+    Ok(DispatchOutput::plain(encode(
+        "se.external-mail-wait/v1",
+        &output,
+    )?))
 }

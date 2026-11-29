@@ -51,6 +51,16 @@ pub trait MailSnapshot: Snapshot {
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>>;
 
+    /// The same pending mail, limited to mail sent after `after`. A wait lists
+    /// it when the recipient's backlog is larger than one page, so mail newer
+    /// than its cursor is never hidden behind older unread mail.
+    fn mail_pending_after(
+        &mut self,
+        recipient: AgentId,
+        after: &StorePosition,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<MessageRecord>>;
+
     /// Unread recipient mail without requiring the maintained count projection.
     fn mail_unread(
         &mut self,

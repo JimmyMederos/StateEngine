@@ -103,7 +103,7 @@ Common CLI rendering flags are `--json`, `-q`, `--no-color`, `-h/--help` and `-V
 | `meta.help` | `help [PATH]`; `PATH --help` | none — MCP descriptions come from its catalogue | either | read | registered command path | `Help`: generated usage and argument descriptions | J1–J5 |
 | `meta.guide` | `guide [TOPIC]` | `stateengine_help` | either | read | optional exact topic name; no topic returns only the short index | `Guide`: topic names, titles and summaries, or one selected topic body; installed content without private state | support J1–J5 |
 | `meta.schema` | `schema [OP]` | none — MCP tools/list already exposes generated schemas | either | read | optional registered operation name | `SchemaCatalogue`: operation metadata plus input/output schemas and API version | support J1–J5 |
-| `identity.whoami` | none — terminal actor is already known; session introspection is an agent tool | `stateengine_whoami` | session | read | none | `Principal`: verified project/agent/session, authority scope and binding state; no credential | J2–J4 |
+| `identity.whoami` | `whoami --as SEAT` (the Owner acting as an external seat; without `--as` it needs a launched session) | `stateengine_whoami` | session | read | none | `Principal`: verified project/agent/session, authority scope and binding state; no credential | J2–J4 |
 | `project.init` | `init [--repo DIR --name NAME --agent NAME --provider PROVIDER --model MODEL]` | none — managed registration is owner setup | owner | write | existing repository root, display names and initial provider/model; safe permission profile | `InitResult`: registered/already-present facts, stable project/agent identities and the scoped first-launch command | J2 |
 | `project.remove` | `remove [--project P \| --all] [--keep-integrations]` | none — owner-only removal, never an agent tool | owner | custody | explicit resolved project or all, keep-integrations choice | `RemoveResult`: exact stop/revocation/removal witnesses, preserved work/history, changed integration conflicts and remaining obligations | J5 |
 | `project.status` | `status [--all]`; bare root | `stateengine_status` | either | read | owner project/all selection; bound session has no selector | `Status`: setup, agent/provider/session/runtime/capture facts, pending/unknown states and next step | J1–J5 |
@@ -318,7 +318,7 @@ Registered: 68 operations (61 core, 7 Atlas), 32 MCP tools (30 core, 2 Atlas). P
 | `meta.help` | help | none | either | read |
 | `meta.guide` | guide | `stateengine_help` | either | read |
 | `meta.schema` | schema | none | either | read |
-| `identity.whoami` | none — terminal actor is already known; session introspection is an agent tool | `stateengine_whoami` | session | read |
+| `identity.whoami` | whoami | `stateengine_whoami` | session | read |
 | `store.import_node` | import | none | owner | custody |
 | `project.init` | init | none | owner | write |
 | `captain.set` | captain set | none | owner | write |

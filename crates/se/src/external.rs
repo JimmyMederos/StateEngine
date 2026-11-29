@@ -115,7 +115,6 @@ fn transport_command() -> Command {
                 .subcommand(
                     Command::new("wait")
                         .about("Block on the host's recipient-scoped mail registry until mail arrives or the seat closes")
-                        .arg(Arg::new("as").long("as").help("External seat agent name or ID to wait on"))
                         .arg(Arg::new("after").long("after").help("Cursor from a previous `messages` result"))
                         .arg(
                             Arg::new("timeout")
@@ -127,7 +126,6 @@ fn transport_command() -> Command {
                 .subcommand(
                     Command::new("activity")
                         .about("Report an external seat's turn state so `se msg wait` holds mail while it is busy")
-                        .arg(Arg::new("as").long("as").help("External seat agent name or ID"))
                         .arg(
                             Arg::new("state")
                                 .required(true)
@@ -202,7 +200,18 @@ fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
     let project_arg = ext.get_one::<String>("project").cloned();
     let json = ext.get_flag("json");
     let quiet = ext.get_flag("quiet");
+    let act_as = ext
+        .subcommand()
+        .map_or(ext, |(_, sub)| sub)
+        .get_one::<String>("as")
+        .is_some();
     let result = (|| -> Result<()> {
+        if act_as {
+            return Err(SeError::invalid(
+                "--as",
+                "Owner seat control without --as: `se external` approves and revokes seats, it never acts as one",
+            ));
+        }
         let cx =
             crate::bootstrap::Bootstrap::resolve_owner(home, false, json, "external seat control")?;
         let (request, project_needed) = match ext.subcommand() {

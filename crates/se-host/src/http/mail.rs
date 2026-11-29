@@ -1,7 +1,7 @@
 //! One bounded event-driven wait per authenticated session. Notifications are
 //! hints: every response rereads current credentials and recipient-scoped mail.
 use crate::{HostedRouter, client::lease::Deadline};
-use se_types::{ProjectId, Result, SeError, Secret, SessionId};
+use se_types::{AgentId, ProjectId, Result, SeError, Secret, SessionId};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -25,7 +25,7 @@ pub(crate) struct Waits {
     remote: std::sync::OnceLock<Arc<crate::remote::broker::RemoteBroker>>,
     pub(crate) commits: tokio::sync::watch::Sender<u64>,
     maximum: usize,
-    sessions: Mutex<BTreeMap<(ProjectId, SessionId), Arc<Signal>>>,
+    sessions: Mutex<BTreeMap<WaitKey, Arc<Signal>>>,
     next_subscription_id: AtomicU64,
     subscriptions: Mutex<BTreeMap<u64, SubscriptionEntry>>,
     // Cancelled predecessors may still be encoding/closing their connection.
@@ -41,11 +41,20 @@ pub(crate) struct Waits {
 }
 type SubscriptionEntry = (ProjectId, SessionId, Arc<SubscriptionSignal>);
 
+/// One parked wait per session, or per seat for the Owner waiting as an
+/// external seat that has no live lease (and so no session to key it by).
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum WaitKey {
+    Session(ProjectId, SessionId),
+    Seat(ProjectId, AgentId),
+}
+
 pub(crate) struct Signal {
     pub(crate) changed: Notify,
     pub(crate) cancelled: AtomicBool,
     recipient: crate::runtime::MailRecipient,
-    credential: se_store::RecordId,
+    /// The waiter's capability; a seat wait without a lease presents none.
+    credential: Option<se_store::RecordId>,
 }
 /// Sticky broadcast cancellation signal for `events.subscribe` tasks so both
 /// the producer and any blocked native write observe revocation simultaneously.
@@ -67,7 +76,7 @@ impl SubscriptionSignal {
 }
 pub(crate) struct Wait {
     registry: Arc<Waits>,
-    key: (ProjectId, SessionId),
+    key: WaitKey,
     pub(crate) signal: Arc<Signal>,
     _permit: OwnedSemaphorePermit,
 }
@@ -172,13 +181,31 @@ impl Waits {
         recipient: crate::runtime::MailRecipient,
         credential: se_store::RecordId,
     ) -> Result<Wait> {
+        let key = WaitKey::Session(recipient.project.clone(), session);
+        self.park(key, recipient, Some(credential))
+    }
+    /// Park the Owner's lease-less wait as an external seat. It shares the
+    /// session waits' capacity, commit wakes and shutdown; a newer wait for the
+    /// same seat replaces it.
+    pub(crate) fn register_seat(
+        self: &Arc<Self>,
+        recipient: crate::runtime::MailRecipient,
+    ) -> Result<Wait> {
+        let key = WaitKey::Seat(recipient.project.clone(), recipient.agent.clone());
+        self.park(key, recipient, None)
+    }
+    fn park(
+        self: &Arc<Self>,
+        key: WaitKey,
+        recipient: crate::runtime::MailRecipient,
+        credential: Option<se_store::RecordId>,
+    ) -> Result<Wait> {
         let permit = Arc::clone(&self.retained)
             .try_acquire_owned()
             .map_err(|_| {
                 SeError::invalid("parked mail capacity", "retry after an earlier wait closes")
             })?;
         let mut sessions = self.sessions.lock().map_err(|_| poisoned())?;
-        let key = (recipient.project.clone(), session);
         if self.closed.load(Ordering::Acquire) {
             return Err(SeError::invalid(
                 "parked mail",
@@ -332,8 +359,8 @@ impl Waits {
         Ok(())
     }
     pub(crate) fn interrupt(&self, session: &SessionId) -> Result<()> {
-        for ((_, found), signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
-            if found == session {
+        for (key, signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
+            if matches!(key, WaitKey::Session(_, found) if found == session) {
                 signal.cancelled.store(true, Ordering::Release);
                 signal.changed.notify_one();
             }
@@ -352,13 +379,17 @@ impl Waits {
         for (_, session) in &changes.sessions {
             self.bells.revoke(session)?;
         }
-        for ((project, session), signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
+        for (key, signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
+            // A seat wait holds no session or credential; its reads re-check.
+            let WaitKey::Session(project, session) = key else {
+                continue;
+            };
             if changes
                 .sessions
                 .iter()
                 .any(|(found_project, found)| found_project == project && found == session)
                 || changes.credentials.iter().any(|(project, found)| {
-                    project == &signal.recipient.project && *found == signal.credential
+                    project == &signal.recipient.project && signal.credential == Some(*found)
                 })
             {
                 self.bells.revoke(session)?;
@@ -416,6 +447,9 @@ pub(crate) struct Page {
     pub ids: Vec<se_types::MessageId>,
     pub cursor: se_types::Cursor,
     pub complete: bool,
+    /// See `Inbox::sent_after`; decides freshness instead of cursor movement.
+    #[serde(skip)]
+    pub sent_after: bool,
 }
 impl HostedRouter {
     async fn mail_page(&self, secret: Arc<Secret>, deadline: &Deadline) -> Result<Page> {

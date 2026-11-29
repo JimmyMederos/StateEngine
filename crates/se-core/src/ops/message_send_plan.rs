@@ -1,7 +1,7 @@
 //! Planning and replay for local mail writes.
 use crate::{
     commit::*,
-    dispatch::{Kernel, admitted},
+    dispatch::{Kernel, admitted_seat_op},
     ops::inputs::Validate,
     scope,
     store_error::store_error,
@@ -251,7 +251,7 @@ pub(crate) fn send<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<OpStep<MessageSendOutput, MessageSendThen>> {
     input.validate()?;
-    admitted(cx)?;
+    admitted_seat_op(cx)?;
     let implicit_captain = input.to.is_none();
     let mut recipient = if implicit_captain {
         None

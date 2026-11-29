@@ -9,6 +9,8 @@ use se_store::{EventBody, SessionSurface, Snapshot};
 use se_types::{AgentId, ProjectId, Result, SeError, SessionId};
 use std::sync::Arc;
 
+mod owner;
+
 /// Admitted external IPC request ready for async execution in `serve.rs`.
 pub(crate) enum ExternalCall {
     ClaimOpen {
@@ -31,6 +33,13 @@ pub(crate) enum ExternalCall {
     },
     MailWait {
         principal: WaitPrincipal,
+        after: Option<se_types::Cursor>,
+        timeout_ms: u64,
+    },
+    /// The Owner waiting as an external seat that has no live lease.
+    SeatMailWait {
+        project: ProjectId,
+        agent: AgentId,
         after: Option<se_types::Cursor>,
         timeout_ms: u64,
     },
@@ -506,24 +515,37 @@ impl AdmissionContext {
                 })
             }
             PresentedAuthority::OwnerProof { .. } => {
-                let lease = self.owner_external_lease(
+                let (project, agent) = self.owner_seat(
                     phase,
                     (peer, connection, override_authority, grant, presence),
                     "msg.wait",
                     project,
                     agent,
                 )?;
-                Ok(ExternalCall::MailWait {
-                    principal: WaitPrincipal::OwnerForExternal {
-                        project: lease.project_id,
-                        agent: lease.agent_id,
-                        session_id: lease.session_id,
-                        credential_id: lease.credential_id,
-                        lease_generation: lease.lease_generation,
+                let now_us = super::super::start::now_unix_micros()?;
+                // A connected seat keeps its reported turn gating; without a
+                // lease the Owner waits on the seat's inbox directly.
+                Ok(
+                    match self.external.active_lease(&project, &agent, now_us)? {
+                        Some(lease) => ExternalCall::MailWait {
+                            principal: WaitPrincipal::OwnerForExternal {
+                                project: lease.project_id,
+                                agent: lease.agent_id,
+                                session_id: lease.session_id,
+                                credential_id: lease.credential_id,
+                                lease_generation: lease.lease_generation,
+                            },
+                            after,
+                            timeout_ms,
+                        },
+                        None => ExternalCall::SeatMailWait {
+                            project,
+                            agent,
+                            after,
+                            timeout_ms,
+                        },
                     },
-                    after,
-                    timeout_ms,
-                })
+                )
             }
             _ => Err(SeError::invalid(
                 "mail wait authority",
@@ -621,74 +643,6 @@ impl AdmissionContext {
                 agent,
             ),
         }
-    }
-
-    /// The active external lease an Owner names with `--as <agent>`.
-    fn owner_external_lease(
-        &self,
-        phase: &mut se_store::ReadPhase,
-        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
-        op: &str,
-        project: Option<ProjectId>,
-        agent: Option<String>,
-    ) -> Result<crate::external::ActiveLease> {
-        let (admission, _) =
-            self.caller(phase, peer, connection, override_authority, grant, presence)?;
-        if !matches!(admission.actor, Actor::Human(_)) {
-            return Err(SeError::new(se_types::Detail::OwnerRequired(
-                se_types::details::OwnerRequired { op: op.into() },
-            )));
-        }
-        let project = project.ok_or_else(|| {
-            SeError::new(se_types::Detail::ProjectRequired(
-                se_types::details::ProjectRequired { choices: vec![] },
-            ))
-        })?;
-        let selector = agent.ok_or_else(|| {
-            SeError::invalid(
-                "external seat target",
-                "`--as <agent>` naming the active external seat",
-            )
-        })?;
-        let resolve_phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let (agent_id, _, _) = resolve_external_agent(
-            resolve_phase,
-            &project,
-            &self.owner,
-            self.generation.get(),
-            &selector,
-            false,
-        )?;
-        let now_us = super::super::start::now_unix_micros()?;
-        self.external
-            .active_lease(&project, &agent_id, now_us)?
-            .ok_or_else(crate::external::inactive_seat)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn require_external_owner(
-        &self,
-        phase: &mut se_store::ReadPhase,
-        peer: &PeerProof,
-        connection: &PresentedAuthority,
-        override_authority: Option<&PresentedAuthority>,
-        grant: &ConnectionGrant,
-        presence: Option<&crate::client::presence::OwnerPresence>,
-        op: &str,
-    ) -> Result<()> {
-        if override_authority.is_some() {
-            return Err(SeError::invalid(
-                "external owner control",
-                "an owner-authenticated native terminal connection without per-call overrides",
-            ));
-        }
-        let (admission, _terminal) = self.caller(phase, peer, connection, None, grant, presence)?;
-        if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
-            return Err(SeError::new(se_types::Detail::OwnerRequired(
-                se_types::details::OwnerRequired { op: op.into() },
-            )));
-        }
-        crate::client::presence::OwnerPresence::require_owner_cli(presence, peer, op)
     }
 }
 

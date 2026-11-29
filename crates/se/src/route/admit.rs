@@ -1,5 +1,6 @@
 //! One protected inventory establishes owner identity; a supplied session never
-//! falls back to it. Project selection cannot widen a session's scope.
+//! falls back to it. Project selection cannot widen a session's scope, and
+//! `--as <seat>` only narrows the verified Owner to one external seat.
 use super::{files::Files, owner};
 use crate::bootstrap::Bootstrap;
 use se_core::{admission::HumanTerminal, scope, store_error::store_error};
@@ -153,4 +154,45 @@ pub fn observe(cx: &Bootstrap, phase: &mut ReadPhase, files: &Files) -> Result<C
         terminal,
         owner: Some(observed),
     })
+}
+
+/// `se --as <seat>`: replace the verified Owner's admission with the seat's and
+/// reopen the read under the seat's own visibility. `snapshot` is the Owner's
+/// project-selected read. A call forwarded to a running host is narrowed again
+/// by the host from the Owner's connection; neither side trusts the other's.
+pub fn narrow_to_seat(
+    reader: &se_store::SqliteReader,
+    caller: &mut Caller,
+    mut snapshot: se_store::SqliteSnapshot,
+    op: &se_core::ops::AnyOp,
+    seat: &str,
+) -> Result<se_store::SqliteSnapshot> {
+    use se_core::external_seat;
+    use se_store::Snapshot;
+    let narrowed = seat_owner(caller, op).and_then(|()| {
+        external_seat::resolve(&mut snapshot, seat, true).and_then(|(agent, _, _)| {
+            external_seat::narrow(op.meta(), &caller.admission, agent, None)
+        })
+    });
+    let admission =
+        super::execute::finish_read(narrowed, snapshot.close().map_err(|e| store_error(&e)))?;
+    let mut snapshot = super::select::open_snapshot(reader, &admission)?;
+    if let Scope::Project(project) = &admission.scope {
+        snapshot
+            .select_project(project.clone())
+            .map_err(|e| store_error(&e))?;
+    }
+    caller.admission = admission;
+    Ok(snapshot)
+}
+
+/// Only the verified Owner outside StateEngine agent trees may act as a seat.
+pub fn seat_owner(caller: &Caller, op: &se_core::ops::AnyOp) -> Result<()> {
+    let operation = format!("{} --as", op.meta().name);
+    let Some(owner) = &caller.owner else {
+        return Err(SeError::new(se_types::Detail::OwnerRequired(
+            se_types::details::OwnerRequired { op: operation },
+        )));
+    };
+    owner.authorize(&operation, owner.os_owner(), false, false)
 }

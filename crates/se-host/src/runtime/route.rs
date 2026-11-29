@@ -568,6 +568,9 @@ fn route(
         presence: wire.presence.as_ref(),
         cli_selections: wire.cli_selections.is_some(),
     };
+    if !matches!(wire.request, IpcRequest::Operation(_)) {
+        AdmissionContext::refuse_act_as_off_operation(wire.cli_selections.as_ref())?;
+    }
     let (raw, hook) = match wire.request {
         IpcRequest::Adopt(input) => return scoped.adopt(input),
         #[cfg(feature = "remote")]

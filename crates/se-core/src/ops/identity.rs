@@ -1,7 +1,7 @@
 //! Verified session-bound identity: the admitted principal, its authority scope
 //! and the session binding state. No credential material is ever returned.
 use crate::commit::Cx;
-use crate::dispatch::admitted;
+use crate::dispatch::admitted_seat_op;
 use crate::ops::inputs::Validate;
 use crate::scope;
 use crate::store_error::store_error;
@@ -55,28 +55,41 @@ pub struct PrincipalBinding {
 pub struct PrincipalOutput {
     pub project: PrincipalProject,
     pub agent: PrincipalAgent,
-    pub session: PrincipalSession,
+    /// Absent when the Owner acts as an external seat with `se --as` and the
+    /// seat has no session of its own; never a placeholder identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<PrincipalSession>,
     /// Active creator-control grant keys this session currently holds.
     pub grants: Vec<String>,
     pub binding: PrincipalBinding,
 }
 
 pub fn whoami<R: Snapshot>(_input: IdentityWhoami, cx: &mut Cx<'_, R>) -> Result<PrincipalOutput> {
-    admitted(cx)?;
+    admitted_seat_op(cx)?;
     let project_id = scope::project(cx.admission)?;
-    let (agent, session) = match (&cx.admission.actor, &cx.admission.session) {
-        (Actor::Agent(agent), Some(session)) => (agent.clone(), session.clone()),
-        _ => {
-            return Err(scope::unreadable(
-                "identity.whoami",
-                "session authority admits no agent with a bound session",
-            ));
-        }
+    let Actor::Agent(agent) = &cx.admission.actor else {
+        return Err(scope::unreadable(
+            "identity.whoami",
+            "session authority admits no agent with a bound session",
+        ));
     };
-
+    let agent = agent.clone();
     let project_name = project_name(cx, &project_id)?;
     let agent_name = agent_name(cx, &agent)?;
-    let (binding_state, source) = session_binding(cx, &session)?;
+    // Admission allows a session-less agent only for the Owner acting as an
+    // external seat (`se --as`).
+    let (session, binding_state, auth) = match cx.admission.session.clone() {
+        Some(id) => {
+            let (state, source) = session_binding(cx, &id)?;
+            let session = PrincipalSession {
+                id,
+                source,
+                generation: cx.admission.generation,
+            };
+            (Some(session), state, "session")
+        }
+        None => (None, "none", "owner-as-external-seat"),
+    };
     let grants = active_grants(cx, &agent)?;
 
     Ok(PrincipalOutput {
@@ -88,16 +101,12 @@ pub fn whoami<R: Snapshot>(_input: IdentityWhoami, cx: &mut Cx<'_, R>) -> Result
             id: agent,
             name: agent_name,
         },
-        session: PrincipalSession {
-            id: session,
-            source,
-            generation: cx.admission.generation,
-        },
+        session,
         grants,
         binding: PrincipalBinding {
             state: binding_state.into(),
             scope: "project".into(),
-            auth: "session".into(),
+            auth: auth.into(),
         },
     })
 }

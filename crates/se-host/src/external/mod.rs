@@ -285,7 +285,9 @@ pub struct ExternalRevokeOutput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalMailWaitOutput {
     pub status: String,
-    pub session_id: SessionId,
+    /// Absent when the Owner waits as a seat that has no live session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
     pub ids: Vec<MessageId>,
     pub cursor: se_types::Cursor,
     pub complete: bool,

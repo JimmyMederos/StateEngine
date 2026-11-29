@@ -34,72 +34,7 @@ pub(crate) fn resolve_external_agent(
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
-    let result = (|| {
-        let mut after = None;
-        for _ in 0..64 {
-            let page = snapshot
-                .active_principals(crate::read_budget(
-                    after,
-                    100,
-                    1024 * 1024,
-                    std::time::Duration::from_secs(1),
-                ))
-                .map_err(|e| store_error(&e))?;
-            let next = page.next().cloned();
-            let complete = page.window().complete();
-            for record in page.into_items() {
-                let (agent_id, name) = match &record.current.body {
-                    EventBody::PrincipalRegistered {
-                        principal: Actor::Agent(id),
-                        name,
-                        ..
-                    }
-                    | EventBody::PrincipalRenamed {
-                        principal: Actor::Agent(id),
-                        name,
-                        ..
-                    } => (id.clone(), name.clone()),
-                    _ => continue,
-                };
-                if agent_id.as_str() == selector || name == selector {
-                    let profile_rec = se_core::scope::require_present(
-                        snapshot
-                            .profile(agent_id.clone())
-                            .map_err(|e| store_error(&e))?,
-                        "external agent profile",
-                        "Save a valid agent profile before joining an external seat.",
-                    )?;
-                    let EventBody::ProfileSaved { profile, .. } = profile_rec.current.body else {
-                        return Err(se_core::scope::unreadable(
-                            "external agent profile",
-                            "unexpected profile event kind",
-                        ));
-                    };
-                    if require_external && !profile.external {
-                        return Err(SeError::invalid(
-                            "external seat agent",
-                            "an agent marked external-eligible (`se agent add <name> --external`)",
-                        ));
-                    }
-                    return Ok((agent_id, name, profile.provider));
-                }
-            }
-            match next {
-                Some(cursor) => after = Some(cursor),
-                None if complete => {
-                    return Err(SeError::invalid(
-                        "external seat agent",
-                        "an existing active agent in this project",
-                    ));
-                }
-                None => break,
-            }
-        }
-        Err(se_core::scope::unreadable(
-            "external seat agent",
-            "agent inventory is incomplete",
-        ))
-    })();
+    let result = se_core::external_seat::resolve(&mut snapshot, selector, require_external);
     let closed = snapshot.close();
     crate::runtime::executor::close_read(result, closed)
 }

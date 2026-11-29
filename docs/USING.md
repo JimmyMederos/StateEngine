@@ -251,6 +251,16 @@ are not shipped.
   that drives the client reports turns with `se msg activity busy|idle --as NAME` so waits
   never wake a busy agent; see [Waking external agents](HARNESSES.md#waking-external-agents). Run
   `se guide external-seats` for the full walkthrough.
+- **Acting as an external seat from the CLI.** An agent or terminal that is already running
+  (outside StateEngine-managed agent trees, with no `SE_SESSION`) can act as a registered
+  external seat at once, with no MCP configuration change and no restart: add `--as NAME`
+  to `se whoami`, `se msg list|read|ack|dismiss|send`, `se working-state [set]`,
+  `se atlas inspect|find|changes` or `se msg wait`. Only the Owner can do this, `NAME`
+  must be an `--external` agent in the selected project, and mail sent this way comes
+  from `NAME`, so replies reach `NAME`'s inbox. Without a connected bridge the seat acts
+  with no session: `se msg wait --as NAME` waits on its inbox directly (a running host is
+  required), and `se session publish-turn --as NAME` is refused until `se mcp --as NAME`
+  is connected. Owner, admin and destructive commands refuse `--as`.
 - **Published turns.** A harness that runs its own conversations can record each completed
   turn with the `stateengine_session_publish_turn` tool, or from an Owner terminal with
   `se session publish-turn TURN_JSON --key KEY`: a summary, reported token usage, diff

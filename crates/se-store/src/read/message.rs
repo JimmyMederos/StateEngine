@@ -35,7 +35,7 @@ impl SqliteSnapshot {
         query: MessageQuery,
         budget: ReadBudget,
     ) -> StoreResult<Page<MessageRecord>> {
-        self.read_messages_with_delivery(query, budget, false, false)
+        self.read_messages_with_delivery(query, budget, false, false, 0)
     }
 
     pub(super) fn read_messages_with_delivery(
@@ -44,6 +44,8 @@ impl SqliteSnapshot {
         budget: ReadBudget,
         pending: bool,
         skip_count: bool,
+        // Only mail sent after this store sequence; 0 reads from the start.
+        floor: u64,
     ) -> StoreResult<Page<MessageRecord>> {
         self.mail_source()?;
         let p = self.project_bytes()?;
@@ -65,7 +67,14 @@ impl SqliteSnapshot {
         } else {
             binding
         };
+        // A floored read's continuation never resumes an unfloored one.
+        let binding = if floor > 0 {
+            format!("{binding}:after-{floor}")
+        } else {
+            binding
+        };
         let (h, after) = self.window(&budget, &binding, true)?;
+        let after = after.max(floor);
         let id = |a: &Actor| {
             key(
                 &self.db,

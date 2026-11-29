@@ -1,5 +1,5 @@
 //! `CoreOps` trait implementation and message/working-state write planning.
-use super::{Kernel, PlanStep, admitted};
+use super::{Kernel, PlanStep, admitted_seat_op};
 use crate::{
     commit::*,
     ops::{inputs::Validate, receipt::receipt_key},
@@ -57,7 +57,7 @@ impl CoreOps for Kernel {
         cx: &mut Cx<'_, R>,
     ) -> Result<OpStep<WorkingStateSetOutput, WorkingStateSetThen>> {
         input.validate()?;
-        admitted(cx)?;
+        admitted_seat_op(cx)?;
         let agent = scope::working_agent(
             cx.admission,
             input.owner_agent.as_ref(),

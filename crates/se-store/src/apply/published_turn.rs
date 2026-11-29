@@ -20,16 +20,6 @@ pub(super) fn apply(
 ) -> StoreResult<()> {
     let p = project_id(c, &h.scope, false)?;
     let scope = scope_key(c, &h.scope, false)?;
-    match &h.actor {
-        Actor::Agent(actor)
-            if *actor == turn.agent && h.session.as_ref() == Some(&turn.session) => {}
-        Actor::Human(_) => {}
-        _ => {
-            return Err(scope_mismatch(
-                "a session publishes only its own turns; the owner names the agent and session",
-            ));
-        }
-    }
     if turn.role == Role::System {
         return Err(invalid(
             "published turn role must be user, assistant or tool",
@@ -40,14 +30,7 @@ pub(super) fn apply(
             "a published turn keeps content_sha256 only beside a stored body, so se forget can erase both",
         ));
     }
-    let session = key(c, "session", turn.session.as_str(), &scope, false)?;
-    let agent = key(c, "agent", turn.agent.as_str(), &scope, false)?;
-    let head = codec::session::head(c, &p, &session)?;
-    if head.agent != agent {
-        return Err(scope_mismatch(
-            "published turn session belongs to another agent",
-        ));
-    }
+    let (session, agent) = bound_session(c, h, &turn, &p, &scope)?;
     let duplicate: bool = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM published_turns WHERE project_id=? AND session_id=? AND harness=? AND vendor_turn=?)",
@@ -115,6 +98,44 @@ pub(super) fn apply(
     )
     .map_err(sql)?;
     Ok(())
+}
+/// The writer may record this turn: a session only its own while it is active
+/// (ordered with revocation, so a revoked or replaced seat cannot still record
+/// a turn planned before), the owner any session of the named agent.
+fn bound_session(
+    c: &Connection,
+    h: &EventHeader,
+    turn: &PublishedTurn,
+    project: &[u8],
+    scope: &[u8],
+) -> StoreResult<(Vec<u8>, Vec<u8>)> {
+    let own_session = match &h.actor {
+        Actor::Agent(actor)
+            if *actor == turn.agent && h.session.as_ref() == Some(&turn.session) =>
+        {
+            true
+        }
+        Actor::Human(_) => false,
+        _ => {
+            return Err(scope_mismatch(
+                "a session publishes only its own turns; the owner names the agent and session",
+            ));
+        }
+    };
+    let session = key(c, "session", turn.session.as_str(), scope, false)?;
+    let agent = key(c, "agent", turn.agent.as_str(), scope, false)?;
+    let head = codec::session::head(c, project, &session)?;
+    if head.agent != agent {
+        return Err(scope_mismatch(
+            "published turn session belongs to another agent",
+        ));
+    }
+    if own_session && head.state != "active" {
+        return Err(invalid_transition(
+            "a session publishes its turns only while active; this one was revoked, replaced or ended. Reconnect or relaunch the agent, then publish again",
+        ));
+    }
+    Ok((session, agent))
 }
 /// The prose is one JSON object whose decision and paths fit `MAX_METADATA`.
 fn metadata_within_bound(text: &str) -> StoreResult<()> {

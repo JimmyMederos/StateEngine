@@ -91,6 +91,17 @@ pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
     }
     match (&admission.actor, &admission.scope, &admission.session) {
         (Actor::Agent(_), Scope::Project(_), Some(_)) => (),
+        // Only `external_seat::narrow` builds a session-less agent: the
+        // verified Owner acting as an external seat, for seat operations only.
+        (Actor::Agent(_), Scope::Project(_), None)
+            if crate::external_seat::admits_without_session(meta.name) => {}
+        (Actor::Agent(_), Scope::Project(_), None) => {
+            return Err(SeError::new(Detail::SessionRequired(
+                details::SessionRequired {
+                    op: meta.name.into(),
+                },
+            )));
+        }
         (Actor::Guest, Scope::Project(_), None) => (),
         (Actor::Human(_), _, None) => (),
         _ => return Err(SeError::new(Detail::CapabilityInvalid(details::CapabilityInvalid {subject:"admitted principal".into(),reason:"actor, project scope and session binding disagree".into(),next_step:"Reconnect with the launched session credential; owner commands require a verified owner terminal.".into()}))),

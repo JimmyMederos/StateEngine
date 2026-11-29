@@ -64,6 +64,10 @@ pub struct CliSelections {
     pub control_all: bool,
     pub stop_release: bool,
     pub launch_provider: Option<se_config::config_policy::Provider>,
+    /// `--as <seat>`: the verified Owner acting as one registered external
+    /// seat. Only narrows authority; both the CLI and the host re-check it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub act_as: Option<String>,
 }
 impl CliSelections {
     pub fn validate(&self) -> Result<()> {
@@ -72,6 +76,7 @@ impl CliSelections {
             ("to", &self.mail_to),
             ("preview", &self.preview),
             ("resume agent", &self.resume_agent),
+            ("as", &self.act_as),
         ] {
             if let Some(selector) = selector {
                 bounded(name, selector, 512, false)?;
@@ -81,6 +86,18 @@ impl CliSelections {
             return Err(SeError::invalid(
                 "--all",
                 "no simultaneous project selector",
+            ));
+        }
+        if self.act_as.is_some()
+            && (self.agent.is_some()
+                || self.mail_to.is_some()
+                || self.mail_follow
+                || self.status_all
+                || self.control_all)
+        {
+            return Err(SeError::invalid(
+                "--as",
+                "the seat's own inbox and state, without --agent, --to, --follow or --all",
             ));
         }
         if self.mail_follow && (!self.mail_list || self.mail_to.is_some()) {

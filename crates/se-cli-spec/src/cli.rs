@@ -27,7 +27,11 @@ impl CommonArgs {
     pub fn from_matches(matches: &ArgMatches) -> Result<Self> {
         let (path, m) = deepest(matches);
         let name = selected_meta(matches)?.name;
-        let selections = match name {
+        let act_as = text(m, "as");
+        if act_as.is_some() && !name.starts_with("meta.") {
+            se_core::external_seat::check_operation(name)?;
+        }
+        let mut selections = match name {
             "continuity.resume" => CliSelections {
                 preview: text(m, "preview"),
                 resume_agent: text(m, "agent"),
@@ -74,6 +78,8 @@ impl CommonArgs {
             },
             _ => CliSelections::default(),
         };
+        selections.act_as = act_as;
+        selections.validate()?;
         Ok(Self {
             home: text(m, "home").map(PathBuf::from),
             project: text(m, "project"),
@@ -162,11 +168,14 @@ fn unknown(command: &str) -> SeError {
     }))
 }
 
-/// The global `--home`, `-p/--project`, `--json`, `-q/--quiet` and `--no-color`
-/// flags, shared by the catalogue grammar and the dedicated host-transport
-/// grammar so both accept the same spellings in any position.
-pub fn output_global_args() -> [Arg; 5] {
+/// The global `--home`, `-p/--project`, `--as`, `--json`, `-q/--quiet` and
+/// `--no-color` flags, shared by the catalogue grammar and the dedicated
+/// host-transport grammar so both accept the same spellings in any position.
+pub fn output_global_args() -> [Arg; 6] {
     [
+        value("as")
+            .help("Act as this registered external seat (Owner only; seat commands only)")
+            .global(true),
         value("home")
             .help("Data home directory for this StateEngine installation")
             .global(true),
@@ -234,7 +243,6 @@ fn transport_commands(root: Command) -> Command {
                 .disable_help_flag(true)
                 .disable_version_flag(true)
                 .disable_help_subcommand(true)
-                .arg(value("as").long("as").help("External seat agent name or ID to wait on"))
                 .arg(value("after").help("Cursor returned by a previous wait"))
                 .arg(value("timeout").help("Wait timeout in seconds (1..=300; default 25)")),
         )
@@ -244,7 +252,6 @@ fn transport_commands(root: Command) -> Command {
                 .disable_help_flag(true)
                 .disable_version_flag(true)
                 .disable_help_subcommand(true)
-                .arg(value("as").long("as").help("External seat agent name or ID"))
                 .arg(
                     Arg::new("state")
                         .required(true)
@@ -296,10 +303,7 @@ fn transport_commands(root: Command) -> Command {
             .disable_help_flag(true)
             .disable_version_flag(true)
             .disable_help_subcommand(true)
-            .arg(toggle("stdio").help("Read JSON-RPC on stdin and write replies on stdout"))
-            .arg(value("as").long("as").help(
-                "Connect as an external-eligible agent seat awaiting out-of-band Owner approval",
-            )),
+            .arg(toggle("stdio").help("Read JSON-RPC on stdin and write replies on stdout")),
     )
 }
 fn insert(command: Command, path: &[&'static str], name: &str, hidden: bool) -> Command {
