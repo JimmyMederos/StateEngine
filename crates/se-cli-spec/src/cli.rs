@@ -174,7 +174,7 @@ fn unknown(command: &str) -> SeError {
 pub fn output_global_args() -> [Arg; 6] {
     [
         value("as")
-            .help("Act as this registered external seat (Owner only; seat commands only)")
+            .help("Act as this registered external seat (Owner only; agent commands only)")
             .global(true),
         value("home")
             .help("Data home directory for this StateEngine installation")

@@ -112,9 +112,14 @@ pub trait McpBackend {
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
         None
     }
-    /// Whether this transport is a dedicated external-seat bridge restricted
-    /// to the narrow Phase 1 allowlist (never advertising privileged tools).
+    /// Whether this transport is a dedicated external-seat bridge. It offers
+    /// the same tools as a launched agent.
     fn is_external_seat(&self) -> bool {
+        false
+    }
+    /// Whether this external seat's Owner approval has arrived, so it holds a
+    /// capability. Reads state only; never opens or reopens a claim.
+    fn external_seat_approved(&self) -> bool {
         false
     }
 }
@@ -243,7 +248,13 @@ fn unauthenticated_tools_list(
     id: &Value,
 ) -> Option<Value> {
     if backend.is_external_seat() {
-        return Some(match external_seat_tools() {
+        // An approved seat lists through its capability, as a launched agent
+        // does. Before approval it has none, so it lists from configuration.
+        if backend.external_seat_approved() {
+            return None;
+        }
+        let atlas = backend.configured_atlas().unwrap_or(Ok(false));
+        return Some(match atlas.and_then(tools) {
             Ok(result) => success(id.clone(), result),
             Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
         });
@@ -259,27 +270,6 @@ fn unauthenticated_tools_list(
         });
     }
     None
-}
-
-fn external_seat_tools() -> Result<Value> {
-    let tools: Vec<Value> = se_core::ops::mcp_tools()?
-        .into_iter()
-        .filter(|tool| {
-            se_core::ops::CATALOGUE.iter().any(|meta| {
-                se_core::admission::EXTERNAL_SEAT_ALLOWLIST.contains(&meta.name)
-                    && matches!(meta.mcp, se_core::registry::McpExposure::Tool { name, .. } if name == tool.name)
-            })
-        })
-        .map(|tool| {
-            json!({
-                "name": tool.name,
-                "title": tool.title,
-                "description": tool.description,
-                "inputSchema": tool.input_schema,
-            })
-        })
-        .collect();
-    Ok(json!({"tools": tools}))
 }
 
 /// Discovery comes only from core's generated registry; listing is read-only.
@@ -330,17 +320,6 @@ async fn call(
     };
     let outcome = match se_core::ops::decode_tool(name, arguments) {
         Ok(mut operation) => {
-            if backend.is_external_seat()
-                && !se_core::admission::EXTERNAL_SEAT_ALLOWLIST.contains(&operation.meta().name)
-            {
-                let error = SeError::invalid(
-                    "external seat tool",
-                    &format!(
-                        "a Phase 1 allowlisted tool (whoami, inbox list/read/ack/dismiss, send, working_state); `{name}` is refused for external seats"
-                    ),
-                );
-                return resume::failure(id, &error);
-            }
             if operation.atlas_options().is_some() {
                 return atlas::call(backend, capability, id, operation).await;
             }

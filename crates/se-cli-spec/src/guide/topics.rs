@@ -304,7 +304,7 @@ Run se help remove or se help uninstall before choosing the scope.
         title: "Connect external agents with Owner approval",
         summary: "Mark an agent external-eligible, connect over stdio MCP, approve out of band and wait for mail.",
         body: r#"An external seat lets an agent running outside StateEngine's managed launcher
-join a project's mail, status, history and Atlas tools over stdio MCP.
+join a project with the same tools as a launched agent, over stdio MCP.
 
 1. Mark an agent external-eligible (Owner authority outside any StateEngine-managed agent tree):
    se agent add NAME --external
@@ -335,10 +335,11 @@ join a project's mail, status, history and Atlas tools over stdio MCP.
    agent trees):
    se whoami --as NAME
    se msg list|read|ack|dismiss|send ... --as NAME
-   se working-state [set] ... --as NAME
-   se atlas inspect|find|changes ... --as NAME
-   Mail sent this way comes from NAME. Without a connected bridge the seat acts
-   with no session; session publish-turn needs the bridge connected.
+   se status|search|atlas|assignment ... --as NAME
+   Any command an agent may run takes --as and runs as NAME, so mail sent this
+   way comes from NAME. Its own mail, state, history and Atlas need no session;
+   launching, delegating, assignments, resume and session publish-turn use the
+   seat's session and need the bridge connected. Owner commands refuse --as.
 "#,
     },
 ];

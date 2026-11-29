@@ -4,49 +4,69 @@
 //! write, and the host narrows again from the Owner's connection before it
 //! plans anything. Both use these rules: the caller must be the Owner (no
 //! session), the target must be an external-eligible agent in the selected
-//! project, and only a fixed set of seat operations is allowed. The result acts
-//! as `Actor::Agent(seat)` with no session unless the host holds the seat's
-//! active lease; no session identity is ever invented.
-use crate::registry::OpMeta;
+//! project, and the operation must be one an agent may run. The result acts as
+//! `Actor::Agent(seat)`, so every agent grant and control check applies as it
+//! does to the seat's own connection. It has no session unless the operation
+//! needs one and the host holds the seat's active lease; no session identity
+//! is ever invented.
+use crate::registry::{Auth, OpMeta};
 use se_store::{Actor, Admission, EventBody, ReadBudget, Scope, Snapshot};
 use se_types::{AgentId, Detail, PageRequest, Result, SeError, SessionId, details};
 use std::{num::NonZeroU32, time::Duration};
 
-/// Operations the Owner may run as an external seat.
-pub const ALLOWLIST: &[&str] = &[
+/// Seat operations that read or write only the seat's own records, so they
+/// run without a live session. Every other agent operation acts in the
+/// seat's live lease session.
+const WITHOUT_SESSION: &[&str] = &[
     "identity.whoami",
     "message.list",
+    "message.inbox",
     "message.read",
     "message.ack",
     "message.dismiss",
     "message.send",
     "working_state.get",
     "working_state.set",
-    "session.publish_turn",
-    "atlas.inspect",
     "atlas.find",
+    "atlas.inspect",
+    "atlas.refs",
+    "atlas.impact",
     "atlas.changes",
+    "atlas.outline",
+    "project.status",
+    "captain.show",
+    "assignment.list",
+    "history.event_read",
+    "history.list",
+    "history.search",
+    "handoff.export",
 ];
-
-/// Records a turn of a live session, so it needs the seat's active lease.
-const SESSION_ONLY: &str = "session.publish_turn";
 
 /// Whether `operation` may run as a seat that has no live session.
 pub fn admits_without_session(operation: &str) -> bool {
-    operation != SESSION_ONLY && ALLOWLIST.contains(&operation)
+    WITHOUT_SESSION.contains(&operation)
 }
 
-/// Refuse an operation outside [`ALLOWLIST`], naming what `--as` supports.
+/// Refuse an operation the Owner cannot run as a seat, naming why and what
+/// to do instead.
 pub fn check_operation(operation: &str) -> Result<()> {
-    if ALLOWLIST.contains(&operation) {
-        return Ok(());
-    }
-    Err(SeError::invalid(
-        "--as",
-        &format!(
-            "a seat command (whoami, msg list|read|ack|dismiss|send, working-state, session publish-turn, atlas inspect|find|changes); `{operation}` runs as the Owner, so drop --as"
+    let meta = crate::ops::CATALOGUE
+        .iter()
+        .find(|meta| meta.name == operation)
+        .ok_or_else(|| SeError::invalid("--as", "a registered seat command"))?;
+    let refusal = match meta.auth {
+        Auth::Owner => {
+            format!("a command an agent may run; `{operation}` is an Owner command, so drop --as")
+        }
+        _ if operation.starts_with("remote.") => format!(
+            "a command the Owner can run for the seat; `{operation}` acts from the seat's own connected credential, so run it through the seat's bridge (`se mcp --as <seat>`)"
         ),
-    ))
+        _ if matches!(operation, "hook.claude" | "atlas.augment") => format!(
+            "a command the Owner can run for the seat; `{operation}` is sent by a provider's own hooks, never typed"
+        ),
+        _ => return Ok(()),
+    };
+    Err(SeError::invalid("--as", &refusal))
 }
 
 /// Narrow a verified Owner admission to act as `seat`. `session` is the seat's
@@ -71,7 +91,7 @@ pub fn narrow(
         )));
     };
     if session.is_none() && !admits_without_session(meta.name) {
-        return Err(no_live_session());
+        return Err(no_live_session(meta.name));
     }
     Ok(Admission {
         actor: Actor::Agent(seat),
@@ -81,11 +101,14 @@ pub fn narrow(
     })
 }
 
-/// The refusal for a session-only operation when the seat has no live lease.
-pub fn no_live_session() -> SeError {
+/// The refusal for an operation that acts in the seat's live session when the
+/// seat has no active lease.
+pub fn no_live_session(operation: &str) -> SeError {
     SeError::invalid(
         "external seat session",
-        "a connected seat: `session publish-turn` records a turn of the seat's live session. Connect it with `se mcp --as <seat>` to a running host (`se up`), then retry",
+        &format!(
+            "a connected seat: `{operation}` acts in the seat's live session. Connect it with `se mcp --as <seat>` to a running host (`se up`), then retry"
+        ),
     )
 }
 

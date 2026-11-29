@@ -383,9 +383,7 @@ impl se_host::McpBackend for Backend {
         Backend::capability(self, metadata, supplied)
     }
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
-        let op = AnyOp::ProjectStatus(ProjectStatus::default());
-        let cx = crate::bootstrap::Bootstrap::resolve(self.home.clone(), None, false, true, &op);
-        Some(cx.map(|cx| cx.config.value.atlas.enabled))
+        Some(configured_atlas(self.home.clone()))
     }
     async fn check_session(&mut self, capability: Arc<Secret>) -> Result<()> {
         Backend::check_session(self, &capability)
@@ -394,31 +392,8 @@ impl se_host::McpBackend for Backend {
         Backend::principal(self, &capability)
     }
     async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
-        let status =
-            match self.call_once(&capability, AnyOp::ProjectStatus(ProjectStatus::default())) {
-                Ok(status) => status,
-                Err(error) if is_session_not_active(&error) => {
-                    return self
-                        .configured_atlas()
-                        .transpose()
-                        .map(|v| v.unwrap_or(false));
-                }
-                Err(error) => return Err(error),
-            };
-        match status
-            .pointer("/atlas/state")
-            .and_then(serde_json::Value::as_str)
-        {
-            Some("unavailable" | "not-built" | "disabled") => Ok(false),
-            Some(
-                "unknown" | "preparing" | "unreadable" | "dormant" | "absent" | "updating"
-                | "current" | "partial" | "suspended" | "draining" | "closed",
-            ) => Ok(true),
-            _ => Err(scope::unreadable(
-                "MCP Atlas discovery",
-                "authenticated status did not supply recognized controller availability; preserve the home and check se status",
-            )),
-        }
+        let status = self.call_once(&capability, AnyOp::ProjectStatus(ProjectStatus::default()));
+        atlas_after_status(status, self.home.clone())
     }
     async fn call(
         &mut self,
@@ -430,5 +405,40 @@ impl se_host::McpBackend for Backend {
     fn response_limit(&self) -> usize {
         // The stdio frame keeps one byte for its terminating newline.
         se_host::client::wire::MAX_FRAME_BYTES - 1
+    }
+}
+
+/// The configured Atlas setting, read without a running host, for discovery
+/// before a session is authenticated.
+pub(super) fn configured_atlas(home: Option<std::path::PathBuf>) -> Result<bool> {
+    let op = AnyOp::ProjectStatus(ProjectStatus::default());
+    crate::bootstrap::Bootstrap::resolve(home, None, false, true, &op)
+        .map(|cx| cx.config.value.atlas.enabled)
+}
+
+/// Whether authenticated status reports an Atlas controller tools can use. A
+/// session that is no longer active falls back to the configured setting.
+pub(super) fn atlas_after_status(
+    status: Result<serde_json::Value>,
+    home: Option<std::path::PathBuf>,
+) -> Result<bool> {
+    let status = match status {
+        Ok(status) => status,
+        Err(error) if is_session_not_active(&error) => return configured_atlas(home),
+        Err(error) => return Err(error),
+    };
+    match status
+        .pointer("/atlas/state")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("unavailable" | "not-built" | "disabled") => Ok(false),
+        Some(
+            "unknown" | "preparing" | "unreadable" | "dormant" | "absent" | "updating" | "current"
+            | "partial" | "suspended" | "draining" | "closed",
+        ) => Ok(true),
+        _ => Err(scope::unreadable(
+            "MCP Atlas discovery",
+            "authenticated status did not supply recognized controller availability; preserve the home and check se status",
+        )),
     }
 }

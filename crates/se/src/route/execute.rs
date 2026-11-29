@@ -219,7 +219,7 @@ fn dispatch_with_cold_recovery(
             Read::Present { .. } => {
                 super::hosted::forward(cx, &files, &reader, &caller, op, &selections, diagnostic)
             }
-            Read::Absent { .. } => Err(se_core::external_seat::no_live_session()),
+            Read::Absent { .. } => Err(se_core::external_seat::no_live_session(op.meta().name)),
             Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
             Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
         };

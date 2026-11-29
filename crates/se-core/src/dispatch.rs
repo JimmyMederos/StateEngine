@@ -334,9 +334,9 @@ pub(crate) fn admitted<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
     }
 }
 
-/// [`admitted`] for an operation the Owner may also run as an external seat
-/// (`crate::external_seat::ALLOWLIST`): such a seat may act with no session.
-/// `admission::authorize` already confines a session-less agent to that list.
+/// [`admitted`] for an operation the Owner may run as an external seat with
+/// no live session. `admission::authorize` already confines a session-less
+/// agent to `external_seat::admits_without_session`.
 pub(crate) fn admitted_seat_op<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
     if matches!(
         (&cx.admission.actor, &cx.admission.session),

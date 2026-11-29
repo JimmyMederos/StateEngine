@@ -166,20 +166,14 @@ impl ExternalBackend {
             timeout: Duration::from_secs(30),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
-        let secret = Secret::new(capability.expose().to_vec())?;
-        let output = match crate::ipc::forward_owned(
-            &self.endpoint,
-            ClientCredential::ExternalSession(secret),
-            operation,
-            &Default::default(),
-            None,
-            &options,
-        ) {
+        let output = match self.forward(capability, operation, &options) {
             Ok(output) => output,
             Err(err)
-                if should_reopen_seat(&err, || {
-                    endpoint_changed(&self.spec.state_home, &self.endpoint)
-                }) =>
+                if should_reopen_seat(
+                    &err,
+                    || self.seat_ended(capability, &options),
+                    || endpoint_changed(&self.spec.state_home, &self.endpoint),
+                ) =>
             {
                 return Err(self.reopen_claim(&err.to_string()));
             }
@@ -191,15 +185,54 @@ impl ExternalBackend {
     }
 }
 
-/// Reopen only when the host proved the seat ended (`CapabilityInvalid`,
-/// `SessionAlreadyEnded`, `SessionNotActive`) or when a transport failure is
-/// backed by an absent/restarted host endpoint. Transient transport errors or
-/// handovers keep the live watcher and approved seat intact.
-fn should_reopen_seat(error: &SeError, host_endpoint_changed: impl FnOnce() -> bool) -> bool {
-    match error.code() {
+impl ExternalBackend {
+    fn forward(
+        &self,
+        capability: &Secret,
+        operation: AnyOp,
+        options: &ClientOptions,
+    ) -> Result<se_core::ops::AnyOutput> {
+        crate::ipc::forward_owned(
+            &self.endpoint,
+            ClientCredential::ExternalSession(Secret::new(capability.expose().to_vec())?),
+            operation,
+            &Default::default(),
+            None,
+            options,
+        )
+    }
+
+    /// Whether the seat's own session ended, not just one operation's target:
+    /// an agent operation can refuse with the same codes (a control denial
+    /// is `CapabilityInvalid`) while the lease is healthy. Ask as the seat
+    /// itself; only the same refusal proves the seat is gone.
+    fn seat_ended(&self, capability: &Secret, options: &ClientOptions) -> bool {
+        self.forward(capability, AnyOp::IdentityWhoami(IdentityWhoami), options)
+            .is_err_and(|probe| seat_ended_code(probe.code()))
+    }
+}
+
+fn seat_ended_code(code: se_types::Code) -> bool {
+    matches!(
+        code,
         se_types::Code::CapabilityInvalid
-        | se_types::Code::SessionAlreadyEnded
-        | se_types::Code::SessionNotActive => true,
+            | se_types::Code::SessionAlreadyEnded
+            | se_types::Code::SessionNotActive
+    )
+}
+
+/// Reopen only when the seat itself proved ended (its own `whoami` refuses
+/// with `CapabilityInvalid`, `SessionAlreadyEnded` or `SessionNotActive`) or
+/// when a transport failure is backed by an absent/restarted host endpoint.
+/// An operation's own refusal, transient transport errors and handovers keep
+/// the live watcher and approved seat intact.
+fn should_reopen_seat(
+    error: &SeError,
+    seat_ended: impl FnOnce() -> bool,
+    host_endpoint_changed: impl FnOnce() -> bool,
+) -> bool {
+    match error.code() {
+        code if seat_ended_code(code) => seat_ended(),
         se_types::Code::IpcUnavailable
         | se_types::Code::RuntimeNotRunning
         | se_types::Code::ListenerUnavailable => host_endpoint_changed(),
@@ -303,6 +336,26 @@ fn open_claim(
 impl McpBackend for ExternalBackend {
     fn is_external_seat(&self) -> bool {
         true
+    }
+
+    fn external_seat_approved(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| matches!(&*state, ClaimState::Approved(_)))
+    }
+
+    fn configured_atlas(&mut self) -> Option<Result<bool>> {
+        Some(super::backend::configured_atlas(Some(
+            self.spec.state_home.clone(),
+        )))
+    }
+
+    async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
+        let status = self.call_sync(
+            &capability,
+            AnyOp::ProjectStatus(se_core::ops::ProjectStatus::default()),
+        );
+        super::backend::atlas_after_status(status, Some(self.spec.state_home.clone()))
     }
 
     fn capability(
@@ -445,14 +498,17 @@ mod tests {
                 next_step: "re-approve".into(),
             },
         ));
-        assert!(should_reopen_seat(&cap_invalid, || false));
+        assert!(should_reopen_seat(&cap_invalid, || true, || false));
+        // An operation refused with the same code while the seat's own
+        // whoami still succeeds (a control denial) keeps the seat.
+        assert!(!should_reopen_seat(&cap_invalid, || false, || false));
 
         let handover = SeError::new(se_types::Detail::RuntimeHandoverInProgress(
             se_types::details::RuntimeHandoverInProgress {
                 generation: "2".into(),
             },
         ));
-        assert!(!should_reopen_seat(&handover, || true));
+        assert!(!should_reopen_seat(&handover, || true, || true));
 
         let ipc_err = SeError::new(se_types::Detail::IpcUnavailable(
             se_types::details::IpcUnavailable {
@@ -461,9 +517,9 @@ mod tests {
             },
         ));
         // Same host generation on disk -> transient error, keep live seat.
-        assert!(!should_reopen_seat(&ipc_err, || false));
+        assert!(!should_reopen_seat(&ipc_err, || true, || false));
         // Host restarted / endpoint changed or absent -> reopen fresh claim.
-        assert!(should_reopen_seat(&ipc_err, || true));
+        assert!(should_reopen_seat(&ipc_err, || false, || true));
 
         let timeout = SeError::new(se_types::Detail::DeadlineExceeded(
             se_types::details::DeadlineExceeded {
@@ -471,6 +527,6 @@ mod tests {
                 deadline_ms: 30_000,
             },
         ));
-        assert!(!should_reopen_seat(&timeout, || true));
+        assert!(!should_reopen_seat(&timeout, || true, || true));
     }
 }

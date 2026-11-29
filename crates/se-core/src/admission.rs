@@ -10,21 +10,9 @@ pub enum HumanTerminal {
     Refused { reason: String },
 }
 
-/// Exact Phase 1 operation allowlist for owner-approved external seats.
-/// Enforced at host admission independently of MCP tool listing.
-pub const EXTERNAL_SEAT_ALLOWLIST: &[&str] = &[
-    "identity.whoami",
-    "message.list",
-    "message.read",
-    "message.ack",
-    "message.dismiss",
-    "message.send",
-    "working_state.get",
-    "working_state.set",
-    "session.publish_turn",
-];
-
-/// Enforce the narrow Phase 1 command allowlist for an external seat lease.
+/// An owner-approved external seat runs every operation a launched agent may:
+/// [`authorize`] still refuses Owner commands, and each operation's own grant
+/// and control checks apply. The lease must also bind one project session.
 pub fn authorize_external_seat(meta: &OpMeta, admission: &Admission) -> Result<()> {
     authorize(meta, admission)?;
     if !matches!(
@@ -34,15 +22,6 @@ pub fn authorize_external_seat(meta: &OpMeta, admission: &Admission) -> Result<(
         return Err(SeError::invalid(
             "external seat authority",
             "an active project-scoped external agent session",
-        ));
-    }
-    if !EXTERNAL_SEAT_ALLOWLIST.contains(&meta.name) {
-        return Err(SeError::invalid(
-            "external seat operation",
-            &format!(
-                "an operation permitted for external seats (whoami, inbox list/read/ack/dismiss, send, working_state, publish_turn); `{}` is refused for external leases",
-                meta.name
-            ),
         ));
     }
     Ok(())
@@ -92,7 +71,8 @@ pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
     match (&admission.actor, &admission.scope, &admission.session) {
         (Actor::Agent(_), Scope::Project(_), Some(_)) => (),
         // Only `external_seat::narrow` builds a session-less agent: the
-        // verified Owner acting as an external seat, for seat operations only.
+        // verified Owner acting as an external seat, for the operations that
+        // need no live session.
         (Actor::Agent(_), Scope::Project(_), None)
             if crate::external_seat::admits_without_session(meta.name) => {}
         (Actor::Agent(_), Scope::Project(_), None) => {

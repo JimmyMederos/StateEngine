@@ -274,8 +274,8 @@ workflow:
 3. Approval pins that exact `peer_image_sha256` onto the active lease and
    delivers an `external_session` capability over the parked claim connection
    (keep that witness connection open for the lifetime of the seat).
-4. Present `external_session` on subsequent IPC connections for the external
-   seat allowlist (including `session.publish_turn`), `mail_wait`,
+4. Present `external_session` on subsequent IPC connections for every
+   operation a launched agent may run (including `session.publish_turn`), `mail_wait`,
    `session_activity`, and `events.subscribe`. Every connection establishment
    verifies both the native OS principal and `peer_image_sha256` (from the
    live mapped executable on Linux and Windows, or the file at the peer's

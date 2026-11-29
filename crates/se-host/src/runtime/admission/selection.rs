@@ -16,7 +16,7 @@ impl AdmissionContext {
         if act_as {
             return Err(SeError::invalid(
                 "--as",
-                "a seat command (whoami, msg list|read|ack|dismiss|send, working-state, session publish-turn, atlas inspect|find|changes); this request runs as the Owner or its session, so drop --as",
+                "an agent operation; this request runs as the Owner or its session, so drop --as",
             ));
         }
         Ok(())
@@ -51,8 +51,8 @@ impl AdmissionContext {
     }
 
     /// The same Owner check as external seat approval, then the shared seat
-    /// narrowing. Only `session.publish_turn` borrows the seat's live lease
-    /// session; everything else acts with no session.
+    /// narrowing. Operations on the seat's own records act with no session;
+    /// every other agent operation borrows the seat's live lease session.
     fn act_as_seat(
         &self,
         owner: &Admission,

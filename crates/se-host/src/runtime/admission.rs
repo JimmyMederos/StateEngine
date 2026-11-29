@@ -396,7 +396,10 @@ impl AdmissionContext {
             };
             let remote_credential = if operation.is_remote() {
                 match override_authority.unwrap_or(connection) {
-                    PresentedAuthority::Session(secret) => Some(remote_credential(&phase, secret)?),
+                    PresentedAuthority::Session(secret)
+                    | PresentedAuthority::ExternalSession(secret) => {
+                        Some(remote_credential(&phase, secret)?)
+                    }
                     _ => None,
                 }
             } else {

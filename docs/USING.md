@@ -254,13 +254,16 @@ are not shipped.
 - **Acting as an external seat from the CLI.** An agent or terminal that is already running
   (outside StateEngine-managed agent trees, with no `SE_SESSION`) can act as a registered
   external seat at once, with no MCP configuration change and no restart: add `--as NAME`
-  to `se whoami`, `se msg list|read|ack|dismiss|send`, `se working-state [set]`,
-  `se atlas inspect|find|changes` or `se msg wait`. Only the Owner can do this, `NAME`
-  must be an `--external` agent in the selected project, and mail sent this way comes
-  from `NAME`, so replies reach `NAME`'s inbox. Without a connected bridge the seat acts
-  with no session: `se msg wait --as NAME` waits on its inbox directly (a running host is
-  required), and `se session publish-turn --as NAME` is refused until `se mcp --as NAME`
-  is connected. Owner, admin and destructive commands refuse `--as`.
+  to any command an agent may run, such as `se whoami`, `se msg`, `se working-state`,
+  `se atlas`, `se status`, `se assignment`, `se search` or `se msg wait`. Only the Owner
+  can do this, `NAME` must be an `--external` agent in the selected project, and the
+  command runs as `NAME` with the same grants and limits as `NAME`'s own connection, so
+  mail sent this way comes from `NAME` and replies reach its inbox. Reading and writing
+  the seat's own mail, state, history and Atlas needs no session. Commands that act in a
+  live session (launching, stopping or delegating agents, writing assignments, resuming,
+  `se session publish-turn`) use the seat's session while `se mcp --as NAME` is connected
+  to a running host, and are refused until it is. Owner commands refuse `--as`, and
+  remote commands run only through the seat's own bridge.
 - **Published turns.** A harness that runs its own conversations can record each completed
   turn with the `stateengine_session_publish_turn` tool, or from an Owner terminal with
   `se session publish-turn TURN_JSON --key KEY`: a summary, reported token usage, diff
