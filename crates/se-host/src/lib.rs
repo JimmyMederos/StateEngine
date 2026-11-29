@@ -48,7 +48,7 @@ pub use launch_sign_in::SignIn;
 mod mcp_lease;
 pub use mcp::{McpBackend, McpReply};
 pub mod mcp {
-    pub use se_mcp::{McpBackend, McpPrincipal, McpReply, dispatch};
+    pub use se_mcp::{McpBackend, McpPrincipal, McpReply, dispatch, prompt::SeatIdentityHeader};
 }
 pub(crate) use se_harness::model;
 

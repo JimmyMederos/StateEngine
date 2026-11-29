@@ -46,6 +46,7 @@ mod resume_source;
 #[path = "../secode_port.rs"]
 mod secode;
 mod shutdown;
+mod startup_header;
 mod startup_stop;
 mod status;
 mod stop;

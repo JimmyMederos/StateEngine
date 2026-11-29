@@ -491,6 +491,7 @@ impl LaunchCoordinator {
             session: Sha256::digest(pin.expose()).into(),
             http: Sha256::digest(bearer.expose()).into(),
         };
+        let startup_header = self.startup_header(&plan, work, deadline).await;
         let request = HarnessRequest {
             identity: SessionIdentity {
                 project: plan.project.id.clone(),
@@ -507,7 +508,10 @@ impl LaunchCoordinator {
             replay: self
                 .canonical_replay(&plan, &work.admission, deadline)
                 .await?,
-            initial_input: se_mcp::prompt::initial_input(plan.input.task.as_deref())?,
+            initial_input: se_mcp::prompt::initial_input_with_header(
+                &startup_header,
+                plan.input.task.as_deref(),
+            )?,
             launch_credential: pin,
             mcp_bearer: bearer,
             key: plan.input.idempotency_key.clone(),

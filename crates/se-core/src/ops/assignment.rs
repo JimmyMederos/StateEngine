@@ -125,6 +125,65 @@ fn preview<R: Snapshot>(read: &mut R, floor: &EventId) -> se_types::Read<String>
         },
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssignmentState {
+    Open,
+    Working,
+    Blocked,
+}
+
+impl AssignmentState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// Classify an open-assignment projection record into its assignee and lifecycle state.
+pub fn classify_open_record(
+    record: &se_store::ProjectionRecord,
+) -> Result<(EventId, AgentId, EventId, AssignmentState)> {
+    let original = record.original.as_deref().unwrap_or(&record.current);
+    let EventBody::AssignmentOpened {
+        assignment,
+        assignee,
+        floor_event,
+        ..
+    } = &original.body
+    else {
+        return Err(scope::unreadable(
+            "assignment",
+            "opening event has the wrong kind",
+        ));
+    };
+    let state = match &record.current.body {
+        EventBody::AssignmentOpened { .. } => AssignmentState::Open,
+        EventBody::AssignmentTransitioned {
+            action: se_store::assignment::AssignmentTransition::Accept,
+            ..
+        } => AssignmentState::Working,
+        EventBody::AssignmentTransitioned {
+            action: se_store::assignment::AssignmentTransition::Block,
+            ..
+        } => AssignmentState::Blocked,
+        _ => {
+            return Err(scope::unreadable(
+                "assignment",
+                "open projection has the wrong event",
+            ));
+        }
+    };
+    Ok((
+        assignment.clone(),
+        assignee.clone(),
+        floor_event.clone(),
+        state,
+    ))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AssignmentPage {
     pub project: se_types::Named<se_types::ProjectId>,
@@ -152,46 +211,17 @@ pub fn list<R: Snapshot>(input: AssignmentList, cx: &mut Cx<'_, R>) -> Result<As
     let next = page.next().cloned();
     let mut rows = Vec::new();
     for record in page.into_items() {
-        let original = record.original.as_deref().unwrap_or(&record.current);
-        let EventBody::AssignmentOpened {
-            assignment,
-            assignee,
-            floor_event,
-            ..
-        } = &original.body
-        else {
-            return Err(scope::unreadable(
-                "assignment",
-                "opening event has the wrong kind",
-            ));
-        };
-        let state = match &record.current.body {
-            EventBody::AssignmentOpened { .. } => "open",
-            EventBody::AssignmentTransitioned {
-                action: se_store::assignment::AssignmentTransition::Accept,
-                ..
-            } => "working",
-            EventBody::AssignmentTransitioned {
-                action: se_store::assignment::AssignmentTransition::Block,
-                ..
-            } => "blocked",
-            _ => {
-                return Err(scope::unreadable(
-                    "assignment",
-                    "open projection has the wrong event",
-                ));
-            }
-        };
+        let (assignment, assignee, floor_event, state) = classify_open_record(&record)?;
         // A name is display only: if it cannot be read, the row still carries the exact ID.
-        let assignee_name = super::receipt::named_agent(cx.read, assignee)
+        let assignee_name = super::receipt::named_agent(cx.read, &assignee)
             .ok()
             .map(|named| named.name);
         rows.push(AssignmentRow {
-            id: assignment.clone(),
-            assignee: assignee.clone(),
+            id: assignment,
+            assignee,
             assignee_name,
-            preview: Some(preview(cx.read, floor_event)),
-            state: state.into(),
+            preview: Some(preview(cx.read, &floor_event)),
+            state: state.as_str().into(),
             revision: record.revision.value.get(),
             latest_event: record.current.header.event,
         });

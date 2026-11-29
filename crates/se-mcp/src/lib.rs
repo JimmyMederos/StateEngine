@@ -121,6 +121,12 @@ pub trait McpBackend {
             .and_then(std::result::Result::ok)
             .unwrap_or(false)
     }
+    /// Optional bound seat identity prepended to MCP `initialize` `instructions`.
+    /// Must stay strictly host-less (in-process state only; never start or
+    /// attach a host).
+    fn initialize_seat_identity(&self) -> Option<crate::prompt::SeatIdentityHeader> {
+        None
+    }
     /// Whether this transport is a dedicated external-seat bridge. It offers
     /// the same tools as a launched agent.
     fn is_external_seat(&self) -> bool {
@@ -180,7 +186,8 @@ pub async fn dispatch(
             return McpReply::Json(match backend.witness_initialization(capability).await {
                 Ok(()) => {
                     let atlas = backend.initialize_atlas();
-                    success(id, initialize(&params, atlas))
+                    let identity = backend.initialize_seat_identity();
+                    success(id, initialize(&params, atlas, identity.as_ref()))
                 }
                 Err(error) => rpc_error(
                     id,
@@ -240,7 +247,11 @@ fn valid_id(id: &Value) -> bool {
     matches!(id, Value::String(_)) || id.as_i64().is_some() || id.as_u64().is_some()
 }
 
-fn initialize(params: &Value, atlas_enabled: bool) -> Value {
+fn initialize(
+    params: &Value,
+    atlas_enabled: bool,
+    identity: Option<&crate::prompt::SeatIdentityHeader>,
+) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = PROTOCOLS
         .iter()
@@ -250,7 +261,7 @@ fn initialize(params: &Value, atlas_enabled: bool) -> Value {
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "stateengine", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": crate::prompt::seat_operating_prompt(atlas_enabled),
+        "instructions": crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
     })
 }
 
