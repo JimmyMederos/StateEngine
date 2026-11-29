@@ -17,7 +17,6 @@ use se_atlas_query::{
     changes::{Changes, ChangesAnswer, ChangesRequest, RetentionFloor, Since, changes},
     outline::{DEFAULT_LIMIT as OUTLINE_DEFAULT_LIMIT, Incomplete, OutlineRequest, outline},
 };
-use std::{thread, time::Duration};
 use support::{
     RecordSeed, TestRepo, TestResult, generation_timestamp, hex_encode, meta_generation,
     seed_mention, seed_record, table_count,
@@ -601,22 +600,25 @@ fn changes_commit_lengths_prefixes_ambiguity_and_unobserved() -> TestResult {
 
 #[test]
 fn changes_cursor_digests_and_relative_page_stability_across_time_and_edits() -> TestResult {
+    const WINDOW_MS: u64 = 60_000;
+    const AGE_PAST_WINDOW_MS: i64 = 120_000;
+
     let mut repo = TestRepo::build("changes-rel", &[("src/a.rs", "pub fn a() {}\n")])?;
     for n in 1..=4 {
         repo.edit("src/a.rs", &format!("pub fn a() {{ let _ = {n}; }}\n"))?;
     }
     let reader = repo.reader()?;
 
-    let p1 = read_page(&reader, Since::RelativeMillis(250), 2, None)?;
+    let p1 = read_page(&reader, Since::RelativeMillis(WINDOW_MS), 2, None)?;
     let cursor = p1.next_cursor.clone().ok_or("page 1 must return cursor")?;
     assert_eq!(p1.entries.len(), 2);
 
     // Cursor digest rejects mismatched requests and malformed/oversized cursors.
     for (since, bad_cursor) in [
-        (Since::RelativeMillis(1_000), cursor.clone()),
+        (Since::RelativeMillis(WINDOW_MS * 2), cursor.clone()),
         (Since::ObservedUnixMillis(0), cursor.clone()),
         (
-            Since::RelativeMillis(250),
+            Since::RelativeMillis(WINDOW_MS),
             "not-a-valid-cursor-at-all-too-long".into(),
         ),
     ] {
@@ -633,14 +635,17 @@ fn changes_cursor_digests_and_relative_page_stability_across_time_and_edits() ->
         ));
     }
 
-    // Sleep past the relative window and commit a concurrent edit after Page 1.
-    thread::sleep(Duration::from_millis(320));
+    // Age Page 1's generations past the relative window and commit a concurrent edit after Page 1.
+    repo.store.connection().execute(
+        "UPDATE generations SET observed_unix_ms = observed_unix_ms - ?1 WHERE generation <= ?2",
+        params![AGE_PAST_WINDOW_MS, p1.through_generation],
+    )?;
     repo.edit("src/late.rs", "pub fn late() {}\n")?;
 
     let mut collected = p1.entries;
     let mut next = Some(cursor);
     while let Some(c) = next {
-        let page = read_page(&reader, Since::RelativeMillis(250), 2, Some(c))?;
+        let page = read_page(&reader, Since::RelativeMillis(WINDOW_MS), 2, Some(c))?;
         assert_eq!(page.through_generation, p1.through_generation);
         collected.extend(page.entries);
         next = page.next_cursor;
@@ -651,10 +656,10 @@ fn changes_cursor_digests_and_relative_page_stability_across_time_and_edits() ->
             .any(|e| e.path.as_deref() == Some("src/late.rs")),
         "concurrent edit after page 1 must stay off bounded pages"
     );
-    assert_eq!(collected.len(), 5, "cold build + 4 edits before sleep");
+    assert_eq!(collected.len(), 5, "cold build + 4 edits before aging");
 
-    // Fresh RelativeMillis(250) after the sleep sees only the concurrent edit.
-    let fresh = read_page(&reader, Since::RelativeMillis(250), 50, None)?;
+    // Fresh RelativeMillis(WINDOW_MS) after aging sees only the concurrent edit.
+    let fresh = read_page(&reader, Since::RelativeMillis(WINDOW_MS), 50, None)?;
     assert!(
         fresh
             .entries
