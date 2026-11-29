@@ -220,7 +220,7 @@ fn report_started(
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<()> {
     if let Read::Present { value } = &started.detachment_record
-        && let Some(notice) = value.session_notice(home)
+        && let Some(notice) = value.launch_notice(home)
     {
         diagnostic(&notice).map_err(|error| {
             se_core::scope::unreadable("host lifetime diagnostic", &error.to_string())

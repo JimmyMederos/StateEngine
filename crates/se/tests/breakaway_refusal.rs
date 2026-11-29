@@ -353,6 +353,7 @@ fn eligible_broker_runtime_outlives_strict_job_and_public_down_closes_it() -> Re
     for mode in ["json", "plain"] {
         let (exit, stdout, stderr) = f.result(mode)?;
         assert_eq!(exit, "0", "broker launch refused: {stderr}");
+        assert!(!stderr.contains("KILL_ON_JOB_CLOSE"), "{stderr}");
         if mode == "json" {
             let value: serde_json::Value = serde_json::from_slice(&stdout)?;
             assert_eq!(value["state"], "running");
@@ -385,7 +386,7 @@ fn eligible_broker_runtime_outlives_strict_job_and_public_down_closes_it() -> Re
     assert!(
         status["runtime"]["detachment_notice"]
             .as_str()
-            .is_some_and(|text| text.contains("outer nested jobs were not inspected")),
+            .is_some_and(|text| text.contains("Outer nested jobs were not inspected")),
         "missing session-only enclosing-job detachment notice: {status}"
     );
     assert_eq!(status["runtime"]["process"]["pid"], identity.pid.0);
@@ -397,7 +398,7 @@ fn eligible_broker_runtime_outlives_strict_job_and_public_down_closes_it() -> Re
 }
 
 #[test]
-fn no_eligible_broker_uses_reported_foreground_until_public_down() -> Result {
+fn enclosing_job_with_kill_on_close_warns_and_retains_runtime() -> Result {
     let mut f = Fixture::new("enclosing-job")?;
     f.run_strict(true)?;
     let witness: serde_json::Value = serde_json::from_slice(&fs::read(f.root.join("job.json"))?)?;
@@ -409,10 +410,11 @@ fn no_eligible_broker_uses_reported_foreground_until_public_down() -> Result {
         let (exit, stdout, stderr) = f.result(mode)?;
         assert_eq!(exit, "0", "enclosing-job startup/down failed: {stderr}");
         assert!(
-            stderr.contains("KILL_ON_JOB_CLOSE")
+            stderr.contains("Warning:")
+                && stderr.contains("KILL_ON_JOB_CLOSE")
                 && stderr.contains("launcher's immediate enclosing job")
                 && stderr.contains("Closing the last handle to a containing job")
-                && stderr.contains("up --foreground"),
+                && !stderr.contains("up --foreground"),
             "KILL_ON_JOB_CLOSE lifetime notice was hidden: {stderr}"
         );
         let observed = cases

@@ -193,6 +193,16 @@ pub struct RuntimeReady {
 pub struct RuntimeLifetime {
     pub user_scope: Option<RuntimeUserScope>,
     pub session_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_job_close: Option<WindowsJobClose>,
+}
+/// The launcher's immediate Windows job close limit. Outer jobs are uninspected.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WindowsJobClose {
+    KillOnClose,
+    NoKillOnClose,
+    QueryFailed(u32),
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]

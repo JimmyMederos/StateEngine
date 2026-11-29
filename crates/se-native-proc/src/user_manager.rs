@@ -11,10 +11,12 @@ pub(crate) fn admit(pin: &File, pid: ProcessId, spec: &RuntimeLaunchSpec) -> Run
                 invocation: scope.invocation,
                 cgroup: scope.cgroup,
             }),
+            windows_job_close: None,
             session_reason: None,
         },
         Err(reason) => RuntimeLifetime {
             user_scope: None,
+            windows_job_close: None,
             session_reason: Some(reason),
         },
     }

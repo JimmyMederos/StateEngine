@@ -1,6 +1,7 @@
 //! Observe whether a Windows process belongs to any enclosing Job Object
 //! and whether that enclosing job terminates members on close.
 use super::*;
+use crate::WindowsJobClose;
 use windows_sys::Win32::System::JobObjects::{
     IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, QueryInformationJobObject,
@@ -15,18 +16,9 @@ pub(super) fn in_job(process: HANDLE) -> ProcResult<bool> {
     Ok(member != 0)
 }
 
-/// Result of querying the launcher's immediate enclosing Windows Job Object for
-/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Outer nested jobs are not inspected,
-/// and query failure is never collapsed to false.
-pub(in crate::bootstrap) enum EnclosingJobClose {
-    KillOnClose,
-    NoKillOnClose,
-    Unknown(u32),
-}
-
 /// Query the launcher's immediate enclosing job limits (passing NULL queries
 /// only the job directly associated with the calling process).
-pub(in crate::bootstrap) fn enclosing_job_close() -> EnclosingJobClose {
+pub(in crate::bootstrap) fn enclosing_job_close() -> WindowsJobClose {
     // SAFETY: POD native output buffer initialized to zero.
     let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     let mut returned = 0;
@@ -43,11 +35,11 @@ pub(in crate::bootstrap) fn enclosing_job_close() -> EnclosingJobClose {
     };
     if ok == 0 {
         // SAFETY: reads the calling thread's last Win32 error code.
-        return EnclosingJobClose::Unknown(unsafe { GetLastError() });
+        return WindowsJobClose::QueryFailed(unsafe { GetLastError() });
     }
     if (info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0 {
-        EnclosingJobClose::KillOnClose
+        WindowsJobClose::KillOnClose
     } else {
-        EnclosingJobClose::NoKillOnClose
+        WindowsJobClose::NoKillOnClose
     }
 }

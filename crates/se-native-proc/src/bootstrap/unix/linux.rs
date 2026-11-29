@@ -16,6 +16,7 @@ pub(in crate::bootstrap) fn background_lifetime(
         Ok(pin) => crate::user_manager::admit(&pin, ProcessId(pid as u32), spec),
         Err(error) => RuntimeLifetime {
             user_scope: None,
+            windows_job_close: None,
             session_reason: Some(format!("{error:?}")),
         },
     }

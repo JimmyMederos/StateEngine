@@ -2,6 +2,7 @@
 //! supplies no liveness or authority: the caller first verifies the live endpoint.
 use se_core::{ops::HostDetachment, scope, store_error::store_error};
 use se_host::{EndpointRecord, client::lease::Deadline};
+use se_proc::WindowsJobClose;
 use se_store::StateFiles;
 use se_types::{Read, Result, Sha256};
 use serde::{Deserialize, Serialize};
@@ -21,10 +22,50 @@ pub struct DetachmentObservation {
     pub lifetime: se_proc::RuntimeLifetime,
 }
 impl DetachmentObservation {
+    pub fn launch_notice(&self, home: &Path) -> Option<String> {
+        match self.lifetime.windows_job_close {
+            Some(WindowsJobClose::KillOnClose) => self
+                .session_notice(home)
+                .map(|notice| format!("Warning: {notice}")),
+            Some(_) => None,
+            None if cfg!(windows) => None,
+            None => self.session_notice(home),
+        }
+    }
+
     pub fn session_notice(&self, home: &Path) -> Option<String> {
         if !matches!(self.detachment, HostDetachment::SessionOnly) {
             return None;
         }
+        if let Some(limit) = self.lifetime.windows_job_close {
+            return Some(match limit {
+                WindowsJobClose::KillOnClose =>
+                    "The launcher's immediate enclosing job has KILL_ON_JOB_CLOSE set. Closing the last handle to a containing job configured with KILL_ON_JOB_CLOSE can stop this runtime and its agents.".into(),
+                WindowsJobClose::NoKillOnClose =>
+                    "The immediate Windows job has no KILL_ON_JOB_CLOSE flag. Outer nested jobs were not inspected and may still stop this runtime and its agents.".into(),
+                WindowsJobClose::QueryFailed(code) => format!(
+                    "The immediate Windows job close limit could not be read (Windows error {code}). A containing job may stop this runtime and its agents."
+                ),
+            });
+        }
+        #[cfg(windows)]
+        {
+            let _ = home;
+            Some(
+                self.lifetime
+                    .session_reason
+                    .clone()
+                    .unwrap_or_else(|| "This host stayed inside an enclosing Windows job.".into()),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Some(self.unix_session_notice(home))
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn unix_session_notice(&self, home: &Path) -> String {
         let foreground = se_core::ops::AgentCommand::home_argument(home)
             .and_then(se_core::ops::AgentCommand::quoted_word)
             .map_or_else(
@@ -33,7 +74,7 @@ impl DetachmentObservation {
             );
         #[cfg(target_os = "linux")]
         {
-            Some(format!(
+            format!(
                 "{}. Background work may stop when this login ends. Enable lingering for this account with `loginctl enable-linger`, then stop and restart this host under its owner. {foreground}",
                 // Native reasons are bare clauses; end each one before the advice follows.
                 self.lifetime
@@ -41,16 +82,16 @@ impl DetachmentObservation {
                     .as_deref()
                     .unwrap_or("No lasting user-manager scope was observed")
                     .trim_end_matches('.')
-            ))
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
-            Some(format!(
+            format!(
                 "{} {foreground}",
                 self.lifetime.session_reason.as_deref().unwrap_or(
                     "Background survival after logout is not guaranteed on this platform."
                 )
-            ))
+            )
         }
     }
 }
@@ -247,4 +288,53 @@ pub fn retire_detachment(files: &crate::route::files::Files, bound: &Deadline) -
         .map_err(|e| scope::unreadable("runtime observation cleanup", &e.to_string()))?;
     bound.remaining()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_job_close_distinguishes_launch_warnings_from_status_notes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let home = Path::new("test-home");
+        for (limit, detail, warns) in [
+            (
+                WindowsJobClose::KillOnClose,
+                "has KILL_ON_JOB_CLOSE set",
+                true,
+            ),
+            (
+                WindowsJobClose::NoKillOnClose,
+                "Outer nested jobs were not inspected",
+                false,
+            ),
+            (
+                WindowsJobClose::QueryFailed(5),
+                "could not be read (Windows error 5)",
+                false,
+            ),
+        ] {
+            let observation = DetachmentObservation {
+                detachment: HostDetachment::SessionOnly,
+                inherited_cgroup: Some(true),
+                lifetime: se_proc::RuntimeLifetime {
+                    windows_job_close: Some(limit),
+                    ..Default::default()
+                },
+            };
+            let bytes = serde_json::to_vec(&observation)?;
+            let observation: DetachmentObservation = serde_json::from_slice(&bytes)?;
+            let status = observation
+                .session_notice(home)
+                .ok_or("missing Windows job status note")?;
+            assert!(status.contains(detail), "{status}");
+            assert!(!status.contains("--foreground"), "{status}");
+            assert_eq!(
+                observation.launch_notice(home),
+                warns.then(|| format!("Warning: {status}"))
+            );
+        }
+        Ok(())
+    }
 }

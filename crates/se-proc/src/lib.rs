@@ -100,7 +100,7 @@ pub use se_native_proc::{
     ScopeObservation, StandardIo, StartIdentity, StopDispatch, StopObservation, StopWitness,
     StreamRole, TerminalAdapter, TrackedObligations, TransferEndpoint, TransferImport,
     TransferReceipt, TransferResource, TransferResourceKind, TransferStream, UncontainedReason,
-    UnwitnessedRelease, WindowSpec, WritePolicy, monotonic_micros, observe_owner,
+    UnwitnessedRelease, WindowSpec, WindowsJobClose, WritePolicy, monotonic_micros, observe_owner,
     observe_owner_self, observe_process_birth,
 };
 #[cfg(windows)]
