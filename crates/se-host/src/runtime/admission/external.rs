@@ -27,6 +27,10 @@ pub(crate) enum ExternalCall {
     Approve {
         claim_id: String,
     },
+    ApproveTarget {
+        project: Option<ProjectId>,
+        target: String,
+    },
     Revoke {
         project: ProjectId,
         agent: String,
@@ -47,6 +51,17 @@ pub(crate) enum ExternalCall {
         lease: crate::external::ActiveLease,
         state: crate::external::ActivityState,
     },
+}
+
+impl ExternalCall {
+    /// Calls that mint or retire a seat run to completion on the host even if
+    /// their client disconnects, so a committed seat is always recorded or rolled back.
+    pub(crate) fn must_complete(&self) -> bool {
+        matches!(
+            self,
+            Self::Approve { .. } | Self::ApproveTarget { .. } | Self::Revoke { .. }
+        )
+    }
 }
 
 impl AdmissionContext {
@@ -212,7 +227,7 @@ impl AdmissionContext {
                     se_types::details::CapabilityInvalid {
                         subject: "external seat".into(),
                         reason: "host restarted since this external seat was approved".into(),
-                        next_step: "Reconnect your external bridge (`se mcp --as <agent>`) and approve the new claim with `se external approve <claim-id>`.".into(),
+                        next_step: "Approve your external bridge's new claim with `se external approve <agent>`, or restart the bridge (`se mcp --stdio --as <agent>`) as the Owner outside every agent tree.".into(),
                     },
                 )));
             }
@@ -321,6 +336,18 @@ impl AdmissionContext {
                         "external.approve",
                     )?;
                     Ok(ExternalCall::Approve { claim_id })
+                }
+                ExternalRequest::ApproveTarget { project, target } => {
+                    self.require_external_owner(
+                        &mut phase,
+                        peer,
+                        connection,
+                        override_authority,
+                        grant,
+                        presence,
+                        "external.approve",
+                    )?;
+                    Ok(ExternalCall::ApproveTarget { project, target })
                 }
                 ExternalRequest::Revoke { project, agent } => {
                     self.require_external_owner(

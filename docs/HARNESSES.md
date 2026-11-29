@@ -270,7 +270,10 @@ workflow:
    send `claim_open` and park on `claim_wait`.
 2. Review the pending claim with `se external list`, which displays the
    claiming binary's observed executable path and `peer_image_sha256` digest,
-   and approve it out of band with `se external approve <claim-id>`.
+   and approve it out of band with `se external approve <claim-id>` (or the
+   agent name, when it has exactly one pending claim). The installed
+   `se mcp --as NAME` bridge approves its own claim with Owner authority when
+   it runs outside every StateEngine-managed agent tree.
 3. Approval pins that exact `peer_image_sha256` onto the active lease and
    delivers an `external_session` capability over the parked claim connection
    (keep that witness connection open for the lifetime of the seat).

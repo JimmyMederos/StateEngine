@@ -191,9 +191,10 @@ se status
 
 ```sh
 se agent add editor --external
-# Point your MCP client at: se mcp --as editor
+# Point your MCP client at: se mcp --stdio --as editor
+# Started by you outside any agent tree, the bridge approves itself as the Owner, also after restarts.
 se external list
-se external approve CLAIM_ID           # one-shot Owner approval over native IPC
+se external approve editor             # otherwise: approve its one pending claim (or a CLAIM_ID)
 se msg wait --as editor                # zero-polling blocking mail wait
 ```
 

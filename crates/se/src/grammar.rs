@@ -204,6 +204,7 @@ pub struct McpOptions {
     pub home: Option<std::path::PathBuf>,
     pub external_as: Option<String>,
     pub project: Option<String>,
+    pub require_approval: bool,
 }
 
 /// Streaming transport entry uses the same generated clap tree and global
@@ -217,6 +218,13 @@ pub fn mcp_options(args: &[OsString]) -> Option<se_types::Result<McpOptions>> {
     let result = (|| {
         let external_as = m.get_one::<String>("as").cloned();
         let project = m.get_one::<String>("project").cloned();
+        let require_approval = m.get_flag("require-approval");
+        if require_approval && external_as.is_none() {
+            return Err(SeError::invalid(
+                "--require-approval",
+                "`--as <agent>`: only an external seat bridge waits for Owner approval",
+            ));
+        }
         if project.is_some() && external_as.is_none() {
             return Err(SeError::invalid(
                 "--project",
@@ -239,6 +247,7 @@ pub fn mcp_options(args: &[OsString]) -> Option<se_types::Result<McpOptions>> {
             home: m.get_one::<String>("home").map(std::path::PathBuf::from),
             external_as,
             project,
+            require_approval,
         })
     })();
     Some(result)

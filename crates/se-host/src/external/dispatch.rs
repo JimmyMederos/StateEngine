@@ -77,12 +77,12 @@ pub(crate) async fn execute(
             )?))
         }
         ExternalCall::Approve { claim_id } => {
-            let output = lifecycle::approve_claim(router, &claim_id, deadline, shutdown).await?;
-            Ok(DispatchOutput::plain(encode(
-                "se.external-approve/v1",
-                &output,
-            )?))
+            approved(lifecycle::approve_claim(router, &claim_id, deadline, shutdown).await?)
         }
+        ExternalCall::ApproveTarget { project, target } => approved(
+            lifecycle::approve_target(router, project.as_ref(), &target, deadline, shutdown)
+                .await?,
+        ),
         ExternalCall::Revoke { project, agent } => {
             let output = lifecycle::revoke_seat(
                 router,
@@ -388,6 +388,13 @@ fn encode<T: serde::Serialize>(schema: &str, value: &T) -> Result<OperationOutpu
             .map_err(|e| se_core::scope::unreadable("external seat output", &e.to_string()))?,
         window: None,
     })
+}
+
+fn approved(output: ExternalApproveOutput) -> Result<DispatchOutput> {
+    Ok(DispatchOutput::plain(encode(
+        "se.external-approve/v1",
+        &output,
+    )?))
 }
 
 fn mail_waited(output: ExternalMailWaitOutput) -> Result<DispatchOutput> {

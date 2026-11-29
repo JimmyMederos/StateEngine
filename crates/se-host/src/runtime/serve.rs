@@ -381,11 +381,10 @@ async fn serve_external_exchange(
 ) -> Result<Option<HostedConnection>> {
     let active_binding = Arc::clone(&exchange.connection.grant.external_active);
     let result = match call {
-        // Mutating Owner lifecycle calls must survive an Owner client disconnect
+        // Calls that can mint or retire a seat must survive a client disconnect
         // once admitted so lease registration + bridge delivery (or rollback)
         // always runs to completion on the host.
-        super::admission::external::ExternalCall::Approve { .. }
-        | super::admission::external::ExternalCall::Revoke { .. } => {
+        call if call.must_complete() => {
             let task_router = router.clone();
             let task_deadline = deadline.clone();
             let task_binding = Arc::clone(&active_binding);

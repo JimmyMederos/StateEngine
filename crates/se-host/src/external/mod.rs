@@ -83,6 +83,12 @@ pub enum ExternalRequest {
     List { project: Option<ProjectId> },
     /// Owner approves a pending claim once, minting the external seat atomically.
     Approve { claim_id: String },
+    /// Owner approves an exact pending claim ID, or else the one pending claim
+    /// open for an agent name or ID.
+    ApproveTarget {
+        project: Option<ProjectId>,
+        target: String,
+    },
     /// Owner revokes an active external seat by agent name/ID (or exact session).
     Revoke {
         project: Option<ProjectId>,
@@ -120,6 +126,15 @@ impl ExternalRequest {
                 validate_claim_id(claim_id)
             }
             Self::List { .. } => Ok(()),
+            Self::ApproveTarget { target, .. } => {
+                if target.is_empty() || target.len() > 80 {
+                    return Err(SeError::invalid(
+                        "external approve target",
+                        "a pending claim ID or an agent name or ID",
+                    ));
+                }
+                Ok(())
+            }
             Self::Revoke { agent, .. } => {
                 if agent.is_empty() || agent.len() > 64 {
                     return Err(SeError::invalid(
@@ -161,7 +176,7 @@ impl ExternalRequest {
 pub(crate) fn inactive_seat() -> SeError {
     SeError::invalid(
         "external seat",
-        "an active unexpired external seat for this agent; it was revoked, expired, or disconnected. Reconnect its bridge with `se mcp --as <agent>` and approve it with `se external approve`",
+        "an active unexpired external seat for this agent; it was revoked, expired, or disconnected. Approve its bridge's new claim with `se external approve <agent>`, or restart the bridge (`se mcp --stdio --as <agent>`) as the Owner outside every agent tree",
     )
 }
 

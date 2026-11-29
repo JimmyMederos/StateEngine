@@ -102,7 +102,7 @@ fn transport_command() -> Command {
                 .subcommand(
                     Command::new("approve")
                         .about("Approve a pending external seat claim once")
-                        .arg(Arg::new("claim_id").required(true)),
+                        .arg(Arg::new("target").required(true)),
                 )
                 .subcommand(
                     Command::new("revoke")
@@ -220,11 +220,11 @@ fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
                 (ExternalRequest::List { project }, false)
             }
             Some(("approve", sub)) => {
-                let claim_id = sub
-                    .get_one::<String>("claim_id")
-                    .cloned()
-                    .ok_or_else(|| SeError::invalid("claim_id", "a pending claim ID"))?;
-                (ExternalRequest::Approve { claim_id }, false)
+                let target = sub.get_one::<String>("target").cloned().ok_or_else(|| {
+                    SeError::invalid("approve target", "a pending claim ID or agent name or ID")
+                })?;
+                let project = resolve_optional_project(&cx, project_arg.as_deref())?;
+                (ExternalRequest::ApproveTarget { project, target }, false)
             }
             Some(("revoke", sub)) => {
                 let agent = sub
@@ -310,6 +310,21 @@ fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
             crate::render::error::write(&err, &RenderCx::default(), json, &mut stdout, &mut stderr)
         }
     }
+}
+
+/// A bridge approves its own pending claim with the same Owner proof and host
+/// checks as `se external approve`, so it binds only outside every agent tree.
+pub(crate) fn approve_own_claim(home: &std::path::Path, claim_id: &str) -> Result<()> {
+    let cx = crate::bootstrap::Bootstrap::resolve_owner(
+        Some(home.to_path_buf()),
+        true,
+        true,
+        "external seat control",
+    )?;
+    let request = ExternalRequest::Approve {
+        claim_id: claim_id.to_owned(),
+    };
+    send_owner_external(&cx, request, Duration::from_secs(30)).map(drop)
 }
 
 fn send_owner_external(

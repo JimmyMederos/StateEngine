@@ -239,10 +239,17 @@ are not shipped.
   a dirty worktree after those safety checks pass).
 - **External seats.** To let an external MCP client join a project without StateEngine
   launching its process, register the agent with `se agent add NAME --external`, connect
-  the client through `se mcp --as NAME`, and approve the printed claim out of band with
-  Owner authority outside any StateEngine-managed agent tree (a human terminal or your own
-  standalone agent; StateEngine child seats are refused) using `se external list` and
-  `se external approve CLAIM_ID`. Revoke at any time with `se external revoke NAME`.
+  the client through `se mcp --stdio --as NAME`. A bridge you start outside every
+  StateEngine-managed agent tree approves its own claim with the same Owner checks as
+  `se external approve`, so the seat binds with no manual step, including after the client
+  restarts its bridge. A bridge that is still connected keeps its seat; the new claim then
+  waits. A bridge that stays running never approves itself again: after `se external
+  revoke`, an expiry or a host restart, its next claim waits for your approval. A bridge inside an agent tree, or one started with `--require-approval`, prints a
+  pending claim: approve it out of band with Owner authority
+  outside any StateEngine-managed agent tree (StateEngine child seats are refused) using
+  `se external approve NAME` (the agent's one pending claim) or `se external approve
+  CLAIM_ID`; `se external list` shows every pending claim. Revoke at any time with
+  `se external revoke NAME`.
   Destructive operations (`forget`, `restore`, `remove`, `uninstall` without `--yes`, and
   `doctor --fix`) still require a human terminal. External seats enforce per-agent exclusivity against
   managed launches, expire after 8 hours or on bridge disconnect/host restart, and use

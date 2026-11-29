@@ -112,6 +112,83 @@ async fn ensure_agent_clear_locked(
     }
 }
 
+/// How long an approval waits for the agent's current external seat to retire
+/// before the live-seat conflict check decides. A client restarting its bridge
+/// opens the new claim moments before the old bridge's disconnect lands.
+const SUPERSEDE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Give a disconnecting bridge's seat a bounded chance to retire. A seat that
+/// stays connected is never superseded: the conflict check refuses it.
+async fn await_retiring_seat(
+    router: &HostedRouter,
+    project_id: &ProjectId,
+    agent_id: &AgentId,
+    shutdown: &tokio::sync::watch::Receiver<Option<Deadline>>,
+) -> Result<()> {
+    let Some(lease) =
+        router
+            .execution
+            .external
+            .active_lease(project_id, agent_id, now_unix_micros()?)?
+    else {
+        return Ok(());
+    };
+    let mut retired = lease.retired.subscribe();
+    let mut shutdown = shutdown.clone();
+    // Each outcome falls through to the conflict check, which decides.
+    tokio::select! {
+        _ = shutdown.changed() => {}
+        _ = tokio::time::timeout(SUPERSEDE_GRACE, retired.wait_for(|retired| *retired)) => {}
+    }
+    Ok(())
+}
+
+/// Owner approves an exact pending claim ID, or else the single pending claim
+/// open for an agent name or ID; zero or several matching claims refuse.
+pub(crate) async fn approve_target(
+    router: &HostedRouter,
+    project: Option<&ProjectId>,
+    target: &str,
+    deadline: &Deadline,
+    shutdown: &tokio::sync::watch::Receiver<Option<Deadline>>,
+) -> Result<ExternalApproveOutput> {
+    let now_us = now_unix_micros()?;
+    let registry = &router.execution.external;
+    // A claim-ID-shaped target names exactly that claim in any project and never
+    // falls back to an agent; the project only narrows an agent name or ID.
+    let claim_id = if validate_claim_id(target).is_ok() {
+        target.to_owned()
+    } else {
+        let pending = registry.list(project, now_us)?.pending_claims;
+        let mut matching: Vec<String> = pending
+            .into_iter()
+            .filter(|claim| claim.agent_id.as_str() == target || claim.agent_name == target)
+            .map(|claim| claim.claim_id)
+            .collect();
+        match matching.len() {
+            1 => matching.remove(0),
+            0 => {
+                return Err(SeError::invalid(
+                    "external approve target",
+                    &format!(
+                        "a pending claim ID, or an agent with one pending claim; `{target}` has none. Start its bridge with `se mcp --stdio --as <agent>`, then check `se external list`"
+                    ),
+                ));
+            }
+            count => {
+                return Err(SeError::invalid(
+                    "external approve target",
+                    &format!(
+                        "an agent with exactly one pending claim; `{target}` has {count} ({}). Approve one by ID with `se external approve <claim-id>`",
+                        matching.join(", ")
+                    ),
+                ));
+            }
+        }
+    };
+    approve_claim(router, &claim_id, deadline, shutdown).await
+}
+
 /// Owner approves a pending claim once. Serialized per `(project_id, agent_id)`
 /// from preflight through registry publication and bridge handoff, and retained
 /// through the writer's authoritative durable outcome.
@@ -127,6 +204,7 @@ pub(crate) async fn approve_claim(
         .execution
         .external
         .peek_claim(claim_id, host_generation)?;
+    await_retiring_seat(router, &peeked.project_id, &peeked.agent_id, shutdown).await?;
     let _agent_guard = router
         .execution
         .external
