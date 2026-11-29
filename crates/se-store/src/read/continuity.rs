@@ -2,6 +2,17 @@
 //! captured turns. No full-history scan.
 use super::*;
 impl SqliteSnapshot {
+    pub(super) fn count_active_peers(&self, agent: &AgentId) -> StoreResult<u64> {
+        let project = self.project_bytes()?;
+        let own = self.agent_bytes(agent)?;
+        let count: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE project_id=? AND state='active' AND agent_id<>?",
+            crate::sql_value::sql_params![project, own],
+            |row| row.get(0),
+        ).map_err(|error| self.read_sql(error))?;
+        u64::try_from(count).map_err(invalid)
+    }
+
     /// The newest turns after `since`, oldest first, with the older turns
     /// this bounded tail left out counted exactly in `omitted_before`.
     pub(super) fn read_recent_turns(

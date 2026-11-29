@@ -14,6 +14,7 @@ use se_types::{OmissionReason, PageRequest, Read, Result, SeError, Window};
 use std::{num::NonZeroU32, time::Duration};
 
 pub(super) struct Gathered {
+    pub seat: SeatContext,
     pub working: Read<ContinuityWorkingState>,
     pub unread: se_types::Page<crate::ops::MessageRow>,
     pub unread_total: u64,
@@ -115,6 +116,7 @@ pub(super) fn gather<R: Snapshot>(
     input: &Resume,
     identity: &Identity,
     limit: u16,
+    orient: bool,
     cx: &mut Cx<'_, R>,
 ) -> Result<Gathered> {
     let agent = &identity.principal.agent.id;
@@ -131,7 +133,14 @@ pub(super) fn gather<R: Snapshot>(
     let working = receipt::working_state_get(agent.clone(), cx)?
         .value
         .map(|value| working_entry(value, working_baseline, input.since.is_some()));
-    let mail = unread(identity, limit, input.byte_budget, cx)?;
+    let compact = orient && limit <= DEFAULT_RESUME_LIMIT && input.byte_budget <= DEFAULT_BYTES;
+    // The exact unread count is independent of this preview page.
+    let mail = unread(
+        identity,
+        if compact { 1 } else { limit },
+        input.byte_budget,
+        cx,
+    )?;
     let unread_total = unread_report(&mail, &mut attention)?;
     let mut omissions = Vec::new();
     let mut failures = Vec::new();
@@ -155,14 +164,25 @@ pub(super) fn gather<R: Snapshot>(
         .map_err(|e| store_error(&e))?;
     window_omission(
         "recent_turns",
+        identity.principal.preview
+            && orient
+            && limit == DEFAULT_RESUME_LIMIT
+            && input.byte_budget == DEFAULT_BYTES
+            && input.since.is_none(),
         turns.window(),
         &identity.history()?,
         "stateengine_event_read",
         &mut omissions,
     );
     let window = turns.window().clone();
-    let (recent, unreadable_turns, previewed_turns) =
-        recent_turns(agent, &cx.admission.scope, identity, turns, &mut failures)?;
+    let (recent, unreadable_turns, previewed_turns) = recent_turns(
+        agent,
+        &cx.admission.scope,
+        identity,
+        turns,
+        &mut failures,
+        orient && input.byte_budget <= DEFAULT_BYTES,
+    )?;
     let window = turn_omissions(
         window,
         &recent,
@@ -172,7 +192,13 @@ pub(super) fn gather<R: Snapshot>(
         &mail,
         &mut omissions,
     )?;
+    let seat = if orient {
+        seat_context(agent, cx, &mut failures)
+    } else {
+        SeatContext::default()
+    };
     Ok(Gathered {
+        seat,
         working,
         unread: mail.page,
         unread_total,
@@ -184,6 +210,48 @@ pub(super) fn gather<R: Snapshot>(
         attention,
         failures,
     })
+}
+
+#[derive(Default)]
+pub(super) struct SeatContext {
+    pub assignments: Vec<se_types::code::AssignmentLink>,
+    pub more_assignments: bool,
+    pub captain: Option<se_types::ActorRef>,
+    pub active_peers: Option<u64>,
+}
+
+fn seat_context<R: Snapshot>(
+    agent: &se_types::AgentId,
+    cx: &mut Cx<'_, R>,
+    failures: &mut Vec<se_types::ErrorBody>,
+) -> SeatContext {
+    let (assignments, more_assignments) = match crate::ops::assignment::held(agent, cx) {
+        Ok(held) => held,
+        Err(error) => {
+            failures.push(error.body);
+            (Vec::new(), true)
+        }
+    };
+    let captain = match crate::ops::captain::show(cx) {
+        Ok(output) => output.captain,
+        Err(error) => {
+            failures.push(error.body);
+            None
+        }
+    };
+    let active_peers = match cx.read.active_peer_count(agent) {
+        Ok(count) => Some(count),
+        Err(error) => {
+            failures.push(store_error(&error).body);
+            None
+        }
+    };
+    SeatContext {
+        assignments,
+        more_assignments,
+        captain,
+        active_peers,
+    }
 }
 
 fn cursor_attention<R: Snapshot>(
@@ -257,6 +325,7 @@ fn recent_turns(
     identity: &Identity,
     turns: se_types::Page<se_store::StoredEvent>,
     failures: &mut Vec<se_types::ErrorBody>,
+    compact: bool,
 ) -> Result<(Vec<RecentTurn>, u64, u64)> {
     let mut recent = Vec::new();
     let mut unreadable_turns = 0u64;
@@ -291,7 +360,7 @@ fn recent_turns(
             );
             continue;
         };
-        let preview = clip(&text, 1600).to_owned();
+        let preview = clip(&text, if compact { 320 } else { 1600 }).to_owned();
         if preview.len() != text.len() {
             previewed_turns += 1;
         }
@@ -349,6 +418,7 @@ fn turn_omissions(
     }
     window_omission(
         "unread",
+        false,
         mail.page.window(),
         &mail_command(identity)?,
         "stateengine_msg_list",
@@ -383,6 +453,7 @@ pub(super) fn omission(
 }
 fn window_omission(
     section: &str,
+    default_tail: bool,
     window: &Window,
     command: &AgentCommand,
     tool: &str,
@@ -391,6 +462,7 @@ fn window_omission(
     if !window.complete() {
         let reason = match window.omitted().reason {
             Some(OmissionReason::Budget) => "source byte budget",
+            Some(OmissionReason::Limit) if default_tail => DEFAULT_TAIL_REASON,
             Some(OmissionReason::Limit) => "source row limit",
             Some(OmissionReason::Unreadable) => "source unreadable",
             _ => "source incomplete",
@@ -417,7 +489,13 @@ pub(super) fn resume_command(
     identity: &Identity,
     since: Option<&se_types::Cursor>,
 ) -> Result<AgentCommand> {
-    let mut words = vec!["resume".into(), "--budget".into(), "1048576".into()];
+    let mut words = vec![
+        "resume".into(),
+        "--budget".into(),
+        "1048576".into(),
+        "--limit".into(),
+        "100".into(),
+    ];
     if identity.principal.preview {
         words.extend(["--preview".into(), identity.principal.agent.id.to_string()]);
     }

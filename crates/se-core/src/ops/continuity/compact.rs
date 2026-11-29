@@ -67,6 +67,37 @@ pub(super) fn recovery(value: &mut ResumeOutput) -> bool {
     changed
 }
 
+/// Keep one runnable scoped command, plus tool names and record IDs for the
+/// other reads, when a small packet cannot afford repeated shell commands.
+pub(super) fn tool_hints(value: &mut ResumeOutput) -> bool {
+    let mut changed = false;
+    let mut keep_one = true;
+    for omission in &mut value.omissions {
+        if !omission.command.is_empty() {
+            if keep_one {
+                keep_one = false;
+            } else {
+                omission.command.clear();
+                omission.argv.clear();
+                changed = true;
+            }
+        }
+    }
+    if keep_one {
+        return false;
+    }
+    for turn in &mut value.recent_turns {
+        changed |= !turn.command.is_empty();
+        turn.command.clear();
+        turn.argv.clear();
+    }
+    if let se_types::Read::Present { value: state } = &mut value.working_state {
+        changed |= state.command.take().is_some();
+        state.argv = None;
+    }
+    changed
+}
+
 pub(super) fn expanded(value: &mut ResumeOutput, command: crate::ops::AgentCommand) -> bool {
     if value
         .omissions

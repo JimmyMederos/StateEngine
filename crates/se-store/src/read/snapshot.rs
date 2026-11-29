@@ -239,30 +239,14 @@ impl Snapshot for SqliteSnapshot {
         )
     }
     fn open_assignments(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>> {
-        self.require_local_port()?;
-        if self.info.schema_version < 16 {
-            return Err(fail(
-                StoreErrorCode::MigrationFailed,
-                "Assignments need a store upgrade; run se up for this data home, then retry.",
-            ));
-        }
-        let p = self.project_bytes()?;
-        let mut filter = "project_id=? AND state IN ('open','working','blocked')".to_string();
-        let mut keys = vec![rusqlite::types::Value::Blob(p)];
-        if let Visibility::SelfOnly(agent) = &self.scope.visibility
-            && !self.is_assignment_captain(agent)?
-        {
-            let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-            keys.push(rusqlite::types::Value::Blob(key(
-                &self.db,
-                "agent",
-                agent.as_str(),
-                &scope,
-                false,
-            )?));
-            filter.push_str(" AND assignee_id=?");
-        }
-        self.list_heads("assignments", "opened_seq", &filter, keys, budget)
+        self.read_open_assignments(None, budget)
+    }
+    fn held_assignments(
+        &mut self,
+        agent: &AgentId,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>> {
+        self.read_open_assignments(Some(agent), budget)
     }
     fn principal(&mut self, id: Actor) -> StoreResult<Read<ProjectionRecord>> {
         if self.scope.admission.scope == Scope::Registry {
@@ -630,6 +614,10 @@ impl Snapshot for SqliteSnapshot {
                 occurred_at_us,
             },
         })
+    }
+    fn active_peer_count(&mut self, agent: &AgentId) -> StoreResult<u64> {
+        self.require_local_port()?;
+        self.count_active_peers(agent)
     }
     fn sessions(&mut self, _budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>> {
         self.require_local_port()?;

@@ -1,4 +1,4 @@
-"""Protects: a 4 KiB resume returns useful, honest partial context over real MCP.
+"""Protects: a bounded resume returns useful, honest partial context over real MCP.
 Only the native provider protocol is doubled; store, authentication and both
 transports are real. Run --se EXACT_IMAGE --output NEW_OWNED_DIRECTORY.
 """
@@ -125,7 +125,7 @@ else:
                 (args.output / f"wire-{len(result['responses']):02d}-{door}.json").write_bytes(wire)
                 response = json.loads(wire)
                 result["responses"].append({"door": door, "bytes": used,
-                                            "budget": arguments.get("byte_budget", 4096)})
+                                            "budget": arguments.get("byte_budget", 8192)})
                 return response, used
 
             for phase in ("absent-notes", "saved-notes"):
@@ -138,13 +138,14 @@ else:
                         identifier = f'{door}-λ-"\\-frame'
                         response, used = exchange(door, identifier,
                                                  {"byte_budget": 4096} if explicit else {})
-                        assert used <= 4096, ("complete wire exceeds 4 KiB", used)
+                        budget = 4096 if explicit else 8192
+                        assert used <= budget, ("complete wire exceeds requested budget", used)
                         assert response["id"] == identifier, response
                         assert "error" not in response and not response["result"].get("isError"), response
                         content = response["result"]["content"]
                         assert len(content) == 1 and content[0]["type"] == "text", response
                         body = json.loads(content[0]["text"])
-                        assert body["budget"] == {"limit_bytes": 4096, "used_bytes": used}, body
+                        assert body["budget"] == {"limit_bytes": budget, "used_bytes": used}, body
                         assert body["principal"]["agent"]["id"] == f.agent, body
                         assert body["principal"]["project"]["id"] == f.project, body
                         assert body["principal"]["session_id"] == f.session, body
@@ -168,7 +169,7 @@ else:
                             assert follow.get("schema") != "se.error/v1", follow
                             assert unread() == sent, "read-only recovery acknowledged unread mail"
                             recovered = True
-                    result["checks"].append(f"{phase}/{door}: default and explicit 4 KiB fit complete wire with useful partial context and unchanged unread mail")
+                    result["checks"].append(f"{phase}/{door}: default 8 KiB and explicit 4 KiB fit complete wire with useful partial context and unchanged unread mail")
                 result["checks"].append("advertised exact-home/project read-next argv executes and preserves unread state")
             response, used = exchange("stdio", "x" * 5000, {"byte_budget": 4096})
             assert used <= 4096 and response.get("error") and response["id"] is None, response

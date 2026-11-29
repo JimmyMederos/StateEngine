@@ -2,8 +2,13 @@ use crate::ops::{MessageRow, WorkingStateValue, inputs::Validate};
 use schemars::JsonSchema;
 use se_types::{AgentId, Cursor, Named, Page, ProjectId, Read, Result, SeError, SessionId, Window};
 use serde::{Deserialize, Serialize};
-pub const DEFAULT_BYTES: u32 = 4096;
+pub const DEFAULT_BYTES: u32 = 8192;
 pub const MAX_BYTES: u32 = 1048576;
+pub(super) const DEFAULT_RESUME_LIMIT: u16 = 3;
+pub(super) const DEFAULT_TAIL_REASON: &str = "default turn preview limit";
+fn default_resume_limit() -> u16 {
+    DEFAULT_RESUME_LIMIT
+}
 pub fn default_limit() -> u16 {
     20
 }
@@ -11,7 +16,7 @@ pub fn default_bytes() -> u32 {
     DEFAULT_BYTES
 }
 // Linked session context includes the provider envelope and assembled input.
-// Preserve that separate wire contract; compact CLI/MCP resume uses 4 KiB.
+// Preserve that separate wire contract; compact CLI/MCP resume uses 8 KiB.
 pub fn default_context_bytes() -> u32 {
     32768
 }
@@ -22,7 +27,7 @@ pub struct Resume {
     #[serde(skip)]
     #[schemars(skip)]
     pub source_failure: Option<se_types::ErrorBody>,
-    #[serde(default = "default_limit")]
+    #[serde(default = "default_resume_limit")]
     pub limit: u16,
     #[serde(default)]
     pub since: Option<Cursor>,
@@ -138,6 +143,17 @@ pub struct ContinuityWorkingState {
 pub struct ResumeOutput {
     pub schema_version: u8,
     pub resume_status: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub assignments: Vec<se_types::code::AssignmentLink>,
+    #[serde(default)]
+    pub more_assignments: bool,
+    #[serde(default)]
+    pub captain: Option<se_types::ActorRef>,
+    /// Other seats with an active session recorded in this store.
+    #[serde(default)]
+    pub active_peers: Option<u64>,
     pub principal: ContinuityPrincipal,
     pub generated_at: String,
     pub since: Option<Cursor>,
@@ -163,15 +179,25 @@ pub struct ResumeOutput {
 }
 impl ResumeOutput {
     pub fn exit_code(&self) -> u8 {
-        // Owner inspection can fit a healthy history to its packet budget.
-        // Keep complete=false and the recovery commands; actual agent resumes
-        // and missing/unreadable sources still require their existing reads.
+        // A healthy owner preview can succeed with a bounded history tail.
+        let default_tail = self
+            .omissions
+            .iter()
+            .any(|item| item.reason == DEFAULT_TAIL_REASON);
         let preview_turn_budget_only = self.principal.preview
             && self.unread.window().complete()
+            && !self.more_assignments
             && !self.omissions.is_empty()
             && self.omissions.iter().all(|item| {
-                item.section == "recent_turns"
-                    && item.reason == "packet byte budget"
+                (matches!(
+                    (item.section.as_str(), item.reason.as_str()),
+                    (
+                        "recent_turns",
+                        "packet byte budget" | "byte budget" | DEFAULT_TAIL_REASON
+                    )
+                ) || (default_tail
+                    && item.section == "recent_turn_content"
+                    && item.reason == "UTF-8 content preview"))
                     && item.count.is_some_and(|count| count > 0)
             });
         if self.resume_status == "integrity_blocked"

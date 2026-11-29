@@ -16,10 +16,14 @@ pub(super) fn resume_at(
     home: Option<&std::path::Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    if !value.summary.is_empty() {
+        writeln!(out, "{}", value.summary)?;
+    }
     status_header(value, out)?;
     working_state_section(value, out)?;
     waiting_section(value, out)?;
     changed_section(value, out)?;
+    assignments_section(value, out)?;
     orientation_section(value, out)?;
     followup_sections(value, out)?;
     continue_command(value, home, out)
@@ -61,6 +65,12 @@ fn status_header(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
             ""
         }
     )?;
+    if let Some(captain) = &value.captain {
+        writeln!(out, "Captain: {}", captain.name)?;
+    }
+    if let Some(peers) = value.active_peers {
+        writeln!(out, "Other active sessions: {peers}")?;
+    }
     if let Some(session) = &value.principal.session_id {
         writeln!(out, "Session: {session}")?;
     }
@@ -69,7 +79,7 @@ fn status_header(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
         "This reads saved context only; provider sign-in and task completion are not checked."
     )
 }
-/// The Atlas map and this agent's open assignments, when attached.
+/// The Atlas map, when attached.
 fn orientation_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
     let Some(orientation) = &value.orientation else {
         return Ok(());
@@ -105,9 +115,17 @@ fn orientation_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
         (None, Some(note)) => writeln!(out, "No Atlas map: {note}.")?,
         (None, None) => (),
     }
-    if !orientation.assignments.is_empty() || orientation.more_assignments {
+    Ok(())
+}
+
+fn assignments_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+    let (links, more) = match &value.orientation {
+        Some(legacy) if value.summary.is_empty() => (&legacy.assignments, legacy.more_assignments),
+        _ => (&value.assignments, value.more_assignments),
+    };
+    if !links.is_empty() || more {
         writeln!(out, "Your open assignments:")?;
-        for link in &orientation.assignments {
+        for link in links {
             writeln!(
                 out,
                 "  {} {}{}",
@@ -119,7 +137,7 @@ fn orientation_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
                     .unwrap_or_default()
             )?;
         }
-        if orientation.more_assignments {
+        if more {
             writeln!(out, "  More may exist: se assignment list")?;
         }
     }
@@ -217,7 +235,7 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
             "Recent {} turn at {} [{}]: {}",
             turn.role, turn.at, turn.event_id, turn.preview
         )?;
-        if !turn.complete {
+        if !turn.complete && !turn.command.is_empty() {
             writeln!(out, "Full turn: {}", turn.command)?;
         }
     }
@@ -239,7 +257,17 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
                 .unwrap_or_else(|| "count unavailable".into()),
             omitted.reason,
             if omitted.command.is_empty() {
-                "use the expanded resume command below"
+                value
+                    .omissions
+                    .iter()
+                    .find(|other| other.tool == omitted.tool && !other.command.is_empty())
+                    .or_else(|| {
+                        value
+                            .omissions
+                            .iter()
+                            .find(|other| other.section == "recovery_commands")
+                    })
+                    .map_or(omitted.tool.as_str(), |other| other.command.as_str())
             } else {
                 &omitted.command
             }

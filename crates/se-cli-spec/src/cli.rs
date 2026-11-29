@@ -611,12 +611,12 @@ fn input_command_ops(name: &str, c: Command) -> Command {
             )
             .arg(
                 value("budget")
-                    .default_value("4096")
+                    .default_value("8192")
                     .help("Maximum UTF-8 bytes in the JSON reply (1024..1048576)"),
             )
             .arg(
                 value("limit")
-                    .default_value("20")
+                    .default_value("3")
                     .help("Maximum recent turns per section (1..100)"),
             )
             .arg(

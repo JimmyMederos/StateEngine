@@ -64,7 +64,7 @@ fn commands(value: &Value, out: &mut Vec<(Vec<String>, String)>) -> Check {
     Ok(())
 }
 #[test]
-fn preview_succeeds_when_only_turns_are_omitted_for_packet_budget() -> Check {
+fn default_preview_reports_the_bounded_turn_tail() -> Check {
     let f = Fixture::new()?;
     let (mut store, lease) = f.direct()?;
     let session = seed_preview_fixture(&f, &mut store, &lease)?;
@@ -82,7 +82,7 @@ fn preview_succeeds_when_only_turns_are_omitted_for_packet_budget() -> Check {
         "--preview",
         f.a.as_str(),
     ];
-    preview_modes_succeed(&f, args)?;
+    preview_modes_show_partial_context(&f, args)?;
     // A source-page limit is distinct from intentionally fitting the packet.
     let mut limited = args.map(str::to_owned).to_vec();
     limited.extend(["--limit", "1", "--budget", "32768", "--json"].map(str::to_owned));
@@ -187,7 +187,7 @@ fn bound_resume_still_blocks(
     Ok(())
 }
 
-fn preview_modes_succeed(f: &Fixture, args: [&str; 7]) -> Check {
+fn preview_modes_show_partial_context(f: &Fixture, args: [&str; 7]) -> Check {
     for mode in ["--json", "--no-color", "--quiet"] {
         let mut words = args.map(str::to_owned).to_vec();
         words.push(mode.into());
@@ -205,17 +205,19 @@ fn preview_modes_succeed(f: &Fixture, args: [&str; 7]) -> Check {
             assert_eq!(value["resume_status"], "needs_read");
             assert_eq!(value["required_reads"].as_array().ok_or("reads")?.len(), 1);
             let omissions = value["omissions"].as_array().ok_or("omissions")?;
-            assert!(!omissions.is_empty());
             assert!(
                 omissions
                     .iter()
-                    .all(|item| item["section"] == "recent_turns"
-                        && item["reason"] == "packet byte budget")
+                    .any(|item| item["section"] == "recent_turns"
+                        && item["reason"] == "default turn preview limit")
             );
-            assert!(serde_json::to_vec(&value)?.len() <= 4096);
+            assert!(serde_json::to_vec(&value)?.len() <= 8192);
         } else if mode == "--no-color" {
             let text = String::from_utf8(output.stdout)?;
-            assert!(text.contains("Omitted recent_turns") && text.contains("packet byte budget"));
+            assert!(
+                text.contains("Omitted recent_turns")
+                    && text.contains("default turn preview limit")
+            );
             assert!(text.contains("complete: false"));
         }
     }

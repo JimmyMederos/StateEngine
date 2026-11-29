@@ -139,20 +139,15 @@ fn short_circuit_state(state: &IndexState) -> Option<ResumeCodeState> {
 }
 /// The map may take this long on top of the code context. The resume stops
 /// waiting there and says so; the late read is interrupted and ends alone.
-const MAP_DEADLINE: Duration = Duration::from_millis(15);
-/// Open assignments read to find this agent's; more are reported as cut short.
-const ASSIGNMENT_PAGE: u16 = 50;
-
-/// The agent's orientation: the index's map when it can be read in time, and
-/// the open assignments the store tracks for the agent. Never fails: a part
-/// that cannot be read says so in place.
+const MAP_DEADLINE: Duration = Duration::from_millis(50);
+/// Attach the map to the seat's assignment context within the read deadline.
 fn orientation(
     owner: &AtlasOwnerPort,
-    read: &mut SqliteSnapshot,
     admission: &Admission,
+    assignments: Vec<AssignmentLink>,
+    more_assignments: bool,
 ) -> Orientation {
-    let (Scope::Project(project), Actor::Agent(viewer)) = (&admission.scope, &admission.actor)
-    else {
+    let Scope::Project(project) = &admission.scope else {
         return Orientation {
             map: None,
             map_note: Some("no bound project agent".into()),
@@ -165,14 +160,13 @@ fn orientation(
     let (map, map_note) = match owner.within(deadline, move |port| read_map(port, &bound, deadline))
     {
         Bounded::Done(found) => found,
-        Bounded::Late => (None, Some("over its 15 ms time budget".into())),
+        Bounded::Late => (None, Some("over its map time budget".into())),
         Bounded::Busy => (
             None,
             Some("skipped while an earlier map read finishes".into()),
         ),
         Bounded::Failed(reason) => (None, Some(format!("unreadable: {reason}"))),
     };
-    let (assignments, more_assignments) = assignments(read, admission, viewer);
     Orientation {
         map,
         map_note,
@@ -193,7 +187,7 @@ fn read_map(
                 .and_then(|engine| engine.repo_map(deadline))
             {
                 Ok(Some(map)) => (Some(map), None),
-                Ok(None) => (None, Some("over its 15 ms time budget".into())),
+                Ok(None) => (None, Some("over its map time budget".into())),
                 Err(error) => (None, Some(format!("unreadable: {}", error.body.message()))),
             }
         }
@@ -207,37 +201,15 @@ fn read_map(
         Err(error) => (None, Some(format!("unreadable: {}", error.body.message()))),
     }
 }
-/// This agent's open assignments from the first page of the project's.
-fn assignments(
+fn held_assignments(
     read: &mut SqliteSnapshot,
     admission: &Admission,
     viewer: &se_types::AgentId,
 ) -> (Vec<AssignmentLink>, bool) {
-    let mut cx = se_core::commit::Cx { read, admission };
-    let input = se_core::ops::assignment::AssignmentList {
-        limit: ASSIGNMENT_PAGE,
-        cursor: None,
-    };
-    let Ok(page) = se_core::ops::assignment::list(input, &mut cx) else {
-        return (Vec::new(), true);
-    };
-    let more = !page.page.window().complete() || page.page.next().is_some();
-    let links = page
-        .page
-        .into_items()
-        .into_iter()
-        .filter(|row| &row.assignee == viewer)
-        .map(|row| AssignmentLink {
-            id: row.id,
-            state: row.state,
-            preview: match row.preview {
-                Some(Read::Present { value }) => Some(value),
-                _ => None,
-            },
-        })
-        .collect();
-    (links, more)
+    se_core::ops::assignment::held(viewer, &mut se_core::commit::Cx { read, admission })
+        .unwrap_or_else(|_| (Vec::new(), true))
 }
+
 fn failed(error: &SeError) -> ResumeCodeState {
     if matches!(
         error.body.detail(),
@@ -256,12 +228,9 @@ pub fn attach(
     output: &mut se_core::ops::AnyOutput,
     context_bytes: Option<u32>,
 ) -> Result<()> {
-    if !matches!(
-        (&admission.actor, &admission.session),
-        (Actor::Agent(_), Some(_))
-    ) {
+    let (Actor::Agent(viewer), Some(_)) = (&admission.actor, &admission.session) else {
         return Ok(());
-    }
+    };
     if !matches!(
         output,
         se_core::ops::AnyOutput::Resume(_) | se_core::ops::AnyOutput::SessionContext(_)
@@ -285,10 +254,8 @@ pub fn attach(
                     600,
                 )?,
             }
-            se_core::orientation::attach_resume(
-                &mut value.value,
-                orientation(owner, read, admission),
-            )?;
+            let orientation = orientation(owner, admission, Vec::new(), false);
+            se_core::orientation::attach_resume(&mut value.value, orientation)?;
         }
         se_core::ops::AnyOutput::SessionContext(value) => {
             let bytes = context_bytes.ok_or_else(|| {
@@ -313,9 +280,10 @@ pub fn attach(
                     600,
                 )?,
             }
+            let (assignments, more) = held_assignments(read, admission, viewer);
             se_core::orientation::attach_context(
                 &mut value.value,
-                orientation(owner, read, admission),
+                orientation(owner, admission, assignments, more),
                 bytes,
             )?;
         }
@@ -345,5 +313,10 @@ pub fn attach_model(
     drop(se_core::atlas_resume::attach_model_input(
         text, source, project, viewer, maximum, 600,
     )?);
-    se_core::orientation::attach_model_input(text, orientation(owner, read, admission), maximum)
+    let (assignments, more) = held_assignments(read, admission, viewer);
+    se_core::orientation::attach_model_input(
+        text,
+        orientation(owner, admission, assignments, more),
+        maximum,
+    )
 }

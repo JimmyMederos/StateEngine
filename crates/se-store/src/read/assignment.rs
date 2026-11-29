@@ -2,6 +2,34 @@
 use super::*;
 
 impl SqliteSnapshot {
+    pub(super) fn read_open_assignments(
+        &mut self,
+        assignee: Option<&AgentId>,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>> {
+        self.require_local_port()?;
+        if self.info.schema_version < 16 {
+            return Err(fail(
+                StoreErrorCode::MigrationFailed,
+                "Assignments need a store upgrade; run se up for this data home, then retry.",
+            ));
+        }
+        let p = self.project_bytes()?;
+        let mut filter = "project_id=? AND state IN ('open','working','blocked')".to_string();
+        let mut keys = vec![rusqlite::types::Value::Blob(p)];
+        let assignee = match (assignee, &self.scope.visibility) {
+            (None, Visibility::SelfOnly(agent)) if !self.is_assignment_captain(agent)? => {
+                Some(agent)
+            }
+            (assignee, _) => assignee,
+        };
+        if let Some(agent) = assignee {
+            keys.push(rusqlite::types::Value::Blob(self.agent_bytes(agent)?));
+            filter.push_str(" AND assignee_id=?");
+        }
+        self.list_heads("assignments", "opened_seq", &filter, keys, budget)
+    }
+
     pub(super) fn is_assignment_captain(&self, agent: &AgentId) -> StoreResult<bool> {
         if let Some(captain) = self.assignment_captain.get() {
             return Ok(captain.as_ref() == Some(&Actor::Agent(agent.clone())));

@@ -50,6 +50,7 @@ struct Prepared {
     section: Section,
     advance: Option<ResumeAdvance>,
     retrieval: Option<AtlasCursor>,
+    current: bool,
     project: ProjectId,
     viewer: AgentId,
     root: Option<RootId>,
@@ -131,6 +132,7 @@ impl Prepared {
             },
             advance,
             retrieval,
+            current: source.index.negative_complete(),
             project: project.clone(),
             viewer: viewer.clone(),
             root: Some(source.index.root),
@@ -151,6 +153,7 @@ impl Prepared {
             },
             advance: None,
             retrieval: None,
+            current: false,
             project,
             viewer,
             root: None,
@@ -271,6 +274,11 @@ fn attach_resume_prepared(
             "one attachment per packet",
         ));
     }
+    let cold = output.since.is_none()
+        && prepared
+            .advance
+            .as_ref()
+            .is_some_and(|advance| advance.expected_cursor.is_none());
     if output.principal.preview || output.principal.session_id.is_none() {
         prepared.advance = None;
     }
@@ -284,7 +292,14 @@ fn attach_resume_prepared(
         if !prepared.fit(limit)? {
             return Ok(None);
         }
-        output.complete = was_complete && prepared.section.code_status.complete;
+        let status = &prepared.section.code_status;
+        output.complete = was_complete
+            && (status.complete
+                || (cold
+                    && prepared.current
+                    && status.state == ResumeCodeState::BaselineGap
+                    && status.omitted == Some(0)
+                    && status.unattributed_omitted == Some(0)));
         output.code_changes = Some(prepared.section.code_changes.clone());
         output.code_status = Some(prepared.section.code_status.clone());
         for _ in 0..8 {

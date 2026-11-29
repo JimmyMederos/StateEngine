@@ -192,6 +192,43 @@ pub struct AssignmentPage {
     pub page: Page<AssignmentRow>,
 }
 pub fn list<R: Snapshot>(input: AssignmentList, cx: &mut Cx<'_, R>) -> Result<AssignmentPage> {
+    read_page(input, None, cx)
+}
+
+pub fn held<R: Snapshot>(
+    agent: &AgentId,
+    cx: &mut Cx<'_, R>,
+) -> Result<(Vec<se_types::code::AssignmentLink>, bool)> {
+    let page = read_page(
+        AssignmentList {
+            limit: 10,
+            cursor: None,
+        },
+        Some(agent),
+        cx,
+    )?
+    .page;
+    let more = !page.window().complete() || page.next().is_some();
+    let links = page
+        .into_items()
+        .into_iter()
+        .map(|row| se_types::code::AssignmentLink {
+            id: row.id,
+            state: row.state,
+            preview: match row.preview {
+                Some(se_types::Read::Present { value }) => Some(value),
+                _ => None,
+            },
+        })
+        .collect();
+    Ok((links, more))
+}
+
+fn read_page<R: Snapshot>(
+    input: AssignmentList,
+    assignee: Option<&AgentId>,
+    cx: &mut Cx<'_, R>,
+) -> Result<AssignmentPage> {
     input.validate()?;
     let budget = ReadBudget {
         page: PageRequest {
@@ -203,10 +240,11 @@ pub fn list<R: Snapshot>(input: AssignmentList, cx: &mut Cx<'_, R>) -> Result<As
         },
         deadline: Duration::from_secs(5),
     };
-    let page = cx
-        .read
-        .open_assignments(budget)
-        .map_err(|e| store_error(&e))?;
+    let page = match assignee {
+        Some(agent) => cx.read.held_assignments(agent, budget),
+        None => cx.read.open_assignments(budget),
+    }
+    .map_err(|e| store_error(&e))?;
     let window = page.window().clone();
     let next = page.next().cloned();
     let mut rows = Vec::new();

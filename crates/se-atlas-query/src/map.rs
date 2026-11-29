@@ -72,16 +72,17 @@ pub fn map(reader: &mut Reader, deadline: Instant) -> Result<Option<Map>> {
 fn build(conn: &Connection) -> Result<Map> {
     let mut select = conn.prepare_cached("SELECT path, flags FROM files")?;
     let mut paths = Vec::new();
+    let mut files = 0;
     for row in select.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?))
     })? {
         let (path, file_flags) = row?;
+        files += 1;
         let file_flags = file_flags.unwrap_or(0);
         if file_flags & (flags::TEST | flags::GENERATED | flags::BINARY) == 0 {
             paths.push(path);
         }
     }
-    let files: i64 = conn.query_row("SELECT COUNT(*) FROM files", [], |row| row.get(0))?;
     let mut first: BTreeMap<&str, u64> = BTreeMap::new();
     for path in &paths {
         *first
@@ -103,11 +104,15 @@ fn build(conn: &Connection) -> Result<Map> {
 
     let mut hubs = Vec::new();
     let mut ranked = conn.prepare_cached(
-        "SELECT f.id, f.path, COUNT(DISTINCT i.file) AS n FROM imp i
-         JOIN files f ON f.id = i.target_file
-         WHERE i.target_file IS NOT NULL AND i.file != i.target_file
-           AND COALESCE(f.flags, 0) & ?1 = 0
-         GROUP BY i.target_file ORDER BY n DESC, f.path LIMIT ?2",
+        "WITH inbound AS (
+           SELECT target_file, COUNT(DISTINCT file) AS n FROM imp
+           WHERE target_file IS NOT NULL AND file != target_file
+           GROUP BY target_file
+         )
+         SELECT f.id, f.path, inbound.n FROM inbound
+         JOIN files f ON f.id = inbound.target_file
+         WHERE COALESCE(f.flags, 0) & ?1 = 0
+         ORDER BY inbound.n DESC, f.path LIMIT ?2",
     )?;
     // Named declarations first; module, namespace, impl and test entries only
     // when a file declares nothing else, as a crate root often does.
@@ -162,7 +167,7 @@ fn build(conn: &Connection) -> Result<Map> {
         });
     }
     Ok(Map {
-        files: files.unsigned_abs(),
+        files,
         areas,
         more_areas,
         hubs,

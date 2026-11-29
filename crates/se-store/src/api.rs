@@ -383,6 +383,11 @@ pub trait Snapshot {
     fn project_captain(&mut self) -> StoreResult<Read<ProjectionRecord>>;
     fn assignment(&mut self, id: EventId) -> StoreResult<Read<ProjectionRecord>>;
     fn open_assignments(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
+    fn held_assignments(
+        &mut self,
+        agent: &AgentId,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>>;
     fn principals(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
     /// Non-retired project principals (hiding retired ephemeral agents on schema >= 17).
     fn active_principals(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
@@ -405,6 +410,7 @@ pub trait Snapshot {
     /// grant for authorization; this does not admit the event to ordinary reads.
     fn grant(&mut self, principal: Actor, key: GrantKey) -> StoreResult<Read<ProjectionRecord>>;
     fn session(&mut self, id: SessionId) -> StoreResult<Read<ProjectionRecord>>;
+    fn active_peer_count(&mut self, agent: &AgentId) -> StoreResult<u64>;
     fn sessions(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
     /// One agent's most recent session in any state, ended and revoked
     /// included, with its original preparation; absent if it never had one.

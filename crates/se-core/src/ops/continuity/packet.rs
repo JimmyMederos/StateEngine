@@ -47,14 +47,38 @@ pub(super) fn resume<R: Snapshot>(
     identity: Identity,
     cx: &mut Cx<'_, R>,
 ) -> Result<ResumeOutput> {
-    let mut data = read::gather(&input, &identity, input.limit, cx)?;
+    let mut data = read::gather(&input, &identity, input.limit, true, cx)?;
     if let Some(failure) = input.source_failure.clone() {
         data.failures.push(failure);
     }
     let mut result = initial(&input, at, &identity, &data)?;
-    fit(&input, &identity, &mut data, &mut result, cx, |value, _| {
-        wire_bytes("se.resume/v1", value)
-    })?;
+    if input.byte_budget <= DEFAULT_BYTES && input.limit <= DEFAULT_RESUME_LIMIT {
+        preview_working_state(&mut result, &identity)?;
+        super::compact::recovery(&mut result);
+    }
+    if input.byte_budget <= DEFAULT_BYTES
+        && result
+            .omissions
+            .iter()
+            .any(|item| item.section == "recent_turns")
+        && let Some(content) = result
+            .omissions
+            .iter_mut()
+            .find(|item| item.section == "recent_turn_content")
+    {
+        content.command.clear();
+        content.argv.clear();
+    }
+    let compact_recovery = input.byte_budget <= 4096;
+    fit(
+        &input,
+        &identity,
+        &mut data,
+        &mut result,
+        cx,
+        compact_recovery,
+        |value, _| wire_bytes("se.resume/v1", value),
+    )?;
     // used_bytes includes its own decimal digits and the final family envelope.
     for _ in 0..8 {
         let bytes = wire_bytes("se.resume/v1", &result)?;
@@ -74,7 +98,7 @@ pub(super) fn context<R: Snapshot>(
     identity: Identity,
     cx: &mut Cx<'_, R>,
 ) -> Result<SessionContextOutput> {
-    let mut data = read::gather(&input, &identity, input.limit, cx)?;
+    let mut data = read::gather(&input, &identity, input.limit, false, cx)?;
     if let Some(failure) = input.source_failure.clone() {
         data.failures.push(failure);
     }
@@ -85,6 +109,7 @@ pub(super) fn context<R: Snapshot>(
         &mut data,
         &mut result,
         cx,
+        false,
         |value, data| {
             wire_bytes(
                 "secode.session-context-v1",
@@ -108,6 +133,11 @@ fn initial(
     Ok(ResumeOutput {
         schema_version: 1,
         resume_status: "ready".into(),
+        summary: summary(identity, data, input.byte_budget),
+        assignments: data.seat.assignments.clone(),
+        more_assignments: data.seat.more_assignments,
+        captain: data.seat.captain.clone(),
+        active_peers: data.seat.active_peers,
         principal: identity.principal.clone(),
         generated_at: receipt::timestamp(i64::try_from(at.get()).map_err(|_| {
             SeError::invalid("continuity clock", "representable Unix microseconds")
@@ -140,6 +170,58 @@ fn initial(
         cursor: data.cursor.clone(),
     })
 }
+fn summary(identity: &Identity, data: &Gathered, byte_budget: u32) -> String {
+    let count = data.seat.assignments.len();
+    let assignments = match data.seat.assignments.first() {
+        Some(first) => format!(
+            "{}{count} open {}. First is {} ({})",
+            if data.seat.more_assignments {
+                "At least "
+            } else {
+                ""
+            },
+            if count == 1 {
+                "assignment"
+            } else {
+                "assignments"
+            },
+            first.preview.as_deref().unwrap_or("headline unavailable"),
+            first.state,
+        ),
+        None if data.seat.more_assignments => "Open assignments unavailable".into(),
+        None => "No open assignments".into(),
+    };
+    let latest_turn = data.turns.last();
+    let activity = match &data.working {
+        Read::Present { value }
+            if latest_turn.is_none_or(|turn| value.value.recorded_at >= turn.at) =>
+        {
+            Some(("Saved note", value.value.text.as_str(), false))
+        }
+        _ => latest_turn.map(|turn| ("Recent activity", turn.preview.as_str(), !turn.complete)),
+    };
+    let snippet = activity.map_or_else(String::new, |(label, text, incomplete)| {
+        let line = text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        let preview = read::clip(line, if byte_budget <= 4096 { 32 } else { 120 });
+        let tail = if incomplete || preview.len() < text.trim().len() {
+            "…"
+        } else {
+            ""
+        };
+        format!(" {label} — {preview}{tail}")
+    });
+    let unread = data.unread_total;
+    let mail = if unread == 1 { "message" } else { "messages" };
+    format!(
+        "{} in {}. {assignments}. {unread} unread {mail}.{snippet}",
+        identity.principal.agent.name, identity.principal.project.name,
+    )
+}
+
 pub(crate) fn wire_bytes<T: serde::Serialize>(schema: &str, value: &T) -> Result<usize> {
     let mut value = serde_json::to_value(value)
         .map_err(|e| scope::unreadable("continuity encoding", &e.to_string()))?;
@@ -167,6 +249,7 @@ fn refresh(result: &mut ResumeOutput, data: &Gathered) {
         "integrity_blocked"
     } else if !result.required_reads.is_empty()
         || data.unread_total > 0
+        || result.more_assignments
         || !result.omissions.is_empty()
     {
         "needs_read"
@@ -176,6 +259,7 @@ fn refresh(result: &mut ResumeOutput, data: &Gathered) {
     .into();
     result.complete = !unreadable
         && result.omissions.is_empty()
+        && !result.more_assignments
         && result.unread.window().complete()
         && data.window.complete();
 }
@@ -206,6 +290,7 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
     data: &mut Gathered,
     result: &mut ResumeOutput,
     cx: &mut Cx<'_, R>,
+    compact_recovery: bool,
     measure: F,
 ) -> Result<()> {
     for _ in 0..256 {
@@ -217,21 +302,21 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
         if drop_last_transcript_event(result) {
             continue;
         }
-        // A since cursor asks what changed: spend recovery duplication and
-        // older saved context before discarding those newly captured turns.
-        if input.since.is_some() && super::compact::recovery(result) {
-            continue;
-        }
-        if input.since.is_none() && trim_turn(result, data, input, needed)? {
+        // Reduce repeated recovery and older saved context before dropping turns.
+        if super::compact::recovery(result) {
             continue;
         }
         if halve_unread(result, identity, data, input, cx)? {
             continue;
         }
-        if input.byte_budget <= DEFAULT_BYTES && super::compact::recovery(result) {
+        if clip_working_state(result, identity, input, needed)? {
             continue;
         }
-        if input.byte_budget <= DEFAULT_BYTES
+        if compact_recovery && super::compact::tool_hints(result) {
+            continue;
+        }
+        if !compact_recovery
+            && input.byte_budget <= DEFAULT_BYTES
             && super::compact::expanded(
                 result,
                 read::resume_command(identity, input.since.as_ref())?,
@@ -239,10 +324,7 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
         {
             continue;
         }
-        if clip_working_state(result, identity, input, needed)? {
-            continue;
-        }
-        if input.since.is_some() && trim_turn(result, data, input, needed)? {
+        if trim_turn(result, data, input, needed)? {
             continue;
         }
         if super::compact::unread_preview(result, needed - input.byte_budget as usize) {
@@ -304,6 +386,30 @@ fn halve_unread<R: Snapshot>(
     Ok(true)
 }
 
+fn preview_working_state(result: &mut ResumeOutput, identity: &Identity) -> Result<()> {
+    // Keep space for the map and conversation alongside a long saved note.
+    const PREVIEW_BYTES: usize = 1024;
+    let Read::Present { value } = &mut result.working_state else {
+        return Ok(());
+    };
+    if value.value.text.len() > PREVIEW_BYTES {
+        let command = identity.working_state()?;
+        let preview = read::clip(&value.value.text, PREVIEW_BYTES).to_owned();
+        let mut omitted = read::omission(
+            "working_state",
+            Some(value.bytes.saturating_sub(preview.len() as u64)),
+            "saved note preview",
+            command,
+            "stateengine_working_state_get",
+        );
+        omitted.unit = Some("UTF-8 bytes".into());
+        value.value.text = preview;
+        value.complete = false;
+        result.omissions.push(omitted);
+    }
+    Ok(())
+}
+
 fn clip_working_state(
     result: &mut ResumeOutput,
     identity: &Identity,
@@ -360,7 +466,8 @@ fn clip_working_state(
         .saturating_sub(needed - input.byte_budget as usize + 8);
     if input.byte_budget <= DEFAULT_BYTES {
         // Shared recovery must not erase the last saved-work fragment.
-        limit = limit.max(value.value.text.len().min(128));
+        let minimum = if input.byte_budget <= 4096 { 32 } else { 128 };
+        limit = limit.max(value.value.text.len().min(minimum));
     }
     if limit < value.value.text.len() {
         value.value.text = read::clip(&value.value.text, limit).into();
@@ -398,7 +505,7 @@ fn trim_turn(
                 .preview
                 .len()
                 .saturating_sub(needed - input.byte_budget as usize + 8)
-                .max(128);
+                .max(64);
             if limit >= turn.preview.len() {
                 return Ok(false);
             }

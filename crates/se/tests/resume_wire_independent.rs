@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 #[path = "../../test-support/directory.rs"]
 mod directory;
-/// Protects: the default four-KiB resume is usable through real authenticated
+/// Protects: the default eight-KiB resume is usable through real authenticated
 /// stdio and HTTP, with honest omissions, runnable recovery and unchanged mail.
 #[test]
 fn default_resume_fits_complete_wire_and_preserves_read_obligations()
