@@ -30,7 +30,7 @@ pub(crate) fn endpoint(
 pub(super) fn endpoint_with_origin(
     cx: &Bootstrap,
     files: &Files,
-    bound: &Deadline,
+    call_bound: &Deadline,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
     origin: StartupOrigin,
     endpoint_recovery: &mut Option<se_core::ops::EndpointRecovery>,
@@ -41,7 +41,9 @@ pub(super) fn endpoint_with_origin(
     let started = std::time::Instant::now();
     let mut failure: Option<Box<StartupFailure>> = None;
     let mut abort_requested = false;
+    let mut migrating: Option<Deadline> = None;
     loop {
+        let bound = migrating.as_ref().unwrap_or(call_bound);
         if let Err(error) = bound.remaining() {
             return Err(endpoint_deadline_exceeded(cx, started, error, failure));
         }
@@ -77,6 +79,12 @@ pub(super) fn endpoint_with_origin(
                     return Err(retain(error, Some(failed)));
                 }
                 let machine = super::identity::require_machine(files)?;
+                // Explicit callers size their own bound. An automatic start is the
+                // only point a command pays for the migration probe.
+                if origin == StartupOrigin::Automatic && migrating.is_none() {
+                    migrating = Some(migration_bound(bound, &cx.home)?);
+                }
+                let bound = migrating.as_ref().unwrap_or(call_bound);
                 let attempt = endpoint_start(&cx.home, &configuration, machine, origin, bound);
                 match attempt {
                     Ok(started) => {
@@ -95,6 +103,15 @@ pub(super) fn endpoint_with_origin(
             }
         }
     }
+}
+/// The rest of `bound` plus the pre-migration backup allowance, keeping its
+/// cancellation and the lifecycle cap.
+fn migration_bound(bound: &Deadline, home: &std::path::Path) -> Result<Deadline> {
+    Deadline::from_lifecycle_options(&se_host::client::ClientOptions {
+        expected_generation: None,
+        timeout: bound.remaining()? + se_store::migration_allowance(home),
+        cancelled: bound.cancelled(),
+    })
 }
 #[cfg(unix)]
 fn endpoint_expected(home: &std::path::Path) -> Result<Option<se_host::IpcEndpoint>> {

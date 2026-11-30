@@ -199,7 +199,7 @@ fn serve(
     let engine = standalone_engine(blocking_jobs)?;
     let serve = || {
         engine.block_on(async {
-        let bound = deadline(Duration::from_secs(30))?;
+        let bound = startup_deadline(&state_home)?;
         note(&mut phases, "Host state preparation started");
         let mut host = se_host::HostedRuntime::prepare(
             initialized,
@@ -256,7 +256,7 @@ fn serve(
         if let Err(error) = announced {
             let stop = host.local_stop();
             stop.request();
-            let cleanup = finish(host.serve(listener).await).await;
+            let cleanup = finish(host.serve(listener).await, &state_home).await;
             return Err(match cleanup {
                 Ok(_) => error,
                 Err(cleanup) => error.with_cause(cleanup),
@@ -266,7 +266,7 @@ fn serve(
             Some(signal) => super::interrupt::serve(host, listener, signal).await,
             None => host.serve(listener).await,
         };
-        finish(exit).await
+        finish(exit, &state_home).await
     })
     };
     #[cfg(windows)]
@@ -523,8 +523,17 @@ fn argv_digest() -> Sha256 {
     }
     Sha256::from_bytes(digest.finalize().into())
 }
-async fn finish(exit: se_host::HostServeExit) -> Result<u8> {
-    let report = exit.finish(&deadline(Duration::from_secs(30))?).await;
+/// Startup's bound; a pending schema migration backs the store up first, inside it.
+fn startup_deadline(home: &std::path::Path) -> Result<se_host::client::lease::Deadline> {
+    let bound = se_host::lifecycle_bound::startup_timeout(Duration::from_secs(30), home);
+    se_host::lifecycle_bound::deadline(bound)
+}
+/// Shutdown's bound includes the clean-close backup allowance for this store.
+async fn finish(exit: se_host::HostServeExit, home: &std::path::Path) -> Result<u8> {
+    let bound = se_host::lifecycle_bound::shutdown_timeout(home);
+    let report = exit
+        .finish(&se_host::lifecycle_bound::deadline(bound)?)
+        .await;
     if !report.pending.is_empty() {
         return Err(
             se_core::scope::unreadable("host shutdown", &report.pending.join("; ")).with_cause(

@@ -131,7 +131,10 @@ impl HostedRuntime {
                 break exit;
             }
         };
-        outcome.fence_and_join(supervisor.tasks, &shutdown).await;
+        let requested_by = local_stop.and_then(|stop| *stop.borrow()).flatten();
+        outcome
+            .fence_and_join(supervisor.tasks, &shutdown, requested_by)
+            .await;
         outcome
     }
     /// Only an automatically started host with a known activity count may exit
@@ -183,7 +186,7 @@ async fn event(
     listener: &mut HostedListener,
     http: &crate::HttpListener,
     tasks: &mut JoinSet<Result<ConnectionEnd>>,
-    local_stop: Option<&mut watch::Receiver<bool>>,
+    local_stop: Option<&mut watch::Receiver<LocalRequest>>,
     timers: &mut super::live::Timers,
     retry_at: tokio::time::Instant,
     http_retry_at: tokio::time::Instant,
@@ -201,7 +204,7 @@ async fn event(
     // drain) could never stop this generation otherwise.
     let mut stopping = pin!(async move {
         match local_stop {
-            Some(stop) => drop(stop.wait_for(|requested| *requested).await),
+            Some(stop) => drop(stop.wait_for(|requested| requested.is_some()).await),
             None => std::future::pending::<()>().await,
         }
     });
@@ -456,18 +459,28 @@ async fn serve_external_exchange(
 
 // The authenticated caller's clock already includes connection/authentication.
 // Starting another thirty seconds here loses the stop reply at the client.
-fn shutdown_bound(stop: Option<&AuthorizedStop>) -> Result<Deadline> {
-    let timeout = match stop {
-        Some(stop) => {
+/// The authorized stop's own deadline, else a local requester's, else for a
+/// signal the clean-close bound for this store. Any of them may exceed an
+/// ordinary call for a large store.
+fn shutdown_bound(
+    stop: Option<&AuthorizedStop>,
+    requested_by: Option<std::time::Instant>,
+    state: &std::path::Path,
+) -> Result<Deadline> {
+    let timeout = match (stop, requested_by) {
+        (Some(stop), _) => {
             let now = u64::try_from(super::start::now_unix_micros()?)
                 .map_err(|_| SeError::invalid("stop clock", "positive Unix microseconds"))?;
             std::time::Duration::from_micros(
                 stop.request()?.deadline_at.get().saturating_sub(now).max(1),
             )
         }
-        None => CALL_TIMEOUT,
+        (None, Some(at)) => at
+            .saturating_duration_since(std::time::Instant::now())
+            .max(std::time::Duration::from_micros(1)),
+        (None, None) => crate::lifecycle_bound::shutdown_timeout(state),
     };
-    options(timeout)
+    crate::lifecycle_bound::deadline(timeout)
 }
 
 pub(crate) fn options(timeout: std::time::Duration) -> Result<Deadline> {
@@ -517,17 +530,31 @@ fn transient_accept(error: &SeError) -> bool {
 
 /// An embedder's in-process stop for one hosted runtime; standalone hosts stop
 /// only over the authenticated IPC control exchange.
-pub struct LocalStop(watch::Sender<bool>);
+/// `None` until a stop is requested; then the requester's absolute deadline,
+/// if it gave one.
+pub(crate) type LocalRequest = Option<Option<std::time::Instant>>;
+pub struct LocalStop(watch::Sender<LocalRequest>);
 impl LocalStop {
     pub fn request(&self) {
-        self.0.send_replace(true);
+        // A plain request never erases a deadline a requester already gave.
+        self.0.send_if_modified(|requested| {
+            let first = requested.is_none();
+            if first {
+                *requested = Some(None);
+            }
+            first
+        });
+    }
+    /// Stop, with fencing, drain and clean close all finishing by `at`.
+    pub fn request_by(&self, at: std::time::Instant) {
+        self.0.send_replace(Some(Some(at)));
     }
 }
 impl HostedRuntime {
     /// Take before `serve`; requesting or dropping it fences and joins like
     /// any stop.
     pub fn local_stop(&mut self) -> LocalStop {
-        let (sender, receiver) = watch::channel(false);
+        let (sender, receiver) = watch::channel(None);
         self.local_stop = Some(receiver);
         LocalStop(sender)
     }

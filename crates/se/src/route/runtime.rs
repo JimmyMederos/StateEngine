@@ -34,7 +34,9 @@ pub fn up(
         return Err(SeError::invalid("runtime owner", "native owner authority"));
     }
     let mut options = execute::options();
-    let bound = Deadline::from_options(&options)?;
+    // A pending schema migration backs the store up before the host is ready.
+    options.timeout = se_host::lifecycle_bound::startup_timeout(options.timeout, &cx.home);
+    let bound = Deadline::from_lifecycle_options(&options)?;
     let (endpoint, endpoint_recovery, process) =
         rendezvous(cx, files, &mut options, &bound, diagnostic)?;
     #[cfg(feature = "remote")]
@@ -282,10 +284,18 @@ pub fn down<R: se_store::ReadStore>(
         // distinguishes a live owner from an obsolete routing record first.
         match discovery::route(cx)? {
             se_host::EndpointRoute::Live(endpoint) => {
+                // Stop waits for the clean-close backup, which grows with the store.
+                let mut options = options;
+                options.timeout = se_host::lifecycle_bound::shutdown_timeout(&cx.home);
                 down_live(files, reader, &endpoint, input, options)
             }
             se_host::EndpointRoute::Start { recovery } => {
-                let bound = Deadline::from_options(&options)?;
+                // The recovery host may migrate, then stops with a clean close: both
+                // allowances share one clock, still capped at the 300 s lifecycle limit.
+                let mut options = options;
+                options.timeout = se_host::lifecycle_bound::shutdown_timeout(&cx.home)
+                    + se_store::migration_allowance(&cx.home);
+                let bound = Deadline::from_lifecycle_options(&options)?;
                 let auxiliary =
                     se_host::LaunchCoordinator::secode_recovery_required(&cx.home, &bound);
                 let observed = already_down::observe(files, reader, &options).and_then(|closed| {
@@ -366,7 +376,7 @@ fn down_live<R: se_store::ReadStore>(
 ) -> Result<AnyOutput> {
     // Retain a bounded inventory before sending stop: loss of the control
     // channel must not discard the identities that may still own providers.
-    let bound = se_host::client::lease::Deadline::from_options(&options)?;
+    let bound = se_host::client::lease::Deadline::from_lifecycle_options(&options)?;
     let mut budget = super::owner::budget()?;
     budget.deadline = budget.deadline.min(bound.remaining()?);
     let inventory = reader.owner_guard(files, budget);
@@ -395,7 +405,7 @@ pub(super) fn down_endpoint(
     options: &se_host::client::ClientOptions,
 ) -> Result<AnyOutput> {
     use se_host::client::endpoint::RuntimeStopOutcome;
-    let bound = Deadline::from_options(options)?;
+    let bound = Deadline::from_lifecycle_options(options)?;
     se_proc::native_ipc::restore_image_cache(
         files.0.root(),
         endpoint.image_sha256,

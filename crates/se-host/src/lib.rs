@@ -15,6 +15,7 @@ pub mod client;
 pub mod events;
 pub mod external;
 pub mod host_process;
+pub mod lifecycle_bound;
 pub mod remote;
 #[cfg(test)]
 #[path = "../../test-support/directory.rs"]

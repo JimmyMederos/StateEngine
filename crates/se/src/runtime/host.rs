@@ -57,10 +57,7 @@ pub(crate) const PROVIDER_RESTORE_DEADLINE_ENV: &str = "SE_PROVIDER_RESTORE_DEAD
 /// carries no fleet or session authority.
 pub(crate) const PROVIDER_STOP_GRACE_ENV: &str = "SE_PROVIDER_STOP_GRACE_MS";
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::time::Duration;
 
 pub fn dispatch(args: &[OsString]) -> Option<Result<u8>> {
     if args
@@ -122,14 +119,6 @@ fn native_error(error: se_proc::ProcError) -> SeError {
         ));
     }
     se_core::scope::unreadable("native runtime bootstrap", &format!("{error:?}"))
-}
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn deadline(timeout: Duration) -> Result<se_host::client::lease::Deadline> {
-    se_host::client::lease::Deadline::from_options(&se_host::client::ClientOptions {
-        expected_generation: None,
-        timeout,
-        cancelled: Arc::new(AtomicBool::new(false)),
-    })
 }
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn decode_instance(value: &std::ffi::OsStr) -> Result<se_proc::HostInstanceId> {

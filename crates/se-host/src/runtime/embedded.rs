@@ -312,8 +312,11 @@ impl api::Host for EmbeddedHost {
                     "the generation this open negotiated",
                 ));
             }
+            // A pending migration backs the store up before the owner is ready.
+            let allowance = se_store::migration_allowance(&self.config.state_home);
             let (deadline, _cancel) =
-                support::call_deadline(&self.runtime, &options).map_err(|e| api_error(&e))?;
+                support::lifecycle_call_deadline(&self.runtime, &options, allowance)
+                    .map_err(|e| api_error(&e))?;
             let mut lifecycle = super::pool::within(&deadline, self.lifecycle.lock())
                 .await
                 .map_err(|e| api_error(&e))?;
@@ -333,8 +336,7 @@ impl api::Host for EmbeddedHost {
                     let mut retained_join = super::pool::within(&deadline, self.owner_join.lock())
                         .await
                         .map_err(|e| api_error(&e))?;
-                    let inputs =
-                        self.owner_inputs(epoch, deadline.remaining().map_err(|e| api_error(&e))?);
+                    let inputs = self.owner_inputs(epoch, &deadline);
                     self.set_health(api::GenerationHealth::Activating);
                     self.activated
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -492,7 +494,12 @@ impl api::Host for EmbeddedHost {
     }
     fn drain<'a>(&'a self, options: api::CallOptions) -> api::HostFuture<'a, api::DrainReceipt> {
         self.protected("drain", true, async move {
-            self.drain_generation(options).await
+            // Drain waits for the clean-close backup, which grows with the store.
+            let allowance = se_store::backup_allowance(&self.config.state_home);
+            let (deadline, _cancel) =
+                support::lifecycle_call_deadline(&self.runtime, &options, allowance)
+                    .map_err(|e| api_error(&e))?;
+            self.drain_generation(options, &deadline).await
         })
     }
     fn close<'a>(
@@ -501,7 +508,10 @@ impl api::Host for EmbeddedHost {
         options: api::CallOptions,
     ) -> api::HostFuture<'a, api::DrainReceipt> {
         self.protected("close", true, async move {
-            self.close_generation(drained, options).await
+            let (deadline, _cancel) =
+                support::lifecycle_call_deadline(&self.runtime, &options, Duration::ZERO)
+                    .map_err(|e| api_error(&e))?;
+            self.close_generation(drained, options, &deadline).await
         })
     }
 }

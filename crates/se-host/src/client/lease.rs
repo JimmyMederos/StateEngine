@@ -398,7 +398,8 @@ impl crate::client::BlockingIpcClient {
                 "the exact expected discovered generation",
             ));
         }
-        let deadline = Deadline::from_options(options)?;
+        // Stop waits for drain, including the clean-close backup of a large store.
+        let deadline = Deadline::from_lifecycle_options(options)?;
         // Stop uses the same local-proof preparation as owner operation calls,
         // including when the client executable has changed since host startup.
         se_proc::native_ipc::observe_ipc_self_bounded(&deadline.native_bound())

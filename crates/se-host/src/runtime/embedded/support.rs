@@ -128,8 +128,26 @@ pub(super) fn call_deadline(
     runtime: &tokio::runtime::Handle,
     options: &api::CallOptions,
 ) -> Result<(Deadline, CallCancellation)> {
+    linked_deadline(runtime, options, Deadline::from_options)
+}
+/// Activation, drain, close and restart wait for the owner's own lifecycle
+/// bound: the caller's bound plus `allowance`, under the lifecycle cap.
+pub(super) fn lifecycle_call_deadline(
+    runtime: &tokio::runtime::Handle,
+    options: &api::CallOptions,
+    allowance: Duration,
+) -> Result<(Deadline, CallCancellation)> {
+    let mut extended = options.clone();
+    extended.timeout = options.timeout.saturating_add(allowance);
+    linked_deadline(runtime, &extended, Deadline::from_lifecycle_options)
+}
+fn linked_deadline(
+    runtime: &tokio::runtime::Handle,
+    options: &api::CallOptions,
+    bound: impl FnOnce(&ClientOptions) -> Result<Deadline>,
+) -> Result<(Deadline, CallCancellation)> {
     let flag = Arc::new(AtomicBool::new(options.cancellation.is_cancelled()));
-    let deadline = Deadline::from_options(&ClientOptions {
+    let deadline = bound(&ClientOptions {
         expected_generation: None,
         timeout: options.timeout,
         cancelled: flag.clone(),

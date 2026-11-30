@@ -32,7 +32,8 @@ pub(super) struct OwnerInputs {
     pub(super) limits: api::Limits,
     pub(super) generation: api::Generation,
     pub(super) epoch: api::HostEpoch,
-    pub(super) timeout: Duration,
+    /// Activation's absolute deadline; startup, including any migration, ends by it.
+    pub(super) deadline: crate::client::lease::Deadline,
     pub(super) resources: std::sync::Arc<std::sync::Mutex<Option<RetainedResources>>>,
     pub(super) poisoned: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(super) quarantined: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -107,7 +108,16 @@ async fn finish_owner_shutdown(
     generation: api::Generation,
     exited: oneshot::Sender<Stopped>,
 ) {
-    let receipt = match support::deadline(SHUTDOWN_BUDGET) {
+    // Finish in the window the serve loop fenced with: a drain's deadline, an
+    // external stop's, or else the clean-close bound for this store.
+    let shared = exit.runtime.shutdown_deadline.clone();
+    let receipt = match shared.map_or_else(
+        || {
+            let bound = crate::lifecycle_bound::shutdown_timeout(&exit.runtime.state_directory);
+            crate::lifecycle_bound::deadline(bound)
+        },
+        Ok,
+    ) {
         Ok(deadline) => {
             let report = exit.finish(&deadline).await;
             // Pending obligations and close errors stay unresolved;
@@ -165,6 +175,9 @@ async fn run_owner(
 
     let generation = inputs.generation;
     let retained_owner = inputs.owner.clone();
+    // Readiness, including the remote listener's restore, ends by activation's deadline.
+    #[cfg(feature = "remote")]
+    let startup = inputs.deadline.clone();
     let (host, listener, stop, router) = match take_ownership(inputs).await {
         Ok(started) => started,
         Err(error) => {
@@ -181,10 +194,7 @@ async fn run_owner(
         }
     };
     #[cfg(feature = "remote")]
-    let remote_start = match support::deadline(SHUTDOWN_BUDGET) {
-        Ok(deadline) => host.restore_remote_listener(&deadline).await,
-        Err(error) => Err(error),
-    };
+    let remote_start = host.restore_remote_listener(&startup).await;
     #[cfg(not(feature = "remote"))]
     let remote_start: core::Result<()> = Ok(());
     if remote_start.is_err() {
@@ -252,7 +262,9 @@ async fn take_ownership(
     HostedRouter,
 )> {
     require_process_supervision()?;
-    let deadline = support::deadline(inputs.timeout)?;
+    // Activation already sized this bound for any pending migration.
+    let deadline = inputs.deadline.clone();
+    deadline.remaining()?;
     let poisoned = inputs.poisoned;
     let router_fence = inputs.router_fence;
     let current = support::current_epoch(inputs.epoch.generation.0, &inputs.home)?;

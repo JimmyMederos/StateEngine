@@ -21,6 +21,9 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded ceiling for dedicated long-poll IPC waits (`ClaimWait` / `MailWait`):
 /// 300s claim/wait TTL plus 10s transport headroom. Ordinary RPCs still clamp to `CALL_TIMEOUT`.
 pub const LONG_POLL_TIMEOUT: Duration = Duration::from_secs(310);
+/// Ceiling for runtime start and stop, which can wait for a verified backup of a
+/// large store. It matches the native bootstrap's startup limit.
+pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]
 pub struct Deadline {
@@ -37,6 +40,10 @@ impl Deadline {
     /// capped at `LONG_POLL_TIMEOUT` rather than the 30s ordinary RPC `CALL_TIMEOUT`.
     pub fn from_long_poll_options(options: &ClientOptions) -> Result<Self> {
         Self::from_options_capped(options, LONG_POLL_TIMEOUT)
+    }
+    /// Bounded deadline for runtime start and stop, capped at `LIFECYCLE_TIMEOUT`.
+    pub fn from_lifecycle_options(options: &ClientOptions) -> Result<Self> {
+        Self::from_options_capped(options, LIFECYCLE_TIMEOUT)
     }
     fn from_options_capped(options: &ClientOptions, cap: Duration) -> Result<Self> {
         let timeout = options.timeout.min(cap);

@@ -109,7 +109,7 @@ pub struct HostedRuntime {
     /// handed once to the coordinator's reconciliation.
     pub(crate) retained_custody: Option<Vec<se_store::OwnerGuardProcess>>,
     /// An embedder's in-process stop request, consumed by serve.
-    pub(crate) local_stop: Option<tokio::sync::watch::Receiver<bool>>,
+    pub(crate) local_stop: Option<tokio::sync::watch::Receiver<super::serve::LocalRequest>>,
     /// Started on demand rather than by an explicit `se up`.
     pub(crate) auto_start: bool,
     /// The launch coordinator's activity count, attached before serve.

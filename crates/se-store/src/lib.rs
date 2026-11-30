@@ -6,6 +6,7 @@ mod apply;
 mod assignment_batch;
 pub mod atlas_resume;
 mod backup;
+mod backup_allowance;
 mod backup_context;
 pub mod channel;
 mod checkpoint_task;
@@ -41,6 +42,7 @@ use se_store_sql::{connection, error, identity, sql_value};
 /// constant; only the in-process test hook opens a writer on a shorter one.
 pub const CHANNEL_DELAY_US: i64 = 60_000_000;
 pub use api::*;
+pub use backup_allowance::{backup_allowance, migration_allowance};
 pub use event::*;
 pub use model::*;
 pub use open::{SqliteDirect, SqliteFactory, SqliteHost, SqliteReader};

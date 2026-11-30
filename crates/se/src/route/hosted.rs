@@ -85,13 +85,15 @@ fn forward_once<R: se_store::ReadStore>(
         },
     )?;
     if remove_all {
+        // Stopping the host waits for its clean-close backup, which grows with the store.
+        let shutdown = se_host::lifecycle_bound::shutdown_timeout(&cx.home);
         Ok(super::remove::complete(
             files,
             reader,
             &caller.admission,
             &target,
             output,
-            &bound,
+            &se_host::lifecycle_bound::deadline(shutdown)?,
         ))
     } else {
         Ok(output)

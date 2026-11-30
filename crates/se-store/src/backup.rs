@@ -108,7 +108,7 @@ pub(crate) fn generation_ids(
     store: &StoreId,
     deadline: Instant,
 ) -> StoreResult<Vec<RecordId>> {
-    let (index, _) = read_index(files, &home.join("backups"), store, deadline)?;
+    let (index, _) = read_verified_index(files, &home.join("backups"), store, deadline)?;
     Ok(index.generations.iter().map(|entry| entry.id).collect())
 }
 /// Indexed generations whose copy ends before sequence `seq` of this incarnation.
@@ -120,7 +120,7 @@ pub(crate) fn generations_before(
     seq: u64,
     deadline: Instant,
 ) -> StoreResult<Vec<RecordId>> {
-    let (index, _) = read_index(files, &home.join("backups"), &info.id, deadline)?;
+    let (index, _) = read_verified_index(files, &home.join("backups"), &info.id, deadline)?;
     Ok(index
         .generations
         .iter()
@@ -128,11 +128,11 @@ pub(crate) fn generations_before(
         .map(|entry| entry.id)
         .collect())
 }
+/// The parsed index; retained generation bytes are not read here.
 fn read_index(
     files: &dyn StateFiles,
     root: &Path,
     store: &StoreId,
-    deadline: Instant,
 ) -> StoreResult<(Index, Option<[u8; 32]>)> {
     let file = match files.readback(&root.join(INDEX))? {
         se_types::Read::Absent { .. } => {
@@ -161,23 +161,86 @@ fn read_index(
     }
     let mut ids = Vec::new();
     for entry in &index.generations {
-        check(deadline)?;
         if entry.store != *store || ids.contains(&entry.id) {
             return Err(backup_err(
                 "backup index contains foreign or duplicate generations",
             ));
         }
         ids.push(entry.id);
-        let generation = entry.generation(root)?;
-        let (length, hash) = digest(present(files, &generation.path)?, deadline)?;
-        if length != entry.bytes || hash != entry.sha256 {
-            return Err(backup_err(format!(
-                "retained backup bytes differ: {}",
-                generation.path.display()
-            )));
-        }
+        entry.generation(root)?;
     }
     Ok((index, Some(Sha256::digest(&bytes).into())))
+}
+/// The index with every retained generation's bytes checked against it.
+fn read_verified_index(
+    files: &dyn StateFiles,
+    root: &Path,
+    store: &StoreId,
+    deadline: Instant,
+) -> StoreResult<(Index, Option<[u8; 32]>)> {
+    let read = read_index(files, root, store)?;
+    for entry in &read.0.generations {
+        verify_retained(files, root, entry, deadline)?;
+    }
+    Ok(read)
+}
+fn verify_retained(
+    files: &dyn StateFiles,
+    root: &Path,
+    entry: &Entry,
+    deadline: Instant,
+) -> StoreResult<()> {
+    let generation = entry.generation(root)?;
+    let (length, hash) = digest(present(files, &generation.path)?, deadline)?;
+    if length != entry.bytes || hash != entry.sha256 {
+        return Err(backup_err(format!(
+            "retained backup bytes differ: {}",
+            generation.path.display()
+        )));
+    }
+    Ok(())
+}
+/// Each retained generation is hashed on its own thread while `work` copies and
+/// validates the new one here. SHA-256 of a large file is the slowest step, so
+/// overlapping it takes the verification off the critical path without skipping it.
+fn alongside_retained_checks<T>(
+    files: &dyn StateFiles,
+    root: &Path,
+    index: &Index,
+    deadline: Instant,
+    work: impl FnOnce() -> StoreResult<T>,
+) -> StoreResult<T> {
+    std::thread::scope(|scope| {
+        let checks = index
+            .generations
+            .iter()
+            .map(|entry| scope.spawn(move || verify_retained(files, root, entry, deadline)))
+            .collect::<Vec<_>>();
+        let done = work();
+        // Join every worker, so each failure is reported and none outlives the
+        // scope; staging cleanup runs only after all of them have finished.
+        let mut verified = Ok(());
+        for check in checks {
+            verified = both(verified, joined(check)).map(|((), ())| ());
+        }
+        both(done, verified).map(|(value, ())| value)
+    })
+}
+fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, StoreResult<T>>) -> StoreResult<T> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err(backup_err("backup verification thread panicked")))
+}
+/// Both results, or the first failure with any second failure named in its cause.
+fn both<A, B>(first: StoreResult<A>, second: StoreResult<B>) -> StoreResult<(A, B)> {
+    match (first, second) {
+        (Ok(a), Ok(b)) => Ok((a, b)),
+        (Err(mut error), Err(other)) => {
+            error.cause.push_str(&format!("; also: {}", other.cause));
+            Err(error)
+        }
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
 }
 fn refuse_unindexed(
     files: &dyn StateFiles,
@@ -339,16 +402,35 @@ fn validate(path: &Path, expected: &StoreInfo, deadline: Instant) -> StoreResult
     c.close().map_err(|(_, e)| sql(e))?;
     check(deadline)
 }
+/// Validate the pending copy and hash it; both only read it, so they overlap.
+/// Windows byte-range locks are mandatory: the validating connection briefly
+/// locks SQLite's lock byte at 1 GiB, which a concurrent read would hit there.
+fn validate_and_digest(
+    files: &dyn StateFiles,
+    pending: &Path,
+    expected: &StoreInfo,
+    deadline: Instant,
+) -> StoreResult<(u64, [u8; 32])> {
+    let hash = || digest(present(files, pending)?, deadline);
+    if cfg!(windows) {
+        validate(pending, expected, deadline)?;
+        return hash();
+    }
+    std::thread::scope(|scope| {
+        let hashed = scope.spawn(hash);
+        let validated = validate(pending, expected, deadline);
+        both(validated, joined(hashed)).map(|((), hashed)| hashed)
+    })
+}
 fn publish_generation(
     files: &dyn StateFiles,
     dirs: (&Path, &Path, &Path),
     info: &StoreInfo,
     index: &mut Index,
     old_hash: Option<[u8; 32]>,
-    deadline: Instant,
+    (bytes, hash): (u64, [u8; 32]),
 ) -> StoreResult<BackupReport> {
     let (root, staging, stage_path) = dirs;
-    let (bytes, hash) = digest(present(files, &staging.join(PENDING))?, deadline)?;
     let now = connection::now()?;
     let mut entropy = Sha256::new();
     entropy.update(hash);
@@ -465,7 +547,7 @@ pub(crate) fn run(
     let result = (|| {
         files.prepare_directory(root)?;
         files.prepare_directory(staging)?;
-        let (mut index, old_hash) = read_index(files, root, &pre.id, deadline)?;
+        let (mut index, old_hash) = read_index(files, root, &pre.id)?;
         refuse_unindexed(files, root, &index, deadline)?;
         cleanup(files, staging, deadline)?;
         let stage = files.create_staging(staging)?;
@@ -474,17 +556,22 @@ pub(crate) fn run(
         drop(stage.file);
         // A fixed reserved pending name makes interrupted copies independently discoverable.
         files.publish_no_replace(&stage_path, &staging.join(PENDING))?;
-        let copied = copy(source, files, home, staging, &context, deadline);
-        pin.release_reader(); // keep the pending-generation reservation through publication/cleanup.
-        let info = copied?;
-        validate(&staging.join(PENDING), &info, deadline)?;
+        let (info, copied_digest) =
+            alongside_retained_checks(files, root, &index, deadline, || {
+                let copied = copy(source, files, home, staging, &context, deadline);
+                pin.release_reader(); // keep the pending-generation reservation through publication/cleanup.
+                let info = copied?;
+                let pending = staging.join(PENDING);
+                let hashed = validate_and_digest(files, &pending, &info, deadline)?;
+                Ok((info, hashed))
+            })?;
         publish_generation(
             files,
             (root, staging, &stage_path),
             &info,
             &mut index,
             old_hash,
-            deadline,
+            copied_digest,
         )
     })();
     if let Err(mut error) = result {

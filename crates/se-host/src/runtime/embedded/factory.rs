@@ -163,8 +163,10 @@ impl EmbeddedFactory {
         key: api::IdempotencyKey,
         options: api::CallOptions,
     ) -> api::Result<api::Read<api::OpenedHost>> {
+        // Admission shares the caller's lifecycle clock; drain adds its allowance below.
         let (deadline, _cancel) =
-            support::call_deadline(&self.runtime, &options).map_err(|e| api_error(&e))?;
+            support::lifecycle_call_deadline(&self.runtime, &options, Duration::ZERO)
+                .map_err(|e| api_error(&e))?;
         let _serial = super::super::pool::within(&deadline, self.restart_gate.lock())
             .await
             .map_err(|e| api_error(&e))?;
@@ -178,9 +180,17 @@ impl EmbeddedFactory {
             AdmittedRestart::AlreadyOpened(opened) => return Ok(opened),
             AdmittedRestart::Proceed(source) => source,
         };
+        // Drain and reopen wait for the clean-close backup, which grows with
+        // the store; the rest of the caller's bound carries that allowance once.
         let mut remaining = options.clone();
         remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
-        let receipt = source.drain_generation(remaining.clone()).await?;
+        let allowance = se_store::backup_allowance(&source.config.state_home);
+        let (deadline, _lifecycle_cancel) =
+            support::lifecycle_call_deadline(&self.runtime, &remaining, allowance)
+                .map_err(|e| api_error(&e))?;
+        let receipt = source
+            .drain_generation(remaining.clone(), &deadline)
+            .await?;
         if let api::RestartReason::Drained { receipt: expected } = &reason
             && *expected != receipt
         {
@@ -189,8 +199,9 @@ impl EmbeddedFactory {
                 "the exact receipt retained by this generation",
             ));
         }
-        remaining.timeout = deadline.remaining().map_err(|e| api_error(&e))?;
-        source.close_generation(receipt, remaining).await?;
+        source
+            .close_generation(receipt, remaining, &deadline)
+            .await?;
         let next = options
             .generation
             .0

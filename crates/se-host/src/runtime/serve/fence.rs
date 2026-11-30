@@ -7,6 +7,7 @@ impl HostServeExit {
         &mut self,
         mut tasks: JoinSet<Result<ConnectionEnd>>,
         shutdown: &watch::Sender<Option<Deadline>>,
+        requested_by: Option<std::time::Instant>,
     ) {
         self.runtime.fenced.store(true, Ordering::Release);
         if let Err(error) = self.runtime.execution.mail_waits.close() {
@@ -16,7 +17,11 @@ impl HostServeExit {
         // Waiting for the next request is cancellable; an admitted request owns
         // its execution and reply until completion. Charge that join against the
         // same shutdown budget used by storage drain, rather than renewing it.
-        self.runtime.shutdown_deadline = match shutdown_bound(self.stop.as_deref()) {
+        self.runtime.shutdown_deadline = match shutdown_bound(
+            self.stop.as_deref(),
+            requested_by,
+            &self.runtime.state_directory,
+        ) {
             Ok(deadline) => Some(deadline),
             Err(error) => {
                 self.failure.get_or_insert(error);
