@@ -70,6 +70,11 @@ pub struct CliSelections {
     pub act_as: Option<String>,
 }
 impl CliSelections {
+    /// Whether applying these selections makes the call need a human
+    /// terminal: `--release` turns a stop into an ownership release.
+    pub fn requires_human_terminal(&self) -> bool {
+        self.stop_release
+    }
     pub fn validate(&self) -> Result<()> {
         for (name, selector) in [
             ("agent", &self.agent),

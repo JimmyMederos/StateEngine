@@ -331,6 +331,14 @@ impl AnyOp {
             },
         }
     }
+    /// Whether this call may be admitted while launch custody is pending:
+    /// its operation never requires presence, and neither does this call once
+    /// its CLI selections are applied.
+    pub fn tolerates_live_pending_custody(&self, selections: Option<&CliSelections>) -> bool {
+        crate::admission::allows_live_pending_custody(self.meta())
+            && !selections.is_some_and(CliSelections::requires_human_terminal)
+            && matches!(self.requires_human_terminal(), Ok(false))
+    }
     pub fn idempotency_key(&self) -> Option<&IdempotencyKey> {
         match self {
             Self::ProjectInit(v) => Some(&v.idempotency_key),

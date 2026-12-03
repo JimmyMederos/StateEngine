@@ -176,11 +176,7 @@ fn dispatch_with_cold_recovery(
     } else {
         None
     };
-    let owner_mode = if se_core::admission::allows_live_pending_custody(op.meta()) {
-        se_host::OwnerInventoryMode::ReadOnly
-    } else {
-        se_host::OwnerInventoryMode::Strict
-    };
+    let owner_mode = se_host::owner_mode_for(&op, Some(&cx.selections));
     let mut caller = admit::observe_with_mode(cx, &mut phase, &files, owner_mode)?;
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))

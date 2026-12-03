@@ -29,7 +29,7 @@ pub mod harness_setup;
 mod owner_inventory;
 pub use owner_inventory::{
     DecodedOwnerInventory, OwnerInventoryMode, decode_owner_inventory,
-    decode_owner_inventory_with_mode,
+    decode_owner_inventory_with_mode, owner_mode_for,
 };
 #[cfg(feature = "runtime")]
 mod launch_proofs;

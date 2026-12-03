@@ -192,8 +192,10 @@ impl AdmissionContext {
                         "the dedicated prepared launch-activation route",
                     )),
                 },
+                // Stopping the host needs no presence, and the host itself
+                // retires its own in-flight launches.
                 HandshakeInput::Stop(_) => {
-                    self.owner_handshake(&mut phase, pending, OwnerInventoryMode::Strict)
+                    self.owner_handshake(&mut phase, pending, OwnerInventoryMode::Write)
                 }
                 HandshakeInput::Rebind(_) => Err(SeError::invalid(
                     "rebind",
@@ -332,11 +334,7 @@ impl AdmissionContext {
             if let Some(selection) = &selections {
                 selection.validate()?;
             }
-            let owner_mode = if se_core::admission::allows_live_pending_custody(operation.meta()) {
-                OwnerInventoryMode::ReadOnly
-            } else {
-                OwnerInventoryMode::Strict
-            };
+            let owner_mode = crate::owner_mode_for(&operation, selections.as_ref());
             let (mut admission, terminal) = self.caller(
                 &mut phase,
                 CallerProof {
