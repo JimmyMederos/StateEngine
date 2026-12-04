@@ -134,6 +134,27 @@ fn verify_upstream_peer(stream: &Upstream, expected_peer: Option<ExpectedPeer>) 
     }
 }
 
+/// Which side ended a [`pump`]: the reader, at EOF (`None`) or with an error,
+/// or the writer.
+enum End {
+    Read(Option<io::Error>),
+    Write,
+}
+
+/// Copy `from` to `to` until either side stops.
+fn pump(from: &mut impl Read, to: &mut impl Write) -> End {
+    let mut buffer = [0; 8 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return End::Read(None),
+            Ok(n) if to.write_all(&buffer[..n]).is_err() => return End::Write,
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) => return End::Read(Some(e)),
+        }
+    }
+}
+
 /// Serve the private socket until the server closes a connection first.
 fn pipe_socket(
     path: &Path,
@@ -190,27 +211,27 @@ fn pipe_socket(
                         else {
                             return;
                         };
-                        // Mark client departure before shutting down the upstream read.
+                        // Only the client's own end marks it gone and shuts upstream;
+                        // a failed upstream write is left for the server read to judge.
                         let client_left = Arc::new(AtomicBool::new(false));
                         let left = Arc::clone(&client_left);
                         let to_server = std::thread::spawn(move || {
-                            let _ = io::copy(&mut client_in, &mut server_out);
-                            left.store(true, Ordering::Release);
-                            let _ = server_out.shutdown(Shutdown::Both);
+                            if let End::Read(_) = pump(&mut client_in, &mut server_out) {
+                                left.store(true, Ordering::Release);
+                                let _ = server_out.shutdown(Shutdown::Both);
+                            }
                         });
                         // Only upstream EOF or a read error indicates server loss.
-                        let mut buffer = [0; 8 * 1024];
-                        let upstream_end = loop {
-                            match server.read(&mut buffer) {
-                                Ok(0) => break Some(io::Error::other("app-server closed")),
-                                Ok(n) if client.write_all(&buffer[..n]).is_err() => break None,
-                                Ok(_) => (),
-                                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
-                                Err(e) => break Some(e),
-                            }
+                        let upstream_end = match pump(&mut server, &mut client) {
+                            End::Read(None) => Some(io::Error::other("app-server closed")),
+                            End::Read(failure) => failure,
+                            End::Write => None,
                         };
+                        // Attribute before our own shutdowns; then close both, as
+                        // closing the client never wakes a blocked upstream write.
                         let client_finished = client_left.load(Ordering::Acquire);
                         let _ = client.shutdown(Shutdown::Both);
+                        let _ = server.shutdown(Shutdown::Both);
                         let _ = to_server.join();
                         if !client_finished && let Some(reason) = upstream_end {
                             let _ = ended.send(reason);
