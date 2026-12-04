@@ -109,6 +109,11 @@ impl Judge {
         for path in [&repo, &bin, &root.join("tmp"), &root.join("runtime")] {
             std::fs::create_dir_all(path)?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("runtime"), std::fs::Permissions::from_mode(0o700))?;
+        }
         // Private single-link copies: a Windows host refuses a multi-link
         // image, and build outputs can be hard links.
         let (se, image) = (
