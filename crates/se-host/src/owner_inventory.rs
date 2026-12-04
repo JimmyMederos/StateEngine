@@ -1,5 +1,6 @@
-//! Join the one native checkpoint codec to protected store indices. This adapter
-//! neither deserializes a second format nor reconstructs native handles.
+//! Join the one native checkpoint codec to protected store indices, plus the
+//! auxiliary provider custody kept beside the store (see `auxiliary`). Native
+//! handles are never reconstructed here.
 use se_proc::{
     CheckpointKind, CheckpointPrincipal, CheckpointSource, LifecycleState, ProcessRecord,
     RootPublication,
@@ -8,6 +9,8 @@ use se_store::{
     Actor, ContainmentFact, OwnerGuardInventory, ProcessState, RecordedIdentity, RootIdentityState,
 };
 use se_types::Result;
+
+mod auxiliary;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerInventoryMode {
@@ -105,9 +108,13 @@ pub fn decode_owner_inventory_with_mode(
         // by that label or by PID-only discovery here.
         records.push(record.clone());
     }
+    // Provider helpers whose custody is kept beside the store join the same
+    // ancestry inventory, so a process in their trees is never read as Owner.
+    let auxiliary = auxiliary::read(&inventory.home, mode)?;
+    records.extend(auxiliary.records);
     Ok(DecodedOwnerInventory {
         records,
-        has_live_pending_custody,
+        has_live_pending_custody: has_live_pending_custody || auxiliary.has_live_pending_custody,
     })
 }
 fn verify_checkpoint_header(
@@ -145,36 +152,15 @@ fn check_pending_owner(
     identity: &se_store::ProcessIdentityRecord,
     mode: OwnerInventoryMode,
 ) -> Result<PendingOwnerDecision> {
-    let pending_owner = match &checkpoint.checkpoint {
-        CheckpointKind::Reservation(value) => Some(&value.owner),
-        CheckpointKind::Scope(value) => Some(&value.reservation.owner),
-        CheckpointKind::Root(value) => Some(&value.scope.reservation.owner),
-        _ => None,
-    };
-    let Some(owner) = pending_owner else {
+    let Some(alive) = pending_owner_alive(checkpoint)? else {
         return Ok(PendingOwnerDecision::Continue);
     };
-    let observed = se_proc::read_process(owner.machine.clone(), owner.pid)
-        .map_err(|error| unreadable(&format!("{error:?}")))?;
-    if matches!(&observed, se_proc::ProcessRead::Present(value)
-        if value.identity == *owner
-            && matches!(value.state, se_proc::NativeState::Running | se_proc::NativeState::Stopped))
-    {
+    if alive {
         if mode != OwnerInventoryMode::Strict {
             return classify_live_pending(checkpoint, state, identity, mode);
         }
         return Err(live_pending_conflict());
     }
-    let owner_gone = match &observed {
-        se_proc::ProcessRead::Absent { .. } | se_proc::ProcessRead::ExitedRecord { .. } => true,
-        se_proc::ProcessRead::Present(value) => {
-            value.identity != *owner
-                || matches!(
-                    value.state,
-                    se_proc::NativeState::Exited | se_proc::NativeState::ExitedAwaitingReap
-                )
-        }
-    };
     // C1 precedes child publication. Once its exact owner is gone,
     // this reservation contributes no root to caller ancestry.
     // Keep the protected checkpoint intact: startup must still
@@ -182,8 +168,7 @@ fn check_pending_owner(
     // A different native birth or executable is not the original
     // owner. This grants no signal rights over that successor;
     // scope/root custody and unreadable observations still refuse.
-    if owner_gone
-        && matches!(checkpoint.checkpoint, CheckpointKind::Reservation(_))
+    if matches!(checkpoint.checkpoint, CheckpointKind::Reservation(_))
         && state == ProcessState::Reserved
         && matches!(identity.instance, RecordedIdentity::Absent { .. })
         && matches!(identity.containment, ContainmentFact::NotLaunched)
@@ -192,6 +177,26 @@ fn check_pending_owner(
     } else {
         Ok(PendingOwnerDecision::Continue)
     }
+}
+
+/// For pending custody (reservation, scope or root), whether the exact host
+/// that owns it is still running; `None` for any other checkpoint. A different
+/// birth at the same PID, an exit or an absent PID is a gone owner; an
+/// unreadable observation refuses.
+fn pending_owner_alive(checkpoint: &se_proc::Checkpoint) -> Result<Option<bool>> {
+    let owner = match &checkpoint.checkpoint {
+        CheckpointKind::Reservation(value) => &value.owner,
+        CheckpointKind::Scope(value) => &value.reservation.owner,
+        CheckpointKind::Root(value) => &value.scope.reservation.owner,
+        _ => return Ok(None),
+    };
+    let observed = se_proc::read_process(owner.machine.clone(), owner.pid)
+        .map_err(|error| unreadable(&format!("{error:?}")))?;
+    Ok(Some(
+        matches!(&observed, se_proc::ProcessRead::Present(value)
+        if value.identity == *owner
+            && matches!(value.state, se_proc::NativeState::Running | se_proc::NativeState::Stopped)),
+    ))
 }
 
 fn live_pending_conflict() -> se_types::SeError {
@@ -324,6 +329,17 @@ fn pending_root_record(
             "pending root custody has no readable recorded root identity",
         ));
     };
+    let record = root_record(checkpoint, root, *instance.fields().argv_sha256.as_bytes());
+    verify_recorded_root(&record, identity)?;
+    Ok(record)
+}
+
+/// The starting process record a root checkpoint implies, for ancestry only.
+fn root_record(
+    checkpoint: &se_proc::Checkpoint,
+    root: &se_proc::RootCheckpoint,
+    argv_sha256: [u8; 32],
+) -> ProcessRecord {
     let (scope, entry) = match &root.scope.scope {
         se_proc::ScopeIdentity::WindowsJob { .. } => (
             root.scope.scope.clone(),
@@ -355,7 +371,7 @@ fn pending_root_record(
             se_proc::EntryMethod::TerminalAttach,
         ),
     };
-    let record = ProcessRecord {
+    ProcessRecord {
         format_version: checkpoint.format_version,
         lifecycle: checkpoint.lifecycle.clone(),
         host: root.scope.reservation.host,
@@ -371,10 +387,8 @@ fn pending_root_record(
         ownership_release: None,
         exit_status: None,
         observed_at_unix_ns: root.scope.reservation.created_at_unix_ns,
-        argv_sha256: *instance.fields().argv_sha256.as_bytes(),
-    };
-    verify_recorded_root(&record, identity)?;
-    Ok(record)
+        argv_sha256,
+    }
 }
 #[cfg(windows)]
 fn check_windows_prepared_job(

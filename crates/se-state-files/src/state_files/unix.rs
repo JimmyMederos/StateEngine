@@ -352,6 +352,11 @@ impl Directory {
         metadata(&self.file, path, true)?;
         Ok(())
     }
+    /// The protected directory at `path`, opened relative to the held root
+    /// (the root's own duplicated descriptor when `path` is the root).
+    pub(in crate::state_files) fn held(&self, path: &Path, root: &Path) -> Result<File> {
+        self.directory(path, root)
+    }
     fn directory(&self, path: &Path, root: &Path) -> Result<File> {
         let relative = path
             .strip_prefix(root)

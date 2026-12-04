@@ -1,7 +1,7 @@
 //! The private per-login custody record of a shared Codex server: written
 //! whole at every launch checkpoint, read back strictly, removed once retired.
 use super::*;
-use std::io::Write;
+use std::io::{Read, Write};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,39 +66,7 @@ impl LaunchCoordinator {
         let directory = self.options.home.join("codex-servers");
         self.store
             .pool
-            .run_owned(deadline, move || {
-                let bytes = match std::fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => {
-                        return Err(refusal(&path, &format!("the record is unreadable: {e}")));
-                    }
-                };
-                if bytes.len() > RECORD_BYTES {
-                    return Err(refusal(&path, "the record exceeds its size bound"));
-                }
-                let record: Record = serde_json::from_slice(&bytes)
-                    .map_err(|e| refusal(&path, &format!("the record is unreadable: {e}")))?;
-                se_proc::encode_checkpoint(&record.checkpoint).map_err(|e| {
-                    refusal(&path, &format!("the record's custody is invalid: {e:?}"))
-                })?;
-                // A record is checked against its own login, never against the
-                // login this process's environment happens to select.
-                let login = record.login.to_local().ok();
-                if record.version != RECORD_VERSION
-                    || login
-                        .as_deref()
-                        .map(|login| record_path(&directory, login))
-                        .as_deref()
-                        != Some(path.as_path())
-                {
-                    return Err(refusal(
-                        &path,
-                        "the record's version or login does not match its file",
-                    ));
-                }
-                Ok(Some(record))
-            })
+            .run_owned(deadline, move || read_record(&directory, &path))
             .await
     }
 
@@ -189,28 +157,245 @@ impl LaunchCoordinator {
         let directory = self.options.home.join("codex-servers");
         self.store
             .pool
-            .run_owned(deadline, move || match std::fs::read_dir(&directory) {
-                Ok(entries) => {
-                    let mut paths = Vec::new();
-                    for entry in entries {
-                        let path = entry
-                            .map_err(|e| {
-                                refusal(&directory, &format!("the records cannot be listed: {e}"))
-                            })?
-                            .path();
-                        if path.extension().is_some_and(|ext| ext == "json") {
-                            paths.push(path);
-                        }
-                    }
-                    paths.sort();
-                    Ok(paths)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(e) => Err(refusal(
-                    &directory,
-                    &format!("the records cannot be listed: {e}"),
-                )),
-            })
+            .run_owned(deadline, move || list_records(&directory))
             .await
+    }
+}
+
+/// Read one record strictly: a protected regular file opened without following
+/// links, read within its size bound, decodable, valid custody, and named by
+/// its own login. Absent is `None`; anything unreadable refuses.
+fn read_record(directory: &Path, path: &Path) -> Result<Option<Record>> {
+    match open_directory(directory)? {
+        Some(files) => read_record_in(&files, directory, path),
+        None => Ok(None),
+    }
+}
+
+fn read_record_in(
+    files: &se_proc::NativeStateFiles,
+    directory: &Path,
+    path: &Path,
+) -> Result<Option<Record>> {
+    let file = match files.readback(path) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            return Err(unreadable(
+                path,
+                &format!("the record is unreadable: {e:?}"),
+            ));
+        }
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::take(file, RECORD_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| unreadable(path, &format!("the record is unreadable: {e}")))?;
+    if bytes.len() > RECORD_BYTES {
+        return Err(unreadable(path, "the record exceeds its size bound"));
+    }
+    let record: Record = serde_json::from_slice(&bytes)
+        .map_err(|e| unreadable(path, &format!("the record is unreadable: {e}")))?;
+    se_proc::encode_checkpoint(&record.checkpoint)
+        .map_err(|e| unreadable(path, &format!("the record's custody is invalid: {e:?}")))?;
+    // A record is checked against its own login, never against the
+    // login this process's environment happens to select.
+    let login = record.login.to_local().ok();
+    if record.version != RECORD_VERSION
+        || login
+            .as_deref()
+            .map(|login| record_path(directory, login))
+            .as_deref()
+            != Some(path)
+    {
+        return Err(unreadable(
+            path,
+            "the record's version or login does not match its file",
+        ));
+    }
+    Ok(Some(record))
+}
+
+/// The protected records directory, opened without following its name;
+/// `None` when it was never created.
+fn open_directory(directory: &Path) -> Result<Option<se_proc::NativeStateFiles>> {
+    match std::fs::symlink_metadata(directory) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(unreadable(
+                directory,
+                &format!("the records cannot be listed: {e}"),
+            ));
+        }
+        Ok(_) => {}
+    }
+    se_proc::NativeStateFiles::open(directory)
+        .map(Some)
+        .map_err(|e| {
+            unreadable(
+                directory,
+                &format!("the records directory is unsafe: {e:?}"),
+            )
+        })
+}
+
+/// What the records directory holds: each login's record, the scratch
+/// directory its server was given, and the runtime's own unpublished
+/// staging, replacement and directory-creation siblings, which hold no
+/// published custody. Anything else is preserved and refuses.
+fn list_records(directory: &Path) -> Result<Vec<PathBuf>> {
+    Ok(listed(directory)?
+        .map(|(_, paths)| paths)
+        .unwrap_or_default())
+}
+
+fn listed(directory: &Path) -> Result<Option<(se_proc::NativeStateFiles, Vec<PathBuf>)>> {
+    let Some(files) = open_directory(directory)? else {
+        return Ok(None);
+    };
+    // Names come from the held, verified directory, never a second lookup of
+    // its pathname, so an empty listing is that directory's own.
+    let names = files
+        .list_names(directory)
+        .map_err(|e| unreadable(directory, &format!("the records cannot be listed: {e:?}")))?;
+    let mut paths = Vec::new();
+    for path in names {
+        let name = path.file_name().unwrap_or_default();
+        let digest = |extension: &str| {
+            name.to_str()
+                .and_then(|name| name.strip_suffix(extension))
+                .is_some_and(|stem| {
+                    stem.len() == 64
+                        && stem
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        };
+        let sibling = digest(".tmp")
+            || se_proc::NativeStateFiles::is_directory_artifact(name)
+            || se_proc::NativeStateFiles::is_recovery_artifact(name);
+        // The entry's own type: a link is never followed to what it names.
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata.file_type(),
+            // A writer's own sibling may be gone once it finishes. A listed
+            // record that vanished refuses; the caller reads the directory again.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && sibling => continue,
+            Err(e) => {
+                return Err(unreadable(
+                    &path,
+                    &format!("the entry cannot be inspected: {e}"),
+                ));
+            }
+        };
+        if kind.is_file() && digest(".json") {
+            paths.push(path);
+        } else if !(kind.is_dir()
+            && (digest(".tmp") || se_proc::NativeStateFiles::is_directory_artifact(name))
+            || kind.is_file() && se_proc::NativeStateFiles::is_recovery_artifact(name))
+        {
+            return Err(unreadable(
+                &path,
+                "an unrecognized entry is beside the records",
+            ));
+        }
+    }
+    Ok(Some((files, paths)))
+}
+
+/// A record that cannot be read is unreadable custody, wherever it is read.
+fn unreadable(path: &Path, reason: &str) -> se_types::SeError {
+    se_core::scope::unreadable_with(
+        "Codex shared server record",
+        &format!("{reason} ({})", path.display()),
+        "Stop every Codex agent, make sure no StateEngine-started Codex app-server is still running, then move that entry out of the records directory and relaunch.",
+    )
+}
+
+/// The custody of every shared Codex server recorded under `home`, for the
+/// owner ancestry inventory. A listed record that is unreadable or no longer
+/// there refuses, and the caller reads the directory again.
+pub(crate) fn owner_checkpoints(home: &Path) -> Result<Vec<Checkpoint>> {
+    let directory = home.join("codex-servers");
+    let Some((files, paths)) = listed(&directory)? else {
+        return Ok(Vec::new());
+    };
+    let mut checkpoints = Vec::new();
+    for path in paths {
+        let record = read_record_in(&files, &directory, &path)?
+            .ok_or_else(|| unreadable(&path, "the listed record is no longer there"))?;
+        checkpoints.push(record.checkpoint);
+    }
+    Ok(checkpoints)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn records(home: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+        let directory = home.join("codex-servers");
+        se_proc::NativeStateFiles::create(&directory)?;
+        Ok(directory)
+    }
+
+    fn refusal_reason(home: &Path) -> std::result::Result<String, Box<dyn std::error::Error>> {
+        let refused = owner_checkpoints(home)
+            .err()
+            .ok_or("the records directory was admitted")?;
+        if refused.body.code() != se_types::Code::SourceUnreadable {
+            return Err(format!("unexpected refusal class: {refused:?}").into());
+        }
+        Ok(format!("{refused:?}"))
+    }
+
+    #[test]
+    fn scratch_and_staging_beside_the_records_are_not_custody() -> Check {
+        let home = crate::test_directory::private_directory()?;
+        assert!(owner_checkpoints(&home)?.is_empty());
+        let directory = records(&home)?;
+        se_proc::NativeStateFiles::create(&directory.join(format!("{DIGEST}.tmp")))?;
+        std::fs::write(directory.join(format!(".se-stage-{}", &DIGEST[..32])), b"x")?;
+        for staging in [".se-private-file-", ".se-dir-cleanup-", ".se-dir-stage-"] {
+            std::fs::create_dir(directory.join(format!("{staging}{}", &DIGEST[..32])))?;
+        }
+        assert!(owner_checkpoints(&home)?.is_empty());
+        std::fs::write(directory.join("notes.txt"), b"x")?;
+        assert!(refusal_reason(&home)?.contains("unrecognized entry"));
+        home.finish(Ok(()))
+    }
+
+    #[test]
+    fn an_oversized_record_refuses() -> Check {
+        let home = crate::test_directory::private_directory()?;
+        let path = records(&home)?.join(format!("{DIGEST}.json"));
+        std::fs::write(&path, vec![b' '; RECORD_BYTES + 1])?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        assert!(refusal_reason(&home)?.contains("size bound"));
+        home.finish(Ok(()))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_and_fifos_among_the_records_refuse_without_blocking() -> Check {
+        let home = crate::test_directory::private_directory()?;
+        let directory = records(&home)?;
+        let record = directory.join(format!("{DIGEST}.json"));
+        std::os::unix::fs::symlink(home.join("missing"), &record)?;
+        refusal_reason(&home)?;
+        std::fs::remove_file(&record)?;
+        let made = std::process::Command::new("mkfifo").arg(&record).status()?;
+        assert!(made.success());
+        refusal_reason(&home)?;
+        std::fs::remove_file(&record)?;
+        let elsewhere = home.join("elsewhere");
+        se_proc::NativeStateFiles::create(&elsewhere)?;
+        std::fs::remove_dir(&directory)?;
+        std::os::unix::fs::symlink(&elsewhere, &directory)?;
+        refusal_reason(&home)?;
+        home.finish(Ok(()))
     }
 }

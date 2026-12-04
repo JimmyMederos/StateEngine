@@ -23,6 +23,7 @@ use std::{path::Path, time::Duration};
 mod record;
 mod socket;
 mod spec;
+pub(crate) use record::owner_checkpoints;
 use record::{Record, checkpoint_source, refusal, remove_record};
 use socket::{probe_served, socket_fits, verify_peer_identity, wait_served};
 pub(super) use spec::ServerLaunch;

@@ -433,29 +433,66 @@ pub(crate) fn inventory<H: HostPort>(
     home: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<Vec<(PathBuf, Journal, [u8; 32])>> {
+    let result = journals::<H>(home, deadline, Artifacts::Retain)?;
+    inventory_slots(home, &result)?;
+    Ok(result)
+}
+
+/// How the journal inventory treats native unpublished siblings.
+#[derive(Clone, Copy)]
+pub(crate) enum Artifacts {
+    /// Open and read each one, as recovery must before it proceeds.
+    Retain,
+    /// Pass over each by name and type, including the directories a macOS
+    /// replacement stages. A launch is journaled before any process exists,
+    /// so no sibling holds custody the published journal lacks, and a live
+    /// writer's staging is never opened under its lock.
+    Skip,
+}
+
+/// Every published journal under `home`, each fully validated.
+pub(crate) fn journals<H: HostPort>(
+    home: &std::path::Path,
+    deadline: &Deadline,
+    artifacts: Artifacts,
+) -> Result<Vec<(PathBuf, Journal, [u8; 32])>> {
     let root = home.join("secode");
     match std::fs::symlink_metadata(&root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            inventory_slots(home, &[])?;
-            return Ok(Vec::new());
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(cause) => return Err(error("SE Code custody inventory", cause)),
         Ok(_) => (),
     }
-    let _files = se_proc::NativeStateFiles::open(&root)
+    let files = se_proc::NativeStateFiles::open(&root)
         .map_err(|e| error("SE Code custody inventory", e))?;
-    let entries = std::fs::read_dir(&root).map_err(|e| error("SE Code custody inventory", e))?;
+    // Names come from the held, verified directory, never a second lookup of
+    // its pathname, so an empty listing is that directory's own.
+    let names = files
+        .list_names(&root)
+        .map_err(|e| error("SE Code custody inventory", e))?;
     let mut result = Vec::new();
-    for (count, entry) in entries.enumerate() {
-        if count >= 4096 {
-            return Err(error(
-                "SE Code custody inventory",
-                "directory exceeds the finite 4096-entry recovery bound; inventory is incomplete",
-            ));
-        }
-        let entry = entry.map_err(|e| error("SE Code custody inventory", e))?;
-        let path = entry.path();
-        if port::retain_recovery_artifact(&path)? {
+    for path in names {
+        let name = path.file_name().unwrap_or_default();
+        let artifact = match artifacts {
+            Artifacts::Retain => port::retain_recovery_artifact(&path)?,
+            // The entry's own type: a link is never followed or skipped.
+            Artifacts::Skip => match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    metadata.is_file() && se_proc::NativeStateFiles::is_recovery_artifact(name)
+                        || metadata.is_dir()
+                            && se_proc::NativeStateFiles::is_directory_artifact(name)
+                }
+                // A writer's own sibling may be gone once it finishes.
+                Err(cause)
+                    if cause.kind() == std::io::ErrorKind::NotFound
+                        && (se_proc::NativeStateFiles::is_recovery_artifact(name)
+                            || se_proc::NativeStateFiles::is_directory_artifact(name)) =>
+                {
+                    true
+                }
+                Err(cause) => return Err(error("SE Code custody inventory", cause)),
+            },
+        };
+        if artifact {
             // Only the published journal can authorize native recovery.
             continue;
         }
@@ -478,7 +515,6 @@ pub(crate) fn inventory<H: HostPort>(
         }
         result.push((path, journal, digest));
     }
-    inventory_slots(home, &result)?;
     Ok(result)
 }
 fn inventory_slots(

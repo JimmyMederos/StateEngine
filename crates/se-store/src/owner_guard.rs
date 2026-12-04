@@ -66,7 +66,11 @@ fn inventory_at(
 ) -> StoreResult<OwnerGuardInventory> {
     db.progress_handler(1000, Some(move || Instant::now() >= deadline))
         .map_err(sql)?;
-    let result = inventory(db, budget, deadline).map_err(|mut error| {
+    let home = path
+        .parent()
+        .ok_or_else(|| invalid("owner-guard store path has no data home"))?
+        .to_owned();
+    let result = inventory(db, home, budget, deadline).map_err(|mut error| {
         if Instant::now() >= deadline {
             error.code = StoreErrorCode::ReadIncomplete;
             error.cause = format!("owner-guard deadline exhausted: {}", error.cause);
@@ -78,6 +82,7 @@ fn inventory_at(
 }
 fn inventory(
     db: &Connection,
+    home: std::path::PathBuf,
     budget: &ReadBudget,
     deadline: Instant,
 ) -> StoreResult<OwnerGuardInventory> {
@@ -177,6 +182,7 @@ fn inventory(
     }
     Ok(OwnerGuardInventory {
         store,
+        home,
         owners,
         has_process_records,
         processes,

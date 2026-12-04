@@ -598,7 +598,7 @@ pub fn uninstall_directory(path: &Path) -> Result<Option<File>> {
 
 #[path = "recovery_windows.rs"]
 mod recovery;
-pub(in crate::state_files) use recovery::{list_names, scan_recovery, scan_temporary};
+pub(in crate::state_files) use recovery::{list_held, scan_recovery, scan_temporary};
 
 pub(in crate::state_files) fn installation_claim_path() -> Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;

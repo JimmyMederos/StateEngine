@@ -64,6 +64,10 @@ pub enum Scope {
 #[derive(Clone, Debug)]
 pub struct OwnerGuardInventory {
     pub store: StoreInfo,
+    /// The data home that holds this store. Auxiliary provider custody kept
+    /// beside the store (shared provider servers, private services) is read
+    /// from here, so the owner guard's inventory stays complete.
+    pub home: std::path::PathBuf,
     pub owners: Vec<HumanId>,
     /// Any process row across this home, including exited, historical and released records.
     /// Read under the same protected snapshot as the unresolved native inventory.

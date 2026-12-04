@@ -51,6 +51,10 @@ harness = false
 name = "codex_host_kill_survival"
 harness = false
 
+[[test]]
+name = "codex_server_owner_ancestry"
+harness = false
+
 [dev-dependencies]
 se-atlas-index = { path = "../se-atlas-index" }
 rusqlite = { version = "0.41", features = ["bundled"] }

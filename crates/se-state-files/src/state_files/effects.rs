@@ -345,6 +345,14 @@ impl InventoryKind {
             Self::Owned => bytes != b"." && bytes != b"..",
         }
     }
+    /// Recovery and installer siblings are few; a complete listing is bounded
+    /// only by the scan's own entry bound.
+    pub(in crate::state_files) fn limit(self) -> usize {
+        match self {
+            Self::Recovery | Self::Temporary => 256,
+            Self::Owned => 4096,
+        }
+    }
 }
 #[path = "effects/listing.rs"]
 mod listing;

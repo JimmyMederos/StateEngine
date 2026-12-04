@@ -440,6 +440,24 @@ impl Directory {
         }
         Ok(self.resolved_root.join(relative))
     }
+    /// The protected directory at `path`: the held root handle itself, or a
+    /// descendant walked privately from the resolved held root.
+    pub(in crate::state_files) fn held(&self, path: &Path, root: &Path) -> Result<File> {
+        let file = if path == root {
+            self.file
+                .try_clone()
+                .map_err(|e| io_error("duplicate held state directory", path, e))?
+        } else {
+            walk_for(
+                &self.absolute(path, root)?,
+                false,
+                Some(&self.resolved_root),
+                self.layout,
+            )?
+        };
+        metadata_for(&file, path, true, self.layout)?;
+        Ok(file)
+    }
     fn parent(&self, path: &Path, root: &Path) -> Result<File> {
         let path = self.absolute(path, root)?;
         walk_for(

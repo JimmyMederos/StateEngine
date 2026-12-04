@@ -464,6 +464,28 @@ pub fn secode_recovery_required<H: HostPort>(
         .any(|(_, journal, _)| !journal.retired))
 }
 
+/// Every auxiliary checkpoint (bootstrap, service, retirement) that the SE
+/// Code journals under `home` hold, for the owner ancestry inventory. Each
+/// published journal is validated as strictly as for recovery, and an
+/// unreadable one or an unrecognized entry refuses; recovery-only siblings
+/// and service slots are left to recovery.
+pub fn owner_checkpoints<H: HostPort>(
+    home: &std::path::Path,
+    deadline: &Deadline,
+) -> Result<Vec<se_proc::Checkpoint>> {
+    Ok(
+        recovery::journals::<H>(home, deadline, recovery::Artifacts::Skip)?
+            .into_iter()
+            .flat_map(|(_, journal, _)| {
+                Auxiliary::ALL
+                    .into_iter()
+                    .filter_map(|auxiliary| journal.auxiliary(auxiliary).clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
+    )
+}
+
 impl<H: HostPort> Coordinator<'_, H> {
     pub async fn secode_input_intent(
         &self,

@@ -157,19 +157,29 @@ impl NativeStateFiles {
     /// Recognizes native unpublished/recovery siblings for inventory only.
     /// Their names grant no read, deletion, restoration or process authority.
     pub fn is_recovery_artifact(name: &std::ffi::OsStr) -> bool {
+        Self::nonce_named(name, &[".se-stage-", ".se-edit-backup-", ".se-edit-"])
+    }
+    /// Recognizes the native directories a directory creation, or a private
+    /// file write on macOS, keeps beside its target while it runs and leaves
+    /// behind if interrupted. Like recovery artifacts, the names grant nothing.
+    pub fn is_directory_artifact(name: &std::ffi::OsStr) -> bool {
+        Self::nonce_named(
+            name,
+            &[".se-dir-stage-", ".se-dir-cleanup-", ".se-private-file-"],
+        )
+    }
+    fn nonce_named(name: &std::ffi::OsStr, prefixes: &[&str]) -> bool {
         let Some(name) = name.to_str() else {
             return false;
         };
-        [".se-stage-", ".se-edit-backup-", ".se-edit-"]
-            .into_iter()
-            .any(|prefix| {
-                name.strip_prefix(prefix).is_some_and(|suffix| {
-                    suffix.len() == 32
-                        && suffix
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                })
+        prefixes.iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 32
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             })
+        })
     }
     /// Opens an existing private state root without following its final name
     /// or any owned descendant. Trusted system-ancestor links may resolve. Missing,

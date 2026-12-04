@@ -5,7 +5,8 @@
 //! server does, so a host that dies mid-turn leaves the turn in progress. A
 //! turn completes only when the judge writes `release-<turn>` into the login
 //! home; the connection that holds the thread then reports `turn/completed`.
-//! Every observation is a witness file under `<login>/witness`.
+//! Every observation is a witness file under `<login>/witness`. A judge can
+//! also have the server run a command as its own child (`probe-<n>.json`).
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -84,6 +85,10 @@ pub fn serve(args: &[OsString]) -> io::Result<()> {
         turns: AtomicU64::new(0),
     });
     server.witness("server", &json!({"pid": std::process::id()}))?;
+    {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.run_probes());
+    }
     for client in listener.incoming() {
         let Ok(client) = client else { continue };
         let number = server.connections.fetch_add(1, Ordering::AcqRel) + 1;
@@ -101,6 +106,40 @@ pub fn serve(args: &[OsString]) -> io::Result<()> {
 }
 
 impl Server {
+    /// Run each `probe-<n>.json` command the judge requests as this server's
+    /// own child, inside its process tree as a tool command would be, and
+    /// witness its exit and output as `probe-<n>`.
+    fn run_probes(&self) {
+        for number in 1.. {
+            let request = self.home.join(format!("probe-{number}.json"));
+            let argv = loop {
+                match std::fs::read(&request) {
+                    Ok(bytes) => break serde_json::from_slice::<Vec<String>>(&bytes),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            };
+            let outcome = argv.map_err(io::Error::from).and_then(|argv| {
+                let (program, rest) = argv
+                    .split_first()
+                    .ok_or_else(|| io::Error::other("an empty probe command"))?;
+                std::process::Command::new(program)
+                    .args(rest)
+                    .env_remove("SE_SESSION")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+            });
+            let witness = match outcome {
+                Ok(output) => json!({"code": output.status.code(),
+                    "stdout": String::from_utf8_lossy(&output.stdout),
+                    "stderr": String::from_utf8_lossy(&output.stderr)}),
+                Err(error) => json!({"error": error.to_string()}),
+            };
+            if self.witness(&format!("probe-{number}"), &witness).is_err() {
+                return;
+            }
+        }
+    }
+
     fn witness(&self, name: &str, value: &Value) -> io::Result<()> {
         let directory = self.home.join("witness");
         let staged = directory.join(format!("{name}.{}.tmp", std::process::id()));

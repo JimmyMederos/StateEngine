@@ -372,7 +372,7 @@ pub(in crate::state_files) fn remove_empty_directory(path: &Path) -> Result<Dire
 
 #[path = "recovery_unix.rs"]
 mod recovery;
-pub(in crate::state_files) use recovery::{list_names, scan_recovery, scan_temporary};
+pub(in crate::state_files) use recovery::{list_held, scan_recovery, scan_temporary};
 
 pub(in crate::state_files) fn installation_claim_path() -> Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt;

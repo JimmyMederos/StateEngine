@@ -12,25 +12,71 @@ pub(in crate::state_files) fn scan_recovery(path: &Path) -> Result<Vec<PathBuf>>
 pub(in crate::state_files) fn scan_temporary(path: &Path) -> Result<Vec<PathBuf>> {
     scan(path, InventoryKind::Temporary)
 }
-pub(in crate::state_files) fn list_names(path: &Path) -> Result<Vec<PathBuf>> {
-    scan(path, InventoryKind::Owned)
+/// Every name in the exact directory `held` pins, read from that descriptor.
+pub(in crate::state_files) fn list_held(held: &File, path: &Path) -> Result<Vec<PathBuf>> {
+    let before = held
+        .metadata()
+        .map_err(|e| io_error("inspect held directory", path, e))?;
+    let found = enumerate(held, path, InventoryKind::Owned)?;
+    let after = held
+        .metadata()
+        .map_err(|e| io_error("recheck held directory", path, e))?;
+    unchanged(&before, &after, path)?;
+    Ok(found)
 }
 fn scan(path: &Path, kind: InventoryKind) -> Result<Vec<PathBuf>> {
     let parent = super::super::walk_effect_parent(path)?;
     let before = parent
         .metadata()
         .map_err(|e| io_error("inspect recovery directory", path, e))?;
-    // SAFETY: duplicate a retained directory with close-on-exec; fdopendir owns
-    // the duplicate alone and cannot close the original custody descriptor.
-    let raw = unsafe { libc::fcntl(parent.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    let found = enumerate(&parent, path, kind)?;
+    let outside = super::super::walk_effect_parent(path)?;
+    let after = outside
+        .metadata()
+        .map_err(|e| io_error("recheck recovery directory", path, e))?;
+    unchanged(&before, &after, path)?;
+    Ok(found)
+}
+fn unchanged(before: &std::fs::Metadata, after: &std::fs::Metadata, path: &Path) -> Result<()> {
+    if (
+        before.dev(),
+        before.ino(),
+        before.mtime(),
+        before.mtime_nsec(),
+        before.ctime(),
+        before.ctime_nsec(),
+    ) != (
+        after.dev(),
+        after.ino(),
+        after.mtime(),
+        after.mtime_nsec(),
+        after.ctime(),
+        after.ctime_nsec(),
+    ) {
+        return Err(changed("recovery directory changed while scanning", path));
+    }
+    Ok(())
+}
+fn enumerate(parent: &File, path: &Path, kind: InventoryKind) -> Result<Vec<PathBuf>> {
+    // A fresh open of the held directory's own "." entry: the same inode with
+    // its own directory cursor, so no other scan of the held descriptor can
+    // move this one, and no pathname is walked again. fdopendir owns it alone.
+    // SAFETY: retained directory descriptor and a terminated literal name.
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c".".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if raw < 0 {
         return Err(io_error(
-            "duplicate recovery directory",
+            "reopen recovery directory",
             path,
             io::Error::last_os_error(),
         ));
     }
-    // SAFETY: uniquely owned duplicated descriptor and native directory output.
+    // SAFETY: uniquely owned fresh descriptor and native directory output.
     let stream = unsafe { libc::fdopendir(raw) };
     if stream.is_null() {
         // SAFETY: failed fdopendir did not consume this uniquely owned FD.
@@ -74,6 +120,12 @@ fn scan(path: &Path, kind: InventoryKind) -> Result<Vec<PathBuf>> {
             }
             break;
         }
+        // SAFETY: readdir supplies a terminated d_name valid until next call.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let name = std::ffi::OsString::from_vec(name.to_vec());
         count += 1;
         if count > 4096 {
             return Err(unsafe_path(
@@ -81,36 +133,15 @@ fn scan(path: &Path, kind: InventoryKind) -> Result<Vec<PathBuf>> {
                 path,
             ));
         }
-        // SAFETY: readdir supplies a terminated d_name valid until next call.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        let name = std::ffi::OsString::from_vec(name.to_vec());
         if kind.includes(&name) {
-            if found.len() == 256 {
-                return Err(unsafe_path("recovery inventory exceeds 256 siblings", path));
+            if found.len() == kind.limit() {
+                return Err(unsafe_path(
+                    "directory inventory exceeds its sibling bound",
+                    path,
+                ));
             }
             found.push(path.join(name));
         }
-    }
-    let outside = super::super::walk_effect_parent(path)?;
-    let after = outside
-        .metadata()
-        .map_err(|e| io_error("recheck recovery directory", path, e))?;
-    if (
-        before.dev(),
-        before.ino(),
-        before.mtime(),
-        before.mtime_nsec(),
-        before.ctime(),
-        before.ctime_nsec(),
-    ) != (
-        after.dev(),
-        after.ino(),
-        after.mtime(),
-        after.mtime_nsec(),
-        after.ctime(),
-        after.ctime_nsec(),
-    ) {
-        return Err(changed("recovery directory changed while scanning", path));
     }
     found.sort();
     Ok(found)
