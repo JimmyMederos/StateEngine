@@ -1,6 +1,9 @@
 //! Native runtime discovery and hashing shared by staging and pairing.
 use super::staging;
-use crate::{channel::unavailable, ssh::command::ssh};
+use crate::{
+    channel::{unavailable, unavailable_with_next_step},
+    ssh::command::ssh,
+};
 use se_proc::canonicalize_path;
 use se_remote::ssh::validate_destination;
 use se_types::{Detail, Result, SeError, details};
@@ -65,8 +68,17 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
                 ),
             )
             .await?;
-            if probe.success && String::from_utf8_lossy(&probe.stdout).trim() == "X64" {
+            let arch = String::from_utf8_lossy(&probe.stdout);
+            if probe.success && arch.trim() == "X64" {
                 ("x86_64-pc-windows-msvc", true)
+            } else if probe.success && matches!(arch.trim(), "Arm64" | "Arm" | "X86") {
+                return Err(unavailable_with_next_step(
+                    &format!(
+                        "remote Windows architecture is unsupported: {}",
+                        arch.trim()
+                    ),
+                    "Select a Windows x64 destination, then retry pairing.",
+                ));
             } else if unix {
                 // uname identified a system that is neither a supported Unix
                 // target nor a Windows x64 host; reject it by name.
@@ -188,9 +200,18 @@ fn image(target: &str, executable: &Path) -> Result<PathBuf> {
         .join(name);
     match companion.try_exists() {
         Ok(true) => Ok(companion),
-        Ok(false) => Err(unavailable(
-            "the matching native remote image is absent from this distribution",
-        )),
+        Ok(false) => Err(SeError::new(Detail::ListenerUnavailable(
+            details::ListenerUnavailable {
+                subject: "remote runtime distribution".into(),
+                reason: format!(
+                    "the native image for {target} is absent from this distribution at {}",
+                    companion.display()
+                ),
+                next_step: format!(
+                    "Install a complete StateEngine distribution containing the {target} companion image, then retry pairing."
+                ),
+            },
+        ))),
         Err(_) => Err(unavailable(
             "the matching native remote image cannot be inspected",
         )),

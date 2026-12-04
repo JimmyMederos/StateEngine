@@ -2,8 +2,7 @@
 // All substituted paths are generated from hexadecimal hashes and nonces.
 pub(crate) fn prepare_windows(directory: &str) -> String {
     // Refusals print one fixed marker line naming the failing check and
-    // the path; the caller parses it. Unhandled errors still exit
-    // nonzero without a marker, which the caller reports generally.
+    // the path; the caller parses it.
     // Variables are ${}-delimited: an unbraced $name directly before a
     // colon parses as a drive-qualified reference and fails the whole
     // script. foreign-owner carries the owner SID as a trailing field so
@@ -15,32 +14,40 @@ pub(crate) fn prepare_windows(directory: &str) -> String {
     // binds to the account-name constructor and fails translation
     // (issue 421).
     let script = r#"$ErrorActionPreference='Stop';
+try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {};
 $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
 $trusted=@($me,'S-1-5-18','S-1-5-32-544');
 $writes=[Security.AccessControl.FileSystemRights] 'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';
 function Refuse($reason,$p,$extra){ if ($extra) { Write-Output "image-cache-refused:${reason}:${p}:${extra}" } else { Write-Output "image-cache-refused:${reason}:${p}" }; exit 1 }
 function Harden($p) {
 try {
-$a=Get-Acl -LiteralPath $p;
+$i=Get-Item -LiteralPath $p -Force; $a=$i.GetAccessControl('Access');
 $a.SetAccessRuleProtection($true,$false);
 foreach ($sid in @($me,'S-1-5-18','S-1-5-32-544')) { $a.SetAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))) };
-Set-Acl -LiteralPath $p -AclObject $a
+$i.SetAccessControl($a)
 } catch { Refuse 'harden-failed' $p }
 }
 function Check($p) {
-$i=Get-Item -LiteralPath $p -Force;
+try { $i=Get-Item -LiteralPath $p -Force } catch { Refuse 'stat-failed' $p };
 if (-not $i.PSIsContainer -or ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) {Refuse 'unsafe-path' $p $null};
+try {
 $a=Get-Acl -LiteralPath $p;
 $o=$a.GetOwner([Security.Principal.SecurityIdentifier]).Value;
+$rules=$a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+} catch { Refuse 'stat-failed' $p };
 if ($o -notin $trusted) {Refuse 'foreign-owner' $p $o};
-foreach ($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+foreach ($r in $rules) {
 if ($r.AccessControlType -eq 'Allow' -and ($r.FileSystemRights -band $writes) -and $r.IdentityReference.Value -notin ($trusted+@('S-1-3-0'))) {Refuse 'foreign-write-access' $p $null}
 }
 }
 Check $HOME;
 foreach ($d in @('.stateengine-runtime','@DIR@')) {
 $p=Join-Path $HOME $d;
-if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Path $p | Out-Null; Harden $p };
+try { $exists=Test-Path -LiteralPath $p } catch { Refuse 'stat-failed' $p };
+if (-not $exists) {
+try { New-Item -ItemType Directory -Path $p | Out-Null } catch { Refuse 'create-failed' $p };
+Harden $p
+};
 Check $p
 }; exit 0"#;
     script.replace("@DIR@", directory)
@@ -139,10 +146,19 @@ hash=$({hash} {path}) && test "${{hash%% *}}" = {digest}"#
 pub(crate) fn publish(upload: &str, path: &str, windows: bool) -> String {
     if windows {
         powershell(&format!(
-            r#"$ErrorActionPreference='Stop'; try {{
-$s=Join-Path $HOME '{upload}'; $d=Join-Path $HOME '{path}';
+            r#"$ErrorActionPreference='Stop';
+try {{ [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) }} catch {{}};
+$d='{path}';
+try {{
+$s=Join-Path $HOME '{upload}'; $d=Join-Path $HOME $d;
 [IO.File]::Move($s,$d); exit 0
-}} catch {{exit 1}}"#
+}} catch {{
+# ERROR_FILE_EXISTS and ERROR_ALREADY_EXISTS allow an incumbent check.
+$code=$_.Exception.GetBaseException().HResult -band 0xffff;
+$reason=if ($code -in @(80,183)) {{'incumbent'}} else {{'move-failed'}};
+Write-Output "image-publish-refused:${{reason}}:${{d}}";
+exit 1
+}}"#
         ))
     } else {
         // `link(1)` calls link(2) on the exact destination path and never descends
@@ -194,7 +210,7 @@ pub(crate) fn powershell(script: &str) -> String {
 mod tests {
     use super::*;
 
-    fn decode_windows(encoded: &str) -> String {
+    pub(super) fn decode_windows(encoded: &str) -> String {
         use base64::Engine as _;
         let b64 = encoded.split(' ').next_back().expect("encoded command");
         let raw = base64::engine::general_purpose::STANDARD
@@ -241,3 +257,7 @@ mod tests {
         assert!(windows_verify.starts_with(&identity));
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "../../tests/support/windows_staging_execution.rs"]
+mod windows_execution;

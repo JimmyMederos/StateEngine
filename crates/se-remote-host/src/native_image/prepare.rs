@@ -160,14 +160,15 @@ async fn cached_image(destination: &str, image: &Image) -> Result<bool> {
 async fn publish_image(destination: &str, image: &Image, upload: &str) -> Result<()> {
     if image.windows {
         verify_image(destination, image, upload).await?;
-        let promoted = ssh(destination, staging::publish(upload, &image.remote(), true))
-            .await?
-            .success;
-        if promoted {
+        let outcome = ssh(destination, staging::publish(upload, &image.remote(), true)).await?;
+        if outcome.success {
             check_image(destination, image, &image.remote()).await?;
         } else {
-            // A losing move still verifies the incumbent before success,
-            // mirroring the Unix transaction's link-lose branch.
+            let detail = String::from_utf8_lossy(&outcome.stdout);
+            if windows_publish_path(&detail, "incumbent").is_none() {
+                return Err(windows_publish_refusal(&detail, &image.remote()));
+            }
+            // Only a destination collision can be resolved by verifying the incumbent.
             verify_image(destination, image, &image.remote()).await?;
         }
         return match ssh(destination, staging::remove(upload, true)).await {
@@ -190,6 +191,25 @@ async fn publish_image(destination: &str, image: &Image, upload: &str) -> Result
         return Err(cleanup_incomplete());
     }
     Err(verification_error(detail))
+}
+
+fn windows_publish_path<'a>(detail: &'a str, reason: &str) -> Option<&'a str> {
+    let prefix = format!("image-publish-refused:{reason}:");
+    detail
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .filter(|path| !path.is_empty())
+}
+
+fn windows_publish_refusal(detail: &str, expected: &str) -> se_types::SeError {
+    let path = windows_publish_path(detail, "move-failed").unwrap_or(expected);
+    se_types::SeError::new(se_types::Detail::ListenerUnavailable(
+        se_types::details::ListenerUnavailable {
+            subject: "remote runtime image publication".into(),
+            reason: format!("could not publish the staged runtime image at {path}"),
+            next_step: "Check access, free disk space, and file locks at the destination, then retry pairing. Preserve any existing image.".into(),
+        },
+    ))
 }
 
 async fn verify_image(destination: &str, image: &Image, path: &str) -> Result<()> {
@@ -270,6 +290,10 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
         ("create-failed", _) => (
             format!("could not create the runtime directory {path}"),
             "check that the destination account can write the parent directory and that disk space is available, then retry with the original machine name".to_owned(),
+        ),
+        ("harden-failed", _) => (
+            format!("could not secure the permissions on the runtime directory {path}"),
+            format!("verify that the destination account can change the permissions on {path}, then retry with the original machine name"),
         ),
         ("mode-confirm", _) => (
             format!("the runtime directory {path} was created without the required mode 700 and could not be corrected"),
@@ -378,6 +402,24 @@ mod tests {
         let detail = listener_detail(&refusal);
         assert!(detail.reason.contains(".stateengine-runtime"));
         assert!(detail.reason.contains("775"));
+    }
+
+    #[test]
+    fn windows_refusals_preserve_unicode_paths_and_distinguish_publication_failures() {
+        let path = r"C:\Users\sample 雪\.stateengine-runtime";
+        let marker = format!("image-cache-refused:harden-failed:{path}\r\n");
+        let refusal = cache_refusal(marker.as_bytes()).expect("Windows hardening refusal");
+        assert!(listener_detail(&refusal).reason.contains(path));
+        assert!(listener_detail(&refusal).next_step.contains(path));
+
+        let marker = format!("image-publish-refused:move-failed:{path}\r\n");
+        assert!(windows_publish_path(&marker, "incumbent").is_none());
+        let refusal = windows_publish_refusal(&marker, "fallback");
+        assert!(listener_detail(&refusal).reason.contains(path));
+        assert!(listener_detail(&refusal).next_step.contains("file locks"));
+
+        let marker = format!("image-publish-refused:incumbent:{path}\r\n");
+        assert_eq!(windows_publish_path(&marker, "incumbent"), Some(path));
     }
 
     #[test]
