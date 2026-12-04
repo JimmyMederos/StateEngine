@@ -1,5 +1,5 @@
 use se_store::*;
-use se_types::{EventId, ProjectId, Read};
+use se_types::{EventId, ProjectId};
 #[path = "support/store_fixture.rs"]
 mod fixture;
 #[allow(
@@ -76,7 +76,7 @@ fn history(snapshot: &mut impl Snapshot) -> Result<Vec<EventId>, Box<dyn std::er
         .collect())
 }
 
-/// Protects: exact canonical IDs and retained legacy aliases return their original visible event; genuinely unknown IDs remain measured absence and do not mutate the store.
+/// Protects: exact canonical IDs and retained legacy aliases return their original visible event; a self-scoped reader's unknown ID refuses exactly as another principal's would, so a lookup never reveals existence, and does not mutate the store.
 #[test]
 fn visible_and_unknown_ids_remain_distinct() -> Check {
     for old in [false, true] {
@@ -99,10 +99,16 @@ fn visible_and_unknown_ids_remain_distinct() -> Check {
         assert!(
             matches!(value.body,EventBody::WorkingStateSet{text:StoredText::Present(ref text),..} if text=="exact immutable body")
         );
-        assert!(matches!(
-            snapshot.event(if old { legacy(serial())? } else { event()? })?,
-            Read::Absent { .. }
-        ));
+        let unknown = snapshot
+            .event(if old { legacy(serial())? } else { event()? })
+            .err()
+            .ok_or("an unknown event ID was answered")?;
+        assert_eq!(unknown.code, StoreErrorCode::ScopeMismatch);
+        assert!(
+            unknown
+                .cause
+                .ends_with("belongs to another principal or is absent")
+        );
         snapshot.close()?;
         assert_eq!(store.info()?.head, head);
         store.close()?;

@@ -218,6 +218,53 @@ impl SqliteSnapshot {
         }
         Ok(event)
     }
+    /// Who a lookup of one private record by its ID may answer. Readers that
+    /// see every record get an honest Absent. Guests and readers without a
+    /// port are refused before any lookup. A self-only reader, and the remote
+    /// launch port, may name only records of agents it reads for: another
+    /// principal's record and a missing one refuse alike, so the answer never
+    /// reveals whether a record exists.
+    pub(super) fn point_reader(&self, what: &str) -> StoreResult<PointReader> {
+        match &self.scope.visibility {
+            Visibility::Owner | Visibility::SharedProject(_) => Ok(PointReader::All),
+            Visibility::SelfOnly(_) => Ok(PointReader::Agents),
+            Visibility::None if self.remote_launch_grant.is_some() => Ok(PointReader::Agents),
+            Visibility::None | Visibility::Guest => Err(hidden(what)),
+        }
+    }
+    /// One point lookup's answer, as the reader may see it.
+    pub(super) fn settle_point<T>(
+        &self,
+        reader: PointReader,
+        what: &str,
+        read: StoreResult<Read<T>>,
+    ) -> StoreResult<Read<T>> {
+        match (reader, read) {
+            (PointReader::All, read) => read,
+            (PointReader::Agents, Ok(Read::Absent { .. })) => Err(hidden(what)),
+            (PointReader::Agents, Err(error)) if error.code == StoreErrorCode::ScopeMismatch => {
+                Err(hidden(what))
+            }
+            (PointReader::Agents, read) => read,
+        }
+    }
+    /// Whether this reader reads records of `agent`: every agent for readers
+    /// that see everything, itself or its admitted resume target for a
+    /// self-only reader, the approved targets for the remote launch port.
+    pub(super) fn reads_agent(&self, agent: &AgentId) -> StoreResult<bool> {
+        Ok(match &self.scope.visibility {
+            Visibility::Owner | Visibility::SharedProject(_) => true,
+            Visibility::SelfOnly(own) => own == agent || self.resume_target.as_ref() == Some(agent),
+            Visibility::None if self.remote_launch_grant.is_some() => {
+                match self.require_remote_target(agent) {
+                    Ok(()) => true,
+                    Err(error) if error.code == StoreErrorCode::ScopeMismatch => false,
+                    Err(error) => return Err(error),
+                }
+            }
+            Visibility::None | Visibility::Guest => false,
+        })
+    }
     pub(super) fn absent<T>(&self, what: &str) -> Read<T> {
         Read::Absent {
             checked: format!(
@@ -429,4 +476,20 @@ impl SqliteSnapshot {
             notifications,
         })
     }
+}
+
+/// See [`SqliteSnapshot::point_reader`].
+#[derive(Clone, Copy)]
+pub(super) enum PointReader {
+    All,
+    Agents,
+}
+
+/// The one refusal a limited reader gets for a record it may not see,
+/// whether that record belongs to another principal or does not exist.
+pub(super) fn hidden(what: &str) -> Box<StoreError> {
+    fail(
+        StoreErrorCode::ScopeMismatch,
+        format!("{what} belongs to another principal or is absent"),
+    )
 }

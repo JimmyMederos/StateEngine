@@ -194,12 +194,12 @@ impl Snapshot for SqliteSnapshot {
         Ok(Read::Present { value: event })
     }
     fn event(&mut self, id: EventId) -> StoreResult<Read<StoredEvent>> {
-        match self.event_seq(&id)? {
-            Some(seq) => Ok(Read::Present {
-                value: self.record(seq)?,
-            }),
+        let reader = self.point_reader("event")?;
+        let read = match self.event_seq(&id)? {
+            Some(seq) => self.record(seq).map(|value| Read::Present { value }),
             None => Ok(self.absent("event ID")),
-        }
+        };
+        self.settle_point(reader, "event", read)
     }
     fn project(&mut self, id: ProjectId) -> StoreResult<Read<ProjectionRecord>> {
         if self.scope.admission.scope != Scope::Registry
@@ -228,15 +228,17 @@ impl Snapshot for SqliteSnapshot {
                     .into(),
             });
         }
+        let reader = self.point_reader("assignment")?;
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let id = key(&self.db, "event", id.as_str(), &scope, false)?;
-        self.head(
+        let read = self.head(
             "assignments",
             "project_id=? AND assignment_id=?",
             &[&p, &id],
             Some("opened_seq"),
-        )
+        );
+        self.settle_point(reader, "assignment", read)
     }
     fn open_assignments(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>> {
         self.read_open_assignments(None, budget)
@@ -742,15 +744,17 @@ impl Snapshot for SqliteSnapshot {
         self.read_credential_head(id)
     }
     fn process(&mut self, _id: LifecycleId) -> StoreResult<Read<ProjectionRecord>> {
+        let reader = self.point_reader("process")?;
         let p = self.project_bytes()?;
         let s = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let id = key(&self.db, "lifecycle", _id.as_str(), &s, false)?;
-        self.head(
+        let read = self.head(
             "processes",
             "project_id=? AND process_id=?",
             &[&p, &id],
             Some("first_seq"),
-        )
+        );
+        self.settle_point(reader, "process", read)
     }
     fn processes(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>> {
         self.require_local_port()?;

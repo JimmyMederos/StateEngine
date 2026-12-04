@@ -27,22 +27,9 @@ pub const ENDED_BY_REBOOT: &str = "ended-by-reboot";
 pub fn credential_id(plan: &LaunchPlan, purpose: &str) -> Result<RecordId> {
     session_credential_id(&plan.session, purpose)
 }
-fn derived_parts(seed: [u8; 16], salt: &[u8]) -> (u64, [u8; 10]) {
-    let mut time = [0; 8];
-    time[2..].copy_from_slice(&seed[..6]);
-    let digest = Sha256::new()
-        .chain_update(seed)
-        .chain_update(salt)
-        .finalize();
-    let mut random = [0; 10];
-    random.copy_from_slice(&digest[..10]);
-    (u64::from_be_bytes(time), random)
-}
 pub fn session_credential_id(session: &se_types::SessionId, purpose: &str) -> Result<RecordId> {
-    let bytes = session
-        .canonical_bytes()?
+    let (time, random) = se_store::session_record_parts(session, purpose)?
         .ok_or_else(|| scope::unreadable("launch session", "noncanonical identity"))?;
-    let (time, random) = derived_parts(bytes, purpose.as_bytes());
     RecordId::from_parts(time, random).map_err(|e| crate::store_error::store_error(&e))
 }
 pub fn phase_key(key: &IdempotencyKey, phase: &str) -> Result<IdempotencyKey> {
@@ -81,7 +68,7 @@ pub(crate) fn batch<R: Snapshot>(
                 kernel.facts()?.event.canonical_bytes()?.ok_or_else(|| {
                     scope::unreadable("lifecycle event", "noncanonical allocation")
                 })?;
-            let (time, random) = derived_parts(seed, &(index as u64).to_le_bytes());
+            let (time, random) = se_store::derived_parts(seed, &(index as u64).to_le_bytes());
             event.header.event = EventId::from_parts(time, random)?;
         }
         events.push(event);

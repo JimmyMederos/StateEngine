@@ -39,6 +39,7 @@ mod snapshot;
 mod transcript;
 use crate::creator::Control;
 use crate::{codec, connection, error::*, identity::*, open::SqliteReader, *};
+use access::{PointReader, hidden};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::{
     AgentId, Cursor, EventId, Omission, OmissionReason, Page, ProjectId, Read, Sequence, Source,

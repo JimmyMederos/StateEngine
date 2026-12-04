@@ -44,9 +44,11 @@ impl SqliteSnapshot {
         self.list_heads("effects", "requested_seq", &filter, keys, budget)
     }
     pub(super) fn read_effect(&self, id: RecordId) -> StoreResult<Read<ProjectionRecord>> {
+        // Guests never see effects; a self-scoped agent sees only its own, and
+        // another principal's reads as absent, the same as a missing one.
+        self.point_reader("effect")?;
         let p = self.project_bytes()?;
         let id = id.as_bytes().to_vec();
-        // A self-scoped agent sees only its own effects; others read as absent.
         if let Visibility::SelfOnly(agent) = &self.scope.visibility {
             let a = self.agent_bytes(agent)?;
             return self.head(

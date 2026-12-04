@@ -64,7 +64,12 @@ fn exact_turn_retains_original_event_and_source_evidence() -> Check {
         evidence.sha256,
         Some(<[u8; 32]>::from(sha2::Sha256::digest(b"ten bytes!")))
     );
-    assert!(matches!(read.turn(record()?)?, Read::Absent { .. }));
+    // An unknown turn refuses as another principal's would.
+    let unknown = read
+        .turn(record()?)
+        .err()
+        .ok_or("an unknown turn was answered")?;
+    assert_eq!(unknown.code, StoreErrorCode::ScopeMismatch);
     read.close()?;
     Ok(())
 }

@@ -105,38 +105,43 @@ impl SqliteSnapshot {
         }
     }
     pub(super) fn read_session(&self, id: SessionId) -> StoreResult<Read<ProjectionRecord>> {
+        let reader = self.point_reader("session")?;
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let session = key(&self.db, "session", id.as_str(), &scope, false)?;
         if let Visibility::SelfOnly(agent) = &self.scope.visibility
             && !self.session_visible(&id, agent)?
         {
-            return Err(fail(
-                StoreErrorCode::ScopeMismatch,
-                "session belongs to another principal or is absent",
-            ));
+            return Err(hidden("session"));
         }
-        self.head(
+        let read = self.head(
             "sessions",
             "project_id=? AND session_id=?",
             &[&p, &session],
             Some("first_seq"),
-        )
+        );
+        self.settle_point(reader, "session", read)
     }
     pub(super) fn read_capture_source(&self, id: RecordId) -> StoreResult<Read<ProjectionRecord>> {
+        let reader = self.point_reader("capture source")?;
         let p = self.project_bytes()?;
         let row:Option<(u64,i64,Vec<u8>)>=self.db.query_row("SELECT revision,last_seq,source_incarnation FROM capture_sources WHERE project_id=? AND source_id=?",rusqlite::params![p,id.as_bytes().as_slice()],|r|Ok((crate::sql_value::value(r,0)?,r.get(1)?,r.get(2)?))).optional().map_err(|error| self.read_sql(error))?;
         let Some((revision, last, incarnation)) = row else {
-            return Ok(self.absent("capture source"));
+            // A source not yet recorded still names its session; only a
+            // reader of that session's agent learns that it is absent.
+            return match reader {
+                PointReader::All => Ok(self.absent("capture source")),
+                PointReader::Agents if self.reads_unrecorded_source(&id)? => {
+                    Ok(self.absent("capture source"))
+                }
+                PointReader::Agents => Err(hidden("capture source")),
+            };
         };
         if let Visibility::SelfOnly(agent) = &self.scope.visibility
             && !self.source_visible(&id, agent)?
             && !self.resume_admits_source(&id)?
         {
-            return Err(fail(
-                StoreErrorCode::ScopeMismatch,
-                "capture source belongs to another principal",
-            ));
+            return Err(hidden("capture source"));
         }
         let first:Option<i64>=self.db.query_row("SELECT MAX(event_seq) FROM aux_data INDEXED BY capture_source_natural WHERE json_extract(facts,'$.capture_kind')='source' AND json_extract(facts,'$.project')=? AND json_extract(facts,'$.source')=? AND json_extract(facts,'$.incarnation')=? AND event_seq<=?",rusqlite::params![project(&self.scope.admission.scope)?.as_str(),codec::encode(&id)?,codec::encode(&incarnation)?,last],|r|r.get(0)).map_err(|error| self.read_sql(error))?;
         let first = first.ok_or_else(|| {
@@ -145,19 +150,69 @@ impl SqliteSnapshot {
                 "capture source registration fact is absent",
             )
         })?;
-        Ok(Read::Present {
-            value: ProjectionRecord {
-                revision: codec::revision(revision)?,
-                current: self.record(last)?,
-                original: if first == last {
-                    None
-                } else {
-                    Some(Box::new(self.record(first)?))
+        let read = (|| {
+            Ok(Read::Present {
+                value: ProjectionRecord {
+                    revision: codec::revision(revision)?,
+                    current: self.record(last)?,
+                    original: if first == last {
+                        None
+                    } else {
+                        Some(Box::new(self.record(first)?))
+                    },
                 },
-            },
-        })
+            })
+        })();
+        self.settle_point(reader, "capture source", read)
+    }
+    /// Whether an unrecorded capture source is the one a session of an agent
+    /// this reader reads for derives. Sessions share the source's timestamp
+    /// prefix, so only those few are checked.
+    fn reads_unrecorded_source(&self, source: &RecordId) -> StoreResult<bool> {
+        let bytes = source.as_bytes();
+        let (mut low, mut high) = ([0u8; 16], [0xffu8; 16]);
+        low[..6].copy_from_slice(&bytes[..6]);
+        high[..6].copy_from_slice(&bytes[..6]);
+        let p = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT session_id,agent_id FROM sessions WHERE project_id=? AND session_id BETWEEN ? AND ? LIMIT 65",
+            )
+            .map_err(|error| self.read_sql(error))?;
+        let rows = statement
+            .query_map(rusqlite::params![p, low, high], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(|error| self.read_sql(error))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| self.read_sql(error))?;
+        if rows.len() > 64 {
+            return Err(fail(
+                StoreErrorCode::ReadIncomplete,
+                "more than 64 sessions share this capture source's timestamp",
+            ));
+        }
+        for (session, agent) in rows {
+            let session: SessionId = typed_wire(&self.db, "session", &session, &scope)?;
+            let derived = crate::session_record_parts(&session, crate::CAPTURE_SOURCE)
+                .map_err(invalid)?
+                .map(|(time, random)| RecordId::from_parts(time, random))
+                .transpose()?;
+            if derived == Some(*source) {
+                let agent: AgentId = typed_wire(&self.db, "agent", &agent, &scope)?;
+                return self.reads_agent(&agent);
+            }
+        }
+        Ok(false)
     }
     pub(super) fn read_turn(&self, id: RecordId) -> StoreResult<Read<StoredEvent>> {
+        let reader = self.point_reader("turn")?;
+        let read = self.read_turn_record(id);
+        self.settle_point(reader, "turn", read)
+    }
+    fn read_turn_record(&self, id: RecordId) -> StoreResult<Read<StoredEvent>> {
         let project = self.project_bytes()?;
         let seq: Option<i64> = self
             .db
