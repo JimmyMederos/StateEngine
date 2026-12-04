@@ -1,4 +1,6 @@
 use super::*;
+/// The most capture sources one native file may be bound to in a single read.
+const BOUND_SOURCES: usize = 4096;
 impl SqliteSnapshot {
     pub(super) fn read_capture_outcome(
         &self,
@@ -164,6 +166,95 @@ impl SqliteSnapshot {
             })
         })();
         self.settle_point(reader, "capture source", read)
+    }
+    /// The lineage of `agent`'s sessions whose capture is bound to the native
+    /// file `incarnation`. Only readers of that agent, an admitted resume
+    /// included, get past the first check, so others learn nothing of which
+    /// files exist. The preparation is read here and reduced to its lineage
+    /// fields, rather than through the general readers, so an admitted
+    /// resume still never receives a private preparation event. More
+    /// bindings than [`BOUND_SOURCES`] are refused, never truncated.
+    pub(super) fn read_sources_bound_to(
+        &self,
+        agent: &AgentId,
+        incarnation: &[u8],
+    ) -> StoreResult<Vec<BoundSource>> {
+        if !self.reads_agent(agent)? {
+            return Err(hidden("capture source"));
+        }
+        let p = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let a = match key(&self.db, "agent", agent.as_str(), &scope, false) {
+            Ok(a) => a,
+            Err(e) if e.code == StoreErrorCode::ReferenceMissing => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut statement = self
+            .db
+            .prepare_cached(
+                // CROSS JOIN fixes the order: one pass over this project's
+                // sources by file, then each session by its primary key.
+                "SELECT s.first_seq,c.source_id FROM capture_sources c CROSS JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id
+                 WHERE c.project_id=? AND c.source_incarnation=? AND s.agent_id=? ORDER BY s.first_seq LIMIT ?",
+            )
+            .map_err(|error| self.read_sql(error))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![p, incarnation, a, BOUND_SOURCES as i64 + 1],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| self.read_sql(error))?;
+        if rows.len() > BOUND_SOURCES {
+            return Err(fail(
+                StoreErrorCode::ReadBudgetTooSmall,
+                "more capture sources are bound to this native file than one read returns",
+            ));
+        }
+        let inconsistent = |what| fail(StoreErrorCode::ProjectionInconsistent, what);
+        rows.into_iter()
+            .map(|(first, source)| {
+                let prepared = load_event(&self.db, first, &self.info)
+                    .map_err(|error| context(error, &self.path, StoreIoStage::ReadSnapshot))?;
+                let EventBody::SessionPrepared {
+                    session,
+                    agent: owner,
+                    provider,
+                    native_ref: planned,
+                    ..
+                } = prepared.body
+                else {
+                    return Err(inconsistent(
+                        "a listed session's first event is not its preparation",
+                    ));
+                };
+                let Read::Present { value: bound } =
+                    self.read_capture_source(codec::capture::record(source)?)?
+                else {
+                    return Err(inconsistent("a listed capture source is not readable"));
+                };
+                let EventBody::CaptureSource {
+                    session: of,
+                    native_ref,
+                    ..
+                } = &bound.original.as_deref().unwrap_or(&bound.current).body
+                else {
+                    return Err(inconsistent("a listed capture source has no binding event"));
+                };
+                if of != &session || &owner != agent {
+                    return Err(inconsistent(
+                        "a listed capture source names another session or agent",
+                    ));
+                }
+                Ok(BoundSource {
+                    session,
+                    agent: owner,
+                    provider,
+                    planned,
+                    bound: native_ref.clone(),
+                })
+            })
+            .collect()
     }
     /// Whether an unrecorded capture source is the one a session of an agent
     /// this reader reads for derives. Sessions share the source's timestamp

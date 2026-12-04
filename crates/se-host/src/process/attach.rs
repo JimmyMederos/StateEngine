@@ -258,7 +258,18 @@ impl LaunchCoordinator {
                 "Provider capture: native source verified; optional empty-history read failed: {diagnostic}"
             );
         }
+        let forked_from = match (&witness.forked_from, &plan.conversation) {
+            (Some(parent), _) => Some(parent.clone()),
+            (None, Read::Present { value })
+                if plan.profile.provider == se_store::Provider::Codex =>
+            {
+                self.fork_parent(work, plan, value, pin.identity(), deadline)
+                    .await?
+            }
+            (None, _) => None,
+        };
         work.transcript = Some(crate::TranscriptPin {
+            forked_from,
             identity: witness.identity.clone(),
             conversation: witness.conversation.clone(),
             path: NativePath::from_local(pin.path().into())?,
@@ -266,6 +277,37 @@ impl LaunchCoordinator {
         });
         work.capture_source = Some(process_commit::credential_id(plan, "capture-source")?);
         Ok(Some(pin))
+    }
+    /// A later ordinary resume of a fork has no fork witness of its own; the
+    /// committed session that created the fork in this same file still names
+    /// the parent Codex attested, so capture skips the same copied history.
+    async fn fork_parent(
+        &self,
+        work: &Work,
+        plan: &se_core::ops::agent_launch::LaunchPlan,
+        conversation: &se_types::ProviderSessionId,
+        incarnation: [u8; 32],
+        deadline: &Deadline,
+    ) -> Result<Option<se_types::ProviderSessionId>> {
+        let agent = plan.agent.id.clone();
+        let conversation = conversation.clone();
+        let caller = work.admission.actor.clone();
+        self.store
+            .read(work.admission.clone(), deadline, move |cx| {
+                // Another agent's saved history is read only as its admitted
+                // resume, exactly as launch planning read it.
+                if matches!(&caller, se_store::Actor::Agent(own) if own != &agent) {
+                    se_store::Snapshot::admit_resume(cx.read, agent.clone())
+                        .map_err(|e| se_core::store_error::store_error(&e))?;
+                }
+                se_core::ops::session_reference::fork_parent(
+                    cx.read,
+                    &agent,
+                    &conversation,
+                    &incarnation,
+                )
+            })
+            .await
     }
     async fn open_transcript_pin(
         &self,
@@ -624,7 +666,7 @@ fn verify_witness(
         || witness.identity.project != plan.project.id
         || witness.identity.agent != plan.agent.id
         || witness.lifecycle != plan.lifecycle
-        || matches!(&plan.conversation, Read::Present { value } if value != &witness.conversation)
+        || !continues(&plan.conversation, witness)
     {
         return Err(se_core::scope::unreadable(
             "provider readiness",
@@ -632,6 +674,19 @@ fn verify_witness(
         ));
     }
     Ok(())
+}
+/// Whether the witnessed conversation continues the planned one: the same
+/// thread, a new thread forked from exactly the saved one, or any thread for
+/// a fresh launch, which can never be a fork.
+fn continues(planned: &Read<se_types::ProviderSessionId>, witness: &crate::BindingWitness) -> bool {
+    match (planned, &witness.forked_from) {
+        (Read::Present { value }, None) => value == &witness.conversation,
+        (Read::Present { value }, Some(parent)) => {
+            parent == value && &witness.conversation != value
+        }
+        (_, Some(_)) => false,
+        (_, None) => true,
+    }
 }
 fn transcript_readiness_expired(failure: se_types::SeError) -> se_types::SeError {
     match failure.body.detail() {

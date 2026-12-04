@@ -288,6 +288,7 @@ fn capture_case(bad_bookkeeping: bool) -> Check {
         capture
             .bind(
                 TranscriptPin {
+                    forked_from: None,
                     identity: SessionIdentity {
                         project: f.project.clone(),
                         agent: f.a.clone(),

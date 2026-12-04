@@ -294,6 +294,7 @@ async fn bind_and_catch_up_resumed(
     capture
         .bind(
             TranscriptPin {
+                forked_from: None,
                 identity: SessionIdentity {
                     project: f.project.clone(),
                     agent: f.a.clone(),
@@ -412,6 +413,7 @@ fn resume_capture(backend: Provider, tools: bool) -> Check {
                 capture
                     .bind(
                         TranscriptPin {
+                            forked_from: None,
                             identity: SessionIdentity {
                                 project: f.project.clone(),
                                 agent: f.a.clone(),

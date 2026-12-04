@@ -14,4 +14,7 @@ pub struct TranscriptPin {
     pub conversation: ProviderSessionId,
     pub path: NativePath,
     pub file_identity: Sha256,
+    /// The parent Codex attested when this conversation was created as a
+    /// fork at launch; only its copied history may be skipped by capture.
+    pub forked_from: Option<ProviderSessionId>,
 }

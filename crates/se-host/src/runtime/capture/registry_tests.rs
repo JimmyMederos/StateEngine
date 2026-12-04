@@ -37,6 +37,7 @@ impl Source {
         std::fs::write(&path, b"source\n")?;
         let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("native source absent")?;
         let binding = crate::TranscriptPin {
+            forked_from: None,
             identity: crate::SessionIdentity {
                 project: se_types::ProjectId::from_parts(1_700_000_000_000 + n, [1; 10])?,
                 agent: se_types::AgentId::from_parts(1_700_000_000_000 + n, [2; 10])?,

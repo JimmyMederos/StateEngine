@@ -222,6 +222,7 @@ impl HostedRouter {
                 handle
                     .bind(
                         crate::TranscriptPin {
+                            forked_from: None,
                             identity: identity.clone(),
                             conversation: input.conversation.clone(),
                             path: input.transcript.clone(),

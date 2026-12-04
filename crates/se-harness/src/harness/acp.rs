@@ -385,6 +385,7 @@ impl Harness for AcpHarness {
                 witness: BindingWitness {
                     identity: request.identity,
                     conversation,
+                    forked_from: None,
                     lifecycle: attach.record.lifecycle.clone(),
                     provider: ProviderVersion {
                         kind: HarnessKind::Acp,
@@ -425,6 +426,7 @@ impl Harness for AcpHarness {
                 })
                 .await?;
             Ok(ProviderInterrupt {
+                unconfirmed_cleanup: None,
                 conversation,
                 requested: true,
                 vendor_event: Read::Absent {

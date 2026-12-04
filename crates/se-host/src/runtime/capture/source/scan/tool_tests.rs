@@ -37,6 +37,7 @@ fn source(
     let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("missing source")?;
     let source = BoundTranscript {
         binding: crate::TranscriptPin {
+            forked_from: None,
             identity: crate::SessionIdentity {
                 project: se_types::ProjectId::from_parts(1, [3; 10])?,
                 agent: se_types::AgentId::from_parts(1, [4; 10])?,

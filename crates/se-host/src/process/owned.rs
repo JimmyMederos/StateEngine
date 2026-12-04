@@ -96,6 +96,8 @@ pub(super) struct Work {
     pub last_stop_event: Option<se_types::EventId>,
     pub stop_method: Option<String>,
     pub stop_failure: Option<se_types::ErrorBody>,
+    /// Provider-owned cleanup a graceful stop could not confirm.
+    pub unconfirmed_cleanup: Option<String>,
     pub stop_key: Option<se_types::IdempotencyKey>,
     pub capture_flushed: bool,
     pub capture_failure: Option<se_types::ErrorBody>,
@@ -173,6 +175,7 @@ impl Work {
             last_stop_event: None,
             stop_method: None,
             stop_failure: None,
+            unconfirmed_cleanup: None,
             stop_key: None,
             capture_flushed: false,
             capture_failure: None,

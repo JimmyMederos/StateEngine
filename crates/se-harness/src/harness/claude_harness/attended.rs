@@ -53,6 +53,7 @@ impl ClaudeHarness {
             witness: BindingWitness {
                 identity: request.request.identity,
                 conversation,
+                forked_from: None,
                 lifecycle: request.record.lifecycle,
                 provider,
             },

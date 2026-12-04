@@ -296,6 +296,7 @@ impl Harness for ClaudeHarness {
                 witness: BindingWitness {
                     identity: request.request.identity.clone(),
                     conversation,
+                    forked_from: None,
                     lifecycle: request.record.lifecycle.clone(),
                     provider,
                 },
@@ -311,12 +312,12 @@ impl Harness for ClaudeHarness {
         Box::pin(async move {
             let binding = claude_binding(binding)?;
             if binding.attended {
-                return Ok(ProviderInterrupt { conversation: binding.conversation.clone(), requested: false,
+                return Ok(ProviderInterrupt { unconfirmed_cleanup: None, conversation: binding.conversation.clone(), requested: false,
                     vendor_event: Read::Absent { checked: "attended Claude owns its console; native scope stop supplies the exit witness".into() } });
             }
             // Closing stdin ends a headless session after its current turn.
             binding.io.finish_input(&binding.transport, cx).await?;
-            Ok(ProviderInterrupt {
+            Ok(ProviderInterrupt { unconfirmed_cleanup: None,
                 conversation: binding.conversation.clone(),
                 requested: true,
                 vendor_event: Read::Absent {

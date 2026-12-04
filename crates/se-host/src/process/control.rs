@@ -561,14 +561,20 @@ pub(super) fn fill_stopped(
     }
     .into();
     if let Some(error) = &work.stop_failure {
-        row.witness.detail = Some(format!(
-            "{}; graceful stop failed before the native fallback: {}",
-            row.witness.detail.as_deref().unwrap_or(""),
-            SeError {
-                body: error.clone(),
-                cause: None
-            }
-        ));
+        let error = SeError {
+            body: error.clone(),
+            cause: None,
+        };
+        note(
+            &mut row.witness.detail,
+            &format!("graceful stop failed before the native fallback: {error}"),
+        );
+    }
+    if let Some(cleanup) = &work.unconfirmed_cleanup {
+        note(
+            &mut row.witness.detail,
+            &format!("native exit is witnessed, but {cleanup}"),
+        );
     }
     row.capture = StopCapture {
         flushed: work.capture_flushed,
@@ -580,6 +586,16 @@ pub(super) fn fill_stopped(
     }
     resume_after_stop(row, work);
     Ok(())
+}
+/// Append `text` to a stop detail, separating it from any earlier note.
+fn note(detail: &mut Option<String>, text: &str) {
+    match detail {
+        Some(earlier) if !earlier.is_empty() => {
+            earlier.push_str("; ");
+            earlier.push_str(text);
+        }
+        _ => *detail = Some(text.to_owned()),
+    }
 }
 fn witnessed(witness: &se_proc::StopWitness) -> Result<StopWitness> {
     Ok(StopWitness {

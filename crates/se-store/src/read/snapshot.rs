@@ -733,6 +733,13 @@ impl Snapshot for SqliteSnapshot {
     fn admit_resume(&mut self, target: AgentId) -> StoreResult<()> {
         self.admit_resume_target(target)
     }
+    fn sources_bound_to(
+        &mut self,
+        agent: &AgentId,
+        incarnation: &[u8],
+    ) -> StoreResult<Vec<BoundSource>> {
+        self.read_sources_bound_to(agent, incarnation)
+    }
     fn control_session(
         &mut self,
         target: AgentId,

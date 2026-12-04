@@ -328,6 +328,7 @@ impl LaunchCoordinator {
             .await
         {
             Ok(interrupt) if interrupt.requested => {
+                work.unconfirmed_cleanup = interrupt.unconfirmed_cleanup;
                 if let Some(signal) = policy.signal {
                     let owner = work.process.clone().ok_or_else(|| {
                         error("graceful stop", "owned native reference is absent")

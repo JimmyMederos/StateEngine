@@ -374,6 +374,7 @@ mod tests {
         let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("missing unit source")?;
         let mut source = BoundTranscript {
             binding: crate::TranscriptPin {
+                forked_from: None,
                 identity: crate::SessionIdentity {
                     project: se_types::ProjectId::from_parts(1_700_000_000_000, [3; 10])?,
                     agent: se_types::AgentId::from_parts(1_700_000_000_000, [4; 10])?,

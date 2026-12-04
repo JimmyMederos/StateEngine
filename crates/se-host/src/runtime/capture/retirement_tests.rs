@@ -136,6 +136,7 @@ fn source_bindings(
         )?;
         sources.push((
             TranscriptPin {
+                forked_from: None,
                 identity: SessionIdentity {
                     project: f.project.clone(),
                     agent: agent.clone(),

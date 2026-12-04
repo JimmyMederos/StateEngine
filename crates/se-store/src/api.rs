@@ -281,6 +281,16 @@ pub trait WriterClient: Clone + Send + Sync {
 /// Await-only host completion. DirectStore::append returns CommitReceipt synchronously.
 pub trait CommitWait: Future<Output = StoreResult<CommitReceipt>> + Send {}
 /// One finite read transaction. No method mutates a marker/cursor or repairs data.
+/// What one session that captured a native file records about lineage: the
+/// conversation its preparation planned and the one its source bound.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundSource {
+    pub session: SessionId,
+    pub agent: AgentId,
+    pub provider: Provider,
+    pub planned: String,
+    pub bound: String,
+}
 pub trait Snapshot {
     type LegacyRegistry<'a>: se_types::LegacyIdRegistry
     where
@@ -537,6 +547,14 @@ pub trait Snapshot {
     /// snapshot then reads that agent's capture facts and captured turns, and
     /// nothing else of its private history, to verify the resume source.
     fn admit_resume(&mut self, target: AgentId) -> StoreResult<()>;
+    /// The lineage of `agent`'s sessions whose capture is bound to the native
+    /// file `incarnation`. Readers of other agents are refused without
+    /// learning whether any exist.
+    fn sources_bound_to(
+        &mut self,
+        agent: &AgentId,
+        incarnation: &[u8],
+    ) -> StoreResult<Vec<BoundSource>>;
     /// One exact saved session under the same target-control authority. This
     /// returns launch metadata only, never conversation contents.
     fn control_session(

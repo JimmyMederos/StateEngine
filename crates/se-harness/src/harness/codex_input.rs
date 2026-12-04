@@ -215,9 +215,15 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     }
 }
 
-/// Provider readiness includes its actual conversation and effective policy,
-/// not merely successful delivery of our requested configuration.
-pub fn verify_thread(launch: &CodexLaunch<'_>, result: &Value) -> Result<ProviderSessionId> {
+/// Provider readiness includes the actual thread a start, resume or fork
+/// returned and its effective policy, not merely successful delivery of our
+/// requested configuration. A resume returns the saved ID itself; a fork is a
+/// new ID that Codex reports as forked from exactly the saved `forked_from`.
+pub fn verify_thread(
+    launch: &CodexLaunch<'_>,
+    result: &Value,
+    forked_from: Option<&ProviderSessionId>,
+) -> Result<ProviderSessionId> {
     let mut expected = sandbox(launch)?;
     // Stock app-server makes cwd an implicit writable root and omits it from
     // the policy echo. Keep additional roots exact rather than widening them.
@@ -269,9 +275,22 @@ pub fn verify_thread(launch: &CodexLaunch<'_>, result: &Value) -> Result<Provide
         .and_then(Value::as_str)
         .ok_or_else(|| SeError::invalid("Codex readiness", "the provider's actual thread.id"))?;
     let id = ProviderSessionId::new(id.to_owned())?;
-    if let Read::Present { value } = &launch.request.resume
-        && value != &id
-    {
+    let saved = match &launch.request.resume {
+        Read::Present { value } => Some(value),
+        _ => None,
+    };
+    let exact = match forked_from {
+        Some(source) => {
+            saved == Some(source)
+                && source != &id
+                && result
+                    .pointer("/thread/forkedFromId")
+                    .and_then(Value::as_str)
+                    == Some(source.as_str())
+        }
+        None => saved.is_none_or(|value| value == &id),
+    };
+    if !exact {
         return Err(SeError::invalid(
             "Codex resume",
             "the exact saved provider thread",

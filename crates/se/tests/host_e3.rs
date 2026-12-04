@@ -139,6 +139,7 @@ fn run_listener_case() -> Check {
         runtime
             .bind_transcript(
                 se_host::TranscriptPin {
+                    forked_from: None,
                     identity: se_host::SessionIdentity {
                         project: f.project.clone(),
                         agent: f.a.clone(),

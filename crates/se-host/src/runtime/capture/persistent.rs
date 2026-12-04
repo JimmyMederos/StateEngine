@@ -25,6 +25,10 @@ struct Record {
     source: se_store::RecordId,
     path: se_types::NativePath,
     file_identity: se_types::Sha256,
+    /// Written only for a conversation Codex attested as a fork, so other
+    /// bindings keep their exact earlier form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<se_types::ProviderSessionId>,
 }
 impl Record {
     fn from_source(source: &BoundTranscript) -> Self {
@@ -38,6 +42,7 @@ impl Record {
             source: source.source,
             path: binding.path.clone(),
             file_identity: binding.file_identity,
+            forked_from: binding.forked_from.clone(),
         }
     }
     fn open(self) -> Result<BoundTranscript> {
@@ -52,6 +57,7 @@ impl Record {
         }
         Ok(BoundTranscript {
             binding: crate::TranscriptPin {
+                forked_from: self.forked_from,
                 identity: crate::SessionIdentity {
                     project: self.project,
                     agent: self.agent,

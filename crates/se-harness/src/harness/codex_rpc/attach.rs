@@ -86,7 +86,7 @@ impl CodexHarness {
             #[cfg(windows)]
             self.confirm_windows_sandbox(&binding, named, &cx).await?;
             timing.advance(Phase::Thread);
-            self.prepare_thread(request, &binding, socket.as_deref(), &cx)
+            self.prepare_thread(request, &binding, socket.as_deref(), &cx, until)
                 .await
         })
         .await
@@ -96,8 +96,8 @@ impl CodexHarness {
                 "Inspect the retained lifecycle and retry only after its cleanup.",
             ))
         });
-        let conversation = match handshake {
-            Ok(conversation) => conversation,
+        let (conversation, forked_from) = match handshake {
+            Ok(thread) => thread,
             Err(error) => {
                 // Exclude connection teardown from the failed readiness phase.
                 timing.freeze();
@@ -110,6 +110,7 @@ impl CodexHarness {
             witness: BindingWitness {
                 identity: request.identity.clone(),
                 conversation,
+                forked_from,
                 lifecycle,
                 provider,
             },
@@ -168,7 +169,8 @@ impl CodexHarness {
         binding: &Binding,
         socket: Option<&Path>,
         cx: &CallContext,
-    ) -> Result<ProviderSessionId> {
+        until: std::time::Instant,
+    ) -> Result<(ProviderSessionId, Option<ProviderSessionId>)> {
         let resolved = self.resolved(request)?;
         let plan = self.plan(request, &resolved, socket);
         let (method, mut params) = self.thread(&plan)?;
@@ -181,8 +183,49 @@ impl CodexHarness {
             Err(failure) if failure.code == Some(-32601) => {}
             Err(failure) => return Err(failure.error),
         }
-        let response = binding.request(method, params, cx).await?;
-        let conversation = input::verify_thread(&plan, &response)?;
+        // A saved thread its shared app-server cannot resume with this
+        // launch's configuration continues as a fork under a new thread ID.
+        // Settling and the thread request share what is left of the launch.
+        let left = || until.saturating_duration_since(std::time::Instant::now());
+        let saved = (method == "thread/resume")
+            .then(|| params["threadId"].as_str().map(str::to_owned))
+            .flatten();
+        let fork = match &saved {
+            Some(thread) => matches!(
+                super::settle::settle(binding, thread, cx.generation, left()).await,
+                super::settle::Resumable::Fork
+            ),
+            None => false,
+        };
+        let response = if fork {
+            let reply = binding
+                .request("thread/fork", params, &context(cx.generation, left()))
+                .await
+                .map_err(|failure| super::settle::fork_refused(&failure.to_string()))?;
+            // Codex itself must attest the lineage: a new thread forked from
+            // exactly the saved one. Refusing here names the fork as the
+            // cause; verify_thread repeats the check because it is the gate
+            // every thread reply passes before it becomes the conversation.
+            let parent = reply
+                .pointer("/thread/forkedFromId")
+                .and_then(Value::as_str);
+            let child = reply.pointer("/thread/id").and_then(Value::as_str);
+            if parent != saved.as_deref() || child.is_none() || child == saved.as_deref() {
+                return Err(super::settle::fork_refused(
+                    "Codex did not report a new thread forked from the saved one",
+                ));
+            }
+            reply
+        } else {
+            binding
+                .request(method, params, &context(cx.generation, left()))
+                .await?
+        };
+        let forked_from = match (fork, &saved) {
+            (true, Some(thread)) => Some(ProviderSessionId::new(thread.clone())?),
+            _ => None,
+        };
+        let conversation = input::verify_thread(&plan, &response, forked_from.as_ref())?;
         binding.state.lock().map_err(|_| poisoned())?.conversation = Some(conversation.clone());
         if let Some(path) = response.pointer("/thread/path").and_then(Value::as_str) {
             *binding.rollout.lock().map_err(|_| poisoned())? =
@@ -198,6 +241,6 @@ impl CodexHarness {
             se_types::hex_lower(&Sha256::digest(request.key.as_str().as_bytes()))
         ));
         *binding.initial.lock().await = Some(initial);
-        Ok(conversation)
+        Ok((conversation, forked_from))
     }
 }

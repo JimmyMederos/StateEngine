@@ -417,6 +417,7 @@ fn noise_accompanies_real_turns_and_a_live_noise_only_tail_waits() -> Check {
         capture
             .bind(
                 TranscriptPin {
+                    forked_from: None,
                     identity: SessionIdentity {
                         project: f.project.clone(),
                         agent: f.a.clone(),

@@ -305,6 +305,9 @@ impl HarnessBinding {
 pub struct BindingWitness {
     pub identity: SessionIdentity,
     pub conversation: ProviderSessionId,
+    /// The saved conversation this launch continues as a fork under a new
+    /// provider ID, when the provider could not resume it in place.
+    pub forked_from: Option<ProviderSessionId>,
     pub lifecycle: se_types::LifecycleId,
     pub provider: ProviderVersion,
 }
@@ -317,6 +320,10 @@ pub struct ProviderInterrupt {
     pub conversation: ProviderSessionId,
     pub requested: bool,
     pub vendor_event: Read<String>,
+    /// Why cleanup the provider owns beyond this agent's process, such as
+    /// background terminals on a shared server, was not confirmed. Native
+    /// exit cannot witness that work.
+    pub unconfirmed_cleanup: Option<String>,
 }
 /// Reconnect only the original, natively verified provider session.
 pub struct HarnessRecovery<'a> {

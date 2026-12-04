@@ -260,6 +260,7 @@ fn capture_case(provider: Provider) -> Check {
         capture
             .bind(
                 TranscriptPin {
+                    forked_from: None,
                     identity: SessionIdentity {
                         project: f.project.clone(),
                         agent: f.a.clone(),

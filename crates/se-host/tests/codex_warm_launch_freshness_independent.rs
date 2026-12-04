@@ -210,7 +210,7 @@ fn warm_version_is_not_an_acknowledgment_of_thread_or_effective_policy() -> Chec
         "approvalPolicy":"never", "sandbox":{"type":"workspaceWrite", "writableRoots":[],
             "networkAccess":false, "excludeTmpdirEnvVar":true, "excludeSlashTmp":true}});
     assert_eq!(
-        codex_input::verify_thread(&plan, &reply)?.as_str(),
+        codex_input::verify_thread(&plan, &reply, None)?.as_str(),
         "fixture-thread-1"
     );
     for field in ["thread", "cwd", "approvalPolicy", "sandbox"] {
@@ -220,7 +220,7 @@ fn warm_version_is_not_an_acknowledgment_of_thread_or_effective_policy() -> Chec
             .ok_or("fixture reply object absent")?
             .remove(field);
         assert!(
-            codex_input::verify_thread(&plan, &absent).is_err(),
+            codex_input::verify_thread(&plan, &absent, None).is_err(),
             "missing {field} acknowledgment must refuse"
         );
     }
@@ -232,7 +232,7 @@ fn warm_version_is_not_an_acknowledgment_of_thread_or_effective_policy() -> Chec
         let mut mismatch = reply.clone();
         mismatch[field] = changed;
         assert!(
-            codex_input::verify_thread(&plan, &mismatch).is_err(),
+            codex_input::verify_thread(&plan, &mismatch, None).is_err(),
             "changed {field} must refuse"
         );
     }

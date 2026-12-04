@@ -15,6 +15,7 @@ pub(super) fn next(
     let mut consumed = offset;
     let mut line = Vec::new();
     let mut digest = Sha256::new();
+    let mut lineage = capture::Lineage::at(offset, source.binding.forked_from.as_ref());
     loop {
         deadline.remaining()?;
         let chunk = source.pin.read_at(consumed, CHUNK).map_err(native_error)?;
@@ -31,6 +32,10 @@ pub(super) fn next(
             }
             digest.update(&line);
             let start = consumed - line.len() as u64;
+            if lineage.skip(&line, conversation)? {
+                line.clear();
+                continue;
+            }
             let tool = crate::harness::tool_capture::codex::decode(&line, conversation)?;
             let completed = match tool {
                 Some(fact) => Some(capture::Completed {

@@ -452,6 +452,7 @@ impl Harness for SecodeHarness {
                     conversation: se_types::ProviderSessionId::new(
                         binding.managed.session.clone(),
                     )?,
+                    forked_from: None,
                     lifecycle: attach.record.lifecycle,
                     provider: crate::ProviderVersion {
                         kind: self.kind(),
@@ -492,7 +493,7 @@ impl Harness for SecodeHarness {
                     "native mail remains eligible after interrupt",
                 ));
             }
-            Ok(crate::ProviderInterrupt { conversation: se_types::ProviderSessionId::new(binding.managed.session.clone())?, requested: true, vendor_event: Read::Absent { checked: "authenticated hold is separate from native client cancellation and execution settlement".into() } })
+            Ok(crate::ProviderInterrupt { unconfirmed_cleanup: None, conversation: se_types::ProviderSessionId::new(binding.managed.session.clone())?, requested: true, vendor_event: Read::Absent { checked: "authenticated hold is separate from native client cancellation and execution settlement".into() } })
         })
     }
     fn close_binding<'a>(

@@ -133,6 +133,7 @@ fn metadata_queue_records_are_counted_and_later_native_turns_are_readable() -> C
         capture
             .bind(
                 TranscriptPin {
+                    forked_from: None,
                     identity: SessionIdentity {
                         project: f.project.clone(),
                         agent: f.a.clone(),

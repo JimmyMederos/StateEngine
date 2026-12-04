@@ -171,6 +171,7 @@ fn retained_router_and_capture_refuse_after_drain_without_retaining_the_lease() 
     )?;
     let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("native source absent")?;
     let binding = TranscriptPin {
+        forked_from: None,
         identity: SessionIdentity {
             project: f.project.clone(),
             agent: f.a.clone(),

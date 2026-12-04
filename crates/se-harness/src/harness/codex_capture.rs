@@ -4,6 +4,8 @@ use se_core::ops::transcript::{Position, Record};
 use se_types::{Body, ProviderSessionId, Result, SeError, SessionId};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
+mod lineage;
+pub use lineage::Lineage;
 
 pub struct Completed {
     pub vendor: String,

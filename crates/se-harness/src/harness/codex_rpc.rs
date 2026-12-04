@@ -12,6 +12,7 @@ pub mod probe;
 mod qualification;
 mod recovery;
 mod rpc;
+mod settle;
 pub use rpc::RequestFailure;
 #[cfg(feature = "remote")]
 mod live;
@@ -509,22 +510,66 @@ impl Harness for CodexHarness {
             let binding = bound(binding)?;
             let conversation = binding.conversation()?;
             let active = binding.active_turn()?;
+            // One grace budget bounds the whole stop: the interrupt takes at
+            // most a third, so the asks that leave the shared server's thread
+            // idle and the close keep their share.
+            let until = tokio::time::Instant::now() + cx.timeout;
+            let left = || until.saturating_duration_since(tokio::time::Instant::now());
+            // Each step's failure is reported, not returned early: native exit
+            // cannot witness work left on the shared server, and the terminal
+            // clean and close must still be sent.
+            let mut unconfirmed = Vec::new();
             if let Some(turn) = &active {
-                binding
+                let interrupt = input::interrupt(&conversation, turn)?;
+                if let Err(failure) = binding
                     .request(
                         "turn/interrupt",
-                        input::interrupt(&conversation, turn)?,
-                        &cx,
+                        interrupt,
+                        &context(cx.generation, left() / 3),
                     )
-                    .await?;
+                    .await
+                {
+                    unconfirmed.push(format!(
+                        "did not confirm it interrupted the running turn ({failure})"
+                    ));
+                }
             }
-            binding
+            // The login's app-server outlives this agent: leave its thread
+            // with no running work, so a later resume finds it idle. These
+            // asks take at most half of what remains, keeping time to close.
+            let asks = tokio::time::Instant::now() + left() / 2;
+            if let Err(failure) =
+                settle::end_work(binding, conversation.as_str(), asks, cx.generation).await
+            {
+                unconfirmed.push(format!(
+                    "did not confirm it cleaned this thread's background terminals ({failure})"
+                ));
+            }
+            let unconfirmed_cleanup = (!unconfirmed.is_empty()).then(|| {
+                format!(
+                    "the login's shared Codex app-server {}; a later --resume asks again",
+                    unconfirmed.join(" and ")
+                )
+            });
+            let closed = binding
                 .sender
                 .lock()
                 .await
-                .close(context(cx.generation, cx.timeout))
-                .await?;
-            Ok(ProviderInterrupt { conversation, requested: true, vendor_event: active.map_or_else(|| Read::Absent { checked: "no active vendor turn; native process exit remains independently required".into() }, |value| Read::Present { value }) })
+                .close(context(cx.generation, left()))
+                .await;
+            if let Err(failure) = closed {
+                // The host falls back to a native stop; keep what the shared
+                // server left unconfirmed in the failure it reports.
+                return Err(match &unconfirmed_cleanup {
+                    Some(cleanup) => se_core::scope::unreadable(
+                        "graceful stop",
+                        &format!("{failure}; {cleanup}"),
+                    )
+                    .with_cause(failure),
+                    None => failure,
+                });
+            }
+            Ok(ProviderInterrupt { conversation, requested: true, unconfirmed_cleanup, vendor_event: active.map_or_else(|| Read::Absent { checked: "no active vendor turn; native process exit remains independently required".into() }, |value| Read::Present { value }) })
         })
     }
     fn close_binding<'a>(
