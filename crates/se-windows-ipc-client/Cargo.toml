@@ -1,0 +1,32 @@
+[package]
+name = "se-windows-ipc-client"
+description = "Safe Windows local IPC client verification and private state-file reader for embedders"
+# Explicit values rather than workspace inheritance, so the crate directory can
+# be vendored as it is.
+version = "0.1.4"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+zeroize = "1.8.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+[lints.rust]
+unsafe_code = "allow"
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+unreachable = "deny"
+ignore_without_reason = "deny"
+# The structural guardrails the rest of the workspace inherits from the
+# workspace lints, listed here because this crate keeps its own lint table for
+# the FFI overrides above.
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+too_many_arguments = "warn"
+struct_excessive_bools = "warn"

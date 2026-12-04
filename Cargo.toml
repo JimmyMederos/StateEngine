@@ -28,6 +28,7 @@ members = [
     "crates/se-secode-image",
     "crates/se-secode-service",
     "crates/se-local-socket",
+    "crates/se-windows-ipc-client",
     "crates/se-agent-observation",
     "crates/se-adoption",
     "crates/se-host",

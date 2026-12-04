@@ -2220,6 +2220,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "se-windows-ipc-client"
+version = "0.1.4"
+dependencies = [
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "secode-stateengine-api"
 version = "2.0.0"
 dependencies = [
