@@ -5,19 +5,21 @@
 //! disarms it, while the owner's death closes the pipe and the reaper runs the
 //! fixture's own `down` command, the same graceful stop a person would use.
 use std::{
+    fs::{self, OpenOptions},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
 /// What the owner writes when it leaves normally; anything else is a death.
 const DISARM: &[u8] = b"disarm\n";
 
-/// A command the dead test left running can still publish a runtime after the
-/// first stop, so the reaper keeps stopping whatever appears for longer than
-/// one CLI command's 30-second deadline.
+/// An in-flight CLI can publish after the first down. Recheck custody after
+/// the startup window, even if no endpoint ever appeared.
 const WATCH_SECONDS: u32 = 60;
+static NEXT_LOG: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 const SCRIPT: &str = r#"IFS= read -r word
@@ -25,21 +27,29 @@ const SCRIPT: &str = r#"IFS= read -r word
 home=$1
 watch=$2
 shift 2
-[ -d "$home" ] || exit 0
-"$@" >/dev/null 2>&1
-while [ "$watch" -gt 0 ]; do
-  sleep 1
-  watch=$((watch - 1))
-  [ -d "$home" ] || exit 0
-  [ -e "$home/endpoint.json" ] && "$@" >/dev/null 2>&1
-done
-exit 0"#;
+printf '%s\n' 'fixture owner pipe closed; recovering runtime custody'
+sleep "$watch" &
+settle=$!
+if [ -d "$home" ]; then
+  "$@"
+  printf 'initial fixture down exit status: %s\n' "$?"
+fi
+wait "$settle" || exit 1
+if [ ! -d "$home" ]; then
+  printf '%s\n' 'fixture home unavailable; runtime cleanup unproved' >&2
+  exit 1
+fi
+"$@"
+result=$?
+printf 'final fixture down exit status: %s\n' "$result"
+exit "$result""#;
 
 /// Stops `home`'s runtime with `down` if this test process dies without
 /// disarming it. It never acts while the owner is alive.
 pub struct HomeReaper {
     disarm: Option<io::PipeWriter>,
     child: Option<Child>,
+    log: PathBuf,
 }
 
 impl HomeReaper {
@@ -48,6 +58,8 @@ impl HomeReaper {
     /// does not reveal `env_clear`, so `cleared` states whether `down` called
     /// it: the stop must see the socket directory and session markers that
     /// the runtime's own commands saw, no more and no fewer.
+    /// The log is created in `home`'s parent, which must exist and be writable.
+    /// A clean disarm removes it. Owner death or reaper failure leaves it for diagnosis.
     pub fn arm(down: &Command, home: &Path, cleared: bool) -> io::Result<Self> {
         let (reader, writer) = io::pipe()?;
         let mut command = reaper_command(down, home);
@@ -63,15 +75,31 @@ impl HomeReaper {
                 None => command.env_remove(key),
             };
         }
+        let parent = home
+            .parent()
+            .ok_or_else(|| io::Error::other("fixture home has no parent"))?;
+        let log = parent.join(format!(
+            "fixture-reaper-{}-{}.log",
+            std::process::id(),
+            NEXT_LOG.fetch_add(1, Ordering::Relaxed)
+        ));
+        let output = OpenOptions::new().write(true).create_new(true).open(&log)?;
         command
             .stdin(Stdio::from(reader))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = spawn(&mut command)?;
+            .stderr(Stdio::from(output.try_clone()?))
+            .stdout(Stdio::from(output));
+        let child = match spawn(&mut command) {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = fs::remove_file(&log);
+                return Err(error);
+            }
+        };
         // The read end now lives only in the reaper; our copy closed with it.
         Ok(Self {
             disarm: Some(writer),
             child: Some(child),
+            log,
         })
     }
 }
@@ -106,14 +134,23 @@ fn reaper_command(down: &Command, home: &Path) -> Command {
     let home = quoted(home.as_os_str());
     let script = format!(
         "if ([Console]::In.ReadLine() -eq 'disarm') {{ exit 0 }}\n\
-         if (-not (Test-Path -LiteralPath {home} -PathType Container)) {{ exit 0 }}\n\
-         {call} *> $null\n\
-         for ($watch = {WATCH_SECONDS}; $watch -gt 0; $watch--) {{\n\
-           Start-Sleep -Seconds 1\n\
-           if (-not (Test-Path -LiteralPath {home} -PathType Container)) {{ exit 0 }}\n\
-           if (Test-Path -LiteralPath (Join-Path {home} 'endpoint.json')) {{ {call} *> $null }}\n\
+         Write-Output 'fixture owner pipe closed; recovering runtime custody'\n\
+         $watch = [Diagnostics.Stopwatch]::StartNew()\n\
+         if (Test-Path -LiteralPath {home} -PathType Container) {{\n\
+           {call}\n\
+           $result = if ($?) {{ 0 }} elseif ($LASTEXITCODE) {{ $LASTEXITCODE }} else {{ 1 }}\n\
+           Write-Output \"initial fixture down exit status: $result\"\n\
          }}\n\
-         exit 0"
+         $remaining = {WATCH_SECONDS} - [int]$watch.Elapsed.TotalSeconds\n\
+         if ($remaining -gt 0) {{ Start-Sleep -Seconds $remaining }}\n\
+         if (-not (Test-Path -LiteralPath {home} -PathType Container)) {{\n\
+           Write-Error 'fixture home unavailable; runtime cleanup unproved'\n\
+           exit 1\n\
+         }}\n\
+         {call}\n\
+         $result = if ($?) {{ 0 }} elseif ($LASTEXITCODE) {{ $LASTEXITCODE }} else {{ 1 }}\n\
+         Write-Output \"final fixture down exit status: $result\"\n\
+         exit $result"
     );
     let mut command = Command::new("powershell.exe");
     command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
@@ -161,12 +198,33 @@ impl Drop for HomeReaper {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => {
+                    if status.success() {
+                        if let Err(error) = fs::remove_file(&self.log)
+                            && error.kind() != io::ErrorKind::NotFound
+                        {
+                            eprintln!(
+                                "could not remove fixture reaper log {}: {error}",
+                                self.log.display()
+                            );
+                        }
+                    } else {
+                        eprintln!(
+                            "fixture reaper exited with {status}; see {}",
+                            self.log.display()
+                        );
+                    }
+                    return;
+                }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Ok(None) => {
-                    eprintln!("test home reaper {} is still running", child.id());
+                    eprintln!(
+                        "test home reaper {} is still running; see {}",
+                        child.id(),
+                        self.log.display()
+                    );
                     return;
                 }
                 Err(error) => {

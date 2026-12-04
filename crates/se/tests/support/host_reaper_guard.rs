@@ -10,36 +10,46 @@ pub(super) struct ReaperGuard<'a> {
     _reaper: home_reaper::HomeReaper,
 }
 impl<'a> ReaperGuard<'a> {
-    pub(super) fn arm(
-        f: &Fixture,
+    pub(super) fn attach(
+        reaper: home_reaper::HomeReaper,
         ready: &'a host::StartedHost,
         credential: &'a Secret,
-    ) -> std::io::Result<Self> {
-        let image = f.home.join("fixture-down-se");
-        std::fs::copy(env!("CARGO_BIN_EXE_se"), &image)?;
-        let mut down = std::process::Command::new(&image);
-        down.args(["--home"])
-            .arg(&f.options.state_directory)
-            .arg("down");
-        for (name, _) in std::env::vars_os() {
-            let value = name.to_string_lossy();
-            if value.starts_with("SE_")
-                || value.starts_with("STATEENGINE_")
-                || value.starts_with("CODEX_")
-                || value == "CLAUDECODE"
-            {
-                down.env_remove(name);
-            }
-        }
-        provider_home::isolate(&mut down, &f.home);
+    ) -> Self {
         let cleanup = host_fixture::ChildCleanup {
             endpoint: &ready.endpoint,
             identity: &ready.ready.identity,
             credential,
         };
-        Ok(Self {
+        Self {
             cleanup,
-            _reaper: home_reaper::HomeReaper::arm(&down, &f.options.state_directory, false)?,
-        })
+            _reaper: reaper,
+        }
     }
+}
+
+pub(super) fn arm(f: &Fixture) -> std::io::Result<home_reaper::HomeReaper> {
+    home_reaper::HomeReaper::arm(&down_command(f)?, &f.options.state_directory, false)
+}
+
+pub(super) fn down_command(f: &Fixture) -> std::io::Result<std::process::Command> {
+    let image = f
+        .home
+        .join(format!("fixture-down-se{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_se"), &image)?;
+    let mut down = std::process::Command::new(&image);
+    down.args(["--home"])
+        .arg(&f.options.state_directory)
+        .arg("down");
+    for (name, _) in std::env::vars_os() {
+        let value = name.to_string_lossy();
+        if value.starts_with("SE_")
+            || value.starts_with("STATEENGINE_")
+            || value.starts_with("CODEX_")
+            || value == "CLAUDECODE"
+        {
+            down.env_remove(name);
+        }
+    }
+    provider_home::isolate(&mut down, &f.home);
+    Ok(down)
 }

@@ -38,6 +38,7 @@ pub fn restart_after_crash() -> Check {
     let machine = route::identity::ensure_machine_identity(&f.options.state_directory)?;
     let credential = secret()?;
     publish(&f, "credential", credential.expose())?;
+    let reaper = crate::reaper_guard::arm(&f)?;
     let arguments = payload(&f)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -92,7 +93,7 @@ pub fn restart_after_crash() -> Check {
         &bound()?,
     )
     .map_err(|error| format!("restart after actual crash with stale endpoint: {error:?}"))?;
-    let _cleanup = crate::reaper_guard::ReaperGuard::arm(&f, &ready, &credential)?;
+    let _cleanup = crate::reaper_guard::ReaperGuard::attach(reaper, &ready, &credential);
     assert_ne!(ready.ready.identity, observed.identity);
     assert_ne!(ready.endpoint.epoch, endpoint.epoch);
     stop_native(&ready.endpoint, &credential, "recovered-crash-stop")?;
@@ -106,6 +107,7 @@ pub fn restart_after_crash() -> Check {
     println!(
         "PASS crash_restart: exact owned child crashed, stale protected endpoint remained, and a new native owner restarted and retired it"
     );
+    drop(_cleanup);
     drop(std::mem::ManuallyDrop::into_inner(f));
     Ok(())
 }

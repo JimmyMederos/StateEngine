@@ -52,6 +52,13 @@ pub fn private_startup_refuses_missing_and_mismatched_machine() -> Check {
 /// Protects: detached E3 entry — authenticated inherited bootstrap starts the exact persisted machine owner, serves a real owner request and retires endpoint/storage before the native process exits.
 pub fn private_startup_serves_and_retires() -> Check {
     let f = std::mem::ManuallyDrop::new(Fixture::new()?);
+    // The helper may die after publishing its host. Clean up on parent unwind
+    // as well as when the parent itself dies without running Drop.
+    let host_guard = crate::host_guard::HostGuard::arm(
+        crate::reaper_guard::down_command(&f)?,
+        &f.options.state_directory,
+        false,
+    )?;
     let payload = serde_json::to_string(&(&f.home, &f.store, &f.owner, &f.project, &f.a, &f.b))?;
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("--startup-without-temp").arg(payload);
@@ -126,6 +133,7 @@ pub fn private_startup_serves_and_retires() -> Check {
         "private startup without inherited temp failed: {}",
         output.status
     );
+    drop(host_guard);
     drop(std::mem::ManuallyDrop::into_inner(f));
     Ok(())
 }
@@ -482,7 +490,11 @@ pub fn without_temp_client(args: &[std::ffi::OsString]) -> Check {
             return Err(format!("private startup: {failure:?}").into());
         }
     };
-    let _cleanup = crate::reaper_guard::ReaperGuard::arm(&f, &ready, &credential)?;
+    let _cleanup = crate::host_fixture::ChildCleanup {
+        endpoint: &ready.endpoint,
+        identity: &ready.ready.identity,
+        credential: &credential,
+    };
     let temporary = f.options.state_directory.join("tmp");
     drop(se_proc::NativeStateFiles::open(&temporary)?);
     #[cfg(target_os = "linux")]

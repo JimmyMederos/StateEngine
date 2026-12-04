@@ -29,6 +29,8 @@ mod home_reaper;
 mod host;
 #[path = "support/host_fixture.rs"]
 mod host_fixture;
+#[path = "../../test-support/host_guard.rs"]
+mod host_guard;
 #[path = "../src/ipc.rs"]
 mod ipc;
 #[path = "support/host_presence.rs"]

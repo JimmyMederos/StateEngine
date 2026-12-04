@@ -24,9 +24,10 @@ mod executable;
 #[cfg(windows)]
 #[path = "support/foreground_host.rs"]
 mod foreground_host;
-#[cfg(windows)]
 #[path = "../../test-support/home_reaper.rs"]
 mod home_reaper;
+#[path = "../../test-support/host_guard.rs"]
+mod host_guard;
 
 const AGENTS: usize = 20;
 
@@ -168,6 +169,8 @@ fn observed_agent_list_pages_cut_at_their_final_bytes() -> Check {
     // single-link image, as an installed archive provides.
     let image = &f.home.join(format!("se{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(env!("CARGO_BIN_EXE_se"), image)?;
+    let _host_guard =
+        host_guard::HostGuard::arm(command(image, home, &root, &["down"]), home, false)?;
     let initialized = call(image, home, &root, &["init", "--name", "observed-pages"])?;
     seed_observed_agents(&f.home, home, &initialized)?;
     let direct = list_every_agent(image, home, &root)?;

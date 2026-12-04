@@ -214,6 +214,7 @@ pub fn check(f: &Fixture, case: Capture<'_>) -> Result<bool, Box<dyn std::error:
     }
     let machine =
         route::identity::require_machine(&route::files::Files::open(&f.options.state_directory)?)?;
+    let reaper = crate::reaper_guard::arm(f)?;
     let ready = host::start(
         &f.options.state_directory,
         &f.options.state_directory.join("config.toml"),
@@ -221,7 +222,7 @@ pub fn check(f: &Fixture, case: Capture<'_>) -> Result<bool, Box<dyn std::error:
         &bound()?,
     )
     .map_err(|error| format!("cold native startup {error:?}"))?;
-    let _cleanup = crate::reaper_guard::ReaperGuard::arm(f, &ready, case.machine_key)?;
+    let _cleanup = crate::reaper_guard::ReaperGuard::attach(reaper, &ready, case.machine_key);
     let outcome = (|| -> Check {
         let prior = verify_multi_record_capture(f, &ready.endpoint, &case)?;
         verify_changed_range_and_partial_capture(f, &ready.endpoint, &case, prior)?;
