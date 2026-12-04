@@ -11,7 +11,7 @@ pub enum IpcEndpoint {
     UnixSocket(NativePath),
     WindowsPipe(String),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointRecord {
     pub schema: u16,
     pub address: IpcEndpoint,

@@ -23,6 +23,9 @@ mod foreground_host;
 mod home_reaper;
 #[path = "../../test-support/host_guard.rs"]
 mod host_guard;
+#[cfg(feature = "remote")]
+#[path = "support/live_output_timing.rs"]
+mod live_output_timing;
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 use fixture::{Agent, Check, Fixture};
@@ -32,6 +35,17 @@ use std::time::{Duration, Instant};
 const NAME: &str = "codex_host_kill_survival";
 
 fn main() -> Check {
+    if std::env::args_os().any(|arg| arg == "--measure-live-output") {
+        #[cfg(feature = "remote")]
+        {
+            if detachment_venue::hosted_runner_without_breakaway() {
+                return Err(detachment_venue::HOSTED_REASON.into());
+            }
+            return fixture::main(NAME, live_output_timing::run);
+        }
+        #[cfg(not(feature = "remote"))]
+        return Err("live-output measurement requires --features remote".into());
+    }
     fixture::main(NAME, |fixture| fixture.run())
 }
 

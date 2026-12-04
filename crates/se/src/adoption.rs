@@ -150,6 +150,7 @@ fn registered(
         no_color: true,
         json: false,
         retry_invocation: None,
+        watch: Default::default(),
         legacy_environment_present: false,
     };
     let registration = se_host::adoption::read_for(&cx.home, input.kind)?

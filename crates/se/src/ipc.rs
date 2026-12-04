@@ -2,6 +2,8 @@
 //! is returned to the caller with its existing operation key; this layer retries nothing.
 use se_core::ops::{AnyOp, AnyOutput, CliSelections};
 pub use se_host::client::operation::{decode, operation, uncertain};
+#[path = "ipc/watch.rs"]
+pub(crate) mod watch;
 use se_host::{
     EndpointRecord, IpcEnvelope, IpcRequest, OperationOutput,
     client::{
@@ -141,6 +143,25 @@ fn exchange_output_bounded(
         NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?,
         options,
     )?;
+    exchange_connected(
+        &mut connection,
+        endpoint.generation,
+        call,
+        options,
+        budget,
+        started,
+        keyed.as_ref(),
+    )
+}
+fn exchange_connected(
+    connection: &mut se_host::client::BlockingConnection,
+    generation: se_types::Generation,
+    call: IpcEnvelope,
+    options: &ClientOptions,
+    budget: ExchangeBudget,
+    started: Instant,
+    keyed: Option<&(String, se_types::IdempotencyKey)>,
+) -> Result<OperationOutput> {
     // Authentication and exchange consume one caller budget after any separate
     // runtime bootstrap. A new connection never renews that request budget.
     let cap = match budget {
@@ -159,7 +180,7 @@ fn exchange_output_bounded(
             }))
         })?;
     let exchange_options = ClientOptions {
-        expected_generation: Some(endpoint.generation),
+        expected_generation: Some(generation),
         timeout: remaining,
         cancelled: options.cancelled.clone(),
     };
@@ -174,7 +195,7 @@ fn exchange_output_bounded(
     };
     let output = reply.map_err(|error| {
         if progress == ExchangeProgress::SendAttempted {
-            uncertain(keyed.as_ref(), error)
+            uncertain(keyed, error)
         } else {
             // Definitely unsent and authoritative error replies keep their
             // original classes, including confirmed-but-unreadable commits.

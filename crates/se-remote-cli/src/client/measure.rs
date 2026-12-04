@@ -7,6 +7,7 @@ use std::{
 };
 
 pub fn flushed(page: &RemoteWatchOutput, started: Instant, out: &mut impl Write) -> io::Result<()> {
+    let flushed_at_us = se_proc::monotonic_micros()?;
     let request_us = u64::try_from(started.elapsed().as_micros().saturating_add(1))
         .map_err(|_| io::Error::other("terminal measurement interval overflow"))?;
     let after_release = page
@@ -14,7 +15,7 @@ pub fn flushed(page: &RemoteWatchOutput, started: Instant, out: &mut impl Write)
         .as_ref()
         .and_then(|clock| clock.source_released_at_us)
         .map(|released| {
-            se_proc::monotonic_micros()?
+            flushed_at_us
                 .checked_sub(released)
                 .and_then(|elapsed| elapsed.checked_add(2))
                 .ok_or_else(|| {
@@ -24,12 +25,15 @@ pub fn flushed(page: &RemoteWatchOutput, started: Instant, out: &mut impl Write)
         .transpose()?;
     let header = serde_json::json!({
         "schema":"stateengine.client-flush/v1","boundary":"stdout_flushed",
+        "stdout_flushed_at_us":flushed_at_us,
+        "gap_records":page.records.iter().filter(|r|matches!(r,RemoteWatchRecord::Gap{..})).count(),
         "request_elapsed_us":request_us,"clock":page.observation_clock,
         "snapshot":page.records.iter().any(|r|matches!(r,RemoteWatchRecord::Snapshot{..})),
         "complete":page.complete,"reset_required":page.reset_required,
         "omitted_records":page.omitted_records,
     });
-    line(&header, out)?;
+    // Buffer the diagnostics page before writing it to unbuffered stderr.
+    let mut lines = format!("{header}\n").into_bytes();
     for record in &page.records {
         if let RemoteWatchRecord::Provisional {
             target,
@@ -48,22 +52,18 @@ pub fn flushed(page: &RemoteWatchOutput, started: Instant, out: &mut impl Write)
                         .ok_or_else(|| io::Error::other("terminal observation estimate overflow"))
                 })
                 .transpose()?;
-            line(
-                &serde_json::json!({
-                    "schema":"stateengine.client-flush/v1","boundary":"provisional_flushed",
-                    "target":target,"cursor":cursor,"item_id":item.item_id,
-                    "producer_to_flush_estimate_us":estimate,
-                    "clock_estimate_available":estimate.is_some(),
-                    "clock_model":"unsynchronized_monotonic_estimate",
-                    "qualification":"unqualified",
-                }),
-                out,
-            )?;
+            let row = serde_json::json!({
+                "schema":"stateengine.client-flush/v1","boundary":"provisional_flushed",
+                "target":target,"cursor":cursor,"item_id":item.item_id,
+                "preview_complete":item.preview.complete,
+                "producer_to_flush_estimate_us":estimate,
+                "clock_estimate_available":estimate.is_some(),
+                "clock_model":"unsynchronized_monotonic_estimate",
+                "qualification":"unqualified",
+            });
+            writeln!(lines, "{row}")?;
         }
     }
+    out.write_all(&lines)?;
     out.flush()
-}
-fn line(value: &serde_json::Value, out: &mut impl Write) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, value).map_err(io::Error::other)?;
-    writeln!(out)
 }

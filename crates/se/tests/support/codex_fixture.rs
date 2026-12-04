@@ -197,8 +197,7 @@ impl Fixture {
         Ok(serde_json::from_slice(&output.stdout)?)
     }
 
-    /// One project with two saved Codex agents on one login.
-    pub fn two_agents(&mut self) -> Check<(String, [String; 2])> {
+    pub fn init_agent(&mut self) -> Check<(String, String)> {
         let repo = self.repo.to_string_lossy().into_owned();
         let initialized = self.ok(&[
             "--key",
@@ -218,6 +217,12 @@ impl Fixture {
         let project = text(&initialized["project"]["id"], "project id")?;
         let worker = text(&initialized["agent"]["id"], "first agent id")?;
         self.use_double(&initialized)?;
+        Ok((project, worker))
+    }
+
+    /// One project with two saved Codex agents on one login.
+    pub fn two_agents(&mut self) -> Check<(String, [String; 2])> {
+        let (project, worker) = self.init_agent()?;
         let added = self.ok(&[
             "--project",
             &project,

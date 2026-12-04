@@ -30,6 +30,8 @@ type Listener = uds_windows::UnixListener;
 type Stream = uds_windows::UnixStream;
 
 pub const VERSION: &str = "codex-cli 0.152.0";
+#[cfg(feature = "remote")]
+pub const TIMING_SAMPLES: usize = 120;
 const MAX_FRAME: u64 = 4 * 1024 * 1024;
 
 struct Turn {
@@ -235,6 +237,11 @@ impl Connection {
             let Some(thread) = self.thread.lock().ok().and_then(|value| value.clone()) else {
                 continue;
             };
+            #[cfg(feature = "remote")]
+            if let Err(error) = self.emit_timed_deltas(server, &thread) {
+                let _ = server.witness("timing-error", &json!({"error": error.to_string()}));
+                return;
+            }
             let Ok(done) = server.released(&thread) else {
                 return;
             };
@@ -247,6 +254,41 @@ impl Connection {
                 let _ = server.witness(&format!("completed-{turn}"), &json!({"thread": thread}));
             }
         }
+    }
+
+    #[cfg(feature = "remote")]
+    fn emit_timed_deltas(&self, server: &Server, thread: &str) -> io::Result<()> {
+        let request = server.home.join(format!("timing-{thread}"));
+        let turn = match std::fs::read_to_string(&request) {
+            Ok(turn) => turn,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match std::fs::remove_file(request) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        for index in 0..TIMING_SAMPLES {
+            let emitted = se_proc::monotonic_micros()?;
+            let item = format!("timing-{index}-{emitted}");
+            let event = json!({"method": "item/agentMessage/delta", "params": {
+                "threadId": thread,
+                "turnId": turn,
+                "itemId": item,
+                "delta": "Synthetic assistant output."
+            }});
+            self.send(event.to_string().as_bytes(), 1)?;
+            std::thread::sleep(Duration::from_millis(15));
+            let completed = json!({"method": "item/completed", "params": {
+                "threadId": thread,
+                "turnId": turn,
+                "item": {"id": item, "type": "agentMessage", "text": "Synthetic assistant output."}
+            }});
+            self.send(completed.to_string().as_bytes(), 1)?;
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
     }
 
     fn handle(&self, server: &Server, number: u64, request: &Value) -> io::Result<()> {
@@ -403,7 +445,8 @@ impl Connection {
         }
         let mut stream = self.writer.lock().map_err(|_| poisoned())?;
         stream.write_all(&header)?;
-        stream.write_all(body)
+        stream.write_all(body)?;
+        stream.flush()
     }
 }
 

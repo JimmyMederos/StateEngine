@@ -69,21 +69,34 @@ fn forward_once<R: se_store::ReadStore>(
         scope::unreadable("protected executable cache", &error.to_string()).with_cause(error)
     })?;
     let remove_all = matches!(&operation, AnyOp::ProjectRemove(input) if input.all);
-    let output = crate::ipc::forward(
-        &target,
-        execute::credential(cx, files)?,
-        operation,
-        selections,
-        caller
-            .owner
-            .as_ref()
-            .map(|owner| owner.native_observation()),
-        &ClientOptions {
-            expected_generation: Some(target.generation),
-            timeout: bound.remaining()?,
-            cancelled: Arc::clone(&bound.native_bound().cancelled),
-        },
-    )?;
+    let credential = execute::credential(cx, files)?;
+    let observation = caller
+        .owner
+        .as_ref()
+        .map(|owner| owner.native_observation());
+    let options = ClientOptions {
+        expected_generation: Some(target.generation),
+        timeout: bound.remaining()?,
+        cancelled: Arc::clone(&bound.native_bound().cancelled),
+    };
+    let output = match operation {
+        AnyOp::ClientWatch(input) if input.follow => cx.watch.forward(
+            &target,
+            credential,
+            input,
+            selections,
+            observation,
+            &options,
+        ),
+        operation => crate::ipc::forward(
+            &target,
+            credential,
+            operation,
+            selections,
+            observation,
+            &options,
+        ),
+    }?;
     if remove_all {
         // Stopping the host waits for its clean-close backup, which grows with the store.
         let shutdown = se_host::lifecycle_bound::shutdown_timeout(&cx.home);

@@ -33,6 +33,7 @@ pub struct Bootstrap {
     pub json: bool,
     pub(crate) retry_invocation: Option<crate::route::startup_retry::Invocation>,
     pub legacy_environment_present: bool,
+    pub(crate) watch: crate::ipc::watch::WatchConnection,
 }
 
 /// An agent marker cannot select an owner-only operation, even when its opaque
@@ -161,6 +162,7 @@ impl Bootstrap {
                 || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
             json,
             retry_invocation: None,
+            watch: Default::default(),
             // Inspect names only. Legacy values never participate in resolution.
             legacy_environment_present: std::env::vars_os().any(|(name, _)| {
                 name.to_str()
