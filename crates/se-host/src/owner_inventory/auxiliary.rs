@@ -17,13 +17,30 @@ pub(super) struct Auxiliary {
     pub has_live_pending_custody: bool,
 }
 
+/// Which SE Code inventory a read uses. Owner ancestry passes over service
+/// slots and unpublished siblings; proving that no helper can still run reads
+/// the complete recovery inventory, where a slot with no journal refuses.
+#[derive(Clone, Copy)]
+enum Inventory {
+    Ancestry,
+    Recovery,
+}
+
 /// Every auxiliary root recorded under `home`, or a refusal.
 pub(super) fn read(home: &Path, mode: OwnerInventoryMode) -> Result<Auxiliary> {
+    read_inventory(home, mode, Inventory::Ancestry)
+}
+
+fn read_inventory(
+    home: &Path,
+    mode: OwnerInventoryMode,
+    inventory: Inventory,
+) -> Result<Auxiliary> {
     let mut auxiliary = Auxiliary {
         records: Vec::new(),
         has_live_pending_custody: false,
     };
-    for checkpoint in settled_checkpoints(home)? {
+    for checkpoint in settled_checkpoints(home, inventory)? {
         classify(&checkpoint, mode, &mut auxiliary)?;
     }
     Ok(auxiliary)
@@ -32,10 +49,10 @@ pub(super) fn read(home: &Path, mode: OwnerInventoryMode) -> Result<Auxiliary> {
 /// A running host replaces these files, holding their directory while it
 /// does, and removes retired Codex records, all while they may be read. Read
 /// again a few times before a failure stands; a persistent one still refuses.
-fn settled_checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
+fn settled_checkpoints(home: &Path, inventory: Inventory) -> Result<Vec<se_proc::Checkpoint>> {
     let mut attempt = 1;
     loop {
-        match checkpoints(home) {
+        match checkpoints(home, inventory) {
             Err(_) if attempt < 3 => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(25));
@@ -50,6 +67,16 @@ pub fn codex_recovery_required(home: &Path) -> Result<bool> {
     Ok(!codex_checkpoints(home)?.is_empty())
 }
 
+/// Whether provider helpers recorded beside the store under `home` may still
+/// run: a published helper root, or pending custody of a live host. These
+/// records outlive the store, so its absence never proves them stopped. The
+/// complete recovery inventory is read, so unreadable custody and an SE Code
+/// service slot with no journal refuse.
+pub fn auxiliary_custody_held(home: &Path) -> Result<bool> {
+    let auxiliary = read_inventory(home, OwnerInventoryMode::ReadOnly, Inventory::Recovery)?;
+    Ok(!auxiliary.records.is_empty() || auxiliary.has_live_pending_custody)
+}
+
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
@@ -60,14 +87,19 @@ use crate::process::codex_server::owner_checkpoints as codex_checkpoints;
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
-fn checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
+fn checkpoints(home: &Path, inventory: Inventory) -> Result<Vec<se_proc::Checkpoint>> {
     let mut checkpoints = codex_checkpoints(home)?;
     // The same finite bound as the store inventory read before it.
     let deadline =
         crate::client::lease::Deadline::idle()?.stage(std::time::Duration::from_secs(5))?;
-    checkpoints.extend(se_secode_service::owner_checkpoints::<
-        crate::LaunchCoordinator,
-    >(home, &deadline)?);
+    checkpoints.extend(match inventory {
+        Inventory::Ancestry => {
+            se_secode_service::owner_checkpoints::<crate::LaunchCoordinator>(home, &deadline)?
+        }
+        Inventory::Recovery => {
+            se_secode_service::recovery_checkpoints::<crate::LaunchCoordinator>(home, &deadline)?
+        }
+    });
     Ok(checkpoints)
 }
 
@@ -77,9 +109,12 @@ fn checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 )))]
-fn checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
+fn checkpoints(home: &Path, inventory: Inventory) -> Result<Vec<se_proc::Checkpoint>> {
     let checkpoints = codex_checkpoints(home)?;
     require_empty(home, "secode")?;
+    if matches!(inventory, Inventory::Recovery) {
+        require_empty(home, "secode-profiles")?;
+    }
     Ok(checkpoints)
 }
 
@@ -396,19 +431,19 @@ mod tests {
     fn a_build_without_providers_refuses_any_custody_it_cannot_read()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         let home = crate::test_directory::private_directory()?;
-        assert!(checkpoints(&home)?.is_empty());
+        assert!(checkpoints(&home, Inventory::Ancestry)?.is_empty());
         let records = home.join("codex-servers");
         se_proc::NativeStateFiles::create(&records)?;
-        assert!(checkpoints(&home)?.is_empty());
+        assert!(checkpoints(&home, Inventory::Ancestry)?.is_empty());
         std::fs::write(records.join("record.json"), b"{}")?;
-        assert!(checkpoints(&home).is_err());
+        assert!(checkpoints(&home, Inventory::Ancestry).is_err());
         std::fs::remove_file(records.join("record.json"))?;
         std::fs::remove_dir(&records)?;
         #[cfg(unix)]
         {
             // A dangling link is unreadable custody, never absence.
             std::os::unix::fs::symlink(home.join("missing"), &records)?;
-            assert!(checkpoints(&home).is_err());
+            assert!(checkpoints(&home, Inventory::Ancestry).is_err());
         }
         home.finish(Ok(()))
     }

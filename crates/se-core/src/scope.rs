@@ -287,12 +287,11 @@ fn target_unknown(subject: &str, reason: &str, next_step: &str) -> SeError {
         next_step: next_step.into(),
     }))
 }
+/// The step an unreadable refusal names when its source knows no better one.
+pub const UNREADABLE_NEXT_STEP: &str =
+    "Restore access and retry the original request identity; unreadable state is not absent.";
 pub fn unreadable(subject: &str, reason: &str) -> SeError {
-    unreadable_with(
-        subject,
-        reason,
-        "Restore access and retry the original request identity; unreadable state is not absent.",
-    )
+    unreadable_with(subject, reason, UNREADABLE_NEXT_STEP)
 }
 pub fn unreadable_with(subject: &str, reason: &str, next_step: &str) -> SeError {
     SeError::new(Detail::SourceUnreadable(details::SourceUnreadable {

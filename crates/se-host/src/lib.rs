@@ -28,8 +28,9 @@ pub(crate) use se_harness::harness;
 pub mod harness_setup;
 mod owner_inventory;
 pub use owner_inventory::{
-    DecodedOwnerInventory, OwnerInventoryMode, codex_recovery_required, decode_auxiliary_custody,
-    decode_owner_inventory, decode_owner_inventory_with_mode, owner_mode_for,
+    DecodedOwnerInventory, OwnerInventoryMode, auxiliary_custody_held, codex_recovery_required,
+    decode_auxiliary_custody, decode_owner_inventory, decode_owner_inventory_with_mode,
+    owner_mode_for,
 };
 #[cfg(feature = "runtime")]
 mod launch_proofs;

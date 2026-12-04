@@ -11,7 +11,7 @@ use se_store::{
 use se_types::Result;
 
 mod auxiliary;
-pub use auxiliary::codex_recovery_required;
+pub use auxiliary::{auxiliary_custody_held, codex_recovery_required};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerInventoryMode {

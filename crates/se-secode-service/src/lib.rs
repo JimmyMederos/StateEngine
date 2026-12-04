@@ -473,17 +473,38 @@ pub fn owner_checkpoints<H: HostPort>(
     home: &std::path::Path,
     deadline: &Deadline,
 ) -> Result<Vec<se_proc::Checkpoint>> {
-    Ok(
-        recovery::journals::<H>(home, deadline, recovery::Artifacts::Skip)?
-            .into_iter()
-            .flat_map(|(_, journal, _)| {
-                Auxiliary::ALL
-                    .into_iter()
-                    .filter_map(|auxiliary| journal.auxiliary(auxiliary).clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
-    )
+    Ok(auxiliary_checkpoints(recovery::journals::<H>(
+        home,
+        deadline,
+        recovery::Artifacts::Skip,
+    )?))
+}
+
+/// The same checkpoints read through the complete recovery inventory: every
+/// retained sibling is read, and a private service slot with no published
+/// journal refuses as unproved custody. For a caller that must prove no
+/// helper can still run, such as removal with no store.
+pub fn recovery_checkpoints<H: HostPort>(
+    home: &std::path::Path,
+    deadline: &Deadline,
+) -> Result<Vec<se_proc::Checkpoint>> {
+    Ok(auxiliary_checkpoints(recovery::inventory::<H>(
+        home, deadline,
+    )?))
+}
+
+fn auxiliary_checkpoints(
+    journals: Vec<(std::path::PathBuf, Journal, [u8; 32])>,
+) -> Vec<se_proc::Checkpoint> {
+    journals
+        .into_iter()
+        .flat_map(|(_, journal, _)| {
+            Auxiliary::ALL
+                .into_iter()
+                .filter_map(|auxiliary| journal.auxiliary(auxiliary).clone())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 impl<H: HostPort> Coordinator<'_, H> {
