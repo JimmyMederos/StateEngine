@@ -2,6 +2,7 @@
 mod logs;
 mod redact;
 
+use super::{admit, owner, setup};
 use crate::bootstrap::Bootstrap;
 use redact::Redactor;
 use se_core::{
@@ -156,16 +157,42 @@ fn remote_destinations(cx: &Bootstrap) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn execute(cx: &Bootstrap, _: DiagnosticBundle) -> Result<AnyOutput> {
-    let op = AnyOp::DiagnosticBundle(DiagnosticBundle {});
-    crate::bootstrap::check_session_route(&op)?;
+fn require_owner(cx: &Bootstrap, op: &AnyOp) -> Result<()> {
+    crate::bootstrap::check_session_route(op)?;
     if cx.session.is_some() {
         return Err(SeError::new(se_types::Detail::OwnerRequired(
             se_types::details::OwnerRequired {
-                op: "diagnostic.bundle".into(),
+                op: op.meta().name.into(),
             },
         )));
     }
+    // A regular file cannot contain a store or its custody directories.
+    let observed = if std::fs::symlink_metadata(&cx.home).is_ok_and(|meta| meta.is_file()) {
+        owner::observe(&[])?
+    } else {
+        let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;
+        match setup::inspect_diagnostic(&cx.home, at)? {
+            setup::Setup::Present((files, (_, mut phase))) => {
+                let admitted = admit::observe_with_mode(
+                    cx,
+                    &mut phase,
+                    &files,
+                    se_host::OwnerInventoryMode::Strict,
+                )
+                .and_then(|caller| se_core::admission::authorize(op.meta(), &caller.admission));
+                let closed = phase
+                    .close()
+                    .map_err(|error| se_core::store_error::store_error(&error));
+                return super::execute::finish_read(admitted, closed);
+            }
+            setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
+        }
+    };
+    observed.authorize(op.meta().name, observed.os_owner(), false, false)
+}
+
+pub(super) fn execute(cx: &Bootstrap, input: DiagnosticBundle) -> Result<AnyOutput> {
+    require_owner(cx, &AnyOp::DiagnosticBundle(input))?;
     let status_output = status(cx);
     let project_roots = project_roots(&status_output);
     let remotes = remote_destinations(cx);

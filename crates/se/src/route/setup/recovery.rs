@@ -148,6 +148,11 @@ pub(super) fn missing_database(files: &Files, init: bool, recovered: bool) -> Re
             return Ok(());
         }
     }
+    require_no_prior_store(files, first_init)
+}
+
+/// Protect the absent-store admission path without scanning unrelated files.
+pub(in crate::route) fn require_no_prior_store(files: &Files, first_init: bool) -> Result<()> {
     let root = files.0.root();
     // Installation creates machine.json before the first database. Like a
     // user-provided config or runtime.lock, it cannot prove a prior store.

@@ -47,7 +47,13 @@ fn inspect_home(home: &Path, generated_at: String, pending_init: Option<bool>) -
             home,
             generated_at,
             SqliteFactory::open_reader,
-            pending_init,
+            |files| {
+                recovery::missing_database(
+                    files,
+                    pending_init.is_some(),
+                    pending_init.unwrap_or(false),
+                )
+            },
             Files::open,
         )? {
             Setup::Absent(output) => Setup::Absent(output),
@@ -64,13 +70,28 @@ pub(super) fn inspect_short(home: &Path, generated_at: String) -> Result<Phase> 
     phase(home, generated_at, Files::open_retained)
 }
 fn phase(home: &Path, at: String, files: fn(&Path) -> StoreResult<Files>) -> Result<Phase> {
-    inspect_with(home, at, SqliteFactory::open_reader_with_phase, None, files)
+    inspect_with(
+        home,
+        at,
+        SqliteFactory::open_reader_with_phase,
+        |files| recovery::missing_database(files, false, false),
+        files,
+    )
+}
+pub(super) fn inspect_diagnostic(home: &Path, at: String) -> Result<Phase> {
+    inspect_with(
+        home,
+        at,
+        SqliteFactory::open_reader_with_phase,
+        |files| recovery::require_no_prior_store(files, false),
+        Files::open,
+    )
 }
 fn inspect_with<T>(
     home: &Path,
     generated_at: String,
     open: impl FnOnce(&StoreOptions) -> StoreResult<Read<T>>,
-    pending_init: Option<bool>,
+    missing_database: impl FnOnce(&Files) -> Result<()>,
     files: fn(&Path) -> StoreResult<Files>,
 ) -> Result<Setup<(Files, T)>> {
     match std::fs::symlink_metadata(home) {
@@ -101,11 +122,7 @@ fn inspect_with<T>(
     .map_err(|e| store_error(&e))?
     {
         Read::Absent { checked } => {
-            recovery::missing_database(
-                &files,
-                pending_init.is_some(),
-                pending_init.unwrap_or(false),
-            )?;
+            missing_database(&files)?;
             Ok(missing(home, generated_at, checked))
         }
         Read::Present { value } => Ok(Setup::Present((files, value))),
