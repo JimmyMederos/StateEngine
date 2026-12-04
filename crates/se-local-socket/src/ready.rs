@@ -49,7 +49,11 @@ pub(crate) fn peer_pid(socket: std::os::windows::io::RawSocket) -> Option<u32> {
             None,
         )
     };
-    (rc == 0 && bytes == size_of::<u32>() as u32 && pid != 0).then_some(pid)
+    // Windows may write the PID yet report zero bytes. The zero-initialized
+    // PID still refuses an unwritten buffer, and `peer_identity` then proves
+    // the PID names a live process with its birth.
+    let complete = bytes == 0 || bytes == size_of::<u32>() as u32;
+    (rc == 0 && complete && pid != 0).then_some(pid)
 }
 
 /// Query the OS-verified live `(pid, creation_filetime)` of the peer on a

@@ -1577,6 +1577,7 @@ dependencies = [
  "sha2",
  "tokio",
  "toml",
+ "uds_windows",
  "uuid",
  "zeroize",
 ]

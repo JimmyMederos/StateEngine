@@ -241,3 +241,29 @@ fn bridge_survives_idle_ticks_round_trips_half_closes_and_reports_stale_refused(
     server.join().map_err(|_| "server thread panicked")??;
     Ok(())
 }
+
+/// Windows can answer the peer-PID query without reporting its byte count; the
+/// peer of a real listener in this process must still be proved, with a birth.
+#[test]
+fn probe_reads_the_live_listener_identity() -> Check {
+    let scratch = Scratch::new("peer")?;
+    let path = scratch.0.join("s");
+    let listener = UnixListener::bind(&path)?;
+    let server = std::thread::spawn(move || listener.accept().map(drop));
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let probed = runtime.block_on(se_local_socket::probe_peer_identity(&path))?;
+    server.join().map_err(|_| "listener thread panicked")??;
+    let Some(Some(peer)) = probed else {
+        return Err(format!("a live listener's identity was not proved: {probed:?}").into());
+    };
+    assert_eq!(
+        peer.pid,
+        std::process::id(),
+        "the probe named another process"
+    );
+    assert!(
+        peer.birth.is_some_and(|birth| birth != 0),
+        "the probe did not read the listener's birth: {peer:?}"
+    );
+    Ok(())
+}

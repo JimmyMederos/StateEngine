@@ -122,6 +122,31 @@ impl ForegroundHost {
         }
     }
 
+    /// Kill only this owned host through its child handle, as a crash would,
+    /// and reap it. The handle pins the exact process; nothing else is signalled.
+    #[allow(dead_code, reason = "Only the host-kill judge crashes its host.")]
+    pub fn kill(&self) -> Result {
+        let mut child = self
+            .child
+            .lock()
+            .map_err(|_| "fixture child lock poisoned")?;
+        // A host that already ended was not crashed by this kill.
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("the host exited before the kill ({status})").into());
+        }
+        child.kill()?;
+        let status = child.wait()?;
+        // The status a forced kill leaves: SIGKILL, or TerminateProcess's code 1.
+        #[cfg(unix)]
+        let forced = std::os::unix::process::ExitStatusExt::signal(&status) == Some(9);
+        #[cfg(windows)]
+        let forced = status.code() == Some(1);
+        if !forced {
+            return Err(format!("the host ended with {status}, not by the kill").into());
+        }
+        Ok(())
+    }
+
     pub fn ready(&self) -> &serde_json::Value {
         &self.ready
     }
