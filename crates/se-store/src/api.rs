@@ -280,7 +280,6 @@ pub trait WriterClient: Clone + Send + Sync {
 }
 /// Await-only host completion. DirectStore::append returns CommitReceipt synchronously.
 pub trait CommitWait: Future<Output = StoreResult<CommitReceipt>> + Send {}
-/// One finite read transaction. No method mutates a marker/cursor or repairs data.
 /// What one session that captured a native file records about lineage: the
 /// conversation its preparation planned and the one its source bound.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -291,6 +290,7 @@ pub struct BoundSource {
     pub planned: String,
     pub bound: String,
 }
+/// One finite read transaction. No method mutates a marker/cursor or repairs data.
 pub trait Snapshot {
     type LegacyRegistry<'a>: se_types::LegacyIdRegistry
     where
