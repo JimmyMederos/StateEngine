@@ -58,6 +58,23 @@ pub(crate) fn prepare(directory: &str, windows: bool, apple: bool) -> String {
     } else {
         let stat = if apple { "stat -f" } else { "stat -c" };
         let mode = if apple { "%Lp" } else { "%a" };
+        // macOS allow entries can override the mode bits. The home
+        // directory may grant read access, but the cache must be private.
+        let (clear_acl, acl_check) = if apple {
+            (
+                r#"/bin/chmod -N "$p" || { printf "image-cache-refused:harden-failed:%s\n" "$p"; exit 1; }
+"#,
+                r#"
+acl=$(LC_ALL=C /bin/ls -lden "$p") || { printf "image-cache-refused:stat-failed:%s\n" "$p"; exit 1; }
+printf '%s\n' "$acl" | /usr/bin/awk -v path="$p" '
+/^[[:space:]]*[0-9]+:/ && $(NF - 1) == "allow" {
+    if (path != "." || $NF ~ /(^|,)(write|append|delete|add_file|add_subdirectory|delete_child|writeattr|writeextattr|writesecurity|chown)(,|$)/)
+        exit 1
+}' || { printf "image-cache-refused:allow-acl:%s\n" "$p"; exit 1; }"#,
+            )
+        } else {
+            ("", "")
+        };
         // Creation takes an explicit mode, never the ambient umask: a
         // group-writable umask (002) would otherwise produce a directory
         // this same check then refuses, and the refusal names nothing. A
@@ -67,27 +84,48 @@ pub(crate) fn prepare(directory: &str, windows: bool, apple: bool) -> String {
         format!(
             r#"uid=$(id -u) && for p in . .stateengine-runtime {directory}; do
 if ! test -d "$p"; then
-mkdir -m 700 "$p" || test -d "$p" || {{ printf "image-cache-refused:create-failed:%s\n" "$p"; exit 1; }}
-cm=$({stat} {mode} "$p") || {{ printf "image-cache-refused:mode-confirm:%s\n" "$p"; exit 1; }}
+if mkdir -m 700 "$p"; then
+{clear_acl}cm=$({stat} {mode} "$p") || {{ printf "image-cache-refused:mode-confirm:%s\n" "$p"; exit 1; }}
 if test "$cm" != 700; then chmod 700 "$p" || {{ printf "image-cache-refused:mode-confirm:%s\n" "$p"; exit 1; }}; fi
+elif ! test -d "$p"; then printf "image-cache-refused:create-failed:%s\n" "$p"; exit 1
+fi
 fi
 if test -L "$p"; then printf "image-cache-refused:symlink:%s\n" "$p"; exit 1; fi
 owner=$({stat} %u "$p") && mode=$({stat} {mode} "$p") || {{ printf "image-cache-refused:stat-failed:%s\n" "$p"; exit 1; }}
 test "$owner" = "$uid" || {{ printf "image-cache-refused:foreign-owner:%s:%s\n" "$p" "$owner"; exit 1; }}
 test "$((0$mode & 022))" -eq 0 || {{ printf "image-cache-refused:group-or-other-writable:%s:%s\n" "$p" "$mode"; exit 1; }}
+test "$p" = . || test "$((0$mode & 077))" -eq 0 || {{ printf "image-cache-refused:group-or-other-accessible:%s:%s\n" "$p" "$mode"; exit 1; }}{acl_check}
 done"#
         )
     }
+}
+
+fn unix_owned_file(path: &str, stat: &str) -> String {
+    format!(
+        r#"test ! -L {path} && test -f {path} && owner=$({stat} %u {path}) && uid=$(id -u) && test "$owner" = "$uid""#
+    )
+}
+
+/// Harden this invocation's upload nonce in the prepared private directory.
+/// It stays non-executable until the digest has been verified.
+pub(crate) fn harden_unix_upload(upload: &str, apple: bool) -> String {
+    let stat = if apple { "stat -f" } else { "stat -c" };
+    let owned = unix_owned_file(upload, stat);
+    format!("{owned} && chmod 600 {upload}")
 }
 
 /// The identity checks a staged or published image must hold before it is
 /// executed: a regular account-owned file without foreign write access. The
 /// digest is a separate, heavier proof; see `verify`.
 fn unix_identity(path: &str, apple: bool) -> String {
-    let stat = if apple { "stat -f" } else { "stat -c" };
-    let mode = if apple { "%Lp" } else { "%a" };
+    let (stat, mode) = if apple {
+        ("stat -f", "%Lp")
+    } else {
+        ("stat -c", "%a")
+    };
+    let owned = unix_owned_file(path, stat);
     format!(
-        r#"test ! -L {path} && test -f {path} && owner=$({stat} %u {path}) && mode=$({stat} {mode} {path}) && uid=$(id -u) && test "$owner" = "$uid" || exit 1
+        r#"{owned} && mode=$({stat} {mode} {path}) || exit 1
 if test "$((0$mode & 022))" -ne 0; then printf "unsafe-mode:%s\n" "$mode"; exit 1; fi"#
     )
 }

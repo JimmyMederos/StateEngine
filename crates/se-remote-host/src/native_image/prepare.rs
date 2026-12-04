@@ -259,7 +259,7 @@ fn unsafe_cache() -> se_types::SeError {
 /// A refused prepare names the failing check and the destination path on a
 /// fixed marker line; anything else stays the general unsafe-cache refusal.
 /// foreign-owner carries a trailing owner field on both platforms (uid on
-/// Unix, SID on Windows); group-or-other-writable carries a trailing mode.
+/// Unix, SID on Windows); group-or-other permission refusals carry a mode.
 /// Paths are positional and may contain colons (Windows drive letters), so
 /// only the single trailing extra splits off.
 pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
@@ -273,8 +273,11 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
     let fields: Vec<&str> = text.split(':').collect();
     let reason = fields.first().copied()?;
     // The path is positional but colon-bearing (Windows drive letters);
-    // only the two numeric extras trail it, so split-join loss is impossible.
-    let (path_fields, extra) = if matches!(reason, "foreign-owner" | "group-or-other-writable") {
+    // only reasons with an extra field split off the last component.
+    let (path_fields, extra) = if matches!(
+        reason,
+        "foreign-owner" | "group-or-other-writable" | "group-or-other-accessible"
+    ) {
         if fields.len() < 3 {
             return None;
         }
@@ -313,7 +316,23 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
         ),
         ("group-or-other-writable", Some(mode)) => (
             format!("the runtime path {path} has mode {mode}, which permits group or other writes"),
-            format!("run `chmod go-w {path}` on the destination and on any group-writable ancestor, then retry with the original machine name"),
+            if path == "." {
+                "remove group and other write permissions from the destination home directory, then retry with the original machine name".to_owned()
+            } else {
+                format!("run `chmod 700 {path}` on the destination, then retry with the original machine name")
+            },
+        ),
+        ("group-or-other-accessible", Some(mode)) => (
+            format!("the runtime path {path} has mode {mode}, which permits group or other access"),
+            format!("run `chmod 700 {path}` on the destination, then retry with the original machine name"),
+        ),
+        ("allow-acl", _) if path == "." => (
+            "the destination home directory has an access control entry that grants write access".to_owned(),
+            "review the destination home directory's access control list and remove its write-granting entries, then retry with the original machine name".to_owned(),
+        ),
+        ("allow-acl", _) => (
+            format!("the runtime path {path} has an access control entry that grants permissions"),
+            format!("review the access control list for {path} on the destination, remove its allow entries, then retry with the original machine name"),
         ),
         ("unsafe-path", _) => (
             format!("the runtime path {path} is not a plain directory"),
@@ -361,7 +380,7 @@ mod tests {
         assert!(detail.reason.contains("/home/u/.stateengine-runtime"));
         assert!(detail.reason.contains("775"));
         assert!(detail.reason.contains("group or other writes"));
-        assert!(detail.next_step.contains("chmod go-w"));
+        assert!(detail.next_step.contains("chmod 700"));
     }
 
     #[test]
