@@ -13,7 +13,7 @@ impl SqliteSnapshot {
     ) -> StoreResult<Page<StoredEvent>> {
         let deadline = query::deadline(&budget)?;
         let project = self.project_bytes()?;
-        let agent_key = self.agent_bytes(&agent)?;
+        let agent_key = self.capture_agent_bytes(&agent)?;
         let binding = format!(
             "history:conversation:{}:{provider:?}:{native_ref}",
             agent.as_str()

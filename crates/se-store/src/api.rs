@@ -531,6 +531,12 @@ pub trait Snapshot {
         &mut self,
         target: AgentId,
     ) -> StoreResult<Read<ControlledAgentStatus>>;
+    /// Refuse unless the caller may reopen `target`'s saved conversation: the
+    /// Owner, the agent itself, or the active project captain for a saved,
+    /// unretired agent. A create grant never does. For the captain, this
+    /// snapshot then reads that agent's capture facts and captured turns, and
+    /// nothing else of its private history, to verify the resume source.
+    fn admit_resume(&mut self, target: AgentId) -> StoreResult<()>;
     /// One exact saved session under the same target-control authority. This
     /// returns launch metadata only, never conversation contents.
     fn control_session(

@@ -20,6 +20,16 @@ mod capture;
 )]
 mod control_fixture;
 use control_fixture::*;
+
+/// A launch preparation records the fresh provider reference a real launch
+/// does; any other reference reopens a saved conversation.
+fn launched(f: &Fixture, id: &SessionId, agent: &AgentId) -> EventBody<InputText> {
+    let mut body = capture::prepared(f, id, agent);
+    if let EventBody::SessionPrepared { native_ref, .. } = &mut body {
+        *native_ref = fresh_reference(Provider::Claude, id);
+    }
+    body
+}
 /// Protects: a creator controls only its direct child under a current grant; bounded metadata never widens ordinary private readers.
 #[test]
 fn creator_control_checks_grant_and_direct_child_in_one_snapshot() -> Check {
@@ -39,7 +49,7 @@ fn creator_control_checks_grant_and_direct_child_in_one_snapshot() -> Check {
             "fixture-wave2_control_independent-57-{}",
             serial()
         ))?),
-        vec![capture::prepared(&f, &session, &child)],
+        vec![launched(&f, &session, &child)],
     )?)?)??;
     capture_sources_stay_scoped(&f, &client, &admission, &session)?;
     let process = start_child_process(&f, &client, &admission, &child, &session, &session_receipt)?;
@@ -147,7 +157,7 @@ fn capture_sources_stay_scoped(
     wait(client.submit(f.batch(
         f.owner_project(),
         Some(request(&format!("foreign-capture-session-{}", serial()))?),
-        vec![capture::prepared(f, &foreign_session, &f.b)],
+        vec![launched(f, &foreign_session, &f.b)],
     )?)?)??;
     assert_eq!(
         wait(client.submit(f.batch(
@@ -329,7 +339,7 @@ fn non_children_are_refused(
                     "judge-nested-wave2_control_independent-152-{}",
                     serial()
                 ))?),
-                vec![capture::prepared(f, &attempted, &forbidden)]
+                vec![launched(f, &attempted, &forbidden)]
             )?)?)?
             .err()
             .ok_or("non-child session write admitted")?
@@ -379,7 +389,7 @@ fn ungranted_creator_is_refused(
                 "judge-nested-wave2_control_independent-187-{}",
                 serial()
             ))?),
-            vec![capture::prepared(f, &ungranted_session, other)]
+            vec![launched(f, &ungranted_session, other)]
         )?)?)?
         .err()
         .ok_or("creator without a grant prepared its child")?
@@ -512,7 +522,7 @@ fn revoked_creator_cannot_write(
                 "judge-nested-wave2_control_independent-244-{}",
                 serial()
             ))?),
-            vec![capture::prepared(f, &new_session, &child)]
+            vec![launched(f, &new_session, &child)]
         )?)?)?
         .err()
         .ok_or("revoked creator session write admitted")?
@@ -579,10 +589,7 @@ fn control_inventory_is_complete_or_refuses() -> Check {
     for _ in 0..17 {
         sessions.push(capture::session()?);
     }
-    let bodies = sessions
-        .iter()
-        .map(|id| capture::prepared(&f, id, &child))
-        .collect();
+    let bodies = sessions.iter().map(|id| launched(&f, id, &child)).collect();
     wait(client.submit(f.batch(
         f.owner_project(),
         Some(request(&format!(
@@ -664,7 +671,7 @@ fn resume_selector_skips_revoked_preparation_that_never_activated() -> Check {
             "fixture-wave2_control_independent-594-{}",
             serial()
         ))?),
-        vec![capture::prepared(&f, &first, &child)],
+        vec![launched(&f, &first, &child)],
     )?)?)??;
     wait(client.submit(f.batch(
         admission.clone(),
@@ -695,7 +702,7 @@ fn resume_selector_skips_revoked_preparation_that_never_activated() -> Check {
             "fixture-wave2_control_independent-626-{}",
             serial()
         ))?),
-        vec![capture::prepared(&f, &second, &child)],
+        vec![launched(&f, &second, &child)],
     )?)?)??;
     wait(client.submit(f.batch(
         admission.clone(),

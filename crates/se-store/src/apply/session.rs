@@ -66,6 +66,7 @@ fn apply_prepared(
     keys: (&[u8], &[u8], i64),
     want: Expected,
     authority: &ApplyAuthority<'_>,
+    agent_control: Control,
     fields: (
         se_types::AgentId,
         Provider,
@@ -99,7 +100,7 @@ fn apply_prepared(
         Actor::Guest => false,
         Actor::Agent(actor) if *actor == agent => true,
         Actor::Agent(creator) => {
-            crate::creator::require(c, p, scope, creator, &a, true)?;
+            crate::creator::require(c, p, scope, creator, &a, agent_control)?;
             true
         }
         Actor::Human(human) => key(c, "human", human.as_str(), &[0], false)? == owner,
@@ -315,6 +316,7 @@ pub(super) fn apply(
     let mut extras = TransitionExtras::default();
     let (data, state) = match body {
         SessionPrepared {
+            session,
             agent,
             provider: backend,
             surface,
@@ -329,6 +331,13 @@ pub(super) fn apply(
                 (&p, &scope, seq),
                 want,
                 authority,
+                // Any reference but the fresh one reopens a saved provider
+                // conversation: a resume, which a create grant never
+                // authorizes; the captain is rechecked in this write.
+                match native_ref == crate::fresh_reference(backend, &session) {
+                    true => Control::Lifecycle,
+                    false => Control::Resume,
+                },
                 (agent, backend, surface, native_ref, capture, generation),
             )?,
             "prepared",

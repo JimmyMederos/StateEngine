@@ -1,5 +1,5 @@
 //! Name uniqueness, terminal retirement, and retired-target guards inside the writer transaction.
-use super::{invalid_transition, reference_missing};
+use super::{Control, invalid_transition, reference_missing};
 use crate::{connection, error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -298,7 +298,7 @@ pub(super) fn retire(
             }
         }
         Actor::Agent(creator) => {
-            crate::creator::require(c, project, scope, creator, &target, false)?;
+            crate::creator::require(c, project, scope, creator, &target, Control::Retire)?;
         }
         _ => {
             return Err(fail(

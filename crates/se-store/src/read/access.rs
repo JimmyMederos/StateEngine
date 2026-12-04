@@ -94,6 +94,9 @@ impl SqliteSnapshot {
                 if let Some(about) = self.agent_fact(&e.body, a)? {
                     return Ok(about);
                 }
+                if self.resume_fact(&e.body)? {
+                    return Ok(true);
+                }
                 match &e.body {
                     EventBody::ProjectCaptainChanged { .. } => true,
                     EventBody::AssignmentOpened { assignment, .. }

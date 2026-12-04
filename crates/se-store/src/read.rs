@@ -37,6 +37,7 @@ mod search;
 mod selector;
 mod snapshot;
 mod transcript;
+use crate::creator::Control;
 use crate::{codec, connection, error::*, identity::*, open::SqliteReader, *};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::{
@@ -59,6 +60,9 @@ impl SqliteReader {
 pub struct SqliteSnapshot {
     pub(crate) db: Connection,
     remote_launch_grant: Option<se_types::RemoteGrantId>,
+    /// The one saved agent whose capture facts this snapshot may read to
+    /// verify a captain's resume, set only after that authority is checked.
+    resume_target: Option<se_types::AgentId>,
     assignment_captain: std::cell::OnceCell<Option<Actor>>,
     assignment_floor_exists: std::cell::OnceCell<bool>,
     recycle: Option<crate::read_phase_pool::Recycle>,
@@ -88,6 +92,7 @@ impl SqliteSnapshot {
         Ok(Self {
             db: phase.db,
             remote_launch_grant: None,
+            resume_target: None,
             assignment_captain: std::cell::OnceCell::new(),
             assignment_floor_exists: std::cell::OnceCell::new(),
             recycle: phase.recycle,

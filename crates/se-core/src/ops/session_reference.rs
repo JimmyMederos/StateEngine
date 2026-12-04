@@ -1,11 +1,9 @@
 //! Providers that allocate a conversation after C1 publish its actual reference
 //! through the committed source binding. A preparation is never a vendor ID.
 use crate::{scope, store_error::store_error};
+pub use se_store::{ACP_PENDING, CODEX_PENDING, SECODE_PENDING};
 use se_store::{EventBody, ProjectionRecord, Snapshot};
 use se_types::{ProviderSessionId, Read, Result};
-pub const CODEX_PENDING: &str = "se-codex-pending:";
-pub const SECODE_PENDING: &str = "se-secode-pending:";
-pub const ACP_PENDING: &str = "se-acp-pending:";
 
 pub fn read<R: Snapshot>(
     read: &mut R,

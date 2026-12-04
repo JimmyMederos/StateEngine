@@ -54,16 +54,55 @@ impl SqliteSnapshot {
         session: &SessionId,
         agent: &AgentId,
     ) -> StoreResult<bool> {
-        let p = self.project_bytes()?;
-        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-        let id = key(&self.db, "session", session.as_str(), &scope, false)?;
-        let a = self.agent_bytes(agent)?;
-        self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=? AND session_id=? AND agent_id=?)",rusqlite::params![p,id,a],|r|r.get(0)).map_err(|error| self.read_sql(error))
+        self.capture_agent_bytes(agent)?;
+        self.session_of(session, agent)
     }
     pub(super) fn source_visible(&self, source: &RecordId, agent: &AgentId) -> StoreResult<bool> {
-        let p = self.project_bytes()?;
-        let a = self.agent_bytes(agent)?;
-        self.db.query_row("SELECT EXISTS(SELECT 1 FROM capture_sources c JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id WHERE c.project_id=? AND c.source_id=? AND s.agent_id=?)",rusqlite::params![p,source.as_bytes().as_slice(),a],|r|r.get(0)).map_err(|error| self.read_sql(error))
+        self.capture_agent_bytes(agent)?;
+        self.source_of(source, agent)
+    }
+    /// The key of `agent` for a capture read: a self-only reader itself, or
+    /// the one agent this snapshot was admitted to resume. Any other refuses.
+    pub(super) fn capture_agent_bytes(&self, agent: &AgentId) -> StoreResult<Vec<u8>> {
+        if self.resume_target.as_ref() == Some(agent) {
+            let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+            return key(&self.db, "agent", agent.as_str(), &scope, false);
+        }
+        self.agent_bytes(agent)
+    }
+    /// Refuse, before any capture lookup, a session this reader may not see:
+    /// the Owner and shared-project readers see every session, a self-only
+    /// reader its own and the agent it was admitted to resume, and no other
+    /// reader any. Only ownership is read here; the session projection keeps
+    /// ordinary visibility.
+    pub(super) fn require_capture_session(&self, session: &SessionId) -> StoreResult<()> {
+        let admitted = match &self.scope.visibility {
+            Visibility::Owner | Visibility::SharedProject(_) => true,
+            Visibility::SelfOnly(agent) => {
+                self.session_of(session, agent)?
+                    || self
+                        .resume_target
+                        .as_ref()
+                        .map(|target| self.session_of(session, target))
+                        .transpose()?
+                        .unwrap_or(false)
+            }
+            Visibility::Guest | Visibility::None => false,
+        };
+        if !admitted {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "session belongs to another principal or is absent",
+            ));
+        }
+        Ok(())
+    }
+    /// The source belongs to the agent this snapshot was admitted to resume.
+    fn resume_admits_source(&self, source: &RecordId) -> StoreResult<bool> {
+        match &self.resume_target {
+            Some(target) => self.source_of(source, target),
+            None => Ok(false),
+        }
     }
     pub(super) fn read_session(&self, id: SessionId) -> StoreResult<Read<ProjectionRecord>> {
         let p = self.project_bytes()?;
@@ -92,6 +131,7 @@ impl SqliteSnapshot {
         };
         if let Visibility::SelfOnly(agent) = &self.scope.visibility
             && !self.source_visible(&id, agent)?
+            && !self.resume_admits_source(&id)?
         {
             return Err(fail(
                 StoreErrorCode::ScopeMismatch,

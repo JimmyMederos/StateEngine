@@ -44,6 +44,7 @@ impl ReadPhase {
         Ok(SqliteSnapshot {
             db: self.db,
             remote_launch_grant: Some(grant),
+            resume_target: None,
             assignment_captain: std::cell::OnceCell::new(),
             assignment_floor_exists: std::cell::OnceCell::new(),
             recycle: self.recycle,

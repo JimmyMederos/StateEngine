@@ -243,7 +243,7 @@ fn bound_session(
             // agent's admission (creator or active captain). Recheck control
             // in this write; this never authorizes turns, progress, or
             // source replacement.
-            crate::creator::require(c, p, scope, actor, &head.agent, true)?;
+            crate::creator::require(c, p, scope, actor, &head.agent, Control::Lifecycle)?;
         } else {
             return Err(scope_mismatch(
                 "capture actor differs from the bound session agent",

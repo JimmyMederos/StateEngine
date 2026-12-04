@@ -161,6 +161,9 @@ impl LaunchCoordinator {
             let (page, selected) = self
                 .store
                 .read(admission.clone(), deadline, move |cx| {
+                    // Each page is its own snapshot: a captain's resume is
+                    // rechecked and admitted to this agent's capture only.
+                    cx.read.admit_resume(agent.clone()).map_err(store_error)?;
                     if cursor.is_none() {
                         verify_prior_capture(cx.read, previous_source, &wanted, &saved_session)?;
                     }

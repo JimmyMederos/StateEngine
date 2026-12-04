@@ -655,7 +655,7 @@ impl Snapshot for SqliteSnapshot {
         vendor: &str,
     ) -> StoreResult<Read<StoredEvent>> {
         self.require_local_port()?;
-        self.read_session(session.clone())?;
+        self.require_capture_session(&session)?;
         match codec::capture::native::find(
             &self.db,
             &self.scope.admission.scope,
@@ -727,6 +727,9 @@ impl Snapshot for SqliteSnapshot {
         Ok(self
             .control_target(target)?
             .map(ControlledAgentStatus::from))
+    }
+    fn admit_resume(&mut self, target: AgentId) -> StoreResult<()> {
+        self.admit_resume_target(target)
     }
     fn control_session(
         &mut self,

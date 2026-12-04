@@ -38,7 +38,7 @@ impl LaunchCoordinator {
                         _ => c.with_detach(plan.input.detach),
                     });
                 detail.next_step = match command {
-                    Some(command) => format!("The saved capture source is private to its principal. Omit resume to launch a fresh conversation, or ask the project Owner to use se launch from their own terminal. {}: {}", AgentCommand::instruction("Run"), command.command),
+                    Some(command) => format!("Only the project Owner, the agent itself or the active project captain may read this saved capture source. Omit resume to launch a fresh conversation, or ask the project Owner to use se launch from their own terminal. {}: {}", AgentCommand::instruction("Run"), command.command),
                     None => AgentCommand::HOME_UNAVAILABLE.into(),
                 };
                 failure.body = se_types::ErrorBody::new(se_types::Detail::CapabilityInvalid(detail));

@@ -338,6 +338,10 @@ pub fn resume_source<S: Snapshot>(
     let Read::Present { value: latest } = &plan.control.resume_session else {
         return Ok(None);
     };
+    // A captain's resume reads only this agent's capture facts, after its
+    // authority is checked again in this snapshot.
+    read.admit_resume(plan.agent.id.clone())
+        .map_err(|e| store_error(&e))?;
     let first = latest.original.as_deref().unwrap_or(&latest.current);
     if first.header.door == se_store::Door::Import {
         return Ok(None);

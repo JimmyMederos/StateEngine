@@ -150,6 +150,51 @@ impl SqliteSnapshot {
             &|seq| self.control_event(seq, &target),
         )
     }
+    /// Refuse unless this caller may reopen `target`'s saved conversation:
+    /// the Owner, the agent itself, or the active project captain for a
+    /// saved, unretired agent. A create grant never does. Only the captain's
+    /// case widens this snapshot, to that one agent's capture facts; the
+    /// Owner, the agent itself and the remote launch port already see what
+    /// they may.
+    pub(super) fn admit_resume_target(&mut self, target: AgentId) -> StoreResult<()> {
+        let actor = match &self.scope.visibility {
+            Visibility::SelfOnly(actor) | Visibility::SharedProject(actor) => actor,
+            Visibility::Owner => return Ok(()),
+            // The closed remote launch port reads under its own grant.
+            Visibility::None if self.remote_launch_grant.is_some() => return Ok(()),
+            Visibility::None | Visibility::Guest => {
+                return Err(fail(
+                    StoreErrorCode::ScopeMismatch,
+                    "no local resume authority",
+                ));
+            }
+        };
+        if *actor == target {
+            return Ok(());
+        }
+        let p = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let a = key(&self.db, "agent", target.as_str(), &scope, false)?;
+        crate::creator::require(&self.db, &p, &scope, actor, &a, Control::Resume)?;
+        self.resume_target = Some(target);
+        Ok(())
+    }
+    /// A capture fact or captured turn of the agent this snapshot was admitted
+    /// to resume; never its mail, notes or other private history.
+    pub(super) fn resume_fact(&self, body: &EventBody<StoredText>) -> StoreResult<bool> {
+        let Some(target) = &self.resume_target else {
+            return Ok(false);
+        };
+        Ok(match body {
+            EventBody::CaptureSource { session, .. }
+            | EventBody::CaptureFailed { session, .. }
+            | EventBody::CaptureVerified { session, .. }
+            | EventBody::CaptureSuppressed { session, .. } => self.session_of(session, target)?,
+            EventBody::CaptureProgress { source, .. } => self.source_of(source, target)?,
+            EventBody::SessionTurn { agent, .. } => agent == target,
+            _ => false,
+        })
+    }
     pub(super) fn read_control_target(
         &self,
         target: AgentId,
@@ -187,7 +232,7 @@ impl SqliteSnapshot {
             Visibility::Owner => {}
             Visibility::SelfOnly(actor) | Visibility::SharedProject(actor) if *actor == target => {}
             Visibility::SelfOnly(creator) | Visibility::SharedProject(creator) => {
-                crate::creator::require(&self.db, &p, &scope, creator, &a, true)?
+                crate::creator::require(&self.db, &p, &scope, creator, &a, Control::Lifecycle)?
             }
         }
         let profile = self.head_with(
@@ -369,6 +414,19 @@ impl SqliteSnapshot {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=? AND session_id=? AND agent_id=?)",
                 rusqlite::params![p, id, a],
+                |r| r.get(0),
+            )
+            .map_err(|error| self.read_sql(error))
+    }
+    /// Whether capture `source` belongs to a session of `target`.
+    pub(super) fn source_of(&self, source: &RecordId, target: &AgentId) -> StoreResult<bool> {
+        let p = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let a = key(&self.db, "agent", target.as_str(), &scope, false)?;
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM capture_sources c JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id WHERE c.project_id=? AND c.source_id=? AND s.agent_id=?)",
+                rusqlite::params![p, source.as_bytes().as_slice(), a],
                 |r| r.get(0),
             )
             .map_err(|error| self.read_sql(error))

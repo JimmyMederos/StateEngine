@@ -1,38 +1,57 @@
 //! Agent control over another project agent, read inside one transaction or
-//! snapshot: the active project captain (lifecycle only), or a creator's
-//! current can-create grant plus the immutable direct created_by relation.
+//! snapshot: the active project captain (lifecycle and resume of saved
+//! agents), or a creator's current can-create grant plus the immutable direct
+//! created_by relation (lifecycle only).
 use crate::{codec, error::*, identity::*, *};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::AgentId;
 
-/// Refuse unless `creator` is the active captain of `project` and `target`
-/// is a saved agent there (only when `captain_allowed`: launch, stop, wake and
-/// their control reads), or `creator` holds its current can-create grant and
-/// directly created `target` (a stored principal key in `project`). Temporary
-/// agents, imported agents with no recorded creator, grandchildren and other
-/// agents' helpers refuse; the grant is checked first so a revoked creator
-/// learns that cause. Owner settings, profiles and grants keep their own
-/// owner checks.
+/// What one agent asks to do to another agent in its project.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Control {
+    /// Launch fresh, stop, wake and their control reads: the active captain
+    /// for a saved agent, or the direct creator holding its grant.
+    Lifecycle,
+    /// Retire: the direct creator holding its grant only.
+    Retire,
+    /// Reopen a saved conversation, including reading its capture source:
+    /// the active captain for a saved, unretired agent only. A create grant
+    /// never authorizes it.
+    Resume,
+}
+
+/// Refuse unless `creator` may perform `control` on `target` (a stored
+/// principal key in `project`). The active captain controls saved agents
+/// (lifecycle and resume); a creator holding its current can-create grant
+/// controls the agents it directly created (lifecycle and retire). Temporary
+/// agents of other creators, imported agents with no recorded creator,
+/// grandchildren and other agents' helpers refuse; the grant is checked first
+/// so a revoked creator learns that cause. Owner settings, profiles and grants
+/// keep their own owner checks.
 pub(crate) fn require(
     c: &Connection,
     project: &[u8],
     scope: &[u8],
     creator: &AgentId,
     target: &[u8],
-    captain_allowed: bool,
+    control: Control,
 ) -> StoreResult<()> {
     let creator_key = key(c, "agent", creator.as_str(), scope, false)?;
-    let captain = captain_allowed
+    let captain = control != Control::Retire
         && crate::captain::current(c, project)? == Some(Actor::Agent(creator.clone()));
-    if captain {
-        if crate::captain::agent_flags(c, project, &creator_key)?
+    if captain
+        && crate::captain::agent_flags(c, project, &creator_key)?
             .is_some_and(|(retired, _)| retired)
-        {
-            return Err(refused(
-                "this agent is the recorded project captain but is retired",
-                "Ask the project Owner to choose an active captain with `se captain set`.".into(),
-            ));
-        }
+    {
+        return Err(refused(
+            "this agent is the recorded project captain but is retired",
+            "Ask the project Owner to choose an active captain with `se captain set`.".into(),
+        ));
+    }
+    if control == Control::Resume {
+        return resume(c, project, creator, target, captain);
+    }
+    if captain {
         // Temporary agents stay with their creator or the Owner: a captain
         // stop or cancel would otherwise end or retire another creator's work.
         match crate::captain::agent_flags(c, project, target)? {
@@ -46,7 +65,7 @@ pub(crate) fn require(
             Some((_, true)) => {}
         }
     }
-    let hint = match captain_allowed && !captain {
+    let hint = match control == Control::Lifecycle && !captain {
         true => format!(
             ", or ask the Owner to run `se captain set {creator}` so this agent controls every saved agent in this project"
         ),
@@ -75,6 +94,39 @@ pub(crate) fn require(
             "target is not this creator's direct helper",
             format!("Ask the project Owner or the target's actual creator to run this{hint}."),
         )),
+    }
+}
+
+/// Only the active captain reopens another agent's saved conversation, and
+/// only a saved, unretired agent's: a temporary agent's conversation stays
+/// with its creator and the Owner, and a create grant never reopens one.
+fn resume(
+    c: &Connection,
+    project: &[u8],
+    creator: &AgentId,
+    target: &[u8],
+    captain: bool,
+) -> StoreResult<()> {
+    if !captain {
+        return Err(refused(
+            "only the project Owner, the agent itself or the active project captain may resume its saved conversation; a create grant does not",
+            format!(
+                "Omit resume to launch a fresh conversation, ask the project Owner to resume it from their own terminal, or ask the Owner to run `se captain set {creator}`."
+            ),
+        ));
+    }
+    match crate::captain::agent_flags(c, project, target)? {
+        None => created_by(c, project, target).map(|_| ()),
+        Some((true, _)) => Err(refused(
+            "this agent is retired, so its saved conversation cannot be resumed",
+            "Ask the project Owner to create a new agent for this work.".into(),
+        )),
+        Some((_, true)) => Err(refused(
+            "the project captain resumes saved agents only; only the project Owner or the temporary agent itself resumes its conversation",
+            "Omit resume to launch a fresh conversation, or ask the project Owner to resume it."
+                .into(),
+        )),
+        Some((false, false)) => Ok(()),
     }
 }
 

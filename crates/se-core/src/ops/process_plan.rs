@@ -332,10 +332,14 @@ fn launch_seed<R: Snapshot>(
     };
     Ok((seed, replayed))
 }
+/// Reopening another agent's saved conversation needs the project Owner, that
+/// agent itself, or the active captain for a saved agent.
+const RESUME_AUTHORITY: &str = "only the project Owner, the agent itself or the active project captain may resume its saved conversation; a create grant does not";
 fn private_resume_refusal(
     input: &AgentLaunch,
     identity: &LaunchIdentity,
     provider: se_store::Provider,
+    reason: &str,
 ) -> SeError {
     let detach = input.detach
         || matches!(
@@ -350,7 +354,7 @@ fn private_resume_refusal(
     }
     SeError::new(Detail::CapabilityInvalid(CapabilityInvalid {
         subject: format!("saved conversation for {}", identity.name),
-        reason: "controlling another agent (as its creator or the project captain) does not authorize resuming its saved conversation".into(),
+        reason: reason.into(),
         next_step: format!(
             "Omit resume to launch a fresh conversation for this agent, or ask the project Owner to resume its saved conversation from their own terminal with the same StateEngine home: `{}`.",
             command.command
@@ -378,10 +382,22 @@ fn select_conversation<R: Snapshot>(
                     .into(),
         });
     }
-    // Creator or captain control authorizes launching another agent fresh,
-    // never resuming its saved conversation or reading its private capture.
+    // A create grant launches another agent fresh only. Reopening its saved
+    // conversation needs the active captain and a saved agent; the store
+    // rechecks that in the transaction that writes the preparation.
     if matches!(&cx.admission.actor, Actor::Agent(caller) if caller != &identity.agent) {
-        return Err(private_resume_refusal(input, identity, profile.provider));
+        match cx.read.admit_resume(identity.agent.clone()) {
+            Ok(()) => (),
+            Err(refused) if refused.code == se_store::StoreErrorCode::CreatorControlRefused => {
+                return Err(private_resume_refusal(
+                    input,
+                    identity,
+                    profile.provider,
+                    &refused.cause,
+                ));
+            }
+            Err(failure) => return Err(store_error(&failure)),
+        }
     }
     if let Some(ResumeSelection::Session(session)) = &input.resume {
         let selected = cx
@@ -400,7 +416,7 @@ fn select_conversation<R: Snapshot>(
         Ok(conversation) => Ok(conversation),
         Err(failure) if matches!(failure.body.detail(), Detail::CapabilityInvalid(_)) => Err(
             if matches!(cx.admission.actor, Actor::Agent(_)) {
-                private_resume_refusal(input, identity, profile.provider)
+                private_resume_refusal(input, identity, profile.provider, RESUME_AUTHORITY)
             } else {
                 failure
             },
