@@ -527,21 +527,18 @@ fn inventory_slots(
         Err(cause) => return Err(error("SE Code private service slots", cause)),
         Ok(_) => (),
     }
-    let _files = se_proc::NativeStateFiles::open(&root)
+    let files = se_proc::NativeStateFiles::open(&root)
         .map_err(|e| error("SE Code private service slots", e))?;
-    for (count, entry) in std::fs::read_dir(&root)
-        .map_err(|e| error("SE Code private service slots", e))?
-        .enumerate()
-    {
-        if count >= 4096 {
-            return Err(error(
-                "SE Code private service slots",
-                "slot inventory exceeds 4096 entries; completeness is unproved",
-            ));
-        }
-        let path = entry
-            .map_err(|e| error("SE Code private service slots", e))?
-            .path();
+    let slots = files
+        .list_names(&root)
+        .map_err(|e| error("SE Code private service slots", e))?;
+    if slots.len() > 4096 {
+        return Err(error(
+            "SE Code private service slots",
+            "slot inventory exceeds 4096 entries; completeness is unproved",
+        ));
+    }
+    for path in slots {
         if !journals.iter().any(|(_, journal, _)| {
             Journal::profile(home, &journal.project, &journal.agent).parent()
                 == Some(path.as_path())

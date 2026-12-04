@@ -45,12 +45,23 @@ fn settled_checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
     }
 }
 
+/// Whether this home has shared Codex server records that require recovery.
+pub fn codex_recovery_required(home: &Path) -> Result<bool> {
+    Ok(!codex_checkpoints(home)?.is_empty())
+}
+
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+use crate::process::codex_server::owner_checkpoints as codex_checkpoints;
+
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 fn checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
-    let mut checkpoints = crate::process::codex_server::owner_checkpoints(home)?;
+    let mut checkpoints = codex_checkpoints(home)?;
     // The same finite bound as the store inventory read before it.
     let deadline =
         crate::client::lease::Deadline::idle()?.stage(std::time::Duration::from_secs(5))?;
@@ -67,24 +78,41 @@ fn checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
     any(target_os = "linux", target_os = "macos", windows)
 )))]
 fn checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
-    for directory in ["codex-servers", "secode"] {
-        let path = home.join(directory);
-        // A link, dangling or not, is never followed or read as absent, and
-        // emptiness is read from the held, verified directory itself.
-        let empty = match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Ok(_) => se_proc::NativeStateFiles::open(&path)
-                .and_then(|files| files.list_names(&path))
-                .is_ok_and(|names| names.is_empty()),
-            Err(_) => false,
-        };
-        if !empty {
-            return Err(unreadable(&format!(
-                "auxiliary provider custody under {directory} cannot be read by this build"
-            )));
-        }
-    }
+    let checkpoints = codex_checkpoints(home)?;
+    require_empty(home, "secode")?;
+    Ok(checkpoints)
+}
+
+#[cfg(not(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+)))]
+fn codex_checkpoints(home: &Path) -> Result<Vec<se_proc::Checkpoint>> {
+    require_empty(home, "codex-servers")?;
     Ok(Vec::new())
+}
+
+#[cfg(not(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+)))]
+fn require_empty(home: &Path, directory: &str) -> Result<()> {
+    let path = home.join(directory);
+    // A link, dangling or not, is never followed or read as absent, and
+    // emptiness is read from the held, verified directory itself.
+    let empty = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(_) => se_proc::NativeStateFiles::open(&path)
+            .and_then(|files| files.list_names(&path))
+            .is_ok_and(|names| names.is_empty()),
+        Err(_) => false,
+    };
+    if !empty {
+        return Err(unreadable(&format!(
+            "auxiliary provider custody under {directory} cannot be read by this build"
+        )));
+    }
+    Ok(())
 }
 
 fn classify(

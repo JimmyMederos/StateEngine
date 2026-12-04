@@ -4,7 +4,7 @@
  "default_crate_lines": 40000,
  "default_directory_lines": 10000,
  "crates": {
-  "se-host": 63654,
+  "se-host": 63683,
   "se-adoption": 3471,
   "se-agent-observation": 1466,
   "se-proc": 3921,
