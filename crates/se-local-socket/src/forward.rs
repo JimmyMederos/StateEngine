@@ -12,7 +12,7 @@
 //! because that means the server is gone. The socket is AF_UNIX on Windows too.
 use std::{
     ffi::OsString,
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -158,22 +158,14 @@ fn pipe_socket(
     std::thread::Builder::new()
         .name("se-codex-forward-accept".into())
         .spawn(move || {
-            for client in listener.incoming() {
-                let Ok(client) = client else { continue };
+            for mut client in listener.incoming().flatten() {
                 let control = control.clone();
                 let ended = ended.clone();
                 let _ = std::thread::Builder::new()
                     .name("se-codex-forward-connection".into())
                     .spawn(move || {
-                        let server = match Upstream::connect(&control) {
-                            Ok(server) => {
-                                if let Err(mismatch) = verify_upstream_peer(&server, expected_peer)
-                                {
-                                    let _ = ended.send(mismatch);
-                                    return;
-                                }
-                                server
-                            }
+                        let mut server = match Upstream::connect(&control) {
+                            Ok(server) => server,
                             // Only an absent or refusing socket means the server is gone;
                             // any other failure ends this one connection.
                             Err(e)
@@ -189,14 +181,16 @@ fn pipe_socket(
                             }
                             Err(_) => return,
                         };
+                        if let Err(mismatch) = verify_upstream_peer(&server, expected_peer) {
+                            let _ = ended.send(mismatch);
+                            return;
+                        }
                         let (Ok(mut client_in), Ok(mut server_out)) =
                             (client.try_clone(), server.try_clone())
                         else {
                             return;
                         };
-                        // Host to server on its own thread; server to host here. The
-                        // flag is set before the shutdown that ends the copy below,
-                        // so a client that left first is never read as a lost server.
+                        // Mark client departure before shutting down the upstream read.
                         let client_left = Arc::new(AtomicBool::new(false));
                         let left = Arc::clone(&client_left);
                         let to_server = std::thread::spawn(move || {
@@ -204,16 +198,22 @@ fn pipe_socket(
                             left.store(true, Ordering::Release);
                             let _ = server_out.shutdown(Shutdown::Both);
                         });
-                        let (mut server_in, mut client_out) = (server, client);
-                        let copied = io::copy(&mut server_in, &mut client_out);
+                        // Only upstream EOF or a read error indicates server loss.
+                        let mut buffer = [0; 8 * 1024];
+                        let upstream_end = loop {
+                            match server.read(&mut buffer) {
+                                Ok(0) => break Some(io::Error::other("app-server closed")),
+                                Ok(n) if client.write_all(&buffer[..n]).is_err() => break None,
+                                Ok(_) => (),
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                                Err(e) => break Some(e),
+                            }
+                        };
                         let client_finished = client_left.load(Ordering::Acquire);
-                        let _ = client_out.shutdown(Shutdown::Both);
+                        let _ = client.shutdown(Shutdown::Both);
                         let _ = to_server.join();
-                        if !client_finished {
-                            // The server closed while its client was still there.
-                            let _ = ended.send(copied.err().unwrap_or_else(|| {
-                                io::Error::other("the login's app-server closed a connection")
-                            }));
+                        if !client_finished && let Some(reason) = upstream_end {
+                            let _ = ended.send(reason);
                         }
                     });
             }
