@@ -298,7 +298,7 @@ pub(super) fn retire(
             }
         }
         Actor::Agent(creator) => {
-            crate::creator::require(c, project, scope, creator, &target)?;
+            crate::creator::require(c, project, scope, creator, &target, false)?;
         }
         _ => {
             return Err(fail(

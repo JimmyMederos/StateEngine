@@ -8,6 +8,7 @@ pub mod atlas_resume;
 mod backup;
 mod backup_allowance;
 mod backup_context;
+mod captain;
 pub mod channel;
 mod checkpoint_task;
 mod codec;

@@ -99,7 +99,7 @@ fn apply_prepared(
         Actor::Guest => false,
         Actor::Agent(actor) if *actor == agent => true,
         Actor::Agent(creator) => {
-            crate::creator::require(c, p, scope, creator, &a)?;
+            crate::creator::require(c, p, scope, creator, &a, true)?;
             true
         }
         Actor::Human(human) => key(c, "human", human.as_str(), &[0], false)? == owner,

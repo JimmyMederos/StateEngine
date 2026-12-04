@@ -350,10 +350,9 @@ fn private_resume_refusal(
     }
     SeError::new(Detail::CapabilityInvalid(CapabilityInvalid {
         subject: format!("saved conversation for {}", identity.name),
-        reason: "a create grant does not authorize resuming another agent's saved conversation"
-            .into(),
+        reason: "controlling another agent (as its creator or the project captain) does not authorize resuming its saved conversation".into(),
         next_step: format!(
-            "Omit resume to launch a fresh conversation for this child, or ask the project Owner to resume its saved conversation from their own terminal with the same StateEngine home: `{}`.",
+            "Omit resume to launch a fresh conversation for this agent, or ask the project Owner to resume its saved conversation from their own terminal with the same StateEngine home: `{}`.",
             command.command
         ),
     }))
@@ -379,8 +378,8 @@ fn select_conversation<R: Snapshot>(
                     .into(),
         });
     }
-    // Creator control authorizes launching a direct child fresh, never
-    // resuming another principal's saved conversation or reading its capture.
+    // Creator or captain control authorizes launching another agent fresh,
+    // never resuming its saved conversation or reading its private capture.
     if matches!(&cx.admission.actor, Actor::Agent(caller) if caller != &identity.agent) {
         return Err(private_resume_refusal(input, identity, profile.provider));
     }

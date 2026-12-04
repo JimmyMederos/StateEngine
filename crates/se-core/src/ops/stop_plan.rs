@@ -231,7 +231,7 @@ pub fn control<R: Snapshot>(
             .control_target(agent.clone())
             .map_err(|e| store_error(&e))?,
         "stop target",
-        "Choose your own agent or a direct child you are currently allowed to control.",
+        "Choose your own agent, a direct child you are currently allowed to control, or, as the project captain, any saved agent in this project.",
     )?;
     let name = match &control.principal.current.body {
         EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {

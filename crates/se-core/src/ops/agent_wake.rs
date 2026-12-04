@@ -103,7 +103,7 @@ pub fn plan<R: Snapshot>(input: AgentWake, cx: &mut Cx<'_, R>) -> Result<WakePla
             .control_target(agent.clone())
             .map_err(|e| store_error(&e))?,
         "wake target",
-        "Choose your own agent or a direct child you are currently allowed to control.",
+        "Choose your own agent, a direct child you are currently allowed to control, or, as the project captain, any saved agent in this project.",
     )?;
     if control.retired {
         return Err(process_plan::retired_agent_refusal("agent.wake"));

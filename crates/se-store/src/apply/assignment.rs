@@ -4,21 +4,6 @@ use se_store_contract::assignment::{
     Assignment, AssignmentState, AssignmentTransition, transition,
 };
 
-fn captain(c: &Connection, p: &[u8]) -> StoreResult<Option<Actor>> {
-    let seq: Option<i64> = c
-        .query_row(
-            "SELECT last_seq FROM project_captain WHERE project_id=?",
-            [p],
-            |row| crate::sql_value::value(row, 0),
-        )
-        .optional()
-        .map_err(sql)?;
-    match seq {
-        None => Ok(None),
-        Some(seq) => codec::field(&codec::facts(c, seq)?, "captain"),
-    }
-}
-
 pub(super) fn require_closed(c: &Connection, project: &[u8]) -> StoreResult<()> {
     let open: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM assignments WHERE project_id=? AND state IN ('open','working','blocked'))",
@@ -36,7 +21,7 @@ pub(super) fn check_route(c: &Connection, h: &EventHeader, expected: &Actor) -> 
     let project = project_id(c, &h.scope, false)?;
     if !matches!(h.actor, Actor::Agent(_))
         || &h.actor == expected
-        || captain(c, &project)?.as_ref() != Some(expected)
+        || crate::captain::current(c, &project)?.as_ref() != Some(expected)
     {
         return Err(revision_conflict(
             "captain changed or sender is not crew; retry with the same request key",
@@ -166,7 +151,7 @@ pub(super) fn apply(
     let Scope::Project(project_id) = &h.scope else {
         return Err(invalid("assignment project scope"));
     };
-    let current_captain = captain(c, &p)?;
+    let current_captain = crate::captain::current(c, &p)?;
     let owner = project::is_owner(c, h, &p)?;
     require_current_captain(&body, current_captain.as_ref())?;
     let floor_event = match &body {

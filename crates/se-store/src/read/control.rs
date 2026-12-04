@@ -187,7 +187,7 @@ impl SqliteSnapshot {
             Visibility::Owner => {}
             Visibility::SelfOnly(actor) | Visibility::SharedProject(actor) if *actor == target => {}
             Visibility::SelfOnly(creator) | Visibility::SharedProject(creator) => {
-                crate::creator::require(&self.db, &p, &scope, creator, &a)?
+                crate::creator::require(&self.db, &p, &scope, creator, &a, true)?
             }
         }
         let profile = self.head_with(

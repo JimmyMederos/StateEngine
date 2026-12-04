@@ -239,10 +239,11 @@ fn bound_session(
         && (*actor != agent || h.session.as_ref() != Some(session))
     {
         if initial_source && *actor != agent {
-            // Launch C3 registers its first source under the creator's
-            // admission. Recheck direct-child control in this write; this
-            // never authorizes turns, progress, or source replacement.
-            crate::creator::require(c, p, scope, actor, &head.agent)?;
+            // Launch C3 registers its first source under the controlling
+            // agent's admission (creator or active captain). Recheck control
+            // in this write; this never authorizes turns, progress, or
+            // source replacement.
+            crate::creator::require(c, p, scope, actor, &head.agent, true)?;
         } else {
             return Err(scope_mismatch(
                 "capture actor differs from the bound session agent",
