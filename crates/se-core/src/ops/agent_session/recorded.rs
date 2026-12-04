@@ -37,7 +37,7 @@ pub(super) fn apply<R: Snapshot>(
             .map_err(|error| store_error(&error))?,
         None => match cx
             .read
-            .control_target(agent.clone())
+            .controlled_agent_status(agent.clone())
             .map_err(|error| store_error(&error))?
         {
             Read::Present { value } => value.latest_process,

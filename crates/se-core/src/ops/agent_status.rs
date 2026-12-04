@@ -137,7 +137,7 @@ pub fn show<R: Snapshot>(input: AgentShow, cx: &mut Cx<'_, R>) -> Result<AgentSt
     let principal = if matches!(&cx.admission.actor, Actor::Agent(_)) {
         match cx
             .read
-            .control_target(agent.clone())
+            .controlled_agent_status(agent.clone())
             .map_err(|error| store_error(&error))?
         {
             Read::Present { value } => {

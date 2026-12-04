@@ -54,7 +54,7 @@ fn resolve_session_process<S: Snapshot>(
             ..
         } => read.process(process.clone()).map_err(|e| store_error(&e))?,
         _ => match read
-            .control_target(row.id.clone())
+            .controlled_agent_status(row.id.clone())
             .map_err(|e| store_error(&e))?
         {
             Read::Present { value } => value.latest_process,

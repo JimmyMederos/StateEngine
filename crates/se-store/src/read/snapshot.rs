@@ -713,7 +713,15 @@ impl Snapshot for SqliteSnapshot {
         self.read_capture_outcome(source, kind)
     }
     fn control_target(&mut self, target: AgentId) -> StoreResult<Read<ControlTarget>> {
-        self.read_control_target(target)
+        self.read_control_target(target, true)
+    }
+    fn controlled_agent_status(
+        &mut self,
+        target: AgentId,
+    ) -> StoreResult<Read<ControlledAgentStatus>> {
+        Ok(self
+            .read_control_target(target, false)?
+            .map(ControlledAgentStatus::from))
     }
     fn control_session(
         &mut self,

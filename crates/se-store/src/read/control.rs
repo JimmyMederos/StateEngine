@@ -118,7 +118,7 @@ impl SqliteSnapshot {
     ) -> StoreResult<Read<ProjectionRecord>> {
         // Use the same native/remote grant and creator checks as ordinary
         // launch selection before reading any requested historical session.
-        match self.read_control_target(target.clone())? {
+        match self.read_control_target(target.clone(), true)? {
             Read::Present { .. } => (),
             Read::Absent { checked } => return Ok(Read::Absent { checked }),
             Read::Unknown { what } => return Ok(Read::Unknown { what }),
@@ -146,14 +146,22 @@ impl SqliteSnapshot {
             &|seq| self.control_event(seq, &target),
         )
     }
-    pub(super) fn read_control_target(&self, target: AgentId) -> StoreResult<Read<ControlTarget>> {
+    pub(super) fn read_control_target(
+        &self,
+        target: AgentId,
+        include_move_history: bool,
+    ) -> StoreResult<Read<ControlTarget>> {
         if self.remote_launch_grant.is_some() {
             self.require_remote_target(&target)?;
         }
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let a = key(&self.db, "agent", target.as_str(), &scope, false)?;
-        let moved_from = self.moved_from_roots(&p)?;
+        let moved_from = if include_move_history {
+            self.moved_from_roots(&p)?
+        } else {
+            Vec::new()
+        };
         let load = |seq| self.control_event(seq, &target);
         let principal = match self.head_with(
             "principals",

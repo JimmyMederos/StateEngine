@@ -4,6 +4,22 @@ use se_types::{
 };
 use std::{future::Future, io::Read as ByteReader, sync::Arc, time::Duration};
 
+/// Saved status facts for one agent under target-control authority.
+pub struct ControlledAgentStatus {
+    pub principal: ProjectionRecord,
+    pub profile: Read<ProjectionRecord>,
+    pub latest_process: Read<ProjectionRecord>,
+}
+impl From<ControlTarget> for ControlledAgentStatus {
+    fn from(target: ControlTarget) -> Self {
+        Self {
+            principal: target.principal,
+            profile: target.profile,
+            latest_process: target.latest_process,
+        }
+    }
+}
+
 /// Host filesystem custody supplies the held per-user runtime lease. An in-process
 /// caller is trusted; IPC callers cannot construct this object from request JSON.
 pub trait RuntimeLease: Send + Sync {
@@ -508,6 +524,15 @@ pub trait Snapshot {
     /// direct created_by, both read in this snapshot; other private reads are
     /// unchanged.
     fn control_target(&mut self, target: AgentId) -> StoreResult<Read<ControlTarget>>;
+    /// Agent status metadata under the same authority, without launch search roots.
+    fn controlled_agent_status(
+        &mut self,
+        target: AgentId,
+    ) -> StoreResult<Read<ControlledAgentStatus>> {
+        Ok(self
+            .control_target(target)?
+            .map(ControlledAgentStatus::from))
+    }
     /// One exact saved session under the same target-control authority. This
     /// returns launch metadata only, never conversation contents.
     fn control_session(
