@@ -121,9 +121,10 @@ impl LaunchCoordinator {
                 )
                 .await
                 .map_err(|_| {
-                    error(
+                    super::settling(
                         "process shutdown",
-                        "the original launch still owns its lifecycle lock",
+                        "the agent's launch is still settling and holds its lifecycle",
+                        "Wait a few seconds, then retry the same se down; the launch stays retained until then.",
                     )
                 })?;
                 if !work.released {

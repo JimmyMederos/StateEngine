@@ -497,6 +497,24 @@ impl LaunchCoordinator {
 fn error(subject: &str, cause: impl std::fmt::Debug) -> se_types::SeError {
     se_core::scope::unreadable(subject, &format!("{cause:?}"))
 }
+/// Work that is still settling when the caller's deadline ends. Nothing is
+/// unreadable: the same request can be retried once that work finishes.
+fn settling(subject: &str, reason: &str, next_step: &str) -> se_types::SeError {
+    se_types::ErrorBody::new(se_types::Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: subject.into(),
+            reason: reason.into(),
+            next_step: next_step.into(),
+        },
+    ))
+    .with_retry(se_types::Retry::After(std::time::Duration::from_secs(1)))
+    .into()
+}
+/// Whether a failure is a retryable state conflict, such as [`settling`].
+fn retryable_conflict(failure: &se_types::SeError) -> bool {
+    failure.body.code() == se_types::Code::StateConflict
+        && matches!(failure.body.retry(), se_types::Retry::After(_))
+}
 pub(crate) use se_secode_service::prepare_error;
 
 fn store_error(error: Box<se_store::StoreError>) -> se_types::SeError {

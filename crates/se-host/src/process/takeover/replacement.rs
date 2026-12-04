@@ -50,18 +50,11 @@ impl LaunchCoordinator {
                 Ok(report) => {
                     reports.insert(lifecycle, report);
                 }
-                Err(failure) => failures.push(format!("{lifecycle}: {failure}")),
+                Err(failure) => failures.push((lifecycle, failure)),
             }
         }
         if !failures.is_empty() {
-            return Err(error(
-                "takeover incomplete",
-                format!(
-                    "{} original lifecycles closed; unresolved: {}. No successor launched; retry this same --force request and key.",
-                    reports.len(),
-                    failures.join("; ")
-                ),
-            ));
+            return Err(incomplete_takeover(reports.len(), &failures));
         }
         let report = combine_reports(
             reports
@@ -120,5 +113,34 @@ impl LaunchCoordinator {
                 )
             })
             .await
+    }
+}
+
+/// Some original lifecycles stayed unresolved, so no successor launched. Only
+/// when every one is still settling is the whole takeover retryable; any
+/// unreadable failure keeps it unreadable.
+fn incomplete_takeover(closed: usize, failures: &[(se_types::LifecycleId, SeError)]) -> SeError {
+    let unresolved = failures
+        .iter()
+        .map(|(lifecycle, failure)| format!("{lifecycle}: {failure}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let reason = format!(
+        "{closed} original lifecycles closed; unresolved: {unresolved}. No successor launched"
+    );
+    if failures
+        .iter()
+        .all(|(_, failure)| crate::process::retryable_conflict(failure))
+    {
+        crate::process::settling(
+            "takeover incomplete",
+            &reason,
+            "Wait a few seconds, then retry this same --force request with its original request key.",
+        )
+    } else {
+        error(
+            "takeover incomplete",
+            format!("{reason}; retry this same --force request and key."),
+        )
     }
 }

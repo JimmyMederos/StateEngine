@@ -169,14 +169,13 @@ impl LaunchCoordinator {
                 sign_in,
                 (control.execute)(deadline.retained(), fence),
             );
+            // Built before spawning: an abort before the first poll still drops it.
+            let attempt = Attempt(Some(owned));
             let task = self.store.pool.handle().spawn(async move {
                 if let Some(previous) = previous
                     && let Err(failure) = previous.await
                 {
-                    owned.retryable.store(true, Ordering::Release);
-                    owned
-                        .ready
-                        .send_replace(Some(Err(error("retained request join", failure).body)));
+                    attempt.finish(Err(error("retained request join", failure).body), true);
                     return;
                 }
                 let result = job.await;
@@ -189,8 +188,7 @@ impl LaunchCoordinator {
                     Err(_) => true,
                     _ => false,
                 };
-                owned.retryable.store(retry, Ordering::Release);
-                owned.ready.send_replace(Some(result.map_err(|e| e.body)));
+                attempt.finish(result.map_err(|e| e.body), retry);
             });
             *control
                 .task
@@ -203,7 +201,43 @@ impl LaunchCoordinator {
             if let Some(result) = ready.borrow().clone() {
                 return result.map_err(|body| SeError { body, cause: None });
             }
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()),ready.changed()).await.map_err(|_|se_core::scope::unreadable("process request wait","the retained request continues under its original deadline; retry its original key"))?.map_err(|e|error("process request supervisor",e))?;
+            // Every attempt publishes before it ends, even on panic or abort.
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()), ready.changed())
+                .await
+                .map_err(|_| {
+                    super::settling(
+                        "process request wait",
+                        "the request is still running under its original deadline",
+                        "Wait a few seconds, then retry the same command with its original request key to read its result.",
+                    )
+                })?
+                .map_err(|e| error("process request supervisor", e))?;
+        }
+    }
+}
+/// One attempt's right to publish its result. An attempt that ends without
+/// finishing, by panic or abort, publishes a failed join on drop, so the same
+/// key can retry instead of waiting as if it were still running. A finished
+/// attempt has already given up this right, so it never writes into a later
+/// attempt for the same key.
+struct Attempt(Option<Arc<Control>>);
+impl Attempt {
+    fn finish(mut self, result: std::result::Result<AnyOutput, ErrorBody>, retry: bool) {
+        if let Some(control) = self.0.take() {
+            control.retryable.store(retry, Ordering::Release);
+            control.ready.send_replace(Some(result));
+        }
+    }
+}
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.retryable.store(true, Ordering::Release);
+            control.ready.send_replace(Some(Err(error(
+                "retained request join",
+                "the request task ended without publishing a result",
+            )
+            .body)));
         }
     }
 }

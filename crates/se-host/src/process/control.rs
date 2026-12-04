@@ -223,7 +223,7 @@ impl LaunchCoordinator {
             let mut work=if release {
                 job.control_state(deadline).await?
             } else {
-                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()),job.state.lock()).await.map_err(|_|se_core::scope::unreadable("stop preparation","the retained launch is still settling; retry the original stop key"))?
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline.at()),job.state.lock()).await.map_err(|_|lifecycle_busy(admitted_here.is_some()))?
             };
             row.target.session_id=Some(work.meta.session.clone());row.target.launch_id=Some(se_proc::session_launch_id(&work.meta.session).map_err(|e|error("stop launch identity",e))?);
             row.target.process = work.process_view.clone();
@@ -679,4 +679,20 @@ fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
             row.resume.conversation_id = None;
         }
     }
+}
+
+/// The stop's deadline ended while another holder kept the agent's lifecycle.
+/// A startup stop admitted here was recorded and signalled. Without one, an
+/// earlier attempt may still have recorded a stop, so only the missing exit
+/// proof is stated. Neither case is unreadable.
+fn lifecycle_busy(startup_stop_admitted: bool) -> SeError {
+    super::settling(
+        "stop preparation",
+        if startup_stop_admitted {
+            "the startup stop was recorded and the launch was told to cancel, but the agent's lifecycle is still held, so its exit is not proved yet"
+        } else {
+            "this stop could not take the agent's lifecycle before its deadline, because its launch is still settling or another control request holds it; the exit is not proved yet"
+        },
+        "Retry the same stop with its original request key to confirm the exit; `se agent show AGENT` shows the lifecycle's state.",
+    )
 }

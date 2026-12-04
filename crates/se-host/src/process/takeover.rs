@@ -326,9 +326,10 @@ impl LaunchCoordinator {
             )
             .await
             .map_err(|_| {
-                error(
+                super::settling(
                     "takeover startup",
-                    "the original launch is still joining; retry this --force request and key",
+                    "the original launch is still settling and holds its lifecycle; no replacement was performed yet",
+                    "Wait a few seconds, then retry this --force request with its original request key.",
                 )
             })?
         } else {
