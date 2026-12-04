@@ -45,11 +45,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             let server = self
                 .0
                 .run_blocking(deadline, move || {
-                    let cli = server.with_file_name(if cfg!(windows) {
-                        "secode.exe"
-                    } else {
-                        "secode"
-                    });
+                    let cli = se_harness::secode_process::Images::cli_for_server(&server)?;
                     let mut images = se_harness::secode_process::Images::open(&cli)?;
                     if images.server != server || images.server_sha256() != expected {
                         return Err(error(

@@ -13,7 +13,7 @@ pub async fn version(
     let value = std::str::from_utf8(&bytes)
         .map_err(|_| incompatible("the CLI version is not UTF-8"))?
         .trim();
-    if !value.starts_with("secode ")
+    if !(value.starts_with("secode ") || value.starts_with("grapt "))
         || value.len() > 4096
         || value
             .chars()

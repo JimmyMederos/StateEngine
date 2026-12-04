@@ -42,11 +42,24 @@ pub fn resolve_provider(
             Some(harness),
         );
     }
-    if provider == se_types::Provider::SeCode
-        && configuration.provider(provider).command.is_none()
-        && let Some(bundled) = crate::harness::secode_image::bundle::discover()?
+    if provider == se_types::Provider::SeCode && configuration.provider(provider).command.is_none()
     {
-        return Ok(bundled);
+        if let Some(bundled) = crate::harness::secode_image::bundle::discover()? {
+            return Ok(bundled);
+        }
+        // A unified install may expose only its `grapt` entry point on PATH.
+        // Absence of both keeps the first lookup's install remedy.
+        let missing = |found: &Result<PathBuf>| {
+            let detail = found.as_ref().err().map(|error| error.body.detail());
+            matches!(detail, Some(se_types::Detail::ProviderCliNotFound(_)))
+        };
+        let command = configuration.provider_command(provider);
+        let first = resolve_provider_command(command, provider, selected_file, None);
+        if !missing(&first) {
+            return first;
+        }
+        let unified = resolve_provider_command("grapt", provider, selected_file, None);
+        return if missing(&unified) { first } else { unified };
     }
     resolve_provider_command(
         configuration.provider_command(provider),

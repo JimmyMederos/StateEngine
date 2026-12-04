@@ -1,6 +1,6 @@
 //! Hold both native images across probing and launch.
 use super::bundle;
-use super::{incompatible, unreadable};
+use super::{incompatible, install, unreadable};
 use se_proc::native_ipc::ExecutableStamp;
 use se_types::Result;
 use sha2::{Digest, Sha256};
@@ -22,6 +22,11 @@ pub struct Images {
     server_bytes: u64,
     cli_stamp: Option<ExecutableStamp>,
     server_stamp: Option<ExecutableStamp>,
+    /// The engine version a versioned installation declares; it then requires
+    /// a matching release manifest on every open and reuse.
+    installed: Option<String>,
+    /// Unified compatibility copies qualified by digest, keyed by native stamp.
+    aliases: Vec<(PathBuf, ExecutableStamp, [u8; 32], u64)>,
 }
 impl Images {
     pub fn cli_invocation(&mut self) -> Result<se_proc::NativeExecutableInvocation> {
@@ -44,16 +49,15 @@ impl Images {
         se_types::Sha256::from_bytes(self.server_digest)
     }
     pub fn open(cli: &Path) -> Result<Self> {
-        let cli =
-            se_proc::canonicalize_path(cli).map_err(|e| unreadable("SE Code native image", e))?;
+        let install::Located {
+            cli,
+            version: installed,
+        } = install::locate(cli)?;
         let parent = cli
             .parent()
             .ok_or_else(|| incompatible("CLI image has no package directory"))?;
-        let server = parent.join(if cfg!(windows) {
-            "secode-server.exe"
-        } else {
-            "secode-server"
-        });
+        let manifest = bundle::read_for(parent, installed.as_deref())?;
+        let server = server_beside(&cli, manifest.as_ref())?;
         let (cli_pin, cli_digest, cli_bytes, cli_stamp) = pin(&cli)?;
         let (server_pin, server_digest, server_bytes, server_stamp) = pin(&server)?;
         let mut images = Self {
@@ -69,10 +73,25 @@ impl Images {
             server_bytes,
             cli_stamp,
             server_stamp,
+            installed,
+            aliases: Vec::new(),
         };
         images.validate()?;
-        bundle::verify(&images)?;
+        if let Some(manifest) = manifest {
+            bundle::check(&mut images, &manifest)?;
+        }
         Ok(images)
+    }
+    /// The CLI whose server selection names `server` again: a unified server
+    /// pairs with `grapt`; the separate server with `secode`, or with a `grapt`
+    /// that selected it because no `secode` sits beside it.
+    pub fn cli_for_server(server: &Path) -> Result<PathBuf> {
+        let named = |name: &str| server.file_name() == Some(bundle::native(name).as_ref());
+        let secode = server.with_file_name(bundle::native("secode"));
+        if named("grapt-server") || named("grapt") || !install::present(&secode)? {
+            return Ok(server.with_file_name(bundle::native("grapt")));
+        }
+        Ok(secode)
     }
     pub fn validate(&mut self) -> Result<()> {
         for (pin, expected, stamp) in [
@@ -106,10 +125,13 @@ impl Images {
         Ok(())
     }
     pub fn reusable(&mut self, cli: &Path) -> Result<bool> {
-        if self.cli_stamp.is_none()
-            || self.server_stamp.is_none()
-            || se_proc::canonicalize_path(cli).map_err(|e| unreadable("SE Code native image", e))?
-                != self.cli
+        if self.cli_stamp.is_none() || self.server_stamp.is_none() {
+            return Ok(false);
+        }
+        // An active-version switch selects other images; a broken pointer refuses.
+        let located = install::locate(cli)?;
+        if located.cli != self.cli
+            || located.version != self.installed
             || observe_stamp(&self.cli)? != self.cli_stamp
             || observe_stamp(&self.server)? != self.server_stamp
         {
@@ -119,6 +141,35 @@ impl Images {
         // The manifest can change independently of either retained image.
         bundle::verify(self)?;
         Ok(true)
+    }
+    pub(super) fn installed(&self) -> Option<&str> {
+        self.installed.as_deref()
+    }
+    /// Digest and size of one image in the CLI's directory. The held pins answer
+    /// for themselves; another copy is pinned again unless its stamp is unchanged.
+    pub(super) fn alias_identity(&mut self, path: &Path) -> Result<([u8; 32], u64)> {
+        if path == self.cli {
+            return Ok((self.cli_digest, self.cli_bytes));
+        }
+        if path == self.server {
+            return Ok((self.server_digest, self.server_bytes));
+        }
+        let stamp = observe_stamp(path)?;
+        if let Some(stamp) = &stamp
+            && let Some((.., digest, bytes)) = self
+                .aliases
+                .iter()
+                .find(|(known, held, ..)| known == path && held == stamp)
+        {
+            return Ok((*digest, *bytes));
+        }
+        // The pin refuses links, reparse points and extra hard links.
+        let (_pin, digest, bytes, pinned) = pin(path)?;
+        self.aliases.retain(|(known, ..)| known != path);
+        if let Some(pinned) = pinned.filter(|_| stamp.is_some()) {
+            self.aliases.push((path.to_owned(), pinned, digest, bytes));
+        }
+        Ok((digest, bytes))
     }
     pub(super) fn require_entry(&self, server: bool, value: &serde_json::Value) -> Result<()> {
         let (path, hash, bytes) = if server {
@@ -143,6 +194,26 @@ impl Images {
         }
         Ok(())
     }
+}
+/// The server beside `cli`. A `grapt` CLI or a unified bundle prefers the
+/// first present of its server names; otherwise the separate server image.
+fn server_beside(cli: &Path, manifest: Option<&serde_json::Value>) -> Result<PathBuf> {
+    let parent = cli
+        .parent()
+        .ok_or_else(|| incompatible("CLI image has no package directory"))?;
+    let grapt = cli.file_name() == Some(bundle::native("grapt").as_ref());
+    if !grapt && !manifest.is_some_and(bundle::unified) {
+        return Ok(parent.join(bundle::native("secode-server")));
+    }
+    for name in ["grapt-server", "secode-server", "grapt"] {
+        let path = parent.join(bundle::native(name));
+        if install::present(&path)? {
+            return Ok(path);
+        }
+    }
+    Err(incompatible(
+        "no SE Code server image sits beside the selected CLI",
+    ))
 }
 type PinnedImage = (
     se_proc::NativeExecutablePin,
