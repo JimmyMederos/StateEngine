@@ -48,60 +48,53 @@ impl SqliteSnapshot {
             )
         };
         let mut params = vec![
-            p.map(Value::Blob).unwrap_or(Value::Null),
+            p.clone().map(Value::Blob).unwrap_or(Value::Null),
             Value::Integer(win.after as i64),
             Value::Integer(win.upper as i64),
         ];
         if let Some(agent) = &query.agent {
-            self.append_history_agent_filter(agent, &win, &mut sql, &mut params)?;
+            if query.session.is_some() {
+                // The session bounds the candidates; test each one for agent
+                // membership instead of materializing the agent's lifetime.
+                self.append_agent_membership(agent, &win, &mut sql, &mut params)?;
+            } else {
+                self.append_history_agent_filter(agent, &win, &mut sql, &mut params)?;
+            }
         }
         if let Some(session) = &query.session {
             let k = key(&self.db, "session", session.as_str(), &win.scope, false)?;
             if exact_session.is_some() {
                 sql.push_str(" AND t.session_id=?");
-            } else if self.info.schema_version >= 18 {
+                params.push(Value::Blob(k));
+            } else if self.info.schema_version >= 18
+                && let Some(project) = &p
+            {
                 // An owner-published turn is attributed to the owner, with no
-                // session header, yet belongs to the session it names.
+                // session header, yet belongs to the session it names. Seek
+                // both indexed streams; an OR here would visit every project event.
+                let upper_op = win.upper_op;
+                sql.push_str(&format!(" AND e.seq IN (
+            SELECT seq FROM events INDEXED BY events_session_seq WHERE project_id=? AND session_id=? AND seq>? AND seq{upper_op}?
+            UNION SELECT event_seq FROM published_turns INDEXED BY published_turns_session_time WHERE project_id=? AND session_id=? AND event_seq>? AND event_seq{upper_op}?)"));
+                for _ in 0..2 {
+                    params.extend([
+                        Value::Blob(project.clone()),
+                        Value::Blob(k.clone()),
+                        Value::Integer(win.after as i64),
+                        Value::Integer(win.upper as i64),
+                    ]);
+                }
+            } else if self.info.schema_version >= 18 {
                 sql.push_str(" AND (e.session_id=? OR EXISTS(SELECT 1 FROM published_turns pt WHERE pt.event_seq=e.seq AND pt.session_id=?))");
                 params.push(Value::Blob(k.clone()));
+                params.push(Value::Blob(k));
             } else {
                 sql.push_str(" AND e.session_id=?");
+                params.push(Value::Blob(k));
             }
-            params.push(Value::Blob(k));
         }
         if let Visibility::SelfOnly(agent) = &self.scope.visibility {
-            let a = self.agent_bytes(agent)?;
-            let mail = if self.info.schema_version >= 3 {
-                "message_deliveries"
-            } else {
-                "messages"
-            };
-            let upper_op = win.upper_op;
-            let published = if self.info.schema_version >= 18 {
-                "\n                OR EXISTS(SELECT 1 FROM published_turns d WHERE d.event_seq=e.seq AND d.project_id=? AND d.agent_id=?)"
-            } else {
-                ""
-            };
-            sql.push_str(&format!(" AND (e.actor_id=?
-                OR EXISTS(SELECT 1 FROM {mail} d WHERE d.sent_seq=e.seq AND d.project_id=? AND d.recipient_id=? AND d.sent_seq>? AND d.sent_seq{upper_op}?)
-                OR EXISTS(SELECT 1 FROM turn_data d WHERE d.event_seq=e.seq AND d.project_id=? AND d.agent_id=? AND d.event_seq>? AND d.event_seq{upper_op}?)
-                OR EXISTS(SELECT 1 FROM process_data d WHERE d.event_seq=e.seq AND d.principal_id=?){published})"));
-            let project = self.project_bytes()?;
-            params.extend([
-                Value::Blob(a.clone()),
-                Value::Blob(project.clone()),
-                Value::Blob(a.clone()),
-                Value::Integer(win.after as i64),
-                Value::Integer(win.upper as i64),
-                Value::Blob(project),
-                Value::Blob(a.clone()),
-                Value::Integer(win.after as i64),
-                Value::Integer(win.upper as i64),
-                Value::Blob(a.clone()),
-            ]);
-            if !published.is_empty() {
-                params.extend([Value::Blob(self.project_bytes()?), Value::Blob(a)]);
-            }
+            self.append_agent_membership(agent, &win, &mut sql, &mut params)?;
         }
         append_history_kind_filters(query, exact_session.is_some(), &mut sql, &mut params);
         sql.push_str(if exact_session.is_some() {
@@ -188,6 +181,50 @@ impl SqliteSnapshot {
             upper_op,
             upper,
         })
+    }
+
+    /// Per-row form of the agent's streams: the event is the agent's own, mail
+    /// delivered to it, its turn, its process fact or a turn published for it.
+    fn append_agent_membership(
+        &self,
+        agent: &AgentId,
+        win: &HistoryWindow,
+        sql: &mut String,
+        params: &mut Vec<Value>,
+    ) -> StoreResult<()> {
+        let a = self.agent_bytes(agent)?;
+        let project = self.project_bytes()?;
+        let mail = if self.info.schema_version >= 3 {
+            "message_deliveries"
+        } else {
+            "messages"
+        };
+        let upper_op = win.upper_op;
+        let published = if self.info.schema_version >= 18 {
+            "\n                OR EXISTS(SELECT 1 FROM published_turns d WHERE d.event_seq=e.seq AND d.project_id=? AND d.agent_id=?)"
+        } else {
+            ""
+        };
+        sql.push_str(&format!(" AND (e.actor_id=?
+                OR EXISTS(SELECT 1 FROM {mail} d WHERE d.sent_seq=e.seq AND d.project_id=? AND d.recipient_id=? AND d.sent_seq>? AND d.sent_seq{upper_op}?)
+                OR EXISTS(SELECT 1 FROM turn_data d WHERE d.event_seq=e.seq AND d.project_id=? AND d.agent_id=? AND d.event_seq>? AND d.event_seq{upper_op}?)
+                OR EXISTS(SELECT 1 FROM process_data d WHERE d.event_seq=e.seq AND d.principal_id=?){published})"));
+        params.extend([
+            Value::Blob(a.clone()),
+            Value::Blob(project.clone()),
+            Value::Blob(a.clone()),
+            Value::Integer(win.after as i64),
+            Value::Integer(win.upper as i64),
+            Value::Blob(project.clone()),
+            Value::Blob(a.clone()),
+            Value::Integer(win.after as i64),
+            Value::Integer(win.upper as i64),
+            Value::Blob(a.clone()),
+        ]);
+        if !published.is_empty() {
+            params.extend([Value::Blob(project), Value::Blob(a)]);
+        }
+        Ok(())
     }
 
     fn append_history_agent_filter(
