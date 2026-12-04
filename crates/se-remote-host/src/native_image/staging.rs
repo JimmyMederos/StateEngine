@@ -14,7 +14,6 @@ pub(crate) fn prepare_windows(directory: &str) -> String {
     // binds to the account-name constructor and fails translation
     // (issue 421).
     let script = r#"$ErrorActionPreference='Stop';
-try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {};
 $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;
 $trusted=@($me,'S-1-5-18','S-1-5-32-544');
 $writes=[Security.AccessControl.FileSystemRights] 'Write,Delete,DeleteSubdirectoriesAndFiles,ChangePermissions,TakeOwnership';
@@ -147,7 +146,6 @@ pub(crate) fn publish(upload: &str, path: &str, windows: bool) -> String {
     if windows {
         powershell(&format!(
             r#"$ErrorActionPreference='Stop';
-try {{ [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) }} catch {{}};
 $d='{path}';
 try {{
 $s=Join-Path $HOME '{upload}'; $d=Join-Path $HOME $d;
@@ -195,9 +193,15 @@ pub(crate) fn powershell(script: &str) -> String {
     use base64::Engine as _;
     // Both command-interpreter and PowerShell SSH shells must pass the script
     // unchanged. Quoted -Command text expands variables in the outer shell.
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let setup = "try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false) } catch {}; \
+                 $ProgressPreference='SilentlyContinue';\n";
+    let bytes: Vec<u8> = setup
+        .encode_utf16()
+        .chain(script.encode_utf16())
+        .flat_map(u16::to_le_bytes)
+        .collect();
     format!(
-        "powershell.exe -NoProfile -NonInteractive -EncodedCommand {}",
+        "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand {}",
         base64::engine::general_purpose::STANDARD.encode(bytes)
     )
 }

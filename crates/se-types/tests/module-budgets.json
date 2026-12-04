@@ -27,7 +27,7 @@
   "se-mcp": 1617,
   "se-remote-cli": 2917,
   "se-remote": 3263,
-  "se-ssh-transport": 1132,
+  "se-ssh-transport": 1197,
   "se-provider-image": 693,
   "se-secode-service": 6103,
   "se-history-import": 4878,
@@ -49,7 +49,7 @@
   "se-atlas-host": 2548,
   "se-harness": 20017,
   "se-tool-capture": 1083,
-  "se-remote-host": 7784,
+  "se-remote-host": 7793,
   "se-state-files": 10759
  },
  "directories": {

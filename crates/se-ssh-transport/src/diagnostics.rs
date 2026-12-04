@@ -38,13 +38,78 @@ pub(super) async fn read_errors(
     }
 }
 
+/// PowerShell can append a CLIXML document after the real SSH diagnostic.
+/// Remove only its serialized progress objects before selecting a tail.
+fn without_clixml_progress(stderr: &str) -> std::borrow::Cow<'_, str> {
+    const HEADER: &str = "#< CLIXML";
+    const ROOT: &str =
+        r#"<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">"#;
+    const END: &str = "</Objs>";
+    const PROGRESS: &str = r#"<Obj S="progress" "#;
+
+    if !stderr.contains(HEADER) {
+        return stderr.into();
+    }
+    let mut filtered = String::new();
+    let mut rest = stderr;
+    while let Some((before, after)) = rest.split_once(HEADER) {
+        filtered.push_str(before);
+        rest = after;
+        let Some((records, tail)) = after
+            .trim_start_matches(|ch: char| ch.is_ascii_whitespace())
+            .strip_prefix(ROOT)
+            .and_then(|body| body.split_once(END))
+        else {
+            filtered.push_str(HEADER);
+            continue;
+        };
+        let mut remaining = records;
+        let mut retained = String::new();
+        while let Some((other, progress)) = remaining.split_once(PROGRESS) {
+            retained.push_str(other);
+            remaining = progress;
+            // Progress records serialize an integer source and a PR value.
+            // Leave unfamiliar or incomplete data in the diagnostic.
+            let Some((record, next)) = progress.split_once("</Obj>") else {
+                retained.push_str(PROGRESS);
+                break;
+            };
+            if record.contains(r#"<PR N="Record">"#)
+                && record.ends_with("</PR></MS>")
+                && !record.contains("<Obj")
+                && !record.contains(r#" S=""#)
+            {
+                remaining = next;
+            } else {
+                retained.push_str(PROGRESS);
+            }
+        }
+        retained.push_str(remaining);
+        if retained == records {
+            filtered.push_str(HEADER);
+            filtered.push_str(&after[..after.len() - tail.len()]);
+        } else if !retained.trim().is_empty() {
+            filtered.push_str(HEADER);
+            filtered.push('\n');
+            filtered.push_str(ROOT);
+            filtered.push_str(&retained);
+            filtered.push_str(END);
+        }
+        rest = tail;
+    }
+    filtered.push_str(rest);
+    filtered.into()
+}
+
 /// Bounded, sanitized view of the local SSH client's stderr for a refusal:
 /// the last non-empty line, printable ASCII only, length-capped. It is the
 /// client's own verdict ("Permission denied (publickey).", "Connection
 /// refused"), never a product claim; everything else in stderr is discarded.
 pub(super) fn sanitized_stderr_tail(bytes: &[u8]) -> String {
     const MAX: usize = 160;
-    for line in bytes.split(|byte| *byte == b'\n').rev() {
+    let stderr = String::from_utf8_lossy(bytes);
+    let stderr = without_clixml_progress(&stderr);
+    for line in stderr.as_bytes().split(|byte| *byte == b'\n').rev() {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let cleaned: String = line
             .iter()

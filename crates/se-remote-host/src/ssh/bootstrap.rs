@@ -31,19 +31,21 @@ pub async fn connect(
     let image = super::image::describe(destination, &distribution).await?;
     let remote = image.remote();
     let windows = image.windows;
-    let invoke = |arguments: &str| {
+    let invoke = |args: &[&str]| {
         if windows {
-            staging::powershell(&format!(
-                "& (Join-Path $HOME '{remote}') {arguments}; exit $LASTEXITCODE"
-            ))
+            build_remote_se_command(&remote, true, args)
         } else {
-            format!("./{remote} {arguments}")
+            // Only fixed subcommands and the hexadecimal host ID reach here.
+            format!("./{remote} {}", args.join(" "))
         }
     };
-    let acceptance = invoke(&format!(
-        "remote __accept --source-host {} --json",
-        source.0.hex()
-    ));
+    let acceptance = invoke(&[
+        "remote",
+        "__accept",
+        "--source-host",
+        &source.0.hex(),
+        "--json",
+    ]);
     // The upload's bytes were hash-verified at publication in this same
     // pairing, and the promotion is a byte-preserving rename of that
     // verified file inside a directory only the destination account can
@@ -85,7 +87,7 @@ pub async fn connect(
             "remote bootstrap changed the authenticated source machine",
         ));
     }
-    Ok((session, invoke("remote __authorize --json")))
+    Ok((session, invoke(&["remote", "__authorize", "--json"])))
 }
 
 /// POSIX single-quote escaping: neutralizes every shell metacharacter.
@@ -135,8 +137,11 @@ pub fn build_remote_se_command(remote_bin: &str, windows: bool, args: &[&str]) -
     if windows {
         let exe_expr = powershell_b64_expr(remote_bin);
         let arg_exprs: Vec<String> = args.iter().map(|arg| powershell_b64_expr(arg)).collect();
+        // A failed launch leaves LASTEXITCODE unset. Check the invocation
+        // status before treating it as the native program's exit code.
         staging::powershell(&format!(
-            "$exe = Join-Path $HOME ({exe_expr}); $a = @({}); & $exe @a; exit $LASTEXITCODE",
+            "$exe = Join-Path $HOME ({exe_expr}); $a = @({}); & $exe @a; \
+             if (-not $? -and -not $LASTEXITCODE) {{ exit 1 }}; exit $LASTEXITCODE",
             arg_exprs.join(", ")
         ))
     } else {
