@@ -461,7 +461,7 @@ fn observe(
 ) -> Result<(route::owner::FileOwner, &'static str)> {
     Ok(match route::setup::inspect(&cx.home, clock())? {
         route::setup::Setup::Absent(_) => (
-            route::owner::observe(&[])?,
+            route::owner::without_store(&cx.home)?,
             "runtime store absence measured",
         ),
         route::setup::Setup::Present(reader) => {

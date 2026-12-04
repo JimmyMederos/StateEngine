@@ -366,7 +366,7 @@ fn project_root_check_one(
     Ok(check)
 }
 pub(super) fn uninitialized(cx: &Bootstrap, op: &AnyOp) -> Result<AnyOutput> {
-    let owner = super::owner::observe(&[])?;
+    let owner = super::owner::without_store(&cx.home)?;
     owner.authorize(
         op.meta().name,
         owner.os_owner(),

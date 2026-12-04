@@ -246,7 +246,7 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
 fn authorize(cx: &Bootstrap, files: Option<&Files>) -> Result<()> {
     let before = setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?;
     let observed = match &before {
-        setup::Setup::Absent(_) => owner::observe(&[])?,
+        setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
         setup::Setup::Present(reader) => {
             let opened;
             let files = match files {

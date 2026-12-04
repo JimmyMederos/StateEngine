@@ -148,9 +148,9 @@ fn run(
     let live = observe_live(cx, &files, diagnostic)?;
     let observed = match &live {
         Some(live) => owner::from_inventory(&live.inventory)?,
-        // Without a readable store there is no recorded custody to resolve; the
-        // terminal, session and provider checks below still apply.
-        None => owner::observe(&[])?,
+        // Without a readable store, the provider custody kept beside it is
+        // still read; the terminal, session and provider checks below apply.
+        None => owner::without_store(&cx.home)?,
     };
     observed.authorize(
         "store.restore",

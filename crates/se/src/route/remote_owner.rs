@@ -97,7 +97,7 @@ pub(crate) fn execute_with_cancel(
 }
 fn bootstrap_default_workspace(cx: &Bootstrap) -> Result<()> {
     let workspace = cx.home.join("workspaces/default");
-    let observed = owner::observe(&[])?;
+    let observed = owner::without_store(&cx.home)?;
     observed.authorize("SSH initial setup", observed.os_owner(), false, false)?;
     let files = files::Files::create(&cx.home).map_err(|e| store_error(&e))?;
     let workspace_root = cx.home.join("workspaces");

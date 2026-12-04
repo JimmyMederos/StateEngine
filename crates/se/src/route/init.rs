@@ -128,7 +128,7 @@ fn acquire_setup_lease(cx: &Bootstrap) -> Result<SetupLease> {
     // behind an unrelated account-wide install or PATH edit.
     let before = setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false)?;
     let observed = match &before {
-        setup::Setup::Absent(_) => owner::observe(&[])?,
+        setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
         setup::Setup::Present(reader) => {
             let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
             owner::from_inventory(&owner::inventory(reader, &files)?)?
@@ -180,7 +180,7 @@ fn reobserve_after_exclusion(
     let files = &lease.files;
     first_init::resumable(files)?;
     let observed = match &before {
-        setup::Setup::Absent(_) => owner::observe(&[])?,
+        setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
         setup::Setup::Present(reader) => owner::from_inventory(&owner::inventory(reader, files)?)?,
     };
     observed.authorize("project.init", observed.os_owner(), false, false)?;

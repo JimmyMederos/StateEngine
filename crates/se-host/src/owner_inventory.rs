@@ -54,6 +54,22 @@ pub struct DecodedOwnerInventory {
     pub has_live_pending_custody: bool,
 }
 
+/// The provider custody kept beside the store under `home`, for a caller
+/// whose store is absent or unreadable. Those records do not live in the
+/// store and outlive it, so a missing or broken store never proves that no
+/// provider tree is running. The same rules and refusals apply as when they
+/// join a store inventory.
+pub fn decode_auxiliary_custody(
+    home: &std::path::Path,
+    mode: OwnerInventoryMode,
+) -> Result<DecodedOwnerInventory> {
+    let auxiliary = auxiliary::read(home, mode)?;
+    Ok(DecodedOwnerInventory {
+        records: auxiliary.records,
+        has_live_pending_custody: auxiliary.has_live_pending_custody,
+    })
+}
+
 enum PendingOwnerDecision {
     Continue,
     SkipDeadReservation,

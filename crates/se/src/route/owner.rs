@@ -70,9 +70,17 @@ impl FileOwner {
         )
     }
 }
+/// Observe the caller for a home whose store is absent or unreadable. Provider
+/// custody kept beside the store outlives it, so its roots still join the
+/// ancestry check, and unreadable custody refuses as it does with a store.
+pub fn without_store(home: &std::path::Path) -> Result<FileOwner> {
+    let decoded = se_host::decode_auxiliary_custody(home, se_host::OwnerInventoryMode::Strict)?;
+    observe(&decoded.records)
+}
 /// `records` must be the complete successful home-wide custody read, including
-/// unresolved native records. The route may supply [] only after measured store
-/// absence or a successful empty inventory; endpoint absence never supplies it.
+/// unresolved native records. A route with no readable store uses
+/// [`without_store`]; [] alone serves only callers that read no state home's
+/// custody, and endpoint absence never supplies it.
 pub fn observe(records: &[ProcessRecord]) -> Result<FileOwner> {
     let observed = se_proc::observe_owner_self(records).map_err(|error| {
         se_core::scope::unreadable("native owner self-check", &error.to_string())
