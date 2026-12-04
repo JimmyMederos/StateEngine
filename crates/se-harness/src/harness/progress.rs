@@ -1,5 +1,6 @@
 //! Bounded, redacted turn observations. Silence is not evidence of failure.
 use se_core::ops::ProviderActivityView;
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 const QUIET_BOUND: Duration = Duration::from_secs(30);
@@ -61,41 +62,47 @@ impl Progress {
     }
     pub fn view(&self, provider: &str) -> ProviderActivityView {
         let quiet = self.last_event.map(|at| at.elapsed());
-        let (activity, detail, needs_help) = match self.phase {
-            Phase::Idle => ("idle", "No active provider turn has been observed.", false),
-            Phase::Active if quiet.is_some_and(|age| age >= QUIET_BOUND) => (
+        let waiting =
+            quiet.filter(|age| matches!(self.phase, Phase::Active) && *age >= QUIET_BOUND);
+        let (activity, detail, needs_help): (_, Cow<'static, str>, _) = match self.phase {
+            Phase::Idle => ("idle", "No active provider turn has been observed.".into(), false),
+            Phase::Active if let Some(age) = waiting => (
                 "waiting",
-                "Waiting for provider output; no event has been observed for at least 30 seconds. Sign-in, provider service availability and long-running work are not distinguished by silence.",
+                format!(
+                    "Waiting for provider output; no event has been observed for {} seconds. Silence does not distinguish long-running work from a sign-in or provider service stall.",
+                    age.as_secs()
+                )
+                .into(),
                 true,
             ),
             Phase::Active => (
                 "awaiting-provider",
-                "An input offer or active turn was observed; waiting for the next provider event. Native process liveness does not prove a reply.",
+                "An input offer or active turn was observed; waiting for the next provider event. Native process liveness does not prove a reply.".into(),
                 false,
             ),
             Phase::Completed => (
                 "turn-completed",
-                "The provider completed a turn. Check saved history and requested files; this does not establish task success.",
+                "The provider completed a turn. Check saved history and requested files; this does not establish task success.".into(),
                 false,
             ),
             Phase::Interrupted => (
                 "interrupted",
-                "The provider reported an interrupted turn.",
+                "The provider reported an interrupted turn.".into(),
                 true,
             ),
             Phase::Failed => (
                 "failed",
-                "The provider turn or connection failed. Provider diagnostics are withheld.",
+                "The provider turn or connection failed. Provider diagnostics are withheld.".into(),
                 true,
             ),
             Phase::RetryingAuthentication => (
                 "retrying-authentication",
-                "The provider rejected authentication and is retrying; no later output has been observed.",
+                "The provider rejected authentication and is retrying; no later output has been observed.".into(),
                 true,
             ),
             Phase::Authentication => (
                 "authentication-required",
-                "The provider rejected authentication for this turn.",
+                "The provider rejected authentication for this turn.".into(),
                 true,
             ),
         };
@@ -105,7 +112,9 @@ impl Progress {
             } else {
                 ("codex login status", "codex login")
             };
-            if matches!(self.phase, Phase::Authentication | Phase::RetryingAuthentication) {
+            if waiting.is_some() {
+                format!("Long-running turns such as reasoning, builds or tool calls can stay quiet and still finish on their own, so wait or read this agent's saved history before stopping it. If the silence continues, run `{status}` in your own terminal; if signed out or sign-in is pending, finish `{login}`, and check provider service availability if signed in.")
+            } else if matches!(self.phase, Phase::Authentication | Phase::RetryingAuthentication) {
                 format!("Complete or renew sign-in with `{login}` in your own terminal, or correct the provider API key if you use one. A cached `{status}` result does not prove the provider will accept that credential. Read this agent's saved history before retrying uncertain input.")
             } else {
                 format!("Run `{status}` in your own terminal; if signed out or sign-in is pending, finish `{login}`. Check provider service availability if signed in. Read this agent's saved history before retrying uncertain input.")
@@ -113,7 +122,7 @@ impl Progress {
         });
         ProviderActivityView {
             activity: activity.into(),
-            detail: detail.into(),
+            detail: detail.into_owned(),
             quiet_seconds: quiet.map(|age| age.as_secs()),
             phase_started_at: self.phase_started.and_then(|at| {
                 let wall = std::time::SystemTime::now().checked_sub(at.elapsed())?;
