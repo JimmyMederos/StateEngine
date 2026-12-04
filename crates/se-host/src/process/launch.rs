@@ -504,7 +504,7 @@ impl LaunchCoordinator {
             policy: qualified.policy.clone(),
             mode: qualified.mode,
             resume: plan.conversation.clone(),
-            transcript_roots: plan.control.moved_from_roots.clone(),
+            transcript_roots: plan.moved_from_roots.clone(),
             replay: self
                 .canonical_replay(&plan, &work.admission, deadline)
                 .await?,

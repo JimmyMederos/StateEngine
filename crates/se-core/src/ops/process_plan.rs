@@ -132,9 +132,12 @@ pub fn launch<R: Snapshot>(
         input.owner_agent.as_deref(),
         cx,
     )?;
-    let mut control = scope::require_present(
+    let se_store::LaunchControlTarget {
+        mut control,
+        moved_from_roots,
+    } = scope::require_present(
         cx.read
-            .control_target(agent.clone())
+            .launch_control_target(agent.clone())
             .map_err(|e| store_error(&e))?,
         "launch target",
         "Choose a saved agent in this project that you own or are currently allowed to control.",
@@ -211,6 +214,7 @@ pub fn launch<R: Snapshot>(
         capture: configuration.capture.enabled,
         ephemeral_one_shot: ephemeral.is_some_and(|spec| spec.one_shot),
         control,
+        moved_from_roots,
         seed,
         replayed,
         session: se_types::SessionId::from_bytes(bytes)?,

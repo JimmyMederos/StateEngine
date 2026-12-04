@@ -218,6 +218,7 @@ pub struct LaunchPlan {
     pub capture: bool,
     pub ephemeral_one_shot: bool,
     pub control: se_store::ControlTarget,
+    pub moved_from_roots: Vec<NativePath>,
     pub seed: EventId,
     pub replayed: bool,
     pub session: SessionId,

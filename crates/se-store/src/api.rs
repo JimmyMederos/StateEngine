@@ -524,15 +524,13 @@ pub trait Snapshot {
     /// direct created_by, both read in this snapshot; other private reads are
     /// unchanged.
     fn control_target(&mut self, target: AgentId) -> StoreResult<Read<ControlTarget>>;
-    /// Agent status metadata under the same authority, without launch search roots.
+    /// Control metadata and transcript search roots for launch planning.
+    fn launch_control_target(&mut self, target: AgentId) -> StoreResult<Read<LaunchControlTarget>>;
+    /// Agent status metadata under the same authority.
     fn controlled_agent_status(
         &mut self,
         target: AgentId,
-    ) -> StoreResult<Read<ControlledAgentStatus>> {
-        Ok(self
-            .control_target(target)?
-            .map(ControlledAgentStatus::from))
-    }
+    ) -> StoreResult<Read<ControlledAgentStatus>>;
     /// One exact saved session under the same target-control authority. This
     /// returns launch metadata only, never conversation contents.
     fn control_session(

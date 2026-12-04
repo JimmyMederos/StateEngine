@@ -6,6 +6,10 @@ use super::*;
 const LIVE_LIMIT: usize = 16;
 /// More recorded moves than this refuses instead of truncating.
 const MOVED_LIMIT: usize = 64;
+pub(super) enum MoveHistory {
+    Include,
+    Skip,
+}
 impl SqliteSnapshot {
     pub(super) fn is_principal_retired(&self, project: &[u8], agent: &[u8]) -> StoreResult<bool> {
         if self.info.schema_version < 17 {
@@ -118,7 +122,7 @@ impl SqliteSnapshot {
     ) -> StoreResult<Read<ProjectionRecord>> {
         // Use the same native/remote grant and creator checks as ordinary
         // launch selection before reading any requested historical session.
-        match self.read_control_target(target.clone(), true)? {
+        match self.read_control_target(target.clone(), MoveHistory::Skip)? {
             Read::Present { .. } => (),
             Read::Absent { checked } => return Ok(Read::Absent { checked }),
             Read::Unknown { what } => return Ok(Read::Unknown { what }),
@@ -149,18 +153,17 @@ impl SqliteSnapshot {
     pub(super) fn read_control_target(
         &self,
         target: AgentId,
-        include_move_history: bool,
-    ) -> StoreResult<Read<ControlTarget>> {
+        move_history: MoveHistory,
+    ) -> StoreResult<Read<LaunchControlTarget>> {
         if self.remote_launch_grant.is_some() {
             self.require_remote_target(&target)?;
         }
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let a = key(&self.db, "agent", target.as_str(), &scope, false)?;
-        let moved_from = if include_move_history {
-            self.moved_from_roots(&p)?
-        } else {
-            Vec::new()
+        let moved_from_roots = match move_history {
+            MoveHistory::Include => self.moved_from_roots(&p)?,
+            MoveHistory::Skip => Vec::new(),
         };
         let load = |seq| self.control_event(seq, &target);
         let principal = match self.head_with(
@@ -236,16 +239,18 @@ impl SqliteSnapshot {
         )?;
         let retired = self.is_principal_retired(&p, &a)?;
         Ok(Read::Present {
-            value: ControlTarget {
-                principal,
-                profile,
-                sessions,
-                processes,
-                latest_session,
-                resume_session,
-                latest_process,
-                moved_from_roots: moved_from,
-                retired,
+            value: LaunchControlTarget {
+                control: ControlTarget {
+                    principal,
+                    profile,
+                    sessions,
+                    processes,
+                    latest_session,
+                    resume_session,
+                    latest_process,
+                    retired,
+                },
+                moved_from_roots,
             },
         })
     }

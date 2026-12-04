@@ -1,5 +1,5 @@
 //! Snapshot-port operations on the same scoped SQLite read pin.
-use super::*;
+use super::{control::MoveHistory, *};
 
 impl Snapshot for SqliteSnapshot {
     type LegacyRegistry<'a> = LegacyRegistry<'a>;
@@ -713,14 +713,19 @@ impl Snapshot for SqliteSnapshot {
         self.read_capture_outcome(source, kind)
     }
     fn control_target(&mut self, target: AgentId) -> StoreResult<Read<ControlTarget>> {
-        self.read_control_target(target, true)
+        Ok(self
+            .read_control_target(target, MoveHistory::Skip)?
+            .map(|value| value.control))
+    }
+    fn launch_control_target(&mut self, target: AgentId) -> StoreResult<Read<LaunchControlTarget>> {
+        self.read_control_target(target, MoveHistory::Include)
     }
     fn controlled_agent_status(
         &mut self,
         target: AgentId,
     ) -> StoreResult<Read<ControlledAgentStatus>> {
         Ok(self
-            .read_control_target(target, false)?
+            .control_target(target)?
             .map(ControlledAgentStatus::from))
     }
     fn control_session(

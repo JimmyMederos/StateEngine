@@ -194,13 +194,15 @@ pub struct ControlTarget {
     pub resume_session: Read<ProjectionRecord>,
     /// Newest process in any state, exited or ownership-released included.
     pub latest_process: Read<ProjectionRecord>,
-    /// Every registered root this project moved away from, newest move
-    /// first. Move roots are project identity, not private history: the
-    /// launch plan needs them to find a resumed provider transcript, which
-    /// stays under the slug of the root where it was written.
-    pub moved_from_roots: Vec<se_types::NativePath>,
     /// True once `AgentRetired` has recorded `principals.retired_seq`.
     pub retired: bool,
+}
+/// Control facts and earlier project roots for provider launch planning.
+pub struct LaunchControlTarget {
+    pub control: ControlTarget,
+    /// Every registered root this project moved away from, newest move first.
+    /// A resumed provider transcript may still be under an earlier root.
+    pub moved_from_roots: Vec<se_types::NativePath>,
 }
 /// Active (unretired) ephemeral agent projection row for host cascade and TTL sweeps.
 #[derive(Clone, Debug)]

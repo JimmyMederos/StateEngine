@@ -757,7 +757,7 @@ fn control_target_retains_every_moved_from_root_newest_first() -> Check {
         |f: &Fixture| -> Result<Vec<se_types::NativePath>, Box<dyn std::error::Error>> {
             let reader = present(SqliteFactory::open_reader(&f.options)?)?;
             let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
-            let control = present(snapshot.control_target(f.a.clone())?)?;
+            let control = present(snapshot.launch_control_target(f.a.clone())?)?;
             Ok(control.moved_from_roots)
         };
     assert_eq!(read_roots(&f)?, Vec::<se_types::NativePath>::new());
