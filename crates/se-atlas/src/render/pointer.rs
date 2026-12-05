@@ -4,8 +4,11 @@ use super::*;
 pub(super) fn location(path: &RelativePath, span: Option<Span>) -> String {
     let mut output = escape(path.as_str());
     if let Some(span) = span {
-        // Ends are exclusive: an end at column zero is on the next line.
-        let last = if span.end.byte_column == 0 && span.end.line > span.start.line {
+        // A measured extent ends exclusively, so an end at column zero is on
+        // the next line. A line-only span has no measured bytes and names its
+        // last line itself.
+        let measured = span.end_byte > span.start_byte;
+        let last = if measured && span.end.byte_column == 0 && span.end.line > span.start.line {
             span.end.line - 1
         } else {
             span.end.line

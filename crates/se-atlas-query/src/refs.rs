@@ -7,7 +7,8 @@
 //!
 //! 1. [`RefAccuracy::ImportedFile`]: the defining files, files whose
 //!    resolved imports name a defining file (`imp_target`) and that hold the
-//!    name token, and files in a defining file's directory that hold it.
+//!    name token, and module-source files in a defining file's directory
+//!    that hold it. A same-directory prose or data file is name-only.
 //! 2. [`RefAccuracy::NameOnly`]: every other file holding the name token.
 //!
 //! Each page reads at most [`MAX_SCAN_FILES`] files or [`MAX_SCAN_BYTES`]
@@ -20,7 +21,7 @@ use super::{
 use se_atlas_index::{
     Result,
     custody::IndexSourceRoot,
-    extract::find_word,
+    extract::{find_word, is_module_source},
     store::{ReadSnapshot, Reader},
 };
 use se_atlas_search::{Budget, DEFAULT_DEADLINE, FileRead, LiteralLines, hit_text};
@@ -35,8 +36,8 @@ pub const MAX_SCAN_BYTES: u64 = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefAccuracy {
-    /// The file defines the target, imports a defining file, or shares a
-    /// defining file's directory; it holds the name.
+    /// The file defines the target, imports a defining file, or is module
+    /// source in a defining file's directory; it holds the name.
     ImportedFile,
     /// The file only holds the name.
     NameOnly,
@@ -288,7 +289,7 @@ fn candidates(snapshot: &ReadSnapshot<'_>, target: &TargetOf) -> Result<(String,
                 .collect::<Vec<_>>();
             let (siblings, others): (Vec<_>, Vec<_>) = rest
                 .into_iter()
-                .partition(|(path, _)| dirs.contains(dir_of(path)));
+                .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
             out.extend(
                 siblings
                     .into_iter()

@@ -78,6 +78,26 @@ impl fmt::Display for LanguageTag {
     }
 }
 
+/// True when the path holds source in a language whose files reach each
+/// other through module imports, so a same-directory file can use a name
+/// without importing it. Prose, data and build files never qualify.
+pub fn is_module_source(path: &str) -> bool {
+    matches!(
+        Grammar::detect(path),
+        Grammar::Rust
+            | Grammar::TypeScript
+            | Grammar::JavaScript
+            | Grammar::Python
+            | Grammar::Go
+            | Grammar::C
+            | Grammar::Cpp
+            | Grammar::Java
+            | Grammar::Kotlin
+            | Grammar::CSharp
+            | Grammar::Zig
+    )
+}
+
 /// Outline rules selected for one file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Grammar {

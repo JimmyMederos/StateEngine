@@ -16,7 +16,7 @@ use se_atlas_index::{
     IndexError,
     custody::IndexSourceRoot,
     extract::{flags, imports::Resolver},
-    store::{BuildOptions, CompactPolicy, Store, StoreIdentity},
+    store::{BuildOptions, CompactPolicy, PathOutcome, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
 use se_types::code::CacheEpoch;
@@ -125,6 +125,18 @@ struct Engine<'a> {
     watch_backoff: Option<(Instant, u32)>,
     jobs: u64,
     rebuild: bool,
+    /// File counts written since readers last saw them, published with
+    /// `indexed` so a batch never shows `indexed > discovered` midway.
+    counted: Counted,
+}
+
+/// A listing and per-path discovery changes awaiting [`Engine::refresh`].
+#[derive(Default)]
+struct Counted {
+    /// `(complete, files, unlisted directories)` of the latest listing.
+    listing: Option<(bool, u64, u64)>,
+    /// Files single-path writes found (+) or lost (-) since that listing.
+    delta: i64,
 }
 
 impl<'a> Engine<'a> {
@@ -162,6 +174,7 @@ impl<'a> Engine<'a> {
             watch_backoff: None,
             jobs: 0,
             rebuild: rebuild.is_some(),
+            counted: Counted::default(),
         };
         engine.publish_epoch().map_err(|e| e.to_string())?;
         Ok(engine)
@@ -330,11 +343,6 @@ impl<'a> Engine<'a> {
             return self.cold(Some(discovery));
         }
         self.resolver = Resolver::new(discovery.files.iter().map(String::as_str));
-        self.record_discovery(
-            discovery.complete,
-            discovery.files.len(),
-            u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
-        );
         self.unnamed_failed = 0;
         self.failed
             .retain(|path| discovery.files.binary_search(path).is_ok());
@@ -345,18 +353,33 @@ impl<'a> Engine<'a> {
         for path in delta.changed.iter().take_while(|_| !self.shared.stopping()) {
             self.index(path);
         }
+        // The listing is authoritative once its delta is written; recording it
+        // earlier would count the delta's new files twice.
+        self.record_discovery(
+            discovery.complete,
+            discovery.files.len(),
+            u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
+        );
         Ok(())
     }
 
     /// Index one path, retrying once a file that changed while it was read.
     fn index(&mut self, path: &str) {
         self.last_write = Instant::now();
-        if (0..2).any(|_| {
+        let outcome = (0..2).find_map(|_| {
             self.store
                 .index_path(&self.source, &mut self.resolver, path)
-                .is_ok()
-        }) {
+                .ok()
+        });
+        if let Some(outcome) = outcome {
             self.failed.remove(path);
+            match outcome {
+                PathOutcome::Indexed(report) if report.created => self.discovered_by(1),
+                PathOutcome::Denied { removed: true }
+                | PathOutcome::Refused { removed: true }
+                | PathOutcome::Absent { removed: true } => self.discovered_by(-1),
+                _ => (),
+            }
             return;
         }
         if self.source.check().is_err() {
@@ -370,10 +393,16 @@ impl<'a> Engine<'a> {
     fn forget(&mut self, path: &str) {
         self.last_write = Instant::now();
         self.resolver.remove(path);
-        if self.store.remove_file(path).is_err() {
-            self.failed.insert(path.to_owned());
-        } else {
-            self.failed.remove(path);
+        match self.store.remove_file(path) {
+            Err(_) => {
+                self.failed.insert(path.to_owned());
+            }
+            Ok(removed) => {
+                self.failed.remove(path);
+                if removed {
+                    self.discovered_by(-1);
+                }
+            }
         }
     }
 
@@ -558,16 +587,22 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn record_discovery(&self, complete: bool, discovered: usize, unlisted: u64) {
-        if let Ok(mut progress) = self.shared.progress() {
-            progress.discovery_complete = complete;
-            progress.counts.discovered = discovered as u64;
-            progress.counts.unlisted_directories = unlisted;
-        }
+    /// Hold a listing for the next [`Self::refresh`]; it replaces any
+    /// per-path count changes made before it.
+    fn record_discovery(&mut self, complete: bool, discovered: usize, unlisted: u64) {
+        self.counted = Counted {
+            listing: Some((complete, discovered as u64, unlisted)),
+            delta: 0,
+        };
+    }
+
+    /// A file a single-path write found or lost since the last listing.
+    fn discovered_by(&mut self, delta: i64) {
+        self.counted.delta += delta;
     }
 
     /// Publish file counts and the generation after a write.
-    fn refresh(&self) {
+    fn refresh(&mut self) {
         let conn = self.store.connection();
         let count = |sql: &str| -> Option<u64> {
             conn.query_row(sql, [], |row| row.get::<_, i64>(0))
@@ -584,7 +619,19 @@ impl<'a> Engine<'a> {
             )
             .ok()
             .and_then(|n| u64::try_from(n).ok());
+        let counted = std::mem::take(&mut self.counted);
         if let Ok(mut progress) = self.shared.progress() {
+            // Discovery and the index count change under one lock, so a
+            // reader sees both before or both after this batch.
+            if let Some((complete, files, unlisted)) = counted.listing {
+                progress.discovery_complete = complete;
+                progress.counts.discovered = files;
+                progress.counts.unlisted_directories = unlisted;
+            }
+            progress.counts.discovered = progress
+                .counts
+                .discovered
+                .saturating_add_signed(counted.delta);
             progress.batch_running = false;
             progress.counts.failed = self.failed.len() as u64 + self.unnamed_failed;
             if let Some(indexed) = indexed {
