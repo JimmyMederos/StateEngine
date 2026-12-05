@@ -11,6 +11,7 @@ mod acp_session_independent;
 #[path = "../tests/support/acp_transport_independent.rs"]
 mod acp_transport_independent;
 pub mod adoption;
+#[cfg(feature = "listener")]
 mod chief;
 pub mod client;
 pub mod events;
@@ -54,7 +55,6 @@ pub mod mcp {
     pub use se_mcp::{McpBackend, McpPrincipal, McpReply, dispatch, prompt::SeatIdentityHeader};
 }
 pub(crate) use se_harness::model;
-
 #[cfg(feature = "listener")]
 pub(crate) use se_store::read_budget;
 #[cfg(all(
