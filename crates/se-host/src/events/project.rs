@@ -156,6 +156,7 @@ fn actor_json(actor: &Actor) -> serde_json::Value {
         Actor::Agent(id) => json!({"kind": "agent", "id": id}),
         Actor::Remote(id) => json!({"kind": "remote", "id": id}),
         Actor::Guest => json!({"kind": "guest"}),
+        Actor::Chief(chief) => json!({"kind": "chief", "id": chief.agent, "home": chief.home}),
     }
 }
 

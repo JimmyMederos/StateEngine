@@ -168,7 +168,7 @@ fn observe_project<S: Snapshot>(
         },
     )?);
     match &admission.actor {
-        Actor::Remote(_) | Actor::Guest => {
+        Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
             return Err(se_types::SeError::invalid(
                 "local status",
                 "local human or agent authority",

@@ -25,6 +25,10 @@ pub fn metadata<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value)> {
         | ProjectRegistered { .. }
         | ProjectUpdated { .. }
         | ProjectMoved { .. } => project_lifecycle(body)?,
+        CoordinationHomeCreated { .. }
+        | ChiefDesignated { .. }
+        | ProjectAttached { .. }
+        | ProjectAttachmentRevoked { .. } => crate::chief::metadata(body)?,
         PrincipalRegistered { .. }
         | PrincipalRenamed { .. }
         | AgentRetired { .. }

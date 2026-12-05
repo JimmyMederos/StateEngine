@@ -86,10 +86,10 @@ impl SqliteSnapshot {
         };
         let to = query.recipient.as_ref().map(id).transpose()?;
         let from = query.sender.as_ref().map(id).transpose()?;
-        let own = match &self.scope.visibility {
-            Visibility::SelfOnly(a) => Some(self.agent_bytes(a)?),
-            _ => None,
-        };
+        let own = self
+            .self_agent()
+            .map(|agent| self.agent_bytes(&agent))
+            .transpose()?;
         let deadline = Instant::now() + budget.deadline;
         let rows = self.query_mail_delivery_rows(
             &MailActors {
@@ -213,11 +213,9 @@ impl SqliteSnapshot {
             || query.kind.is_some()
             || query.sender.is_some()
             || query.recipient.is_none()
-            || !match &self.scope.visibility {
-                Visibility::SelfOnly(agent) => {
-                    query.recipient.as_ref() == Some(&Actor::Agent(agent.clone()))
-                }
-                _ => true,
+            || !match self.self_agent() {
+                Some(agent) => query.recipient.as_ref() == Some(&Actor::Agent(agent)),
+                None => true,
             }
         {
             return Ok(None);

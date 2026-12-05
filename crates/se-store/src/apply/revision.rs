@@ -87,6 +87,10 @@ pub(crate) fn revision_for(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
             StoreErrorCode::VersionUnsupported,
             "decision ledger writes are retired; existing events remain readable through history",
         )),
+        CoordinationHomeCreated { .. }
+        | ChiefDesignated { .. }
+        | ProjectAttached { .. }
+        | ProjectAttachmentRevoked { .. } => crate::chief::apply::revision(c, e),
         RuntimeOwnerEstablished { expected: want, .. } => {
             expected(c, "runtime_owner", "singleton=1", &[], *want)
         }

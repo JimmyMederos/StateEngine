@@ -18,10 +18,9 @@ impl SqliteSnapshot {
         let p = self.project_bytes()?;
         let mut filter = "project_id=? AND state IN ('open','working','blocked')".to_string();
         let mut keys = vec![rusqlite::types::Value::Blob(p)];
-        let assignee = match (assignee, &self.scope.visibility) {
-            (None, Visibility::SelfOnly(agent)) if !self.is_assignment_captain(agent)? => {
-                Some(agent)
-            }
+        let own = self.self_agent();
+        let assignee = match (assignee, own.as_ref()) {
+            (None, Some(agent)) if !self.is_assignment_captain(agent)? => Some(agent),
             (assignee, _) => assignee,
         };
         if let Some(agent) = assignee {

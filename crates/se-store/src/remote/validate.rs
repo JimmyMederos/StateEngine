@@ -178,9 +178,13 @@ fn pair_consistent(
         _ => return Err(denied()),
     }
     let p = crate::identity::key(c, "project", attr.target.project.as_str(), &[0], false)?;
+    // The coordination home is never a remote mail target.
     let active: bool = c
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=? AND state='active')",
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id=? AND state='active'{})",
+                crate::chief::not_home_at(c, "project_id")?
+            ),
             [&p],
             |r| r.get(0),
         )

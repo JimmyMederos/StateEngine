@@ -89,7 +89,7 @@ impl SqliteSnapshot {
                         .transpose()?
                         .unwrap_or(false)
             }
-            Visibility::Guest | Visibility::None => false,
+            Visibility::Guest | Visibility::None | Visibility::Chief(_) => false,
         };
         if !admitted {
             return Err(fail(

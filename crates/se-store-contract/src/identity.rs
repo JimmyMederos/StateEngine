@@ -30,6 +30,7 @@ impl Actor {
             Self::Agent(x) => x.as_str(),
             Self::Remote(x) => x.as_str(),
             Self::Guest => "guest",
+            Self::Chief(x) => x.agent.as_str(),
         }
     }
     #[doc(hidden)]
@@ -39,6 +40,7 @@ impl Actor {
             Self::Agent(_) => "agent",
             Self::Remote(_) => "remote",
             Self::Guest => "guest",
+            Self::Chief(_) => "chief",
         }
     }
 }

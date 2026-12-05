@@ -20,7 +20,7 @@ pub fn working_agent(
     op: &str,
 ) -> Result<AgentId> {
     match (&admission.actor, owner_agent) {
-        (Actor::Remote(_) | Actor::Guest, _) => Err(SeError::invalid(
+        (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => Err(SeError::invalid(
             "local operation",
             "local human or agent authority",
         )),

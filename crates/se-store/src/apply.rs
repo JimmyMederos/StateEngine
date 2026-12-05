@@ -182,6 +182,7 @@ pub(crate) fn apply(
     if let Some(p) = &pk {
         refuse_removed(c, header, p)?;
     }
+    crate::chief::require_write(c, header, pk.as_deref(), &body)?;
     let x = Ctx {
         c,
         header,
@@ -241,6 +242,13 @@ pub(crate) fn apply(
         b @ ProjectUpdated { .. } => project::update(c, header, b, seq, revision, facts)?,
         b @ ProjectMoved { .. } => project::move_root(c, header, b, seq, revision, facts)?,
         b @ ProjectRemoved { .. } => project::apply(c, header, b, seq, revision, facts)?,
+        b @ (CoordinationHomeCreated { .. }
+        | ChiefDesignated { .. }
+        | ProjectAttached { .. }
+        | ProjectAttachmentRevoked { .. }) => {
+            crate::chief::apply::apply(c, header, x.project()?, b, seq, revision)?;
+            codec::aux(c, seq, facts)?;
+        }
         b @ (CursorRecorded { .. } | CursorAcknowledged { .. }) => {
             cursor::apply(c, header, b, seq, revision, facts)?
         }

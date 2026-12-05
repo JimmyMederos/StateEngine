@@ -90,6 +90,7 @@ pub fn from_matches_with_key(
     }
     let op = match meta.name {
         name if name.starts_with("atlas.") => atlas::decode(name, m, common.json)?,
+        name if name.starts_with("chief.") => super::chief::decode(name, m, &key)?,
         _ => decode_leaf(meta.name, m, &path, &common, &key)?,
     };
     Ok(op)

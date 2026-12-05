@@ -11,6 +11,10 @@ pub use assignment::{
 };
 pub mod captain;
 pub mod captain_nudge;
+pub use crate::chief::{
+    ChiefAttach, ChiefAttachOutput, ChiefInit, ChiefInitOutput, ChiefRevoke, ChiefRevokeOutput,
+    ChiefShow, ChiefShowOutput,
+};
 pub use captain::{
     CaptainClear, CaptainClearOutput, CaptainSet, CaptainSetOutput, CaptainShow, CaptainShowOutput,
 };
@@ -250,6 +254,10 @@ ops! {
     CaptainClear => CaptainClear, CaptainClearOutput, ("captain.clear",leaf(&["captain","clear"]),no_mcp("Only the owner can clear the project captain; use se captain clear from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.captain-clear",Captain,&["J3"]);
     AssignmentWrite => AssignmentWrite, AssignmentWriteOutput, ("assignment.write",leaf(&["assignment","write"]),tool("stateengine_assignment_write","Change an assignment","Open or transition an assignment and record the floor message."),Either,false,Never,Write,Project,HostForWrites,"se.assignment-write",Assignment,&["J3"]);
     AssignmentList => AssignmentList, AssignmentPage, ("assignment.list",leaf(&["assignment","list"]),tool("stateengine_assignment_list","List open assignments","List open project assignments."),Either,false,Never,Read,Project,None,"se.assignment-page",Assignment,&["J3"]);
+    ChiefInit => ChiefInit, ChiefInitOutput, ("chief.init",leaf(&["chief","init"]),no_mcp("Only the owner sets up the Chief of Staff; use se chief init from an owner terminal."),Owner,false,Never,Write,Home,HostForWrites,"se.chief-init",Chief,&["J3"]);
+    ChiefShow => ChiefShow, ChiefShowOutput, ("chief.show",leaf(&["chief","show"]),no_mcp("Only the owner inspects the Chief of Staff and its attached projects; use se chief show."),Owner,false,Never,Read,Home,None,"se.chief-show",Chief,&["J3"]);
+    ChiefAttach => ChiefAttach, ChiefAttachOutput, ("chief.attach",leaf(&["chief","attach"]),no_mcp("Only the project owner attaches a project to the Chief of Staff; use se chief attach from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.chief-attach",Chief,&["J3"]);
+    ChiefRevoke => ChiefRevoke, ChiefRevokeOutput, ("chief.revoke",leaf(&["chief","revoke"]),no_mcp("Only the project owner revokes a Chief of Staff attachment; use se chief revoke from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.chief-revoke",Chief,&["J3"]);
     CaptainShow => CaptainShow, CaptainShowOutput, ("captain.show",leaf(&["captain","show"]),tool("stateengine_captain_show","Show project captain","Read the project's captain."),Either,false,Never,Read,Project,None,"se.captain-show",Captain,&["J3"]);
     ProjectMove => ProjectMove, MoveOutput, ("project.move",leaf(&["project","move"]),no_mcp("Owner terminal operation: re-attach the project to a moved repository folder after verifying its recorded git identity."),Owner,false,Never,Write,Project,None,"se.project-move",ProjectMove,&["J3"]);
     WorktreeRemove => WorktreeRemove, WorktreeRemoveOutput, ("worktree.remove",leaf(&["worktree","remove"]),no_mcp("Worktree removal deletes local filesystem directories; run `se worktree remove <PATH>` directly from the CLI."),Either,false,Never,Custody,Home,None,"se.worktree-remove",WorktreeRemove,&["J5"]);
@@ -364,6 +372,9 @@ impl AnyOp {
             Self::AssignmentWrite(v) => Some(&v.idempotency_key),
             Self::CaptainSet(v) => Some(&v.idempotency_key),
             Self::CaptainClear(v) => Some(&v.idempotency_key),
+            Self::ChiefInit(v) => Some(&v.idempotency_key),
+            Self::ChiefAttach(v) => Some(&v.idempotency_key),
+            Self::ChiefRevoke(v) => Some(&v.idempotency_key),
             _ => None,
         }
     }

@@ -25,6 +25,10 @@ pub(crate) fn principal(admission: &Admission) -> AtlasResult<AtlasPrincipal> {
             "Atlas query principal",
             "an admitted local Owner or agent; remote grants cover list, watch and send only",
         )),
+        Actor::Chief(_) => Err(SeError::invalid(
+            "Atlas query principal",
+            "an admitted local Owner or agent; the Chief of Staff reads project status, not Atlas",
+        )),
     }
 }
 

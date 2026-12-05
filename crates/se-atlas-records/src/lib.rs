@@ -198,6 +198,20 @@ impl<'a, R: Snapshot> RecordAccess<'a, R> {
     ) -> Result<Read<Document>> {
         let principal = match &header.actor {
             Actor::Guest => return Err(scope::unreadable("Atlas record", "guest cannot author")),
+            // The Chief of Staff is not a principal of the project it writes
+            // in, so its records name it directly, like a remote sender.
+            Actor::Chief(chief) => {
+                return Ok(Read::Present {
+                    value: Document {
+                        actor: Some(AtlasActor {
+                            principal: AtlasPrincipal::Agent(chief.agent.clone()),
+                            name: "Chief of Staff".into(),
+                        }),
+                        at,
+                        body,
+                    },
+                });
+            }
             Actor::Agent(id) => AtlasPrincipal::Agent(id.clone()),
             Actor::Human(id) => AtlasPrincipal::Human(id.clone()),
             Actor::Remote(id) => {

@@ -9,9 +9,10 @@ impl SqliteSnapshot {
         principal: &Actor,
         key: &GrantKey,
     ) -> StoreResult<StoredEvent> {
-        let Visibility::SelfOnly(agent) = &self.scope.visibility else {
+        let Some(agent) = self.self_agent() else {
             return self.record(seq);
         };
+        let agent = &agent;
         if *principal != Actor::Agent(agent.clone())
             || !matches!(key, GrantKey::AgentCanCreate(target) if target == agent)
         {

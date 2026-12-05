@@ -65,6 +65,7 @@ impl Family {
 #[serde(rename_all = "snake_case")]
 pub enum HumanKind {
     Captain,
+    Chief,
     Assignment,
     PublishTurn,
     RemoteList,

@@ -138,7 +138,8 @@ fn verify_actor_and_session(
         (Actor::Remote(_), Actor::Agent(_)) => authority
             .remote_launch
             .is_some_and(crate::remote::LaunchAuthority::launches),
-        (Actor::Remote(_) | Actor::Guest, _) | (_, Actor::Remote(_) | Actor::Guest) => false,
+        (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _)
+        | (_, Actor::Remote(_) | Actor::Guest | Actor::Chief(_)) => false,
         (Actor::Human(human), _) => key(c, "human", human.as_str(), &[0], false)? == owner,
         (Actor::Agent(_), _) if h.actor == identity.principal => h.session == identity.session,
         (Actor::Agent(creator), Actor::Agent(_)) => {

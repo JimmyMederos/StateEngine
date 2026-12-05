@@ -249,6 +249,7 @@ fn actor_id(actor: &Actor) -> &str {
         Actor::Agent(id) => id.as_str(),
         Actor::Remote(id) => id.as_str(),
         Actor::Guest => "guest",
+        Actor::Chief(chief) => chief.agent.as_str(),
     }
 }
 

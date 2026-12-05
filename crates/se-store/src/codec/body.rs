@@ -222,12 +222,12 @@ fn other_body(
         "effect.offered" => effect_offered(c, v, scope)?,
         "effect.settled" => effect_settled(v)?,
         "integration.recorded" => integration_recorded(v)?,
-        _ => {
-            return Err(fail(
+        _ => se_store_codec::chief::decode(kind, &v)?.ok_or_else(|| {
+            fail(
                 StoreErrorCode::Unreadable,
                 format!("unsupported stored event kind {kind}"),
-            ));
-        }
+            )
+        })?,
     })
 }
 

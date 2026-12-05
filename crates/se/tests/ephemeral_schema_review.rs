@@ -33,7 +33,10 @@ fn version(f: &Fixture) -> Result<u32, Box<dyn std::error::Error>> {
 fn schema_sixteen(f: &Fixture) -> Check {
     seed(f)?;
     database(f)?.execute_batch(
-        "DROP TABLE published_turns;
+        "DROP TABLE coordination_chiefs;
+         DROP TABLE coordination_attachments;
+         DROP TABLE coordination_home;
+         DROP TABLE published_turns;
          DROP INDEX principals_retired;
          ALTER TABLE principals DROP COLUMN ephemeral_ttl_seconds;
          ALTER TABLE principals DROP COLUMN ephemeral_one_shot;

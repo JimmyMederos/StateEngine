@@ -10,8 +10,8 @@ impl SqliteSnapshot {
         budget: ReadBudget,
     ) -> StoreResult<Page<ProjectionRecord>> {
         let p = self.project_bytes()?;
-        if let Visibility::SelfOnly(agent) = &self.scope.visibility {
-            let a = self.agent_bytes(agent)?;
+        if let Some(agent) = self.self_agent() {
+            let a = self.agent_bytes(&agent)?;
             return self.list_heads(
                 "processes",
                 "first_seq",
@@ -37,9 +37,9 @@ impl SqliteSnapshot {
         let p = self.project_bytes()?;
         let mut filter = String::from("project_id=? AND state IN ('pending','offered')");
         let mut keys = vec![blob(p)];
-        if let Visibility::SelfOnly(agent) = &self.scope.visibility {
+        if let Some(agent) = self.self_agent() {
             filter.push_str(" AND principal_id=?");
-            keys.push(blob(self.agent_bytes(agent)?));
+            keys.push(blob(self.agent_bytes(&agent)?));
         }
         self.list_heads("effects", "requested_seq", &filter, keys, budget)
     }
@@ -49,8 +49,8 @@ impl SqliteSnapshot {
         self.point_reader("effect")?;
         let p = self.project_bytes()?;
         let id = id.as_bytes().to_vec();
-        if let Visibility::SelfOnly(agent) = &self.scope.visibility {
-            let a = self.agent_bytes(agent)?;
+        if let Some(agent) = self.self_agent() {
+            let a = self.agent_bytes(&agent)?;
             return self.head(
                 "effects",
                 "project_id=? AND effect_id=? AND principal_id=?",
@@ -71,7 +71,7 @@ impl SqliteSnapshot {
         &mut self,
         budget: ReadBudget,
     ) -> StoreResult<Page<ProjectionRecord>> {
-        if let Visibility::SelfOnly(_) = &self.scope.visibility {
+        if self.self_agent().is_some() {
             return Err(fail(
                 StoreErrorCode::ScopeMismatch,
                 "integration records are owner metadata",

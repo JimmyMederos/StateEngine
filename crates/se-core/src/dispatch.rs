@@ -240,6 +240,22 @@ impl Kernel {
             AnyOp::AssignmentList(input) => plan_assignment_list(input, cx),
             AnyOp::CaptainShow(_) => complete_step(crate::ops::captain::show(cx)),
             AnyOp::CaptainSet(input) => plan_captain_set(self, input, cx),
+            AnyOp::ChiefShow(_) => complete_step(crate::chief::show(cx)),
+            AnyOp::ChiefInit(input) => {
+                let configuration = self.configuration.as_ref().ok_or_else(|| {
+                    scope::unreadable(
+                        "Chief of Staff profile",
+                        "adapter-resolved ConfigFile must be bound using Kernel::with_configuration",
+                    )
+                })?;
+                crate::chief::init(self, input, configuration, cx)
+            }
+            AnyOp::ChiefAttach(input) => {
+                crate::chief::attachment(self, input.idempotency_key, false, cx)
+            }
+            AnyOp::ChiefRevoke(input) => {
+                crate::chief::attachment(self, input.idempotency_key, true, cx)
+            }
             AnyOp::CaptainClear(input) => plan_captain_clear(self, input, cx),
             AnyOp::ConfigGet(input) => plan_config_get(input, cx),
             AnyOp::ConfigSet(input) => plan_config_set(self, input, cx),
@@ -298,6 +314,7 @@ impl Kernel {
             Then::Assignment(then) => crate::ops::assignment::committed(then, receipt, cx),
             Then::PublishTurn(then) => crate::ops::publish_turn::committed(then, receipt, cx),
             Then::Captain(then) => crate::ops::captain::committed(then, receipt, cx),
+            Then::Chief(then) => crate::chief::committed(then, receipt, cx),
             Then::AgentConfig(then) => {
                 Ok(crate::ops::agent_config_receipt::committed(then, receipt, cx)?.into())
             }

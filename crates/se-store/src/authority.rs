@@ -73,7 +73,8 @@ pub(crate) fn require(
         (Actor::Remote(_), Subject::SessionControl(_)) => {
             remote_launch.is_some_and(crate::remote::LaunchAuthority::launches)
         }
-        (Actor::Agent(_) | Actor::Remote(_), Subject::SelfOrOwner) | (Actor::Guest, _) => false,
+        (Actor::Agent(_) | Actor::Remote(_), Subject::SelfOrOwner)
+        | (Actor::Guest | Actor::Chief(_), _) => false,
     };
     if !permitted {
         return Err(fail(

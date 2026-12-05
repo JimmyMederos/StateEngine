@@ -128,10 +128,9 @@ pub struct AgentConfigThen {
 fn agent<R: Snapshot>(selector: &str, cx: &mut Cx<'_, R>) -> Result<AgentId> {
     match scope::selected_actor(cx, selector)? {
         Actor::Agent(agent) => Ok(agent),
-        Actor::Human(_) | Actor::Remote(_) | Actor::Guest => Err(SeError::invalid(
-            "agent selector",
-            "a saved agent, not the owner",
-        )),
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => Err(
+            SeError::invalid("agent selector", "a saved agent, not the owner"),
+        ),
     }
 }
 pub fn get<R: Snapshot>(input: ConfigGet, cx: &mut Cx<'_, R>) -> Result<super::ConfigValueOutput> {

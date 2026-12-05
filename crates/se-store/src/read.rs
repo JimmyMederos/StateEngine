@@ -81,6 +81,7 @@ impl SqliteSnapshot {
         if matches!(scope.admission.actor, Actor::Remote(_))
             || matches!(scope.visibility, Visibility::None)
             || !scope.guest_consistent()
+            || !scope.chief_consistent()
         {
             return Err(fail(
                 StoreErrorCode::ScopeMismatch,
@@ -89,6 +90,15 @@ impl SqliteSnapshot {
         }
         if phase.info.state != StoreState::Ready {
             return Err(fail(StoreErrorCode::NotReady, "store is in maintenance"));
+        }
+        if matches!(scope.visibility, Visibility::Chief(_)) {
+            if phase.info.schema_version < crate::chief::SCHEMA {
+                return Err(fail(
+                    StoreErrorCode::NotReady,
+                    "the Chief of Staff needs a store upgrade",
+                ));
+            }
+            crate::chief::require_reader(&phase.db, &scope)?;
         }
         Ok(Self {
             db: phase.db,

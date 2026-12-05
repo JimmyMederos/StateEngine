@@ -1,4 +1,5 @@
 //! Clap consumes the operation catalogue; no filesystem or ambient configuration is read here.
+mod chief;
 mod remote;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use remote::command as remote_command;
@@ -82,7 +83,7 @@ impl CommonArgs {
         selections.validate()?;
         Ok(Self {
             home: text(m, "home").map(PathBuf::from),
-            project: text(m, "project"),
+            project: chief::selected_project(name, m)?,
             json: flag(m, "json"),
             quiet: flag(m, "quiet"),
             no_color: flag(m, "no_color"),
@@ -335,6 +336,7 @@ fn insert(command: Command, path: &[&'static str], name: &str, hidden: bool) -> 
 fn input_command(name: &str, c: Command) -> Command {
     let c = match name {
         name if name.starts_with("atlas.") => atlas::command(name, c),
+        name if name.starts_with("chief.") => chief::command(name, c),
         "remote.list" | "remote.watch" | "remote.send" | "remote.launch" | "remote.stop"
         | "remote.delegate" | "client.watch" => remote_command(name, c),
         _ => c,

@@ -36,7 +36,7 @@ pub fn target<R: Snapshot>(
         }
         return match scope::selected_actor(cx, selector)? {
             Actor::Agent(agent) => Ok(agent),
-            Actor::Human(_) | Actor::Remote(_) | Actor::Guest => {
+            Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
                 Err(SeError::invalid("launch target", "a saved agent"))
             }
         };
@@ -44,7 +44,7 @@ pub fn target<R: Snapshot>(
     match (selected, &cx.admission.actor) {
         (Some(agent), _) => Ok(agent.clone()),
         (None, Actor::Agent(agent)) => Ok(agent.clone()),
-        (None, Actor::Human(_) | Actor::Remote(_) | Actor::Guest) => {
+        (None, Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_)) => {
             Err(SeError::invalid("agent selector", "--agent AGENT"))
         }
     }

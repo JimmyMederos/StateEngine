@@ -54,6 +54,9 @@ pub enum Actor {
     Remote(se_types::remote::RemotePrincipalId),
     /// An identity-free, project-scoped native reader. Never a roster entry.
     Guest,
+    /// The Chief of Staff acting on one attached project. Never a principal
+    /// of that project; every write and read rechecks the attachment.
+    Chief(Box<crate::ChiefRef>),
 }
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Scope {
@@ -100,10 +103,14 @@ pub enum Visibility {
     Owner,
     SelfOnly(AgentId),
     SharedProject(AgentId),
+    /// The Chief of Staff on one attached project: project metadata, and only
+    /// mail it sent or received. Never crew private mail, transcripts or
+    /// capture sources.
+    Chief(Box<crate::ChiefRef>),
 }
 impl Visibility {
     pub fn project_metadata_is_scoped(&self) -> bool {
-        matches!(self, Self::SelfOnly(_) | Self::Guest)
+        matches!(self, Self::SelfOnly(_) | Self::Guest | Self::Chief(_))
     }
 }
 #[derive(Clone, Debug)]
@@ -126,6 +133,22 @@ impl ReadScope {
         ) {
             (Actor::Guest, Scope::Project(_), None, Visibility::Guest) => true,
             (Actor::Guest, _, _, _) | (_, _, _, Visibility::Guest) => false,
+            _ => true,
+        }
+    }
+    /// Chief visibility is valid only for the same Chief of Staff, without a
+    /// session, on one project other than its own coordination home.
+    pub fn chief_consistent(&self) -> bool {
+        match (
+            &self.admission.actor,
+            &self.admission.scope,
+            &self.admission.session,
+            &self.visibility,
+        ) {
+            (Actor::Chief(actor), Scope::Project(project), None, Visibility::Chief(seen)) => {
+                actor == seen && *project != actor.home
+            }
+            (Actor::Chief(_), _, _, _) | (_, _, _, Visibility::Chief(_)) => false,
             _ => true,
         }
     }

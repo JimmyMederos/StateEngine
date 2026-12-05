@@ -132,6 +132,7 @@ pub fn read_scope(admission: &Admission) -> se_store::ReadScope {
         Actor::Agent(agent) => se_store::Visibility::SelfOnly(agent.clone()),
         Actor::Remote(_) => se_store::Visibility::None,
         Actor::Guest => se_store::Visibility::Guest,
+        Actor::Chief(chief) => se_store::Visibility::Chief(chief.clone()),
     };
     se_store::ReadScope {
         admission: admission.clone(),

@@ -397,7 +397,11 @@ pub trait Snapshot {
     /// Excludes runtime.* facts before matching/snippet construction.
     fn search(&mut self, query: SearchQuery, budget: ReadBudget) -> StoreResult<SearchPage>;
     /// Non-mail mutable lists are labelled live keysets; Page describes this read only.
+    /// Active repository projects. The coordination home is never listed;
+    /// read it with `coordination`.
     fn projects(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
+    /// The Owner's coordination home and project attachments.
+    fn coordination(&mut self) -> StoreResult<Read<Coordination>>;
     /// Owner-only targeted lookup of removed registrations, retaining all matches
     /// so callers cannot silently resolve reused names or roots.
     fn removed_projects(

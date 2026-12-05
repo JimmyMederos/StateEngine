@@ -12,6 +12,7 @@ mod backup_context;
 mod captain;
 pub mod channel;
 mod checkpoint_task;
+mod chief;
 mod codec;
 mod completion;
 mod creator;

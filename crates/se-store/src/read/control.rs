@@ -162,7 +162,7 @@ impl SqliteSnapshot {
             Visibility::Owner => return Ok(()),
             // The closed remote launch port reads under its own grant.
             Visibility::None if self.remote_launch_grant.is_some() => return Ok(()),
-            Visibility::None | Visibility::Guest => {
+            Visibility::None | Visibility::Guest | Visibility::Chief(_) => {
                 return Err(fail(
                     StoreErrorCode::ScopeMismatch,
                     "no local resume authority",
@@ -223,7 +223,7 @@ impl SqliteSnapshot {
         };
         match &self.scope.visibility {
             Visibility::None if self.remote_launch_grant.is_some() => (),
-            Visibility::None | Visibility::Guest => {
+            Visibility::None | Visibility::Guest | Visibility::Chief(_) => {
                 return Err(fail(
                     StoreErrorCode::ScopeMismatch,
                     "no local control authority",

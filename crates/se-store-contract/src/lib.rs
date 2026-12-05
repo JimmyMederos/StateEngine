@@ -2,6 +2,7 @@
 pub mod assignment;
 mod attended_setup;
 pub mod channel;
+pub mod chief;
 #[doc(hidden)]
 pub mod error;
 mod event;
@@ -15,6 +16,7 @@ pub mod remote;
 mod session_ref;
 mod timings;
 pub use attended_setup::*;
+pub use chief::ChiefRef;
 pub use error::{StoreDetail, StoreError, StoreErrorCode, StoreIoStage, StoreResult};
 pub use event::*;
 pub use model::*;
@@ -26,6 +28,6 @@ pub use timings::*;
 pub mod values {
     pub use crate::{
         StoreDetail, StoreError, StoreErrorCode, StoreIoStage, StoreResult, attended_setup::*,
-        event::*, model::*, query::*, session_ref::*, timings::*,
+        chief::*, event::*, model::*, query::*, session_ref::*, timings::*,
     };
 }

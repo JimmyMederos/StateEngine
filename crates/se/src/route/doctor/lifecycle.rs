@@ -34,6 +34,7 @@ pub(super) fn checks<R: ReadStore>(
             Actor::Human(human) => format!("owner {human}"),
             Actor::Remote(principal) => format!("remote device {principal}"),
             Actor::Guest => "invalid guest process".into(),
+            Actor::Chief(_) => "invalid Chief of Staff process".into(),
         };
         let mut row = check(
             &format!("runtime.launch.{}", entry.identity.record),

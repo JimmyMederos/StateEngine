@@ -290,12 +290,23 @@ A project captain or its owner can open work with `se assignment write --action 
 
 Crew can omit the recipient for a `question`, `blocker`, or `done` message to send it to the current captain. Explicit recipients and verified reply routes continue to work. A missing or changed captain produces a refusal rather than guessing a destination.
 
+## Chief of Staff
+
+The Owner can set up one Chief of Staff per data home with `se chief init`. It lives in its own coordination home, which holds its saved agent, profile and records without any repository; the coordination home never appears in project lists, pickers or `se status --all`, and cannot be selected with `-p`. The Chief of Staff may act only on projects their Owner attaches with `se chief attach PROJECT`; `se chief revoke PROJECT` ends that at once, because every Chief of Staff write and read checks the attachment in the same store transaction. Projects that are never attached see no change.
+
+| Name | CLI path | MCP tool or reason for none | Auth | Effect | Inputs | Output | Journey |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `chief.init` | `chief init [--name NAME] [--provider claude\|codex]` | none — only the owner sets up the Chief of Staff; use se chief init from an owner terminal | owner | write | optional saved name (default `chief`), optional provider; required request key | `ChiefInitOutput`: whether this call created the home, the home and its Chief of Staff, and the write receipt when created | J3 |
+| `chief.show` | `chief show` | none — only the owner inspects the Chief of Staff and its attached projects; use se chief show | owner | read | none | `ChiefShowOutput`: the coordination home and Chief of Staff or explicit absence, and every attachment with its project name read and state | J3 |
+| `chief.attach` | `chief attach PROJECT` | none — only the project owner attaches a project to the Chief of Staff; use se chief attach from an owner terminal | owner | write | registered project name or ID (selects it like `-p`); required request key | `ChiefAttachOutput`: attached project and write receipt | J3 |
+| `chief.revoke` | `chief revoke PROJECT` | none — only the project owner revokes a Chief of Staff attachment; use se chief revoke from an owner terminal | owner | write | registered project name or ID (selects it like `-p`); required request key | `ChiefRevokeOutput`: revoked project and write receipt | J3 |
+
 ## Generated command inventory
 
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 68 operations (61 core, 7 Atlas), 32 MCP tools (30 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 72 operations (65 core, 7 Atlas), 32 MCP tools (30 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -325,6 +336,10 @@ Registered: 68 operations (61 core, 7 Atlas), 32 MCP tools (30 core, 2 Atlas). P
 | `captain.clear` | captain clear | none | owner | write |
 | `assignment.write` | assignment write | `stateengine_assignment_write` | either | write |
 | `assignment.list` | assignment list | `stateengine_assignment_list` | either | read |
+| `chief.init` | chief init | none | owner | write |
+| `chief.show` | chief show | none | owner | read |
+| `chief.attach` | chief attach | none | owner | write |
+| `chief.revoke` | chief revoke | none | owner | write |
 | `captain.show` | captain show | `stateengine_captain_show` | either | read |
 | `project.move` | project move | none | owner | write |
 | `worktree.remove` | worktree remove | none | either | custody |

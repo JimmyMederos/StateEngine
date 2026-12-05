@@ -52,7 +52,8 @@ impl ReadPhase {
                 Ok::<_, Box<StoreError>>((p, a))
             })
             .transpose()?;
-        let mut query=self.db.prepare("SELECT a.project_id,a.principal_id FROM principals a JOIN projects p USING(project_id) WHERE a.principal_kind='agent' AND p.state='active' AND (?1 IS NULL OR a.project_id>?1 OR (a.project_id=?1 AND a.principal_id>?2)) ORDER BY a.project_id,a.principal_id LIMIT ?3").map_err(sql)?;
+        let home = crate::chief::not_home_at(&self.db, "p.project_id")?;
+        let mut query=self.db.prepare(&format!("SELECT a.project_id,a.principal_id FROM principals a JOIN projects p USING(project_id) WHERE a.principal_kind='agent' AND p.state='active'{home} AND (?1 IS NULL OR a.project_id>?1 OR (a.project_id=?1 AND a.principal_id>?2)) ORDER BY a.project_id,a.principal_id LIMIT ?3")).map_err(sql)?;
         let rows = query
             .query_map(
                 rusqlite::params![

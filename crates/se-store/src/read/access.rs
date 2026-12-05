@@ -86,6 +86,17 @@ impl SqliteSnapshot {
             }
             Visibility::Owner | Visibility::SharedProject(_) => true,
             Visibility::Guest => self.scope.guest_event_visible(e),
+            // Its own writes and the project facts that bound it; nothing
+            // private to the project's agents.
+            Visibility::Chief(chief) => {
+                e.header.actor == Actor::Chief(chief.clone())
+                    || matches!(
+                        e.body,
+                        EventBody::ProjectCaptainChanged { .. }
+                            | EventBody::ProjectAttached { .. }
+                            | EventBody::ProjectAttachmentRevoked { .. }
+                    )
+            }
             Visibility::SelfOnly(a) => {
                 let who = Actor::Agent(a.clone());
                 if e.header.actor == who {
@@ -229,7 +240,7 @@ impl SqliteSnapshot {
             Visibility::Owner | Visibility::SharedProject(_) => Ok(PointReader::All),
             Visibility::SelfOnly(_) => Ok(PointReader::Agents),
             Visibility::None if self.remote_launch_grant.is_some() => Ok(PointReader::Agents),
-            Visibility::None | Visibility::Guest => Err(hidden(what)),
+            Visibility::None | Visibility::Guest | Visibility::Chief(_) => Err(hidden(what)),
         }
     }
     /// One point lookup's answer, as the reader may see it.
@@ -262,8 +273,21 @@ impl SqliteSnapshot {
                     Err(error) => return Err(error),
                 }
             }
-            Visibility::None | Visibility::Guest => false,
+            Visibility::None | Visibility::Guest | Visibility::Chief(_) => false,
         })
+    }
+    /// The one agent a scoped reader reads for: a self-only agent, or the
+    /// Chief of Staff's own agent on an attached project, where it is never
+    /// a principal and so owns no records. Owner and guest readers have none.
+    pub(super) fn self_agent(&self) -> Option<AgentId> {
+        match &self.scope.visibility {
+            Visibility::SelfOnly(agent) => Some(agent.clone()),
+            Visibility::Chief(chief) => Some(chief.agent.clone()),
+            Visibility::Owner
+            | Visibility::SharedProject(_)
+            | Visibility::Guest
+            | Visibility::None => None,
+        }
     }
     pub(super) fn absent<T>(&self, what: &str) -> Read<T> {
         Read::Absent {
@@ -336,8 +360,8 @@ impl SqliteSnapshot {
         connection::project_id(&self.db, &self.scope.admission.scope, false)
     }
     pub(super) fn agent_bytes(&self, a: &AgentId) -> StoreResult<Vec<u8>> {
-        if let Visibility::SelfOnly(own) = &self.scope.visibility
-            && own != a
+        if let Some(own) = self.self_agent()
+            && own != *a
         {
             return Err(fail(
                 StoreErrorCode::ScopeMismatch,

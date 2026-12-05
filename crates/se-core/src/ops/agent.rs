@@ -51,30 +51,13 @@ pub fn create<R: Snapshot>(
     require_create_grant(cx)?;
     let normalized = serde_json::to_value(&input)
         .map_err(|error| scope::unreadable("agent creation intent", &error.to_string()))?;
-    let binding =
-        crate::harness_selection::resolve(configuration, input.provider, input.harness.as_deref())?;
-    let provider = binding.provider;
-    let harness = binding.harness;
     if matches!(cx.admission.actor, Actor::Agent(_)) && !input.provider_settings.is_empty() {
         return Err(SeError::invalid(
             "provider_settings",
             "agent callers cannot supply custom provider_settings or base_url",
         ));
     }
-    input.provider_settings.validate(provider)?;
-    let defaults = configuration.provider(provider);
-    let named_profile = input.profile.as_deref().unwrap_or(&defaults.profile);
-    let permission = match configuration
-        .resolve_profile(named_profile, provider, false)?
-        .sandbox
-    {
-        EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
-        EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,
-        EffectiveSandbox::Bypass => PermissionProfile::NamedFullBypass,
-    };
-    let model = input
-        .model
-        .or_else(|| (!defaults.model.is_empty()).then(|| defaults.model.clone()));
+    let profile = new_profile(configuration, &input)?;
     let facts = kernel.facts()?;
     let agent = facts.agent.clone();
     let identity = kernel.event(
@@ -93,16 +76,7 @@ pub fn create<R: Snapshot>(
     let mut profile = kernel.event(
         EventBody::ProfileSaved {
             agent,
-            profile: Profile {
-                provider_settings: *input.provider_settings,
-                provider: provider.into(),
-                model,
-                permission,
-                harness,
-                named_profile: named_profile.to_owned(),
-                effort: None,
-                external: input.external,
-            },
+            profile,
             expected: Expected::Absent,
         },
         cx,
@@ -112,6 +86,39 @@ pub fn create<R: Snapshot>(
     let mut batch = kernel.batch("agent.create", key.clone(), normalized, identity, cx)?;
     batch.events.push(profile);
     Ok((batch, AgentCreateThen { request: key }))
+}
+
+/// The saved launch profile for a new agent: its provider or harness, the
+/// named permission profile resolved against this machine's configuration,
+/// and the configured default model when none is named.
+pub(crate) fn new_profile(configuration: &ConfigFile, input: &AgentCreate) -> Result<Profile> {
+    let binding =
+        crate::harness_selection::resolve(configuration, input.provider, input.harness.as_deref())?;
+    let provider = binding.provider;
+    input.provider_settings.validate(provider)?;
+    let defaults = configuration.provider(provider);
+    let named_profile = input.profile.as_deref().unwrap_or(&defaults.profile);
+    let permission = match configuration
+        .resolve_profile(named_profile, provider, false)?
+        .sandbox
+    {
+        EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
+        EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,
+        EffectiveSandbox::Bypass => PermissionProfile::NamedFullBypass,
+    };
+    Ok(Profile {
+        provider_settings: *input.provider_settings.clone(),
+        provider: provider.into(),
+        model: input
+            .model
+            .clone()
+            .or_else(|| (!defaults.model.is_empty()).then(|| defaults.model.clone())),
+        permission,
+        harness: binding.harness,
+        named_profile: named_profile.to_owned(),
+        effort: None,
+        external: input.external,
+    })
 }
 
 fn require_create_grant<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<()> {
@@ -281,7 +288,7 @@ pub fn rename<R: Snapshot>(
         Some(agent) => agent,
         None => match scope::selected_actor(cx, &input.agent)? {
             Actor::Agent(agent) => agent,
-            Actor::Human(_) | Actor::Remote(_) | Actor::Guest => {
+            Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
                 return Err(SeError::invalid(
                     "agent selector",
                     "a saved agent, not the owner",

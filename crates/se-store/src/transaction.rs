@@ -659,6 +659,10 @@ fn security<T>(b: &EventBody<T>) -> bool {
             | RuntimeOwnerEstablished { .. }
             | RuntimeHandoverRecorded { .. }
             | ProjectCaptainChanged { .. }
+            | CoordinationHomeCreated { .. }
+            | ChiefDesignated { .. }
+            | ProjectAttached { .. }
+            | ProjectAttachmentRevoked { .. }
             | CaptainMessageRouted { .. }
             | AssignmentOpened { .. }
             | AssignmentTransitioned { .. }

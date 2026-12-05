@@ -151,7 +151,7 @@ fn authorize(
     principal: Option<&[u8]>,
 ) -> StoreResult<()> {
     let own = match (&h.actor, principal) {
-        (Actor::Remote(_) | Actor::Guest, _) => false,
+        (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => false,
         (Actor::Agent(_), Some(a)) => actor_key(c, &h.actor, scope, false)? == a,
         (Actor::Agent(_), None) => false,
         (Actor::Human(_), _) => super::project::is_owner(c, h, p)?,

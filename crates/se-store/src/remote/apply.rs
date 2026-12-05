@@ -56,7 +56,9 @@ fn scope(c: &Connection, scope: &RemoteScope) -> StoreResult<()> {
         let mut namespace = vec![1];
         namespace.extend_from_slice(&project);
         let agent = crate::identity::key(c, "agent", t.agent.as_str(), &namespace, false)?;
-        let exists:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM principals a JOIN projects p USING(project_id) WHERE a.project_id=? AND a.principal_id=? AND a.principal_kind='agent' AND p.state='active')",rusqlite::params![project,agent],|r|r.get(0)).map_err(sql)?;
+        // A remote grant never names a coordination home agent.
+        let home = crate::chief::not_home_at(c, "p.project_id")?;
+        let exists:bool=c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM principals a JOIN projects p USING(project_id) WHERE a.project_id=? AND a.principal_id=? AND a.principal_kind='agent' AND p.state='active'{home})"),rusqlite::params![project,agent],|r|r.get(0)).map_err(sql)?;
         if !exists {
             return Err(denied());
         }

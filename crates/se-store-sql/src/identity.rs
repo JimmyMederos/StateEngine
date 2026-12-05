@@ -137,6 +137,9 @@ pub fn actor(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Actor> 
             )?));
         }
     }
+    if let Some(chief) = chief(db, bytes, scope)? {
+        return Ok(Actor::Chief(Box::new(chief)));
+    }
     let owner: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM owners WHERE human_id=?)")
         .map_err(sql)?
@@ -180,6 +183,35 @@ pub fn actor(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Actor> 
         wire(db, "agent", bytes, scope)?,
         scope,
     )?))
+}
+
+/// The Chief of Staff, when `bytes` is an agent ever designated Chief of
+/// Staff writing in a project other than its coordination home. A later
+/// designation never changes who wrote an earlier event.
+fn chief(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Option<crate::ChiefRef>> {
+    if crate::connection::info(db)?.schema_version < 20 {
+        return Ok(None);
+    }
+    let home: Option<Vec<u8>> = db
+        .prepare_cached("SELECT home_id FROM coordination_chiefs WHERE chief_id=?")
+        .map_err(sql)?
+        .query_row([bytes], |r| crate::sql_value::value(r, 0))
+        .optional()
+        .map_err(sql)?;
+    let Some(home) = home else {
+        return Ok(None);
+    };
+    if scope.get(1..) == Some(home.as_slice()) {
+        return Ok(None);
+    }
+    let mut home_scope = vec![1];
+    home_scope.extend_from_slice(&home);
+    Ok(Some(crate::ChiefRef {
+        home: wire(db, "project", &home, &[0])?
+            .try_into()
+            .map_err(invalid)?,
+        agent: decode_agent(db, wire(db, "agent", bytes, &home_scope)?, &home_scope)?,
+    }))
 }
 
 /// A contextual decoder for source-registered custom agent spellings. This

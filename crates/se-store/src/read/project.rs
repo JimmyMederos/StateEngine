@@ -2,6 +2,20 @@
 use super::*;
 
 impl SqliteSnapshot {
+    /// One project's head. The coordination home is not a repository
+    /// project, so its exact ID finds nothing, exactly as its name does.
+    pub(super) fn project_head(&self, p: &[u8]) -> StoreResult<Read<ProjectionRecord>> {
+        let filter = crate::chief::project_filter(self.info.schema_version, "project_id=?");
+        self.head("projects", &filter, &[&p], Some("first_seq"))
+    }
+    /// Active repository projects; the coordination home is never listed.
+    pub(super) fn active_projects(
+        &mut self,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>> {
+        let filter = crate::chief::project_filter(self.info.schema_version, "state='active'");
+        self.list_heads("projects", "first_seq", &filter, vec![], budget)
+    }
     pub(super) fn read_removed_projects(
         &mut self,
         query: RemovedProjectQuery,

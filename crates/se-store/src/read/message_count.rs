@@ -19,10 +19,10 @@ impl SqliteSnapshot {
         };
         let to = query.recipient.as_ref().map(actor_key).transpose()?;
         let from = query.sender.as_ref().map(actor_key).transpose()?;
-        let own = match &self.scope.visibility {
-            Visibility::SelfOnly(agent) => Some(self.agent_bytes(agent)?),
-            _ => None,
-        };
+        let own = self
+            .self_agent()
+            .map(|agent| self.agent_bytes(&agent))
+            .transpose()?;
         // The common inbox count is a maintained projection, so it remains O(1).
         // Filtered counts traverse matching index entries, never mail bodies/events.
         if query.unread_only

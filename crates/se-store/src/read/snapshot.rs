@@ -211,7 +211,7 @@ impl Snapshot for SqliteSnapshot {
             ));
         }
         let p = key(&self.db, "project", id.as_str(), &[0], false)?;
-        self.head("projects", "project_id=?", &[&p], Some("first_seq"))
+        self.project_head(&p)
     }
     fn project_captain(&mut self) -> StoreResult<Read<ProjectionRecord>> {
         if self.info.schema_version < 14 {
@@ -469,7 +469,10 @@ impl Snapshot for SqliteSnapshot {
                 "project enumeration is owner-only",
             ));
         }
-        self.list_heads("projects", "first_seq", "state='active'", vec![], _budget)
+        self.active_projects(_budget)
+    }
+    fn coordination(&mut self) -> StoreResult<Read<Coordination>> {
+        crate::chief::coordination(&self.db, self.info.schema_version, &self.scope)
     }
     fn removed_projects(
         &mut self,
@@ -627,8 +630,8 @@ impl Snapshot for SqliteSnapshot {
     fn sessions(&mut self, _budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>> {
         self.require_local_port()?;
         let p = self.project_bytes()?;
-        if let Visibility::SelfOnly(agent) = &self.scope.visibility {
-            let a = self.agent_bytes(agent)?;
+        if let Some(agent) = self.self_agent() {
+            let a = self.agent_bytes(&agent)?;
             self.list_heads(
                 "sessions",
                 "first_seq",

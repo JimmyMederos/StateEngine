@@ -1,5 +1,6 @@
 mod acp;
 mod administration;
+mod chief;
 mod continuity;
 mod control;
 mod doctor;
@@ -134,6 +135,7 @@ fn render_human(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
         HumanKind::PublishTurn => render_publish_turn(value, out),
         HumanKind::Principal => render_principal(value, out),
         HumanKind::Captain => render_captain(kind, value, out),
+        HumanKind::Chief => chief::render(value, out),
         HumanKind::ConfigReceipt
         | HumanKind::ConfigValue
         | HumanKind::ConfigPage

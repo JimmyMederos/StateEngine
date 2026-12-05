@@ -11,6 +11,10 @@ pub enum EventKind {
     RemoteDelegateAttributed,
     RemoteMailboxRecorded,
     ProjectCaptainChanged,
+    CoordinationHomeCreated,
+    ChiefDesignated,
+    ProjectAttached,
+    ProjectAttachmentRevoked,
     AssignmentOpened,
     AssignmentTransitioned,
     CaptainMessageRouted,
@@ -103,6 +107,32 @@ pub enum EventBody<T> {
     CaptainMessageRouted {
         message_event: EventId,
         captain: Actor,
+    },
+    /// The data home's one rootless coordination home, created by its Owner
+    /// in the home's own scope. It is never a repository project.
+    CoordinationHomeCreated {
+        home: ProjectId,
+        name: String,
+        owner: HumanId,
+        expected: Expected,
+    },
+    /// The coordination home agent that acts as Chief of Staff.
+    ChiefDesignated {
+        home: ProjectId,
+        chief: AgentId,
+        expected: Expected,
+    },
+    /// The project's Owner grants the Chief of Staff this project.
+    ProjectAttached {
+        project: ProjectId,
+        home: ProjectId,
+        expected: Expected,
+    },
+    /// The project's Owner withdraws that grant; it takes effect at once.
+    ProjectAttachmentRevoked {
+        project: ProjectId,
+        home: ProjectId,
+        expected: Expected,
     },
     AssignmentOpened {
         project: ProjectId,

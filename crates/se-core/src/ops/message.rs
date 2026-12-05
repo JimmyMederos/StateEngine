@@ -172,7 +172,9 @@ fn full_command<R: Snapshot>(
         if let Some(actor) = actor {
             let selector = match actor {
                 Actor::Human(_) => original.unwrap_or("owner").to_owned(),
-                Actor::Agent(_) | Actor::Remote(_) | Actor::Guest => actor.wire().to_owned(),
+                Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
+                    actor.wire().to_owned()
+                }
             };
             command.extend([flag.into(), selector]);
         }
@@ -409,7 +411,7 @@ fn scope_denied<R: Snapshot>(cx: &Cx<'_, R>, filter: &str) -> SeError {
                 agent: agent.clone(),
             }))
         }
-        Actor::Human(_) | Actor::Remote(_) | Actor::Guest => {
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
             SeError::invalid("mail filters", filter)
         }
     }

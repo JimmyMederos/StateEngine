@@ -20,9 +20,9 @@ impl SqliteSnapshot {
             .unwrap_or_else(|| vec![recipient.clone()]);
         let visible = audience
             .into_iter()
-            .filter(|who| match &self.scope.visibility {
-                Visibility::SelfOnly(agent) if sender != &Actor::Agent(agent.clone()) => {
-                    who == &Actor::Agent(agent.clone())
+            .filter(|who| match self.self_agent() {
+                Some(agent) if sender != &Actor::Agent(agent.clone()) => {
+                    *who == Actor::Agent(agent)
                 }
                 _ => true,
             })

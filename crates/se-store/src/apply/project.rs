@@ -31,10 +31,10 @@ pub(super) fn owner(c: &Connection, p: &[u8]) -> StoreResult<Option<String>> {
         .flatten())
 }
 /// Whether the admitted actor is the project's owner.
-pub(super) fn is_owner(c: &Connection, h: &EventHeader, p: &[u8]) -> StoreResult<bool> {
+pub(crate) fn is_owner(c: &Connection, h: &EventHeader, p: &[u8]) -> StoreResult<bool> {
     Ok(match &h.actor {
         Actor::Human(human) => owner(c, p)?.as_deref() == Some(human.as_str()),
-        Actor::Agent(_) | Actor::Remote(_) | Actor::Guest => false,
+        Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => false,
     })
 }
 /// Each live fact that must be gone before a tombstone, with its remedy.

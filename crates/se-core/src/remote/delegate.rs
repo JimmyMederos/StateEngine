@@ -49,7 +49,7 @@ pub fn admit_source_delegate<R: Snapshot>(
                 .require_allowed(provider, profile)?;
         }
         Actor::Human(_) => (),
-        Actor::Remote(_) | Actor::Guest => {
+        Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
             return Err(SeError::invalid(
                 "remote delegate caller",
                 "a local Owner terminal or a launched agent session",

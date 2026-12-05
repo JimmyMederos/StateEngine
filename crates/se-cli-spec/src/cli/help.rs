@@ -8,6 +8,7 @@
 pub(super) fn group(name: &str) -> Option<&'static str> {
     Some(match name {
         "captain" => "Set or inspect the project captain",
+        "chief" => "Set up the Chief of Staff and choose the projects it may act on",
         "assignment" => "Open, update and list project assignments",
         "project" => "Manage registered projects",
         "worktree" => "Manage linked Git worktrees safely",
@@ -35,6 +36,10 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "assignment.write" => "Open or update an assignment",
         "assignment.list" => "List open assignments",
         "captain.show" => "Show the project captain",
+        "chief.init" => "Set up the Chief of Staff in its own coordination home",
+        "chief.show" => "Show the Chief of Staff and the projects attached to it",
+        "chief.attach" => "Let the Chief of Staff act on a project",
+        "chief.revoke" => "Stop the Chief of Staff acting on a project, effective now",
         "identity.whoami" => "Show your bound identity, session and grants",
         "client.watch" => "Watch live and durable agent activity with bounded waits",
         "remote.list" => "List the agents allowed by a saved remote binding",

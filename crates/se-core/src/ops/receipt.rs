@@ -194,10 +194,18 @@ pub(crate) fn write_fields(receipt: &CommitReceipt, event: &StoredEvent) -> Resu
             "immutable primary event or writer differs from its actual completion",
         ));
     }
+    write_fields_at(receipt, event.recorded_at_us)
+}
+/// The write receipt for a primary event the caller already matched to
+/// `receipt` through another admitted read, recorded at `recorded_at_us`.
+pub(crate) fn write_fields_at(
+    receipt: &CommitReceipt,
+    recorded_at_us: i64,
+) -> Result<WriteReceipt> {
     Ok(WriteReceipt {
         state: commit_state(receipt),
         event_id: receipt.primary_event.clone(),
-        recorded_at: timestamp(event.recorded_at_us)?,
+        recorded_at: timestamp(recorded_at_us)?,
         idempotency_key: key(receipt)?,
         writer: writer(receipt),
     })

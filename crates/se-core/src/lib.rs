@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod atlas_resume;
+pub mod chief;
 pub mod clock;
 /// Synchronous read/batch/typed-continuation seam.
 pub mod commit;

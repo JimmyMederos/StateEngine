@@ -93,8 +93,8 @@ impl SqliteSnapshot {
                 params.push(Value::Blob(k));
             }
         }
-        if let Visibility::SelfOnly(agent) = &self.scope.visibility {
-            self.append_agent_membership(agent, &win, &mut sql, &mut params)?;
+        if let Some(agent) = self.self_agent() {
+            self.append_agent_membership(&agent, &win, &mut sql, &mut params)?;
         }
         append_history_kind_filters(query, exact_session.is_some(), &mut sql, &mut params);
         sql.push_str(if exact_session.is_some() {
