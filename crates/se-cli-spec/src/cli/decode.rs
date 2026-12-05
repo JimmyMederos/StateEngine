@@ -27,7 +27,7 @@ pub fn from_matches_with_key(
         meta.scope,
         Scope::Project | Scope::ProjectOrAll | Scope::Session
     ) && common.project.is_some()
-        && meta.name != "meta.help"
+        && !matches!(meta.name, "meta.help" | "client.watch")
     {
         // A machine-wide operation names its scope instead of repeating a
         // generic selector absence, and gives the working command as typed.

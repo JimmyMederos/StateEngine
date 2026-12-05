@@ -143,7 +143,7 @@ fn dispatch_with_cold_recovery(
     recover_cold: bool,
 ) -> Result<AnyOutput> {
     let observation_deadline = super::session_observation::deadline()?;
-    let op = match route_without_store(cx, op, diagnostic)? {
+    let mut op = match route_without_store(cx, op, diagnostic)? {
         ControlFlow::Break(output) => return Ok(output),
         ControlFlow::Continue(op) => op,
     };
@@ -181,6 +181,7 @@ fn dispatch_with_cold_recovery(
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;
+    super::watch_targets::prepare(&mut op, &caller.admission, &mut snapshot)?;
     select::apply(cx, &mut snapshot, &mut caller.admission, &op)?;
     if let se_store::Scope::Project(project) = &caller.admission.scope {
         snapshot
@@ -188,7 +189,11 @@ fn dispatch_with_cold_recovery(
             .map_err(|e| store_error(&e))?;
     }
     let mut selections = cx.selections.clone();
-    if let se_store::Scope::Project(project) = &caller.admission.scope {
+    // The native watch route admits the machine owner and checks ownership
+    // of the exact targets resolved here.
+    if let AnyOp::ClientWatch(input) = &mut op {
+        super::watch_targets::resolve(input, &caller.admission, &mut snapshot)?;
+    } else if let se_store::Scope::Project(project) = &caller.admission.scope {
         selections.project = Some(project.clone());
     }
     let seat_without_session = cx

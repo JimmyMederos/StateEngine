@@ -2185,6 +2185,7 @@ dependencies = [
 name = "se-types"
 version = "0.1.4"
 dependencies = [
+ "base64",
  "schemars",
  "se-harness-registry",
  "serde",

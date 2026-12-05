@@ -17,7 +17,7 @@ pub enum ViewRequest {
 }
 impl ViewRequest {
     pub fn local(admission: Admission, request: RemoteWatch) -> Result<Self> {
-        request.validate()?;
+        request.validate_local()?;
         let se_store::Actor::Human(owner) = &admission.actor else {
             return Err(SeError::invalid("local view", "native human authority"));
         };

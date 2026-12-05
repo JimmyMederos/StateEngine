@@ -92,8 +92,8 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
     )?;
     writeln!(
         out,
-        "  Continue with --cursors '{}' (disconnect leaves agents working)",
-        serde_json::to_string(&value.cursors).map_err(io::Error::other)?
+        "  Continue with --cursors {} (disconnect leaves agents working)",
+        encode_watch_cursors(&value.cursors).map_err(io::Error::other)?
     )
 }
 pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result<()> {

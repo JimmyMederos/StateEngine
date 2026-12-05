@@ -146,10 +146,14 @@ pub fn apply<S: Snapshot>(
         bound_project_check(snapshot, bound, cx.project.as_deref())?;
         return Ok(());
     }
-    if !matches!(
-        op.meta().scope,
-        registry::Scope::Project | registry::Scope::ProjectOrAll | registry::Scope::Session
-    ) || cx.selections.status_all
+    let project_watch = matches!(op, se_core::ops::AnyOp::ClientWatch(input)
+        if input.request.targets.is_empty() || !input.target_selectors.is_empty() || cx.project.is_some());
+    if (!project_watch
+        && !matches!(
+            op.meta().scope,
+            registry::Scope::Project | registry::Scope::ProjectOrAll | registry::Scope::Session
+        ))
+        || cx.selections.status_all
         || (cx.selections.control_all && cx.project.is_none())
     {
         return Ok(());

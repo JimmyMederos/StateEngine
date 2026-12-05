@@ -66,42 +66,48 @@ pub(super) fn command(name: &str, c: Command) -> Command {
                 .help("Direct message UTF-8 text (1..32768 bytes); - reads stdin"),
         )
     } else {
-        let c = c
+        view_command(name, c)
+    }
+}
+
+fn view_command(name: &str, c: Command) -> Command {
+    let c = c
             .arg(value("target").action(ArgAction::Append).help(
-                "Exact remote project-ID/agent-ID; repeat, or omit for the grant's exact set",
+                if name == "client.watch" {
+                    "Agent name or project/agent pair; repeat, or omit for the current project's saved agents"
+                } else {
+                    "Exact remote project-ID/agent-ID; repeat, or omit for the grant's exact set"
+                },
             ))
             .arg(
                 value("budget")
                     .default_value("32768")
                     .help("Maximum encoded response bytes (1024..65536)"),
             );
-        if name == "remote.list" {
-            c.arg(
-                value("limit")
-                    .default_value("20")
-                    .help("Maximum whole rows (1..100)"),
-            )
-            .arg(value("cursor").help("Opaque continuation from this same remote grant"))
-        } else {
-            c.arg(
-                toggle("measure")
-                    .help("Include host observation ages for matched terminal timing comparisons"),
-            )
-            .arg(
-                toggle("once")
-                    .help("Return one page and exit; otherwise follow with bounded waits"),
-            )
-            .arg(
-                value("wait_ms")
-                    .long("wait-ms")
-                    .default_value("29000")
-                    .help("Bounded wait for this page (0..30000 milliseconds)"),
-            )
-            .arg(value("cursors").help("JSON cursor set returned by the preceding watch page"))
-            .arg(value("visible").help("Exact project-ID/agent-ID currently visible"))
-        }
+    if name == "remote.list" {
+        c.arg(
+            value("limit")
+                .default_value("20")
+                .help("Maximum whole rows (1..100)"),
+        )
+        .arg(value("cursor").help("Opaque continuation from this same remote grant"))
+    } else {
+        c.arg(
+            toggle("measure")
+                .help("Include host observation ages for matched terminal timing comparisons"),
+        )
+        .arg(toggle("once").help("Return one page and exit; otherwise follow with bounded waits"))
+        .arg(
+            value("wait_ms")
+                .long("wait-ms")
+                .default_value("29000")
+                .help("Bounded wait for this page (0..30000 milliseconds)"),
+        )
+        .arg(value("cursors").help("Opaque token or legacy JSON from the preceding watch page"))
+        .arg(value("visible").help("Exact project-ID/agent-ID currently visible"))
     }
 }
+
 pub fn parse_remote_target(text: &str) -> Result<RemoteTarget> {
     let (project, agent) = text
         .split_once('/')
@@ -181,41 +187,60 @@ pub(super) fn decode(
 
 /// Watch pages share one decoder for the source CLI and the destination viewer.
 fn watch(name: &str, host: String, m: &ArgMatches) -> Result<AnyOp> {
-    let number = |id| unsigned(m, id);
-    let input = RemoteWatchCall {
-        host,
-        reader_id: None,
-        request: RemoteWatch {
-            measure: flag(m, "measure"),
-            targets: many(m, "target")
-                .iter()
-                .map(|s| parse_remote_target(s))
-                .collect::<Result<_>>()?,
-            cursors: text(m, "cursors")
-                .map(|s| {
-                    serde_json::from_str(&s).map_err(|_| {
-                        SeError::invalid("remote cursors", "the preceding typed watch cursor set")
-                    })
-                })
-                .transpose()?
-                .unwrap_or_default(),
-            visible: text(m, "visible")
-                .map(|s| parse_remote_target(&s))
-                .transpose()?,
-            budget: number("budget")?,
-        },
-        follow: !flag(m, "once"),
-        wait_ms: number("wait_ms")?,
+    let local = name == "client.watch";
+    let selectors = many(m, "target");
+    let (targets, target_selectors) = if local {
+        (Vec::new(), selectors)
+    } else {
+        let targets = selectors
+            .iter()
+            .map(|selector| parse_remote_target(selector))
+            .collect::<Result<_>>()?;
+        (targets, Vec::new())
     };
-    Ok(if name == "client.watch" {
+    let visible = text(m, "visible")
+        .map(|selector| {
+            parse_remote_target(&selector).map_err(|error| {
+                if local {
+                    SeError::invalid(
+                        "watch target",
+                        "--visible needs an exact project-ID/agent-ID",
+                    )
+                } else {
+                    error
+                }
+            })
+        })
+        .transpose()?;
+    let request = RemoteWatch {
+        measure: flag(m, "measure"),
+        targets,
+        cursors: text(m, "cursors")
+            .as_deref()
+            .map(parse_watch_cursors)
+            .transpose()?
+            .unwrap_or_default(),
+        visible,
+        budget: unsigned(m, "budget")?,
+    };
+    let follow = !flag(m, "once");
+    let wait_ms = unsigned(m, "wait_ms")?;
+    Ok(if local {
         AnyOp::ClientWatch(ClientWatchCall {
-            request: input.request,
-            reader_id: input.reader_id,
-            wait_ms: input.wait_ms,
-            follow: input.follow,
+            request,
+            target_selectors,
+            reader_id: None,
+            wait_ms,
+            follow,
         })
     } else {
-        AnyOp::RemoteWatch(input)
+        AnyOp::RemoteWatch(RemoteWatchCall {
+            host,
+            request,
+            reader_id: None,
+            follow,
+            wait_ms,
+        })
     })
 }
 

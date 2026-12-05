@@ -1,16 +1,21 @@
 use super::{REMOTE_MAX_TARGETS, REMOTE_REQUEST_BUDGET_BYTES, RemoteSourceSession, RemoteTarget};
 use crate::{Body, Cursor, IdempotencyKey, MESSAGE_BODY_MAX_BYTES, Result, SeError, SessionId};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(super) fn validate_targets(targets: &[RemoteTarget], empty: bool) -> Result<()> {
+    validate_target_set(targets, empty, "remote targets")
+}
+
+fn validate_target_set(targets: &[RemoteTarget], empty: bool, argument: &str) -> Result<()> {
     if (!empty && targets.is_empty())
         || targets.len() > REMOTE_MAX_TARGETS
         || targets.iter().collect::<BTreeSet<_>>().len() != targets.len()
     {
         return Err(SeError::invalid(
-            "remote targets",
+            argument,
             "at most 64 unique exact project/agent pairs",
         ));
     }
@@ -57,12 +62,58 @@ pub struct RemoteCursorSet {
     pub live: Option<Cursor>,
 }
 
+const WATCH_CURSOR_PREFIX: &str = "wc1.";
+
+pub fn encode_watch_cursors(cursors: &[RemoteCursorSet]) -> serde_json::Result<String> {
+    let bytes = serde_json::to_vec(cursors)?;
+    Ok(format!(
+        "{WATCH_CURSOR_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+pub fn parse_watch_cursors(text: &str) -> Result<Vec<RemoteCursorSet>> {
+    let invalid = || {
+        SeError::invalid(
+            "watch cursors",
+            "a wc1. token or the preceding JSON cursor set",
+        )
+    };
+    let decoded;
+    let bytes = if let Some(token) = text.strip_prefix(WATCH_CURSOR_PREFIX) {
+        decoded = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
+        &decoded
+    } else {
+        text.as_bytes()
+    };
+    serde_json::from_slice(bytes).map_err(|_| invalid())
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum WatchCursorInput {
+    Set(Vec<RemoteCursorSet>),
+    Token(String),
+}
+
+fn deserialize_watch_cursors<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<RemoteCursorSet>, D::Error> {
+    match WatchCursorInput::deserialize(deserializer)? {
+        WatchCursorInput::Set(cursors) => Ok(cursors),
+        WatchCursorInput::Token(token) => {
+            parse_watch_cursors(&token).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteWatch {
     #[serde(default)]
     pub targets: Vec<RemoteTarget>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_watch_cursors")]
+    #[schemars(with = "WatchCursorInput")]
     pub cursors: Vec<RemoteCursorSet>,
     pub visible: Option<RemoteTarget>,
     #[serde(default = "default_budget")]
@@ -75,9 +126,17 @@ pub struct RemoteWatch {
 }
 impl RemoteWatch {
     pub fn validate(&self) -> Result<()> {
-        validate_targets(&self.targets, true)?;
+        self.validate_watch("remote watch", "remote targets")
+    }
+
+    pub fn validate_local(&self) -> Result<()> {
+        self.validate_watch("watch", "watch target")
+    }
+
+    fn validate_watch(&self, argument: &str, target_argument: &str) -> Result<()> {
+        validate_target_set(&self.targets, true, target_argument)?;
         let cursor_targets: Vec<_> = self.cursors.iter().map(|c| c.target.clone()).collect();
-        validate_targets(&cursor_targets, true)?;
+        validate_target_set(&cursor_targets, true, target_argument)?;
         if !(1024..=REMOTE_REQUEST_BUDGET_BYTES as u32).contains(&self.budget)
             || self
                 .visible
@@ -89,7 +148,7 @@ impl RemoteWatch {
                 .any(|c| !self.targets.is_empty() && !self.targets.contains(&c.target))
         {
             return Err(SeError::invalid(
-                "remote watch",
+                argument,
                 "bounded output and cursors/visible target in the selected set",
             ));
         }

@@ -248,6 +248,7 @@ pub fn run(
             (
                 se_core::ops::ClientWatchCall {
                     request: input.request,
+                    target_selectors: Vec::new(),
                     reader_id: input.reader_id,
                     wait_ms: input.wait_ms,
                     follow: input.follow,

@@ -60,6 +60,7 @@ mod status;
 mod status_dispatch;
 #[path = "route/uninstall.rs"]
 pub mod uninstall;
+mod watch_targets;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use runtime_control::foreground;
