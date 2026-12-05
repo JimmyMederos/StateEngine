@@ -39,6 +39,7 @@ pub(super) fn apply(
     seq: i64,
     rev: u64,
     facts: Value,
+    authority: &ApplyAuthority<'_>,
 ) -> StoreResult<()> {
     use EventBody::*;
     let body = match body {
@@ -51,7 +52,7 @@ pub(super) fn apply(
         } => {
             return rotate_apply(
                 c,
-                h,
+                (h, authority),
                 seq,
                 rev,
                 facts,
@@ -115,6 +116,16 @@ pub(super) fn apply(
         CredentialRevoked {
             credential, reason, ..
         } => {
+            let agent: Vec<u8> = c
+                .query_row(
+                    "SELECT s.agent_id FROM credentials k JOIN sessions s ON s.project_id=k.project_id AND s.session_id=k.session_id WHERE k.credential_id=? AND k.project_id=?",
+                    crate::sql_value::sql_params![credential.as_bytes().as_slice(), p],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql)?
+                .ok_or_else(|| reference_missing("credential session absent"))?;
+            super::session::require_session_control(c, h, authority, (&p, &scope), &agent)?;
             let changed=c.execute("UPDATE credentials SET revision=?,last_seq=?,state='revoked' WHERE credential_id=? AND project_id=? AND revision=? AND state IN ('prepared','active')",crate::sql_value::sql_params![rev,seq,credential.as_bytes().as_slice(),p,rev-1]).map_err(sql)?;
             if changed != 1 {
                 return Err(invalid_transition("credential already terminal"));
@@ -150,6 +161,7 @@ struct Rotation {
 }
 fn rotate(
     c: &Connection,
+    (h, authority): (&EventHeader, &ApplyAuthority<'_>),
     project: &[u8],
     scope: &[u8],
     seq: i64,
@@ -163,6 +175,7 @@ fn rotate(
     }
     let session = key(c, "session", change.session.as_str(), scope, false)?;
     let head = codec::session::head(c, project, &session)?;
+    super::session::require_session_control(c, h, authority, (project, scope), &head.agent)?;
     if head.state != "active" {
         return Err(invalid_transition(
             "rotated credential requires an active session",
@@ -183,7 +196,7 @@ fn rotate(
 
 fn rotate_apply(
     c: &Connection,
-    h: &EventHeader,
+    (h, authority): (&EventHeader, &ApplyAuthority<'_>),
     seq: i64,
     rev: u64,
     facts: Value,
@@ -205,6 +218,7 @@ fn rotate_apply(
         .map_err(sql)?;
     rotate(
         c,
+        (h, authority),
         &project,
         &scope,
         seq,

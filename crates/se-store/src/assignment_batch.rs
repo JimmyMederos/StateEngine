@@ -105,7 +105,8 @@ fn validate_assignment(batch: &AtomicBatch, index: usize, event: &NewEvent) -> S
     };
     if work.action != expected_action
         || kind != expected_kind
-        || assignee.is_some_and(|agent| !work.addressees.contains(agent))
+        // Opening work addresses exactly its assignee: no one else is woken.
+        || assignee.is_some_and(|agent| work.addressees.as_slice() != std::slice::from_ref(agent))
         || body.as_materialized()?.trim().is_empty()
         || matches!(&event.body, EventBody::AssignmentTransitioned { assignment, .. } if !refs.contains(assignment))
     {

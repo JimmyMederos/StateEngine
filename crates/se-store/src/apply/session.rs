@@ -205,15 +205,57 @@ fn apply_activated(
     extras.witnesses = refs;
     Ok((data, extras))
 }
+/// Who may end or revoke a session, or revoke or rotate its credentials: the
+/// Owner of its agent, the agent itself, a validated remote launch, or an agent
+/// with lifecycle control over it. This is rechecked inside the write
+/// transaction, as preparation is, so no caller above the store can widen it.
+/// Host cleanup acts as the Owner and passes unchanged.
+pub(super) fn require_session_control(
+    c: &Connection,
+    h: &EventHeader,
+    authority: &ApplyAuthority<'_>,
+    (project, scope): (&[u8], &[u8]),
+    agent: &[u8],
+) -> StoreResult<()> {
+    let owner: Vec<u8> = c
+        .query_row(
+            "SELECT owner_id FROM principals WHERE project_id=? AND principal_id=? AND principal_kind='agent'",
+            rusqlite::params![project, agent],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?
+        .ok_or_else(|| reference_missing("session agent absent"))?;
+    let permitted = match &h.actor {
+        Actor::Remote(_) => authority
+            .remote_launch
+            .is_some_and(crate::remote::LaunchAuthority::launches),
+        Actor::Guest => false,
+        Actor::Human(human) => key(c, "human", human.as_str(), &[0], false)? == owner,
+        Actor::Agent(actor) if key(c, "agent", actor.as_str(), scope, false)? == agent => true,
+        Actor::Agent(actor) => {
+            crate::creator::require(c, project, scope, actor, agent, Control::Lifecycle)?;
+            true
+        }
+    };
+    if !permitted {
+        return Err(scope_mismatch(
+            "session or credential change actor differs from agent/owner",
+        ));
+    }
+    Ok(())
+}
 fn apply_terminal(
     c: &Connection,
     h: &EventHeader,
+    authority: &ApplyAuthority<'_>,
     keys: (&[u8], &[u8], &[u8], i64),
     text: InputText,
     finals: Option<(Option<se_types::EventId>, Option<se_types::EventId>)>,
 ) -> StoreResult<(SessionHead, &'static str, i64)> {
     let (p, scope, id, seq) = keys;
     let data = codec::session::head(c, p, id)?;
+    require_session_control(c, h, authority, (p, scope), &data.agent)?;
     let (state, cred_msg) = if finals.is_some() {
         if data.state != "active" && !(h.door == Door::Import && data.state == "prepared") {
             return Err(invalid_transition("only an active session can end"));
@@ -370,6 +412,7 @@ pub(super) fn apply(
             let (data, state, r) = apply_terminal(
                 c,
                 h,
+                authority,
                 (&p, &scope, &id, seq),
                 reason,
                 Some((final_turn, final_cursor)),
@@ -378,7 +421,8 @@ pub(super) fn apply(
             (data, state)
         }
         SessionRevoked { reason, .. } => {
-            let (data, state, r) = apply_terminal(c, h, (&p, &scope, &id, seq), reason, None)?;
+            let (data, state, r) =
+                apply_terminal(c, h, authority, (&p, &scope, &id, seq), reason, None)?;
             extras.reason = Some(r);
             (data, state)
         }

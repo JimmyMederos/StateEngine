@@ -1,4 +1,5 @@
-//! Assignment visibility follows its assignee and current project captain.
+//! The active project captain, and assignment visibility, which follows its
+//! assignee and that captain.
 use super::*;
 
 impl SqliteSnapshot {
@@ -30,24 +31,28 @@ impl SqliteSnapshot {
         self.list_heads("assignments", "opened_seq", &filter, keys, budget)
     }
 
+    pub(super) fn read_active_captain(&mut self) -> StoreResult<Read<Option<Actor>>> {
+        // The designation read keeps its own visibility and upgrade checks.
+        Ok(match self.project_captain()? {
+            Read::Present { .. } => {
+                let p = self.project_bytes()?;
+                let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+                Read::Present {
+                    value: crate::captain::active(&self.db, &p, &scope)?,
+                }
+            }
+            Read::Absent { .. } => Read::Present { value: None },
+            other => other.map(|_| None),
+        })
+    }
+
     pub(super) fn is_assignment_captain(&self, agent: &AgentId) -> StoreResult<bool> {
         if let Some(captain) = self.assignment_captain.get() {
             return Ok(captain.as_ref() == Some(&Actor::Agent(agent.clone())));
         }
         let project = self.project_bytes()?;
-        let seq: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT last_seq FROM project_captain WHERE project_id=?",
-                [project],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| self.read_sql(error))?;
-        let captain: Option<Actor> = match seq {
-            Some(seq) => codec::field(&codec::facts(&self.db, seq)?, "captain")?,
-            None => None,
-        };
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let captain = crate::captain::active(&self.db, &project, &scope)?;
         let matches = captain.as_ref() == Some(&Actor::Agent(agent.clone()));
         let _ = self.assignment_captain.set(captain);
         Ok(matches)

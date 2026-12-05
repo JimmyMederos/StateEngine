@@ -229,7 +229,9 @@ pub(crate) fn apply(
         b @ (CredentialIssued { .. }
         | CredentialActivated { .. }
         | CredentialRevoked { .. }
-        | CredentialRotated { .. }) => credential::apply(c, header, b, seq, revision, facts)?,
+        | CredentialRotated { .. }) => {
+            credential::apply(c, header, b, seq, revision, facts, authority)?
+        }
         b @ (EffectRequested { .. }
         | EffectOffered { .. }
         | EffectSettled { .. }

@@ -499,7 +499,11 @@ fn build_write<R: Snapshot>(
     };
     authorize_action(input.action, &cx.admission.actor, &captain, &assignee)?;
     let mut addressees = vec![assignee.clone()];
-    if let se_store::Actor::Agent(agent) = &captain
+    // Opening wakes only the assignee: a woken captain would take up work
+    // meant for someone else. Outcomes (done, blocked, hand-back) still route
+    // to the captain, which sees every open assignment in its list either way.
+    if !matches!(input.action, AssignmentAction::Open)
+        && let se_store::Actor::Agent(agent) = &captain
         && !addressees.contains(agent)
     {
         addressees.push(agent.clone());

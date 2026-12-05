@@ -332,9 +332,6 @@ fn launch_seed<R: Snapshot>(
     };
     Ok((seed, replayed))
 }
-/// Reopening another agent's saved conversation needs the project Owner, that
-/// agent itself, or the active captain for a saved agent.
-const RESUME_AUTHORITY: &str = "only the project Owner, the agent itself or the active project captain may resume its saved conversation; a create grant does not";
 fn private_resume_refusal(
     input: &AgentLaunch,
     identity: &LaunchIdentity,
@@ -414,13 +411,13 @@ fn select_conversation<R: Snapshot>(
     }
     match resumed_conversation(cx, control, profile, &identity.agent) {
         Ok(conversation) => Ok(conversation),
-        Err(failure) if matches!(failure.body.detail(), Detail::CapabilityInvalid(_)) => Err(
-            if matches!(cx.admission.actor, Actor::Agent(_)) {
-                private_resume_refusal(input, identity, profile.provider, RESUME_AUTHORITY)
-            } else {
-                failure
-            },
-        ),
+        // Authority was settled above: an agent other than the target reaches
+        // here only after its resume was admitted. A refusal now is about the
+        // saved history itself, so it keeps its own reason rather than being
+        // reported as missing resume authority.
+        Err(failure) if matches!(failure.body.detail(), Detail::CapabilityInvalid(_)) => {
+            Err(failure)
+        }
         Err(failure) if input.override_live => Ok(Read::Absent {
             checked: format!(
                 "Forced relaunch preserves the previous history and starts a fresh conversation because the saved binding could not be resumed: {failure}"

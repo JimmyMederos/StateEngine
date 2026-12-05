@@ -20,6 +20,23 @@ pub(crate) fn current(c: &Connection, project: &[u8]) -> StoreResult<Option<Acto
     }
 }
 
+/// The captain whose authority applies now: the recorded captain while it is
+/// a registered, unretired agent of `project`, and None otherwise. Every
+/// authority and routing check uses this, so a retired captain is simply not
+/// the captain, and one missing from the project never counts.
+pub(crate) fn active(c: &Connection, project: &[u8], scope: &[u8]) -> StoreResult<Option<Actor>> {
+    match current(c, project)? {
+        Some(Actor::Agent(agent)) => {
+            let principal = crate::identity::key(c, "agent", agent.as_str(), scope, false)?;
+            Ok(match agent_flags(c, project, &principal)? {
+                Some((false, _)) => Some(Actor::Agent(agent)),
+                Some((true, _)) | None => None,
+            })
+        }
+        other => Ok(other),
+    }
+}
+
 /// Whether a registered agent is retired and whether it is a temporary
 /// (ephemeral) agent; None when it is absent from `project`. Stores before
 /// schema 17 hold neither fact.

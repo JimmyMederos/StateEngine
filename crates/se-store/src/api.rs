@@ -407,6 +407,10 @@ pub trait Snapshot {
     ) -> StoreResult<Page<ProjectionRecord>>;
     fn project(&mut self, id: ProjectId) -> StoreResult<Read<ProjectionRecord>>;
     fn project_captain(&mut self) -> StoreResult<Read<ProjectionRecord>>;
+    /// The captain whose authority applies now: the recorded captain while it
+    /// is a registered, unretired agent of this project; Present(None) when
+    /// none is set or the recorded one is retired or absent.
+    fn active_captain(&mut self) -> StoreResult<Read<Option<Actor>>>;
     fn assignment(&mut self, id: EventId) -> StoreResult<Read<ProjectionRecord>>;
     fn open_assignments(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
     fn held_assignments(

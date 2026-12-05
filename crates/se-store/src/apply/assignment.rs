@@ -19,9 +19,10 @@ pub(super) fn require_closed(c: &Connection, project: &[u8]) -> StoreResult<()> 
 
 pub(super) fn check_route(c: &Connection, h: &EventHeader, expected: &Actor) -> StoreResult<()> {
     let project = project_id(c, &h.scope, false)?;
+    let scope = scope_key(c, &h.scope, false)?;
     if !matches!(h.actor, Actor::Agent(_))
         || &h.actor == expected
-        || crate::captain::current(c, &project)?.as_ref() != Some(expected)
+        || crate::captain::active(c, &project, &scope)?.as_ref() != Some(expected)
     {
         return Err(revision_conflict(
             "captain changed or sender is not crew; retry with the same request key",
@@ -50,6 +51,15 @@ fn state_name(value: &AssignmentState) -> &'static str {
     }
 }
 
+/// Who an assignment's floor message must address.
+enum Audience<'a> {
+    /// Opening work: exactly its assignee, so nobody else is woken for it.
+    AssigneeOnly,
+    /// An outcome: the assignee and the current captain it routes back to.
+    WithCaptain(Option<&'a Actor>),
+}
+
+/// The floor message's text, checked to address exactly its `audience`.
 fn floor_text(
     c: &Connection,
     h: &EventHeader,
@@ -57,7 +67,7 @@ fn floor_text(
     scope: &[u8],
     floor_event: &se_types::EventId,
     assignee: &se_types::AgentId,
-    captain: Option<&Actor>,
+    audience: Audience<'_>,
 ) -> StoreResult<String> {
     let key = key(c, "event", floor_event.as_str(), scope, false)?;
     let seq: i64 = c
@@ -80,7 +90,12 @@ fn floor_text(
             "assignment floor message must address its assignee",
         ));
     }
-    if let Some(Actor::Agent(id)) = captain
+    if matches!(audience, Audience::AssigneeOnly) && work.addressees.len() != 1 {
+        return Err(invalid(
+            "an opening assignment floor message must address only its assignee",
+        ));
+    }
+    if let Audience::WithCaptain(Some(Actor::Agent(id))) = audience
         && !work.addressees.contains(id)
     {
         return Err(invalid(
@@ -151,7 +166,7 @@ pub(super) fn apply(
     let Scope::Project(project_id) = &h.scope else {
         return Err(invalid("assignment project scope"));
     };
-    let current_captain = crate::captain::current(c, &p)?;
+    let current_captain = crate::captain::active(c, &p, &scope)?;
     let owner = project::is_owner(c, h, &p)?;
     require_current_captain(&body, current_captain.as_ref())?;
     let floor_event = match &body {
@@ -172,6 +187,8 @@ pub(super) fn apply(
                     "only the project owner or captain can assign work",
                 ));
             }
+            // Opening work wakes only its assignee; the captain still sees
+            // it through the assignment list and history.
             floor_text(
                 c,
                 h,
@@ -179,7 +196,7 @@ pub(super) fn apply(
                 &scope,
                 &floor_event,
                 &assignee,
-                current_captain.as_ref(),
+                Audience::AssigneeOnly,
             )?;
             let a = key(c, "agent", assignee.as_str(), &scope, false)?;
             let registered: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM principals WHERE project_id=? AND principal_id=? AND principal_kind='agent')", crate::sql_value::sql_params![p, a], |row| row.get(0)).map_err(sql)?;
@@ -202,7 +219,7 @@ pub(super) fn apply(
                 &scope,
                 &floor_event,
                 &record.assignee,
-                current_captain.as_ref(),
+                Audience::WithCaptain(current_captain.as_ref()),
             )?;
             let next = transition(
                 &record,

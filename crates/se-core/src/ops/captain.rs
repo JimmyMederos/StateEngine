@@ -73,38 +73,15 @@ pub(crate) fn actor_ref<R: Snapshot>(read: &mut R, actor: &Actor) -> Result<Acto
     }
 }
 
-/// Current active project captain (`None` if unset or if the designated agent is retired).
+/// Current active project captain (`None` if unset, or if the designated agent
+/// is retired or no longer registered). The store decides this with the same
+/// helper its authority and assignment checks use, so they cannot disagree.
 pub(crate) fn active_captain<R: Snapshot>(
     cx: &mut Cx<'_, R>,
     remedy: &str,
 ) -> Result<Option<Actor>> {
-    match cx.read.project_captain().map_err(|e| store_error(&e))? {
-        Read::Absent { .. } => Ok(None),
-        Read::Present { value } => match value.current.body {
-            EventBody::ProjectCaptainChanged {
-                captain: Some(Actor::Agent(agent)),
-                ..
-            } if cx
-                .read
-                .principal_retired(agent.clone())
-                .map_err(|e| store_error(&e))? =>
-            {
-                Ok(None)
-            }
-            EventBody::ProjectCaptainChanged { captain, .. } => Ok(captain),
-            _ => Err(scope::unreadable(
-                "captain",
-                "designation event has the wrong kind",
-            )),
-        },
-        other => {
-            scope::require_present(other, "captain", remedy)?;
-            Err(scope::unreadable(
-                "captain read",
-                "unexpected present value",
-            ))
-        }
-    }
+    let read = cx.read.active_captain().map_err(|e| store_error(&e))?;
+    scope::require_present(read, "captain", remedy)
 }
 
 pub fn show<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<CaptainShowOutput> {

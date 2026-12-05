@@ -37,24 +37,34 @@ pub(crate) fn require(
     control: Control,
 ) -> StoreResult<()> {
     let creator_key = key(c, "agent", creator.as_str(), scope, false)?;
-    let captain = control != Control::Retire
-        && crate::captain::current(c, project)? == Some(Actor::Agent(creator.clone()));
-    if captain
-        && crate::captain::agent_flags(c, project, &creator_key)?
-            .is_some_and(|(retired, _)| retired)
-    {
+    // An identity this project has no record of holds no authority here; it
+    // is never read as an unretired agent.
+    let Some((creator_retired, _)) = crate::captain::agent_flags(c, project, &creator_key)? else {
         return Err(refused(
-            "this agent is the recorded project captain but is retired",
-            "Ask the project Owner to choose an active captain with `se captain set`.".into(),
+            "the acting agent is not registered in this project",
+            "Ask the project Owner to run this from their own terminal.".into(),
         ));
-    }
+    };
+    // A retired captain is not the captain: it keeps only what a direct
+    // creator holding its grant may do.
+    let captain = control != Control::Retire
+        && crate::captain::active(c, project, scope)? == Some(Actor::Agent(creator.clone()));
+    let target_flags = crate::captain::agent_flags(c, project, target)?;
     if control == Control::Resume {
-        return resume(c, project, creator, target, captain);
+        return resume(
+            c,
+            project,
+            creator,
+            target,
+            captain,
+            creator_retired,
+            target_flags,
+        );
     }
     if captain {
         // Temporary agents stay with their creator or the Owner: a captain
         // stop or cancel would otherwise end or retire another creator's work.
-        match crate::captain::agent_flags(c, project, target)? {
+        match target_flags {
             Some((_, false)) | None => return created_by(c, project, target).map(|_| ()),
             Some((_, true)) if created_by(c, project, target)?.as_ref() != Some(&creator_key) => {
                 return Err(refused(
@@ -65,7 +75,10 @@ pub(crate) fn require(
             Some((_, true)) => {}
         }
     }
-    let hint = match control == Control::Lifecycle && !captain {
+    // Suggest captaincy only where it would authorize this: an unretired
+    // agent controlling a saved, unretired agent.
+    let captain_would_control = !creator_retired && matches!(target_flags, Some((false, false)));
+    let hint = match control == Control::Lifecycle && !captain && captain_would_control {
         true => format!(
             ", or ask the Owner to run `se captain set {creator}` so this agent controls every saved agent in this project"
         ),
@@ -100,22 +113,18 @@ pub(crate) fn require(
 /// Only the active captain reopens another agent's saved conversation, and
 /// only a saved, unretired agent's: a temporary agent's conversation stays
 /// with its creator and the Owner, and a create grant never reopens one.
+/// The target is classified first, so a refusal never suggests captaincy for
+/// a conversation the captain could not reopen either.
 fn resume(
     c: &Connection,
     project: &[u8],
     creator: &AgentId,
     target: &[u8],
     captain: bool,
+    creator_retired: bool,
+    target_flags: Option<(bool, bool)>,
 ) -> StoreResult<()> {
-    if !captain {
-        return Err(refused(
-            "only the project Owner, the agent itself or the active project captain may resume its saved conversation; a create grant does not",
-            format!(
-                "Omit resume to launch a fresh conversation, ask the project Owner to resume it from their own terminal, or ask the Owner to run `se captain set {creator}`."
-            ),
-        ));
-    }
-    match crate::captain::agent_flags(c, project, target)? {
+    match target_flags {
         None => created_by(c, project, target).map(|_| ()),
         Some((true, _)) => Err(refused(
             "this agent is retired, so its saved conversation cannot be resumed",
@@ -126,7 +135,16 @@ fn resume(
             "Omit resume to launch a fresh conversation, or ask the project Owner to resume it."
                 .into(),
         )),
-        Some((false, false)) => Ok(()),
+        Some((false, false)) if captain => Ok(()),
+        Some((false, false)) => Err(refused(
+            "only the project Owner, the agent itself or the active project captain may resume its saved conversation; a create grant does not",
+            match creator_retired {
+                true => "Omit resume to launch a fresh conversation, or ask the project Owner to resume it from their own terminal.".into(),
+                false => format!(
+                    "Omit resume to launch a fresh conversation, ask the project Owner to resume it from their own terminal, or ask the Owner to run `se captain set {creator}`."
+                ),
+            },
+        )),
     }
 }
 

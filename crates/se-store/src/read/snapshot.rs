@@ -220,6 +220,9 @@ impl Snapshot for SqliteSnapshot {
         let p = self.project_bytes()?;
         self.head("project_captain", "project_id=?", &[&p], None)
     }
+    fn active_captain(&mut self) -> StoreResult<Read<Option<Actor>>> {
+        self.read_active_captain()
+    }
     fn assignment(&mut self, id: EventId) -> StoreResult<Read<ProjectionRecord>> {
         self.require_local_port()?;
         if self.info.schema_version < 16 {
