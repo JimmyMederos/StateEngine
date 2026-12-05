@@ -67,6 +67,7 @@ async fn ensure_agent_clear_locked(
             }
             commit::inspect_live_seat(
                 phase,
+                &context.state_directory,
                 &project,
                 &context.owner,
                 context.generation.get(),
@@ -107,7 +108,7 @@ async fn ensure_agent_clear_locked(
             Ok(())
         }
         commit::LiveSeatCheck::LiveConflict(remedy) => {
-            Err(SeError::invalid("external seat approval", remedy))
+            Err(SeError::invalid("external seat approval", &remedy))
         }
     }
 }

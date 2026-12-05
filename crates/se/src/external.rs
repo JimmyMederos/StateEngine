@@ -231,7 +231,16 @@ fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
                     .get_one::<String>("agent")
                     .cloned()
                     .ok_or_else(|| SeError::invalid("agent", "an agent name or ID"))?;
-                let project = resolve_required_project(&cx, project_arg.as_deref())?;
+                // The Chief of Staff's seat lives in the coordination home,
+                // which no -p names: the bare form revokes it there.
+                let chief = match &project_arg {
+                    None => crate::route::chief::seat(&cx.home, &agent, &cx.cwd)?,
+                    Some(_) => None,
+                };
+                let project = match chief {
+                    Some((home, _)) => home,
+                    None => resolve_required_project(&cx, project_arg.as_deref())?,
+                };
                 (
                     ExternalRequest::Revoke {
                         project: Some(project),

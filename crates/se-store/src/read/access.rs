@@ -198,6 +198,9 @@ impl SqliteSnapshot {
             | EventBody::ProjectUpdated { project, .. }
             | EventBody::ProjectMoved { project, .. }
             | EventBody::ProjectRemoved { project, .. } => project,
+            // The coordination home's own row: its creation and designation.
+            EventBody::CoordinationHomeCreated { home, .. }
+            | EventBody::ChiefDesignated { home, .. } => home,
             _ => {
                 return Err(fail(
                     StoreErrorCode::ScopeMismatch,

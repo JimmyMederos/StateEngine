@@ -40,6 +40,12 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "chief.show" => "Show the Chief of Staff and the projects attached to it",
         "chief.attach" => "Let the Chief of Staff act on a project",
         "chief.revoke" => "Stop the Chief of Staff acting on a project, effective now",
+        "chief.launch" => "Start the Chief of Staff in its coordination home",
+        "chief.resume" => "Reopen the Chief of Staff's saved conversation",
+        "chief.stop" => "Stop the running Chief of Staff",
+        "chief.status" => {
+            "Show each attached project's captain, assignments, unread mail and alerts"
+        }
         "identity.whoami" => "Show your bound identity, session and grants",
         "client.watch" => "Watch live and durable agent activity with bounded waits",
         "remote.list" => "List the agents allowed by a saved remote binding",

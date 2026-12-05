@@ -50,7 +50,7 @@ pub struct ExecutionContext {
     pub(crate) ownership_fault: Arc<super::tasks::OwnershipFault>,
 }
 impl ExecutionContext {
-    pub(super) async fn run_foreground<T: Send + 'static>(
+    pub(crate) async fn run_foreground<T: Send + 'static>(
         &self,
         deadline: &crate::client::lease::Deadline,
         work: impl FnOnce(&Self) -> se_types::Result<T> + Send + 'static,

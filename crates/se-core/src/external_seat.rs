@@ -157,7 +157,7 @@ pub fn resolve<R: Snapshot>(
                     "unexpected profile event kind",
                 ));
             };
-            if require_external && !profile.external {
+            if require_external && !profile.external && !is_chief(snapshot, &agent_id)? {
                 return Err(SeError::invalid(
                     "external seat agent",
                     "an agent marked external-eligible (`se agent add <name> --external`)",
@@ -181,6 +181,20 @@ pub fn resolve<R: Snapshot>(
     Err(crate::scope::unreadable(
         "external seat agent",
         "agent inventory is incomplete",
+    ))
+}
+
+/// The designated Chief of Staff joins from its own client without being
+/// marked external: the Owner chose it when designating it. Agent IDs are
+/// unique, so finding it here means this snapshot is its coordination home.
+fn is_chief<R: Snapshot>(snapshot: &mut R, agent: &AgentId) -> Result<bool> {
+    let coordination = snapshot
+        .coordination()
+        .map_err(|e| crate::store_error::store_error(&e))?;
+    Ok(matches!(
+        coordination,
+        se_types::Read::Present { value }
+            if value.home.as_ref().and_then(|home| home.chief.as_ref()).is_some_and(|chief| &chief.agent == agent)
     ))
 }
 

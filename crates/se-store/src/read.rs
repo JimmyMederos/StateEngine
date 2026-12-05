@@ -74,6 +74,10 @@ pub struct SqliteSnapshot {
     _local: PhantomData<Rc<()>>,
 }
 impl SqliteSnapshot {
+    /// The scope this snapshot was opened with.
+    pub(crate) fn read_scope(&self) -> &ReadScope {
+        &self.scope
+    }
     pub(crate) fn open(reader: &SqliteReader, scope: ReadScope) -> StoreResult<Self> {
         reader.read_phase()?.into_snapshot(scope)
     }

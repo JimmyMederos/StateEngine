@@ -1,5 +1,6 @@
 //! Owner-facing text for the Chief of Staff controls.
-use se_core::chief::{AttachmentStateView, ChiefAttachmentView, ChiefHomeView};
+use se_core::chief::rollup::{ChiefAlert, ChiefProjectFacts};
+use se_core::chief::{AttachmentStateView, ChiefAttachmentView, ChiefHomeView, ChiefStatusOutput};
 use se_core::ops::AnyOutput;
 use se_types::Read;
 use std::io::{self, Write};
@@ -15,9 +16,10 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
                     agent(&value.home),
                     value.home.project
                 )?;
+                connect(&value.home, out)?;
                 writeln!(
                     out,
-                    "Next: attach a project with se chief attach <project>."
+                    "Next: attach a project with se chief attach <project>, then se chief launch."
                 )
             } else {
                 writeln!(
@@ -38,6 +40,7 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
             };
             writeln!(out, "Chief of Staff:{}", agent(home))?;
             writeln!(out, "Coordination home: {}", home.project)?;
+            connect(home, out)?;
             if value.attachments.is_empty() {
                 return writeln!(
                     out,
@@ -60,7 +63,103 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
             "Revoked the Chief of Staff's access to {} ({}); it applies to its next action.",
             value.value.name, value.value.project
         ),
+        AnyOutput::ChiefStatus(value) => status(&value.value, out),
         _ => Err(super::renderer_disagreement()),
+    }
+}
+
+fn status(value: &ChiefStatusOutput, out: &mut impl Write) -> io::Result<()> {
+    let Some(chief) = &value.chief else {
+        return writeln!(
+            out,
+            "No Chief of Staff is set up. The Owner creates one with se chief init."
+        );
+    };
+    writeln!(out, "Chief of Staff: {} ({})", chief.name, chief.id)?;
+    if value.projects.is_empty() {
+        return writeln!(
+            out,
+            "No projects are attached. The Owner attaches one with se chief attach <project>."
+        );
+    }
+    for project in &value.projects {
+        match &project.status {
+            Read::Present { value } => project_facts(&project.project, value, out)?,
+            Read::Absent { checked } => {
+                writeln!(out, "{}: not found (checked {checked})", project.project)?
+            }
+            Read::Unknown { what } => writeln!(out, "{}: unknown ({what})", project.project)?,
+            Read::Unreadable { reason, .. } => {
+                writeln!(out, "{}: unreadable ({reason})", project.project)?
+            }
+        }
+    }
+    Ok(())
+}
+
+fn project_facts(
+    id: &se_types::ProjectId,
+    facts: &ChiefProjectFacts,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(out, "{} ({id})", facts.name)?;
+    for root in &facts.roots {
+        writeln!(out, "  Root: {root}")?;
+    }
+    match &facts.captain {
+        Some(captain) => match &captain.session {
+            Some(session) => writeln!(
+                out,
+                "  Captain: {} ({}), running in session {session}",
+                captain.name, captain.id
+            )?,
+            None => writeln!(
+                out,
+                "  Captain: {} ({}), not running",
+                captain.name, captain.id
+            )?,
+        },
+        None => writeln!(out, "  Captain: none")?,
+    }
+    writeln!(
+        out,
+        "  Assignments: {} open, {} working, {} blocked",
+        facts.open, facts.working, facts.blocked
+    )?;
+    for row in &facts.assignments {
+        writeln!(out, "    {} {} ({})", row.state, row.assignee_name, row.id)?;
+    }
+    if facts.omitted > 0 {
+        writeln!(out, "    {} more not listed", facts.omitted)?;
+    }
+    writeln!(
+        out,
+        "  Unread mail for the Chief of Staff: {}",
+        facts.unread
+    )?;
+    if !facts.alerts.is_empty() {
+        let alerts: Vec<&str> = facts
+            .alerts
+            .iter()
+            .map(|alert| match alert {
+                ChiefAlert::NoCaptain => "no captain",
+                ChiefAlert::CaptainNotRunning => "captain not running",
+                ChiefAlert::BlockedAssignments => "blocked assignments",
+            })
+            .collect();
+        writeln!(out, "  Alerts: {}", alerts.join(", "))?;
+    }
+    Ok(())
+}
+
+fn connect(home: &ChiefHomeView, out: &mut impl Write) -> io::Result<()> {
+    match &home.connect {
+        Some(command) => writeln!(
+            out,
+            "Run it in your own client instead: {} (approve it with se external approve)",
+            command.command
+        ),
+        None => Ok(()),
     }
 }
 

@@ -224,9 +224,13 @@ pub(crate) fn named_project<R: Snapshot>(
     let name = match &record.current.body {
         EventBody::ProjectRegistered { name, .. }
         | EventBody::ProjectUpdated { name, .. }
-        | EventBody::ProjectMoved { name, .. } => name.clone(),
+        | EventBody::ProjectMoved { name, .. }
+        | EventBody::CoordinationHomeCreated { name, .. } => name.clone(),
         _ => match record.original.as_deref().map(|event| &event.body) {
-            Some(EventBody::ProjectRegistered { name, .. }) => name.clone(),
+            Some(
+                EventBody::ProjectRegistered { name, .. }
+                | EventBody::CoordinationHomeCreated { name, .. },
+            ) => name.clone(),
             _ => {
                 return Err(scope::unreadable(
                     "receipt project",
@@ -302,17 +306,9 @@ pub fn message<R: Snapshot>(
         "receipt project",
         "Verify the event's recorded project in this data home; when completing a write, preserve its original request key and event IDs.",
     )?;
-    let project_name = match record.current.body {
-        EventBody::ProjectRegistered { name, .. }
-        | EventBody::ProjectUpdated { name, .. }
-        | EventBody::ProjectMoved { name, .. } => name,
-        _ => {
-            return Err(scope::unreadable(
-                "message project",
-                "current registration is not active",
-            ));
-        }
-    };
+    let project_name = scope::project_name(&record).ok_or_else(|| {
+        scope::unreadable("message project", "current registration is not active")
+    })?;
     let recorded_at = event.recorded_at_us;
     let MessageFields {
         message,

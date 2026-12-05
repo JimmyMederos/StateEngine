@@ -31,6 +31,9 @@ Codebase navigation (live index):
 pub const DEFAULT_INITIAL_INPUT: &str =
     "Read your StateEngine context and continue your assigned work.";
 
+/// The one extra line the Chief of Staff sees; every other seat sees none.
+pub const CHIEF_NOTE: &str = "You are the Chief of Staff: call `stateengine_chief_status` for every attached project's captain, assignments, your unread mail there and alerts.";
+
 /// Host-less seat identity surfaced at the top of MCP `initialize.instructions`
 /// for bound external seats (`se mcp --as <seat> [--project <project>]`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -39,6 +42,8 @@ pub struct SeatIdentityHeader {
     pub agent_id: Option<se_types::AgentId>,
     pub project_name: Option<String>,
     pub project_id: Option<se_types::ProjectId>,
+    /// This seat is the designated Chief of Staff in its coordination home.
+    pub chief: bool,
 }
 
 impl SeatIdentityHeader {
@@ -53,7 +58,12 @@ impl SeatIdentityHeader {
             (None, Some(id)) => id.to_string(),
             (None, None) => "unresolved".to_owned(),
         };
-        format!("StateEngine external seat: {seat} | Project: {project}")
+        let identity = format!("StateEngine external seat: {seat} | Project: {project}");
+        if self.chief {
+            format!("{identity}\n{CHIEF_NOTE}")
+        } else {
+            identity
+        }
     }
 }
 
@@ -124,6 +134,8 @@ pub struct ManagedStartupHeader {
     pub project_id: se_types::ProjectId,
     pub unread_mail: StartupCount,
     pub assignments: StartupAssignments,
+    /// This seat is the designated Chief of Staff in its coordination home.
+    pub chief: bool,
 }
 
 impl ManagedStartupHeader {
@@ -192,7 +204,11 @@ impl ManagedStartupHeader {
                 )
             }
         };
-        format!("{identity}\n{mail}\n{assignments}")
+        if self.chief {
+            format!("{identity}\n{mail}\n{assignments}\n{CHIEF_NOTE}")
+        } else {
+            format!("{identity}\n{mail}\n{assignments}")
+        }
     }
 }
 

@@ -115,6 +115,8 @@ pub(super) struct Work {
     pub cleanup_files_known: bool,
     pub secode_service_lost: bool,
     pub files: Vec<(PathBuf, [u8; 32])>,
+    /// The Chief of Staff's coordination folder as checked for this launch.
+    pub chief_folder: Option<crate::chief::workdir::PreparedDir>,
 }
 impl Work {
     pub(super) fn session_identity(&self) -> crate::SessionIdentity {
@@ -192,6 +194,7 @@ impl Work {
             cleanup_files_known: false,
             secode_service_lost: false,
             files: Vec::new(),
+            chief_folder: None,
         }
     }
 }

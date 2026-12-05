@@ -292,7 +292,9 @@ Crew can omit the recipient for a `question`, `blocker`, or `done` message to se
 
 ## Chief of Staff
 
-The Owner can set up one Chief of Staff per data home with `se chief init`. It lives in its own coordination home, which holds its saved agent, profile and records without any repository; the coordination home never appears in project lists, pickers or `se status --all`, and cannot be selected with `-p`. The Chief of Staff may act only on projects their Owner attaches with `se chief attach PROJECT`; `se chief revoke PROJECT` ends that at once, because every Chief of Staff write and read checks the attachment in the same store transaction. Projects that are never attached see no change.
+The Owner can set up one Chief of Staff per data home with `se chief init`. It lives in its own coordination home, which holds its saved agent, profile and records without any repository; the coordination home never appears in project lists, pickers or `se status --all`, and cannot be selected with `-p`, except by its exact ID in the launch, resume and stop commands StateEngine prints for the Chief of Staff. The Chief of Staff may act only on projects their Owner attaches with `se chief attach PROJECT`; `se chief revoke PROJECT` ends that at once, because every Chief of Staff write and read checks the attachment in the same store transaction. Projects that are never attached see no change.
+
+The Owner starts the Chief of Staff with `se chief launch` (Claude or Codex, `--detach` for headless), reopens its saved conversation with `se chief resume [SESSION]` and stops it with `se chief stop`. These run the ordinary launch, resume and stop in the coordination home, and the managed Chief of Staff works in a private `coordination` folder inside the data home. Instead of a managed launch, the Owner can connect the Chief of Staff from their own client with `se mcp --stdio --as <chief>` and no `-p`; naming a project for it is refused with that bare form. `se chief show` prints that command. `se chief status`, and `stateengine_chief_status` for the Chief of Staff itself, report every attached project's captain, open, working and blocked assignments, unread mail for the Chief of Staff there and alerts, read through that project's own attachment check; private mail, transcripts and capture sources stay hidden, and a revoked project drops out of the next report.
 
 | Name | CLI path | MCP tool or reason for none | Auth | Effect | Inputs | Output | Journey |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -300,13 +302,17 @@ The Owner can set up one Chief of Staff per data home with `se chief init`. It l
 | `chief.show` | `chief show` | none — only the owner inspects the Chief of Staff and its attached projects; use se chief show | owner | read | none | `ChiefShowOutput`: the coordination home and Chief of Staff or explicit absence, and every attachment with its project name read and state | J3 |
 | `chief.attach` | `chief attach PROJECT` | none — only the project owner attaches a project to the Chief of Staff; use se chief attach from an owner terminal | owner | write | registered project name or ID (selects it like `-p`); required request key | `ChiefAttachOutput`: attached project and write receipt | J3 |
 | `chief.revoke` | `chief revoke PROJECT` | none — only the project owner revokes a Chief of Staff attachment; use se chief revoke from an owner terminal | owner | write | registered project name or ID (selects it like `-p`); required request key | `ChiefRevokeOutput`: revoked project and write receipt | J3 |
+| `chief.launch` | `chief launch [--task TEXT] [--detach] [--force]` | none — only the owner launches the Chief of Staff; use se chief launch from an owner terminal | owner | custody | optional task, surface and consent to replace a live session; required request key | `LaunchReply`, as `launch` reports it for the Chief of Staff in its coordination home | J3 |
+| `chief.resume` | `chief resume [SESSION] [--detach] [--force]` | none — only the owner resumes the Chief of Staff; use se chief resume from an owner terminal | owner | custody | optional saved session (default the latest), surface and consent to replace a live session; required request key | `LaunchReply`, as `launch --resume` reports it | J3 |
+| `chief.stop` | `chief stop [--release]` | none — only the owner stops the Chief of Staff; use se chief stop from an owner terminal | owner | custody | optional resource release; required request key | `StopResult`, as `stop` reports it | J3 |
+| `chief.status` | `chief status` | `stateengine_chief_status` | owner or the Chief of Staff | read | none | `ChiefStatusOutput`: the Chief of Staff or explicit absence, and per attached project its name, roots, captain and session, assignment counts and oldest summaries, unread mail for the Chief of Staff, and alerts; one unreadable project is reported without hiding the rest | J3 |
 
 ## Generated command inventory
 
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 72 operations (65 core, 7 Atlas), 32 MCP tools (30 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 76 operations (69 core, 7 Atlas), 33 MCP tools (31 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -340,6 +346,10 @@ Registered: 72 operations (65 core, 7 Atlas), 32 MCP tools (30 core, 2 Atlas). P
 | `chief.show` | chief show | none | owner | read |
 | `chief.attach` | chief attach | none | owner | write |
 | `chief.revoke` | chief revoke | none | owner | write |
+| `chief.status` | chief status | `stateengine_chief_status` | either | read |
+| `chief.launch` | chief launch | none | owner | custody |
+| `chief.resume` | chief resume | none | owner | custody |
+| `chief.stop` | chief stop | none | owner | custody |
 | `captain.show` | captain show | `stateengine_captain_show` | either | read |
 | `project.move` | project move | none | owner | write |
 | `worktree.remove` | worktree remove | none | either | custody |

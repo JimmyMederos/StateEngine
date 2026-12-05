@@ -300,3 +300,22 @@ pub fn unreadable_with(subject: &str, reason: &str, next_step: &str) -> SeError 
         next_step: next_step.into(),
     }))
 }
+
+/// An active project record's registered name: its latest registration,
+/// update or move, else its original registration, or the coordination
+/// home's name. A removed project has none.
+pub fn project_name(record: &se_store::ProjectionRecord) -> Option<String> {
+    use se_store::EventBody;
+    match &record.current.body {
+        EventBody::ProjectRegistered { name, .. }
+        | EventBody::ProjectUpdated { name, .. }
+        | EventBody::ProjectMoved { name, .. }
+        | EventBody::CoordinationHomeCreated { name, .. } => Some(name.clone()),
+        EventBody::ProjectRemoved { .. } => None,
+        _ => match &record.original.as_deref()?.body {
+            EventBody::ProjectRegistered { name, .. }
+            | EventBody::CoordinationHomeCreated { name, .. } => Some(name.clone()),
+            _ => None,
+        },
+    }
+}

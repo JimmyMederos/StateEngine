@@ -17,6 +17,8 @@ pub(crate) struct Store {
     pub pending: crate::runtime::PendingWrites,
     pub mail_waits: Arc<crate::http::mail::Waits>,
     pub fault: Arc<crate::runtime::tasks::OwnershipFault>,
+    /// The data home every planning kernel is bound to.
+    pub home: Arc<std::path::Path>,
 }
 impl Store {
     pub(crate) fn for_execution(context: &crate::runtime::ExecutionContext) -> Self {
@@ -30,6 +32,7 @@ impl Store {
             pending: context.pending_writes.clone(),
             mail_waits: context.mail_waits.clone(),
             fault: context.ownership_fault.clone(),
+            home: Arc::from(context.state_directory.as_path()),
         }
     }
     pub async fn read<T: Send + 'static>(
@@ -76,7 +79,7 @@ impl Store {
         seed: Option<se_types::EventId>,
         work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
     ) -> Result<CommitReceipt> {
-        let batch = self.prepare_batch(admission, deadline, seed, work).await?;
+        let batch = self.plan(admission, deadline, seed, work).await?;
         self.submit_unpermitted(batch, deadline).await
     }
     /// Every submission without a boundary permit refuses events that require one.
@@ -107,7 +110,7 @@ impl Store {
         + Send
         + 'static,
     ) -> Result<Option<CommitReceipt>> {
-        match self.prepare_batch(admission, deadline, None, work).await? {
+        match self.plan(admission, deadline, None, work).await? {
             Some(batch) => self.submit_unpermitted(batch, deadline).await.map(Some),
             None => Ok(None),
         }
@@ -121,7 +124,7 @@ impl Store {
         fence: &StopFence,
         work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
     ) -> Result<CommitReceipt> {
-        let batch = self.prepare_batch(admission, deadline, None, work).await?;
+        let batch = self.plan(admission, deadline, None, work).await?;
         #[cfg(feature = "remote")]
         if let Some(permit) = fence
             && matches!(batch.admission.actor, se_store::Actor::Remote(_))
@@ -143,23 +146,26 @@ impl Store {
         permit: crate::remote::auth::AdmissionPermit,
         work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
     ) -> Result<CommitReceipt> {
-        let batch = self.prepare_batch(admission, deadline, seed, work).await?;
+        let batch = self.plan(admission, deadline, seed, work).await?;
         self.submit_lifecycle(batch, deadline, Some(std::sync::Arc::new(permit)))
             .await
     }
-    async fn prepare_batch<T: Send + 'static>(
+    /// Reads through a planning kernel with fresh facts, bound to this data
+    /// home so plans that need it (a Chief of Staff launch) never lack it.
+    pub(crate) async fn plan<T: Send + 'static>(
         &self,
         admission: Admission,
         deadline: &Deadline,
         seed: Option<se_types::EventId>,
         work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let home = self.home.clone();
         self.read(admission, deadline, move |cx| {
             let mut facts = crate::runtime::start::allocate_facts()?;
             if let Some(seed) = seed {
                 facts.event = seed;
             }
-            work(&Kernel::new(facts)?, cx)
+            work(&Kernel::new(facts)?.with_command_home(&home), cx)
         })
         .await
     }

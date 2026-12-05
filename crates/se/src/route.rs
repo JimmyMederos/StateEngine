@@ -7,6 +7,8 @@ pub(crate) mod adoption;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[path = "route/autostart.rs"]
 pub(crate) mod autostart;
+#[path = "route/chief.rs"]
+pub(crate) mod chief;
 #[path = "route/clock.rs"]
 mod clock;
 #[path = "route/credential.rs"]

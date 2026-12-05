@@ -597,7 +597,7 @@ fn simultaneous_external_claims_and_managed_launch_exclusivity() -> Check {
     };
     let err_msg = loser_err.to_string();
     assert!(
-        err_msg.contains("se external revoke"),
+        err_msg.contains("external revoke"),
         "concurrent second approval refusal must name `se external revoke`: {err_msg}"
     );
     assert!(

@@ -59,6 +59,12 @@ pub fn execute(
         {
             return super::remote::execute(&context, admitted, &deadline).await;
         }
+        if matches!(
+            &admitted.input,
+            HostedInput::Operation(se_core::ops::AnyOp::ChiefStatus(_))
+        ) {
+            return crate::chief::status(&context, admitted, &deadline).await;
+        }
         #[cfg(feature = "remote")]
         if let Err(error) = super::remote::resume_mail(&context, &admitted, &deadline).await
             && let HostedInput::Operation(operation) = &mut admitted.input

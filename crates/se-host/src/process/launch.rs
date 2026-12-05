@@ -1,6 +1,6 @@
 //! Ordered launch barriers and real provider readiness. The supervisor retains
 //! every intermediate native reference and file digest through failures.
-use super::launch_util::{call, policy, resolve_provider_launch, token, wait};
+use super::launch_util::{call, chief_folder, policy, resolve_provider_launch, token, wait};
 use super::*;
 use crate::{
     ConfigPlan, HarnessRequest, ProbeRequest, ProviderInvocation, ProviderTransport,
@@ -258,14 +258,13 @@ impl LaunchCoordinator {
             deadline: deadline.at(),
             notifications: work.wake.clone(),
         };
-        let native = self.native.clone();
-        let prepared = self
+        let (native, folder) = (self.native.clone(), chief_folder(plan, &self.options.home));
+        let (prepared, folder) = self
             .on_pool(deadline, move || {
-                native
-                    .prepare_launch(reservation, spec)
-                    .map_err(super::prepare_error)
+                super::launch_util::prepare_native(&native, reservation, spec, folder)
             })
             .await?;
+        work.chief_folder = folder;
         let owner = Arc::new(prepared.process);
         work.process = Some(owner.clone());
         let stored = native_record::identity(
@@ -633,12 +632,11 @@ impl LaunchCoordinator {
                         deadline,
                     )
                     .await?;
+                    let check = super::launch_util::cwd_check(work, &root);
                     let native = self.native.clone();
                     ticket = self
                         .on_pool(deadline, move || {
-                            native
-                                .authorize_exec(&ticket)
-                                .map_err(|e| error("exec authorization", e))?;
+                            super::launch_util::authorize_exec(&native, &ticket, check)?;
                             Ok(ticket)
                         })
                         .await?;

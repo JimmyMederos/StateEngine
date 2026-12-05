@@ -283,11 +283,12 @@ pub(crate) async fn reconcile_external_for_launch_on_store(
     let project = project_id.clone();
     let agent = agent_id.clone();
     let owner_cloned = owner.clone();
+    let home = store.home.clone();
     let check = store
         .pool
         .run_owned(deadline, move || {
             let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-            commit::inspect_live_seat(phase, &project, &owner_cloned, generation, &agent)
+            commit::inspect_live_seat(phase, &home, &project, &owner_cloned, generation, &agent)
         })
         .await?;
     if let commit::LiveSeatCheck::StaleExternal(stale, reason) = check {

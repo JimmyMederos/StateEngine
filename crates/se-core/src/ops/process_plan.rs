@@ -183,7 +183,7 @@ pub fn launch<R: Snapshot>(
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
     }
-    let (id, owner, project_name, cwd) = project_facts(cx)?;
+    let (id, owner, project_name, cwd, workspace) = project_facts(kernel, cx)?;
     let identity = LaunchIdentity {
         project: id.clone(),
         agent: agent.clone(),
@@ -207,6 +207,7 @@ pub fn launch<R: Snapshot>(
         },
         agent: Named { id: agent, name },
         cwd,
+        workspace,
         profile,
         resolved,
         conversation,
@@ -257,12 +258,14 @@ fn saved_profile(
     Ok((profile, provider))
 }
 fn project_facts<R: Snapshot>(
+    kernel: &Kernel,
     cx: &mut Cx<'_, R>,
 ) -> Result<(
     se_types::ProjectId,
     se_types::HumanId,
     String,
     se_types::NativePath,
+    super::agent_launch::LaunchWorkspace,
 )> {
     let id = scope::project(cx.admission)?;
     let project = scope::require_present(
@@ -270,15 +273,33 @@ fn project_facts<R: Snapshot>(
         "launch project",
         "Initialize and select this project before launch.",
     )?;
-    let EventBody::ProjectRegistered { owner, .. } =
-        &project.original.as_deref().unwrap_or(&project.current).body
-    else {
-        return Err(scope::unreadable(
-            "launch project owner",
-            "original owner registration is unavailable",
-        ));
+    let owner = match &project.original.as_deref().unwrap_or(&project.current).body {
+        EventBody::ProjectRegistered { owner, .. } => owner.clone(),
+        // The rootless coordination home runs its Chief of Staff in a
+        // private directory of the data home.
+        EventBody::CoordinationHomeCreated { owner, name, .. } => {
+            let home = kernel.command_home().ok_or_else(|| {
+                scope::unreadable(
+                    "Chief of Staff working directory",
+                    "this call has no data home",
+                )
+            })?;
+            let cwd = se_types::NativePath::from_local(crate::chief::working_directory(home))?;
+            return Ok((
+                id,
+                owner.clone(),
+                name.clone(),
+                cwd,
+                super::agent_launch::LaunchWorkspace::CoordinationHome,
+            ));
+        }
+        _ => {
+            return Err(scope::unreadable(
+                "launch project owner",
+                "original owner registration is unavailable",
+            ));
+        }
     };
-    let owner = owner.clone();
     let (project_name, roots) = match project.current.body {
         EventBody::ProjectRegistered { name, roots, .. }
         | EventBody::ProjectUpdated { name, roots, .. } => (name, roots),
@@ -290,7 +311,13 @@ fn project_facts<R: Snapshot>(
         .ok_or_else(|| scope::unreadable("launch project", "registered project has no root"))?
         .path
         .clone();
-    Ok((id, owner, project_name, cwd))
+    Ok((
+        id,
+        owner,
+        project_name,
+        cwd,
+        super::agent_launch::LaunchWorkspace::Repository,
+    ))
 }
 fn launch_seed<R: Snapshot>(
     kernel: &Kernel,

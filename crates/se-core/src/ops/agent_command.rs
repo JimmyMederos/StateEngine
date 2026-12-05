@@ -98,6 +98,44 @@ impl AgentCommand {
             Some(project),
         ))
     }
+    /// `se external revoke`: ends a live external seat, which a launch with
+    /// `--force` never replaces. The Chief of Staff's seat needs no project.
+    pub fn external_revoke(
+        agent: &AgentId,
+        home: &std::path::Path,
+        project: Option<&ProjectId>,
+    ) -> Option<Self> {
+        let mut argv = vec![
+            "se".into(),
+            "--home".into(),
+            Self::home_argument(home)?.into(),
+        ];
+        if let Some(project) = project {
+            argv.extend(["--project".into(), project.to_string()]);
+        }
+        argv.extend(["external".into(), "revoke".into(), agent.to_string()]);
+        Some(Self::render(argv))
+    }
+    /// `se chief <verb>`: the Chief of Staff's own commands, since its home is
+    /// never a `--project` choice. `session` names a saved session to resume.
+    pub fn chief(
+        verb: &str,
+        home: &std::path::Path,
+        session: Option<&se_types::SessionId>,
+    ) -> Option<Self> {
+        let mut argv = vec![
+            "se".into(),
+            "--home".into(),
+            Self::home_argument(home)?.into(),
+            "chief".into(),
+            verb.into(),
+        ];
+        argv.extend(session.map(ToString::to_string));
+        if verb != "stop" {
+            argv.push("--detach".into());
+        }
+        Some(Self::render(argv))
+    }
     pub fn launch(
         agent: &AgentId,
         home: Option<&str>,

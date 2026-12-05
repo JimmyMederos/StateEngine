@@ -102,16 +102,14 @@ impl LaunchCoordinator {
         let seed = plan.seed.clone();
         let configuration = self.options.configuration.clone();
         self.store
-            .read(admission.clone(), deadline, move |cx| {
-                let mut facts = crate::runtime::start::allocate_facts()?;
-                facts.event = seed;
-                se_core::ops::process_plan::launch(
-                    &se_core::dispatch::Kernel::new(facts)?,
-                    input,
-                    &configuration,
-                    cx,
-                )
-            })
+            .plan(
+                admission.clone(),
+                deadline,
+                Some(seed),
+                move |kernel, cx| {
+                    se_core::ops::process_plan::launch(kernel, input, &configuration, cx)
+                },
+            )
             .await
     }
 }

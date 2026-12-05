@@ -3,7 +3,7 @@
 use super::{
     admit, direct,
     files::{DirectLease, Files},
-    select, setup,
+    setup,
 };
 use crate::bootstrap::Bootstrap;
 use se_core::{
@@ -182,13 +182,13 @@ fn dispatch_with_cold_recovery(
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;
     super::watch_targets::prepare(&mut op, &caller.admission, &mut snapshot)?;
-    select::apply(cx, &mut snapshot, &mut caller.admission, &op)?;
+    let mut selections = cx.selections.clone();
+    super::chief::select_scope(cx, &mut snapshot, &mut caller, &mut selections, &mut op)?;
     if let se_store::Scope::Project(project) = &caller.admission.scope {
         snapshot
             .select_project(project.clone())
             .map_err(|e| store_error(&e))?;
     }
-    let mut selections = cx.selections.clone();
     // The native watch route admits the machine owner and checks ownership
     // of the exact targets resolved here.
     if let AnyOp::ClientWatch(input) = &mut op {
@@ -585,9 +585,11 @@ fn execute_direct(
         "initialized direct store",
         "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
     )?;
+    // The same data home the host binds for its own writes.
     let kernel = Kernel::new(facts()?)?
         .with_configuration(cx.config.value.clone())?
-        .with_config_origin(cx.config.origin.label());
+        .with_config_origin(cx.config.origin.label())
+        .with_command_home(&cx.home);
     let operation_name = op.meta().name;
     let result = direct::execute(
         &mut store,

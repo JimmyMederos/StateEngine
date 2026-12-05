@@ -58,3 +58,46 @@ pub struct Coordination {
     pub home: Option<CoordinationHome>,
     pub attachments: Vec<Attachment>,
 }
+
+/// The designated Chief of Staff and the projects attached to it right now,
+/// readable by the Owner and by that Chief of Staff from its home.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChiefTargets {
+    pub chief: ChiefRef,
+    pub name: String,
+    /// Attached, active projects ordered by project ID.
+    pub attached: Vec<ProjectId>,
+}
+
+/// The project captain as a Chief of Staff rollup reports it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RollupCaptain {
+    pub agent: AgentId,
+    pub name: String,
+    /// Its active session, when it has one.
+    pub session: Option<se_types::SessionId>,
+}
+
+/// One open, working or blocked assignment, without its request text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RollupAssignment {
+    pub id: se_types::EventId,
+    pub state: crate::assignment::AssignmentState,
+    pub assignee: AgentId,
+    pub assignee_name: String,
+}
+
+/// Coordination facts for one attached project: never private mail,
+/// transcripts or capture sources.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectRollup {
+    pub captain: Option<RollupCaptain>,
+    pub open: u64,
+    pub working: u64,
+    pub blocked: u64,
+    /// The oldest blocked, then working, then open assignments, bounded;
+    /// the counts above stay exact.
+    pub assignments: Vec<RollupAssignment>,
+    /// Unread mail addressed to the Chief of Staff in this project.
+    pub unread_for_chief: u64,
+}

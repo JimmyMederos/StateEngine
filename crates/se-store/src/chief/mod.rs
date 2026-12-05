@@ -3,8 +3,10 @@
 //! revoke or removal takes effect on the very next write or read.
 pub(crate) mod apply;
 mod read;
+mod rollup;
 use crate::{error::*, identity::key, *};
 pub(crate) use read::{coordination, require_reader};
+pub use rollup::ChiefSnapshot;
 use rusqlite::{Connection, OptionalExtension};
 
 /// The first store schema with coordination tables.

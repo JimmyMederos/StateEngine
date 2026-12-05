@@ -3,9 +3,17 @@ use super::*;
 
 impl SqliteSnapshot {
     /// One project's head. The coordination home is not a repository
-    /// project, so its exact ID finds nothing, exactly as its name does.
+    /// project, so its exact ID finds nothing, exactly as its name does,
+    /// except to a reader already admitted to the home itself, such as the
+    /// Chief of Staff's own launch.
     pub(super) fn project_head(&self, p: &[u8]) -> StoreResult<Read<ProjectionRecord>> {
-        let filter = crate::chief::project_filter(self.info.schema_version, "project_id=?");
+        let admitted =
+            matches!(self.scope.admission.scope, Scope::Project(_)) && self.project_bytes()? == p;
+        let filter = if admitted {
+            "project_id=?".to_owned()
+        } else {
+            crate::chief::project_filter(self.info.schema_version, "project_id=?")
+        };
         self.head("projects", &filter, &[&p], Some("first_seq"))
     }
     /// Active repository projects; the coordination home is never listed.

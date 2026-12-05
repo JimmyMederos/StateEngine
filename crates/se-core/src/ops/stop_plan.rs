@@ -127,6 +127,9 @@ pub fn projects<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<Vec<Named<ProjectId>>
             "stop project",
             "Select an initialized project.",
         )?;
+        if let Some((id, name)) = crate::chief::home_named(&project) {
+            return Ok(vec![Named { id, name }]);
+        }
         return Ok(vec![project_name(&project.current.body)?]);
     }
     if !matches!(cx.admission.actor, Actor::Human(_)) {
@@ -270,7 +273,22 @@ pub fn plan<R: Snapshot>(input: AgentStop, cx: &mut Cx<'_, R>) -> Result<StopPla
             },
         )));
     }
-    let projects = projects(cx)?;
+    let mut projects = projects(cx)?;
+    // Stopping every project also stops a running Chief of Staff, whose
+    // coordination home no project list includes.
+    if input.all && cx.admission.scope == Scope::Registry {
+        match cx.read.coordination().map_err(|e| store_error(&e))? {
+            se_types::Read::Present { value } => projects.extend(value.home.map(|home| Named {
+                id: home.project,
+                name: home.name,
+            })),
+            // No home yet, or a store too old to hold one.
+            se_types::Read::Absent { .. } | se_types::Read::Unknown { .. } => (),
+            se_types::Read::Unreadable { source, reason, .. } => {
+                return Err(scope::unreadable(&source, &reason));
+            }
+        }
+    }
     let targets = if !input.all {
         let project = projects
             .first()

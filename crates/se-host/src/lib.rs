@@ -11,6 +11,7 @@ mod acp_session_independent;
 #[path = "../tests/support/acp_transport_independent.rs"]
 mod acp_transport_independent;
 pub mod adoption;
+mod chief;
 pub mod client;
 pub mod events;
 pub mod external;

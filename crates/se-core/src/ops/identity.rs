@@ -118,15 +118,12 @@ fn project_name<R: Snapshot>(cx: &mut Cx<'_, R>, project_id: &ProjectId) -> Resu
         "identity project",
         "Reconnect to the project that admitted this session; its registration is not retained in this snapshot.",
     )?;
-    match &project.current.body {
-        EventBody::ProjectRegistered { name, .. }
-        | EventBody::ProjectUpdated { name, .. }
-        | EventBody::ProjectMoved { name, .. } => Ok(name.clone()),
-        _ => Err(scope::unreadable(
+    scope::project_name(&project).ok_or_else(|| {
+        scope::unreadable(
             "identity project",
             "the admitted project projection is not a registration, update or move",
-        )),
-    }
+        )
+    })
 }
 fn agent_name<R: Snapshot>(cx: &mut Cx<'_, R>, agent: &AgentId) -> Result<String> {
     let principal = scope::require_present(

@@ -90,11 +90,16 @@ impl LaunchCoordinator {
     ) -> Result<LaunchReply> {
         self.harness_for(plan.profile.provider)?;
         if !plan.replayed {
-            self.require_force_selection(&plan)?;
+            // A confirmed selection skips reboot recovery, and reconciliation
+            // retires only stale or expired external bindings. A live external
+            // seat is refused before the selection fence, so a confirmation
+            // answered after one bound never offers --force for it.
             plan = crate::reboot::after_reboot(self, plan, &admission, deadline).await?;
             plan = self
                 .reconcile_external_before_launch(plan, &admission, deadline)
                 .await?;
+            selection::refuse_live_external_seat(&plan, &self.options.home)?;
+            self.require_force_selection(&plan)?;
         }
         if plan.replayed || (plan.control.processes.is_empty() && plan.control.sessions.is_empty())
         {

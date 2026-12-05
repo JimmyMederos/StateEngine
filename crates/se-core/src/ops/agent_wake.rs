@@ -92,7 +92,10 @@ pub fn plan<R: Snapshot>(input: AgentWake, cx: &mut Cx<'_, R>) -> Result<WakePla
         "wake project",
         "Select an initialized project.",
     )?;
-    let project = project_name(&project.current.body)?;
+    let project = match crate::chief::home_named(&project) {
+        Some((id, name)) => Named { id, name },
+        None => project_name(&project.current.body)?,
+    };
     let agent = process_plan::target(
         input.target_agent_id.as_ref(),
         input.owner_agent.as_deref(),

@@ -8,6 +8,7 @@ use se_types::{AgentId, EventId, IdempotencyKey, MessageId, Result, SeError};
 use sha2::{Digest, Sha256};
 
 mod agents;
+mod chief;
 mod core_ops;
 mod queries;
 mod refusals;
@@ -75,6 +76,10 @@ impl Kernel {
         }
     }
     /// Adapter-resolved presentation scope, never a model-supplied selector.
+    /// The data home this call runs against, when the caller bound one.
+    pub fn command_home(&self) -> Option<&std::path::Path> {
+        self.command_home.as_deref()
+    }
     pub fn with_command_home(mut self, home: &std::path::Path) -> Self {
         self.command_home = Some(home.to_owned());
         self
@@ -240,22 +245,14 @@ impl Kernel {
             AnyOp::AssignmentList(input) => plan_assignment_list(input, cx),
             AnyOp::CaptainShow(_) => complete_step(crate::ops::captain::show(cx)),
             AnyOp::CaptainSet(input) => plan_captain_set(self, input, cx),
-            AnyOp::ChiefShow(_) => complete_step(crate::chief::show(cx)),
-            AnyOp::ChiefInit(input) => {
-                let configuration = self.configuration.as_ref().ok_or_else(|| {
-                    scope::unreadable(
-                        "Chief of Staff profile",
-                        "adapter-resolved ConfigFile must be bound using Kernel::with_configuration",
-                    )
-                })?;
-                crate::chief::init(self, input, configuration, cx)
-            }
-            AnyOp::ChiefAttach(input) => {
-                crate::chief::attachment(self, input.idempotency_key, false, cx)
-            }
-            AnyOp::ChiefRevoke(input) => {
-                crate::chief::attachment(self, input.idempotency_key, true, cx)
-            }
+            op @ (AnyOp::ChiefShow(_)
+            | AnyOp::ChiefInit(_)
+            | AnyOp::ChiefAttach(_)
+            | AnyOp::ChiefRevoke(_)
+            | AnyOp::ChiefLaunch(_)
+            | AnyOp::ChiefResume(_)
+            | AnyOp::ChiefStop(_)
+            | AnyOp::ChiefStatus(_)) => chief::plan_chief(self, op, cx),
             AnyOp::CaptainClear(input) => plan_captain_clear(self, input, cx),
             AnyOp::ConfigGet(input) => plan_config_get(input, cx),
             AnyOp::ConfigSet(input) => plan_config_set(self, input, cx),
@@ -314,7 +311,7 @@ impl Kernel {
             Then::Assignment(then) => crate::ops::assignment::committed(then, receipt, cx),
             Then::PublishTurn(then) => crate::ops::publish_turn::committed(then, receipt, cx),
             Then::Captain(then) => crate::ops::captain::committed(then, receipt, cx),
-            Then::Chief(then) => crate::chief::committed(then, receipt, cx),
+            Then::Chief(then) => crate::chief::committed(then, receipt, self.command_home(), cx),
             Then::AgentConfig(then) => {
                 Ok(crate::ops::agent_config_receipt::committed(then, receipt, cx)?.into())
             }

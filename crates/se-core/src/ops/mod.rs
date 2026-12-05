@@ -12,8 +12,9 @@ pub use assignment::{
 pub mod captain;
 pub mod captain_nudge;
 pub use crate::chief::{
-    ChiefAttach, ChiefAttachOutput, ChiefInit, ChiefInitOutput, ChiefRevoke, ChiefRevokeOutput,
-    ChiefShow, ChiefShowOutput,
+    ChiefAttach, ChiefAttachOutput, ChiefInit, ChiefInitOutput, ChiefLaunch, ChiefLaunchOutput,
+    ChiefResume, ChiefResumeOutput, ChiefRevoke, ChiefRevokeOutput, ChiefShow, ChiefShowOutput,
+    ChiefStatus, ChiefStatusOutput, ChiefStop, ChiefStopOutput,
 };
 pub use captain::{
     CaptainClear, CaptainClearOutput, CaptainSet, CaptainSetOutput, CaptainShow, CaptainShowOutput,
@@ -258,6 +259,10 @@ ops! {
     ChiefShow => ChiefShow, ChiefShowOutput, ("chief.show",leaf(&["chief","show"]),no_mcp("Only the owner inspects the Chief of Staff and its attached projects; use se chief show."),Owner,false,Never,Read,Home,None,"se.chief-show",Chief,&["J3"]);
     ChiefAttach => ChiefAttach, ChiefAttachOutput, ("chief.attach",leaf(&["chief","attach"]),no_mcp("Only the project owner attaches a project to the Chief of Staff; use se chief attach from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.chief-attach",Chief,&["J3"]);
     ChiefRevoke => ChiefRevoke, ChiefRevokeOutput, ("chief.revoke",leaf(&["chief","revoke"]),no_mcp("Only the project owner revokes a Chief of Staff attachment; use se chief revoke from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.chief-revoke",Chief,&["J3"]);
+    ChiefStatus => ChiefStatus, ChiefStatusOutput, ("chief.status",leaf(&["chief","status"]),tool("stateengine_chief_status","Chief of Staff status","Read every attached project's captain, open and blocked assignments, your unread mail there and alerts. Owner or the Chief of Staff only."),Either,false,Never,Read,Home,HostAutoStart,"se.chief-status",Chief,&["J3"]);
+    ChiefLaunch => ChiefLaunch, ChiefLaunchOutput, ("chief.launch",leaf(&["chief","launch"]),no_mcp("Only the owner launches the Chief of Staff; use se chief launch from an owner terminal."),Owner,false,Never,Custody,Home,HostAutoStart,"se.launch",Launch,&["J3"]);
+    ChiefResume => ChiefResume, ChiefResumeOutput, ("chief.resume",leaf(&["chief","resume"]),no_mcp("Only the owner resumes the Chief of Staff; use se chief resume from an owner terminal."),Owner,false,Never,Custody,Home,HostAutoStart,"se.launch",Launch,&["J3"]);
+    ChiefStop => ChiefStop, ChiefStopOutput, ("chief.stop",leaf(&["chief","stop"]),no_mcp("Only the owner stops the Chief of Staff; use se chief stop from an owner terminal."),Owner,false,Never,Custody,Home,HostAutoStart,"se.stop",Stop,&["J3"]);
     CaptainShow => CaptainShow, CaptainShowOutput, ("captain.show",leaf(&["captain","show"]),tool("stateengine_captain_show","Show project captain","Read the project's captain."),Either,false,Never,Read,Project,None,"se.captain-show",Captain,&["J3"]);
     ProjectMove => ProjectMove, MoveOutput, ("project.move",leaf(&["project","move"]),no_mcp("Owner terminal operation: re-attach the project to a moved repository folder after verifying its recorded git identity."),Owner,false,Never,Write,Project,None,"se.project-move",ProjectMove,&["J3"]);
     WorktreeRemove => WorktreeRemove, WorktreeRemoveOutput, ("worktree.remove",leaf(&["worktree","remove"]),no_mcp("Worktree removal deletes local filesystem directories; run `se worktree remove <PATH>` directly from the CLI."),Either,false,Never,Custody,Home,None,"se.worktree-remove",WorktreeRemove,&["J5"]);
@@ -313,6 +318,11 @@ impl AnyOp {
                 | Self::RemoteStop(_)
                 | Self::RemoteDelegate(_)
         )
+    }
+    /// Operations the host runs outside its single-snapshot planner: remote
+    /// exchanges, the client watch and the Chief of Staff rollup.
+    pub fn runs_outside_planner(&self) -> bool {
+        self.is_remote() || matches!(self, Self::ClientWatch(_) | Self::ChiefStatus(_))
     }
     pub fn is_client(&self) -> bool {
         self.is_remote() || matches!(self, Self::ClientWatch(_))
@@ -375,6 +385,9 @@ impl AnyOp {
             Self::ChiefInit(v) => Some(&v.idempotency_key),
             Self::ChiefAttach(v) => Some(&v.idempotency_key),
             Self::ChiefRevoke(v) => Some(&v.idempotency_key),
+            Self::ChiefLaunch(v) => Some(&v.0.idempotency_key),
+            Self::ChiefResume(v) => Some(&v.0.idempotency_key),
+            Self::ChiefStop(v) => Some(&v.0.idempotency_key),
             _ => None,
         }
     }

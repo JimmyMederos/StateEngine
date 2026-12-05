@@ -1,14 +1,37 @@
 //! The Chief of Staff's Owner controls: set up its coordination home, inspect
 //! it, and attach or revoke one project at a time. Launching it and its
 //! cross-project work arrive with their own operations.
+mod control;
 mod plan;
+pub mod rollup;
+pub use control::{
+    ChiefLaunch, ChiefLaunchOutput, ChiefResume, ChiefResumeOutput, ChiefStop, ChiefStopOutput,
+};
 pub use plan::{attachment, committed, init, show};
+pub use rollup::{ChiefStatus, ChiefStatusOutput};
 
 use crate::ops::inputs::{Validate, name};
 use schemars::JsonSchema;
 use se_config::config_policy::Provider;
 use se_types::{AgentId, IdempotencyKey, ProjectId, Read, Result};
 use serde::{Deserialize, Serialize};
+
+/// The managed Chief of Staff's private working directory inside the data
+/// home: the coordination home has no repository root to run in.
+pub fn working_directory(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("coordination")
+}
+
+/// The coordination home's ID and name when `record` is its project row:
+/// its latest event is the designation, so the name is the creation's.
+pub fn home_named(record: &se_store::ProjectionRecord) -> Option<(ProjectId, String)> {
+    match &record.original.as_deref().unwrap_or(&record.current).body {
+        se_store::EventBody::CoordinationHomeCreated { home, name, .. } => {
+            Some((home.clone(), name.clone()))
+        }
+        _ => None,
+    }
+}
 
 /// The saved name `se chief init` gives the Chief of Staff when none is named.
 pub const DEFAULT_NAME: &str = "chief";
@@ -74,6 +97,9 @@ pub struct ChiefHomeView {
     pub project: ProjectId,
     pub name: String,
     pub chief: Option<ChiefAgentView>,
+    /// How the Chief of Staff's own client connects as its external seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<crate::ops::AgentCommand>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

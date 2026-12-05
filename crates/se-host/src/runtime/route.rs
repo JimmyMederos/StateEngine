@@ -673,14 +673,13 @@ fn prepare_route(
     ) && super::start::now_unix_micros()
         .ok()
         .is_some_and(|now_us| planner.has_reconcilable_external(now_us));
-    // Long polls, remote exchanges and pinned-source capture retain their
-    // specialized fresh checks. None may carry this finite pin across awaits.
+    // Long polls, host-composed operations and pinned-source capture retain
+    // their specialized fresh checks. None may carry this finite pin across awaits.
     let deferred = needs_external_reconcile
         || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
         || hook.is_some()
         || matches!(&admitted.input,
-        HostedInput::Operation(operation) if operation.is_remote()
-            || matches!(operation, se_core::ops::AnyOp::ClientWatch(_)));
+        HostedInput::Operation(operation) if operation.runs_outside_planner());
     if deferred {
         super::executor::close_read(
             Ok(RoutedCall::Deferred {

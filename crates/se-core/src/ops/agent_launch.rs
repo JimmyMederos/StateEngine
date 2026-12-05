@@ -197,6 +197,15 @@ impl Validate for AgentLaunch {
         Ok(())
     }
 }
+/// Where a launched agent works.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchWorkspace {
+    /// The project's registered repository root.
+    Repository,
+    /// The Chief of Staff in its coordination home, working in the data
+    /// home's private coordination folder.
+    CoordinationHome,
+}
 /// Finite admitted metadata, consumed by the host after its planning snapshot
 /// closes. The coordinator never substitutes a different target or profile.
 #[derive(Clone)]
@@ -211,6 +220,7 @@ pub struct LaunchPlan {
     pub owner: se_types::HumanId,
     pub agent: Named<AgentId>,
     pub cwd: NativePath,
+    pub workspace: LaunchWorkspace,
     pub profile: se_store::Profile,
     pub resolved: ResolvedProfile,
     pub conversation: Read<ProviderSessionId>,

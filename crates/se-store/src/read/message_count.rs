@@ -86,7 +86,7 @@ impl SqliteSnapshot {
         result
     }
 
-    fn count_mail(
+    pub(crate) fn count_mail(
         &self,
         project: &[u8],
         query: &MessageQuery,

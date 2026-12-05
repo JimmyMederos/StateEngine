@@ -56,6 +56,8 @@ impl super::LaunchCoordinator {
                 project_id: plan.project.id.clone(),
                 unread_mail,
                 assignments,
+                chief: plan.workspace
+                    == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
             },
             Err(err) => fault_header(plan, classify_se_error(&err)),
         }
@@ -70,6 +72,7 @@ fn fault_header(plan: &LaunchPlan, fault: StartupReadFault) -> ManagedStartupHea
         project_id: plan.project.id.clone(),
         unread_mail: StartupCount::Fault(fault),
         assignments: StartupAssignments::Fault(fault),
+        chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
     }
 }
 

@@ -49,11 +49,35 @@ pub(crate) struct ActiveExternalSession {
 pub(crate) enum LiveSeatCheck {
     Clear,
     StaleExternal(ActiveExternalSession, &'static str),
-    LiveConflict(&'static str),
+    LiveConflict(String),
+}
+
+use se_core::ops::AgentCommand;
+
+/// Whether `project` is the coordination home, whose seat is the Chief of
+/// Staff's and is never addressed with --project.
+fn chief_home(snap: &mut impl Snapshot, project: &ProjectId) -> Result<bool> {
+    let record = snap.project(project.clone()).map_err(|e| store_error(&e))?;
+    Ok(
+        matches!(&record, se_types::Read::Present { value } if se_core::chief::home_named(value).is_some()),
+    )
+}
+
+/// A live-seat conflict that names the exact command, or says honestly why
+/// no portable command can name this data home.
+fn conflict(what: &str, command: Option<AgentCommand>) -> String {
+    match command {
+        Some(command) => format!("{what} `{}`", command.command),
+        None => format!(
+            "{what} the command for this data home. {}",
+            AgentCommand::HOME_UNAVAILABLE
+        ),
+    }
 }
 
 pub(crate) fn inspect_live_seat(
     phase: se_store::ReadPhase,
+    home: &std::path::Path,
     project: &ProjectId,
     owner: &se_types::HumanId,
     generation: u64,
@@ -118,13 +142,27 @@ pub(crate) fn inspect_live_seat(
                         "previous host generation exited",
                     ));
                 }
-                return Ok(LiveSeatCheck::LiveConflict(
-                    "no active external seat for this agent; revoke the live seat first with `se external revoke <agent>`",
-                ));
+                let revoke = AgentCommand::external_revoke(
+                    agent_id,
+                    home,
+                    (!chief_home(&mut snap, project)?).then_some(project),
+                );
+                return Ok(LiveSeatCheck::LiveConflict(conflict(
+                    "an external seat for this agent is live; revoke it first with",
+                    revoke,
+                )));
             }
-            return Ok(LiveSeatCheck::LiveConflict(
-                "no active managed session for this agent; stop it first with `se stop <agent>`",
-            ));
+            // The coordination home is never a --project choice, so the
+            // Chief of Staff stops through its own command.
+            let stop = if chief_home(&mut snap, project)? {
+                AgentCommand::chief("stop", home, None)
+            } else {
+                AgentCommand::stop_in_home(agent_id, home, project)
+            };
+            return Ok(LiveSeatCheck::LiveConflict(conflict(
+                "a managed session for this agent is live; stop it first with",
+                stop,
+            )));
         }
         Ok(LiveSeatCheck::Clear)
     })();

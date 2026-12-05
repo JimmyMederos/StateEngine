@@ -32,6 +32,7 @@ struct ExternalSeatSpec {
     agent_id: AgentId,
     agent_name: String,
     cwd: NativePath,
+    chief: bool,
 }
 
 struct OpenedClaim {
@@ -99,12 +100,23 @@ impl ExternalBackend {
         let cwd = std::env::current_dir()
             .map_err(|e| se_core::scope::unreadable("current directory", &e.to_string()))?;
         let cwd = NativePath::from_local(cwd)?;
-        let project_name = project.clone();
-        let project = project
-            .as_deref()
-            .map(|p| crate::route::select::resolve_project_selector(&state_home, p))
-            .transpose()?;
+        let chief = crate::route::chief::seat(&state_home, &agent, &cwd.to_local()?)?;
+        let (project_name, project) = match (project, &chief) {
+            // The Chief of Staff's seat lives in its coordination home, which
+            // no project selector names.
+            (None, Some((home, _))) => (None, Some(home.clone())),
+            (None, None) => (None, None),
+            (Some(selector), chief) => {
+                let project =
+                    crate::route::select::resolve_project_selector(&state_home, &selector)?;
+                if let Some((_, id)) = chief {
+                    crate::route::chief::refuse_project(&state_home, &project, &agent, id)?;
+                }
+                (Some(selector), Some(project))
+            }
+        };
         let opened = open_claim(&state_home, project, &agent, &cwd, require_approval)?;
+        let chief = chief.is_some_and(|(_, id)| id == opened.agent_id);
         // Pin canonical (ProjectId, AgentId) from the first successful ClaimOpen
         // so reconnects can never re-resolve a renamed/reused agent name.
         let spec = ExternalSeatSpec {
@@ -114,6 +126,7 @@ impl ExternalBackend {
             agent_id: opened.agent_id,
             agent_name: opened.agent_name,
             cwd,
+            chief,
         };
         Ok(Self {
             spec,
@@ -429,6 +442,7 @@ impl McpBackend for ExternalBackend {
             agent_id: Some(self.spec.agent_id.clone()),
             project_name: self.spec.project_name.clone(),
             project_id: Some(self.spec.project_id.clone()),
+            chief: self.spec.chief,
         })
     }
 

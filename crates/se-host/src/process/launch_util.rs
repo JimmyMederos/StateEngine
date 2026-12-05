@@ -138,6 +138,9 @@ pub(super) fn policy(
     configuration: &se_config::config_policy::ConfigFile,
 ) -> Result<se_proc::LaunchPolicy> {
     let scratch = super::files::temporary_directory(home, &plan.session)?;
+    if plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome {
+        crate::chief::workdir::prepare(home, &plan.cwd)?;
+    }
     Ok(se_proc::LaunchPolicy {
         containment: se_proc::ContainmentRequirement::BestAvailable,
         writes: match plan.resolved.sandbox {
@@ -356,6 +359,62 @@ pub(super) fn view_at_launch(
         }
         Err(cause) => Err(error("provider process birth", cause)),
     }
+}
+
+/// The coordination folder a Chief of Staff launch pins, as owned inputs for
+/// the blocking pool: the data home and the planned folder.
+pub(super) fn chief_folder(
+    plan: &LaunchPlan,
+    home: &std::path::Path,
+) -> Option<(std::path::PathBuf, se_types::NativePath)> {
+    (plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome)
+        .then(|| (home.to_owned(), plan.cwd.clone()))
+}
+
+/// Native preparation, after pinning a Chief of Staff launch's coordination
+/// folder checked again just before it, so its exec is checked against it.
+/// Blocking; the caller runs it on its pool.
+pub(super) fn prepare_native(
+    native: &NativeProcessRuntime,
+    reservation: se_proc::LaunchReservation,
+    spec: se_proc::LaunchSpec,
+    folder: Option<(std::path::PathBuf, se_types::NativePath)>,
+) -> Result<(
+    se_proc::PreparedScope,
+    Option<crate::chief::workdir::PreparedDir>,
+)> {
+    let folder = folder
+        .map(|(home, cwd)| crate::chief::workdir::prepare(&home, &cwd))
+        .transpose()?;
+    let prepared = native
+        .prepare_launch(reservation, spec)
+        .map_err(super::prepare_error)?;
+    Ok((prepared, folder))
+}
+
+/// The pinned coordination folder a Chief of Staff launch's paused root must
+/// be in when it is authorized to exec, with that root's PID.
+pub(super) fn cwd_check(
+    work: &super::owned::Work,
+    root: &se_proc::RootCheckpoint,
+) -> Option<(crate::chief::workdir::PreparedDir, u32)> {
+    work.chief_folder
+        .clone()
+        .map(|prepared| (prepared, root.pre_exec.pid.0))
+}
+
+/// Let the paused root exec, after `check` proves its working directory.
+pub(super) fn authorize_exec(
+    native: &NativeProcessRuntime,
+    ticket: &se_proc::LaunchTicket,
+    check: Option<(crate::chief::workdir::PreparedDir, u32)>,
+) -> Result<()> {
+    if let Some((prepared, pid)) = check {
+        crate::chief::workdir::verify_child(&prepared, pid)?;
+    }
+    native
+        .authorize_exec(ticket)
+        .map_err(|e| error("exec authorization", e))
 }
 
 #[cfg(test)]

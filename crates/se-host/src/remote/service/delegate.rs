@@ -2,7 +2,6 @@
 //! by the native coordinator, and reported through the launch receipt path.
 use super::*;
 use super::{failure, launch::result};
-use se_core::dispatch::Kernel;
 use se_store::{Actor, Admission, Scope};
 
 impl Service {
@@ -52,13 +51,12 @@ impl Service {
         let key = input.idempotency_key.clone();
         let project = input.target.project.clone();
         let plan = store
-            .read(admission.clone(), &deadline, move |cx| {
-                let kernel = Kernel::new(crate::runtime::start::allocate_facts()?)?;
+            .plan(admission.clone(), &deadline, None, move |kernel, cx| {
                 se_core::remote::plan_delegate(
                     authority,
                     input,
                     attribution,
-                    &kernel,
+                    kernel,
                     &configuration,
                     cx,
                 )

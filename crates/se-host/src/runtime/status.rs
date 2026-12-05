@@ -49,6 +49,13 @@ fn project<S: Snapshot>(output: &mut StatusOutput, cx: &mut Cx<'_, S>) -> Result
         EventBody::ProjectRegistered { name, roots, .. }
         | EventBody::ProjectUpdated { name, roots, .. } => (name, roots.as_slice()),
         EventBody::ProjectMoved { name, to, .. } => (name, std::slice::from_ref(to)),
+        // The rootless coordination home has no repository status of its own.
+        EventBody::CoordinationHomeCreated { .. } => {
+            return Err(se_types::SeError::invalid(
+                "project status",
+                "a repository project; the coordination home has none. Read the attached projects with se chief status (stateengine_chief_status)",
+            ));
+        }
         _ => {
             return Err(error(
                 "selected project",

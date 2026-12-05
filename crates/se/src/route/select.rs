@@ -89,10 +89,52 @@ pub(crate) fn resolve_project_selector(
     home: &std::path::Path,
     selector: &str,
 ) -> Result<ProjectId> {
-    use se_store::StoreFactory as _;
     if let Ok(id) = selector.parse::<ProjectId>() {
         return Ok(id);
     }
+    let (reader, mut admission) = owner_registry(home)?;
+    let mut snap = open_snapshot(&reader, &admission)?;
+    let dummy = se_core::ops::AnyOp::ProjectStatus(Default::default());
+    let res = gather_candidates(&mut snap, Some(selector), home, None, &dummy).and_then(
+        |(candidates, choices)| {
+            select_scope(candidates, choices, Some(selector), &dummy, &mut admission)
+        },
+    );
+    super::execute::finish_read(res, snap.close().map_err(|e| store_error(&e)))?;
+    match admission.scope {
+        Scope::Project(id) => Ok(id),
+        Scope::Registry => Err(SeError::new(Detail::ProjectRequired(
+            details::ProjectRequired { choices: vec![] },
+        ))),
+    }
+}
+
+/// The one registered project whose root contains `cwd`, when exactly one
+/// does; none or several is None. Store failures are reported.
+pub(crate) fn cwd_project<S: Snapshot>(
+    snapshot: &mut S,
+    admission: &Admission,
+    cwd: &std::path::Path,
+) -> Result<Option<ProjectId>> {
+    let op = se_core::ops::AnyOp::ProjectStatus(Default::default());
+    let (candidates, choices) = gather_candidates(snapshot, None, cwd, Some(cwd), &op)?;
+    let mut selected = admission.clone();
+    Ok(
+        match select_scope(candidates, choices, None, &op, &mut selected) {
+            Ok(()) => match selected.scope {
+                Scope::Project(project) => Some(project),
+                Scope::Registry => None,
+            },
+            Err(_) => None,
+        },
+    )
+}
+
+/// A reader of `home` and the protected Owner's registry admission.
+pub(crate) fn owner_registry(
+    home: &std::path::Path,
+) -> Result<(se_store::SqliteReader, Admission)> {
+    use se_store::StoreFactory as _;
     let files = super::files::Files::open(home).map_err(|e| store_error(&e))?;
     let options = se_store::StoreOptions {
         state_directory: home.to_path_buf(),
@@ -110,26 +152,13 @@ pub(crate) fn resolve_project_selector(
             "one retained protected owner is required",
         ));
     };
-    let mut admission = Admission {
+    let admission = Admission {
         actor: se_store::Actor::Human(owner.clone()),
         scope: Scope::Registry,
         session: None,
         generation: 1,
     };
-    let mut snap = open_snapshot(&reader, &admission)?;
-    let dummy = se_core::ops::AnyOp::ProjectStatus(Default::default());
-    let res = gather_candidates(&mut snap, Some(selector), home, None, &dummy).and_then(
-        |(candidates, choices)| {
-            select_scope(candidates, choices, Some(selector), &dummy, &mut admission)
-        },
-    );
-    super::execute::finish_read(res, snap.close().map_err(|e| store_error(&e)))?;
-    match admission.scope {
-        Scope::Project(id) => Ok(id),
-        Scope::Registry => Err(SeError::new(Detail::ProjectRequired(
-            details::ProjectRequired { choices: vec![] },
-        ))),
-    }
+    Ok((reader, admission))
 }
 
 pub fn apply<S: Snapshot>(

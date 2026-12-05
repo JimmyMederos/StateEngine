@@ -1,6 +1,6 @@
 //! Closed saved-profile launches retain native custody and their boundary permit.
 use super::*;
-use se_core::{dispatch::Kernel, ops::LaunchReply};
+use se_core::ops::LaunchReply;
 use se_store::{Actor, Admission, Scope};
 pub(super) mod result;
 
@@ -51,13 +51,12 @@ impl Service {
         let planned_input = input.clone();
         let planned_attribution = attribution.clone();
         let plan = store
-            .read(admission.clone(), &deadline, move |cx| {
-                let kernel = Kernel::new(crate::runtime::start::allocate_facts()?)?;
+            .plan(admission.clone(), &deadline, None, move |kernel, cx| {
                 se_core::remote::plan_launch(
                     authority,
                     planned_input,
                     planned_attribution,
-                    &kernel,
+                    kernel,
                     &configuration,
                     cx,
                 )

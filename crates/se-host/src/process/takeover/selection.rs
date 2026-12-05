@@ -21,26 +21,53 @@ fn sessions(plan: &LaunchPlan) -> Vec<se_types::SessionId> {
         .collect()
 }
 
+/// A live external seat holds this agent.
+fn live_external_seat(plan: &LaunchPlan) -> bool {
+    plan.control.sessions.iter().any(|head| {
+        matches!(
+            head.current.body,
+            EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
+        ) && matches!(
+            &head.original.as_deref().unwrap_or(&head.current).body,
+            EventBody::SessionPrepared {
+                surface: Some(se_store::SessionSurface::External),
+                ..
+            }
+        )
+    })
+}
+
+/// A live external seat is refused before any confirmation or `--force`
+/// path: those stop native and embedded work only, so the remedy is the
+/// exact command that revokes the seat.
+pub(super) fn refuse_live_external_seat(plan: &LaunchPlan, home: &std::path::Path) -> Result<()> {
+    use se_core::ops::AgentCommand;
+    if !live_external_seat(plan) {
+        return Ok(());
+    }
+    // The Chief of Staff's home is never a --project choice.
+    let chief = plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome;
+    let project = (!chief).then_some(&plan.project.id);
+    let next_step = match AgentCommand::external_revoke(&plan.agent.id, home, project) {
+        Some(revoke) => format!(
+            "Revoke the seat with {}, then launch again.",
+            revoke.command
+        ),
+        None => format!(
+            "Revoke it with se external revoke from the owner terminal, then launch again. {}",
+            AgentCommand::HOME_UNAVAILABLE
+        ),
+    };
+    Err(SeError::new(Detail::StateConflict(
+        details::StateConflict {
+            subject: plan.agent.name.clone(),
+            reason: "a live external seat holds this agent, and --force does not end it".into(),
+            next_step,
+        },
+    )))
+}
+
 fn confirmation(plan: &LaunchPlan, home: &std::path::Path, reason: String) -> Result<SeError> {
-    // The remedy must be runnable as written: name the exact replacement command
-    // with --force for this project, agent and state home, so a script or agent
-    // never has to reconstruct it from the inventory above. The home is explicit
-    // because an unqualified command would resolve SE_HOME or the default store,
-    // which can be a different home and address another copy of the project.
-    // launch_in_home returns None when the home is not UTF-8 or contains a line
-    // break. Never fall back to an unqualified command there: that would name
-    // the default store and silently address a different home, which is the
-    // same missing-scope defect the explicit home exists to prevent.
-    let force = se_core::ops::AgentCommand::launch_in_home(
-        &plan.agent.id,
-        home,
-        &plan.project.id,
-        plan.input.fresh(),
-    )
-    .map(|command| match &plan.input.resume {
-        Some(se_types::ResumeSelection::Session(session)) => command.with_resume_session(session),
-        _ => command,
-    });
     Ok(SeError::new(Detail::LaunchConfirmationRequired(
         details::LaunchConfirmationRequired {
             subject: plan.agent.name.clone(),
@@ -52,18 +79,49 @@ fn confirmation(plan: &LaunchPlan, home: &std::path::Path, reason: String) -> Re
                 .map(|head| process_identity(head).map(|identity| identity.record.clone()))
                 .collect::<Result<Vec<_>>>()?,
             sessions: sessions(plan),
-            next_step: match force {
-                Some(force) => format!(
-                    "Rerun this launch with --force to stop the listed sessions and their managed jobs before starting the replacement: {} --force. An interactive owner terminal asks for confirmation; scripts and agents must supply --force.",
-                    force.command
-                ),
-                None => format!(
-                    "Rerun this launch with --force from the owner terminal to stop the listed sessions and their managed jobs before starting the replacement. {}",
-                    se_core::ops::AgentCommand::HOME_UNAVAILABLE
-                ),
-            },
+            next_step: next_step(plan, home),
         },
     )))
+}
+
+/// The remedy must be runnable as written: it names the exact command for
+/// this project, agent and data home, so a script or agent never has to
+/// reconstruct it from the inventory. The home is explicit because an
+/// unqualified command resolves SE_HOME or the default store, which can be a
+/// different home. When the home is not UTF-8 or holds a line break, no
+/// command is printed rather than an unqualified one.
+fn next_step(plan: &LaunchPlan, home: &std::path::Path) -> String {
+    use se_core::ops::AgentCommand;
+    // The Chief of Staff's home is never a --project choice.
+    let chief = plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome;
+    let session = match &plan.input.resume {
+        Some(se_types::ResumeSelection::Session(session)) => Some(session),
+        _ => None,
+    };
+    let force = if chief {
+        let verb = if plan.input.resume.is_some() {
+            "resume"
+        } else {
+            "launch"
+        };
+        AgentCommand::chief(verb, home, session)
+    } else {
+        AgentCommand::launch_in_home(&plan.agent.id, home, &plan.project.id, plan.input.fresh())
+            .map(|command| match session {
+                Some(session) => command.with_resume_session(session),
+                None => command,
+            })
+    };
+    match force {
+        Some(force) => format!(
+            "Rerun this launch with --force to stop the listed sessions and their managed jobs before starting the replacement: {} --force. An interactive owner terminal asks for confirmation; scripts and agents must supply --force.",
+            force.command
+        ),
+        None => format!(
+            "Rerun this launch with --force from the owner terminal to stop the listed sessions and their managed jobs before starting the replacement. {}",
+            AgentCommand::HOME_UNAVAILABLE
+        ),
+    }
 }
 
 impl LaunchCoordinator {

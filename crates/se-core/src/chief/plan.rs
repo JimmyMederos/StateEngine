@@ -36,13 +36,23 @@ fn coordination<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<Coordination> {
     scope::require_present(read, "coordination home", RETRY)
 }
 
-fn home_view(home: &CoordinationHome) -> ChiefHomeView {
+/// The home's view; `command_home` is the data home its commands name.
+fn home_view(home: &CoordinationHome, command_home: Option<&std::path::Path>) -> ChiefHomeView {
+    // A data home no command can name gets no command rather than one that
+    // would reach a different home.
+    let named = match command_home {
+        Some(path) => crate::ops::AgentCommand::home_argument(path).map(Some),
+        None => Some(None),
+    };
     ChiefHomeView {
         project: home.project.clone(),
         name: home.name.clone(),
         chief: home.chief.as_ref().map(|chief| ChiefAgentView {
             id: chief.agent.clone(),
             name: chief.name.clone(),
+        }),
+        connect: home.chief.as_ref().zip(named).map(|(chief, named)| {
+            crate::ops::AgentCommand::external_bridge(&chief.agent, named, None)
         }),
     }
 }
@@ -73,7 +83,10 @@ fn project_name<R: Snapshot>(cx: &mut Cx<'_, R>, project: &ProjectId) -> Read<St
     }
 }
 
-pub fn show<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<ChiefShowOutput> {
+pub fn show<R: Snapshot>(
+    command_home: Option<&std::path::Path>,
+    cx: &mut Cx<'_, R>,
+) -> Result<ChiefShowOutput> {
     owner(cx, "chief.show")?;
     let coordination = coordination(cx)?;
     let mut attachments = Vec::with_capacity(coordination.attachments.len());
@@ -88,7 +101,10 @@ pub fn show<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<ChiefShowOutput> {
         });
     }
     Ok(ChiefShowOutput {
-        home: coordination.home.as_ref().map(home_view),
+        home: coordination
+            .home
+            .as_ref()
+            .map(|home| home_view(home, command_home)),
         attachments,
     })
 }
@@ -132,7 +148,11 @@ fn conflict(subject: &str, reason: String, next_step: &str) -> SeError {
 
 /// An existing home is reported and nothing is written; naming a different
 /// Chief of Staff than the one it has is refused rather than ignored.
-fn existing(input: &ChiefInit, home: &CoordinationHome) -> Result<PlanStep> {
+fn existing(
+    input: &ChiefInit,
+    home: &CoordinationHome,
+    command_home: Option<&std::path::Path>,
+) -> Result<PlanStep> {
     if let Some(chief) = &home.chief {
         let name = input.name.as_ref().filter(|name| **name != chief.name);
         let provider = input
@@ -156,7 +176,7 @@ fn existing(input: &ChiefInit, home: &CoordinationHome) -> Result<PlanStep> {
     Ok(OpStep::Complete(
         ChiefInitOutput {
             created: false,
-            home: home_view(home),
+            home: home_view(home, command_home),
             commit: None,
         }
         .into(),
@@ -181,7 +201,7 @@ pub fn init<R: Snapshot>(
         Some(home) if home.created_key.as_ref() == Some(&input.idempotency_key) => {
             Some(home.project)
         }
-        Some(home) => return existing(&input, &home),
+        Some(home) => return existing(&input, &home, kernel.command_home()),
         None => None,
     };
     let profile = crate::ops::agent::new_profile(
@@ -354,7 +374,11 @@ pub fn attachment<R: Snapshot>(
 /// The home's events live in its own scope, which the Owner's machine-wide
 /// admission does not read; the coordination read names the event that
 /// created the home, and it must be this receipt's primary event.
-fn init_committed<R: Snapshot>(receipt: &CommitReceipt, cx: &mut Cx<'_, R>) -> Result<AnyOutput> {
+fn init_committed<R: Snapshot>(
+    receipt: &CommitReceipt,
+    command_home: Option<&std::path::Path>,
+    cx: &mut Cx<'_, R>,
+) -> Result<AnyOutput> {
     let home = coordination(cx)?
         .home
         .filter(|home| home.created == receipt.primary_event && home.chief.is_some())
@@ -366,7 +390,7 @@ fn init_committed<R: Snapshot>(receipt: &CommitReceipt, cx: &mut Cx<'_, R>) -> R
         })?;
     Ok(ChiefInitOutput {
         created: true,
-        home: home_view(&home),
+        home: home_view(&home, command_home),
         commit: Some(crate::ops::receipt::write_fields_at(
             receipt,
             home.created_at_us,
@@ -380,6 +404,7 @@ fn init_committed<R: Snapshot>(receipt: &CommitReceipt, cx: &mut Cx<'_, R>) -> R
 pub fn committed<R: Snapshot>(
     then: ChiefThen,
     receipt: CommitReceipt,
+    command_home: Option<&std::path::Path>,
     cx: &mut Cx<'_, R>,
 ) -> Result<AnyOutput> {
     let key = match &then {
@@ -387,7 +412,7 @@ pub fn committed<R: Snapshot>(
     };
     crate::ops::receipt::receipt_key(&receipt, key, "chief receipt")?;
     if let ChiefThen::Init { .. } = then {
-        return init_committed(&receipt, cx);
+        return init_committed(&receipt, command_home, cx);
     }
     let event = crate::ops::receipt::committed_event(cx.read, &receipt)?;
     if event.header.actor != cx.admission.actor {
