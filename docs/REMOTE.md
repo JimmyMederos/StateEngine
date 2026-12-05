@@ -176,4 +176,6 @@ send`. `remote watch` returns one bounded page with its cursors; pass them back 
 `--cursors` to continue from where the page ended rather than constructing them.
 Disconnecting or ending a watch never stops remote work.
 
-Linux-to-Linux SSH remote is exercised nightly; Windows remote is not yet qualified.
+Linux-to-Linux SSH remote is exercised nightly. Cold SSH pairing between Linux and Windows
+is qualified; remote work with real providers on Windows is still being qualified. macOS
+remote is not qualified.

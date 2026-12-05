@@ -226,6 +226,12 @@ are not shipped.
 
 ## Reference
 
+- **Windows shells that close their children.** Some CI runners and IDE terminals on
+  Windows place every process they start in a job that ends all of them when the
+  shell or task closes, and refuse to let a child leave it. A runtime started there
+  stops with that shell, along with its agents. In such an environment run
+  `se up --foreground` in a dedicated shell that you keep open, and use other shells
+  for your commands.
 - **Forced relaunch.** `--force` closes the selected old scopes before starting one
   replacement and preserves captured history. Repeating the same request key rejoins
   that replacement. `--override-live` remains an alias for `--force`.

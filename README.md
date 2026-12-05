@@ -53,9 +53,9 @@ You don't have to abandon your editor, terminal, or favorite coding assistant. S
 
 | How you work | What StateEngine supports | How it connects |
 | --- | --- | --- |
-| **Claude Code & Codex** | First-class built-in support: auto-wired MCP, pre-edit Atlas hooks, exact session resume, per-agent model/endpoint overrides, and session adoption (`se init --adopt` on Linux & Windows) | `se init --provider claude\|codex` |
+| **Claude Code & Codex** | First-class built-in support: auto-wired MCP, pre-edit Atlas hooks, verified session resume (Codex may continue a stuck thread as an attested fork), per-agent model/endpoint overrides, and session adoption (`se init --adopt` on Linux & Windows) | `se init --provider claude\|codex` |
 | **Universal ACP agents** | Works with virtually any agent that speaks Agent Client Protocol v1—auto-detects **Antigravity**, **Cursor**, **Grok**, **OpenCode**, **Gemini**, **DeepSeek**, **Oh My Pi**, **Qwen Code**, **Goose**, **Hermes**, **Kimi**, **Auggie**, and **Cline**, plus any custom ACP agent via `se harness add` | `se init --harness <name>` |
-| **Desktop GUIs & Editors (External Seats)** | Keep using desktop apps, chat GUIs, or MCP-enabled editors as named agents on your project team—Owner-approved out of band (from a human terminal or your own standalone agent outside StateEngine-managed agent trees; child seats are refused), with identity, agent mail, and working notes | `se agent add <name> --external` + `se mcp --as <name>` |
+| **Desktop GUIs & Editors (External Seats)** | Keep using desktop apps, chat GUIs, or MCP-enabled editors as named agents on your project team, with the same tools as a launched agent. A bridge you start outside any StateEngine-managed agent tree approves itself as the Owner; otherwise approve it out of band with `se external approve` (child seats are refused) | `se agent add <name> --external` + `se mcp --stdio --as <name>` |
 | **Any MCP client** | Connect any read-only MCP tool to inspect project status, Atlas code navigation, captain state, and recorded history | `se mcp` |
 
 See [docs/HARNESSES.md](docs/HARNESSES.md) for permission profiles, per-agent model routing, and custom ACP harness descriptors.
@@ -66,7 +66,7 @@ See [docs/HARNESSES.md](docs/HARNESSES.md) for permission profiles, per-agent mo
 
 ### 1. Install
 
-StateEngine ships as one native `se` executable with bundled SQLite and no external runtime dependencies. You only need [Git](https://git-scm.com/downloads) and at least one signed-in provider ([Claude Code](https://code.claude.com/docs/en/setup) or [Codex CLI](https://developers.openai.com/codex/cli/) `0.152.0+`). StateEngine uses your own provider account.
+StateEngine ships as one native `se` executable with bundled SQLite and no external runtime dependencies. You only need [Git](https://git-scm.com/downloads) and at least one signed-in provider ([Claude Code](https://code.claude.com/docs/en/setup) `2.1.287+` or [Codex CLI](https://developers.openai.com/codex/cli/) `0.152.0+`). StateEngine uses your own provider account.
 
 **Linux & macOS**
 ```sh
@@ -134,7 +134,7 @@ Atlas builds its local index automatically in the background. When you come back
 
 ## What your agent can do
 
-Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **31 MCP tools** across **67 registered operations**, scoped by each session's grants). Owner-approved external seats receive a focused, least-privilege subset covering identity (`whoami`), project mail (`list`, `read`, `ack`, `dismiss`, `send`), and working notes (`working_state`).
+Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **32 MCP tools** across **68 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
 
 ### Map the codebase before editing (Atlas)
 
@@ -161,7 +161,7 @@ se atlas changes --since 30m           # changes across the repo
 Run specialists side by side—for example, a Codex implementer, a Claude Code reviewer, an OpenCode or Hermes helper, and your desktop GUI as an external seat—all in the same project:
 
 - **Honest agent mail (`stateengine_msg_send`, `stateengine_msg_list`, `stateengine_msg_read`):** Agents exchange direct mail or shared floor messages. StateEngine records *saved*, *delivered*, *read*, and *acknowledged* separately—never conflating "sent" with "done".
-- **Captain & tracked assignments (`stateengine_assignment_write`, `stateengine_assignment_list`):** A designated project captain receives questions, blockers, and completions. Work moves explicitly through `open`, `accept`, `block`, `hand-back`, and `done`, with every transition recorded in project history.
+- **Captain & tracked assignments (`stateengine_assignment_write`, `stateengine_assignment_list`):** A designated project captain receives questions, blockers, and completions. Work moves explicitly through `open`, `accept`, `block`, `hand-back` (MCP: `hand_back`), and `done`, with every transition recorded in project history.
 - **Bounded one-shot delegation (`stateengine_delegate`):** An agent with an explicit creation grant can spin up a temporary specialist under an allowlisted `(provider, profile)` policy, pass along a bounded context handoff, receive its completion notice, and let it retire automatically when its turn or TTL finishes.
 - **At-a-glance crew visibility (`se status` / `stateengine_status`):** Shows every agent, session state, **live context-window fill**, unread mail, and Atlas index readiness.
 
@@ -181,7 +181,7 @@ se status
 ### Pick up where it left off—even on a different harness
 
 - **Durable identity & working notes:** Every named agent keeps its project identity, inbox, assignments, and compare-and-set working notes (`--expect REV`) across sessions so concurrent edits never silently overwrite each other.
-- **Verified native resume:** On supported harnesses with a verified saved session, `se launch main --resume` (or `--resume SESSION_ID`) reopens the exact provider conversation—and refuses with a clear remedy rather than silently starting over if the session cannot be verified.
+- **Verified native resume:** On supported harnesses with a verified saved session, `se launch main --resume` (or `--resume SESSION_ID`) reopens the exact provider conversation—and refuses with a clear remedy rather than silently starting over if the session cannot be verified. If Codex reports the saved thread in a system error, or it does not settle in time, the resume continues as a new Codex thread forked from the saved one, with its history kept; Codex must attest that lineage or the resume refuses.
 - **Cross-harness handoffs (`stateengine_handoff_export`):** Export a deterministic, byte-bounded, model-agnostic handoff packet from committed turns and working notes to move work between Claude Code, Codex, and ACP agents—or into a fresh session when context fills up.
 - **Adopt sessions you already started:** On Linux and Windows, `se init --adopt --provider claude` (or `codex`) wires hooks into sessions you launch directly so they capture turns and receive project mail without StateEngine taking over or stopping them.
 - **Join from a desktop GUI or editor:** Register an external seat and approve it out of band with Owner authority outside any StateEngine-managed agent tree (human terminal or your own standalone agent; StateEngine child seats are refused, while destructive ops still require a human terminal):
@@ -230,7 +230,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 
 </details>
 
-> Linux-to-Linux SSH remote is exercised nightly; Windows remote is not yet qualified. See [docs/REMOTE.md](docs/REMOTE.md).
+> Linux-to-Linux SSH remote is exercised nightly. Cold SSH pairing between Linux and Windows is qualified; remote work with real providers on Windows is still being qualified. macOS remote is not qualified. See [docs/REMOTE.md](docs/REMOTE.md).
 
 ---
 
@@ -252,7 +252,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 | [docs/USING.md](docs/USING.md) | Step-by-step walkthrough, status meanings, resume, adoption, Atlas, external seats, MCP arguments |
 | [docs/HARNESSES.md](docs/HARNESSES.md) | Providers, permission profiles, per-agent model overrides, ACP & custom harnesses |
 | [docs/REMOTE.md](docs/REMOTE.md) | SSH pairing, remote mail, permissions, remote launch, stop, and delegation |
-| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (67 CLI/core operations and 31 MCP tools) |
+| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (68 CLI/core operations and 32 MCP tools) |
 | [docs/IPC.md](docs/IPC.md) | Local-IPC v1 wire protocol, framing, mutual-auth handshake, and capability negotiation |
 
 Built-in help works anywhere, even without a project or running host: run `se guide` for short workflow topics, `se help <command>` for flags, or `se schema <operation> --json` for exact input/output schemas.

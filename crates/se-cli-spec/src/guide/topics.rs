@@ -49,9 +49,13 @@ selection is separate: omit --resume for fresh, or request --resume explicitly.
 se stop AGENT stops one managed agent; se down stops this data home's
 owned runtime and agent scope. Stopping work does not erase its saved history.
 
-Sessions can control themselves. An agent with a current can-create grant can
-also launch or stop its direct children; that grant does not expose a child's
-private inbox or continuity. Other targets require the owner.
+Sessions control themselves. A current can-create grant also lets an agent
+launch (fresh), wake or stop its direct children, temporary ones included; it
+never resumes them or exposes their private inbox or continuity. The active
+captain (se captain set) can launch, wake and stop any saved agent in its
+project, but not another creator's temporary agent. Its --resume reopens only
+saved agents' conversations, never a temporary agent's, even its own child's.
+Other targets require the owner.
 "#,
     },
     Topic {
@@ -302,21 +306,23 @@ Run se help remove or se help uninstall before choosing the scope.
     Topic {
         name: "external-seats",
         title: "Connect external agents with Owner approval",
-        summary: "Mark an agent external-eligible, connect over stdio MCP, approve out of band and wait for mail.",
+        summary: "Mark an agent external-eligible, connect over stdio MCP (the verified Owner's bridge approves itself) and wait for mail.",
         body: r#"An external seat lets an agent running outside StateEngine's managed launcher
 join a project with the same tools as a launched agent, over stdio MCP.
 
 1. Mark an agent external-eligible (Owner authority outside any StateEngine-managed agent tree):
    se agent add NAME --external
 2. Connect the external client's MCP bridge:
-   se mcp --as NAME
-   The bridge prints a pending claim ID to stderr while parking on its native
-   IPC channel for Owner approval.
-3. Inspect and approve out of band (Owner authority outside any StateEngine-managed
-   agent tree — human terminal or the owner's own standalone agent; StateEngine child
-   seats are refused; not an MCP tool):
+   se mcp --stdio --as NAME
+   Started by the verified Owner outside every managed agent tree, the bridge
+   approves its own claim (also after client restarts; a still-running bridge
+   waits after a revoke, expiry or host restart). Inside an agent tree, or with
+   --require-approval, it prints a pending claim ID to stderr and waits.
+3. Inspect and approve a waiting claim out of band (Owner authority outside any
+   StateEngine-managed agent tree — human terminal or the owner's own standalone
+   agent; StateEngine child seats are refused; not an MCP tool):
    se external list
-   se external approve CLAIM-ID
+   se external approve NAME        (its one pending claim, or a CLAIM-ID)
    Approval is one-shot, enforces per-agent exclusivity against managed launches
    and other external seats, and delivers the session capability directly over
    the waiting bridge's native channel (never in prompts, argv, env or files).

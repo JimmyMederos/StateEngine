@@ -1,6 +1,6 @@
-//! Launch/stop target metadata for self, owner or creator control. Only the
-//! target's principal, profile, live sessions and unreleased processes; never
-//! its continuity, mail, turns or other private history.
+//! Launch/stop target metadata for self, owner, creator or active-captain
+//! control. Only the target's principal, profile, live sessions and unreleased
+//! processes; never its continuity, mail, turns or other private history.
 use super::*;
 /// More live sessions or processes than this refuses instead of truncating.
 const LIVE_LIMIT: usize = 16;

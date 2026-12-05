@@ -191,6 +191,14 @@ separate from your repositories.
 `se init` prints the actual path. If you choose a custom home with `--home` or
 `SE_HOME`, keep using it: commands without it select the default home instead.
 
+Point a custom home at a path that does not exist yet. `se init` then creates it,
+and any missing parent folders, with private permissions: mode 0700 on Linux and
+macOS, and on Windows a protected access list that grants full control only to your
+account and LocalSystem. It never changes an existing folder: a folder you created
+beforehand keeps whatever permissions it inherited, and if those let other users in,
+`se init` refuses it. This matters most on Windows, where a new folder usually
+inherits access for other users.
+
 ## Upgrade
 
 Standalone and npm installations upgrade differently; use the route you installed with.

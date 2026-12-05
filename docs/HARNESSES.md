@@ -10,8 +10,8 @@ Install **one** provider before `se init`, using its official instructions:
 
 - [Codex CLI](https://developers.openai.com/codex/cli/) version 0.152.0 or newer: run
   `codex login`, finish browser sign-in, then check `codex login status`.
-- [Claude Code](https://code.claude.com/docs/en/setup): run `claude auth login`,
-  finish sign-in, then check `claude auth status`.
+- [Claude Code](https://code.claude.com/docs/en/setup) version 2.1.287 or newer: run
+  `claude auth login`, finish sign-in, then check `claude auth status`.
 
 Continue only when the provider reports that you are signed in; an open sign-in page
 is not a completed login. Run the provider and StateEngine as the same OS user on the
