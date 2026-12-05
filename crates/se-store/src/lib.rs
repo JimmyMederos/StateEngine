@@ -5,6 +5,7 @@ mod api;
 mod apply;
 mod assignment_batch;
 pub mod atlas_resume;
+mod authority;
 mod backup;
 mod backup_allowance;
 mod backup_context;

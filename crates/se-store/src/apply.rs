@@ -18,7 +18,7 @@ pub(crate) mod process;
 pub(crate) mod project;
 mod published_turn;
 pub(crate) mod session;
-use crate::creator::Control;
+use crate::authority::Control;
 use crate::{codec, connection::*, error::*, identity::*, *};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::ProjectId;

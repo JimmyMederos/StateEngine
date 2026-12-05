@@ -55,11 +55,12 @@ fn state_name(value: &AssignmentState) -> &'static str {
 enum Audience<'a> {
     /// Opening work: exactly its assignee, so nobody else is woken for it.
     AssigneeOnly,
-    /// An outcome: the assignee and the current captain it routes back to.
+    /// An outcome: must include the assignee and the current captain it
+    /// routes back to.
     WithCaptain(Option<&'a Actor>),
 }
 
-/// The floor message's text, checked to address exactly its `audience`.
+/// The floor message's text, checked against its `audience`.
 fn floor_text(
     c: &Connection,
     h: &EventHeader,

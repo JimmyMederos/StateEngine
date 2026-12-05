@@ -1,4 +1,5 @@
 use super::*;
+use crate::authority::Subject;
 use crate::codec::{
     capture::{consent, provider},
     session::SessionHead,
@@ -89,27 +90,17 @@ fn apply_prepared(
     }
     codec::aux(c, seq, serde_json::json!({"surface": surface}))?;
     let a = key(c, "agent", agent.as_str(), scope, false)?;
-    let owner:Vec<u8>=c.query_row("SELECT owner_id FROM principals WHERE project_id=? AND principal_id=? AND principal_kind='agent'",rusqlite::params![p,a],|r|r.get(0)).optional().map_err(sql)?.ok_or_else(|| reference_missing("session agent absent"))?;
     if h.door != Door::Import {
         principal::refuse_retired(c, p, &a)?;
     }
-    let permitted = match &h.actor {
-        Actor::Remote(_) => authority
-            .remote_launch
-            .is_some_and(crate::remote::LaunchAuthority::launches),
-        Actor::Guest => false,
-        Actor::Agent(actor) if *actor == agent => true,
-        Actor::Agent(creator) => {
-            crate::creator::require(c, p, scope, creator, &a, agent_control)?;
-            true
-        }
-        Actor::Human(human) => key(c, "human", human.as_str(), &[0], false)? == owner,
-    };
-    if !permitted {
-        return Err(scope_mismatch(
-            "session preparation actor differs from agent/owner",
-        ));
-    }
+    crate::authority::require(
+        c,
+        h,
+        authority.remote_launch,
+        (p, scope),
+        &a,
+        Subject::SessionControl(agent_control),
+    )?;
     Ok(SessionHead {
         agent: a,
         provider: provider(backend).into(),
@@ -121,8 +112,8 @@ fn apply_prepared(
 }
 fn apply_activated(
     c: &Connection,
+    (h, authority): (&EventHeader, &ApplyAuthority<'_>),
     keys: (&[u8], &[u8], &[u8], i64),
-    lease: &LeaseIdentity,
     old: Option<(se_types::SessionId, Revision)>,
     root: Option<se_types::LifecycleId>,
     fact: ContainmentFact,
@@ -130,7 +121,12 @@ fn apply_activated(
 ) -> StoreResult<(SessionHead, TransitionExtras)> {
     let (p, scope, id, seq) = keys;
     let data = codec::session::head(c, p, id)?;
-    if data.state != "prepared" || data.generation != lease.generation {
+    // Activating decides which launch owns the session; an unrelated actor
+    // must not claim another agent's prepared session.
+    let control = Subject::SessionControl(Control::Lifecycle);
+    let launch = authority.remote_launch;
+    crate::authority::require(c, h, launch, (p, scope), &data.agent, control)?;
+    if data.state != "prepared" || data.generation != authority.lease.generation {
         return Err(invalid_transition(
             "session activation requires the current prepared generation",
         ));
@@ -205,46 +201,6 @@ fn apply_activated(
     extras.witnesses = refs;
     Ok((data, extras))
 }
-/// Who may end or revoke a session, or revoke or rotate its credentials: the
-/// Owner of its agent, the agent itself, a validated remote launch, or an agent
-/// with lifecycle control over it. This is rechecked inside the write
-/// transaction, as preparation is, so no caller above the store can widen it.
-/// Host cleanup acts as the Owner and passes unchanged.
-pub(super) fn require_session_control(
-    c: &Connection,
-    h: &EventHeader,
-    authority: &ApplyAuthority<'_>,
-    (project, scope): (&[u8], &[u8]),
-    agent: &[u8],
-) -> StoreResult<()> {
-    let owner: Vec<u8> = c
-        .query_row(
-            "SELECT owner_id FROM principals WHERE project_id=? AND principal_id=? AND principal_kind='agent'",
-            rusqlite::params![project, agent],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(sql)?
-        .ok_or_else(|| reference_missing("session agent absent"))?;
-    let permitted = match &h.actor {
-        Actor::Remote(_) => authority
-            .remote_launch
-            .is_some_and(crate::remote::LaunchAuthority::launches),
-        Actor::Guest => false,
-        Actor::Human(human) => key(c, "human", human.as_str(), &[0], false)? == owner,
-        Actor::Agent(actor) if key(c, "agent", actor.as_str(), scope, false)? == agent => true,
-        Actor::Agent(actor) => {
-            crate::creator::require(c, project, scope, actor, agent, Control::Lifecycle)?;
-            true
-        }
-    };
-    if !permitted {
-        return Err(scope_mismatch(
-            "session or credential change actor differs from agent/owner",
-        ));
-    }
-    Ok(())
-}
 fn apply_terminal(
     c: &Connection,
     h: &EventHeader,
@@ -255,7 +211,14 @@ fn apply_terminal(
 ) -> StoreResult<(SessionHead, &'static str, i64)> {
     let (p, scope, id, seq) = keys;
     let data = codec::session::head(c, p, id)?;
-    require_session_control(c, h, authority, (p, scope), &data.agent)?;
+    crate::authority::require(
+        c,
+        h,
+        authority.remote_launch,
+        (p, scope),
+        &data.agent,
+        Subject::SessionControl(Control::Lifecycle),
+    )?;
     let (state, cred_msg) = if finals.is_some() {
         if data.state != "active" && !(h.door == Door::Import && data.state == "prepared") {
             return Err(invalid_transition("only an active session can end"));
@@ -393,8 +356,8 @@ pub(super) fn apply(
         } => {
             let (data, act) = apply_activated(
                 c,
+                (h, authority),
                 (&p, &scope, &id, seq),
-                authority.lease,
                 incumbent,
                 process,
                 containment,

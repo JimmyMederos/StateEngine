@@ -1,4 +1,18 @@
 use super::*;
+use crate::authority::Subject;
+
+/// Revoking a credential is session control.
+const LIFECYCLE: Subject = Subject::SessionControl(Control::Lifecycle);
+
+fn may(
+    c: &Connection,
+    (h, authority): (&EventHeader, &ApplyAuthority<'_>),
+    keys: (&[u8], &[u8]),
+    agent: &[u8],
+    subject: Subject,
+) -> StoreResult<()> {
+    crate::authority::require(c, h, authority.remote_launch, keys, agent, subject)
+}
 pub(super) fn revision(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
     let (id, want) = match &e.body {
         EventBody::CredentialIssued {
@@ -76,6 +90,7 @@ pub(super) fn apply(
         } => {
             issue(
                 c,
+                (h, authority),
                 &p,
                 &scope,
                 seq,
@@ -100,6 +115,8 @@ pub(super) fn apply(
         } => {
             let session = key(c, "session", session.as_str(), &scope, false)?;
             let head = codec::session::head(c, &p, &session)?;
+            let subject = crate::authority::credential_subject(c, &p, &session, seq)?;
+            may(c, (h, authority), (&p, &scope), &head.agent, subject)?;
             if head.state != "active" {
                 return Err(invalid_transition(
                     "credential activation requires same-transaction active session binding",
@@ -116,16 +133,8 @@ pub(super) fn apply(
         CredentialRevoked {
             credential, reason, ..
         } => {
-            let agent: Vec<u8> = c
-                .query_row(
-                    "SELECT s.agent_id FROM credentials k JOIN sessions s ON s.project_id=k.project_id AND s.session_id=k.session_id WHERE k.credential_id=? AND k.project_id=?",
-                    crate::sql_value::sql_params![credential.as_bytes().as_slice(), p],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sql)?
-                .ok_or_else(|| reference_missing("credential session absent"))?;
-            super::session::require_session_control(c, h, authority, (&p, &scope), &agent)?;
+            let agent = credential_agent(c, &p, &credential)?;
+            may(c, (h, authority), (&p, &scope), &agent, LIFECYCLE)?;
             let changed=c.execute("UPDATE credentials SET revision=?,last_seq=?,state='revoked' WHERE credential_id=? AND project_id=? AND revision=? AND state IN ('prepared','active')",crate::sql_value::sql_params![rev,seq,credential.as_bytes().as_slice(),p,rev-1]).map_err(sql)?;
             if changed != 1 {
                 return Err(invalid_transition("credential already terminal"));
@@ -141,6 +150,18 @@ pub(super) fn apply(
         _ => return Err(invalid("credential apply dispatch")),
     }
     Ok(())
+}
+
+/// The agent whose session holds `credential`.
+fn credential_agent(c: &Connection, p: &[u8], credential: &RecordId) -> StoreResult<Vec<u8>> {
+    c.query_row(
+        "SELECT s.agent_id FROM credentials k JOIN sessions s ON s.project_id=k.project_id AND s.session_id=k.session_id WHERE k.credential_id=? AND k.project_id=?",
+        crate::sql_value::sql_params![credential.as_bytes().as_slice(), p],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(sql)?
+    .ok_or_else(|| reference_missing("credential session absent"))
 }
 
 fn recorded_at(c: &Connection, seq: i64) -> StoreResult<i64> {
@@ -175,7 +196,15 @@ fn rotate(
     }
     let session = key(c, "session", change.session.as_str(), scope, false)?;
     let head = codec::session::head(c, project, &session)?;
-    super::session::require_session_control(c, h, authority, (project, scope), &head.agent)?;
+    // Replacing a live secret stays with the agent and its Owner; a captain or
+    // creator that may stop the agent still cannot take over its grant.
+    may(
+        c,
+        (h, authority),
+        (project, scope),
+        &head.agent,
+        Subject::SelfOrOwner,
+    )?;
     if head.state != "active" {
         return Err(invalid_transition(
             "rotated credential requires an active session",
@@ -246,6 +275,7 @@ struct Issuance {
 }
 fn issue(
     c: &Connection,
+    (h, authority): (&EventHeader, &ApplyAuthority<'_>),
     p: &[u8],
     scope: &[u8],
     seq: i64,
@@ -269,6 +299,8 @@ fn issue(
     }
     let session = key(c, "session", value.session.as_str(), scope, false)?;
     let head = codec::session::head(c, p, &session)?;
+    let subject = crate::authority::credential_subject(c, p, &session, seq)?;
+    may(c, (h, authority), (p, scope), &head.agent, subject)?;
     if !matches!(head.state.as_str(), "prepared" | "active") {
         return Err(invalid_transition("credential session is terminal"));
     }
