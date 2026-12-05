@@ -324,6 +324,10 @@ fn committed_turns<R: Snapshot>(
             incomplete = true;
             continue;
         };
+        let text = match role {
+            Role::User => abbreviate_notice(&text).unwrap_or(text),
+            _ => text,
+        };
         turns.push(HandoffTurn {
             at: receipt::timestamp(event.header.occurred_at_us)?,
             role: match role {
@@ -337,6 +341,18 @@ fn committed_turns<R: Snapshot>(
         });
     }
     Ok((turns, incomplete))
+}
+
+/// A StateEngine mail notice keeps its ID, its verified sender references and
+/// anything appended after it, verbatim; the reply instructions are the same
+/// in every notice and would spend the handoff budget. Any text that is not
+/// exactly a rendered notice is kept whole.
+fn abbreviate_notice(text: &str) -> Option<String> {
+    let notice = crate::mail_notice::parse(text)?;
+    Some(format!(
+        "[StateEngine mail notice {}; senders: {}; standard reply instructions omitted]{}",
+        notice.notice, notice.senders, notice.trailing
+    ))
 }
 
 fn active_decisions<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<(Vec<ActiveDecision>, bool)> {

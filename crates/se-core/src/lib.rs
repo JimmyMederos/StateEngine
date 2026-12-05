@@ -19,3 +19,4 @@ pub mod remote;
 pub mod ops;
 
 pub mod machine_identity;
+pub mod mail_notice;

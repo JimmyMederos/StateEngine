@@ -90,11 +90,12 @@ pub(super) fn plan_history_search<R: Snapshot>(
 }
 
 pub(super) fn plan_message_list<R: Snapshot>(
+    kernel: &Kernel,
     input: crate::ops::MessageList,
     cx: &mut Cx<'_, R>,
 ) -> Result<PlanStep> {
     Ok(OpStep::Complete(
-        crate::ops::message::list(input, cx)?.into(),
+        crate::ops::message::list_at_home(input, kernel.command_home.as_deref(), cx)?.into(),
     ))
 }
 

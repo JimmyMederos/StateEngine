@@ -160,6 +160,33 @@ pub fn show<R: Snapshot>(input: AgentShow, cx: &mut Cx<'_, R>) -> Result<AgentSt
     from_principal(agent, principal, controlled_profile, cx)
 }
 
+/// The agent's saved profile, or the status output naming why it cannot be read.
+fn saved_profile<R: Snapshot>(
+    agent: &AgentId,
+    controlled_profile: Option<Read<ProjectionRecord>>,
+    cx: &mut Cx<'_, R>,
+) -> Result<std::result::Result<se_store::Profile, AgentStatusOutput>> {
+    let profile = match controlled_profile {
+        Some(profile) => profile,
+        None => cx
+            .read
+            .profile(agent.clone())
+            .map_err(|e| store_error(&e))?,
+    };
+    let saved = match profile.into_present() {
+        Ok(value) => value,
+        Err(Read::Absent { checked }) => {
+            return Ok(Err(AgentStatusOutput {
+                agent: Read::Unknown {
+                    what: format!("saved agent exists but its profile is absent: {checked}"),
+                },
+            }));
+        }
+        Err(agent) => return Ok(Err(AgentStatusOutput { agent })),
+    };
+    profile_saved(saved).map(Ok)
+}
+
 fn from_principal<R: Snapshot>(
     agent: AgentId,
     principal: ProjectionRecord,
@@ -172,25 +199,10 @@ fn from_principal<R: Snapshot>(
         .read
         .principal_retired(agent.clone())
         .map_err(|error| store_error(&error))?;
-    let profile = match controlled_profile {
-        Some(profile) => profile,
-        None => cx
-            .read
-            .profile(agent.clone())
-            .map_err(|e| store_error(&e))?,
+    let profile = match saved_profile(&agent, controlled_profile, cx)? {
+        Ok(profile) => profile,
+        Err(unavailable) => return Ok(unavailable),
     };
-    let saved = match profile.into_present() {
-        Ok(value) => value,
-        Err(Read::Absent { checked }) => {
-            return Ok(AgentStatusOutput {
-                agent: Read::Unknown {
-                    what: format!("saved agent exists but its profile is absent: {checked}"),
-                },
-            });
-        }
-        Err(agent) => return Ok(AgentStatusOutput { agent }),
-    };
-    let profile = profile_saved(saved)?;
     let provider = se_types::Provider::from(profile.provider);
     let (session, conversation, mut resume) = super::agent_session::read(&agent, cx)?;
     let never_launched = session.state == "never-launched" && session.session_id.is_none();
@@ -199,7 +211,13 @@ fn from_principal<R: Snapshot>(
     } else {
         (None, None)
     };
-    let external_seat = external_seat_view(profile.external, &session, &mut resume);
+    let external_seat = external_seat_view(
+        &agent,
+        &cx.admission.scope,
+        profile.external,
+        &session,
+        &mut resume,
+    );
     let unread = unread_count(&agent, cx)?;
     // The open question is a stored fact; the state itself is settled once the
     // runtime's observations are merged.
@@ -271,21 +289,49 @@ fn from_principal<R: Snapshot>(
     })
 }
 
+/// Whether this row's resume command is the external stdio bridge advice
+/// written by `external_seat_view`, not a managed launch or resume.
+pub fn advises_external_bridge(
+    session: &super::SessionView,
+    resume: &super::ResumeCommand,
+) -> bool {
+    session.surface.as_deref() == Some("external") || resume.mode == "external"
+}
+
 fn external_seat_view(
+    agent: &se_types::AgentId,
+    scope: &se_store::Scope,
     eligible: bool,
     session: &super::SessionView,
     resume: &mut super::ResumeCommand,
 ) -> Option<super::ExternalSeatView> {
     let is_external_session = session.surface.as_deref() == Some("external");
+    // An external seat runs in the user's own client, which connects through
+    // the stdio bridge; StateEngine never launches or resumes it.
+    let project = match scope {
+        se_store::Scope::Project(project) => Some(project),
+        _ => None,
+    };
+    let bridge = || super::AgentCommand::external_bridge(agent, None, project);
     if is_external_session {
+        let bridge = bridge();
         resume.ready = false;
         resume.mode = "unavailable".into();
         resume.reason = Some(
             "external seat cannot be resumed by StateEngine; reconnect your external bridge and approve with `se external approve`"
                 .into(),
         );
-        resume.command = None;
-        resume.argv = None;
+        resume.command = Some(bridge.command);
+        resume.argv = Some(bridge.argv);
+    } else if eligible && session.state == "never-launched" {
+        let bridge = bridge();
+        resume.mode = "external".into();
+        resume.reason = Some(
+            "external seat: connect your MCP client through this bridge, then approve it with `se external approve`"
+                .into(),
+        );
+        resume.command = Some(bridge.command);
+        resume.argv = Some(bridge.argv);
     }
     (eligible || is_external_session).then(|| {
         let state = if !is_external_session {

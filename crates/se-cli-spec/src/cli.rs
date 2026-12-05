@@ -595,7 +595,7 @@ fn input_command_ops(name: &str, c: Command) -> Command {
             .arg(value("body").required(true)),
         "assignment.list" => c
             .arg(value("limit").default_value("20"))
-            .arg(value("cursor")),
+            .arg(value("cursor").help("Cursor from a previous page of this same read")),
         "captain.set" => {
             c.arg(positional("captain", 1, true).help("Registered agent name or ID, or me"))
         }

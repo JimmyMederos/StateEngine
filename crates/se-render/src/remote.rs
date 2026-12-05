@@ -1,39 +1,52 @@
 use se_core::ops::remote::*;
-use se_types::{Read, remote::*};
+use se_types::{Omission, Read, remote::*};
 use std::io::{self, Write};
-fn fact<T: serde::Serialize>(v: &Read<T>) -> io::Result<String> {
-    Ok(match v {
-        Read::Present { value } => return serde_json::to_string(value).map_err(io::Error::other),
+/// A fact that may not have settled, as plain text.
+fn fact<T>(v: &Read<T>, present: impl Fn(&T) -> String) -> String {
+    match v {
+        Read::Present { value } => present(value),
         Read::Absent { checked } => format!("absent ({checked})"),
         Read::Unreadable { source, reason, .. } => format!("unreadable {source}: {reason}"),
         Read::Unknown { what } => format!("unknown: {what}"),
-    })
+    }
+}
+fn status(value: &RemoteAgentStatus) -> String {
+    match value {
+        RemoteAgentStatus::Running { session, lifecycle } => {
+            format!("running (lifecycle {lifecycle}, session {session})")
+        }
+        RemoteAgentStatus::Starting => "starting".into(),
+        RemoteAgentStatus::Recovering => "recovering".into(),
+        RemoteAgentStatus::Stopped => "stopped".into(),
+    }
+}
+fn omission(value: &Omission) -> String {
+    match value {
+        Omission::None => "none".into(),
+        Omission::Known { count, reason } => {
+            format!("{count} ({})", super::read::omission_reason(Some(*reason)))
+        }
+        Omission::Unknown { reason } => {
+            format!("unknown ({})", super::read::omission_reason(Some(*reason)))
+        }
+    }
 }
 pub(super) fn list(value: &RemoteListOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Agents (project = workspace; agent = saved worker):")?;
     for row in value.agents.items() {
         writeln!(
             out,
-            "  {}/{} ({:?}) project {}/{}; status {}; pending {}",
+            "  {}/{} ({}) project {}/{}; status {}; pending {}",
             row.project_name.escape_debug(),
             row.agent_name.escape_debug(),
-            row.provider,
+            super::labels::provider(row.provider),
             row.target.project,
             row.target.agent,
-            fact(&row.status)?.escape_debug(),
-            fact(&row.pending)?.escape_debug()
+            fact(&row.status, status).escape_debug(),
+            fact(&row.pending, u64::to_string).escape_debug()
         )?;
     }
-    writeln!(
-        out,
-        "  complete: {}; omitted: {:?}",
-        value.agents.window().complete(),
-        value.agents.window().omitted()
-    )?;
-    if let Some(cursor) = value.agents.next() {
-        writeln!(out, "  Continue with --cursor {cursor}")?;
-    }
-    Ok(())
+    super::read::omissions(&value.agents, out)
 }
 pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
@@ -62,14 +75,14 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
                 ..
             } => writeln!(
                 out,
-                "  provisional/live {}/{} item {} cursor {}: {} (complete: {}; omitted UTF-8 bytes: {:?})",
+                "  provisional/live {}/{} item {} cursor {}: {} (complete: {}; omitted UTF-8 bytes: {})",
                 target.project,
                 target.agent,
                 item.item_id.escape_debug(),
                 cursor,
                 item.preview.text.escape_debug(),
                 item.preview.complete,
-                item.preview.omitted_utf8_bytes
+                omission(&item.preview.omitted_utf8_bytes)
             )?,
             RemoteWatchRecord::Gap {
                 target,
@@ -87,8 +100,10 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
     }
     writeln!(
         out,
-        "  complete: {}; omitted: {:?}; reset required: {}",
-        value.complete, value.omitted_records, value.reset_required
+        "  complete: {}; omitted: {}; reset required: {}",
+        value.complete,
+        omission(&value.omitted_records),
+        value.reset_required
     )?;
     writeln!(
         out,
@@ -99,8 +114,10 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
 pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
-        "Remote host {:?}, grant {}, principal {}",
-        value.attribution.host, value.attribution.grant, value.attribution.principal
+        "Remote host {}, grant {}, principal {}",
+        value.attribution.host.0.hex(),
+        value.attribution.grant,
+        value.attribution.principal
     )?;
     writeln!(
         out,
@@ -109,8 +126,15 @@ pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result
     )?;
     writeln!(
         out,
-        "  delivery: {:?}; a commit alone does not prove delivered, read or acted",
-        value.delivery
+        "  delivery: {}; a commit alone does not prove delivered, read or acted",
+        match value.delivery {
+            RemoteDeliveryState::Pending => "pending",
+            RemoteDeliveryState::Offered => "offered",
+            RemoteDeliveryState::Delivered => "delivered",
+            RemoteDeliveryState::Read => "read",
+            RemoteDeliveryState::Acted => "acted",
+            RemoteDeliveryState::Unknown => "unknown",
+        }
     )
 }
 

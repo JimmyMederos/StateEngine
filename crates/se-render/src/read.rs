@@ -644,16 +644,21 @@ pub(super) fn assignments(
     omissions(&value.page, out)
 }
 
-fn omissions<T>(page: &Page<T>, out: &mut impl Write) -> io::Result<()> {
+/// Why items were left out, in plain words.
+pub(super) fn omission_reason(reason: Option<OmissionReason>) -> &'static str {
+    match reason {
+        Some(OmissionReason::Limit) => "page limit",
+        Some(OmissionReason::Budget) => "byte budget",
+        Some(OmissionReason::Unreadable) => "unreadable source",
+        Some(OmissionReason::SourceIncomplete) => "incomplete source",
+        None => "reason unavailable",
+    }
+}
+
+pub(super) fn omissions<T>(page: &Page<T>, out: &mut impl Write) -> io::Result<()> {
     if !page.window().complete() {
         let omitted = page.window().omitted();
-        let reason = match omitted.reason {
-            Some(OmissionReason::Limit) => "page limit",
-            Some(OmissionReason::Budget) => "byte budget",
-            Some(OmissionReason::Unreadable) => "unreadable source",
-            Some(OmissionReason::SourceIncomplete) => "incomplete source",
-            None => "reason unavailable",
-        };
+        let reason = omission_reason(omitted.reason);
         writeln!(out, "Omitted: {} ({reason})", count(omitted.count))?;
     }
     if let Some(cursor) = page.next() {

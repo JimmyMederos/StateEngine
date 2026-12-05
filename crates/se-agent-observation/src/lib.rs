@@ -175,11 +175,32 @@ fn apply_control_failure(plan: &mut AgentObservationPlan) {
     plan.row.resume.command = None;
     plan.row.resume.argv = None;
 }
+/// The stdio bridge an external seat's own client runs; StateEngine never
+/// launches or resumes that seat itself.
+fn bridge_command(plan: &AgentObservationPlan) -> Option<se_core::ops::AgentCommand> {
+    let home = match &plan.command_home {
+        Some((home, _)) => Some(se_core::ops::AgentCommand::home_argument(home)?),
+        None => None,
+    };
+    Some(se_core::ops::AgentCommand::external_bridge(
+        &plan.row.id,
+        home,
+        Some(&plan.project),
+    ))
+}
 fn apply_resume_and_setup(plan: &mut AgentObservationPlan) {
     if plan.row.resume.argv.is_some() {
-        if let Some(command) = launch_command(plan, plan.row.resume.mode == "new") {
-            let command =
-                command.with_detach(plan.row.session.surface.as_deref() != Some("window"));
+        let command = if se_core::ops::agent_status::advises_external_bridge(
+            &plan.row.session,
+            &plan.row.resume,
+        ) {
+            bridge_command(plan)
+        } else {
+            launch_command(plan, plan.row.resume.mode == "new").map(|command| {
+                command.with_detach(plan.row.session.surface.as_deref() != Some("window"))
+            })
+        };
+        if let Some(command) = command {
             plan.row.resume.command = Some(command.command);
             plan.row.resume.argv = Some(command.argv);
         } else {
@@ -227,11 +248,17 @@ pub fn observe_agent(
     mut plan: AgentObservationPlan,
     deadline: Instant,
 ) -> Result<AgentObservation> {
+    // An external seat's reconnect advice is not a managed resume: provider
+    // capture never replaces it. Managed sessions keep the capture check.
+    let bridge =
+        se_core::ops::agent_status::advises_external_bridge(&plan.row.session, &plan.row.resume);
     let observed = (|| {
         bound(deadline)?;
         if plan.identity.is_some() && !matches!(&plan.process, Read::Unreadable { .. }) {
             native::observe(&mut plan, deadline)?;
-            capture::observe(&mut plan, deadline)?;
+            if !bridge {
+                capture::observe(&mut plan, deadline)?;
+            }
         }
         Ok(())
     })();

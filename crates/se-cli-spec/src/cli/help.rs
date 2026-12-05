@@ -35,6 +35,7 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "assignment.write" => "Open or update an assignment",
         "assignment.list" => "List open assignments",
         "captain.show" => "Show the project captain",
+        "identity.whoami" => "Show your bound identity, session and grants",
         "client.watch" => "Watch live and durable agent activity with bounded waits",
         "remote.list" => "List the agents allowed by a saved remote binding",
         "remote.watch" => "Read one bounded live/durable page; disconnect never stops work",

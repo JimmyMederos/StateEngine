@@ -522,13 +522,20 @@ pub(super) fn finish<R: ReadStore>(
                 .or(rows.first())
         };
         if let Some(row) = row {
-            let command = if fresh {
-                AgentCommand::launch_in_home(&row.id, &cx.home, &scope::project(admission)?, true)
-            } else {
-                None
+            let project = scope::project(admission)?;
+            let external = row.external_seat.as_ref().is_some_and(|seat| seat.eligible);
+            let command = match (fresh, external) {
+                (true, false) => AgentCommand::launch_in_home(&row.id, &cx.home, &project, true)
+                    .map(|command| (command, "Launch your first agent")),
+                (true, true) => AgentCommand::home_argument(&cx.home).map(|home| {
+                    let command =
+                        AgentCommand::external_bridge(&row.id, Some(home), Some(&project));
+                    (command, "Connect your external client's MCP bridge")
+                }),
+                (false, _) => None,
             };
-            if let Some(command) = command {
-                value.next = super::command_hint::next(command, "Launch your first agent");
+            if let Some((command, text)) = command {
+                value.next = super::command_hint::next(command, text);
             } else {
                 value.next = next_command(
                     cx,

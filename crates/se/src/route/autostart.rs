@@ -251,8 +251,9 @@ fn report_started(
         && let Some(recovery) = recovery
     {
         diagnostic(&format!(
-            "Retained stale runtime endpoint at {:?}",
-            recovery.retained
+            "Retained stale runtime endpoint {} as {}",
+            recovery.original.to_local()?.display(),
+            recovery.retained.to_local()?.display()
         ))
         .map_err(|error| {
             se_core::scope::unreadable("automatic host startup diagnostic", &error.to_string())
@@ -262,9 +263,14 @@ fn report_started(
     if matches!(origin, StartupOrigin::Explicit)
         && !matches!(started.detachment_record, Read::Present { .. })
     {
+        let reason = match &started.detachment_record {
+            Read::Absent { checked } => checked.clone(),
+            Read::Unreadable { source, reason, .. } => format!("{source}: {reason}"),
+            Read::Unknown { what } => what.clone(),
+            Read::Present { .. } => String::new(),
+        };
         diagnostic(&format!(
-            "Host is running; its protected detachment observation needs retry: {:?}",
-            started.detachment_record
+            "Host is running; its protected detachment observation needs retry: {reason}"
         ))
         .map_err(|error| {
             se_core::scope::unreadable("startup diagnostic", &error.to_string()).with_cause(error)

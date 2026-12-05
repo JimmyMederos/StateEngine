@@ -66,6 +66,27 @@ impl AgentCommand {
             new,
         ))
     }
+    /// The stdio MCP bridge an external client runs to connect as `agent`.
+    pub fn external_bridge(
+        agent: &AgentId,
+        home: Option<&str>,
+        project: Option<&ProjectId>,
+    ) -> Self {
+        let mut argv = vec!["se".into()];
+        if let Some(home) = home {
+            argv.extend(["--home".into(), home.into()]);
+        }
+        if let Some(project) = project {
+            argv.extend(["--project".into(), project.to_string()]);
+        }
+        argv.extend([
+            "mcp".into(),
+            "--stdio".into(),
+            "--as".into(),
+            agent.to_string(),
+        ]);
+        Self::render(argv)
+    }
     pub fn stop_in_home(
         agent: &AgentId,
         home: &std::path::Path,

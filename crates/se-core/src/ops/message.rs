@@ -26,6 +26,15 @@ impl ActorRefs {
 }
 
 pub fn list<R: Snapshot>(input: MessageList, cx: &mut Cx<'_, R>) -> Result<MessagePage> {
+    list_at_home(input, None, cx)
+}
+
+/// List mail; the full-message hint names `home` when the caller selected one.
+pub fn list_at_home<R: Snapshot>(
+    input: MessageList,
+    home: Option<&std::path::Path>,
+    cx: &mut Cx<'_, R>,
+) -> Result<MessagePage> {
     input.validate()?;
     scope::project(cx.admission)?;
     let from = input
@@ -38,6 +47,9 @@ pub fn list<R: Snapshot>(input: MessageList, cx: &mut Cx<'_, R>) -> Result<Messa
         .as_deref()
         .map(|name| scope::selected_actor(cx, name))
         .transpose()?;
+    let requested_from = from
+        .clone()
+        .filter(|_| input.cli_list || matches!(input.mailbox, MessageBox::Inbox));
     let (to, from) = if input.cli_list {
         (selected_to, from)
     } else {
@@ -81,7 +93,8 @@ pub fn list<R: Snapshot>(input: MessageList, cx: &mut Cx<'_, R>) -> Result<Messa
                 })
         })
         .transpose()?;
-    let full_command = full_command(&input, cx, &to, &from, &kind)?;
+    let full_command = full_command(&input, cx, home, &to, &from, &kind)?;
+    let full_command = full_command.as_deref();
     let query = MessageQuery {
         recipient: to.clone(),
         sender: from.clone(),
@@ -94,8 +107,12 @@ pub fn list<R: Snapshot>(input: MessageList, cx: &mut Cx<'_, R>) -> Result<Messa
             MailDirection::OldestFirst
         },
     };
+    // "Unread messages" means mail awaiting the caller. `--to` and the sent
+    // box only choose which rows are listed; they never redirect this count.
     let count_query = MessageQuery {
         unread_only: true,
+        recipient: Some(cx.admission.actor.clone()),
+        sender: requested_from,
         ..query.clone()
     };
     let unread_total = cx
@@ -105,7 +122,7 @@ pub fn list<R: Snapshot>(input: MessageList, cx: &mut Cx<'_, R>) -> Result<Messa
     let page = fetch_page(cx.read, &input, query)?;
     let window = page.window().clone();
     let next = page.next().cloned();
-    let (items, mut actors) = render_rows(&input, &full_command, cx, page)?;
+    let (items, mut actors) = render_rows(&input, full_command, cx, page)?;
     let view = page_view(&input, cx, &to, &from, &mut actors)?;
     Ok(MessagePage {
         view,
@@ -118,20 +135,35 @@ pub fn list<R: Snapshot>(input: MessageList, cx: &mut Cx<'_, R>) -> Result<Messa
 fn full_command<R: Snapshot>(
     input: &MessageList,
     cx: &Cx<'_, R>,
+    home: Option<&std::path::Path>,
     to: &Option<Actor>,
     from: &Option<Actor>,
     kind: &Option<String>,
-) -> Result<Vec<String>> {
-    let mut command = vec![
-        "se".into(),
+) -> Result<Option<Vec<String>>> {
+    let mut command = vec!["se".into()];
+    if let Some(home) = home {
+        // The hint is optional advice: a home that cannot be one argument
+        // drops the hint and never fails the read itself.
+        let Some(home) = super::AgentCommand::home_argument(home) else {
+            return Ok(None);
+        };
+        command.extend(["--home".into(), home.into()]);
+    }
+    command.extend([
         "--project".into(),
         scope::project(cx.admission)?.to_string(),
+    ]);
+    // A session-less agent is the Owner acting as an external seat (`--as`).
+    if let (Actor::Agent(_), None) = (&cx.admission.actor, &cx.admission.session) {
+        command.extend(["--as".into(), cx.admission.actor.wire().to_owned()]);
+    }
+    command.extend([
         "msg".into(),
         "list".into(),
         "--full".into(),
         "--limit".into(),
         input.limit.to_string(),
-    ];
+    ]);
     let to_selector = input.owner_to.as_deref().filter(|_| input.cli_list);
     for (flag, actor, original) in [
         ("--to", to, to_selector),
@@ -157,7 +189,7 @@ fn full_command<R: Snapshot>(
     if let Some(cursor) = &input.cursor {
         command.extend(["--cursor".into(), cursor.to_string()]);
     }
-    Ok(command)
+    Ok(Some(command))
 }
 fn fetch_page<R: Snapshot>(
     read: &mut R,
@@ -191,7 +223,7 @@ fn fetch_page<R: Snapshot>(
 }
 fn render_rows<R: Snapshot>(
     input: &MessageList,
-    full_command: &[String],
+    full_command: Option<&[String]>,
     cx: &mut Cx<'_, R>,
     page: Page<MessageRecord>,
 ) -> Result<(Vec<MessageRow>, ActorRefs)> {
@@ -204,7 +236,7 @@ fn render_rows<R: Snapshot>(
 }
 fn render_row<R: Snapshot>(
     input: &MessageList,
-    full_command: &[String],
+    full_command: Option<&[String]>,
     cx: &mut Cx<'_, R>,
     actors: &mut ActorRefs,
     record: MessageRecord,
@@ -246,8 +278,9 @@ fn render_row<R: Snapshot>(
     let complete = preview_end == body.len();
     let kind = serde_json::from_value(serde_json::Value::String(record.kind))
         .map_err(|e| scope::unreadable("stored message kind", &e.to_string()))?;
-    let body_command = (!complete).then(|| command_text(full_command));
-    let body_argv = (!complete).then(|| full_command.to_vec());
+    let full_command = full_command.filter(|_| !complete);
+    let body_command = full_command.map(command_text);
+    let body_argv = full_command.map(<[String]>::to_vec);
     let delivery = Delivery {
         state: delivery_state(&record.recipient, record.delivered.is_some()).into(),
         at: None,

@@ -200,8 +200,16 @@ fn check_preview(f: &Fixture, from: &str, event: &EventId, body: &str) -> Check 
             .ok_or("full-body command")?
             .contains("msg read")
     );
+    // The printed command names this exact data home; the harness supplies
+    // that same --home itself, so the rest of the argv runs unchanged.
+    let home = f
+        .options
+        .state_directory
+        .to_str()
+        .ok_or("UTF-8 data home")?;
+    assert_eq!(argv.get(1..3), Some(&["--home", home][..]));
     let output = command(&f.options.state_directory)
-        .args(&argv[1..])
+        .args(&argv[3..])
         .output_executable()?;
     assert!(
         output.status.success(),

@@ -50,6 +50,25 @@ pub fn launch(value: &LaunchReply, out: &mut impl Write) -> io::Result<()> {
     )
 }
 
+/// A headless Claude Code agent with a workspace-write profile runs in its
+/// accept-edits mode (or the mode saved in Claude's own settings) with no
+/// terminal to answer a prompt, so any shell command Claude's own allow rules
+/// do not cover is refused. Read-only profiles have no shell tool at all, and
+/// `approval` does not reach Claude, so only Claude's allow rules help.
+fn headless_approval_note(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
+    use se_config::config_policy::EffectiveSandbox;
+    if value.provider == se_types::Provider::Claude
+        && value.surface == "headless"
+        && value.permission_profile.sandbox == EffectiveSandbox::WorkspaceWrite
+    {
+        writeln!(
+            out,
+            "Note: this headless agent has no terminal to approve tool requests, so Claude refuses any shell command its own permission settings do not already allow. To let it run commands such as your tests, add them to permissions.allow in this project's .claude/settings.json, for example \"Bash(cargo test:*)\"."
+        )?;
+    }
+    Ok(())
+}
+
 fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
@@ -76,6 +95,7 @@ fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
         )?;
     }
     write::profile(&value.permission_profile, out)?;
+    headless_approval_note(value, out)?;
     writeln!(
         out,
         "Model: {}",
