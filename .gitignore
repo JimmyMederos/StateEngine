@@ -2,3 +2,6 @@ target/
 ci-reports/
 __pycache__/
 *.pyc
+.codex/
+.agents/
+.aws/
