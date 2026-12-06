@@ -153,7 +153,7 @@ async fn execute_claim_wait(
                 router,
                 Some(&claim_id),
                 active_binding,
-                "host is shutting down",
+                super::HOST_SHUTDOWN_REASON,
                 Some(shutdown.clone()),
             )
             .await;
@@ -225,7 +225,7 @@ pub(crate) async fn hold_approved_bridge(
     shutdown: &mut watch::Receiver<Option<Deadline>>,
 ) -> Result<&'static str> {
     if shutdown.borrow().is_some() {
-        return Ok("host is shutting down");
+        return Ok(super::HOST_SHUTDOWN_REASON);
     }
     if *witness.retired.borrow() {
         return Ok("external bridge disconnected");
@@ -241,7 +241,7 @@ pub(crate) async fn hold_approved_bridge(
     tokio::pin!(expiry);
     tokio::select! {
         biased;
-        _ = shutdown.changed() => Ok("host is shutting down"),
+        _ = shutdown.changed() => Ok(super::HOST_SHUTDOWN_REASON),
         _ = async { let _ = witness.retired.wait_for(|retired| *retired).await; } => {
             Ok("external bridge disconnected")
         }

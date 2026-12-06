@@ -185,11 +185,31 @@ fn connect(home: &ChiefHomeView, out: &mut impl Write) -> io::Result<()> {
     match &home.connect {
         Some(command) => writeln!(
             out,
-            "Run it in your own client instead: {} (approve it with se external approve)",
-            command.command
+            "Run it in your own client instead: {} (approve it with {})",
+            command.command,
+            approve(&command.argv)
         ),
         None => Ok(()),
     }
+}
+
+/// The Owner approval for the bridge `argv` starts: the same data home and
+/// agent, so the printed command runs as written.
+fn approve(argv: &[String]) -> String {
+    let home = argv
+        .iter()
+        .position(|word| word == "--home")
+        .and_then(|at| argv.get(at + 1));
+    let mut approve = vec!["se".to_owned()];
+    if let Some(home) = home {
+        approve.extend(["--home".to_owned(), home.clone()]);
+    }
+    approve.extend(["external".to_owned(), "approve".to_owned()]);
+    approve.extend(argv.last().cloned());
+    se_core::ops::AgentCommand::from_argv(approve).map_or_else(
+        || "se external approve".to_owned(),
+        |command| command.command,
+    )
 }
 
 fn agent(home: &ChiefHomeView) -> String {

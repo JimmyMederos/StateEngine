@@ -1,7 +1,9 @@
 //! Installed MCP stdio entry. The common se-host consumer owns JSON-RPC;
 //! this adapter owns pipe I/O and the persistent session-only native client.
+mod approve_hint;
 mod backend;
 mod external;
+mod seat_ending;
 use se_types::Result;
 use std::ffi::OsString;
 

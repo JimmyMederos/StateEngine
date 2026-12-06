@@ -249,8 +249,11 @@ are not shipped.
   StateEngine-managed agent tree approves its own claim with the same Owner checks as
   `se external approve`, so the seat binds with no manual step, including after the client
   restarts its bridge. A bridge that is still connected keeps its seat; the new claim then
-  waits. A bridge that stays running never approves itself again: after `se external
-  revoke`, an expiry or a host restart, its next claim waits for your approval. A bridge inside an agent tree, or one started with `--require-approval`, prints a
+  waits. A bridge that stays running approves itself again after a host restart, with the
+  same Owner checks, when its seat ended only because the host stopped, and asks you to run
+  the interrupted call again. After `se external revoke` or an expiry, even one made just
+  before a restart, it never approves itself again: that claim and every later one waits
+  for your approval. If it cannot read how its seat ended, that one claim waits too. A bridge inside an agent tree, or one started with `--require-approval`, prints a
   pending claim: approve it out of band with Owner authority
   outside any StateEngine-managed agent tree (StateEngine child seats are refused) using
   `se external approve NAME` (the agent's one pending claim) or `se external approve

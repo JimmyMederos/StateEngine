@@ -269,7 +269,7 @@ async fn connection(
     let mut ext_close_reason = "external bridge disconnected";
     let outcome = connection_loop(&router, connection, &mut ext_close_reason, &mut shutdown).await;
     if shutdown.borrow().is_some() && ext_close_reason == "external bridge disconnected" {
-        ext_close_reason = "host is shutting down";
+        ext_close_reason = crate::external::HOST_SHUTDOWN_REASON;
     }
     crate::external::dispatch::release_connection(
         &router,

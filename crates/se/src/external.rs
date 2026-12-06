@@ -223,7 +223,16 @@ fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
                 let target = sub.get_one::<String>("target").cloned().ok_or_else(|| {
                     SeError::invalid("approve target", "a pending claim ID or agent name or ID")
                 })?;
-                let project = resolve_optional_project(&cx, project_arg.as_deref())?;
+                // Like revoke: the Chief of Staff's claim waits in the
+                // coordination home, which no -p or folder selects.
+                let chief = match &project_arg {
+                    None => crate::route::chief::seat(&cx.home, &target, &cx.cwd)?,
+                    Some(_) => None,
+                };
+                let project = match chief {
+                    Some((home, _)) => Some(home),
+                    None => resolve_optional_project(&cx, project_arg.as_deref())?,
+                };
                 (ExternalRequest::ApproveTarget { project, target }, false)
             }
             Some(("revoke", sub)) => {

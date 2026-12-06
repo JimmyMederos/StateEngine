@@ -139,7 +139,7 @@ pub(crate) fn inspect_live_seat(
                             lease_generation,
                             cred: Some((cred_id, rev(2))),
                         },
-                        "previous host generation exited",
+                        super::HOST_GENERATION_EXITED_REASON,
                     ));
                 }
                 let revoke = AgentCommand::external_revoke(
