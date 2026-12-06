@@ -77,7 +77,9 @@ Every `unsafe` change must satisfy and document:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets --all-features --locked -- -D warnings
+cargo clippy -p se-host --no-default-features --locked -- -D warnings
+cargo clippy --workspace --target x86_64-pc-windows-gnu --all-targets --all-features --locked -- -D warnings   # from Linux
+cargo clippy --workspace --target x86_64-pc-windows-msvc --all-targets --all-features --locked -- -D warnings  # native Windows
 cargo nextest run -p <crate>
 cargo nextest run -p se-types --test structure_guardrails
 cargo test --workspace --all-features --locked --doc
