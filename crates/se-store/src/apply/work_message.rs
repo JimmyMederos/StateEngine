@@ -114,6 +114,8 @@ pub(super) fn mark(
     let project = project_id(c, &header.scope, false)?;
     let message_id = message.clone();
     let message = key(c, "message", message.as_str(), &scope, false)?;
+    // The Chief of Staff keeps no unread count in an attached project.
+    let counted = !matches!(recipient, Actor::Chief(_));
     let recipient = actor_key(c, &recipient, &scope, false)?;
     let current = connection::mail_table(c)? == "message_deliveries";
     let selection = if current {
@@ -160,7 +162,7 @@ pub(super) fn mark(
         )
         .map_err(sql)?;
     }
-    if unread && tag != "delivered" {
+    if unread && counted && tag != "delivered" {
         count(c, &project, &recipient, -1, seq)?;
     }
     Ok(())

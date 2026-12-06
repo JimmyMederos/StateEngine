@@ -140,6 +140,11 @@ fn full_command<R: Snapshot>(
     from: &Option<Actor>,
     kind: &Option<String>,
 ) -> Result<Option<Vec<String>>> {
+    // The Chief of Staff reads an attached project through its own command,
+    // so no project message list can repeat this read.
+    if matches!(cx.admission.actor, Actor::Chief(_)) {
+        return Ok(None);
+    }
     let mut command = vec!["se".into()];
     if let Some(home) = home {
         // The hint is optional advice: a home that cannot be one argument
@@ -334,8 +339,10 @@ fn render_row<R: Snapshot>(
         unreadable: None,
     })
 }
-fn delivery_state(recipient: &Actor, delivered: bool) -> &'static str {
-    if matches!(recipient, Actor::Human(_)) {
+/// The Owner reads mail without a delivery, and the Chief of Staff is woken
+/// through its coordination home, so neither has a delivery in a project.
+pub(crate) fn delivery_state(recipient: &Actor, delivered: bool) -> &'static str {
+    if matches!(recipient, Actor::Human(_) | Actor::Chief(_)) {
         "not-applicable"
     } else if delivered {
         "delivered"

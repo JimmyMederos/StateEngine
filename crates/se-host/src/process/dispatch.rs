@@ -162,6 +162,16 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         Ok(())
     }
 
+    fn notify_chief<'a>(
+        &'a self,
+        chief: &'a se_store::ChiefRef,
+        project: &'a se_types::ProjectId,
+        message: &'a se_types::MessageId,
+        deadline: &'a Deadline,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move { self.wake_chief(chief, project, message, deadline).await })
+    }
+
     fn import_profiles(&self) -> se_types::Result<Vec<se_store::Profile>> {
         use se_config::config_policy::{EffectiveSandbox, Provider};
         let providers = match self.options.configuration.launch.provider {

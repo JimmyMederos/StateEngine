@@ -183,9 +183,15 @@ pub(super) fn apply(
             floor_event,
             ..
         } => {
-            if &project != project_id || !(owner || current_captain.as_ref() == Some(&h.actor)) {
+            // The Chief of Staff, checked as attached by coordination, may
+            // assign work only to the active captain itself.
+            let chief_to_captain = matches!(h.actor, Actor::Chief(_))
+                && current_captain.as_ref() == Some(&Actor::Agent(assignee.clone()));
+            if &project != project_id
+                || !(owner || chief_to_captain || current_captain.as_ref() == Some(&h.actor))
+            {
                 return Err(scope_mismatch(
-                    "only the project owner or captain can assign work",
+                    "only the project owner, its captain or the Chief of Staff (to the captain) can assign work",
                 ));
             }
             // Opening work wakes only its assignee; the captain still sees

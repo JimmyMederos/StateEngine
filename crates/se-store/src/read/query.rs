@@ -131,6 +131,7 @@ pub(super) fn kind_name(k: EventKind) -> &'static str {
         EventKind::ChiefDesignated => "chief.designated",
         EventKind::ProjectAttached => "project.attached",
         EventKind::ProjectAttachmentRevoked => "project.attachment_revoked",
+        EventKind::ChiefDirectiveRouted => "chief.directive_routed",
         EventKind::CaptainMessageRouted => "captain.message_routed",
         EventKind::AssignmentOpened => "assignment.opened",
         EventKind::AssignmentTransitioned => "assignment.transitioned",

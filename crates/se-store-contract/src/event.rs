@@ -1,5 +1,5 @@
 use crate::{
-    Actor, CursorRecord, Expected, ImportCheckpoint, ImportCounts, RecordId, Revision,
+    Actor, ChiefRef, CursorRecord, Expected, ImportCheckpoint, ImportCounts, RecordId, Revision,
     RuntimeHandoverRecord, RuntimeRecoveredTransfer, Scope, StoreId,
 };
 use se_types::{

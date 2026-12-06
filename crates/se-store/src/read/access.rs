@@ -86,10 +86,12 @@ impl SqliteSnapshot {
             }
             Visibility::Owner | Visibility::SharedProject(_) => true,
             Visibility::Guest => self.scope.guest_event_visible(e),
-            // Its own writes and the project facts that bound it; nothing
-            // private to the project's agents.
+            // Its own writes, mail addressed to it, and the project facts
+            // that bound it; nothing private to the project's agents.
             Visibility::Chief(chief) => {
-                e.header.actor == Actor::Chief(chief.clone())
+                let own = Actor::Chief(chief.clone());
+                e.header.actor == own
+                    || matches!(&e.body, EventBody::MessageSent { recipient, .. } if *recipient == own)
                     || matches!(
                         e.body,
                         EventBody::ProjectCaptainChanged { .. }
@@ -244,6 +246,15 @@ impl SqliteSnapshot {
             Visibility::SelfOnly(_) => Ok(PointReader::Agents),
             Visibility::None if self.remote_launch_grant.is_some() => Ok(PointReader::Agents),
             Visibility::None | Visibility::Guest | Visibility::Chief(_) => Err(hidden(what)),
+        }
+    }
+    /// [`Self::point_reader`] for one event by ID. The Chief of Staff may
+    /// name the events visible to it, its own writes and mail addressed to
+    /// it; any other event refuses exactly like a missing one.
+    pub(super) fn event_reader(&self) -> StoreResult<PointReader> {
+        match &self.scope.visibility {
+            Visibility::Chief(_) => Ok(PointReader::Agents),
+            _ => self.point_reader("event"),
         }
     }
     /// One point lookup's answer, as the reader may see it.

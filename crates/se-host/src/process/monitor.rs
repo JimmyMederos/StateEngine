@@ -153,9 +153,7 @@ impl LaunchCoordinator {
                     StopOutcome::RetrySoon => return Pass::RetrySoon(state.wake.clone()),
                     StopOutcome::NotNeeded => {}
                 }
-                let pace_at = self.mail_pace(&state, job);
-                self.deliver_due_mail(job, &mut state, mail_retry, pace_at, &deadline)
-                    .await;
+                let pace_at = self.mail_pass(job, &mut state, mail_retry, &deadline).await;
                 let nudge_at = self.nudge(&mut state, job, &deadline).await;
                 Pass::Wait {
                     wake: state.wake.clone(),
@@ -333,6 +331,25 @@ impl LaunchCoordinator {
     }
     /// Delivers pending mail once its retry and pacing gaps allow, backing off
     /// only when the failure left no input in flight.
+    /// Deliver due mail, then return when paced mail next needs this loop.
+    /// The pass may drop a Chief of Staff re-offer and leave mail behind the
+    /// pacing gap, so the wait follows the state it left, and that gap's end
+    /// even if it has just passed.
+    async fn mail_pass(
+        &self,
+        job: &Job,
+        state: &mut owned::Work,
+        retry: &mut MailRetry,
+        deadline: &Deadline,
+    ) -> Option<tokio::time::Instant> {
+        let gate = self.mail_pace(state, job);
+        let held = self
+            .deliver_due_mail(job, state, retry, gate, deadline)
+            .await;
+        self.mail_pace(state, job).or(held)
+    }
+    /// Returns when the pacing gap ends that holds mail a dropped Chief of
+    /// Staff re-offer left behind, with delivery re-armed for it.
     async fn deliver_due_mail(
         &self,
         job: &Job,
@@ -340,16 +357,24 @@ impl LaunchCoordinator {
         retry: &mut MailRetry,
         pace_at: Option<tokio::time::Instant>,
         deadline: &Deadline,
-    ) {
+    ) -> Option<tokio::time::Instant> {
         if !(!state.setup_expired
             && retry.at.is_none_or(|at| tokio::time::Instant::now() >= at)
             && pace_at.is_none()
             && job.mail_pending.swap(false, Ordering::AcqRel))
         {
-            return;
+            return None;
         }
+        let mut held = None;
         let result = match deadline.stage(Duration::from_secs(10)) {
             Ok(bound) => {
+                // Kept with the work so a failed pass retries it; mail.rs
+                // re-checks it against the store when the offer is reserved.
+                if let Ok(mut slot) = job.chief_reoffer.lock()
+                    && let Some(chief) = slot.take()
+                {
+                    state.mail.directed = Some(chief);
+                }
                 let reoffer =
                     if (state.mail.idle || state.secode.is_some()) && state.mail.flight.is_none() {
                         job.mail_reoffer.swap(false, Ordering::AcqRel)
@@ -357,6 +382,10 @@ impl LaunchCoordinator {
                         false
                     };
                 let result = self.deliver_mail(state, reoffer, &bound).await;
+                held = state.mail.held_until.take();
+                if held.is_some() {
+                    job.mail_pending.store(true, Ordering::Release);
+                }
                 if result.is_err() && reoffer {
                     job.mail_reoffer.store(true, Ordering::Release);
                 }
@@ -377,6 +406,7 @@ impl LaunchCoordinator {
             retry.at = None;
             retry.backoff = Duration::from_millis(100);
         }
+        held
     }
 }
 
@@ -400,8 +430,18 @@ impl LaunchCoordinator {
     /// owner's explicit wake or recovery) is never held, and no sender's label
     /// is consulted.
     pub(super) fn mail_pace(&self, state: &owned::Work, job: &Job) -> Option<tokio::time::Instant> {
+        if job.mail_reoffer.load(Ordering::Acquire)
+            || state.mail.directed.is_some()
+            || job.chief_reoffer.lock().is_ok_and(|slot| slot.is_some())
+        {
+            return None;
+        }
+        self.offer_gap(state)
+    }
+    /// When the configured gap since the last offer ends, if it has not.
+    pub(super) fn offer_gap(&self, state: &owned::Work) -> Option<tokio::time::Instant> {
         let interval = mail_wake_interval(&self.options.configuration.runtime).ok()?;
-        if interval.is_zero() || job.mail_reoffer.load(Ordering::Acquire) {
+        if interval.is_zero() {
             return None;
         }
         let at = state.mail.last_offer? + interval;

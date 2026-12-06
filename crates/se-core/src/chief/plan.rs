@@ -64,6 +64,10 @@ fn project_name<R: Snapshot>(cx: &mut Cx<'_, R>, project: &ProjectId) -> Read<St
             EventBody::ProjectRegistered { name, .. }
             | EventBody::ProjectUpdated { name, .. }
             | EventBody::ProjectMoved { name, .. } => Read::Present { value: name },
+            // A removed project keeps its revoked or stale attachment row.
+            EventBody::ProjectRemoved { .. } => Read::Absent {
+                checked: "the project was removed".into(),
+            },
             _ => Read::Unknown {
                 what: "the project record has no name".into(),
             },

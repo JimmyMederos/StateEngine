@@ -15,6 +15,8 @@ pub use crate::chief::{
     ChiefAttach, ChiefAttachOutput, ChiefInit, ChiefInitOutput, ChiefLaunch, ChiefLaunchOutput,
     ChiefResume, ChiefResumeOutput, ChiefRevoke, ChiefRevokeOutput, ChiefShow, ChiefShowOutput,
     ChiefStatus, ChiefStatusOutput, ChiefStop, ChiefStopOutput,
+    directive::{ChiefAssign, ChiefDismiss, ChiefEscalate, ChiefRead, ChiefSend, ChiefWake},
+    inbox::{ChiefInbox, ChiefInboxOutput},
 };
 pub use captain::{
     CaptainClear, CaptainClearOutput, CaptainSet, CaptainSetOutput, CaptainShow, CaptainShowOutput,
@@ -263,6 +265,13 @@ ops! {
     ChiefLaunch => ChiefLaunch, ChiefLaunchOutput, ("chief.launch",leaf(&["chief","launch"]),no_mcp("Only the owner launches the Chief of Staff; use se chief launch from an owner terminal."),Owner,false,Never,Custody,Home,HostAutoStart,"se.launch",Launch,&["J3"]);
     ChiefResume => ChiefResume, ChiefResumeOutput, ("chief.resume",leaf(&["chief","resume"]),no_mcp("Only the owner resumes the Chief of Staff; use se chief resume from an owner terminal."),Owner,false,Never,Custody,Home,HostAutoStart,"se.launch",Launch,&["J3"]);
     ChiefStop => ChiefStop, ChiefStopOutput, ("chief.stop",leaf(&["chief","stop"]),no_mcp("Only the owner stops the Chief of Staff; use se chief stop from an owner terminal."),Owner,false,Never,Custody,Home,HostAutoStart,"se.stop",Stop,&["J3"]);
+    ChiefSend => ChiefSend, MessageOutput, ("chief.send",leaf(&["chief","send"]),tool("stateengine_chief_send","Message a project captain","Send mail to an attached project's active captain and wake it unless quiet. Chief of Staff or Owner only."),Either,false,Never,Write,Home,HostAutoStart,"se.message-receipt",MessageReceipt,&["J3"]);
+    ChiefAssign => ChiefAssign, AssignmentWriteOutput, ("chief.assign",leaf(&["chief","assign"]),tool("stateengine_chief_assign","Assign work to a project captain","Open an assignment for an attached project's active captain; it never skips the captain to reach crew. Chief of Staff or Owner only."),Either,false,Never,Write,Home,HostAutoStart,"se.assignment-write",Assignment,&["J3"]);
+    ChiefWake => ChiefWake, WakeResult, ("chief.wake",leaf(&["chief","wake"]),tool("stateengine_chief_wake","Wake a project captain","Offer pending mail to an attached project's running captain; never launches it. Chief of Staff or Owner only."),Either,false,Never,Custody,Home,HostAutoStart,"se.wake",Wake,&["J3"]);
+    ChiefInbox => ChiefInbox, ChiefInboxOutput, ("chief.inbox",leaf(&["chief","inbox"]),tool("stateengine_chief_inbox","Chief of Staff inbox","List mail addressed to you in one or every attached project, with complete bodies; never marks read. Chief of Staff or Owner only."),Either,false,Never,Read,Home,HostAutoStart,"se.chief-inbox",Chief,&["J3"]);
+    ChiefRead => ChiefRead, MessageReadOutput, ("chief.read",leaf(&["chief","read"]),tool("stateengine_chief_read","Read Chief of Staff mail","Read one complete message in an attached project; mail addressed to you is marked read. msg_id aliases message_id."),Either,false,Never,Write,Home,HostAutoStart,"se.message-read",MessagePage,&["J3"]);
+    ChiefDismiss => ChiefDismiss, DispositionReceipt, ("chief.dismiss",leaf(&["chief","dismiss"]),tool("stateengine_chief_dismiss","Dismiss Chief of Staff mail","Dismiss one message addressed to you in an attached project without marking it read. msg_id aliases message_id."),Either,false,Never,Write,Home,HostAutoStart,"se.disposition-receipt",MessageReceipt,&["J3"]);
+    ChiefEscalate => ChiefEscalate, MessageOutput, ("chief.escalate",leaf(&["chief","escalate"]),tool("stateengine_chief_escalate","Escalate to the Chief of Staff","As the active captain of a project attached to a Chief of Staff, send it mail (kind blocker by default) and wake it unless quiet."),Session,false,Never,Write,Project,HostAutoStart,"se.message-receipt",MessageReceipt,&["J3"]);
     CaptainShow => CaptainShow, CaptainShowOutput, ("captain.show",leaf(&["captain","show"]),tool("stateengine_captain_show","Show project captain","Read the project's captain."),Either,false,Never,Read,Project,None,"se.captain-show",Captain,&["J3"]);
     ProjectMove => ProjectMove, MoveOutput, ("project.move",leaf(&["project","move"]),no_mcp("Owner terminal operation: re-attach the project to a moved repository folder after verifying its recorded git identity."),Owner,false,Never,Write,Project,None,"se.project-move",ProjectMove,&["J3"]);
     WorktreeRemove => WorktreeRemove, WorktreeRemoveOutput, ("worktree.remove",leaf(&["worktree","remove"]),no_mcp("Worktree removal deletes local filesystem directories; run `se worktree remove <PATH>` directly from the CLI."),Either,false,Never,Custody,Home,None,"se.worktree-remove",WorktreeRemove,&["J5"]);
@@ -320,9 +329,24 @@ impl AnyOp {
         )
     }
     /// Operations the host runs outside its single-snapshot planner: remote
-    /// exchanges, the client watch and the Chief of Staff rollup.
+    /// exchanges, the client watch and the Chief of Staff's operations,
+    /// which the host reads or re-admits project by project.
     pub fn runs_outside_planner(&self) -> bool {
-        self.is_remote() || matches!(self, Self::ClientWatch(_) | Self::ChiefStatus(_))
+        self.is_remote() || self.is_chief_routed() || matches!(self, Self::ClientWatch(_))
+    }
+    /// The Chief of Staff's operations the host runs on attached projects.
+    pub fn is_chief_routed(&self) -> bool {
+        matches!(
+            self,
+            Self::ChiefStatus(_)
+                | Self::ChiefInbox(_)
+                | Self::ChiefSend(_)
+                | Self::ChiefAssign(_)
+                | Self::ChiefWake(_)
+                | Self::ChiefRead(_)
+                | Self::ChiefDismiss(_)
+                | Self::ChiefEscalate(_)
+        )
     }
     pub fn is_client(&self) -> bool {
         self.is_remote() || matches!(self, Self::ClientWatch(_))
@@ -388,6 +412,9 @@ impl AnyOp {
             Self::ChiefLaunch(v) => Some(&v.0.idempotency_key),
             Self::ChiefResume(v) => Some(&v.0.idempotency_key),
             Self::ChiefStop(v) => Some(&v.0.idempotency_key),
+            Self::ChiefSend(v) => Some(&v.idempotency_key),
+            Self::ChiefAssign(v) => Some(&v.idempotency_key),
+            Self::ChiefEscalate(v) => Some(&v.idempotency_key),
             _ => None,
         }
     }
@@ -407,6 +434,15 @@ impl AnyOp {
                 v.body = read(v.body.clone(), "body", se_types::MESSAGE_BODY_MAX_BYTES)?
             }
             Self::AssignmentWrite(v) => {
+                v.body = read(v.body.clone(), "body", se_types::MESSAGE_BODY_MAX_BYTES)?
+            }
+            Self::ChiefSend(v) => {
+                v.body = read(v.body.clone(), "body", se_types::MESSAGE_BODY_MAX_BYTES)?
+            }
+            Self::ChiefAssign(v) => {
+                v.body = read(v.body.clone(), "body", se_types::MESSAGE_BODY_MAX_BYTES)?
+            }
+            Self::ChiefEscalate(v) => {
                 v.body = read(v.body.clone(), "body", se_types::MESSAGE_BODY_MAX_BYTES)?
             }
             Self::WorkingStateSet(v) => {
@@ -508,6 +544,7 @@ impl AnyOutput {
                     )
             }
             Self::MessageList(v) => message::exit_code(&v.value),
+            Self::ChiefInbox(v) => crate::chief::inbox::exit_code(&v.value),
             _ => 0,
         }
     }

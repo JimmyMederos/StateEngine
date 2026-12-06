@@ -32,7 +32,7 @@ pub const DEFAULT_INITIAL_INPUT: &str =
     "Read your StateEngine context and continue your assigned work.";
 
 /// The one extra line the Chief of Staff sees; every other seat sees none.
-pub const CHIEF_NOTE: &str = "You are the Chief of Staff: call `stateengine_chief_status` for every attached project's captain, assignments, your unread mail there and alerts.";
+pub const CHIEF_NOTE: &str = "You are the Chief of Staff: call `stateengine_chief_status` for every attached project's captain, assignments, your unread mail there and alerts. Read captains' escalations and stuck alerts with `stateengine_chief_inbox` and `stateengine_chief_read`; direct a project only through its captain with `stateengine_chief_send`, `stateengine_chief_assign` and `stateengine_chief_wake`.";
 
 /// Host-less seat identity surfaced at the top of MCP `initialize.instructions`
 /// for bound external seats (`se mcp --as <seat> [--project <project>]`).

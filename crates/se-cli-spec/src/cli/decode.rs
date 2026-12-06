@@ -219,6 +219,7 @@ fn decode_agent(
         "agent.wake" => AnyOp::AgentWake(AgentWake {
             target_agent_id: None,
             owner_agent: Some(required(m, "agent")?),
+            directive: None,
         }),
         "agent.create" => AnyOp::AgentCreate(AgentCreate {
             provider_settings: Box::new(se_types::ProviderSettings {

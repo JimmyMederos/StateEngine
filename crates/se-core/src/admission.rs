@@ -92,6 +92,9 @@ pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
             )));
         }
         (Actor::Guest, Scope::Project(_), None) => (),
+        // Only the host mints this, for the Chief of Staff's directives on
+        // one attached project, after checking who called.
+        (Actor::Chief(_), Scope::Project(_), None) if crate::chief::directs(meta.name) => (),
         (Actor::Human(_), _, None) => (),
         _ => return Err(SeError::new(Detail::CapabilityInvalid(details::CapabilityInvalid {subject:"admitted principal".into(),reason:"actor, project scope and session binding disagree".into(),next_step:"Reconnect with the launched session credential; owner commands require a verified owner terminal.".into()}))),
     }

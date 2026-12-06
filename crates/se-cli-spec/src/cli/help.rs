@@ -46,6 +46,13 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "chief.status" => {
             "Show each attached project's captain, assignments, unread mail and alerts"
         }
+        "chief.send" => "Send mail to an attached project's captain",
+        "chief.assign" => "Assign work to an attached project's captain",
+        "chief.wake" => "Wake an attached project's running captain for its mail",
+        "chief.inbox" => "List mail to the Chief of Staff in attached projects",
+        "chief.read" => "Read one message in an attached project and mark yours read",
+        "chief.dismiss" => "Dismiss one message to the Chief of Staff without reading it",
+        "chief.escalate" => "As a project's captain, send mail up to the Chief of Staff",
         "identity.whoami" => "Show your bound identity, session and grants",
         "client.watch" => "Watch live and durable agent activity with bounded waits",
         "remote.list" => "List the agents allowed by a saved remote binding",

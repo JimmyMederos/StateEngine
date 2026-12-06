@@ -25,6 +25,11 @@ pub struct MailNotice {
     pub ids: Vec<MessageId>,
     pub through: MailThrough,
     pub digest: [u8; 32],
+    /// A Chief of Staff wake's re-offer: the reservation commits only while
+    /// the project is attached to this Chief of Staff and `target_agent` is
+    /// its active agent captain. Absent for every other notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directed_by: Option<ChiefRef>,
 }
 /// Preserve legacy committed-event evidence as its original JSON string.
 /// New Bell offers store the host's actual observation, never a self witness.
@@ -127,19 +132,36 @@ pub fn offer_key(effect: RecordId, attempt: RecordId) -> StoreResult<se_types::I
 impl MailNotice {
     /// One canonical descriptor shared by the planner and persisted validator.
     /// No body or transport evidence is part of a reserved notice.
+    /// An undirected notice keeps its original digest bytes, so every stored
+    /// notice stays valid; a directed one also binds its Chief of Staff.
     pub fn expected_digest(&self) -> StoreResult<[u8; 32]> {
-        let bytes = serde_json::to_vec(&(
-            "stateengine.mail-notice/v1",
-            self.version,
-            self.notice_id,
-            &self.target_agent,
-            &self.session,
-            &self.epoch,
-            self.generation,
-            self.fingerprint,
-            &self.ids,
-            &self.through,
-        ))
+        let bytes = match &self.directed_by {
+            None => serde_json::to_vec(&(
+                "stateengine.mail-notice/v1",
+                self.version,
+                self.notice_id,
+                &self.target_agent,
+                &self.session,
+                &self.epoch,
+                self.generation,
+                self.fingerprint,
+                &self.ids,
+                &self.through,
+            )),
+            Some(chief) => serde_json::to_vec(&(
+                "stateengine.mail-notice/v1+directed",
+                self.version,
+                self.notice_id,
+                &self.target_agent,
+                &self.session,
+                &self.epoch,
+                self.generation,
+                self.fingerprint,
+                &self.ids,
+                &self.through,
+                chief,
+            )),
+        }
         .map_err(invalid)?;
         Ok(Sha256::digest(bytes).into())
     }

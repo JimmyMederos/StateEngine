@@ -31,13 +31,14 @@ impl LaunchCoordinator {
                     });
                     if let Some(instruction)=remote_reply { label["remote_reply"]=instruction.into(); }
                     if se_core::ops::captain_nudge::is_automated(cx, &message)? {
-                        let is_completion = matches!(
-                            &message.body,
-                            se_store::StoredText::Present(text)
-                                if text.starts_with("[StateEngine automated notice]")
-                        );
-                        label["automated"] = if is_completion {
+                        let text = match &message.body {
+                            se_store::StoredText::Present(text) => text.as_str(),
+                            _ => "",
+                        };
+                        label["automated"] = if text.starts_with("[StateEngine automated notice]") {
                             "StateEngine temporary-agent completion notice, not your Owner's instruction"
+                        } else if text.starts_with("[StateEngine automated escalation]") {
+                            "StateEngine notice of new mail in an attached project, not your Owner's instruction"
                         } else {
                             "StateEngine captain nudge or alert, not your Owner's instruction"
                         }

@@ -209,6 +209,23 @@ pub trait CustodyExecutor: Send + Sync {
     fn notify_mail(&self, _recipients: &[super::MailRecipient]) -> se_types::Result<()> {
         Ok(())
     }
+    /// Wake the Chief of Staff for mail addressed to it in an attached
+    /// project: one note per message in its coordination home, which reaches
+    /// its running session through its own inbox. Repeating it is harmless.
+    fn notify_chief<'a>(
+        &'a self,
+        _chief: &'a se_store::ChiefRef,
+        _project: &'a se_types::ProjectId,
+        _message: &'a se_types::MessageId,
+        _deadline: &'a Deadline,
+    ) -> crate::HostFuture<'a, ()> {
+        Box::pin(async {
+            Err(se_core::scope::unreadable(
+                "Chief of Staff wake",
+                "the active custody coordinator must write the coordination-home note",
+            ))
+        })
+    }
 
     /// Import may adopt an old user model under the current owner's actual
     /// safe default. This port exposes no commands, credentials or old grants.

@@ -15,6 +15,7 @@ pub enum EventKind {
     ChiefDesignated,
     ProjectAttached,
     ProjectAttachmentRevoked,
+    ChiefDirectiveRouted,
     AssignmentOpened,
     AssignmentTransitioned,
     CaptainMessageRouted,
@@ -133,6 +134,14 @@ pub enum EventBody<T> {
         project: ProjectId,
         home: ProjectId,
         expected: Expected,
+    },
+    /// Written with the Owner's Chief of Staff directive so the store checks,
+    /// in the same transaction, that the project is still attached to `chief`
+    /// and `captain` is still its active agent captain.
+    ChiefDirectiveRouted {
+        message_event: EventId,
+        chief: ChiefRef,
+        captain: AgentId,
     },
     AssignmentOpened {
         project: ProjectId,

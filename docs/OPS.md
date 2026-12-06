@@ -296,6 +296,12 @@ The Owner can set up one Chief of Staff per data home with `se chief init`. It l
 
 The Owner starts the Chief of Staff with `se chief launch` (Claude or Codex, `--detach` for headless), reopens its saved conversation with `se chief resume [SESSION]` and stops it with `se chief stop`. These run the ordinary launch, resume and stop in the coordination home, and the managed Chief of Staff works in a private `coordination` folder inside the data home. Instead of a managed launch, the Owner can connect the Chief of Staff from their own client with `se mcp --stdio --as <chief>` and no `-p`; naming a project for it is refused with that bare form. `se chief show` prints that command. `se chief status`, and `stateengine_chief_status` for the Chief of Staff itself, report every attached project's captain, open, working and blocked assignments, unread mail for the Chief of Staff there and alerts, read through that project's own attachment check; private mail, transcripts and capture sources stay hidden, and a revoked project drops out of the next report.
 
+The Chief of Staff directs a project only through its active agent captain, never past it to the crew. `se chief send PROJECT TEXT`, `se chief assign PROJECT TEXT` and `se chief wake PROJECT` (MCP `stateengine_chief_send`, `stateengine_chief_assign` and `stateengine_chief_wake`, with the project as `target_project`) send the captain mail, open an assignment for it, or offer a running captain its pending mail; the Owner may run them too. Each names an attached project by name or ID and refuses with the step that works when the project is not attached, has no agent captain, or, for a wake, its captain is not running. The store re-checks the attachment and the captain inside every write, the Owner's included, so a revoke or a captain change that lands first leaves nothing written; a wake re-checks both just before it offers the mail.
+
+A project's active captain escalates with `se chief escalate TEXT` (`stateengine_chief_escalate`, kind `blocker` unless `--kind` says otherwise); other crew, and projects that are not attached, are refused. The mail stays in the project, where `se chief status` counts it as unread, and StateEngine writes a short note in the coordination home naming it, which wakes the running Chief of Staff through its own inbox unless `--no-wake` was given. The Chief of Staff lists that mail with `se chief inbox [PROJECT]` (`stateengine_chief_inbox`), one page per attached project with complete bodies, and marks one read with `se chief read PROJECT MESSAGE` (`stateengine_chief_read`) or dismisses it with `se chief dismiss PROJECT MESSAGE` (`stateengine_chief_dismiss`); for the Owner, `chief read` is an inspection that leaves it unread.
+
+With captain nudges on, an attached project's captain that sits idle on open assignments is nudged like crew, and once the attempts are spent the Chief of Staff gets one stuck alert, which wakes it the same way; so does crew left idle in an attached project with no agent captain. Attempts and the single alert are counted from stored mail, so a host restart neither repeats nor forgets them. Projects that are not attached keep the captain-only behaviour.
+
 | Name | CLI path | MCP tool or reason for none | Auth | Effect | Inputs | Output | Journey |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `chief.init` | `chief init [--name NAME] [--provider claude\|codex]` | none — only the owner sets up the Chief of Staff; use se chief init from an owner terminal | owner | write | optional saved name (default `chief`), optional provider; required request key | `ChiefInitOutput`: whether this call created the home, the home and its Chief of Staff, and the write receipt when created | J3 |
@@ -306,13 +312,20 @@ The Owner starts the Chief of Staff with `se chief launch` (Claude or Codex, `--
 | `chief.resume` | `chief resume [SESSION] [--detach] [--force]` | none — only the owner resumes the Chief of Staff; use se chief resume from an owner terminal | owner | custody | optional saved session (default the latest), surface and consent to replace a live session; required request key | `LaunchReply`, as `launch --resume` reports it | J3 |
 | `chief.stop` | `chief stop [--release]` | none — only the owner stops the Chief of Staff; use se chief stop from an owner terminal | owner | custody | optional resource release; required request key | `StopResult`, as `stop` reports it | J3 |
 | `chief.status` | `chief status` | `stateengine_chief_status` | owner or the Chief of Staff | read | none | `ChiefStatusOutput`: the Chief of Staff or explicit absence, and per attached project its name, roots, captain and session, assignment counts and oldest summaries, unread mail for the Chief of Staff, and alerts; one unreadable project is reported without hiding the rest | J3 |
+| `chief.send` | `chief send PROJECT TEXT [--kind KIND] [--ref ID] [--reply-to ID] [--no-wake]` | `stateengine_chief_send` | owner or the Chief of Staff | write | attached project name or ID (`target_project` in MCP), message text, optional kind (default `note`), refs, reply-to and quiet; required request key | `MessageOutput` receipt for mail to the project's active captain | J3 |
+| `chief.assign` | `chief assign PROJECT TEXT` | `stateengine_chief_assign` | owner or the Chief of Staff | write | attached project name or ID, assignment text; required request key | `AssignmentWriteOutput` for the assignment opened for the project's active captain | J3 |
+| `chief.wake` | `chief wake PROJECT` | `stateengine_chief_wake` | owner or the Chief of Staff | custody | attached project name or ID | `WakeResult` for the project's running captain; refused when it has no agent captain or the captain is not running | J3 |
+| `chief.inbox` | `chief inbox [PROJECT] [--all] [--limit N] [--cursor C]` | `stateengine_chief_inbox` | owner or the Chief of Staff | read | optional attached project, read mail too, per-project limit, and a cursor for one named project | `ChiefInboxOutput`: per attached project, its page of mail to the Chief of Staff with complete bodies, or why it is unreadable | J3 |
+| `chief.read` | `chief read PROJECT MESSAGE [--budget BYTES]` | `stateengine_chief_read` | owner or the Chief of Staff | write | attached project name or ID, message ID, reply budget | `MessageReadOutput`: the complete message, marked read when it is addressed to the Chief of Staff, otherwise an inspection | J3 |
+| `chief.dismiss` | `chief dismiss PROJECT MESSAGE` | `stateengine_chief_dismiss` | owner or the Chief of Staff | write | attached project name or ID, message ID | `DispositionReceipt` for mail addressed to the Chief of Staff | J3 |
+| `chief.escalate` | `chief escalate TEXT [--kind KIND] [--ref ID] [--reply-to ID] [--no-wake]` | `stateengine_chief_escalate` | session (the project's active captain) | write | message text, optional kind (default `blocker`), refs, reply-to and quiet; required request key | `MessageOutput` receipt for mail to the Chief of Staff the project is attached to | J3 |
 
 ## Generated command inventory
 
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 76 operations (69 core, 7 Atlas), 33 MCP tools (31 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -350,6 +363,13 @@ Registered: 76 operations (69 core, 7 Atlas), 33 MCP tools (31 core, 2 Atlas). P
 | `chief.launch` | chief launch | none | owner | custody |
 | `chief.resume` | chief resume | none | owner | custody |
 | `chief.stop` | chief stop | none | owner | custody |
+| `chief.send` | chief send | `stateengine_chief_send` | either | write |
+| `chief.assign` | chief assign | `stateengine_chief_assign` | either | write |
+| `chief.wake` | chief wake | `stateengine_chief_wake` | either | custody |
+| `chief.inbox` | chief inbox | `stateengine_chief_inbox` | either | read |
+| `chief.read` | chief read | `stateengine_chief_read` | either | write |
+| `chief.dismiss` | chief dismiss | `stateengine_chief_dismiss` | either | write |
+| `chief.escalate` | chief escalate | `stateengine_chief_escalate` | session | write |
 | `captain.show` | captain show | `stateengine_captain_show` | either | read |
 | `project.move` | project move | none | owner | write |
 | `worktree.remove` | worktree remove | none | either | custody |

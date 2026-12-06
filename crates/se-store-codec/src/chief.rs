@@ -37,6 +37,14 @@ pub fn metadata<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value)> {
             "project.attachment_revoked",
             json!({"project":project,"home":home,"expected":expected}),
         ),
+        ChiefDirectiveRouted {
+            message_event,
+            chief,
+            captain,
+        } => (
+            "chief.directive_routed",
+            json!({"message_event":message_event,"chief":chief,"captain":captain}),
+        ),
         _ => return Err(invalid("coordination metadata dispatch")),
     })
 }
@@ -65,6 +73,11 @@ pub fn decode<T>(kind: &str, v: &Value) -> StoreResult<Option<EventBody<T>>> {
             project: field(v, "project")?,
             home: field(v, "home")?,
             expected: field(v, "expected")?,
+        },
+        "chief.directive_routed" => ChiefDirectiveRouted {
+            message_event: field(v, "message_event")?,
+            chief: field(v, "chief")?,
+            captain: field(v, "captain")?,
         },
         _ => return Ok(None),
     }))

@@ -1,4 +1,5 @@
-//! Owner-facing text for the Chief of Staff controls.
+//! Text for the Chief of Staff's controls, status and inbox.
+use se_core::chief::inbox::ChiefInboxOutput;
 use se_core::chief::rollup::{ChiefAlert, ChiefProjectFacts};
 use se_core::chief::{AttachmentStateView, ChiefAttachmentView, ChiefHomeView, ChiefStatusOutput};
 use se_core::ops::AnyOutput;
@@ -64,8 +65,36 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
             value.value.name, value.value.project
         ),
         AnyOutput::ChiefStatus(value) => status(&value.value, out),
+        AnyOutput::ChiefInbox(value) => inbox(&value.value, out),
         _ => Err(super::renderer_disagreement()),
     }
+}
+
+fn inbox(value: &ChiefInboxOutput, out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "Chief of Staff: {} ({})",
+        value.chief.name, value.chief.id
+    )?;
+    if value.projects.is_empty() {
+        return writeln!(
+            out,
+            "No projects are attached. The Owner attaches one with se chief attach <project>."
+        );
+    }
+    for project in &value.projects {
+        writeln!(out, "Project {}:", project.project)?;
+        match &project.mail {
+            Read::Present { value } => super::read::messages(value, out)?,
+            Read::Absent { checked } => writeln!(out, "  Not found (checked {checked})")?,
+            Read::Unknown { what } => writeln!(out, "  Unknown ({what})")?,
+            Read::Unreadable { reason, .. } => writeln!(out, "  Unreadable ({reason})")?,
+        }
+    }
+    writeln!(
+        out,
+        "Mark one read with se chief read <project> <message>, or set it aside with se chief dismiss <project> <message>."
+    )
 }
 
 fn status(value: &ChiefStatusOutput, out: &mut impl Write) -> io::Result<()> {

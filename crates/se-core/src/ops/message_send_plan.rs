@@ -343,3 +343,44 @@ pub(crate) fn send<R: Snapshot>(
         then: MessageSendThen { request: key },
     })
 }
+
+/// Plan direct mail to a recipient the caller already resolved, such as the
+/// active captain for the Chief of Staff or the Chief of Staff for a captain:
+/// no selector is read, and the store checks who may write to whom.
+pub(crate) fn send_direct<R: Snapshot>(
+    kernel: &Kernel,
+    input: MessageSend,
+    recipient: Actor,
+    cx: &mut Cx<'_, R>,
+) -> Result<OpStep<MessageSendOutput, MessageSendThen>> {
+    input.validate()?;
+    if input.work.is_some() || input.supersedes.is_some() {
+        return Err(SeError::invalid(
+            "message",
+            "a plain direct message, without floor work or a replacement",
+        ));
+    }
+    let (refs, kind, identity) = message_identity(kernel, &input, Some(&recipient), false, cx)?;
+    let kind = kind
+        .as_str()
+        .ok_or_else(|| SeError::invalid("message kind", "registered string"))?
+        .to_owned();
+    let event = kernel.event(
+        EventBody::MessageSent {
+            message: kernel.facts()?.message.clone(),
+            recipient,
+            kind,
+            body: InputText::Inline(input.body),
+            refs,
+            reply_to: input.reply_to,
+            quiet: input.quiet,
+        },
+        cx,
+    )?;
+    Ok(OpStep::Commit {
+        batch: kernel.batch_with_identity(identity, event, cx)?,
+        then: MessageSendThen {
+            request: input.idempotency_key,
+        },
+    })
+}

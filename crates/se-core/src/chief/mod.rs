@@ -1,12 +1,15 @@
-//! The Chief of Staff's Owner controls: set up its coordination home, inspect
-//! it, and attach or revoke one project at a time. Launching it and its
-//! cross-project work arrive with their own operations.
+//! The Chief of Staff: the Owner's controls for its coordination home and
+//! attachments, its cross-project status and inbox, and the directives and
+//! escalations it exchanges with attached projects' captains.
 mod control;
+pub mod directive;
+pub mod inbox;
 mod plan;
 pub mod rollup;
 pub use control::{
     ChiefLaunch, ChiefLaunchOutput, ChiefResume, ChiefResumeOutput, ChiefStop, ChiefStopOutput,
 };
+pub use directive::{arrival_notice, directs};
 pub use plan::{attachment, committed, init, show};
 pub use rollup::{ChiefStatus, ChiefStatusOutput};
 

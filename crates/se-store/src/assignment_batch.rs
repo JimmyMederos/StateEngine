@@ -28,6 +28,31 @@ pub(crate) fn validate_batch(batch: &AtomicBatch) -> StoreResult<()> {
 
 fn validate_routes(batch: &AtomicBatch) -> StoreResult<()> {
     for (index, event) in batch.events.iter().enumerate() {
+        if let EventBody::ChiefDirectiveRouted {
+            message_event,
+            captain,
+            ..
+        } = &event.body
+        {
+            let directed = batch.events[..index]
+                .iter()
+                .find(|candidate| &candidate.header.event == message_event)
+                .is_some_and(|value| match &value.body {
+                    EventBody::MessageSent {
+                        recipient: Actor::Agent(agent),
+                        ..
+                    } => agent == captain,
+                    EventBody::WorkMessageSent { work, .. } => {
+                        work.addressees.as_slice() == std::slice::from_ref(captain)
+                    }
+                    _ => false,
+                });
+            if !directed {
+                return Err(invalid(
+                    "Chief of Staff directive route requires a preceding message to its captain",
+                ));
+            }
+        }
         if let EventBody::CaptainMessageRouted {
             message_event,
             captain,

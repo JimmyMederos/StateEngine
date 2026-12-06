@@ -194,7 +194,7 @@ impl Snapshot for SqliteSnapshot {
         Ok(Read::Present { value: event })
     }
     fn event(&mut self, id: EventId) -> StoreResult<Read<StoredEvent>> {
-        let reader = self.point_reader("event")?;
+        let reader = self.event_reader()?;
         let read = match self.event_seq(&id)? {
             Some(seq) => self.record(seq).map(|value| Read::Present { value }),
             None => Ok(self.absent("event ID")),

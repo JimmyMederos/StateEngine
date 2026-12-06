@@ -19,6 +19,11 @@ pub(super) struct State {
     pub seen: Vec<se_types::MessageId>,
     pub backlog: bool,
     pub reoffer: bool,
+    /// A Chief of Staff wake's pending re-offer, conditional on its direction.
+    pub directed: Option<se_store::ChiefRef>,
+    /// When the pacing gap ends that holds mail left by a dropped Chief of
+    /// Staff re-offer; the monitor re-arms delivery for it.
+    pub held_until: Option<tokio::time::Instant>,
     pub last_offer: Option<tokio::time::Instant>,
     pub idle_since: Option<tokio::time::Instant>,
     pub last_nudge: Option<tokio::time::Instant>,
@@ -142,15 +147,33 @@ impl LaunchCoordinator {
         {
             return Ok(());
         }
-        let reoffer = work.mail.reoffer;
-        if reoffer {
-            work.mail.seen.clear();
-            work.mail.backlog = false;
-        }
-        let Some(reserved) = self
-            .reserve_coalesced_notice(work, &target, reoffer, deadline)
-            .await?
-        else {
+        // An unconditional re-offer subsumes a Chief of Staff wake's, which
+        // the store commits only while that Chief of Staff still directs
+        // this agent. Nothing here changes until a reservation commits.
+        let mode = match (work.mail.reoffer, &work.mail.directed) {
+            (true, _) => core::Reoffer::Unconditional,
+            (false, Some(chief)) => core::Reoffer::Directed(chief.clone()),
+            (false, None) => core::Reoffer::None,
+        };
+        let directed = matches!(mode, core::Reoffer::Directed(_));
+        let reserved = match self
+            .reserve_coalesced_notice(work, &target, mode, deadline)
+            .await
+        {
+            // Detached or the captain changed: drop only the re-offer. Mail
+            // not yet offered still goes out, unless the pacing gap holds it.
+            Err(error) if directed && direction_lost(&error) => {
+                work.mail.directed = None;
+                if let Some(until) = self.offer_gap(work) {
+                    work.mail.held_until = Some(until);
+                    return Ok(());
+                }
+                self.reserve_coalesced_notice(work, &target, core::Reoffer::None, deadline)
+                    .await?
+            }
+            other => other?,
+        };
+        let Some(reserved) = reserved else {
             return Ok(());
         };
         let text = if secode {
@@ -192,15 +215,18 @@ impl LaunchCoordinator {
                 .ok_or_else(|| error("mail target", "verified launch pin is unavailable"))?,
         })
     }
-    /// Reserve the coalesced notice; an absent reservation retires reoffer state.
+    /// Reserve the coalesced notice. Re-offer state changes only once the
+    /// reservation commits or finds nothing; a failure leaves it as it was,
+    /// so the retry plans the same reservation.
     async fn reserve_coalesced_notice(
         &self,
         work: &mut owned::Work,
         target: &core::MailTarget,
-        reoffer: bool,
+        mode: core::Reoffer,
         deadline: &Deadline,
     ) -> Result<Option<core::Reservation>> {
-        let excluded = if work.mail.backlog {
+        let again = !matches!(mode, core::Reoffer::None);
+        let excluded = if !again && work.mail.backlog {
             work.mail.seen.clone()
         } else {
             Vec::new()
@@ -220,16 +246,25 @@ impl LaunchCoordinator {
             &self.store,
             admission(target),
             deadline,
-            move |kernel, cx| core::reserve_coalesced(kernel, cx, request, reoffer, excluded),
+            move |kernel, cx| core::reserve_coalesced(kernel, cx, request, mode, excluded),
             |kernel, cx, then, receipt| {
                 core::committed(kernel, cx, then, receipt).map(|value| Read::Present { value })
             },
         )
         .await?;
-        work.mail.reoffer = false;
         Ok(match reserved {
-            Read::Present { value } => Some(value),
+            Read::Present { value } => {
+                work.mail.reoffer = false;
+                work.mail.directed = None;
+                if again {
+                    work.mail.seen.clear();
+                    work.mail.backlog = false;
+                }
+                Some(value)
+            }
             Read::Absent { .. } => {
+                work.mail.reoffer = false;
+                work.mail.directed = None;
                 work.mail.backlog = false;
                 work.mail.seen.clear();
                 None
@@ -417,4 +452,20 @@ impl LaunchCoordinator {
                 .map_err(|failure| OfferFailure::Transport(failure.error, failure.completed_bytes))
         }
     }
+}
+
+/// Whether the store refused a Chief of Staff re-offer because that Chief of
+/// Staff no longer directs the agent; any other failure is not this one.
+fn direction_lost(error: &se_types::SeError) -> bool {
+    let mut cause = error
+        .cause
+        .as_deref()
+        .map(|cause| cause as &(dyn std::error::Error + 'static));
+    while let Some(current) = cause {
+        if let Some(store) = current.downcast_ref::<se_store::StoreError>() {
+            return store.detail == se_store::StoreDetail::ChiefDirectionLost;
+        }
+        cause = current.source();
+    }
+    false
 }

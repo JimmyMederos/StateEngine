@@ -4,10 +4,12 @@
 pub(crate) mod apply;
 mod read;
 mod rollup;
+mod write;
 use crate::{error::*, identity::key, *};
 pub(crate) use read::{coordination, require_reader};
 pub use rollup::ChiefSnapshot;
 use rusqlite::{Connection, OptionalExtension};
+pub(crate) use write::require_write;
 
 /// The first store schema with coordination tables.
 pub(crate) const SCHEMA: u32 = 20;
@@ -139,45 +141,28 @@ pub(crate) fn require_attached(
     Ok(())
 }
 
-/// Coordination rules every write passes before it applies: a Chief of Staff
-/// event needs an eligible kind on a project attached right now, and no
-/// repository change may update, move or remove the coordination home.
-pub(crate) fn require_write<T>(
-    c: &Connection,
-    header: &EventHeader,
-    project: Option<&[u8]>,
-    body: &EventBody<T>,
-) -> StoreResult<()> {
-    if let Actor::Chief(chief) = &header.actor {
-        require_chief_event(body)?;
-        let project = project.ok_or_else(|| {
-            fail(
-                StoreErrorCode::ScopeMismatch,
-                "the Chief of Staff acts only on one attached project",
-            )
-        })?;
-        require_attached(c, chief, project)?;
+/// The Chief of Staff `project` is attached to right now, or none: no home,
+/// no designated Chief of Staff, or no current attachment. Store failures
+/// stay errors.
+pub(crate) fn attached_chief(c: &Connection, project: &[u8]) -> StoreResult<Option<ChiefRef>> {
+    let Some((home, Some(agent))) = home(c)? else {
+        return Ok(None);
+    };
+    let chief = chief_ref(c, &home, &agent)?;
+    match require_attached(c, &chief, project) {
+        Ok(()) => Ok(Some(chief)),
+        Err(error) if error.code == StoreErrorCode::ScopeMismatch => Ok(None),
+        Err(error) => Err(error),
     }
-    if let EventBody::ProjectUpdated { project, .. }
-    | EventBody::ProjectMoved { project, .. }
-    | EventBody::ProjectRemoved { project, .. } = body
-    {
-        let project = key(c, "project", project.as_str(), &[0], false)?;
-        refuse_home(c, &project, "updated, moved or removed")?;
-    }
-    Ok(())
 }
 
-/// The Chief of Staff may only send mail on an attached project; every other
-/// kind refuses before it applies. Assignments and waking a captain join this
-/// list with the operations that write them.
-fn require_chief_event<T>(body: &EventBody<T>) -> StoreResult<()> {
-    use EventBody::*;
-    match body {
-        MessageSent { .. } | WorkMessageSent { .. } => Ok(()),
-        _ => Err(refused(
-            "the Chief of Staff may only send mail in an attached project",
-            "Ask the project Owner to make this change from their own terminal.",
-        )),
-    }
+/// The Chief of Staff with stored agent key `agent` in coordination home `home`.
+pub(crate) fn chief_ref(c: &Connection, home: &[u8], agent: &[u8]) -> StoreResult<ChiefRef> {
+    let mut home_scope = vec![1];
+    home_scope.extend_from_slice(home);
+    let wire = crate::identity::wire(c, "agent", agent, &home_scope)?;
+    Ok(ChiefRef {
+        home: crate::identity::project_from_key(c, home)?,
+        agent: crate::identity::decode_agent(c, wire, &home_scope)?,
+    })
 }

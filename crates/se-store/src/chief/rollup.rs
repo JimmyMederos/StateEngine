@@ -1,5 +1,6 @@
 //! The Chief of Staff's cross-project rollup: which projects it may read,
-//! and the coordination facts of one attached project. Each project is read
+//! the coordination facts of one attached project, and which Chief of Staff
+//! a project's own readers escalate to. Each project is read
 //! through its own Chief of Staff snapshot, which re-checks the attachment.
 use crate::{error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension};
@@ -21,6 +22,9 @@ pub trait ChiefSnapshot: Snapshot {
     /// This attached project's coordination facts, for a Chief of Staff
     /// snapshot only.
     fn chief_rollup(&mut self) -> StoreResult<ProjectRollup>;
+    /// The Chief of Staff this snapshot's project is attached to right now,
+    /// for any reader of the project; absent when it is not attached.
+    fn project_chief(&mut self) -> StoreResult<Option<ChiefRef>>;
 }
 
 impl ChiefSnapshot for SqliteSnapshot {
@@ -41,6 +45,14 @@ impl ChiefSnapshot for SqliteSnapshot {
         };
         let unread = self.count_mail(&project, &query, Some(&recipient), None)?;
         rollup(&self.db, &project, unread)
+    }
+    fn project_chief(&mut self) -> StoreResult<Option<ChiefRef>> {
+        if self.info().schema_version < super::SCHEMA {
+            return Ok(None);
+        }
+        let project = identity::project(&self.read_scope().admission.scope)?;
+        let project = identity::key(&self.db, "project", project.as_str(), &[0], false)?;
+        super::attached_chief(&self.db, &project)
     }
 }
 
@@ -99,7 +111,6 @@ fn targets(c: &Connection, schema: u32, scope: &ReadScope) -> StoreResult<Read<C
         return Err(refused("this data home has no Chief of Staff"));
     };
     may_read(c, scope, &home, &chief)?;
-    let home_scope = project_scope(&home);
     let name: String = c
         .query_row(
             "SELECT display_name FROM principals WHERE project_id=? AND principal_id=?",
@@ -107,11 +118,7 @@ fn targets(c: &Connection, schema: u32, scope: &ReadScope) -> StoreResult<Read<C
             |r| r.get(0),
         )
         .map_err(sql)?;
-    let wire = identity::wire(c, "agent", &chief, &home_scope)?;
-    let chief = ChiefRef {
-        home: identity::project_from_key(c, &home)?,
-        agent: identity::decode_agent(c, wire, &home_scope)?,
-    };
+    let chief = super::chief_ref(c, &home, &chief)?;
     let mut query = c
         .prepare("SELECT a.project_id FROM coordination_attachments a JOIN projects p ON p.project_id=a.project_id WHERE a.home_id=? AND a.state='attached' AND p.state='active' ORDER BY a.project_id LIMIT ?")
         .map_err(sql)?;

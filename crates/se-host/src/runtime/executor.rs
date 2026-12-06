@@ -52,8 +52,6 @@ pub fn execute(
 ) -> impl Future<Output = Result<ExecutedCall>> + Send {
     async move {
         let ExecutionCall { admitted, deadline } = call;
-        #[cfg(feature = "remote")]
-        let mut admitted = admitted;
         if let HostedInput::Operation(operation) = &admitted.input
             && operation.is_remote()
         {
@@ -61,61 +59,72 @@ pub fn execute(
         }
         if matches!(
             &admitted.input,
-            HostedInput::Operation(se_core::ops::AnyOp::ChiefStatus(_))
+            HostedInput::Operation(operation) if operation.is_chief_routed()
         ) {
-            return crate::chief::status(&context, admitted, &deadline).await;
+            return crate::chief::execute(&context, admitted, &deadline).await;
         }
-        #[cfg(feature = "remote")]
-        if let Err(error) = super::remote::resume_mail(&context, &admitted, &deadline).await
-            && let HostedInput::Operation(operation) = &mut admitted.input
-        {
-            match operation {
-                se_core::ops::AnyOp::Resume(input) => {
-                    input.source_failure = Some(error.into_body())
-                }
-                se_core::ops::AnyOp::SessionContext(input) => {
-                    input.source_failure = Some(error.into_body())
-                }
-                _ => (),
-            }
-        }
-        if matches!(
-            &admitted.input,
-            HostedInput::Operation(
-                se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_)
-            )
-        ) && let se_store::Scope::Project(project) = &admitted.admission.scope
-        {
-            crate::external::lifecycle::reconcile_expired_on_execution(
-                &context,
-                &context.owner,
-                Some(project),
-                None,
-                &deadline,
-            )
-            .await?;
-        }
-        let reader = context.reads.clone();
-        let generation = context.generation;
-        let planning_context = context.clone();
-        let plan_deadline = deadline.clone();
-        let (prepared, planning) =
-            timings::blocking(&context.blocking, Mode::Finite, &deadline, move || {
-                let planner = super::planning::Planner::new(&planning_context);
-                let phase = checked_pooled_phase(&reader, generation)?;
-                planner.prepare(phase, admitted, plan_deadline)
-            })
-            .await?;
-        prepared
-            .execute(
-                context,
-                se_core::ops::HostPhaseTimings {
-                    planning: Some(planning),
-                    ..Default::default()
-                },
-            )
-            .await
+        run(context, admitted, deadline).await
     }
+}
+
+/// Plan, commit and complete one admitted call through the ordinary path.
+/// The Chief of Staff's operations re-enter here once the host has checked
+/// the caller and admitted the attached project they act on.
+pub(crate) async fn run(
+    context: ExecutionContext,
+    admitted: HostedCall,
+    deadline: Deadline,
+) -> Result<ExecutedCall> {
+    #[cfg(feature = "remote")]
+    let mut admitted = admitted;
+    #[cfg(feature = "remote")]
+    if let Err(error) = super::remote::resume_mail(&context, &admitted, &deadline).await
+        && let HostedInput::Operation(operation) = &mut admitted.input
+    {
+        match operation {
+            se_core::ops::AnyOp::Resume(input) => input.source_failure = Some(error.into_body()),
+            se_core::ops::AnyOp::SessionContext(input) => {
+                input.source_failure = Some(error.into_body())
+            }
+            _ => (),
+        }
+    }
+    if matches!(
+        &admitted.input,
+        HostedInput::Operation(
+            se_core::ops::AnyOp::ProjectStatus(_) | se_core::ops::AnyOp::AgentShow(_)
+        )
+    ) && let se_store::Scope::Project(project) = &admitted.admission.scope
+    {
+        crate::external::lifecycle::reconcile_expired_on_execution(
+            &context,
+            &context.owner,
+            Some(project),
+            None,
+            &deadline,
+        )
+        .await?;
+    }
+    let reader = context.reads.clone();
+    let generation = context.generation;
+    let planning_context = context.clone();
+    let plan_deadline = deadline.clone();
+    let (prepared, planning) =
+        timings::blocking(&context.blocking, Mode::Finite, &deadline, move || {
+            let planner = super::planning::Planner::new(&planning_context);
+            let phase = checked_pooled_phase(&reader, generation)?;
+            planner.prepare(phase, admitted, plan_deadline)
+        })
+        .await?;
+    prepared
+        .execute(
+            context,
+            se_core::ops::HostPhaseTimings {
+                planning: Some(planning),
+                ..Default::default()
+            },
+        )
+        .await
 }
 
 pub(super) async fn finish(

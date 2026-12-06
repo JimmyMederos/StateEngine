@@ -8,7 +8,7 @@ use crate::{
     store_error::store_error,
 };
 use schemars::JsonSchema;
-use se_store::{Actor, CommitReceipt, EventBody, MessageRecord, Snapshot, StoredText};
+use se_store::{CommitReceipt, EventBody, MessageRecord, Snapshot, StoredText};
 use se_types::{EventId, IdempotencyKey, MessageId, Read, Result, SeError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -154,14 +154,8 @@ fn row<S: Snapshot>(cx: &mut Cx<'_, S>, record: MessageRecord) -> Result<Message
         reply_to: record.reply_to,
         refs: record.refs,
         delivery: Delivery {
-            state: if matches!(record.recipient, Actor::Human(_)) {
-                "not-applicable"
-            } else if record.delivered.is_some() {
-                "delivered"
-            } else {
-                "pending"
-            }
-            .into(),
+            state: super::message::delivery_state(&record.recipient, record.delivered.is_some())
+                .into(),
             at: None,
         },
         disposition: Delivery {
@@ -186,15 +180,20 @@ fn row<S: Snapshot>(cx: &mut Cx<'_, S>, record: MessageRecord) -> Result<Message
         unreadable: None,
     })
 }
-fn fits(output: &AnyOutput, budget: u32) -> Result<()> {
+fn fits(output: &AnyOutput, budget: u32, reader: &se_store::Actor, recipient: bool) -> Result<()> {
     let bytes = serde_json::to_vec(output)
         .map_err(|error| scope::unreadable("complete message response", &error.to_string()))?;
     if bytes.len() > budget as usize {
-        return Err(SeError::too_large(
-            "complete message read response; use a larger CLI --budget or explicitly ack without a body",
-            budget as usize,
-            bytes.len(),
-        ));
+        // Only a recipient acks, and the Chief of Staff has no ack in a
+        // project: it reads with a larger budget or dismisses.
+        let field = if matches!(reader, se_store::Actor::Chief(_)) {
+            "complete message read response; retry se chief read with a larger --budget (stateengine_chief_read budget, at most 1048576), or dismiss it unread with se chief dismiss"
+        } else if recipient {
+            "complete message read response; use a larger CLI --budget or explicitly ack without a body"
+        } else {
+            "complete message read response; retry with a larger CLI --budget (budget in MCP, at most 1048576)"
+        };
+        return Err(SeError::too_large(field, budget as usize, bytes.len()));
     }
     Ok(())
 }
@@ -256,7 +255,7 @@ pub fn read<S: Snapshot>(
             durability: WriteDurability::Normal,
         });
     }
-    fits(&prospective, input.budget)?;
+    fits(&prospective, input.budget, &cx.admission.actor, recipient)?;
     if !recipient {
         return Ok(OpStep::Complete(prospective));
     }
@@ -392,7 +391,7 @@ pub fn committed<S: Snapshot>(
             receipt: Some(marker),
         }
         .into();
-        fits(&output, budget)?;
+        fits(&output, budget, &cx.admission.actor, true)?;
         Ok(output)
     } else {
         Ok(marker.into())

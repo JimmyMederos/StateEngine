@@ -1,12 +1,35 @@
 //! Fold unread mail into one durable notice at a provider's quiet boundary.
 use super::*;
-use se_store::{EffectOutcome, Expected, MessageRecord};
+use se_store::{ChiefRef, EffectOutcome, Expected, MessageRecord};
+
+/// Which unread mail a reservation may offer again after an earlier offer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Reoffer {
+    /// Only mail not offered yet.
+    None,
+    /// Unread mail, offered or not: an Owner's wake or a rebind.
+    Unconditional,
+    /// As `Unconditional`, but the reservation commits only while this Chief
+    /// of Staff still directs the target; the store checks it at commit.
+    Directed(ChiefRef),
+}
+impl Reoffer {
+    fn any(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+    fn directed_by(&self) -> Option<ChiefRef> {
+        match self {
+            Self::Directed(chief) => Some(chief.clone()),
+            _ => None,
+        }
+    }
+}
 
 pub fn reserve_coalesced<S: MailSnapshot>(
     kernel: &Kernel,
     cx: &mut Cx<'_, S>,
     request: ReserveNotice,
-    reoffer: bool,
+    reoffer: Reoffer,
     excluded: Vec<MessageId>,
 ) -> Result<OpStep<Read<Reservation>, MailThen>> {
     reserve_coalesced_bounded(kernel, cx, request, reoffer, excluded, 32)
@@ -16,7 +39,7 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
     kernel: &Kernel,
     cx: &mut Cx<'_, S>,
     request: ReserveNotice,
-    reoffer: bool,
+    reoffer: Reoffer,
     excluded: Vec<MessageId>,
     maximum_ids: u32,
 ) -> Result<OpStep<Read<Reservation>, MailThen>> {
@@ -40,9 +63,10 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
             )?;
             let mut seen = excluded;
             seen.extend(reservation.ids.iter().cloned());
-            reservation.more_pending = !select_unread(cx, &target, &seen, reoffer, maximum_ids)?
-                .0
-                .is_empty();
+            reservation.more_pending =
+                !select_unread(cx, &target, &seen, reoffer.any(), maximum_ids)?
+                    .0
+                    .is_empty();
             return Ok(OpStep::Complete(Read::Present { value: reservation }));
         }
         Read::Absent { .. } => {}
@@ -51,7 +75,7 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
         }
         Read::Unreadable { source, reason, .. } => return Err(scope::unreadable(&source, &reason)),
     }
-    if !reoffer && excluded.is_empty() {
+    if !reoffer.any() && excluded.is_empty() {
         let pending = cx
             .read
             .mail_pending(request.target.agent.clone(), budget(1, 262144)?)
@@ -69,20 +93,31 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
         }
     }
     let (selected, through, eligible) =
-        select_unread(cx, &request.target, &excluded, reoffer, maximum_ids)?;
+        select_unread(cx, &request.target, &excluded, reoffer.any(), maximum_ids)?;
     if selected.is_empty() {
         return Ok(OpStep::Complete(Read::Absent {
             checked: "No unread mail is waiting".into(),
         }));
     }
-    let (mut bodies, requested, more_pending) =
-        build_notice(cx, &request, &selected, through, eligible)?;
+    let (mut bodies, requested, more_pending) = build_notice(
+        cx,
+        &request,
+        &selected,
+        through,
+        eligible,
+        reoffer.directed_by(),
+    )?;
     bodies.push(requested);
+    let mut intent =
+        serde_json::json!({"target":request.target,"reoffer":reoffer.any(),"excluded":excluded});
+    if let Reoffer::Directed(chief) = &reoffer {
+        intent["directed_by"] = serde_json::json!(chief);
+    }
     let batch = super::super::process_commit::batch(
         kernel,
         "mail.reserve_coalesced",
         request.key.clone(),
-        serde_json::json!({"target":request.target,"reoffer":reoffer,"excluded":excluded}),
+        intent,
         bodies,
         cx,
     )?;
@@ -173,6 +208,7 @@ fn build_notice<S: MailSnapshot>(
     selected: &[MessageRecord],
     through: Option<u64>,
     eligible: usize,
+    directed_by: Option<ChiefRef>,
 ) -> Result<(
     Vec<EventBody<se_store::InputText>>,
     EventBody<se_store::InputText>,
@@ -207,6 +243,7 @@ fn build_notice<S: MailSnapshot>(
                 .ok_or_else(|| scope::unreadable("mail inbox", "missing snapshot boundary"))?,
         },
         digest: [0; 32],
+        directed_by,
     };
     loop {
         notice.digest = notice.expected_digest().map_err(|e| store_error(&e))?;

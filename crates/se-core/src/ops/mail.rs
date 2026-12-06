@@ -10,7 +10,7 @@ use crate::{
     scope,
     store_error::store_error,
 };
-pub use coalesce::reserve_coalesced;
+pub use coalesce::{Reoffer, reserve_coalesced};
 pub use observation::{
     InputAccepted, MailReceipt, ObservationThen, ObserveOffer, confirm_delivery,
     observation_committed, observe_offer,
@@ -227,7 +227,14 @@ pub fn reserve_notice_bounded<S: MailSnapshot>(
             "unresolved notice inventory is incomplete; preserve original notice identities and continue its cursor",
         ));
     }
-    coalesce::reserve_coalesced_bounded(kernel, cx, request, false, Vec::new(), maximum_ids)
+    coalesce::reserve_coalesced_bounded(
+        kernel,
+        cx,
+        request,
+        coalesce::Reoffer::None,
+        Vec::new(),
+        maximum_ids,
+    )
 }
 /// The host reopens an admitted recipient snapshot after the actual writer
 /// completes. This function cannot turn an unconfirmed draft into a notice.

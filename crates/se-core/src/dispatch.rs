@@ -19,7 +19,8 @@ use queries::*;
 use refusals::*;
 
 /// The step, continuation and custody plan shared by every dispatched operation.
-type PlanStep = OpStep<crate::ops::AnyOutput, crate::ports::Then, crate::ports::CustodyPlan>;
+pub(crate) type PlanStep =
+    OpStep<crate::ops::AnyOutput, crate::ports::Then, crate::ports::CustodyPlan>;
 
 /// The adapter allocates fresh IDs/time per invocation, before entering the pure planner.
 /// These observations are excluded from the normalized intent digest.
@@ -252,7 +253,14 @@ impl Kernel {
             | AnyOp::ChiefLaunch(_)
             | AnyOp::ChiefResume(_)
             | AnyOp::ChiefStop(_)
-            | AnyOp::ChiefStatus(_)) => chief::plan_chief(self, op, cx),
+            | AnyOp::ChiefStatus(_)
+            | AnyOp::ChiefInbox(_)
+            | AnyOp::ChiefSend(_)
+            | AnyOp::ChiefAssign(_)
+            | AnyOp::ChiefWake(_)
+            | AnyOp::ChiefRead(_)
+            | AnyOp::ChiefDismiss(_)
+            | AnyOp::ChiefEscalate(_)) => chief::plan_chief(self, op, cx),
             AnyOp::CaptainClear(input) => plan_captain_clear(self, input, cx),
             AnyOp::ConfigGet(input) => plan_config_get(input, cx),
             AnyOp::ConfigSet(input) => plan_config_set(self, input, cx),
@@ -346,6 +354,20 @@ pub(crate) fn admitted<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
             "actor and session binding disagree",
         )),
     }
+}
+
+/// [`admitted`], or the read-and-direct admission the host mints for the
+/// Chief of Staff on one attached project after checking who called; the
+/// store re-checks the attachment and the captain inside every write.
+pub(crate) fn admitted_or_chief<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
+    if matches!(
+        (&cx.admission.actor, &cx.admission.session),
+        (Actor::Chief(_), None)
+    ) {
+        scope::project(cx.admission)?;
+        return Ok(());
+    }
+    admitted(cx)
 }
 
 /// [`admitted`] for an operation the Owner may run as an external seat with

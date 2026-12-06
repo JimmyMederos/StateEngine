@@ -73,6 +73,10 @@ pub enum StoreIoStage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StoreDetail {
     None,
+    /// A Chief of Staff wake's re-offer was refused at commit: the project is
+    /// no longer attached to that Chief of Staff, or the target no longer
+    /// leads it. Nothing was written.
+    ChiefDirectionLost,
     /// Time spent acquiring native file custody before its bounded refusal.
     NativeContention {
         waited_ms: u64,

@@ -148,6 +148,7 @@ ChiefStatus => ChiefStatus, ChiefStatusOutput;
 ChiefLaunch => ChiefLaunch, ChiefLaunchOutput;
 ChiefResume => ChiefResume, ChiefResumeOutput;
 ChiefStop => ChiefStop, ChiefStopOutput;
+ChiefInbox => ChiefInbox, ChiefInboxOutput;
 AssignmentList => AssignmentList, AssignmentPage;
 AssignmentWrite => AssignmentWrite, AssignmentWriteOutput;
 ConfigGet => ConfigGet, ConfigValueOutput;

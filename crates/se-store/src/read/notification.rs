@@ -72,7 +72,9 @@ impl SqliteSnapshot {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|e| self.read_sql(e))?;
-        let human = matches!(recipient, Actor::Human(_));
+        // No session here is woken for the Owner, nor for the Chief of Staff,
+        // which wakes through its coordination home.
+        let human = matches!(recipient, Actor::Human(_) | Actor::Chief(_));
         validate_notification_state(sent, human, quiet, &row)?;
         let (_, state, sequence, code) = row;
         if quiet && !human && sequence != Some(sent) {

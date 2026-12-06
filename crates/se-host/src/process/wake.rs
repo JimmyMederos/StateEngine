@@ -105,9 +105,20 @@ impl LaunchCoordinator {
             .into_iter()
             .map(|event| event.position)
             .collect();
+        if let Some(chief) = &plan.directive {
+            self.still_directed(chief, &plan, deadline).await?;
+        }
         // The same offer pass msg send would arm: one flag, one nudge, per live job.
         for job in &jobs {
-            job.mail_reoffer.store(true, Ordering::Release);
+            match &plan.directive {
+                // Re-checked again when the offer is reserved, however late.
+                Some(chief) => {
+                    *job.chief_reoffer.lock().map_err(|_| {
+                        error("wake registry", "a Chief of Staff wake slot is poisoned")
+                    })? = Some(chief.clone());
+                }
+                None => job.mail_reoffer.store(true, Ordering::Release),
+            }
             job.mail_pending.store(true, Ordering::Release);
             job.wake.event.notify_one();
         }
@@ -125,6 +136,66 @@ impl LaunchCoordinator {
             notified,
         })
         .await
+    }
+    /// A Chief of Staff wake offers mail only while the project is still
+    /// attached to that Chief of Staff and the target still leads it; a
+    /// revoke or captain change that landed since the directive refuses it.
+    async fn still_directed(
+        &self,
+        chief: &se_store::ChiefRef,
+        plan: &WakePlan,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let Some(reason) = self
+            .undirected(chief, &plan.project.id, &plan.agent.id, deadline)
+            .await?
+        else {
+            return Ok(());
+        };
+        Err(se_types::SeError::new(se_types::Detail::CapabilityInvalid(
+            se_types::details::CapabilityInvalid {
+                subject: "Chief of Staff wake".into(),
+                reason: reason.into(),
+                next_step: "Check se chief status and retry; the Owner attaches projects with se chief attach and chooses captains with se captain set.".into(),
+            },
+        )))
+    }
+    /// Why `chief` no longer directs `agent` in `project`, read from the
+    /// store now, or `None` while it is attached and `agent` is its captain.
+    async fn undirected(
+        &self,
+        chief: &se_store::ChiefRef,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        deadline: &Deadline,
+    ) -> Result<Option<&'static str>> {
+        let admission = se_store::Admission {
+            scope: Scope::Project(project.clone()),
+            actor: Actor::Human(self.capability_admission.owner.clone()),
+            session: None,
+            generation: self.store.generation.get(),
+        };
+        let (attached, captain) = self
+            .store
+            .read(admission, deadline, |cx| {
+                use se_store::ChiefSnapshot;
+                let attached = cx.read.project_chief().map_err(|e| store_error(&e))?;
+                let captain = cx.read.active_captain().map_err(|e| store_error(&e))?;
+                let captain = scope::require_present(
+                    captain,
+                    "captain",
+                    "Run se up or restore access to the project store, then retry.",
+                )?;
+                Ok((attached, captain))
+            })
+            .await?;
+        Ok(if attached.as_ref() != Some(chief) {
+            Some("the project is no longer attached to this Chief of Staff")
+        } else if captain != Some(Actor::Agent(agent.clone())) {
+            Some("the agent is no longer this project's active captain")
+        } else {
+            None
+        })
     }
     fn running_jobs(&self, plan: &WakePlan) -> Result<Vec<Arc<super::supervisor::Job>>> {
         let registry = self

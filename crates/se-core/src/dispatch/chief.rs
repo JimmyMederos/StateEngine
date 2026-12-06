@@ -35,14 +35,44 @@ pub(super) fn plan_chief<R: Snapshot>(
                 "the Owner's se chief command, which targets the coordination home",
             ))
         }
-        // One snapshot per attached project: the host runs this read.
-        AnyOp::ChiefStatus(_) => Err(SeError::invalid(
-            "chief.status",
-            "the running host, which reads each attached project separately",
-        )),
+        // The host re-admits these on the attached project they name.
+        AnyOp::ChiefSend(input) => {
+            message_step(crate::chief::directive::send(kernel, input, cx)?, cx)
+        }
+        AnyOp::ChiefAssign(input) => crate::chief::directive::assign(kernel, input, cx),
+        AnyOp::ChiefRead(input) => crate::chief::directive::read(kernel, input, cx),
+        AnyOp::ChiefDismiss(input) => crate::chief::directive::dismiss(kernel, input, cx),
+        // The host adds the Chief of Staff it read this project attached to.
+        AnyOp::ChiefEscalate(input) => {
+            message_step(crate::chief::directive::escalate(kernel, input, cx)?, cx)
+        }
+        // One snapshot per attached project, or a wake the host itself runs.
+        op @ (AnyOp::ChiefStatus(_) | AnyOp::ChiefInbox(_) | AnyOp::ChiefWake(_)) => {
+            Err(SeError::invalid(
+                op.meta().name,
+                "the running host, which reads or wakes each attached project separately",
+            ))
+        }
         _ => Err(SeError::invalid(
             "Chief of Staff planning",
             "a chief operation",
         )),
     }
+}
+
+/// A planned mail write as the dispatcher's step, like an ordinary send.
+fn message_step<R: Snapshot>(
+    step: crate::commit::OpStep<crate::commit::MessageSendOutput, crate::commit::MessageSendThen>,
+    cx: &mut Cx<'_, R>,
+) -> Result<PlanStep> {
+    Ok(match step {
+        crate::commit::OpStep::Complete(raw) => {
+            crate::commit::OpStep::Complete(crate::ops::receipt::message(raw, cx)?.into())
+        }
+        crate::commit::OpStep::Commit { batch, then } => crate::commit::OpStep::Commit {
+            batch,
+            then: crate::ports::Then::MessageSend(then),
+        },
+        crate::commit::OpStep::Custody(never) => match never {},
+    })
 }

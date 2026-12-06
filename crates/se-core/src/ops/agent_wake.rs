@@ -13,6 +13,11 @@ pub struct AgentWake {
     #[serde(skip)]
     #[schemars(skip)]
     pub owner_agent: Option<String>,
+    /// Set by the host for a Chief of Staff wake: the Chief of Staff the
+    /// project must still be attached to, with the target still its captain.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub directive: Option<se_store::ChiefRef>,
 }
 impl Validate for AgentWake {
     fn validate(&self) -> Result<()> {
@@ -28,6 +33,8 @@ impl Validate for AgentWake {
 pub struct WakePlan {
     pub project: Named<ProjectId>,
     pub agent: Named<AgentId>,
+    /// The host re-checks this attachment and captain just before it offers.
+    pub directive: Option<se_store::ChiefRef>,
 }
 #[derive(
     Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
@@ -120,6 +127,7 @@ pub fn plan<R: Snapshot>(input: AgentWake, cx: &mut Cx<'_, R>) -> Result<WakePla
     Ok(WakePlan {
         project,
         agent: Named { id: agent, name },
+        directive: input.directive,
     })
 }
 fn project_name(body: &EventBody<se_store::StoredText>) -> Result<Named<ProjectId>> {

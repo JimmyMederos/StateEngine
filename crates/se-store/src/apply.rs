@@ -313,6 +313,8 @@ fn recorded(
         RemoteDelegateAttributed { record } => crate::remote::apply_delegate(c, header, &record)?,
         RemoteMailboxRecorded { change } => crate::remote::apply_mailbox(c, header, change, seq)?,
         CaptainMessageRouted { captain, .. } => assignment::check_route(c, header, &captain)?,
+        // Checked against the attachment and captain by chief::require_write.
+        ChiefDirectiveRouted { .. } => (),
         ProjectCaptainChanged {
             project: target,
             captain,
@@ -547,16 +549,19 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
         ));
     }
     mail_rate::direct(c, header, x.project()?, s, &header.actor, &recipient)?;
+    // The Chief of Staff is never a principal here: coordination checked its
+    // attachment, and it keeps no unread count in this project.
+    let to_chief = matches!(recipient, Actor::Chief(_));
     let recipient = x.actor(&recipient)?;
     let sender = x.actor(&header.actor)?;
-    let exists: bool = c
-        .query_row(
+    let exists: bool = !to_chief
+        && c.query_row(
             "SELECT EXISTS(SELECT 1 FROM principals WHERE project_id=? AND principal_id=?)",
             crate::sql_value::sql_params![x.project()?, recipient],
             |r| crate::sql_value::value(r, 0),
         )
         .map_err(sql)?;
-    if !exists && remote_reply.is_none() {
+    if !exists && !to_chief && remote_reply.is_none() {
         return Err(fail(
             StoreErrorCode::ReferenceMissing,
             "message recipient is not registered in this project",
@@ -592,8 +597,12 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
     message_rows(x, schema_version, &m, &sender, &recipient, &kind)?;
     let is_remote_reply = remote_reply.is_some();
     crate::remote::enqueue_reply(c, remote_reply, x.project()?, &m, seq)?;
-    notification::sent(c, seq, &recipient, quiet)?;
-    if !is_remote_reply {
+    if to_chief {
+        notification::sent_elsewhere(c, seq, &recipient, quiet)?;
+    } else {
+        notification::sent(c, seq, &recipient, quiet)?;
+    }
+    if !is_remote_reply && !to_chief {
         count(c, x.project()?, &recipient, 1, seq)?;
     }
     if let Some(old) = &header.supersedes {

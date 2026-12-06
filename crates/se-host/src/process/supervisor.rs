@@ -53,6 +53,10 @@ pub(super) struct Job {
     pub settled: AtomicBool,
     pub mail_pending: AtomicBool,
     pub mail_reoffer: AtomicBool,
+    /// A Chief of Staff wake's re-offer: it runs only if, when the offer is
+    /// reserved, the project is still attached to this Chief of Staff and
+    /// the agent still leads it.
+    pub chief_reoffer: Mutex<Option<se_store::ChiefRef>>,
     pub capture_pending: AtomicBool,
     pub wake: Arc<events::Wake>,
     pub task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -209,6 +213,7 @@ impl LaunchCoordinator {
             settled: AtomicBool::new(false),
             mail_pending: AtomicBool::new(true),
             mail_reoffer: AtomicBool::new(false),
+            chief_reoffer: Mutex::new(None),
             capture_pending: AtomicBool::new(false),
             wake,
             task: Mutex::new(None),

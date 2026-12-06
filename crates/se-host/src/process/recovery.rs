@@ -466,6 +466,7 @@ impl LaunchCoordinator {
             settled: AtomicBool::new(false),
             mail_pending: AtomicBool::new(true),
             mail_reoffer: AtomicBool::new(false),
+            chief_reoffer: Mutex::new(None),
             capture_pending: AtomicBool::new(false),
             wake,
             task: Mutex::new(None),

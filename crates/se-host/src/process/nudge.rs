@@ -1,9 +1,11 @@
-//! Under a captain, nudge a crew member that sits idle on open work. The idle
-//! clock is monotonic and only arms the monitor's existing timed wait; what to
-//! send is decided from stored facts by se-core, so attempts survive restart.
+//! Nudge an agent that sits idle on open work: crew under a captain, and on a
+//! project attached to a Chief of Staff the captain too. The idle clock is
+//! monotonic and only arms the monitor's existing timed wait; what to send is
+//! decided from stored facts by se-core, so attempts survive restart.
 use super::supervisor::Job;
 use super::*;
 use crate::{client::lease::Deadline, runtime::CustodyExecutor};
+use se_core::ops::captain_nudge::Alerted;
 use std::{sync::atomic::Ordering, time::Duration};
 
 impl LaunchCoordinator {
@@ -53,18 +55,107 @@ impl LaunchCoordinator {
             generation: state.admission.generation,
         };
         let agent = state.meta.agent.id.clone();
+        let project = state.meta.project.id.clone();
         let sent = mail::commit::step(
             &self.store,
             admission,
             deadline,
-            move |kernel, cx| se_core::ops::captain_nudge::plan(kernel, &agent, attempts, cx),
-            |kernel, cx, (then, to), receipt| kernel.committed(then, receipt, cx).map(|_| Some(to)),
+            move |kernel, cx| {
+                // Read in the same snapshot the nudge is decided in; the store
+                // re-checks the attachment when an alert to it commits.
+                let chief = se_store::ChiefSnapshot::project_chief(cx.read)
+                    .map_err(|e| se_core::store_error::store_error(&e))?;
+                se_core::ops::captain_nudge::plan(kernel, &agent, attempts, chief.as_ref(), cx)
+            },
+            |kernel, cx, (then, to), receipt| {
+                let output = kernel.committed(then, receipt, cx)?;
+                let message = match &output {
+                    se_core::ops::AnyOutput::MessageSend(receipt) => {
+                        receipt.value.message_id.clone()
+                    }
+                    _ => {
+                        return Err(se_core::scope::unreadable(
+                            "captain nudge",
+                            "the nudge did not return a message receipt",
+                        ));
+                    }
+                };
+                Ok(Some((to, message)))
+            },
         )
         .await?;
-        let Some(agent) = sent else {
-            return Ok(());
+        match sent {
+            None => Ok(()),
+            Some((Alerted::Agent(agent), _)) => CustodyExecutor::notify_mail(
+                self,
+                &[crate::runtime::MailRecipient { project, agent }],
+            ),
+            Some((Alerted::Chief(chief), message)) => {
+                self.wake_chief(&chief, &project, &message, deadline).await
+            }
+        }
+    }
+
+    /// Wake the Chief of Staff for `message` in `project`: write the one note
+    /// for that message in its coordination home, then wake its running
+    /// session only when the note is new. The note's key is the message's,
+    /// so repeating this for the same message writes nothing more.
+    pub(super) async fn wake_chief(
+        self: &Arc<Self>,
+        chief: &se_store::ChiefRef,
+        project: &se_types::ProjectId,
+        message: &se_types::MessageId,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let note = se_core::chief::arrival_notice(chief, project, message)?;
+        let admission = se_store::Admission {
+            scope: se_store::Scope::Project(chief.home.clone()),
+            actor: se_store::Actor::Human(self.capability_admission.owner.clone()),
+            session: None,
+            generation: self.store.generation.get(),
         };
-        let project = state.meta.project.id.clone();
-        CustodyExecutor::notify_mail(self, &[crate::runtime::MailRecipient { project, agent }])
+        let terminal = se_core::admission::HumanTerminal::Refused {
+            reason: "the engine writes this note".into(),
+        };
+        let deadline = &deadline.stage(Duration::from_secs(10))?;
+        let written = mail::commit::step(
+            &self.store,
+            admission,
+            deadline,
+            move |kernel, cx| match kernel.plan(
+                se_core::ops::AnyOp::MessageSend(note),
+                cx,
+                &terminal,
+            )? {
+                se_core::commit::OpStep::Commit { batch, then } => {
+                    Ok(se_core::commit::OpStep::Commit { batch, then })
+                }
+                _ => Err(se_core::scope::unreadable(
+                    "Chief of Staff note",
+                    "the note did not plan a commit",
+                )),
+            },
+            |kernel, cx, then, receipt| match kernel.committed(then, receipt, cx)? {
+                se_core::ops::AnyOutput::MessageSend(receipt) => Ok(matches!(
+                    receipt.value.state,
+                    se_types::CommitState::Committed
+                )),
+                _ => Err(se_core::scope::unreadable(
+                    "Chief of Staff note",
+                    "the note did not return a message receipt",
+                )),
+            },
+        )
+        .await?;
+        if !written {
+            return Ok(());
+        }
+        CustodyExecutor::notify_mail(
+            self,
+            &[crate::runtime::MailRecipient {
+                project: chief.home.clone(),
+                agent: chief.agent.clone(),
+            }],
+        )
     }
 }

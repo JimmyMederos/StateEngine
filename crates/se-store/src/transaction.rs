@@ -664,6 +664,7 @@ fn security<T>(b: &EventBody<T>) -> bool {
             | ProjectAttached { .. }
             | ProjectAttachmentRevoked { .. }
             | CaptainMessageRouted { .. }
+            | ChiefDirectiveRouted { .. }
             | AssignmentOpened { .. }
             | AssignmentTransitioned { .. }
             | ProjectRegistered { .. }

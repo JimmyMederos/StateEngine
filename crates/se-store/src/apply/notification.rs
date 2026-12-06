@@ -13,6 +13,27 @@ pub(super) fn require_schema(c: &Connection, quiet: bool) -> StoreResult<()> {
 }
 
 pub(super) fn sent(c: &Connection, seq: i64, recipient: &[u8], quiet: bool) -> StoreResult<()> {
+    record(c, seq, recipient, quiet, false)
+}
+
+/// [`sent`] for mail no session in this project can be woken for, such as
+/// mail to the Chief of Staff, which wakes through its coordination home.
+pub(super) fn sent_elsewhere(
+    c: &Connection,
+    seq: i64,
+    recipient: &[u8],
+    quiet: bool,
+) -> StoreResult<()> {
+    record(c, seq, recipient, quiet, true)
+}
+
+fn record(
+    c: &Connection,
+    seq: i64,
+    recipient: &[u8],
+    quiet: bool,
+    elsewhere: bool,
+) -> StoreResult<()> {
     if connection::info(c)?.schema_version < 4 {
         return Ok(());
     }
@@ -27,7 +48,7 @@ pub(super) fn sent(c: &Connection, seq: i64, recipient: &[u8], quiet: bool) -> S
     } else {
         false
     };
-    let state = if human || remote {
+    let state = if human || remote || elsewhere {
         "not-applicable"
     } else if quiet {
         "quiet"

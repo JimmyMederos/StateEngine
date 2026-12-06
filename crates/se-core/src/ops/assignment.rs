@@ -368,7 +368,7 @@ pub fn write<R: Snapshot>(
 {
     use crate::commit::OpStep;
     input.validate()?;
-    crate::dispatch::admitted(cx)?;
+    crate::dispatch::admitted_or_chief(cx)?;
     let intent = serde_json::json!({"action": input.action, "assignment": input.assignment, "assignee": input.assignee, "body": input.body});
     let identity =
         kernel.request_identity("assignment.write", input.idempotency_key.clone(), &intent)?;
@@ -412,8 +412,11 @@ fn authorize_action(
     let is_owner = matches!(actor, se_store::Actor::Human(_));
     let is_assignee = matches!(actor, se_store::Actor::Agent(id) if id == assignee);
     let is_captain = actor == captain;
+    // The Chief of Staff directs a project only through its captain.
+    let chief_to_captain = matches!(actor, se_store::Actor::Chief(_))
+        && matches!(captain, se_store::Actor::Agent(id) if id == assignee);
     let allowed = match action {
-        AssignmentAction::Open => is_owner || is_captain,
+        AssignmentAction::Open => is_owner || is_captain || chief_to_captain,
         AssignmentAction::Accept => is_assignee,
         AssignmentAction::Done | AssignmentAction::Block | AssignmentAction::HandBack => {
             is_owner || is_captain || is_assignee

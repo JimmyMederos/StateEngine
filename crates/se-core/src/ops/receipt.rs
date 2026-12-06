@@ -48,8 +48,29 @@ pub fn actor_ref<R: Snapshot>(read: &mut R, actor: &Actor) -> Result<ActorRef> {
             name: format!("Remote device {id}"),
         });
     }
+    // The Chief of Staff is a principal of its own home, never of the
+    // project read here, so its saved name is not readable from it.
+    if let Actor::Chief(chief) = actor {
+        return Ok(ActorRef {
+            kind: "chief".into(),
+            id: chief.agent.to_string(),
+            name: "Chief of Staff".into(),
+        });
+    }
+    let record = match read.principal(actor.clone()).map_err(|e| store_error(&e))? {
+        // A human actor is always the data home's Owner. The coordination
+        // home registers no Owner principal, so its saved name is not there.
+        Read::Absent { .. } if matches!(actor, Actor::Human(_)) => {
+            return Ok(ActorRef {
+                kind: "owner".into(),
+                id: actor.wire().to_owned(),
+                name: "Owner".into(),
+            });
+        }
+        read => read,
+    };
     let record = scope::require_present(
-        read.principal(actor.clone()).map_err(|e| store_error(&e))?,
+        record,
         "receipt principal",
         "Verify the event's recorded principal in this project; when completing a write, preserve its original request key and event IDs.",
     )?;
@@ -360,12 +381,12 @@ pub fn message<R: Snapshot>(
             sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
         },
         delivery: Delivery {
-            state: if matches!(recipient, Some(Actor::Human(_))) {
-                "not-applicable"
-            } else {
-                "pending"
-            }
-            .into(),
+            state: recipient
+                .as_ref()
+                .map_or("pending", |recipient| {
+                    super::message::delivery_state(recipient, false)
+                })
+                .into(),
             at: None,
         },
         writer: writer(&output.commit),
