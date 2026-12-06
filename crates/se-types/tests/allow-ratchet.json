@@ -1,0 +1,44 @@
+{
+ "comment": "Shrink-only per-file counts of allow/expect attributes under crates/*/src that silence dead_code (or unused/warnings) or clippy::too_many_arguments (or clippy::complexity/clippy::all/warnings), cfg_attr wrappers included. A higher count is refused, with or without a reason; a lower count must be recorded here in the same change. Use a parameter struct, or delete the dead code or gate it with the cfg that uses it.",
+ "files": {
+  "crates/se-adoption/src/settings.rs": {
+   "dead_code": 2
+  },
+  "crates/se-atlas-service/src/watch.rs": {
+   "dead_code": 3
+  },
+  "crates/se-harness/src/harness/codex_rpc/windows_sandbox.rs": {
+   "dead_code": 7
+  },
+  "crates/se-host/src/external/commit.rs": {
+   "too_many_arguments": 5
+  },
+  "crates/se-host/src/external/reconcile.rs": {
+   "too_many_arguments": 1
+  },
+  "crates/se-host/src/process/window.rs": {
+   "dead_code": 2
+  },
+  "crates/se-host/src/runtime/admission/external.rs": {
+   "too_many_arguments": 2
+  },
+  "crates/se-host/src/runtime/admission/external/owner.rs": {
+   "too_many_arguments": 1
+  },
+  "crates/se-host/src/runtime/submit.rs": {
+   "too_many_arguments": 1
+  },
+  "crates/se-repository/src/worktree_guard.rs": {
+   "too_many_arguments": 1
+  },
+  "crates/se-windows-ipc-client/src/error.rs": {
+   "dead_code": 3
+  },
+  "crates/se/src/route/identity.rs": {
+   "dead_code": 1
+  },
+  "crates/se/src/runtime.rs": {
+   "dead_code": 1
+  }
+ }
+}

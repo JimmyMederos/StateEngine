@@ -1,15 +1,19 @@
 //! A per-file ceiling cannot see a module that grows sideways into hundreds of
 //! files. Each crate's `src/` and each `src/` directory at depth one and two
-//! has a line budget and a file-count budget; nested files count toward every
-//! ancestor at depth one and two. Growth past a budget is refused, and a
-//! budget entry for a crate or directory that no longer exists is refused too:
-//! a dead number is a budget nobody is maintaining.
+//! has an SLOC budget and a file-count budget; nested files count toward every
+//! ancestor at depth one and two, while a crate's `src/` file count covers only
+//! the files directly in it. Growth past a budget is refused, and a budget
+//! entry for a crate or directory that no longer exists is refused too: a dead
+//! number is a budget nobody is maintaining. The fallbacks for a directory
+//! without an entry are pinned, so a new sibling folder is no escape hatch.
 use super::*;
 
 const BUDGETS: &str = include_str!("../module-budgets.json");
 const BUDGETS_PATH: &str = "crates/se-types/tests/module-budgets.json";
 const FILES: &str = include_str!("../files-per-dir.json");
 const FILES_PATH: &str = "crates/se-types/tests/files-per-dir.json";
+const DEFAULT_DIRECTORY_LINES: usize = 2_000;
+const DEFAULT_DIRECTORY_FILES: usize = 12;
 
 struct LineBudgets {
     default_crate: usize,
@@ -39,12 +43,18 @@ fn sizes(value: &Value, label: &str, path: &str) -> Result<BTreeMap<String, usiz
 fn line_budgets(source: &str) -> Result<LineBudgets, String> {
     let document: Value =
         serde_json::from_str(source).map_err(|error| format!("{BUDGETS_PATH}: {error}"))?;
+    let default_directory = required_usize(
+        &document["default_directory_lines"],
+        "default_directory_lines",
+    )?;
+    if default_directory != DEFAULT_DIRECTORY_LINES {
+        return Err(format!(
+            "{BUDGETS_PATH}: default_directory_lines must remain exactly {DEFAULT_DIRECTORY_LINES}, found {default_directory}; give a large directory its own reviewed entry"
+        ));
+    }
     Ok(LineBudgets {
         default_crate: required_usize(&document["default_crate_lines"], "default_crate_lines")?,
-        default_directory: required_usize(
-            &document["default_directory_lines"],
-            "default_directory_lines",
-        )?,
+        default_directory,
         crates: sizes(&document["crates"], "crates", BUDGETS_PATH)?,
         directories: sizes(&document["directories"], "directories", BUDGETS_PATH)?,
     })
@@ -53,17 +63,24 @@ fn line_budgets(source: &str) -> Result<LineBudgets, String> {
 fn file_budgets(source: &str) -> Result<FileBudgets, String> {
     let document: Value =
         serde_json::from_str(source).map_err(|error| format!("{FILES_PATH}: {error}"))?;
+    let default_directory = required_usize(
+        &document["default_directory_files"],
+        "default_directory_files",
+    )?;
+    if default_directory != DEFAULT_DIRECTORY_FILES {
+        return Err(format!(
+            "{FILES_PATH}: default_directory_files must remain exactly {DEFAULT_DIRECTORY_FILES}, found {default_directory}; give a large directory its own reviewed entry"
+        ));
+    }
     Ok(FileBudgets {
-        default_directory: required_usize(
-            &document["default_directory_files"],
-            "default_directory_files",
-        )?,
+        default_directory,
         directories: sizes(&document["directories"], "directories", FILES_PATH)?,
     })
 }
 
-/// Lines and file counts per crate `src/` and per `src/` directory at depth
-/// one and two.
+/// SLOC per crate `src/` and per `src/` directory at depth one and two, and
+/// file counts per crate `src/` (its own files only) and per directory at
+/// depth one and two (nested files included).
 fn measured(
     inventory: &BTreeMap<String, Vec<u8>>,
 ) -> (
@@ -79,9 +96,12 @@ fn measured(
         if parts.len() < 4 || parts[0] != "crates" || parts[2] != "src" {
             continue;
         }
-        let lines = physical_line_count(source);
+        let lines = sloc_count(source);
         *crates.entry(parts[1].to_owned()).or_insert(0) += lines;
         let nested = &parts[3..parts.len() - 1];
+        if nested.is_empty() {
+            *files.entry(parts[..3].join("/")).or_insert(0) += 1;
+        }
         for depth in 1..=nested.len().min(2) {
             let directory = [&parts[..3], &nested[..depth]].concat().join("/");
             *directories.entry(directory.clone()).or_insert(0) += lines;
@@ -189,13 +209,14 @@ fn crates_and_source_directories_stay_within_their_budgets() -> Result<(), Box<d
 #[test]
 fn growth_past_a_budget_and_a_stale_entry_are_refused() {
     let inventory = BTreeMap::from([
-        ("crates/demo/src/area/part.rs".to_owned(), vec![b'\n'; 30]),
-        ("crates/demo/src/lib.rs".to_owned(), vec![b'\n'; 5]),
+        ("crates/demo/src/area/part.rs".to_owned(), code_lines(30)),
+        ("crates/demo/src/lib.rs".to_owned(), code_lines(5)),
     ]);
     let (crates, directories, file_counts) = measured(&inventory);
     assert_eq!(crates.get("demo"), Some(&35));
     assert_eq!(directories.get("crates/demo/src/area"), Some(&30));
     assert_eq!(file_counts.get("crates/demo/src/area"), Some(&1));
+    assert_eq!(file_counts.get("crates/demo/src"), Some(&1));
 
     let line_limits = BTreeMap::from([
         ("crates/demo/src/area".to_owned(), 29),
@@ -224,4 +245,40 @@ fn growth_past_a_budget_and_a_stale_entry_are_refused() {
     let file_problems = over_file_budget(&file_counts, &file_limits, 12);
     assert_eq!(file_problems.len(), 1);
     assert!(file_problems[0].contains("over its budget of 0"));
+}
+
+#[test]
+fn flat_crate_roots_are_counted_and_blank_lines_are_not() {
+    let mut inventory: BTreeMap<String, Vec<u8>> = (0..13)
+        .map(|index| (format!("crates/demo/src/flat_{index}.rs"), code_lines(1)))
+        .collect();
+    inventory.insert(
+        "crates/demo/src/area/deep/part.rs".to_owned(),
+        [code_lines(2), vec![b'\n'; 500]].concat(),
+    );
+    let (crates, directories, file_counts) = measured(&inventory);
+    assert_eq!(crates.get("demo"), Some(&15));
+    assert_eq!(directories.get("crates/demo/src/area"), Some(&2));
+    assert_eq!(file_counts.get("crates/demo/src"), Some(&13));
+    let problems = over_file_budget(&file_counts, &BTreeMap::new(), DEFAULT_DIRECTORY_FILES);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("directory crates/demo/src has 13 Rust files"));
+}
+
+#[test]
+fn directory_fallbacks_cannot_be_raised() {
+    let raised = BUDGETS.replacen(
+        "\"default_directory_lines\": 2000",
+        "\"default_directory_lines\": 10000",
+        1,
+    );
+    assert_ne!(raised, BUDGETS);
+    assert!(line_budgets(&raised).is_err_and(|error| error.contains("must remain exactly 2000")));
+    let raised = FILES.replacen(
+        "\"default_directory_files\": 12",
+        "\"default_directory_files\": 13",
+        1,
+    );
+    assert_ne!(raised, FILES);
+    assert!(file_budgets(&raised).is_err_and(|error| error.contains("must remain exactly 12")));
 }

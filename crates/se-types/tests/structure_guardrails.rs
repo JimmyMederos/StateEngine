@@ -2,24 +2,32 @@
 //!
 //! SE Code's structure law rejects god files, stitched source, sideways
 //! directory sprawl and deep upward reach. This suite is the mechanical
-//! carrier of that law for this repository:
+//! carrier of that law for this repository. Every size is measured in SLOC
+//! (non-blank lines), so stripping blank lines never beats a limit:
 //!
-//! * every source file under `crates/` has an 800 physical-line ceiling and
-//!   every test file a 1,000-line one, the implementation rules of AGENTS.md.
-//!   Existing overages sit in one reviewed baseline
-//!   (`module-size-baseline.json`) with an exact line count, an owner and a
-//!   remediation: the checked-in baseline is the record, the test compares
-//!   today's tree against it and fails on any growth, and a reviewed change
-//!   to that file is how a limit moves;
-//! * each crate and each `src/` directory at depth one and two has a line
+//! * every source file under `crates/` has an 800-SLOC ceiling and every test
+//!   file a 1,000-SLOC one, the implementation rules of AGENTS.md. Existing
+//!   overages sit in one reviewed baseline (`module-size-baseline.json`) with
+//!   an exact count, an owner and a remediation: the checked-in baseline is
+//!   the record, the test compares today's tree against it and fails on any
+//!   growth, and a reviewed change to that file is how a limit moves;
+//! * each crate and each `src/` directory at depth one and two has an SLOC
 //!   budget (`module-budgets.json`) set at the establishment size plus the
-//!   larger of 5 percent or 300 lines. Raising a budget is a reviewed change;
-//! * each `src/` directory has a file-count budget (`files-per-dir.json`) so a
-//!   folder cannot grow sideways into hundreds of files;
+//!   larger of 5 percent or 300 lines; a directory without an entry gets a
+//!   pinned 2,000. Raising a budget is a reviewed change;
+//! * each crate `src/` and each `src/` directory has a file-count budget
+//!   (`files-per-dir.json`) so a folder cannot grow sideways into hundreds of
+//!   files;
 //! * `include!` of Rust source is refused except for the shrink-only carrier
 //!   list (`include-ratchet.json`);
 //! * reaching three levels up with `super::super::super` is refused except for
-//!   the shrink-only list (`deep-super-ratchet.json`).
+//!   the shrink-only list (`deep-super-ratchet.json`);
+//! * a `#[path]` under `src/` that leaves its directory is refused except for
+//!   the shrink-only list (`path-attr-ratchet.json`);
+//! * allows of `dead_code` and `clippy::too_many_arguments` under `src/` are
+//!   counted per file in the shrink-only `allow-ratchet.json`;
+//! * every `.rs` file under `src/` must be loaded by the module graph rustc
+//!   walks from the crate's Cargo targets.
 //!
 //! Limits are warning signs, not goals: when one trips, extract a distinct
 //! responsibility. A forced split that scatters one idea is as bad as a grab
@@ -37,8 +45,8 @@ const BASELINE: &str = include_str!("module-size-baseline.json");
 const SOURCE_MAX_LINES: usize = 800;
 const TEST_MAX_LINES: usize = 1_000;
 
-/// Source files carry the 800-line ceiling and files under a crate's
-/// `tests/` directory the 1,000-line one, matching AGENTS.md.
+/// Source files carry the 800-SLOC ceiling and files under a crate's
+/// `tests/` directory the 1,000-SLOC one, matching AGENTS.md.
 fn ceiling_for(file: &str) -> usize {
     if file.split('/').nth(2) == Some("tests") {
         TEST_MAX_LINES
@@ -46,6 +54,13 @@ fn ceiling_for(file: &str) -> usize {
         SOURCE_MAX_LINES
     }
 }
+
+/// Production source: a file under a crate's `src/` directory.
+pub(crate) fn in_src(file: &str) -> bool {
+    let mut parts = file.split('/');
+    parts.next() == Some("crates") && parts.next().is_some() && parts.next() == Some("src")
+}
+
 const MAX_FILES: usize = 8_192;
 const MAX_FILE_BYTES: usize = 1_048_576;
 
@@ -275,34 +290,15 @@ fn rust_source_inventory(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, Strin
     Ok(inventory)
 }
 
-/// Physical lines: LF, CRLF and lone CR all end a line, and a final line
-/// without a newline still counts.
-fn physical_line_count(source: &[u8]) -> usize {
-    let mut lines = 0;
-    let mut cursor = 0;
-    let mut has_unterminated_bytes = false;
-    while cursor < source.len() {
-        match source[cursor] {
-            b'\r' => {
-                lines += 1;
-                cursor += 1;
-                if cursor < source.len() && source[cursor] == b'\n' {
-                    cursor += 1;
-                }
-                has_unterminated_bytes = false;
-            }
-            b'\n' => {
-                lines += 1;
-                cursor += 1;
-                has_unterminated_bytes = false;
-            }
-            _ => {
-                cursor += 1;
-                has_unterminated_bytes = true;
-            }
-        }
-    }
-    lines + usize::from(has_unterminated_bytes)
+/// Source lines of code: lines that hold anything but whitespace. LF, CRLF
+/// and lone CR all end a line, and a final line without a newline still
+/// counts. Blank lines never count, so stripping them cannot beat a ceiling or
+/// a budget, and keeping idiomatic spacing never costs anything.
+fn sloc_count(source: &[u8]) -> usize {
+    String::from_utf8_lossy(source)
+        .split(['\n', '\r'])
+        .filter(|line| !line.trim().is_empty())
+        .count()
 }
 
 fn evaluate(
@@ -312,7 +308,7 @@ fn evaluate(
     let mut failures = Vec::new();
     let mut used = BTreeSet::new();
     for (path, source) in inventory {
-        let lines = physical_line_count(source);
+        let lines = sloc_count(source);
         let max = ceiling_for(path);
         match exceptions.get(path.as_str()) {
             Some(exception) => {
@@ -358,7 +354,7 @@ pub(crate) fn is_ident(byte: u8) -> bool {
     byte == b'_' || byte.is_ascii_alphanumeric()
 }
 
-pub(crate) fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
+fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut cursor = start + 1;
     while cursor < bytes.len() {
         match bytes[cursor] {
@@ -371,7 +367,7 @@ pub(crate) fn quoted_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize>
     None
 }
 
-pub(crate) fn raw_end(bytes: &[u8], start: usize) -> Option<usize> {
+fn raw_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut cursor = start;
     if matches!(bytes.get(cursor), Some(b'b' | b'c')) {
         cursor += 1;
@@ -401,7 +397,7 @@ pub(crate) fn raw_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-pub(crate) fn block_comment_end(bytes: &[u8], start: usize) -> Result<usize, String> {
+fn block_comment_end(bytes: &[u8], start: usize) -> Result<usize, String> {
     let mut depth = 1_usize;
     let mut cursor = start + 2;
     while cursor + 1 < bytes.len() {
@@ -423,10 +419,26 @@ pub(crate) fn block_comment_end(bytes: &[u8], start: usize) -> Result<usize, Str
     Err("unterminated block comment".to_owned())
 }
 
+/// The UTF-8 length of the Rust whitespace character (Unicode
+/// Pattern_White_Space: tab, LF, VT, FF, CR, space, U+0085, U+200E, U+200F,
+/// U+2028, U+2029) at `cursor`, or 0 if there is none.
+fn pattern_white_space_len(bytes: &[u8], cursor: usize) -> usize {
+    match bytes.get(cursor..) {
+        Some([b'\t'..=b'\r' | b' ', ..]) => 1,
+        Some([0xc2, 0x85, ..]) => 2,
+        Some([0xe2, 0x80, 0x8e | 0x8f | 0xa8 | 0xa9, ..]) => 3,
+        _ => 0,
+    }
+}
+
 pub(crate) fn skip_trivia(bytes: &[u8], mut cursor: usize) -> Result<usize, String> {
     loop {
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
+        loop {
+            let width = pattern_white_space_len(bytes, cursor);
+            if width == 0 {
+                break;
+            }
+            cursor += width;
         }
         if bytes.get(cursor..cursor + 2) == Some(b"//") {
             cursor = bytes[cursor..]
@@ -439,6 +451,59 @@ pub(crate) fn skip_trivia(bytes: &[u8], mut cursor: usize) -> Result<usize, Stri
             return Ok(cursor);
         }
     }
+}
+
+/// The end of the comment or literal that starts at `cursor`, if one does.
+/// Line, block and doc comments, string, byte, C and raw literals and char
+/// literals are skipped; a lifetime or label (`'a`) is not a literal and
+/// yields `None`, so the scanner keeps reading the code that follows it.
+pub(crate) fn non_code_end(bytes: &[u8], cursor: usize) -> Result<Option<usize>, String> {
+    if bytes.get(cursor..cursor + 2) == Some(b"//") {
+        return Ok(Some(
+            bytes[cursor..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(bytes.len(), |offset| cursor + offset + 1),
+        ));
+    }
+    if bytes.get(cursor..cursor + 2) == Some(b"/*") {
+        return block_comment_end(bytes, cursor).map(Some);
+    }
+    match bytes.get(cursor..) {
+        Some([b'"', ..]) => return Ok(quoted_end(bytes, cursor, b'"')),
+        Some([b'\'', ..]) => return Ok(char_literal_end(bytes, cursor)),
+        _ => {}
+    }
+    // A literal prefix (`r`, `b`, `c`) only starts a literal at a token
+    // boundary; inside an identifier such as `attr"` it is just a letter.
+    if cursor > 0 && is_ident(bytes[cursor - 1]) {
+        return Ok(None);
+    }
+    if let Some(end) = raw_end(bytes, cursor) {
+        return Ok(Some(end));
+    }
+    Ok(match bytes.get(cursor..) {
+        Some([b'b' | b'c', b'"', ..]) => quoted_end(bytes, cursor + 1, b'"'),
+        Some([b'b', b'\'', ..]) => char_literal_end(bytes, cursor + 1),
+        _ => None,
+    })
+}
+
+/// `'x'` and `'\n'` are char literals; `'a` followed by anything but a closing
+/// quote is a lifetime or label.
+fn char_literal_end(bytes: &[u8], quote: usize) -> Option<usize> {
+    if bytes.get(quote + 1) == Some(&b'\\') {
+        return quoted_end(bytes, quote, b'\'');
+    }
+    let rest = bytes.get(quote + 1..)?;
+    let width = match rest.first()? {
+        0x00..=0x7f => 1,
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        _ => 4,
+    };
+    let close = quote + 1 + width;
+    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
 }
 
 #[test]
@@ -470,13 +535,82 @@ fn baseline_ceilings_cannot_be_weakened() -> Result<(), Box<dyn Error>> {
     assert!(error.contains("must remain exactly 1000"));
     Ok(())
 }
+/// `count` non-blank lines, the unit every ceiling and budget measures.
+pub(crate) fn code_lines(count: usize) -> Vec<u8> {
+    "x\n".repeat(count).into_bytes()
+}
+
 #[test]
-fn physical_lines_count_lf_crlf_and_lone_cr() {
-    assert_eq!(physical_line_count(b"first\nsecond\nthird\n"), 3);
-    assert_eq!(physical_line_count(b"first\r\nsecond\r\nthird\r\n"), 3);
-    assert_eq!(physical_line_count(b"first\rsecond\rthird"), 3);
+fn sloc_counts_lf_crlf_and_lone_cr_but_never_blank_lines() {
+    assert_eq!(sloc_count(b"first\nsecond\nthird\n"), 3);
+    assert_eq!(sloc_count(b"first\r\nsecond\r\nthird\r\n"), 3);
+    assert_eq!(sloc_count(b"first\rsecond\rthird"), 3);
+    assert_eq!(sloc_count(b"first\n\n  \n\t\r\n\rsecond"), 2);
+    assert_eq!(sloc_count(b"\n\n\n"), 0);
     let escaped = "line\r".repeat(TEST_MAX_LINES + 1);
-    assert_eq!(physical_line_count(escaped.as_bytes()), TEST_MAX_LINES + 1);
+    assert_eq!(sloc_count(escaped.as_bytes()), TEST_MAX_LINES + 1);
+}
+
+#[test]
+fn blank_lines_never_count_toward_a_ceiling_and_code_lines_do() -> Result<(), Box<dyn Error>> {
+    let path = "crates/example/src/spaced.rs".to_owned();
+    let mut spaced = Vec::new();
+    for _ in 0..SOURCE_MAX_LINES {
+        spaced.extend_from_slice(b"x\n\n    \n");
+    }
+    let at_ceiling = BTreeMap::from([(path.clone(), spaced.clone())]);
+    assert!(evaluate(&at_ceiling, &BTreeMap::new()).is_ok());
+
+    spaced.extend_from_slice(b"x\n");
+    let over = BTreeMap::from([(path, spaced)]);
+    let failures = match evaluate(&over, &BTreeMap::new()) {
+        Ok(()) => return Err("an 801-SLOC module with blank padding was admitted".into()),
+        Err(failures) => failures,
+    };
+    assert!(failures[0].contains("is 801 lines"));
+
+    let test_path = "crates/example/tests/spaced.rs".to_owned();
+    let mut padded = code_lines(TEST_MAX_LINES);
+    padded.extend(std::iter::repeat_n(b'\n', TEST_MAX_LINES));
+    assert!(
+        evaluate(
+            &BTreeMap::from([(test_path.clone(), padded.clone())]),
+            &BTreeMap::new()
+        )
+        .is_ok()
+    );
+    padded.extend_from_slice(b"x\n");
+    assert!(evaluate(&BTreeMap::from([(test_path, padded)]), &BTreeMap::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn trivia_is_every_rust_whitespace_character() -> Result<(), Box<dyn Error>> {
+    let spaced = "\t\n\u{b}\u{c}\r \u{85}\u{200e}\u{200f}\u{2028}\u{2029}/* c */ // d\n!";
+    assert_eq!(skip_trivia(spaced.as_bytes(), 0)?, spaced.len() - 1);
+    let not_space = "\u{a0}!";
+    assert_eq!(skip_trivia(not_space.as_bytes(), 0)?, 0);
+    Ok(())
+}
+
+#[test]
+fn the_code_scanner_skips_literals_but_reads_past_lifetimes() -> Result<(), Box<dyn Error>> {
+    let source = br##"fn f<'a>(x: &'a str) -> char { 'x' } '\'' b'q' "s" r#"t"# // c
+"##;
+    let mut code = Vec::new();
+    let mut cursor = 0;
+    while cursor < source.len() {
+        match non_code_end(source, cursor)? {
+            Some(end) => cursor = end,
+            None => {
+                code.push(source[cursor]);
+                cursor += 1;
+            }
+        }
+    }
+    let code = String::from_utf8(code)?;
+    assert_eq!(code, "fn f<'a>(x: &'a str) -> char {  }     ");
+    Ok(())
 }
 
 #[test]
@@ -484,7 +618,7 @@ fn a_new_over_limit_module_is_refused() -> Result<(), Box<dyn Error>> {
     let exceptions = parse_baseline(BASELINE)?;
     let inventory = BTreeMap::from([(
         "crates/example/src/god.rs".to_owned(),
-        vec![b'\n'; SOURCE_MAX_LINES + 1],
+        code_lines(SOURCE_MAX_LINES + 1),
     )]);
     let failures = match evaluate(&inventory, &BTreeMap::new()) {
         Ok(()) => return Err("the over-limit control was not refused".into()),
@@ -508,24 +642,24 @@ fn existing_debt_cannot_grow_and_stale_exceptions_refuse() -> Result<(), Box<dyn
         },
     )]);
 
-    let at_cap = BTreeMap::from([(path.clone(), vec![b'\n'; 1_500])]);
+    let at_cap = BTreeMap::from([(path.clone(), code_lines(1_500))]);
     assert!(evaluate(&at_cap, &exceptions).is_ok());
 
-    let grown = BTreeMap::from([(path.clone(), vec![b'\n'; 1_501])]);
+    let grown = BTreeMap::from([(path.clone(), code_lines(1_501))]);
     let growth = match evaluate(&grown, &exceptions) {
         Ok(()) => return Err("growth above a ratcheted ceiling was not refused".into()),
         Err(failures) => failures,
     };
     assert!(growth[0].contains("above its ratcheted ceiling"));
 
-    let reduced = BTreeMap::from([(path.clone(), vec![b'\n'; 1_400])]);
+    let reduced = BTreeMap::from([(path.clone(), code_lines(1_400))]);
     let reduction = match evaluate(&reduced, &exceptions) {
         Ok(()) => return Err("a reduction retained obsolete regrowth headroom".into()),
         Err(failures) => failures,
     };
     assert!(reduction[0].contains("lower the exact ceiling in the same change"));
 
-    let split = BTreeMap::from([(path, vec![b'\n'; ceiling])]);
+    let split = BTreeMap::from([(path, code_lines(ceiling))]);
     let stale = match evaluate(&split, &exceptions) {
         Ok(()) => return Err("a split module retained a stale exception".into()),
         Err(failures) => failures,
@@ -546,9 +680,9 @@ fn the_ceiling_depends_on_the_file_role() -> Result<(), Box<dyn Error>> {
         ceiling_for("crates/example/examples/demo.rs"),
         SOURCE_MAX_LINES
     );
-    let src = BTreeMap::from([("crates/example/src/big.rs".to_owned(), vec![b'\n'; 900])]);
+    let src = BTreeMap::from([("crates/example/src/big.rs".to_owned(), code_lines(900))]);
     assert!(evaluate(&src, &BTreeMap::new()).is_err());
-    let test = BTreeMap::from([("crates/example/tests/big.rs".to_owned(), vec![b'\n'; 900])]);
+    let test = BTreeMap::from([("crates/example/tests/big.rs".to_owned(), code_lines(900))]);
     assert!(evaluate(&test, &BTreeMap::new()).is_ok());
     Ok(())
 }
@@ -561,3 +695,18 @@ mod includes;
 
 #[path = "structure_guardrails/deep_super.rs"]
 mod deep_super;
+
+#[path = "structure_guardrails/attributes.rs"]
+mod attributes;
+
+#[path = "structure_guardrails/path_attributes.rs"]
+mod path_attributes;
+
+#[path = "structure_guardrails/lint_allows.rs"]
+mod lint_allows;
+
+#[path = "structure_guardrails/module_graph.rs"]
+mod module_graph;
+
+#[path = "structure_guardrails/orphans.rs"]
+mod orphans;

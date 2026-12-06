@@ -12,9 +12,9 @@ struct Site {
     target: String,
 }
 
-struct Listed {
+pub(crate) struct Listed {
     lines: usize,
-    fragments: BTreeSet<String>,
+    pub(crate) fragments: BTreeSet<String>,
 }
 
 fn listed(source: &str) -> Result<BTreeMap<String, Listed>, String> {
@@ -96,31 +96,7 @@ fn detect_sites(carrier: &str, bytes: &[u8]) -> Result<Vec<Site>, String> {
     let mut sites = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        if bytes.get(cursor..cursor + 2) == Some(b"//") {
-            cursor = bytes[cursor..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(bytes.len(), |offset| cursor + offset + 1);
-            continue;
-        }
-        if bytes.get(cursor..cursor + 2) == Some(b"/*") {
-            cursor = block_comment_end(bytes, cursor)?;
-            continue;
-        }
-        if let Some(end) = raw_end(bytes, cursor) {
-            cursor = end;
-            continue;
-        }
-        let quoted = if bytes[cursor] == b'"' {
-            quoted_end(bytes, cursor, b'"')
-        } else if matches!(bytes.get(cursor..cursor + 2), Some(b"b\"") | Some(b"c\"")) {
-            quoted_end(bytes, cursor + 1, b'"')
-        } else if bytes[cursor] == b'\'' {
-            quoted_end(bytes, cursor, b'\'')
-        } else {
-            None
-        };
-        if let Some(end) = quoted {
+        if let Some(end) = non_code_end(bytes, cursor)? {
             cursor = end;
             continue;
         }
@@ -164,7 +140,9 @@ fn detect_sites(carrier: &str, bytes: &[u8]) -> Result<Vec<Site>, String> {
 }
 
 /// Every carrier's fragments and its size counted with them.
-fn stitched(files: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Listed>, String> {
+pub(crate) fn stitched(
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Listed>, String> {
     let mut out: BTreeMap<String, Listed> = BTreeMap::new();
     for (path, bytes) in files {
         for site in detect_sites(path, bytes)? {
@@ -172,10 +150,10 @@ fn stitched(files: &BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<String, Listed
                 .get(&site.target)
                 .ok_or_else(|| format!("{path} includes missing {}", site.target))?;
             let entry = out.entry(path.clone()).or_insert_with(|| Listed {
-                lines: physical_line_count(bytes),
+                lines: sloc_count(bytes),
                 fragments: BTreeSet::new(),
             });
-            entry.lines += physical_line_count(fragment);
+            entry.lines += sloc_count(fragment);
             entry.fragments.insert(site.target);
         }
     }
@@ -264,4 +242,10 @@ fn main() {
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].target, "crates/example/src/part.rs");
     Ok(())
+}
+
+#[test]
+fn rust_whitespace_cannot_hide_an_include() {
+    let source = "fn main() {\n    include\u{200e}!(\"part.rs\");\n}\n";
+    assert!(detect_sites("crates/example/src/lib.rs", source.as_bytes()).is_err());
 }
