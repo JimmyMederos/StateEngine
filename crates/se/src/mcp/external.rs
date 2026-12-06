@@ -545,6 +545,11 @@ impl McpBackend for ExternalBackend {
     }
 
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
+        // The Chief of Staff's coordination home never has Atlas, before
+        // approval and in its `initialize` instructions alike.
+        if self.spec.chief {
+            return Some(Ok(false));
+        }
         Some(super::backend::configured_atlas(Some(
             self.spec.state_home.clone(),
         )))

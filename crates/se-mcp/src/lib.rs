@@ -9,6 +9,7 @@ use std::{future::Future, sync::Arc};
 mod arguments;
 mod atlas;
 pub mod client;
+mod mark_budget;
 pub mod presentation;
 pub mod prompt;
 mod resume;
@@ -114,12 +115,18 @@ pub trait McpBackend {
         None
     }
     /// Whether Atlas guidance should be included in the MCP `initialize`
-    /// `instructions` field. Must stay strictly host-less (local configuration
-    /// or in-process state only; never start or attach a host).
-    fn initialize_atlas(&mut self) -> bool {
-        self.configured_atlas()
+    /// `instructions` field for the presented capability's seat; never for
+    /// the coordination home. Must stay strictly host-less (local
+    /// configuration or in-process state only; never start or attach a host).
+    fn initialize_atlas(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> impl Future<Output = bool> + Send {
+        let atlas = self
+            .configured_atlas()
             .and_then(std::result::Result::ok)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        async move { atlas }
     }
     /// Optional bound seat identity prepended to MCP `initialize` `instructions`.
     /// Must stay strictly host-less (in-process state only; never start or
@@ -183,9 +190,10 @@ pub async fn dispatch(
     // explicit first-use pair; every tool still checks its current capability.
     match method {
         "initialize" => {
+            let presented = capability.clone();
             return McpReply::Json(match backend.witness_initialization(capability).await {
                 Ok(()) => {
-                    let atlas = backend.initialize_atlas();
+                    let atlas = backend.initialize_atlas(presented).await;
                     let identity = backend.initialize_seat_identity();
                     success(id, initialize(&params, atlas, identity.as_ref()))
                 }
@@ -375,33 +383,9 @@ async fn call(
                     *budget = (*budget).min(available.min(65536) as u32);
                 }
             }
-            if let se_core::ops::AnyOp::MessageRead(input) = &mut operation {
-                // A JSON value contributes one structured copy and at most two
-                // encoded copies inside the text string. Reserve fixed space
-                // for marker/transport diagnostics before any recipient mark.
-                let id_bytes = serde_json::to_vec(&id)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or(usize::MAX);
-                let available = backend
-                    .response_limit()
-                    .saturating_sub(id_bytes)
-                    .saturating_sub(8192)
-                    / 3;
-                if available < 512 {
-                    return rpc_error(
-                        id,
-                        -32603,
-                        &SeError::too_large(
-                            "MCP reply metadata before message read",
-                            backend.response_limit(),
-                            id_bytes.saturating_add(8192),
-                        )
-                        .to_string(),
-                    );
-                }
-                input.budget = input
-                    .budget
-                    .min(u32::try_from(available).unwrap_or(u32::MAX));
+            // Every marking read fits its reply before the host marks it.
+            if let Err(error) = mark_budget::clamp(&mut operation, &id, backend.response_limit()) {
+                return rpc_error(id, -32603, &error.to_string());
             }
             backend.call(capability, operation).await
         }

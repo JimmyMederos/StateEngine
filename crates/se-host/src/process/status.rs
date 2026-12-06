@@ -106,8 +106,11 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         deadline.remaining()?;
         self.task_status(output, &admission.scope, &admission.actor)?;
+        // A removed project and the coordination home keep the Atlas state
+        // their status already settled; neither has a repository index.
         if let AnyOutput::ProjectStatus(status) = output
             && status.value.removal.is_none()
+            && status.value.scope != se_core::ops::status::COORDINATION_HOME_SCOPE
         {
             status.value.atlas = if !self.options.configuration.atlas.enabled {
                 let mut view = se_core::ops::status::atlas_view(Ok(Read::Absent {

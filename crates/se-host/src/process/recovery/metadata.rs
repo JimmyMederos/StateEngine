@@ -9,23 +9,15 @@ fn project_recovery_info<S: Snapshot>(
         "recovery project",
         "Keep the registered project metadata.",
     )?;
-    let original = project.original.as_deref().unwrap_or(&project.current);
-    let owner = match &original.body {
-        EventBody::ProjectRegistered { owner, .. } => owner.clone(),
-        _ => {
-            return Err(error(
-                "recovery project",
-                "original registration unavailable",
-            ));
+    // A moved project and the Chief of Staff's coordination home recover like
+    // any registered project; only a removed or contradictory row refuses.
+    match se_core::project_row::read(&project).map_err(|why| error("recovery project", why))? {
+        se_core::project_row::ProjectRow::Repository { owner, name, .. }
+        | se_core::project_row::ProjectRow::CoordinationHome { owner, name } => Ok((owner, name)),
+        se_core::project_row::ProjectRow::Removed { .. } => {
+            Err(error("recovery project", "project is no longer active"))
         }
-    };
-    let project_name = match &project.current.body {
-        EventBody::ProjectRegistered { name, .. } | EventBody::ProjectUpdated { name, .. } => {
-            name.clone()
-        }
-        _ => return Err(error("recovery project", "project is no longer active")),
-    };
-    Ok((owner, project_name))
+    }
 }
 
 enum SessionLifecycleState {

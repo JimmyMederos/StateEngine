@@ -42,6 +42,28 @@ pub fn pending_mail(output: &mut StatusOutput) {
     }
 }
 
+/// The status scope of the Chief of Staff's coordination home.
+pub const COORDINATION_HOME_SCOPE: &str = "coordination-home";
+
+/// The coordination home is a registered row but never a repository, so its
+/// status names that fact instead of refusing: Atlas is unavailable (MCP
+/// discovery lists the Chief's toolset without Atlas tools) and the next step
+/// reads the attached projects.
+pub fn coordination_home(output: &mut StatusOutput) {
+    output.scope = COORDINATION_HOME_SCOPE.into();
+    output.project = Read::Absent {
+        checked: "the coordination home is not a repository project".into(),
+    };
+    output.capture.state = "off".into();
+    output.atlas.state = "unavailable".into();
+    output.atlas.reason = Some("the coordination home has no repository to index".into());
+    output.next = NextStep {
+        text: "Read every attached project's captain, assignments and alerts (stateengine_chief_status).".into(),
+        command: "se chief status".into(),
+        argv: vec!["se".into(), "chief".into(), "status".into()],
+    };
+}
+
 pub fn missing(home: String, generated_at: String, checked: String) -> StatusOutput {
     StatusOutput {
         repository_request: None,

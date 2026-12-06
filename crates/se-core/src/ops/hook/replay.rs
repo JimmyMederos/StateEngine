@@ -28,9 +28,11 @@ pub(crate) fn admission<R: Snapshot>(
         "final capture owner",
         "Restore the original project registration.",
     )?;
-    if !matches!(&registered.original.as_deref().unwrap_or(&registered.current).body,
-        EventBody::ProjectRegistered { owner: expected, .. } if owner == expected)
-    {
+    // The coordination home and a moved or removed project keep their
+    // registered Owner, so the Chief of Staff's final replay is admitted too.
+    let row = crate::project_row::read(&registered)
+        .map_err(|why| scope::unreadable("final capture owner", why))?;
+    if row.owner() != owner {
         return Err(SeError::invalid(
             "final capture owner",
             "the registered project owner",

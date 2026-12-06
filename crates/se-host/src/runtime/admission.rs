@@ -34,7 +34,7 @@ mod selection;
 /// Whether a still-prepared credential may be used: only for read-only tool
 /// discovery during its launch, never for an operation.
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Pending {
+pub(super) enum Pending {
     Discover,
     Refuse,
     ValidateOnly,
@@ -546,7 +546,7 @@ impl AdmissionContext {
     ) -> Result<Admission> {
         self.credential_in(phase, secret, purpose, Pending::Refuse)
     }
-    fn credential_in(
+    pub(super) fn credential_in(
         &self,
         phase: &se_store::ReadPhase,
         secret: &se_types::Secret,

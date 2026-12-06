@@ -1,6 +1,7 @@
 //! Pure status rows are collected on the admission/planning snapshot.
+use se_core::project_row::ProjectRow;
 use se_core::{commit::Cx, ops::*, scope, store_error::store_error};
-use se_store::{Actor, EventBody, MailDirection, MessageQuery, Snapshot};
+use se_store::{Actor, MailDirection, MessageQuery, Snapshot};
 use se_types::{Read, Result};
 
 pub(crate) fn prepare<S: Snapshot>(
@@ -45,24 +46,22 @@ fn project<S: Snapshot>(output: &mut StatusOutput, cx: &mut Cx<'_, S>) -> Result
         output.atlas.state = "absent".into();
         return Ok(());
     }
-    let (name, roots) = match &record.current.body {
-        EventBody::ProjectRegistered { name, roots, .. }
-        | EventBody::ProjectUpdated { name, roots, .. } => (name, roots.as_slice()),
-        EventBody::ProjectMoved { name, to, .. } => (name, std::slice::from_ref(to)),
-        // The rootless coordination home has no repository status of its own.
-        EventBody::CoordinationHomeCreated { .. } => {
-            return Err(se_types::SeError::invalid(
-                "project status",
-                "a repository project; the coordination home has none. Read the attached projects with se chief status (stateengine_chief_status)",
-            ));
-        }
-        _ => {
-            return Err(error(
-                "selected project",
-                "active project metadata is unavailable",
-            ));
-        }
-    };
+    let (name, roots) =
+        match se_core::project_row::read(&record).map_err(|why| error("selected project", why))? {
+            ProjectRow::Repository { name, roots, .. } => (name, roots),
+            // The rootless coordination home has no repository status of its own;
+            // MCP discovery reads this to list the Chief's tools without Atlas.
+            ProjectRow::CoordinationHome { .. } => {
+                se_core::ops::status::coordination_home(output);
+                return Ok(());
+            }
+            ProjectRow::Removed { .. } => {
+                return Err(error(
+                    "selected project",
+                    "removed project metadata without its removal record",
+                ));
+            }
+        };
     output.project = Read::Present {
         value: ProjectView {
             id: project.clone(),
@@ -97,7 +96,7 @@ fn project<S: Snapshot>(output: &mut StatusOutput, cx: &mut Cx<'_, S>) -> Result
             direction: MailDirection::OldestFirst,
         })
         .map_err(|e| store_error(&e))?;
-    apply_actor_view(output, project, name, unread, cx)?;
+    apply_actor_view(output, project, &name, unread, cx)?;
     output.agents = Some(
         se_core::ops::listing::agents(
             AgentList {

@@ -96,7 +96,10 @@ impl ReadPhase {
         let mut namespace = vec![1];
         namespace.extend_from_slice(&p);
         let a = crate::identity::key(&self.db, "agent", target.agent.as_str(), &namespace, false)?;
-        let project_name: Option<String>=self.db.query_row("SELECT COALESCE(json_extract(v.facts,'$.name'),json_extract(f.facts,'$.name')) FROM projects p JOIN aux_data v ON v.event_seq=p.last_seq JOIN aux_data f ON f.event_seq=p.first_seq WHERE p.project_id=? AND p.state='active'",[&p],|r|r.get(0)).optional().map_err(sql)?;
+        // A wildcard grant allows any target, so the coordination home and its
+        // Chief of Staff are refused here, on every remote and local view.
+        let home = crate::chief::not_home_at(&self.db, "p.project_id")?;
+        let project_name: Option<String>=self.db.query_row(&format!("SELECT COALESCE(json_extract(v.facts,'$.name'),json_extract(f.facts,'$.name')) FROM projects p JOIN aux_data v ON v.event_seq=p.last_seq JOIN aux_data f ON f.event_seq=p.first_seq WHERE p.project_id=? AND p.state='active'{home}"),[&p],|r|r.get(0)).optional().map_err(sql)?;
         let project_name = project_name.ok_or_else(denied)?;
         let row=self.db.query_row("SELECT revision,last_seq,first_seq FROM principals WHERE project_id=? AND principal_id=? AND principal_kind='agent'",rusqlite::params![p,a],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(sql)?;
         let Read::Present { value: principal } = head(&self.db, &self.info, row)? else {

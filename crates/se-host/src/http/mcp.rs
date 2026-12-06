@@ -14,6 +14,23 @@ pub(crate) struct HttpBackend<'a> {
     pub malformed_proof: bool,
 }
 impl HttpBackend<'_> {
+    /// This host's Atlas, unless the bearer belongs to the coordination home,
+    /// which never has a repository index.
+    async fn scoped_atlas(&self, capability: Arc<Secret>) -> Result<bool> {
+        if !self.router.execution.atlas.is_available() {
+            return Ok(false);
+        }
+        let context = self.router.context.clone();
+        let home = self
+            .router
+            .execution
+            .blocking
+            .run_owned(self.deadline, move || {
+                context.mcp_coordination_home(&capability)
+            })
+            .await?;
+        Ok(!home)
+    }
     async fn active_principal(
         &mut self,
         capability: Arc<Secret>,
@@ -104,11 +121,16 @@ impl McpBackend for HttpBackend<'_> {
             .map(|output| output.value)
     }
     async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
-        self.check_session(capability).await?;
-        Ok(self.router.execution.atlas.is_available())
+        self.check_session(Arc::clone(&capability)).await?;
+        self.scoped_atlas(capability).await
     }
-    fn initialize_atlas(&mut self) -> bool {
-        self.router.execution.atlas.is_available()
+    async fn initialize_atlas(&mut self, capability: Option<Arc<Secret>>) -> bool {
+        match capability {
+            // Guidance only: an unreadable scope omits Atlas rather than
+            // advertising tools the seat may not have.
+            Some(capability) => self.scoped_atlas(capability).await.unwrap_or(false),
+            None => self.router.execution.atlas.is_available(),
+        }
     }
     async fn bound_principal(
         &mut self,

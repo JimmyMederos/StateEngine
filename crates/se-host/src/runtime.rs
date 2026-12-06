@@ -20,6 +20,8 @@ pub(crate) use se_harness::pool;
 #[cfg(feature = "listener")]
 mod call;
 #[cfg(feature = "listener")]
+mod mcp_scope;
+#[cfg(feature = "listener")]
 pub use call::*;
 #[cfg(feature = "listener")]
 pub(crate) mod start;

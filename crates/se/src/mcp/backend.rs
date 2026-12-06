@@ -385,6 +385,22 @@ impl se_host::McpBackend for Backend {
     fn configured_atlas(&mut self) -> Option<Result<bool>> {
         Some(configured_atlas(self.home.clone()))
     }
+    /// Atlas guidance needs the configured setting and, for a launched seat,
+    /// a pin bound to a repository project: the coordination home never has
+    /// Atlas. Read locally, never connecting to, renewing or starting a host;
+    /// an unreadable scope omits the guidance.
+    async fn initialize_atlas(&mut self, _capability: Option<Arc<Secret>>) -> bool {
+        let configured = configured_atlas(self.home.clone()).unwrap_or(false);
+        if std::env::var_os("SE_SESSION").is_none() {
+            return configured;
+        }
+        let in_home = crate::bootstrap::state_home(self.home.clone()).and_then(|home| {
+            let secret = crate::bootstrap::session_input(&home)?
+                .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
+            crate::route::admit::seat_in_coordination_home(&home, &secret)
+        });
+        configured && matches!(in_home, Ok(false))
+    }
     async fn check_session(&mut self, capability: Arc<Secret>) -> Result<()> {
         Backend::check_session(self, &capability)
     }
@@ -422,11 +438,16 @@ pub(super) fn atlas_after_status(
     status: Result<serde_json::Value>,
     home: Option<std::path::PathBuf>,
 ) -> Result<bool> {
-    let status = match status {
-        Ok(status) => status,
-        Err(error) if is_session_not_active(&error) => return configured_atlas(home),
-        Err(error) => return Err(error),
-    };
+    match status {
+        Ok(status) => atlas_in_status(&status),
+        Err(error) if is_session_not_active(&error) => configured_atlas(home),
+        Err(error) => Err(error),
+    }
+}
+
+/// The Atlas controller availability an authenticated status reports; the
+/// coordination home's status reports it unavailable.
+fn atlas_in_status(status: &serde_json::Value) -> Result<bool> {
     match status
         .pointer("/atlas/state")
         .and_then(serde_json::Value::as_str)

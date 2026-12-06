@@ -82,6 +82,74 @@ pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
     super::execute::finish_read(result, read.close().map_err(|e| store_error(&e)))
 }
 
+/// Whether a launched seat's pin is bound to the Chief of Staff's coordination
+/// home, read locally for MCP `initialize`. It never connects to, renews or
+/// starts a host and grants no authority; a prepared pin counts, since
+/// discovery precedes activation.
+pub fn seat_in_coordination_home(
+    home: &std::path::Path,
+    secret: &se_types::Secret,
+) -> Result<bool> {
+    use se_store::Snapshot;
+    let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;
+    let super::setup::Setup::Present((_files, (_reader, phase))) =
+        super::setup::inspect_phase(home, at)?
+    else {
+        return Err(scope::unreadable(
+            "seat scope",
+            "this data home has no store",
+        ));
+    };
+    let record = scope::require_present(
+        phase
+            .credential(Sha256::digest(secret.expose()).into())
+            .map_err(|e| store_error(&e))?,
+        "seat scope credential",
+        "Launch the agent again; its session pin is not recorded.",
+    )?;
+    if !matches!(
+        record.state,
+        CredentialState::Prepared | CredentialState::Active
+    ) || record.purpose != "session"
+        || record.expires_at_us <= super::execute::now_us()?
+    {
+        return Err(SeError::invalid(
+            "seat scope credential",
+            "a current prepared or active session-purpose credential",
+        ));
+    }
+    let owner = scope::require_present(
+        phase.runtime_owner().map_err(|e| store_error(&e))?,
+        "seat scope generation",
+        "Restore the protected runtime owner.",
+    )?;
+    let admission = Admission {
+        actor: Actor::Agent(record.agent),
+        scope: Scope::Project(record.project.clone()),
+        session: Some(record.session),
+        generation: owner.generation.get(),
+    };
+    let mut read = phase
+        .into_snapshot(se_core::admission::read_scope(&admission))
+        .map_err(|e| store_error(&e))?;
+    let bound = read
+        .project(record.project)
+        .map_err(|e| store_error(&e))
+        .and_then(|row| {
+            scope::require_present(row, "seat scope project", "Launch the agent again.")
+        })
+        .and_then(|row| {
+            se_core::project_row::read(&row).map_err(|why| scope::unreadable("seat scope", why))
+        })
+        .map(|row| {
+            matches!(
+                row,
+                se_core::project_row::ProjectRow::CoordinationHome { .. }
+            )
+        });
+    super::execute::finish_read(bound, read.close().map_err(|e| store_error(&e)))
+}
+
 pub struct Caller {
     pub admission: Admission,
     pub terminal: HumanTerminal,

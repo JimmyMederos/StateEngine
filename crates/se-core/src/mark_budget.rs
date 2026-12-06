@@ -1,0 +1,97 @@
+//! The reply budget of an operation that marks a message read on return.
+//! Every operation is named, so a new one must decide whether its reply is
+//! budgeted before the host marks anything.
+use crate::ops::AnyOp;
+
+impl AnyOp {
+    /// The output budget of an operation that durably marks a message read
+    /// and then returns its body; `None` for every other operation.
+    pub fn marking_read_budget(&mut self) -> Option<&mut u32> {
+        match self {
+            Self::MessageRead(input) => Some(&mut input.budget),
+            Self::ChiefRead(input) => Some(&mut input.budget),
+            #[cfg(feature = "import")]
+            Self::ImportNode(_) => None,
+            Self::AtlasAugment(_)
+            | Self::AtlasFind(_)
+            | Self::AtlasInspect(_)
+            | Self::AtlasRefs(_)
+            | Self::AtlasImpact(_)
+            | Self::AtlasChanges(_)
+            | Self::AtlasOutline(_)
+            | Self::ClientWatch(_)
+            | Self::RemotePrepareSend(_)
+            | Self::RemoteList(_)
+            | Self::RemoteWatch(_)
+            | Self::RemoteLaunch(_)
+            | Self::RemoteStop(_)
+            | Self::RemoteDelegate(_)
+            | Self::RemoteSend(_)
+            | Self::MetaVersion(_)
+            | Self::MetaHelp(_)
+            | Self::MetaGuide(_)
+            | Self::MetaSchema(_)
+            | Self::IdentityWhoami(_)
+            | Self::ProjectInit(_)
+            | Self::CaptainSet(_)
+            | Self::CaptainClear(_)
+            | Self::AssignmentWrite(_)
+            | Self::AssignmentList(_)
+            | Self::ChiefInit(_)
+            | Self::ChiefShow(_)
+            | Self::ChiefAttach(_)
+            | Self::ChiefRevoke(_)
+            | Self::ChiefStatus(_)
+            | Self::ChiefLaunch(_)
+            | Self::ChiefResume(_)
+            | Self::ChiefStop(_)
+            | Self::ChiefSend(_)
+            | Self::ChiefAssign(_)
+            | Self::ChiefWake(_)
+            | Self::ChiefInbox(_)
+            | Self::ChiefDismiss(_)
+            | Self::ChiefEscalate(_)
+            | Self::CaptainShow(_)
+            | Self::ProjectMove(_)
+            | Self::WorktreeRemove(_)
+            | Self::DiagnosticBundle(_)
+            | Self::DoctorInspect(_)
+            | Self::DoctorRepair(_)
+            | Self::ProjectStatus(_)
+            | Self::EventRead(_)
+            | Self::HistoryList(_)
+            | Self::HistorySearch(_)
+            | Self::MessageSend(_)
+            | Self::MessageAck(_)
+            | Self::MessageDismiss(_)
+            | Self::MessageList(_)
+            | Self::MessageInbox(_)
+            | Self::WorkingStateGet(_)
+            | Self::SessionPublishTurn(_)
+            | Self::WorkingStateSet(_)
+            | Self::HookClaude(_)
+            | Self::RuntimeUp(_)
+            | Self::RuntimeDown(_)
+            | Self::Uninstall(_)
+            | Self::AgentCreate(_)
+            | Self::AgentRename(_)
+            | Self::Resume(_)
+            | Self::HandoffExport(_)
+            | Self::SessionContext(_)
+            | Self::AgentList(_)
+            | Self::AgentLaunch(_)
+            | Self::AgentStop(_)
+            | Self::AgentWake(_)
+            | Self::DelegateStart(_)
+            | Self::DelegateCancel(_)
+            | Self::StoreRestore(_)
+            | Self::StoreForget(_)
+            | Self::ProjectRemove(_)
+            | Self::AgentShow(_)
+            | Self::ConfigGet(_)
+            | Self::ConfigSet(_)
+            | Self::HarnessAdd(_)
+            | Self::ConfigList(_) => None,
+        }
+    }
+}

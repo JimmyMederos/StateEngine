@@ -104,9 +104,10 @@ impl AdmissionContext {
     }
 
     /// Authenticate a local external harness or bridge opening a pending external claim.
-    /// Verifies same OS account, current host generation, registered project, and
-    /// external-eligible agent, and records the peer's observed executable path and
-    /// `peer_image_sha256` for Owner review and lease pinning on approval.
+    /// Verifies same OS account, a peer outside every managed agent tree, current host
+    /// generation, registered project, and external-eligible agent, and records the
+    /// peer's observed executable path and `peer_image_sha256` for Owner review and
+    /// lease pinning on approval.
     pub(crate) fn external_claim_handshake(
         &self,
         peer: &PeerProof,
@@ -129,6 +130,16 @@ impl AdmissionContext {
                 "the installed StateEngine executable (mapped-image pinning for non-`se` external harnesses is supported on Linux and Windows; macOS does not yet prove a mapped image backing)",
             ));
         }
+        // Only the Owner outside every managed agent tree may open a claim. This
+        // runs before any cwd, project or seat lookup and before a pending slot
+        // is taken, so a managed agent learns nothing and holds no slot.
+        let mut owner_phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let outside = self
+            .check_generation(&owner_phase)
+            .and_then(|()| self.owner_peer(&mut owner_phase, peer, OwnerInventoryMode::Write))
+            .map(drop)
+            .map_err(claim_refusal);
+        crate::runtime::executor::close_read(outside, owner_phase.close())?;
         let project = match &claim.project {
             Some(project) => project.clone(),
             None => {
@@ -763,4 +774,16 @@ fn check_bound_project(admission: &Admission, requested: Option<&ProjectId>) -> 
         ));
     }
     Ok(())
+}
+
+/// Name the claim, not the generic IPC owner, when a managed agent tries one.
+fn claim_refusal(error: SeError) -> SeError {
+    match error.body.detail() {
+        se_types::Detail::OwnerRequired(_) => SeError::new(se_types::Detail::OwnerRequired(
+            se_types::details::OwnerRequired {
+                op: "external seat claim".into(),
+            },
+        )),
+        _ => error,
+    }
 }

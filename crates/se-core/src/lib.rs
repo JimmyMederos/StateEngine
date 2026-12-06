@@ -10,6 +10,7 @@ pub mod dispatch;
 pub mod external_seat;
 pub mod orientation;
 pub mod ports;
+pub mod project_row;
 pub mod scope;
 pub mod store_error;
 
@@ -21,3 +22,4 @@ pub mod ops;
 
 pub mod machine_identity;
 pub mod mail_notice;
+mod mark_budget;

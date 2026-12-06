@@ -234,15 +234,21 @@ pub fn decode_operation(
     }
     Ok(op)
 }
+/// Every operation whose `message_id` also accepts the advertised `msg_id`.
+const MSG_ID_ALIAS_OPS: [&str; 5] = [
+    "message.read",
+    "message.ack",
+    "message.dismiss",
+    "chief.read",
+    "chief.dismiss",
+];
 fn decode_registered(
     meta: &crate::registry::OpMeta,
     mut arguments: serde_json::Value,
 ) -> Result<AnyOp> {
     // Accept the existing mail spelling before the generated closed-schema check.
-    if matches!(
-        meta.name,
-        "message.read" | "message.ack" | "message.dismiss"
-    ) && let Some(object) = arguments.as_object_mut()
+    if MSG_ID_ALIAS_OPS.contains(&meta.name)
+        && let Some(object) = arguments.as_object_mut()
         && let Some(id) = object.remove("msg_id")
     {
         if object.contains_key("message_id") {
