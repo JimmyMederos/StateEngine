@@ -1,5 +1,5 @@
 {
- "comment": "File counts per src/ directory at depth one and two (same aggregation as the line budgets). Budget = files at ratchet establishment plus the larger of 5 percent or 3 files, so a folder may only grow slowly or be split. A new directory falls back to the default; stale entries are refused.",
+ "comment": "File counts per crate src/ directory and per src/ directory at depth one and two. A crate's src/ itself counts only the files directly in it; a depth one or two directory counts its nested files too (same aggregation as the line budgets). Budget = files at ratchet establishment plus the larger of 5 percent or 3 files, so a folder may only grow slowly or be split. A directory without an entry falls back to default_directory_files, which the test pins at 12; stale entries are refused.",
  "default_directory_files": 12,
  "directories": {
   "crates/se-host/src/runtime": 92,
@@ -121,6 +121,19 @@
   "crates/se-store-sql/src/error": 4,
   "crates/se-store/src/writer": 4,
   "crates/se-types/src/error": 4,
-  "crates/se-types/src/surface": 4
+  "crates/se-types/src/surface": 4,
+  "crates/se-store/src": 38,
+  "crates/se-render/src": 29,
+  "crates/se-native-proc/src": 26,
+  "crates/se/src": 22,
+  "crates/se-secode-service/src": 22,
+  "crates/se-host/src": 20,
+  "crates/se-store-contract/src": 19,
+  "crates/se-core/src": 19,
+  "crates/se-history-import/src": 18,
+  "crates/se-types/src": 18,
+  "crates/se-atlas-service/src": 17,
+  "crates/se-harness/src": 17,
+  "crates/se-remote-host/src": 16
  }
 }

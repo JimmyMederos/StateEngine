@@ -1,0 +1,113 @@
+{
+ "comment": "Shrink-only list of #[path] attributes under crates/*/src that leave their own directory (any .. component or an absolute path), per declaring file. A new escaping #[path] is refused and a listed one that no longer exists must be deleted here. Declare the module where it lives instead; a shared test helper belongs in a crate or module of its own.",
+ "sites": {
+  "crates/se-core/src/ops/mail.rs": [
+   "../rebind/mail.rs"
+  ],
+  "crates/se-core/src/ops/process_commit.rs": [
+   "../rebind/grant.rs"
+  ],
+  "crates/se-harness/src/harness/codex_rpc/location/endpoint/tests.rs": [
+   "../../../../../../test-support/directory.rs"
+  ],
+  "crates/se-harness/src/harness/secode_process/mod.rs": [
+   "../../rebind/control.rs",
+   "../../rebind/control_proof.rs"
+  ],
+  "crates/se-harness/src/lib.rs": [
+   "../../test-support/directory.rs"
+  ],
+  "crates/se-harness/src/process_io/windows/independent_cancellation.rs": [
+   "../../../tests/support/prepared_windows_scope.rs"
+  ],
+  "crates/se-harness/src/rebind/control.rs": [
+   "../../tests/support/rebind_control.rs"
+  ],
+  "crates/se-host/src/client/mod.rs": [
+   "../rebind/wire.rs"
+  ],
+  "crates/se-host/src/ipc/listener/capacity_tests.rs": [
+   "../../../tests/support/ipc_fixture.rs"
+  ],
+  "crates/se-host/src/lib.rs": [
+   "../../test-support/directory.rs",
+   "../tests/support/acp_correction_independent.rs",
+   "../tests/support/acp_session_independent.rs",
+   "../tests/support/acp_transport_independent.rs"
+  ],
+  "crates/se-host/src/process/mod.rs": [
+   "../../tests/support/script_launcher_independent.rs",
+   "../secode_port.rs"
+  ],
+  "crates/se-host/src/process/pty_bridge.rs": [
+   "../../tests/support/pty_bridge_tests.rs"
+  ],
+  "crates/se-host/src/process/window.rs": [
+   "../../tests/support/window_tests.rs"
+  ],
+  "crates/se-host/src/remote/service/watch.rs": [
+   "../../../tests/support/watch_batch_independent.rs"
+  ],
+  "crates/se-host/src/runtime.rs": [
+   "../tests/support/wave2_host_fixture.rs"
+  ],
+  "crates/se-host/src/secode_port.rs": [
+   "../tests/support/secode_registered_rebind.rs"
+  ],
+  "crates/se-native-proc/src/lib.rs": [
+   "../../test-support/windows_policy_common.rs",
+   "../tests/support/windows_policy_fixture.rs"
+  ],
+  "crates/se-native-proc/src/platform/windows/interrupt.rs": [
+   "../../../tests/support/windows_interrupt_entry.rs"
+  ],
+  "crates/se-native-proc/src/platform/windows/security.rs": [
+   "../../../tests/support/windows_job_policy.rs"
+  ],
+  "crates/se-native-proc/src/pty_bridge.rs": [
+   "../tests/support/pty_bridge_tests.rs"
+  ],
+  "crates/se-remote-host/src/native_image/staging.rs": [
+   "../../tests/support/windows_staging_execution.rs"
+  ],
+  "crates/se-remote/src/client/connection.rs": [
+   "../../tests/support/watch_drain_queue_fixture.rs"
+  ],
+  "crates/se-remote/src/client/watch.rs": [
+   "../../tests/support/watch_drain_consumer_review.rs"
+  ],
+  "crates/se-secode-image/src/lib.rs": [
+   "../../test-support/directory.rs"
+  ],
+  "crates/se-source-watch/src/source_root/mod.rs": [
+   "../source_watch/macos.rs",
+   "../source_watch/windows.rs"
+  ],
+  "crates/se-store/src/event_tests.rs": [
+   "../tests/support/staging_lease.rs",
+   "../tests/support/store_fixture.rs"
+  ],
+  "crates/se-trusted-path/src/tests.rs": [
+   "../../test-support/directory.rs"
+  ],
+  "crates/se-uninstall/src/lib.rs": [
+   "../../test-support/windows_policy_common.rs"
+  ],
+  "crates/se-uninstall/src/uninstall/cleanup.rs": [
+   "../../tests/support/uninstall_carrier_environment.rs"
+  ],
+  "crates/se-uninstall/src/uninstall/spawn.rs": [
+   "../../tests/support/windows_uninstall_inheritance.rs"
+  ],
+  "crates/se-uninstall/src/uninstall/staging.rs": [
+   "../../tests/support/windows_high_policy.rs",
+   "../../tests/support/windows_staging_custody.rs"
+  ],
+  "crates/se/src/repository/identity.rs": [
+   "../../../test-support/directory_owner.rs"
+  ],
+  "crates/se/src/route/status/projects/tests.rs": [
+   "../../../../../se-store/tests/support/store_fixture.rs"
+  ]
+ }
+}

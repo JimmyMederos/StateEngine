@@ -3,11 +3,13 @@
 //! The files that do so today are listed in `deep-super-ratchet.json` and the
 //! list may only shrink: a new file reaching that far is refused, and a listed
 //! file that stopped reaching that far has a stale entry.
+use proc_macro2::{TokenStream, TokenTree};
+
+use super::attributes::{plain, token_stream};
 use super::*;
 
 const RATCHET: &str = include_str!("../deep-super-ratchet.json");
 const RATCHET_PATH: &str = "crates/se-types/tests/deep-super-ratchet.json";
-const MARKER: &[u8] = b"super::super::super";
 
 fn listed(source: &str) -> Result<BTreeSet<String>, String> {
     let document: Value =
@@ -30,49 +32,29 @@ fn listed(source: &str) -> Result<BTreeSet<String>, String> {
     Ok(out)
 }
 
-/// Code positions of `super::super::super` in the file: comments, string,
-/// byte, C and raw literals never count, so a mention of the marker in prose
-/// is not a reach.
-fn deep_super_sites(bytes: &[u8]) -> Result<Vec<usize>, String> {
-    let mut sites = Vec::new();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        if bytes.get(cursor..cursor + 2) == Some(b"//") {
-            cursor = bytes[cursor..]
-                .iter()
-                .position(|byte| *byte == b'\n')
-                .map_or(bytes.len(), |offset| cursor + offset + 1);
-            continue;
+/// How many `super::super::super` paths the file's tokens hold: comments and
+/// literals are not tokens of code, and spacing such as `super :: super`
+/// cannot hide a reach.
+fn deep_super_sites(bytes: &[u8]) -> Result<usize, String> {
+    Ok(count(token_stream(bytes)?))
+}
+
+fn count(stream: TokenStream) -> usize {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let is_super = |at: usize| matches!(tokens.get(at), Some(TokenTree::Ident(ident)) if plain(ident) == "super");
+    let is_colon = |at: usize| matches!(tokens.get(at), Some(TokenTree::Punct(punct)) if punct.as_char() == ':');
+    let mut found = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        if (0..3).all(|step| is_super(index + 3 * step))
+            && (0..2).all(|step| is_colon(index + 3 * step + 1) && is_colon(index + 3 * step + 2))
+        {
+            found += 1;
         }
-        if bytes.get(cursor..cursor + 2) == Some(b"/*") {
-            cursor = block_comment_end(bytes, cursor)?;
-            continue;
+        if let TokenTree::Group(group) = token {
+            found += count(group.stream());
         }
-        if let Some(end) = raw_end(bytes, cursor) {
-            cursor = end;
-            continue;
-        }
-        let quoted = if bytes[cursor] == b'"' {
-            quoted_end(bytes, cursor, b'"')
-        } else if matches!(bytes.get(cursor..cursor + 2), Some(b"b\"") | Some(b"c\"")) {
-            quoted_end(bytes, cursor + 1, b'"')
-        } else if bytes[cursor] == b'\'' {
-            quoted_end(bytes, cursor, b'\'')
-        } else {
-            None
-        };
-        if let Some(end) = quoted {
-            cursor = end;
-            continue;
-        }
-        if bytes.get(cursor..cursor + MARKER.len()) == Some(MARKER) {
-            sites.push(cursor);
-            cursor += MARKER.len();
-            continue;
-        }
-        cursor += 1;
     }
-    Ok(sites)
+    found
 }
 
 #[test]
@@ -82,7 +64,7 @@ fn deep_super_reach_only_shrinks() -> Result<(), Box<dyn Error>> {
     let allowed = listed(RATCHET)?;
     let mut found = BTreeSet::new();
     for (path, bytes) in &inventory {
-        if !deep_super_sites(bytes)?.is_empty() {
+        if deep_super_sites(bytes).map_err(|error| format!("{path}: {error}"))? > 0 {
             found.insert(path.clone());
         }
     }
@@ -118,14 +100,16 @@ fn main() {
     let c = r"super::super::super::x";
 }
 "#;
-    assert!(deep_super_sites(prose)?.is_empty());
+    assert_eq!(deep_super_sites(prose)?, 0);
 
     let code = br#"
 fn main() {
     let a = super::super::super::value;
+    let b = super :: super
+        :: /* spaced */ super::value;
+    let c = super::super::value;
 }
 "#;
-    let sites = deep_super_sites(code)?;
-    assert_eq!(sites.len(), 1);
+    assert_eq!(deep_super_sites(code)?, 2);
     Ok(())
 }

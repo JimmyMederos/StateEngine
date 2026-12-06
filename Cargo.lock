@@ -2186,11 +2186,14 @@ name = "se-types"
 version = "0.1.4"
 dependencies = [
  "base64",
+ "proc-macro2",
  "schemars",
  "se-harness-registry",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
+ "toml",
  "url",
  "uuid",
  "zeroize",
