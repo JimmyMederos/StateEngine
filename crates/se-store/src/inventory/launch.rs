@@ -21,6 +21,23 @@ pub struct LaunchCandidate {
     pub permission: Read<LaunchPermission>,
 }
 
+/// Compare launch permission cursors in their wire inventory order. Historical
+/// identities sort by their scoped storage keys, like the destination query.
+pub fn launch_cursor_key(target: &RemoteTarget) -> se_types::Result<([u8; 16], [u8; 16])> {
+    use crate::identity::historical_key;
+
+    let project = target
+        .project
+        .canonical_bytes()?
+        .unwrap_or_else(|| historical_key("project", target.project.as_str(), &[0]));
+    let agent = target.agent.canonical_bytes()?.unwrap_or_else(|| {
+        let mut scope = [1; 17];
+        scope[1..].copy_from_slice(&project);
+        historical_key("agent", target.agent.as_str(), &scope)
+    });
+    Ok((project, agent))
+}
+
 impl ReadPhase {
     pub fn remote_launch_candidates(
         &self,

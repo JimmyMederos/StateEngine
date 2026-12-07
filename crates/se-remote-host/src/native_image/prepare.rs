@@ -4,7 +4,7 @@ use super::transactions as image_commands;
 use super::{Image, describe};
 use crate::channel::unavailable;
 use crate::ssh::command::{ssh, verification_error};
-use se_types::Result;
+use se_types::{Result, terminal};
 use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -202,7 +202,7 @@ fn windows_publish_path<'a>(detail: &'a str, reason: &str) -> Option<&'a str> {
 }
 
 fn windows_publish_refusal(detail: &str, expected: &str) -> se_types::SeError {
-    let path = windows_publish_path(detail, "move-failed").unwrap_or(expected);
+    let path = terminal::line(windows_publish_path(detail, "move-failed").unwrap_or(expected));
     se_types::SeError::new(se_types::Detail::ListenerUnavailable(
         se_types::details::ListenerUnavailable {
             subject: "remote runtime image publication".into(),
@@ -289,7 +289,8 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
     if path.is_empty() {
         return None;
     }
-    let (reason_text, next_step) = match (reason, extra) {
+    let path = terminal::line(&path);
+    let (reason_text, next_step) = match (reason, extra.map(terminal::line)) {
         ("create-failed", _) => (
             format!("could not create the runtime directory {path}"),
             "check that the destination account can write the parent directory and that disk space is available, then retry with the original machine name".to_owned(),
@@ -300,7 +301,7 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
         ),
         ("mode-confirm", _) => (
             format!("the runtime directory {path} was created without the required mode 700 and could not be corrected"),
-            format!("run `chmod 700 {path}` on the destination, then retry with the original machine name"),
+            format!("use chmod 700 to secure {path} on the destination, then retry with the original machine name"),
         ),
         ("symlink", _) => (
             format!("the runtime path {path} is a symlink"),
@@ -319,12 +320,12 @@ pub(crate) fn cache_refusal(detail: &[u8]) -> Option<se_types::SeError> {
             if path == "." {
                 "remove group and other write permissions from the destination home directory, then retry with the original machine name".to_owned()
             } else {
-                format!("run `chmod 700 {path}` on the destination, then retry with the original machine name")
+                format!("use chmod 700 to secure {path} on the destination, then retry with the original machine name")
             },
         ),
         ("group-or-other-accessible", Some(mode)) => (
             format!("the runtime path {path} has mode {mode}, which permits group or other access"),
-            format!("run `chmod 700 {path}` on the destination, then retry with the original machine name"),
+            format!("use chmod 700 to secure {path} on the destination, then retry with the original machine name"),
         ),
         ("allow-acl", _) if path == "." => (
             "the destination home directory has an access control entry that grants write access".to_owned(),
@@ -439,6 +440,29 @@ mod tests {
 
         let marker = format!("image-publish-refused:incumbent:{path}\r\n");
         assert_eq!(windows_publish_path(&marker, "incumbent"), Some(path));
+    }
+
+    #[test]
+    fn ssh_image_diagnostics_escape_controls_in_path_and_owner() {
+        let controls = "\x1b]0;title\x07\x1b[31m\u{009b}\u{009d}\u{202e}\u{2069}\u{061c}";
+        let marker =
+            format!("image-cache-refused:foreign-owner:/fixture/{controls}:account{controls}");
+        let error = cache_refusal(marker.as_bytes()).expect("fixture refusal");
+        let published = windows_publish_refusal(
+            &format!("image-publish-refused:move-failed:/fixture/{controls}"),
+            "fallback",
+        );
+        for error in [&error, &published] {
+            let detail = listener_detail(error);
+            assert!(detail.reason.contains("/fixture/"));
+            assert!(detail.reason.contains(r"\u{202e}"));
+            for control in [
+                '\x1b', '\x07', '\u{009b}', '\u{009d}', '\u{202e}', '\u{2069}', '\u{061c}',
+            ] {
+                assert!(!detail.reason.contains(control), "{detail:?}");
+                assert!(!detail.next_step.contains(control), "{detail:?}");
+            }
+        }
     }
 
     #[test]
@@ -577,9 +601,17 @@ mod tests {
     }
 
     #[test]
-    fn publish_bundle_hashes_the_upload_once_and_keeps_the_incumbent_proof() {
-        let bundle =
+    fn publish_bundle_hashes_the_upload_once_and_keeps_the_incumbent_proof()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let command =
             image_commands::publish("u.upload", ".stateengine-runtime/abc", "deadbeef", false);
+        let encoded = command
+            .rsplit_once(" sh '")
+            .and_then(|(_, word)| word.strip_suffix('\''))
+            .ok_or("encoded publication script missing")?;
+        let bundle = String::from_utf8(STANDARD.decode(encoded)?)?;
         // The upload is hash-verified once; a winning link takes the identity
         // check; only a losing publisher re-hashes the incumbent.
         assert_eq!(
@@ -597,5 +629,6 @@ mod tests {
         assert!(bundle.contains("else\n(test ! -L .stateengine-runtime/abc"));
         assert!(bundle.contains("image-verification-failed"));
         assert!(bundle.contains("image-cleanup-failed"));
+        Ok(())
     }
 }

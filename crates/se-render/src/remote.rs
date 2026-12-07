@@ -1,5 +1,5 @@
 use se_core::ops::remote::*;
-use se_types::{Omission, Read, remote::*};
+use se_types::{Omission, Read, remote::*, terminal};
 use std::io::{self, Write};
 /// A fact that may not have settled, as plain text.
 fn fact<T>(v: &Read<T>, present: impl Fn(&T) -> String) -> String {
@@ -37,13 +37,13 @@ pub(super) fn list(value: &RemoteListOutput, out: &mut impl Write) -> io::Result
         writeln!(
             out,
             "  {}/{} ({}) project {}/{}; status {}; pending {}",
-            row.project_name.escape_debug(),
-            row.agent_name.escape_debug(),
+            terminal::line(&row.project_name),
+            terminal::line(&row.agent_name),
             super::labels::provider(row.provider),
             row.target.project,
             row.target.agent,
-            fact(&row.status, status).escape_debug(),
-            fact(&row.pending, u64::to_string).escape_debug()
+            terminal::line(&fact(&row.status, status)),
+            terminal::line(&fact(&row.pending, u64::to_string))
         )?;
     }
     super::read::omissions(&value.agents, out)
@@ -66,7 +66,7 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
                 target.project,
                 target.agent,
                 cursor,
-                serde_json::to_string(event).map_err(io::Error::other)?
+                terminal::json(&serde_json::to_string(event).map_err(io::Error::other)?)
             )?,
             RemoteWatchRecord::Provisional {
                 target,
@@ -78,9 +78,9 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
                 "  provisional/live {}/{} item {} cursor {}: {} (complete: {}; omitted UTF-8 bytes: {})",
                 target.project,
                 target.agent,
-                item.item_id.escape_debug(),
+                terminal::line(&item.item_id),
                 cursor,
-                item.preview.text.escape_debug(),
+                terminal::line(&item.preview.text),
                 item.preview.complete,
                 omission(&item.preview.omitted_utf8_bytes)
             )?,
@@ -93,7 +93,7 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
                 "  gap {}/{}: {}; reset required: {}",
                 target.project,
                 target.agent,
-                reason.escape_debug(),
+                terminal::line(reason),
                 reset_required
             )?,
         }
@@ -122,7 +122,7 @@ pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result
     writeln!(
         out,
         "  receipt: {}",
-        serde_json::to_string(&value.receipt).map_err(io::Error::other)?
+        terminal::json(&serde_json::to_string(&value.receipt).map_err(io::Error::other)?)
     )?;
     writeln!(
         out,
@@ -187,16 +187,16 @@ pub(super) fn stop(value: &se_core::ops::RemoteStopOutput, out: &mut impl Write)
         value.target.project,
         value.target.agent,
         value.session,
-        value.result,
+        terminal::line(&value.result),
         value.idempotency_key
     )?;
-    write!(out, "Witness: {}", value.witness.state)?;
+    write!(out, "Witness: {}", terminal::line(&value.witness.state))?;
     if let Some(method) = &value.witness.method {
-        write!(out, " via {method}")?;
+        write!(out, " via {}", terminal::line(method))?;
     }
     writeln!(out)?;
     if let Some(detail) = &value.witness.detail {
-        writeln!(out, "{detail}")?;
+        writeln!(out, "{}", terminal::line(detail))?;
     }
     if !value.complete {
         writeln!(
@@ -247,7 +247,9 @@ pub(super) fn delegate(
     writeln!(
         out,
         "Remote worker {} ({}/{}) is {state} in session {session} (key {key}).",
-        worker.name, target.project, target.agent
+        terminal::line(&worker.name),
+        target.project,
+        target.agent
     )?;
     writeln!(
         out,
@@ -278,12 +280,12 @@ fn launch_details(value: Option<&se_types::LaunchDetails>, out: &mut impl Write)
         out,
         "Provider: {}; model: {}",
         super::labels::provider(value.provider),
-        value.model.as_deref().unwrap_or("provider default")
+        terminal::line(value.model.as_deref().unwrap_or("provider default"))
     )?;
     writeln!(
         out,
         "Permission profile {}: {}; network {}",
-        value.permission_profile,
+        terminal::line(&value.permission_profile),
         value.permission,
         if value.network { "on" } else { "off" }
     )?;

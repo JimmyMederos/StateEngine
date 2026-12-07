@@ -177,7 +177,7 @@ fn dispatch_with_cold_recovery(
         None
     };
     let owner_mode = se_host::owner_mode_for(&op, Some(&cx.selections));
-    let mut caller = admit::observe_with_mode(cx, &mut phase, &files, owner_mode)?;
+    let mut caller = admit::observe_with_mode(cx, &mut phase, &files, owner_mode, None)?;
     let mut snapshot = phase
         .into_snapshot(se_core::admission::read_scope(&caller.admission))
         .map_err(|e| store_error(&e))?;

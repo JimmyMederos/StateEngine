@@ -180,10 +180,7 @@ fn print_contacts(
         )?;
     }
     for (index, contact) in contacts.iter().enumerate() {
-        // JSON string escaping prevents peer-controlled names from emitting
-        // terminal controls while retaining the exact public selector.
-        let address =
-            serde_json::to_string(&contact.address.selector()).map_err(io::Error::other)?;
+        let address = se_types::terminal::quoted(&contact.address.selector());
         writeln!(
             stdout,
             "{}: {} — {}",

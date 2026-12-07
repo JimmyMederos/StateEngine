@@ -123,7 +123,10 @@ fn send(
 #[test]
 fn message_preview_hint_reaches_the_full_retained_body() -> Check {
     let (f, mut store, lease) = setup()?;
-    let body = "a real retained message with UTF8 🦀 and spaces\n".repeat(30);
+    let body = format!(
+        "controls \u{009b}\u{202e}\u{2028}\n{}",
+        "a real retained message with UTF8 🦀 and spaces\n".repeat(30)
+    );
     let event = send(
         &f,
         &mut store,
@@ -216,6 +219,9 @@ fn check_preview(f: &Fixture, from: &str, event: &EventId, body: &str) -> Check 
         "printed full-body argv {argv:?} refused: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+    let serialized = std::str::from_utf8(&output.stdout)?;
+    assert!(serialized.contains(r"\u009b\u202e\u2028"));
+    assert!(!serialized.contains(['\u{009b}', '\u{202e}', '\u{2028}']));
     let full = json(&output)?;
     assert_eq!(
         full["items"].as_array().ok_or("full message rows")?.len(),

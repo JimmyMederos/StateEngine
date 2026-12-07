@@ -249,10 +249,28 @@ impl MailWait {
             if input.kind == Kind::Codex {
                 se_host::adoption::codex::offer(&self.registration, &input.conversation, &frame)?;
             } else {
-                writeln!(std::io::stdout(), "{frame}").map_err(failure)?;
+                write_hook_mail(std::io::stdout(), &frame)?;
             }
             return Ok(true);
         }
         Ok(false)
     }
+}
+
+fn write_hook_mail(output: impl Write, frame: &serde_json::Value) -> Result<()> {
+    se_types::terminal::write_json_line(output, frame).map_err(failure)
+}
+
+#[test]
+fn hook_mail_escapes_controls_and_preserves_message_bodies()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let text = "mail \u{007f}\u{009b}\u{202e}\u{2066}\u{2028}";
+    let frame = serde_json::json!({"stateengine_mail":{"messages":[{"body":{"text":text}}]}});
+    let mut output = Vec::new();
+    write_hook_mail(&mut output, &frame)?;
+    let encoded = std::str::from_utf8(&output)?;
+    assert!(encoded.contains(r"\u007f\u009b\u202e\u2066\u2028"));
+    assert!(encoded.is_ascii() && encoded.ends_with('\n'));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(encoded)?, frame);
+    Ok(())
 }

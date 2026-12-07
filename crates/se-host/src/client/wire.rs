@@ -72,20 +72,32 @@ impl Write for ByteCount {
 /// Count the entire JSON envelope, including window/marker/error metadata.
 /// A refusal writes no prefix or partial JSON to the channel.
 pub fn encode_json<T: Serialize>(value: &T, limit: usize) -> Result<WireBytes> {
+    encode_json_with(limit, |out| {
+        serde_json::to_writer(out, value).map_err(io::Error::other)
+    })
+}
+
+/// Encode terminal JSON, charging the byte budget for its emitted escapes.
+pub fn encode_terminal_json<T: Serialize>(value: &T, limit: usize) -> Result<WireBytes> {
+    encode_json_with(limit, |out| se_types::terminal::write_json(out, value))
+}
+
+fn encode_json_with(
+    limit: usize,
+    encode: impl Fn(&mut dyn Write) -> io::Result<()>,
+) -> Result<WireBytes> {
     if limit == 0 || limit > MAX_FRAME_BYTES {
         return Err(invalid("a nonzero budget at most 1 MiB"));
     }
     let mut count = ByteCount { bytes: 0, limit };
-    serde_json::to_writer(&mut count, value)
-        .map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
+    encode(&mut count).map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
     // Size without retaining bytes, then forbid growth of the protected buffer.
     // Erasure covers its full allocation, including unused capacity.
     let mut output = LimitedBuffer {
         bytes: Zeroizing::new(Vec::with_capacity(count.bytes)),
         limit: count.bytes,
     };
-    serde_json::to_writer(&mut output, value)
-        .map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
+    encode(&mut output).map_err(|_| invalid("complete JSON within the negotiated byte budget"))?;
     if output.bytes.len() != count.bytes {
         return Err(invalid(
             "the same JSON byte count during sizing and encoding",

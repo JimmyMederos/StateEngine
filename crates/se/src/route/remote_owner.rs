@@ -5,41 +5,30 @@ use se_core::{scope, store_error::store_error};
 use se_host::client::{ClientOptions, lease::Deadline};
 use se_store::ReadPhase;
 use se_types::{Result, SeError};
-use std::sync::Arc;
-pub(crate) fn execute(cx: &Bootstrap, input: Input) -> Result<se_host::OperationOutput> {
-    execute_with_cancel(
-        cx,
-        input,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    )
-}
-
-pub(crate) fn execute_with_cancel(
+pub(crate) fn execute_bounded(
     cx: &Bootstrap,
     input: Input,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    bound: &Deadline,
 ) -> Result<se_host::OperationOutput> {
+    bound.remaining()?;
     if cx.session.is_some() {
         return Err(SeError::invalid(
             "remote authority control",
             "native human presence; session authority cannot pair or expose a listener",
         ));
     }
-    let mut setup = setup::inspect_phase(
-        &cx.home,
-        se_core::ops::receipt::timestamp(execute::now_us()?)?,
-    )?;
+    let mut setup = setup::inspect_phase(&cx.home, Some(bound))?;
+    bound.remaining()?;
     if matches!(setup, setup::Setup::Absent(_)) && input.is_bootstrap() {
         bootstrap_default_workspace(cx)?;
-        setup = setup::inspect_phase(
-            &cx.home,
-            se_core::ops::receipt::timestamp(execute::now_us()?)?,
-        )?;
+        setup = setup::inspect_phase(&cx.home, Some(bound))?;
     }
+    bound.remaining()?;
     let setup::Setup::Present((files, (reader, phase))) = setup else {
         return Err(setup::required(cx));
     };
-    let caller = admit_caller(cx, phase, &files)?;
+    let caller = admit_caller(cx, phase, &files, bound)?;
+    bound.remaining()?;
     if input.requires_terminal() {
         se_core::admission::require_human_terminal(
             "remote authority control",
@@ -57,20 +46,18 @@ pub(crate) fn execute_with_cancel(
     let input = input.resolve();
     input.validate()?;
     drop(reader);
-    let mut options = execute::options();
-    options.cancelled = cancelled;
-    let bound = Deadline::from_options(&options)?;
+    bound.remaining()?;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let mut diagnostic = |_: &str| Ok(());
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let endpoint = autostart::endpoint(cx, &files, &bound, &mut diagnostic)?;
+    let endpoint = autostart::endpoint(cx, &files, bound, &mut diagnostic)?;
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let endpoint = scope::require_present(
         execute::endpoint(&files)?,
         "remote control host",
         "Start the existing native host before remote setup on this platform.",
     )?;
-    restore_image_caches(cx, &endpoint, &bound)?;
+    restore_image_caches(cx, &endpoint, bound)?;
     let output = crate::ipc::forward_owner(
         &endpoint,
         execute::credential(cx, &files)?,
@@ -79,7 +66,7 @@ pub(crate) fn execute_with_cancel(
         &ClientOptions {
             expected_generation: Some(endpoint.generation),
             timeout: bound.remaining()?,
-            cancelled: Arc::clone(&bound.native_bound().cancelled),
+            cancelled: bound.cancelled(),
         },
     )?;
     if bootstrap
@@ -135,8 +122,10 @@ fn admit_caller(
     cx: &Bootstrap,
     mut phase: ReadPhase,
     files: &files::Files,
+    bound: &Deadline,
 ) -> Result<admit::Caller> {
-    let caller = admit::observe(cx, &mut phase, files);
+    let mode = se_host::OwnerInventoryMode::Strict;
+    let caller = admit::observe_with_mode(cx, &mut phase, files, mode, Some(bound));
     super::execute::finish_read(caller, phase.close().map_err(|error| store_error(&error)))
 }
 fn restore_image_caches(
@@ -144,21 +133,20 @@ fn restore_image_caches(
     endpoint: &se_host::EndpointRecord,
     bound: &Deadline,
 ) -> Result<()> {
-    se_proc::native_ipc::restore_image_cache(
-        &cx.home,
-        endpoint.image_sha256,
-        &bound.native_bound(),
-    )
-    .map_err(|error| {
-        scope::unreadable("protected executable cache", &error.to_string()).with_cause(error)
-    })?;
-    se_proc::native_ipc::restore_remote_image_cache(
-        &cx.home,
-        endpoint.image_sha256,
-        &bound.native_bound(),
-    )
-    .map_err(|error| {
-        scope::unreadable("protected remote executable cache", &error.to_string()).with_cause(error)
-    })?;
+    use se_proc::native_ipc::{restore_image_cache, restore_remote_image_cache};
+    let native = bound.native_bound();
+    for (restore, subject) in [
+        (
+            restore_image_cache as fn(_, _, _) -> _,
+            "protected executable cache",
+        ),
+        (
+            restore_remote_image_cache,
+            "protected remote executable cache",
+        ),
+    ] {
+        restore(&cx.home, endpoint.image_sha256, &native)
+            .map_err(|error| scope::unreadable(subject, &error.to_string()).with_cause(error))?;
+    }
     Ok(())
 }

@@ -180,7 +180,7 @@ pub(crate) fn created_by_grant(
     .map_err(sql)
 }
 
-fn principal_key(
+pub(super) fn principal_key(
     c: &Connection,
     project: &se_types::ProjectId,
     agent: &AgentId,

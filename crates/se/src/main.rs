@@ -255,7 +255,7 @@ fn dispatch_operation(
     ) -> se_types::Result<AnyOutput>,
 ) -> se_types::Result<AnyOutput> {
     let mut diagnostic = |message: &str| {
-        writeln!(stderr, "{message}")?;
+        writeln!(stderr, "{}", se_types::terminal::text(message))?;
         stderr.flush()
     };
     dispatch(context, operation, &mut diagnostic)

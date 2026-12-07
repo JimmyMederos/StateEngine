@@ -6,7 +6,7 @@ use crate::{
 };
 use se_proc::canonicalize_path;
 use se_remote::ssh::validate_destination;
-use se_types::{Detail, Result, SeError, details};
+use se_types::{Detail, Result, SeError, details, terminal};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
@@ -84,7 +84,8 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
                 // target nor a Windows x64 host; reject it by name.
                 let named: String = uname.chars().take(60).collect();
                 return Err(unavailable(&format!(
-                    "remote operating system or architecture is unsupported: {named}"
+                    "remote operating system or architecture is unsupported: {}",
+                    terminal::line(&named)
                 )));
             } else {
                 return Err(discovery_failure(
@@ -160,7 +161,10 @@ fn discovery_failure(destination: &str, reported: &str) -> SeError {
     }
     SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
         subject: "remote machine connection".into(),
-        reason: format!("remote platform discovery failed; the SSH client reported: {reported}"),
+        reason: format!(
+            "remote platform discovery failed; the SSH client reported: {}",
+            terminal::line(reported)
+        ),
         next_step: format!(
             "Verify the destination login with `ssh {destination} true`, fix what it reports (key, account or network), then retry the pairing."
         ),

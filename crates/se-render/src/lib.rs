@@ -25,7 +25,24 @@ use se_core::{
     ops::{AnyOutput, MessageReadOutput},
     registry::HumanKind,
 };
+use se_types::terminal;
 use std::io::{self, Write};
+
+/// Plain renderers write UTF-8. Apply the same terminal policy at their shared
+/// output boundary, including formatter output such as compact Atlas and JSON previews.
+struct TerminalWriter<'a, W>(&'a mut W);
+
+impl<W: Write> Write for TerminalWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let text = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        self.0.write_all(terminal::text(text).as_bytes())?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
 
 /// Commands printed by a local consumer retain its resolved state home.
 pub fn output_at(
@@ -46,7 +63,7 @@ pub fn output_at(
     {
         let code = atlas_code.unwrap_or_else(|| value.exit_code());
         if !quiet || code != 0 {
-            write!(out, "{text}")?;
+            write!(TerminalWriter(out), "{text}")?;
         }
         out.flush()?;
         return Ok(code);
@@ -55,7 +72,7 @@ pub fn output_at(
         && !quiet
         && let AnyOutput::Resume(resume) = value
     {
-        continuity::resume_at(&resume.value, Some(home), out)?;
+        continuity::resume_at(&resume.value, Some(home), &mut TerminalWriter(out))?;
         out.flush()?;
         return Ok(value.exit_code());
     }
@@ -70,8 +87,7 @@ pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) 
         ));
     }
     if json {
-        serde_json::to_writer(&mut *out, &se_mcp::presented(value)).map_err(io::Error::other)?;
-        writeln!(out)?;
+        terminal::write_json_line(&mut *out, &se_mcp::presented(value))?;
     } else if !quiet
         || value.exit_code() != 0
         || matches!(value.human_kind(), HumanKind::Help | HumanKind::Guide)
@@ -79,11 +95,11 @@ pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) 
         if let Some(text) =
             se_host::atlas_queries::compact(value, 4096, false).map_err(io::Error::other)?
         {
-            write!(out, "{text}")?;
+            write!(TerminalWriter(out), "{text}")?;
             out.flush()?;
             return Ok(value.exit_code());
         }
-        render_human(value, out)?;
+        render_human(value, &mut TerminalWriter(out))?;
     }
     out.flush()?;
     Ok(value.exit_code())
@@ -445,7 +461,9 @@ fn message_read(value: &MessageReadOutput, out: &mut impl Write) -> io::Result<(
     writeln!(
         out,
         "{} → {} [{}]",
-        value.message.from.name, value.message.to.name, value.message.id
+        terminal::line(&value.message.from.name),
+        terminal::line(&value.message.to.name),
+        value.message.id
     )?;
     read::notification::message_state(&value.message, out)?;
     writeln!(out, "{}", value.message.body.text)?;

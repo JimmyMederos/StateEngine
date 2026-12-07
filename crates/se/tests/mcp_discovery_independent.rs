@@ -51,8 +51,9 @@ async fn stdio_list(home: &Path, capability: &str) -> Result<Value, Box<dyn std:
         .kill_on_drop(true)
         .spawn()?;
     let mut input = child.stdin.take().ok_or("stdio input absent")?;
+    let initialize_id = "init\u{007f}\u{009b}\u{202e}\u{2028}";
     for request in [
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+        json!({"jsonrpc":"2.0","id":initialize_id,"method":"initialize","params":{
             "protocolVersion":"2024-11-05","capabilities":{},
             "clientInfo":{"name":"synthetic-discovery-client","version":"1"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
@@ -76,6 +77,12 @@ async fn stdio_list(home: &Path, capability: &str) -> Result<Value, Box<dyn std:
     )?;
     let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
     require(status.success(), format!("stdio process failed: {status}"))?;
+    let stdout = std::str::from_utf8(&bytes)?;
+    require(
+        stdout.contains(r"init\u007f\u009b\u202e\u2028")
+            && !stdout.contains(['\u{007f}', '\u{009b}', '\u{202e}', '\u{2028}']),
+        "stdout must escape terminal controls in the JSON-RPC reply ID",
+    )?;
     let replies = bytes
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -86,7 +93,7 @@ async fn stdio_list(home: &Path, capability: &str) -> Result<Value, Box<dyn std:
         format!("unexpected stdio replies: {replies:?}"),
     )?;
     require(
-        replies[0]["id"] == 1 && replies[0]["result"]["protocolVersion"].is_string(),
+        replies[0]["id"] == initialize_id && replies[0]["result"]["protocolVersion"].is_string(),
         format!("initialize failed: {}", replies[0]),
     )?;
     require(

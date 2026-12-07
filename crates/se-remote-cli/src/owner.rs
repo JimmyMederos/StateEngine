@@ -3,7 +3,7 @@ use crate::{OwnerCommands, Presentation, grammar, init, pair, permissions, progr
 use clap::ArgMatches;
 use se_core::ops::{AnyOp, AnyOutput, HelpOutput, Validate};
 use se_host::remote::OwnerInput;
-use se_types::{Result, SeError};
+use se_types::{Result, SeError, terminal};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -156,17 +156,12 @@ fn run<H: OwnerCommands + Presentation + 'static>(
                 });
             }
             if json {
-                serde_json::to_writer(
-                    &mut stdout,
-                    &serde_json::json!({"schema":output.schema,"value":output.value}),
-                )
-                .map_err(io::Error::other)?;
-                writeln!(stdout)?;
+                write_owner_json(&mut stdout, output)?;
             } else if name == "add" {
                 writeln!(
                     stdout,
                     "Connected to {} ({}).",
-                    output.value["name"].as_str().unwrap_or("machine"),
+                    terminal::line(output.value["name"].as_str().unwrap_or("machine")),
                     if output.value["reused"].as_bool() == Some(true) {
                         "reused"
                     } else {
@@ -174,9 +169,8 @@ fn run<H: OwnerCommands + Presentation + 'static>(
                     }
                 )?;
             } else {
-                serde_json::to_writer_pretty(&mut stdout, &output.value)
-                    .map_err(io::Error::other)?;
-                writeln!(stdout)?;
+                let text = serde_json::to_string_pretty(&output.value).map_err(io::Error::other)?;
+                writeln!(stdout, "{}", terminal::json(&text))?;
             }
             stdout.flush()?;
             if name == "add" && !json {
@@ -194,6 +188,13 @@ fn run<H: OwnerCommands + Presentation + 'static>(
         ),
     }
 }
+fn write_owner_json(out: impl Write, output: se_host::OperationOutput) -> io::Result<()> {
+    terminal::write_json_line(
+        out,
+        &serde_json::json!({"schema":output.schema,"value":output.value}),
+    )
+}
+
 pub(crate) fn text(m: &ArgMatches, name: &str) -> Option<String> {
     m.get_one::<String>(name).cloned()
 }
@@ -220,7 +221,7 @@ fn authorize<H: OwnerCommands + Presentation>(
         )
         .map_err(io::Error::other)?;
     let mut input = io::stdin().lock();
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(32769));
     let mut limited = std::io::Read::take(&mut input, 32769);
     let count = std::io::BufRead::read_until(&mut limited, b'\n', &mut bytes)?;
     if count == 0 || count > 32768 || bytes.last() != Some(&b'\n') {
@@ -230,57 +231,40 @@ fn authorize<H: OwnerCommands + Presentation>(
     }
     let request: se_host::remote::ssh::SshRequest = serde_json::from_slice(&bytes)
         .map_err(|_| io::Error::other("SSH authorization input is malformed"))?;
+    use se_host::remote::ssh::{AuthorizationResult, PermissionsResult, SshRequest, StartResult};
+    let mut permissions = |destination, input| {
+        let result = host
+            .execute_owner(&cx, Input::Ready(input))
+            .map(|output| output.value)
+            .map_err(|error| error.body);
+        ssh_reply(
+            stdout,
+            &PermissionsResult {
+                host: destination,
+                result,
+            },
+        )
+    };
     let request = match request {
-        se_host::remote::ssh::SshRequest::Authorize(request) => request,
-        se_host::remote::ssh::SshRequest::Start(request) => {
-            let actual: se_host::remote::ssh::StartResult =
-                serde_json::from_value(identity.clone())
-                    .map_err(|_| io::Error::other("native SSH restart identity is malformed"))?;
+        SshRequest::Authorize(request) => request,
+        SshRequest::Start(request) => {
+            let actual: StartResult = serde_json::from_value(identity.clone())
+                .map_err(|_| io::Error::other("native SSH restart identity is malformed"))?;
             if request.start != actual.host {
                 return Err(io::Error::other(
                     "native SSH restart refused a different saved machine",
                 ));
             }
-            serde_json::to_writer(&mut *stdout, &actual).map_err(io::Error::other)?;
-            writeln!(stdout)?;
-            stdout.flush()?;
-            return Ok(0);
+            return ssh_reply(stdout, &actual);
         }
-        se_host::remote::ssh::SshRequest::Permissions(request) => {
-            let destination = request.permissions;
-            let result = host
-                .execute_owner(&cx, Input::Ready(OwnerInput::SourcePermissions(request)))
-                .map(|output| output.value)
-                .map_err(|error| error.body);
-            serde_json::to_writer(
-                &mut *stdout,
-                &se_host::remote::ssh::PermissionsResult {
-                    host: destination,
-                    result,
-                },
-            )
-            .map_err(io::Error::other)?;
-            writeln!(stdout)?;
-            stdout.flush()?;
-            return Ok(0);
+        SshRequest::Permissions(request) => {
+            return permissions(request.permissions, OwnerInput::SourcePermissions(request));
         }
-        se_host::remote::ssh::SshRequest::LaunchPermissions(request) => {
-            let destination = request.launch_permissions;
-            let result = host
-                .execute_owner(&cx, Input::Ready(OwnerInput::LaunchPermissions(request)))
-                .map(|output| output.value)
-                .map_err(|error| error.body);
-            serde_json::to_writer(
-                &mut *stdout,
-                &se_host::remote::ssh::PermissionsResult {
-                    host: destination,
-                    result,
-                },
-            )
-            .map_err(io::Error::other)?;
-            writeln!(stdout)?;
-            stdout.flush()?;
-            return Ok(0);
+        SshRequest::LaunchPermissions(request) => {
+            return permissions(
+                request.launch_permissions,
+                OwnerInput::LaunchPermissions(request),
+            );
         }
     };
     let channel = request.channel;
@@ -291,9 +275,29 @@ fn authorize<H: OwnerCommands + Presentation>(
                 .map_err(|_| invalid("native SSH authorization result"))
         })
         .map_err(|error| error.body);
-    let response = se_host::remote::ssh::AuthorizationResult { channel, result };
-    serde_json::to_writer(&mut *stdout, &response).map_err(io::Error::other)?;
-    writeln!(stdout)?;
-    stdout.flush()?;
+    ssh_reply(stdout, &AuthorizationResult { channel, result })
+}
+
+fn ssh_reply(out: &mut impl Write, value: &impl serde::Serialize) -> io::Result<u8> {
+    terminal::write_json_line(&mut *out, value)?;
+    out.flush()?;
     Ok(0)
+}
+
+#[test]
+fn owner_json_escapes_controls_without_changing_names() -> io::Result<()> {
+    let name = "worker\u{0080}\u{009f}\u{200e}\u{2028}\u{202e}\u{2066}";
+    let output = se_host::OperationOutput {
+        schema: "fixture".into(),
+        value: serde_json::json!({ (name): name }),
+        window: None,
+    };
+    let mut bytes = Vec::new();
+    write_owner_json(&mut bytes, output)?;
+    let serialized = String::from_utf8(bytes).map_err(io::Error::other)?;
+    assert!(serialized.contains(r"\u0080\u009f\u200e\u2028\u202e\u2066"));
+    assert!(serialized.is_ascii(), "{serialized:?}");
+    let decoded: serde_json::Value = serde_json::from_str(&serialized).map_err(io::Error::other)?;
+    assert_eq!(decoded["value"][name], name);
+    Ok(())
 }

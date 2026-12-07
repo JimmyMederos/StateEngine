@@ -70,8 +70,15 @@ fn augment_v5<R: Snapshot>(
 }
 
 fn encode(text: &str) -> Option<String> {
-    let output=serde_json::to_string(&serde_json::json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":text}})).ok()?;
-    (output.len() <= 600).then_some(output)
+    let value = serde_json::json!({
+        "hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": text}
+    });
+    let mut output = Vec::new();
+    se_types::terminal::write_json(&mut output, &value).ok()?;
+    if output.len() > 600 {
+        return None;
+    }
+    String::from_utf8(output).ok()
 }
 fn add(text: &mut String, line: String) {
     let next = format!("{text}\n{line}");

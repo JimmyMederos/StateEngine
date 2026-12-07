@@ -1,5 +1,6 @@
 //! Human action summaries use only facts retained by trusted capture.
 use se_core::ops::transcript::tool::{Observation, Outcome, Phase, Target, ToolName};
+use se_types::terminal;
 use std::io::{self, Write};
 
 pub(super) fn render(value: Option<&serde_json::Value>, out: &mut impl Write) -> io::Result<()> {
@@ -32,15 +33,12 @@ pub(super) fn render(value: Option<&serde_json::Value>, out: &mut impl Write) ->
     };
     match &tool.target {
         Target::Command(command) => {
-            write!(out, "  {}: ", if succeeded { "ran" } else { "command" })?;
-            for character in command.chars() {
-                if character.is_control() {
-                    write!(out, "{}", character.escape_default())?;
-                } else {
-                    write!(out, "{character}")?;
-                }
-            }
-            writeln!(out)?;
+            writeln!(
+                out,
+                "  {}: {}",
+                if succeeded { "ran" } else { "command" },
+                terminal::line(command)
+            )?;
         }
         Target::Paths(paths) => {
             for path in paths {

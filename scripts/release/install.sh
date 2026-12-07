@@ -7,6 +7,12 @@ hash_input() {
     if [ "$macos" -eq 1 ]; then shasum -a 256; else sha256sum; fi
 }
 file_digest() { sum=$(hash_input < "$1") || return "$?"; printf '%s' "${sum%% *}"; }
+byte_count() {
+    count=$(LC_ALL=C wc -c < "$1") || return 1
+    count=$(printf '%s' "$count" | LC_ALL=C tr -d '[:space:]') || return 1
+    case $count in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$count"
+}
 # Flush exact paths with the bundled per-file fsync on every platform. A system `sync FILE` is
 # not a per-file flush everywhere: uutils coreutils (Ubuntu 26.04) calls the global sync(), which
 # waits on every filesystem's writeback while the installation claim is held.
@@ -259,9 +265,11 @@ while IFS= read -r name; do
         [ -f "$profile" ] && [ -r "$profile" ] && [ -w "$profile" ] || fail "login profile is unreadable or not writable: $profile"
         if grep -q -F '# >>> StateEngine PATH >>>' "$profile"; then fail "unrecorded PATH block is preserved: $profile"; fi
         prior=$(file_digest "$profile")
-        prior_bytes=$(wc -c < "$profile")
+        prior_bytes=$(byte_count "$profile") || fail "cannot count login profile bytes: $profile"
     else prior=absent; prior_bytes=0; fi
-    profile_digests="$profile_digests$profile $prior $prior_bytes
+    profile_digests="$profile_digests$name
+$prior
+$prior_bytes
 "
 done <<PROFILES
 $profiles
@@ -351,8 +359,8 @@ profile_append_matches() {
     [ ! -L "$profile" ] && [ -f "$profile" ] || return 1
     prior=$(cat "$stage/$(profile_base "$1").digest") || return 1
     prior_bytes=$(cat "$stage/$(profile_base "$1").bytes") || return 1
-    current_bytes=$(wc -c < "$profile") || return 1
-    block_bytes=$(wc -c < "$stage/path-block") || return 1
+    current_bytes=$(byte_count "$profile") || return 1
+    block_bytes=$(byte_count "$stage/path-block") || return 1
     appended_bytes=$((current_bytes - prior_bytes))
     [ "$appended_bytes" -ge 0 ] && [ "$appended_bytes" -le "$block_bytes" ] || return 1
     if [ "$prior" != absent ]; then
@@ -502,12 +510,9 @@ case ":$PATH:" in
 esac
 # <<< StateEngine PATH <<<
 BLOCK
-while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    prior_bytes=${line##* }
-    rest=${line% *}
-    prior=${rest##* }
-    name=${rest% *}
+while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    IFS= read -r prior && IFS= read -r prior_bytes || fail 'login profile metadata is incomplete'
     printf '%s\n' "$prior" > "$stage/$(profile_base "$name").digest"
     printf '%s\n' "$prior_bytes" > "$stage/$(profile_base "$name").bytes"
 done <<DIGESTS

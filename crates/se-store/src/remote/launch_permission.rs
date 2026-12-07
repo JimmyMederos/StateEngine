@@ -66,9 +66,7 @@ pub(super) fn apply(
 }
 
 pub(super) fn require_saved_target(c: &Connection, target: &RemoteTarget) -> StoreResult<()> {
-    let project = crate::identity::key(c, "project", target.project.as_str(), &[0], false)?;
-    let scope = crate::identity::scope_key(c, &Scope::Project(target.project.clone()), false)?;
-    let agent = crate::identity::key(c, "agent", target.agent.as_str(), &scope, false)?;
+    let (project, agent) = super::delegate::principal_key(c, &target.project, &target.agent)?;
     // The coordination home's agents are never remote launch targets.
     let home = crate::chief::not_home_at(c, "p.project_id")?;
     let known:bool=c.query_row(&format!("SELECT EXISTS(SELECT 1 FROM principals a JOIN projects p USING(project_id) JOIN profiles f ON f.project_id=a.project_id AND f.agent_id=a.principal_id WHERE a.project_id=? AND a.principal_id=? AND a.principal_kind='agent' AND p.state='active'{home})"),

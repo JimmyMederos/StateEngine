@@ -82,8 +82,7 @@ fn show_targets(stdout: &mut impl Write, targets: &[LaunchCandidate]) -> io::Res
     }
     for (index, target) in targets.iter().enumerate() {
         let name =
-            serde_json::to_string(&format!("{} / {}", target.project_name, target.agent_name))
-                .map_err(io::Error::other)?;
+            se_types::terminal::quoted(&format!("{} / {}", target.project_name, target.agent_name));
         let state = match &target.permission {
             Read::Present { value } if value.allowed => "allowed",
             Read::Present { .. } | Read::Absent { .. } => "not allowed",
@@ -91,11 +90,10 @@ fn show_targets(stdout: &mut impl Write, targets: &[LaunchCandidate]) -> io::Res
             Read::Unknown { .. } => "unknown",
         };
         writeln!(stdout, "{}: {} — {}", index + 1, name, state)?;
-        let address = serde_json::to_string(&format!(
+        let address = se_types::terminal::quoted(&format!(
             "{}/{}",
             target.target.project, target.target.agent
-        ))
-        .map_err(io::Error::other)?;
+        ));
         writeln!(stdout, "   Target {}", address)?;
         match &target.profile {
             Read::Present { value } => writeln!(

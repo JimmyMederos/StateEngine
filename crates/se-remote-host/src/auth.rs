@@ -74,6 +74,15 @@ impl AuthorizedRemoteRequest {
         AdmissionPermit,
     ) {
         let principal = self.admission.grant().principal.clone();
+        let stop = if let RemoteRequest::Stop(input) = &self.request {
+            Some(Arc::new(se_store::remote::RemoteStopAuthority {
+                caller: self.attribution.clone(),
+                target: input.target.clone(),
+                session: input.session.clone(),
+            }))
+        } else {
+            None
+        };
         (
             self.admission,
             self.request,
@@ -82,6 +91,7 @@ impl AuthorizedRemoteRequest {
                 principal,
                 fence: self.fence,
                 source_fence: self.source_fence,
+                stop,
             },
         )
     }
@@ -89,6 +99,7 @@ impl AuthorizedRemoteRequest {
 /// Checked at each nonblocking writer enqueue. Planning has already closed its read pin.
 pub struct AdmissionPermit {
     principal: RemotePrincipalId,
+    stop: Option<Arc<se_store::remote::RemoteStopAuthority>>,
     fence: Arc<fence::GrantFence>,
     source_fence: Option<Arc<fence::GrantFence>>,
 }
@@ -98,6 +109,7 @@ impl AdmissionPermit {
     pub fn for_next_write(&self) -> Self {
         Self {
             principal: self.principal.clone(),
+            stop: self.stop.clone(),
             fence: self.fence.clone(),
             source_fence: self.source_fence.clone(),
         }
@@ -125,7 +137,6 @@ impl AdmissionPermit {
         batch: se_store::AtomicBatch,
         map_error: impl FnOnce(&se_store::StoreError) -> se_types::SeError,
     ) -> Result<<se_store::SqliteClient as se_store::WriterClient>::Completion> {
-        use se_store::WriterClient;
         if batch.admission.actor != se_store::Actor::Remote(self.principal.clone()) {
             return Err(refused("remote admission principal differs"));
         }
@@ -135,7 +146,9 @@ impl AdmissionPermit {
             .as_ref()
             .map(|fence| fence.output())
             .transpose()?;
-        writer.submit(batch).map_err(|error| map_error(&error))
+        writer
+            .submit_with_stop_context(batch, self.stop.clone())
+            .map_err(|error| map_error(&error))
     }
 }
 

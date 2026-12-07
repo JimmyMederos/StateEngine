@@ -392,7 +392,7 @@ fn record(
         import_checkpoint: None,
         delegated: None,
     };
-    let (mut results, _) = host.engine.group(vec![batch], true)?;
+    let (mut results, _) = host.engine.group(vec![(batch, None)], true)?;
     let committed = results
         .pop()
         .ok_or_else(|| invalid("recovery commit returned no receipt"))??;

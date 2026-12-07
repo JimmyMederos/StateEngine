@@ -4,6 +4,7 @@ use se_core::{
     ops::{StatusOutput, status},
     store_error::store_error,
 };
+use se_host::client::lease::Deadline;
 use se_store::{ReadPhase, SqliteFactory, SqliteReader, StoreFactory, StoreOptions, StoreResult};
 use se_types::{Read, Result};
 use std::{path::Path, time::Duration};
@@ -42,40 +43,43 @@ pub(super) fn inspect_for_init(
     inspect_home(home, generated_at, Some(recovered))
 }
 fn inspect_home(home: &Path, generated_at: String, pending_init: Option<bool>) -> Result<Setup> {
-    Ok(
-        match inspect_with(
-            home,
-            generated_at,
-            SqliteFactory::open_reader,
-            |files| {
-                recovery::missing_database(
-                    files,
-                    pending_init.is_some(),
-                    pending_init.unwrap_or(false),
-                )
-            },
-            Files::open,
-        )? {
-            Setup::Absent(output) => Setup::Absent(output),
-            Setup::Present((_, reader)) => Setup::Present(reader),
+    let observed = inspect_with(
+        home,
+        generated_at,
+        SqliteFactory::open_reader,
+        |files| {
+            recovery::missing_database(files, pending_init.is_some(), pending_init.unwrap_or(false))
         },
-    )
+        Files::open,
+        None,
+    )?;
+    Ok(match observed {
+        Setup::Absent(output) => Setup::Absent(output),
+        Setup::Present((_, reader)) => Setup::Present(reader),
+    })
 }
 type Phase = Setup<(Files, (SqliteReader, ReadPhase))>;
-pub fn inspect_phase(home: &Path, generated_at: String) -> Result<Phase> {
-    phase(home, generated_at, Files::open)
+pub fn inspect_phase(home: &Path, bound: Option<&Deadline>) -> Result<Phase> {
+    let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;
+    phase(home, at, Files::open, bound)
 }
 /// A bounded CLI request reuses its verified state root for a short interval.
 pub(super) fn inspect_short(home: &Path, generated_at: String) -> Result<Phase> {
-    phase(home, generated_at, Files::open_retained)
+    phase(home, generated_at, Files::open_retained, None)
 }
-fn phase(home: &Path, at: String, files: fn(&Path) -> StoreResult<Files>) -> Result<Phase> {
+fn phase(
+    home: &Path,
+    at: String,
+    files: fn(&Path) -> StoreResult<Files>,
+    bound: Option<&Deadline>,
+) -> Result<Phase> {
     inspect_with(
         home,
         at,
         SqliteFactory::open_reader_with_phase,
         |files| recovery::missing_database(files, false, false),
         files,
+        bound,
     )
 }
 pub(super) fn inspect_diagnostic(home: &Path, at: String) -> Result<Phase> {
@@ -85,6 +89,7 @@ pub(super) fn inspect_diagnostic(home: &Path, at: String) -> Result<Phase> {
         SqliteFactory::open_reader_with_phase,
         |files| recovery::require_no_prior_store(files, false),
         Files::open,
+        None,
     )
 }
 fn inspect_with<T>(
@@ -93,6 +98,7 @@ fn inspect_with<T>(
     open: impl FnOnce(&StoreOptions) -> StoreResult<Read<T>>,
     missing_database: impl FnOnce(&Files) -> Result<()>,
     files: fn(&Path) -> StoreResult<Files>,
+    bound: Option<&Deadline>,
 ) -> Result<Setup<(Files, T)>> {
     match std::fs::symlink_metadata(home) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -115,9 +121,11 @@ fn inspect_with<T>(
     // A lock or config alone does not establish initialization. Surviving
     // identity/state records prevent an absent DB becoming first-time setup.
     let files = files(home).map_err(|e| store_error(&e))?;
+    let busy_timeout = Duration::from_millis(250);
+    let maximum_wait = bound.map(Deadline::remaining).transpose()?;
     match open(&StoreOptions {
         state_directory: home.to_owned(),
-        busy_timeout: Duration::from_millis(250),
+        busy_timeout: maximum_wait.map_or(busy_timeout, |wait| wait.min(busy_timeout)),
     })
     .map_err(|e| store_error(&e))?
     {

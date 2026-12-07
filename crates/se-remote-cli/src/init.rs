@@ -6,13 +6,17 @@
 use crate::{OwnerCommands, Presentation, invalid, pair, progress, required, text};
 use clap::ArgMatches;
 use se_core::ops::{IdentityOutcome, InitOutcome};
-use se_host::remote::{
-    LaunchPermissionChange, OwnerInput,
-    ssh::{prepare_image, run_verified_se_command, validate_destination},
+use se_host::{
+    client::lease::{CALL_TIMEOUT, Deadline},
+    remote::{
+        LaunchPermissionChange, OwnerInput,
+        ssh::{prepare_image, run_verified_se_command, validate_destination},
+    },
 };
-use se_store::remote::LaunchCandidate;
+use se_store::remote::{LaunchCandidate, launch_cursor_key};
 use se_types::{
     AgentId, IdempotencyKey, NativePath, ProjectId, Read, Result, SeError, remote::RemoteTarget,
+    terminal,
 };
 use serde::Serialize;
 use std::{
@@ -22,6 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +65,26 @@ struct InitReport {
     error: Option<serde_json::Value>,
     #[serde(skip_serializing)]
     remedy: Option<String>,
+}
+
+impl InitReport {
+    fn phase(&mut self, phase: &'static str, status: &'static str, detail: impl Into<String>) {
+        self.phases.push(PhaseReport {
+            phase,
+            status,
+            detail: detail.into(),
+        });
+    }
+    fn settled<T>(
+        &mut self,
+        host: &impl Presentation,
+        phase: &'static str,
+        result: Result<T>,
+    ) -> Option<T> {
+        result
+            .map_err(|error| fail_phase(host, self, phase, &error))
+            .ok()
+    }
 }
 
 struct InitArgs {
@@ -191,12 +216,10 @@ pub(crate) fn run<H: OwnerCommands + Presentation + 'static>(
     });
 
     if json {
-        serde_json::to_writer(
+        se_types::terminal::write_json_line(
             &mut *stdout,
             &serde_json::json!({"schema": "stateengine.remote-init/v1", "value": report}),
-        )
-        .map_err(io::Error::other)?;
-        writeln!(stdout)?;
+        )?;
     } else {
         write_human(&report, stdout)?;
     }
@@ -301,7 +324,9 @@ fn execute<H: OwnerCommands + Presentation + 'static>(
             Err(_) => work.await,
         }
     });
-
+    // An expired read-only inventory may still be inside a native syscall.
+    // Its worker checks cancellation before continuing, while the CLI returns.
+    runtime.shutdown_background();
     report
 }
 
@@ -317,19 +342,15 @@ async fn run_phases<H: OwnerCommands + Presentation + 'static>(
     else {
         return;
     };
-    let remote = match init_remote_project(
+    let initialized = init_remote_project(
         &args.destination,
         &dist_path,
         &args.remote_path,
         args.agent.as_deref(),
     )
-    .await
-    {
-        Ok(info) => info,
-        Err(err) => {
-            fail_phase(host, report, "init_remote_project", &err);
-            return;
-        }
+    .await;
+    let Some(remote) = report.settled(host, "init_remote_project", initialized) else {
+        return;
     };
     // Record the proved remote project receipt before validating any optional
     // worker mismatch so partial progress is never lost.
@@ -341,7 +362,7 @@ async fn run_phases<H: OwnerCommands + Presentation + 'static>(
             "remote agent registration",
             &format!(
                 "remote init returned agent '{}' instead of requested '{worker}'",
-                remote.agent_name.escape_debug()
+                terminal::line(&remote.agent_name)
             ),
         );
         fail_phase(host, report, "init_remote_project", &err);
@@ -350,34 +371,30 @@ async fn run_phases<H: OwnerCommands + Presentation + 'static>(
     record_remote_agent_and_phase(report, &remote);
 
     if !args.allow_launch {
-        report.phases.push(PhaseReport {
-            phase: "grant_launch_permission",
-            status: "skipped",
-            detail: format!(
+        report.phase(
+            "grant_launch_permission",
+            "skipped",
+            format!(
                 "not requested; run `se remote permissions --name {} --launch` to grant later",
                 args.alias
             ),
-        });
+        );
         report.complete = true;
         return;
     }
 
-    match grant_launch_consent(host, context, &args.alias, &remote, cancelled).await {
-        Ok(reused_grant) => {
-            report.launch_allowed = true;
-            report.phases.push(PhaseReport {
-                phase: "grant_launch_permission",
-                status: if reused_grant { "reused" } else { "ok" },
-                detail: format!(
-                    "launch consent active for {}/{}",
-                    remote.project_id, remote.agent_id
-                ),
-            });
-            report.complete = true;
-        }
-        Err(err) => {
-            fail_phase(host, report, "grant_launch_permission", &err);
-        }
+    let consent = grant_launch_consent(host, context, &args.alias, &remote, cancelled).await;
+    if let Some(reused_grant) = report.settled(host, "grant_launch_permission", consent) {
+        report.launch_allowed = true;
+        report.phase(
+            "grant_launch_permission",
+            if reused_grant { "reused" } else { "ok" },
+            format!(
+                "launch consent active for {}/{}",
+                remote.project_id, remote.agent_id
+            ),
+        );
+        report.complete = true;
     }
 }
 
@@ -389,7 +406,7 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
     progress: &mut dyn FnMut(se_host::remote::ssh::ImageProgress) -> Result<()>,
     report: &mut InitReport,
 ) -> Option<std::path::PathBuf> {
-    if let Err(err) = pair::request(
+    let prepared = pair::request(
         host,
         context,
         OwnerInput::PrepareAdd {
@@ -398,35 +415,24 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
         },
         Arc::clone(cancelled),
     )
-    .await
-    {
-        fail_phase(host, report, "prepare_local", &err);
-        return None;
-    }
-    report.phases.push(PhaseReport {
-        phase: "prepare_local",
-        status: "ok",
-        detail: format!("verified local owner and alias '{}'", args.alias),
-    });
+    .await;
+    report.settled(host, "prepare_local", prepared)?;
+    report.phase(
+        "prepare_local",
+        "ok",
+        format!("verified local owner and alias '{}'", args.alias),
+    );
 
-    let dist_path = match args.distribution.to_local() {
-        Ok(path) => path,
-        Err(err) => {
-            fail_phase(host, report, "stage_image", &err);
-            return None;
-        }
-    };
-    if let Err(err) = prepare_image(&args.destination, &dist_path, cancelled, progress).await {
-        fail_phase(host, report, "stage_image", &err);
-        return None;
-    }
-    report.phases.push(PhaseReport {
-        phase: "stage_image",
-        status: "ok",
-        detail: "verified remote StateEngine executable over SSH".into(),
-    });
+    let dist_path = report.settled(host, "stage_image", args.distribution.to_local())?;
+    let staged = prepare_image(&args.destination, &dist_path, cancelled, progress).await;
+    report.settled(host, "stage_image", staged)?;
+    report.phase(
+        "stage_image",
+        "ok",
+        "verified remote StateEngine executable over SSH",
+    );
 
-    let paired = match pair::request(
+    let paired = pair::request(
         host,
         context,
         OwnerInput::Add {
@@ -436,25 +442,16 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
         },
         Arc::clone(cancelled),
     )
-    .await
-    {
-        Ok(output) => output,
-        Err(err) => {
-            fail_phase(host, report, "pair_machine", &err);
-            return None;
-        }
-    };
+    .await;
+    let paired = report.settled(host, "pair_machine", paired)?;
     let reused = paired.value["reused"].as_bool() == Some(true);
     report.host = Some(paired.value["host"].clone());
-    report.phases.push(PhaseReport {
-        phase: "pair_machine",
-        status: if reused { "reused" } else { "ok" },
-        detail: format!(
-            "saved binding '{}' ({})",
-            args.alias,
-            if reused { "reused" } else { "new" }
-        ),
-    });
+    let binding = if reused { "reused" } else { "new" };
+    report.phase(
+        "pair_machine",
+        if reused { "reused" } else { "ok" },
+        format!("saved binding '{}' ({binding})", args.alias),
+    );
     Some(dist_path)
 }
 
@@ -525,21 +522,21 @@ fn record_remote_agent_and_phase(report: &mut InitReport, remote: &RemoteProject
         "name": remote.agent_name,
         "reused": remote.agent_reused,
     }));
-    report.phases.push(PhaseReport {
-        phase: "init_remote_project",
-        status: if remote.project_reused {
+    report.phase(
+        "init_remote_project",
+        if remote.project_reused {
             "reused"
         } else {
             "ok"
         },
-        detail: format!(
+        format!(
             "project {} ({}) with agent {} ({})",
-            remote.project_name.escape_debug(),
+            terminal::line(&remote.project_name),
             remote.project_id,
-            remote.agent_name.escape_debug(),
+            terminal::line(&remote.agent_name),
             remote.agent_id
         ),
-    });
+    );
 }
 
 async fn grant_launch_consent<H: OwnerCommands + 'static>(
@@ -553,39 +550,22 @@ async fn grant_launch_consent<H: OwnerCommands + 'static>(
         project: remote.project_id.clone(),
         agent: remote.agent_id.clone(),
     };
-    let mut after = None;
-    let candidate = loop {
-        let output = pair::request(
+    let inventory = Deadline::new(LAUNCH_INVENTORY_TIMEOUT, Arc::clone(cancelled))?;
+    let candidate = find_launch_candidate(&target, &inventory, async |after, bound: Deadline| {
+        pair::bounded_request(
             host,
             context,
             OwnerInput::PairingLaunchPermissions {
                 alias: alias.to_owned(),
-                after: after.clone(),
+                after,
                 change: None,
             },
-            Arc::clone(cancelled),
+            bound.stage(CALL_TIMEOUT)?,
         )
-        .await?;
-        let targets: Vec<LaunchCandidate> = serde_json::from_value(output.value["targets"].clone())
-            .map_err(|_| {
-                SeError::invalid(
-                    "launch pairing permissions",
-                    "a compatible destination agent inventory",
-                )
-            })?;
-        if let Some(found) = targets.into_iter().find(|c| c.target == target) {
-            break found;
-        }
-        if output.value["more"] != true {
-            return Err(SeError::invalid(
-                "launch pairing permissions",
-                "the initialized remote agent to appear in destination launch candidates",
-            ));
-        }
-        after = serde_json::from_value(output.value["next"].clone()).map_err(|_| {
-            SeError::invalid("launch pairing permissions", "a valid pagination cursor")
-        })?;
-    };
+        .await
+        .map(|output| output.value)
+    })
+    .await?;
 
     let expected_revision = match &candidate.permission {
         Read::Present { value } if value.allowed => return Ok(true),
@@ -618,6 +598,69 @@ async fn grant_launch_consent<H: OwnerCommands + 'static>(
     .await?;
     verify_grant_receipt(&receipt.value, &target)?;
     Ok(false)
+}
+
+const LAUNCH_INVENTORY_PAGES: usize = 256;
+const LAUNCH_INVENTORY_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(serde::Deserialize)]
+struct LaunchCandidatePage {
+    targets: Vec<LaunchCandidate>,
+    more: bool,
+    next: Option<RemoteTarget>,
+}
+
+async fn find_launch_candidate(
+    target: &RemoteTarget,
+    bound: &Deadline,
+    mut fetch: impl AsyncFnMut(Option<RemoteTarget>, Deadline) -> Result<serde_json::Value>,
+) -> Result<LaunchCandidate> {
+    let subject = "launch pairing permissions";
+    let invalid = |expected| SeError::invalid(subject, expected);
+    let cancelled = bound.cancelled();
+    let mut after = None;
+    let mut previous = None;
+    for _ in 0..LAUNCH_INVENTORY_PAGES {
+        bound.remaining()?;
+        let value = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(bound.at().into()) => {
+                cancelled.store(true, Ordering::Release);
+                return Err(SeError::new(se_types::Detail::DeadlineExceeded(
+                    se_types::details::DeadlineExceeded {
+                        op: subject.into(),
+                        deadline_ms: bound.budget().as_millis() as u64,
+                    },
+                )));
+            }
+            result = fetch(after.take(), bound.clone()) => result?,
+        };
+        bound.remaining()?;
+        let page: LaunchCandidatePage = serde_json::from_value(value)
+            .map_err(|_| invalid("a compatible destination agent inventory"))?;
+        if page.more {
+            let next = page
+                .next
+                .filter(|next| page.targets.last().is_some_and(|row| row.target == *next));
+            let next =
+                next.ok_or_else(|| invalid("a valid pagination cursor at the end of each page"))?;
+            let order = launch_cursor_key(&next)?;
+            if previous.is_some_and(|last| order <= last) {
+                return Err(invalid("a strictly advancing pagination cursor"));
+            }
+            previous = Some(order);
+            after = Some(next);
+        }
+        if let Some(found) = page.targets.into_iter().find(|row| row.target == *target) {
+            return Ok(found);
+        }
+        if !page.more {
+            return Err(invalid(
+                "the initialized remote agent to appear in destination launch candidates",
+            ));
+        }
+    }
+    Err(invalid("a destination inventory within the 256-page limit"))
 }
 
 fn verify_grant_receipt(value: &serde_json::Value, expected: &RemoteTarget) -> Result<()> {
@@ -662,51 +705,25 @@ fn fail_phase<H: Presentation>(
     let detail = escaped
         .as_ref()
         .map(|env| env.message().to_owned())
-        .unwrap_or_else(|| error.to_string().escape_debug().to_string());
+        .unwrap_or_else(|| terminal::line(&error.to_string()).into_owned());
     let remedy = escaped.as_ref().map(|env| env.remedy().text.clone());
     let error_json = escaped
         .and_then(|env| serde_json::to_value(env).ok())
         .or_else(|| Some(serde_json::json!({"message": detail})));
-    report.phases.push(PhaseReport {
-        phase,
-        status: "failed",
-        detail,
-    });
+    report.phase(phase, "failed", detail);
     report.remedy = remedy;
     report.error = error_json;
 }
 
-fn sanitize_terminal_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            out.extend(ch.escape_debug());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 fn write_human(report: &InitReport, out: &mut impl Write) -> io::Result<()> {
-    let alias = sanitize_terminal_text(&report.alias);
-    let destination = sanitize_terminal_text(&report.destination);
-    let remote_path = sanitize_terminal_text(&report.remote_path);
+    let alias = terminal::line(&report.alias);
+    let destination = terminal::line(&report.destination);
+    let remote_path = terminal::line(&report.remote_path);
     if report.complete {
         writeln!(
             out,
             "Initialized remote '{alias}' ({destination}:{remote_path})."
         )?;
-        for phase in &report.phases {
-            writeln!(
-                out,
-                "  [{}] {}: {}",
-                phase.status,
-                phase.phase,
-                sanitize_terminal_text(&phase.detail)
-            )?;
-        }
-        writeln!(out, "Next: se remote list --host {alias}")?;
     } else {
         let partial = report
             .phases
@@ -721,24 +738,26 @@ fn write_human(report: &InitReport, out: &mut impl Write) -> io::Result<()> {
             out,
             "Remote init for '{alias}' ({destination}:{remote_path}) {headline}:"
         )?;
-        for phase in &report.phases {
-            writeln!(
-                out,
-                "  [{}] {}: {}",
-                phase.status,
-                phase.phase,
-                sanitize_terminal_text(&phase.detail)
-            )?;
-        }
-        if let Some(remedy) = report.remedy.as_deref().filter(|r| !r.is_empty()) {
-            writeln!(out, "Remedy: {}", sanitize_terminal_text(remedy))?;
-        }
+    }
+    for phase in &report.phases {
         writeln!(
             out,
-            "Next: resolve the reported error, then rerun your original `se remote init` command to continue from the completed phases."
+            "  [{}] {}: {}",
+            phase.status,
+            phase.phase,
+            terminal::line(&phase.detail)
         )?;
     }
-    Ok(())
+    if report.complete {
+        return writeln!(out, "Next: se remote list --host {alias}");
+    }
+    if let Some(remedy) = report.remedy.as_deref().filter(|r| !r.is_empty()) {
+        writeln!(out, "Remedy: {}", terminal::line(remedy))?;
+    }
+    writeln!(
+        out,
+        "Next: resolve the reported error, then rerun your original `se remote init` command to continue from the completed phases."
+    )
 }
 
 #[cfg(test)]

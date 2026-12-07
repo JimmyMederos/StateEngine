@@ -1,5 +1,5 @@
 //! Private replay positions carried only inside an authenticated encrypted cursor.
-use super::*;
+use crate::{StoreId, StorePosition, StoreResult, error::invalid};
 const LENGTH: usize = 33;
 /// Fixed, versioned plaintext for the host cursor cipher. Never send or log these
 /// bytes: they contain private store ordering. Bind grant, target, revision and

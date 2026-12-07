@@ -358,7 +358,7 @@ fn batch(
     })
 }
 fn commit(host: &mut SqliteHost, batch: AtomicBatch) -> StoreResult<CommitReceipt> {
-    let (mut results, _) = host.engine.group(vec![batch], true)?;
+    let (mut results, _) = host.engine.group(vec![(batch, None)], true)?;
     results
         .pop()
         .ok_or_else(|| invalid("erasure commit returned no receipt"))?

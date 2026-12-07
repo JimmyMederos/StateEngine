@@ -39,6 +39,7 @@ struct Shared {
 }
 struct Request {
     batch: AtomicBatch,
+    stop: Option<Arc<crate::remote::RemoteStopAuthority>>,
     reply: Reply<CommitReceipt>,
     queued: Instant,
     bytes: usize,
@@ -143,7 +144,19 @@ impl Shared {
 impl WriterClient for SqliteClient {
     type Completion = Completion<CommitReceipt>;
     fn submit(&self, batch: AtomicBatch) -> StoreResult<Self::Completion> {
+        self.submit_with_stop_context(batch, None)
+    }
+}
+impl SqliteClient {
+    /// A fenced stop retains its exact selection until the writer verifies it.
+    pub fn submit_with_stop_context(
+        &self,
+        batch: AtomicBatch,
+        stop: Option<Arc<crate::remote::RemoteStopAuthority>>,
+    ) -> StoreResult<Completion<CommitReceipt>> {
         let (bytes, materialized) = crate::transaction::batch_sizes(&batch)?;
+        // Stop context has a fixed number of bounded IDs, with no free text.
+        let bytes = bytes.saturating_add(if stop.is_some() { 4096 } else { 0 });
         if materialized > self.shared.group_limit {
             return Err(fail(
                 StoreErrorCode::BodyTooLarge,
@@ -186,6 +199,7 @@ impl WriterClient for SqliteClient {
         self.sender
             .try_send(Command::Append(Request {
                 batch,
+                stop,
                 reply,
                 queued: Instant::now(),
                 bytes,

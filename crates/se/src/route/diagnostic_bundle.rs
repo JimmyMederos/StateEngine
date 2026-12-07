@@ -173,13 +173,8 @@ fn require_owner(cx: &Bootstrap, op: &AnyOp) -> Result<()> {
         let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;
         match setup::inspect_diagnostic(&cx.home, at)? {
             setup::Setup::Present((files, (_, mut phase))) => {
-                let admitted = admit::observe_with_mode(
-                    cx,
-                    &mut phase,
-                    &files,
-                    se_host::OwnerInventoryMode::Strict,
-                )
-                .and_then(|caller| se_core::admission::authorize(op.meta(), &caller.admission));
+                let admitted = admit::observe(cx, &mut phase, &files)
+                    .and_then(|caller| se_core::admission::authorize(op.meta(), &caller.admission));
                 let closed = phase
                     .close()
                     .map_err(|error| se_core::store_error::store_error(&error));

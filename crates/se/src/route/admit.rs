@@ -4,6 +4,7 @@
 use super::{files::Files, owner};
 use crate::bootstrap::Bootstrap;
 use se_core::{admission::HumanTerminal, scope, store_error::store_error};
+use se_host::client::lease::Deadline;
 use se_store::{Actor, Admission, CredentialState, ReadPhase, Scope};
 use se_types::{Read, Result, SeError};
 use sha2::{Digest, Sha256};
@@ -91,9 +92,8 @@ pub fn seat_in_coordination_home(
     secret: &se_types::Secret,
 ) -> Result<bool> {
     use se_store::Snapshot;
-    let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;
     let super::setup::Setup::Present((_files, (_reader, phase))) =
-        super::setup::inspect_phase(home, at)?
+        super::setup::inspect_phase(home, None)?
     else {
         return Err(scope::unreadable(
             "seat scope",
@@ -156,13 +156,14 @@ pub struct Caller {
     pub owner: Option<owner::FileOwner>,
 }
 pub fn observe(cx: &Bootstrap, phase: &mut ReadPhase, files: &Files) -> Result<Caller> {
-    observe_with_mode(cx, phase, files, se_host::OwnerInventoryMode::Strict)
+    observe_with_mode(cx, phase, files, se_host::OwnerInventoryMode::Strict, None)
 }
 pub fn observe_with_mode(
     cx: &Bootstrap,
     phase: &mut ReadPhase,
     files: &Files,
     mode: se_host::OwnerInventoryMode,
+    bound: Option<&Deadline>,
 ) -> Result<Caller> {
     if let Some(secret) = &cx.session {
         let record = scope::require_present(
@@ -203,9 +204,16 @@ pub fn observe_with_mode(
             owner: None,
         });
     }
+    let mut budget = owner::budget()?;
+    if let Some(bound) = bound {
+        budget.deadline = budget.deadline.min(bound.remaining()?);
+    }
     let inventory = phase
-        .owner_guard(files, owner::budget()?)
+        .owner_guard(files, budget)
         .map_err(|error| store_error(&error))?;
+    if let Some(bound) = bound {
+        bound.remaining()?;
+    }
     let [human] = inventory.owners.as_slice() else {
         return Err(scope::unreadable(
             "store owner",

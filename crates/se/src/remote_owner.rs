@@ -1,13 +1,13 @@
 //! Native Owner execution and shared CLI formatting adapt the remote command crate.
 use clap::Command;
 use se_core::ops::{AnyOp, AnyOutput};
+use se_host::client::lease::{CALL_TIMEOUT, Deadline};
 pub(crate) use se_remote_cli::Input;
 use se_types::{RenderCx, Result, SeError};
 use std::{
     ffi::OsString,
     io::{self, Write},
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
 };
 struct Host;
 
@@ -29,19 +29,21 @@ impl se_remote_cli::OwnerCommands for Host {
         context: &Self::Context,
         input: Input,
     ) -> Result<se_host::OperationOutput> {
-        crate::route::remote_owner::execute(context, input)
+        let bound = Deadline::new(CALL_TIMEOUT, std::sync::Arc::default())?;
+        crate::route::remote_owner::execute_bounded(context, input, &bound)
     }
-    fn execute_owner_with_cancel(
+    fn execute_owner_bounded(
         &self,
         home: PathBuf,
         no_color: bool,
         json: bool,
         input: Input,
-        cancelled: Arc<AtomicBool>,
+        bound: Deadline,
     ) -> Result<se_host::OperationOutput> {
+        bound.remaining()?;
         let context =
             crate::bootstrap::Bootstrap::resolve_remote_owner(Some(home), no_color, json)?;
-        crate::route::remote_owner::execute_with_cancel(&context, input, cancelled)
+        crate::route::remote_owner::execute_bounded(&context, input, &bound)
     }
 }
 impl se_remote_cli::Presentation for Host {

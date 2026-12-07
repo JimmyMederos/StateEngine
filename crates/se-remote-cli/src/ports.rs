@@ -2,12 +2,12 @@
 use crate::Input;
 use clap::Command;
 use se_core::ops::AnyOutput;
+use se_host::client::lease::Deadline;
 use se_types::{ErrorEnvelope, RenderCx, Result, SeError};
 use std::{
     ffi::OsString,
     io::{self, Write},
     path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
 };
 
 pub trait OwnerCommands: Sync {
@@ -24,13 +24,13 @@ pub trait OwnerCommands: Sync {
         context: &Self::Context,
         input: Input,
     ) -> Result<se_host::OperationOutput>;
-    fn execute_owner_with_cancel(
+    fn execute_owner_bounded(
         &self,
         home: PathBuf,
         no_color: bool,
         json: bool,
         input: Input,
-        cancelled: Arc<AtomicBool>,
+        bound: Deadline,
     ) -> Result<se_host::OperationOutput>;
 }
 

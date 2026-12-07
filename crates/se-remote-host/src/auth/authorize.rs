@@ -102,9 +102,9 @@ impl Security {
             se_core::remote::authorize_launch(grant, target, permission, now()?)?
         } else if let RemoteRequest::Stop(input) = &invocation.request {
             let launched = self.store.read(|phase| {
-                phase.remote_launched_session(&grant.principal, &input.target, &input.session)
+                phase.remote_launched_session(&attribution, &input.target, &input.session)
             })?;
-            se_core::remote::authorize_stop(grant, input, launched, now()?)?
+            se_core::remote::authorize_stop(grant, input, &attribution, launched, now()?)?
         } else {
             se_core::remote::authorize(grant, verb, targets, now()?)?
         };

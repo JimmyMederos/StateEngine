@@ -72,14 +72,14 @@ fn a_far_default_remedy_escapes_tabs_and_c1_controls() -> Check {
 }
 
 #[test]
-fn local_messages_and_remedies_keep_their_exact_bytes() -> Check {
+fn local_diagnostics_escape_terminal_controls_and_keep_line_breaks() -> Check {
     let error = hostile(false)?;
     for json in [false, true] {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         render_error::write(&error, &RenderCx::default(), json, &mut out, &mut err)?;
         assert_eq!(
             String::from_utf8(err)?,
-            "error[listener-unavailable]: Listener peer\u{1b}: [2J\nforged\rline\n  fix: remedy\u{1b}]52;c;synthetic\u{7}\nforged\rline\n"
+            "error[listener-unavailable]: Listener peer\\u{1b}: [2J\nforged\\rline\n  fix: remedy\\u{1b}]52;c;synthetic\\u{7}\nforged\\rline\n"
         );
         if json {
             let v: serde_json::Value = serde_json::from_slice(&out)?;

@@ -42,10 +42,8 @@ pub(crate) fn validate_launch(
         super::delegate::require_worker(c, info, &grant, anchor, &record.target)?;
     }
     launch_permission::require_saved_target(c, &record.target)?;
-    let project = crate::identity::key(c, "project", record.target.project.as_str(), &[0], false)?;
-    let namespace =
-        crate::identity::scope_key(c, &Scope::Project(record.target.project.clone()), false)?;
-    let agent = crate::identity::key(c, "agent", record.target.agent.as_str(), &namespace, false)?;
+    let (project, agent) =
+        super::delegate::principal_key(c, &record.target.project, &record.target.agent)?;
     let profile: i64 = c
         .query_row(
             "SELECT revision FROM profiles WHERE project_id=? AND agent_id=?",
@@ -99,22 +97,9 @@ pub(super) fn consented(
     stamp: &se_types::remote::RemoteAttribution,
     consent: &se_types::remote::RemoteTarget,
 ) -> StoreResult<GrantRecord> {
-    let grant = read::grant(c, &stamp.grant)?.ok_or_else(denied)?;
+    let grant = read::grant_for(c, batch, info, now, stamp, &consent.project)?;
     let permission = launch_permission::permission(c, &grant.grant, consent)?.ok_or_else(denied)?;
-    if !permission.allowed
-        || grant.state != GrantState::Active
-        || grant.expires_at_us <= now
-        || grant.store != info.id
-        || stamp.store != info.id
-        || stamp.host != grant.host
-        || stamp.principal != grant.principal
-        || stamp.device != grant.device
-        || stamp.authority_revision != grant.authority_revision.value.get()
-        || !grant.subject.admits_source(stamp.source.as_ref())
-        || batch.admission.actor != Actor::Remote(grant.principal.clone())
-        || batch.admission.session.is_some()
-        || batch.admission.scope != Scope::Project(consent.project.clone())
-    {
+    if !permission.allowed {
         return Err(denied());
     }
     Ok(grant)
@@ -133,9 +118,7 @@ pub(crate) fn apply(
     {
         return Err(denied());
     }
-    let p = crate::identity::key(c, "project", record.target.project.as_str(), &[0], false)?;
-    let scope = crate::identity::scope_key(c, &h.scope, false)?;
-    let a = crate::identity::key(c, "agent", record.target.agent.as_str(), &scope, false)?;
+    let (p, a) = super::delegate::principal_key(c, &record.target.project, &record.target.agent)?;
     let session = key(record.session.as_str())?;
     let valid:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=? AND agent_id=? AND session_id=?)",
         rusqlite::params![p,a,session],|r|r.get(0)).map_err(sql)?;
@@ -157,19 +140,58 @@ pub(crate) fn target_owned(
     {
         return Ok(true);
     }
-    let p = crate::identity::key(c, "project", target.project.as_str(), &[0], false)?;
-    let scope = crate::identity::scope_key(c, &Scope::Project(target.project.clone()), false)?;
-    let a = crate::identity::key(c, "agent", target.agent.as_str(), &scope, false)?;
+    let (p, a) = super::delegate::principal_key(c, &target.project, &target.agent)?;
     c.query_row("SELECT EXISTS(SELECT 1 FROM remote_launch_attribution WHERE grant_id=? AND project_id=? AND agent_id=?)",
         rusqlite::params![key(grant.as_str())?,p,a],|r|r.get(0)).map_err(sql)
 }
 
+fn recorded_launch(
+    c: &Connection,
+    caller: &se_types::remote::RemoteAttribution,
+    target: &se_types::remote::RemoteTarget,
+    session: &se_types::SessionId,
+) -> StoreResult<Option<LaunchAttribution>> {
+    let Some(session_key) = crate::identity::canonical(session.as_str()) else {
+        return Ok(None);
+    };
+    let (project, agent) = super::delegate::principal_key(c, &target.project, &target.agent)?;
+    c.query_row(
+        "SELECT a.facts FROM remote_launch_attribution a JOIN remote_grants g ON g.grant_id=a.grant_id WHERE g.principal_id=? AND a.project_id=? AND a.agent_id=? AND a.session_id=?",
+        rusqlite::params![key(caller.principal.as_str())?, project, agent, session_key],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(sql)?
+    .map(decode::<LaunchAttribution>)
+    .transpose()
+    .map(|record| record.filter(|launch| launch.target == *target && launch.session == *session && launch.may_be_stopped_by(caller)))
+}
+
+pub(crate) fn validate_stop_write(
+    c: &Connection,
+    batch: &AtomicBatch,
+    info: &StoreInfo,
+    authority: &RemoteStopAuthority,
+) -> StoreResult<()> {
+    ready(info)?;
+    let caller = &authority.caller;
+    if info.schema_version < 11 {
+        return Err(denied());
+    }
+    // Sampled here, not inherited: a stop that waited out a busy writer must be
+    // judged by the clock at the moment of the decision, never the one it queued on.
+    let now = crate::connection::now()?;
+    read::grant_for(c, batch, info, now, caller, &authority.target.project)?;
+    let record =
+        recorded_launch(c, caller, &authority.target, &authority.session)?.ok_or_else(denied)?;
+    super::launch_continue::require_stop_events(batch, &record)
+}
+
 impl ReadPhase {
-    /// A paired principal's own launch of one session: the only authority for
-    /// remote stop, or why none exists. Uses the same principal join as the store's continuation check.
+    /// Find a launch of this exact session that the current caller may stop.
     pub fn remote_launched_session(
         &self,
-        principal: &se_types::RemotePrincipalId,
+        caller: &se_types::remote::RemoteAttribution,
         target: &se_types::remote::RemoteTarget,
         session: &se_types::SessionId,
     ) -> StoreResult<se_types::Read<LaunchAttribution>> {
@@ -179,31 +201,10 @@ impl ReadPhase {
                 checked: "this store predates recorded remote launches".into(),
             });
         }
-        let Some(session_key) = crate::identity::canonical(session.as_str()) else {
-            return Ok(se_types::Read::Absent {
-                checked: "remote launches record only canonical session IDs".into(),
-            });
-        };
-        let project =
-            crate::identity::key(&self.db, "project", target.project.as_str(), &[0], false)?;
-        let scope =
-            crate::identity::scope_key(&self.db, &Scope::Project(target.project.clone()), false)?;
-        let agent = crate::identity::key(&self.db, "agent", target.agent.as_str(), &scope, false)?;
-        let facts: Option<String> = self
-            .db
-            .query_row(
-                "SELECT a.facts FROM remote_launch_attribution a JOIN remote_grants g ON g.grant_id=a.grant_id WHERE g.principal_id=? AND a.project_id=? AND a.agent_id=? AND a.session_id=?",
-                rusqlite::params![key(principal.as_str())?, project, agent, session_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql)?;
-        Ok(match facts {
-            Some(facts) => se_types::Read::Present {
-                value: decode(facts)?,
-            },
-            None => se_types::Read::Absent {
-                checked: "this paired machine did not launch that session of that agent".into(),
+        Ok(match recorded_launch(&self.db, caller, target, session)? {
+            Some(value) => se_types::Read::Present { value },
+            _ => se_types::Read::Absent {
+                checked: "no launch by this caller for that exact agent and session".into(),
             },
         })
     }

@@ -137,6 +137,29 @@ pub struct LaunchAttribution {
     pub delegated_from: Option<RemoteTarget>,
 }
 
+impl LaunchAttribution {
+    /// The source Owner may stop any launch of this paired principal in the
+    /// selected project. An agent needs the exact recorded source address.
+    /// A new, independently verified session of that agent can retry its stop.
+    pub fn may_be_stopped_by(&self, caller: &RemoteAttribution) -> bool {
+        self.attribution.principal == caller.principal
+            && caller.source.as_ref().is_none_or(|source| {
+                self.attribution.source.as_ref().is_some_and(|origin| {
+                    origin.host == source.host
+                        && origin.project == source.project
+                        && origin.agent == source.agent
+                })
+            })
+    }
+}
+
+/// Immutable caller and launch selection carried to each fenced stop write.
+pub struct RemoteStopAuthority {
+    pub caller: RemoteAttribution,
+    pub target: RemoteTarget,
+    pub session: SessionId,
+}
+
 /// Native proof that this remote caller created one temporary worker under
 /// the launch consent of `anchor`, in the same atomic batch as the worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,4 +171,6 @@ pub struct DelegateAttribution {
 }
 
 mod mailbox;
+mod position;
 pub use mailbox::*;
+pub use position::{position_from_payload, position_payload};

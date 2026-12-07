@@ -22,16 +22,21 @@ fn native_inputs_are_narrow_and_output_cannot_decide_permissions() -> Result<()>
         assert!(classify(&event("Bash", serde_json::json!({"command":command}))).is_none());
     }
     assert!(classify(&event("Grep", serde_json::json!({"pattern":"alpha.*"}))).is_none());
-    let mut text = "Atlas indexed context (sample)".to_owned();
+    let mut text = "Atlas indexed context (sample) \u{009b}\u{202e}".to_owned();
     for _ in 0..30 {
         add(&mut text, "调用者: λ界.ts:23".into());
     }
     let output =
         encode(&text).ok_or_else(|| se_types::SeError::invalid("hook test", "bounded JSON"))?;
     assert!(output.len() <= 600);
+    assert!(output.contains(r"\u009b\u202e"));
+    assert!(!output.contains(['\u{009b}', '\u{202e}']));
+    // The raw JSON fits, but repeating a two-byte control expands past the cap.
+    assert!(encode(&"\u{009b}".repeat(100)).is_none());
     let value: serde_json::Value = serde_json::from_str(&output)
         .map_err(|e| se_types::SeError::invalid("hook JSON", &e.to_string()))?;
     assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(value["hookSpecificOutput"]["additionalContext"], text);
     assert_eq!(
         value["hookSpecificOutput"].as_object().map(|v| v.len()),
         Some(2)

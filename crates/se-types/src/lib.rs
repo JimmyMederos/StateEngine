@@ -20,6 +20,7 @@ mod receipt;
 pub mod remote;
 mod sensitive;
 mod surface;
+pub mod terminal;
 mod work_message;
 pub use error::*;
 pub use hex::{decode_hex, hex_lower, is_lower_hex};

@@ -48,7 +48,7 @@ pub(super) fn execute(
             r.bytes,
             r.batch.request.as_ref().map(|r| r.key.clone()),
         ));
-        batches.push(r.batch);
+        batches.push((r.batch, r.stop));
     }
     let result = host
         .engine

@@ -444,7 +444,7 @@ impl DirectStore for SqliteDirect {
                 "direct generation changed",
             ));
         }
-        let (mut results, _) = self.engine.group(vec![batch], false)?;
+        let (mut results, _) = self.engine.group(vec![(batch, None)], false)?;
         results
             .pop()
             .ok_or_else(|| invalid("direct commit returned no operation"))?
@@ -498,7 +498,7 @@ impl HostStore for SqliteHost {
                 "exclusive ownership requires one runtime.owner fact",
             ));
         }
-        let (mut r, _) = self.engine.group(vec![b], true)?;
+        let (mut r, _) = self.engine.group(vec![(b, None)], true)?;
         r.pop()
             .ok_or_else(|| invalid("ownership receipt missing"))?
     }

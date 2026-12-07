@@ -46,16 +46,14 @@ fn send_status<T: Serialize>(
     out: &mut impl Write,
 ) -> io::Result<()> {
     if json {
-        serde_json::to_writer(
+        se_types::terminal::write_json_line(
             &mut *out,
             &SendStatus {
                 schema,
                 status,
                 binding,
             },
-        )
-        .map_err(io::Error::other)?;
-        writeln!(out)?;
+        )?;
     } else {
         writeln!(out, "{description}; no durable receipt yet")?;
     }
@@ -104,8 +102,7 @@ fn error(
                 .map_err(io::Error::other)?;
         let envelope = host.escape_far_text(envelope);
         if key.is_none() && original_key.is_none() {
-            serde_json::to_writer(&mut *out, &envelope).map_err(io::Error::other)?;
-            writeln!(out)?;
+            se_types::terminal::write_json_line(&mut *out, &envelope)?;
             out.flush()?;
             return Ok(1);
         }
@@ -115,8 +112,10 @@ fn error(
             "failed"
         };
         // No plain banners on structured stderr and no error copied to stdout.
-        serde_json::to_writer(&mut *out,&serde_json::json!({"schema":"stateengine.remote-send-status/v1","status":status,"binding":key,"idempotency_key":original_key,"error":envelope})).map_err(io::Error::other)?;
-        writeln!(out)?;
+        se_types::terminal::write_json_line(
+            &mut *out,
+            &serde_json::json!({"schema":"stateengine.remote-send-status/v1","status":status,"binding":key,"idempotency_key":original_key,"error":envelope}),
+        )?;
         out.flush()?;
         Ok(1)
     } else {
@@ -411,8 +410,8 @@ mod tests {
             if !envelope.body().far() {
                 return envelope;
             }
-            let message = envelope.message().escape_debug().to_string();
-            let remedy_text = envelope.remedy().text.escape_debug().to_string();
+            let message = se_types::terminal::line(envelope.message()).into_owned();
+            let remedy_text = se_types::terminal::line(&envelope.remedy().text).into_owned();
             envelope.with_terminal_text(message, remedy_text)
         }
 

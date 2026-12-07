@@ -37,7 +37,8 @@ pub(super) fn emit(
     let mut write = || -> std::io::Result<()> {
         diagnostic(&format!("Plan: repair {id} only at {target}; {effect}."))?;
         if json_output {
-            diagnostic(&serde_json::to_string(plan).map_err(std::io::Error::other)?)?;
+            let record = serde_json::to_string(plan).map_err(std::io::Error::other)?;
+            diagnostic(&se_types::terminal::json(&record))?;
         }
         Ok(())
     };

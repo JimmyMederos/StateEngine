@@ -1,4 +1,5 @@
 use super::*;
+type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 
 #[test]
 fn parse_init_envelope_refuses_unrecognized_outcomes() {
@@ -9,63 +10,49 @@ fn parse_init_envelope_refuses_unrecognized_outcomes() {
     assert!(parse_init_envelope(bad_agent).is_err());
 }
 
-#[test]
-fn exit_code_is_two_on_partial_progress_and_one_without_progress() {
-    let mut report = InitReport {
+fn failed_report(path: &str, detail: &str, remedy: &str) -> InitReport {
+    InitReport {
         complete: false,
         alias: "box".into(),
         destination: "box".into(),
-        remote_path: "/srv/repo".into(),
+        remote_path: path.into(),
         host: None,
         project: None,
         agent: None,
         launch_allowed: false,
         phases: vec![PhaseReport {
-            phase: "prepare_local",
+            phase: "init_remote_project",
             status: "failed",
-            detail: "boom".into(),
+            detail: detail.into(),
         }],
         error: None,
-        remedy: Some("fix it".into()),
-    };
-    assert_eq!(exit_code_for(&report), 1);
+        remedy: Some(remedy.into()),
+    }
+}
+
+fn record_progress(report: &mut InitReport) {
     report.phases.insert(
         0,
         PhaseReport {
             phase: "prepare_local",
             status: "ok",
-            detail: "ok".into(),
+            detail: "verified".into(),
         },
     );
+}
+
+#[test]
+fn exit_code_is_two_on_partial_progress_and_one_without_progress() {
+    let mut report = failed_report("/srv/repo", "boom", "fix it");
+    assert_eq!(exit_code_for(&report), 1);
+    record_progress(&mut report);
     assert_eq!(exit_code_for(&report), 2);
 }
 
 #[test]
 fn human_output_escapes_control_chars_and_includes_remedy_and_rerun() -> io::Result<()> {
-    let report = InitReport {
-        complete: false,
-        alias: "box".into(),
-        destination: "box".into(),
-        remote_path: "/srv/repo".into(),
-        host: None,
-        project: None,
-        agent: None,
-        launch_allowed: false,
-        phases: vec![
-            PhaseReport {
-                phase: "prepare_local",
-                status: "ok",
-                detail: "verified".into(),
-            },
-            PhaseReport {
-                phase: "init_remote_project",
-                status: "failed",
-                detail: "peer \u{1b}[31mboom".into(),
-            },
-        ],
-        error: None,
-        remedy: Some("fix \u{1b}[1mnow".into()),
-    };
+    let mut report = failed_report("/srv/repo", "peer \u{1b}[31mboom", "fix \u{1b}[1mnow");
+    record_progress(&mut report);
     let mut out = Vec::new();
     write_human(&report, &mut out)?;
     let rendered = String::from_utf8_lossy(&out);
@@ -85,30 +72,8 @@ fn human_output_escapes_control_chars_and_includes_remedy_and_rerun() -> io::Res
 
 #[test]
 fn human_output_rerun_uses_shell_safe_plain_instruction_for_windows_paths() -> io::Result<()> {
-    let report = InitReport {
-        complete: false,
-        alias: "build".into(),
-        destination: "dev@build-box".into(),
-        remote_path: r"C:\work\my repo".into(),
-        host: None,
-        project: None,
-        agent: None,
-        launch_allowed: false,
-        phases: vec![
-            PhaseReport {
-                phase: "prepare_local",
-                status: "ok",
-                detail: "verified".into(),
-            },
-            PhaseReport {
-                phase: "grant_launch_permission",
-                status: "failed",
-                detail: "timeout".into(),
-            },
-        ],
-        error: None,
-        remedy: Some("retry when reachable".into()),
-    };
+    let mut report = failed_report(r"C:\work\my repo", "timeout", "retry when reachable");
+    record_progress(&mut report);
     let mut out = Vec::new();
     write_human(&report, &mut out)?;
     let rendered = String::from_utf8_lossy(&out);
@@ -118,5 +83,101 @@ fn human_output_rerun_uses_shell_safe_plain_instruction_for_windows_paths() -> i
             "Next: resolve the reported error, then rerun your original `se remote init` command to continue from the completed phases."
         )
     );
+    Ok(())
+}
+
+fn target(order: u64) -> Result<RemoteTarget> {
+    Ok(RemoteTarget {
+        project: ProjectId::from_parts(1, [0; 10])?,
+        agent: AgentId::from_parts(order, [0; 10])?,
+    })
+}
+
+fn inventory_page(row: &RemoteTarget) -> serde_json::Value {
+    serde_json::json!({
+        "targets": [{
+            "target": row, "project_name": "fixture", "agent_name": "worker",
+            "profile": {"state": "absent", "checked": "fixture"},
+            "permission": {"state": "absent", "checked": "fixture"}
+        }],
+        "more": true, "next": row
+    })
+}
+
+fn deadline() -> Result<Deadline> {
+    Deadline::new(LAUNCH_INVENTORY_TIMEOUT, Arc::default())
+}
+
+#[tokio::test]
+async fn launch_inventory_refuses_repeated_and_decreasing_cursors() -> Check {
+    for second in [1, 2] {
+        let mut pages = [
+            inventory_page(&target(2)?),
+            inventory_page(&target(second)?),
+        ]
+        .into_iter();
+        let error = find_launch_candidate(&target(9)?, &deadline()?, async |_, _| {
+            pages
+                .next()
+                .ok_or_else(|| SeError::invalid("fixture", "at most two fetches"))
+        })
+        .await
+        .err()
+        .ok_or("inventory accepted a repeated or decreasing cursor")?;
+        assert!(error.to_string().contains("strictly advancing"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_inventory_stops_at_its_page_ceiling() -> Check {
+    let mut pages = 0;
+    let mut previous = None;
+    let error = find_launch_candidate(&target(300)?, &deadline()?, async |after, _| {
+        assert_eq!(after, previous);
+        pages += 1;
+        let row = target(pages)?;
+        let page = inventory_page(&row);
+        previous = Some(row);
+        Ok(page)
+    })
+    .await
+    .err()
+    .ok_or("inventory fetched beyond its ceiling")?;
+    assert_eq!(pages as usize, LAUNCH_INVENTORY_PAGES);
+    assert!(error.to_string().contains("256-page limit"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn launch_inventory_honors_cancellation_before_fetching() -> Check {
+    let bound = deadline()?;
+    bound.cancelled().store(true, Ordering::Release);
+    let error = find_launch_candidate(&target(9)?, &bound, async |_, _| {
+        panic!("cancelled inventory issued another request");
+    })
+    .await
+    .err()
+    .ok_or("cancelled inventory succeeded")?;
+    assert_eq!(error.code(), se_types::Code::Cancelled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_inventory_fetch_releases_the_caller_at_the_deadline() -> Result<()> {
+    let bound = Deadline::new(Duration::from_millis(100), Arc::default())?;
+    let stalled = std::cell::Cell::new(false);
+    let target = target(9)?;
+    let lookup = find_launch_candidate(&target, &bound, async |_, worker_bound: Deadline| {
+        assert_eq!(worker_bound.at(), bound.at());
+        stalled.set(true);
+        std::future::pending().await
+    });
+    let result = tokio::time::timeout(Duration::from_secs(1), lookup)
+        .await
+        .map_err(|_| SeError::invalid("fixture", "a lookup that releases a stalled fetch"))?;
+    assert!(stalled.get());
+    assert!(bound.cancelled().load(Ordering::Acquire));
+    assert!(matches!(result, Err(error) if error.code() == se_types::Code::DeadlineExceeded));
     Ok(())
 }

@@ -289,7 +289,10 @@ pub fn read_replace_custody(arguments: &[OsString]) -> Result<i32> {
     if !custody.inherited_path_edits.is_empty() {
         let edits_json = serde_json::to_string(&custody.inherited_path_edits)
             .map_err(|e| se_core::scope::unreadable("inherited PATH custody", &e.to_string()))?;
-        println!("inherited_path_edits={edits_json}");
+        println!(
+            "inherited_path_edits={}",
+            se_types::terminal::json(&edits_json)
+        );
     }
     if !fish_path.is_empty() {
         println!("inherited_fish_path={fish_path}");

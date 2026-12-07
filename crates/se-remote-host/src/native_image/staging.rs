@@ -218,14 +218,19 @@ pub(crate) fn remove(upload: &str, windows: bool) -> String {
         format!("rm -f {upload}")
     }
 }
-/// Wrap a Unix script for SSH execution: the command line reaches the
-/// destination's login shell, and zsh (OCTAL_ZEROES off), fish and nushell
-/// each misparse the script's octal `$(( ))` arithmetic or quoting, while
-/// /bin/sh always reads the same POSIX script. Embedded single quotes
-/// round-trip as `\'\''`; csh/tcsh are unsupported because their multi-line
-/// single-quoted arguments break the wrapper.
+/// SSH passes this command through the remote login shell. Only a fixed
+/// wrapper and a Base64 word cross that boundary; POSIX sh parses the decoded
+/// script. The decoder's pipe leaves the original stdin for the script.
 pub(crate) fn sh(script: &str) -> String {
-    format!("/bin/sh -c '{}'", script.replace('\'', r"'\''"))
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    const WRAPPER: &str = concat!(
+        r#"script=$(printf "%s" "$1" | base64 -d 2>/dev/null) || "#,
+        r#"script=$(printf "%s" "$1" | base64 -D) || exit 1; "#,
+        r#"exec /bin/sh -c "$script""#,
+    );
+    let encoded = STANDARD.encode(script);
+    format!("/bin/sh -c '{WRAPPER}' sh '{encoded}'")
 }
 pub(crate) fn powershell(script: &str) -> String {
     use base64::Engine as _;

@@ -7,7 +7,11 @@ impl Engine {
         binding: FirstBinding,
     ) -> StoreResult<FirstBindingReceipt> {
         validate(&binding)?;
-        let (mut results, _) = self.commit(vec![binding.owner, binding.session], true, true)?;
+        let (mut results, _) = self.commit(
+            vec![(binding.owner, None), (binding.session, None)],
+            true,
+            true,
+        )?;
         let session = results
             .pop()
             .ok_or_else(|| invalid("first session receipt missing"))??;
@@ -101,7 +105,7 @@ fn validate(binding: &FirstBinding) -> StoreResult<()> {
 }
 pub(super) fn check_pair(
     c: &Connection,
-    batches: &[StoreResult<AtomicBatch>],
+    batches: &[PreparedBatch],
     info: &StoreInfo,
 ) -> StoreResult<()> {
     let existing = existing_operations(c, batches, info)?;
@@ -120,11 +124,11 @@ pub(super) fn check_pair(
 }
 fn existing_operations(
     c: &Connection,
-    batches: &[StoreResult<AtomicBatch>],
+    batches: &[PreparedBatch],
     info: &StoreInfo,
 ) -> StoreResult<Vec<Option<Vec<u8>>>> {
     let mut existing = Vec::new();
-    for batch in batches {
+    for (batch, _) in batches {
         let batch = batch.as_ref().map_err(Clone::clone)?;
         // Validate each original intent/erasure/codec before deciding whether
         // both members exist. A changed key never becomes a partial-pair retry.
@@ -152,13 +156,13 @@ fn existing_operations(
 }
 fn retained_pairs(
     c: &Connection,
-    batches: &[StoreResult<AtomicBatch>],
+    batches: &[PreparedBatch],
     existing: Vec<Option<Vec<u8>>>,
     info: &StoreInfo,
 ) -> StoreResult<()> {
     let mut owner_generation = None;
     for (index, op) in existing.into_iter().enumerate() {
-        let batch = batches[index].as_ref().map_err(Clone::clone)?;
+        let batch = batches[index].0.as_ref().map_err(Clone::clone)?;
         let retained = receipt(
             c,
             &op.ok_or_else(|| invalid("retained pair disappeared"))?,

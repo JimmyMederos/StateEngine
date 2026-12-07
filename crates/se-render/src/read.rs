@@ -9,7 +9,7 @@ pub(super) mod provider;
 #[path = "secode.rs"]
 pub(super) mod secode;
 use se_core::ops::outputs::*;
-use se_types::{OmissionReason, Page, Read};
+use se_types::{OmissionReason, Page, Read, terminal};
 use std::io::{self, Write};
 
 pub fn status(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
@@ -66,7 +66,12 @@ fn header_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
 fn project_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     match &value.project {
         Read::Present { value } => {
-            writeln!(out, "Project: {} ({})", value.name, value.root)?;
+            writeln!(
+                out,
+                "Project: {} ({})",
+                terminal::line(&value.name),
+                terminal::line(&value.root)
+            )?;
             if let Some(git) = &value.git {
                 repo_line(git, out)?;
             }
@@ -184,10 +189,11 @@ fn render_agent_header(
         _ if agent.session.state == "never-launched" => "not started yet".into(),
         _ => agent.session.state.clone(),
     };
+    let state = terminal::line(&state);
     writeln!(
         out,
         "  {indent}Agent {}{}: {state} — unread messages {}",
-        agent.name,
+        terminal::line(&agent.name),
         agent_badge(agent),
         count(agent.unread)
     )?;
@@ -302,7 +308,12 @@ fn peers_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
                     .state
                     .as_ref()
                     .map_or_else(|| "state unknown".into(), crew_state);
-                writeln!(out, "  Peer {}: {state}", peer.name)?;
+                writeln!(
+                    out,
+                    "  Peer {}: {}",
+                    terminal::line(&peer.name),
+                    terminal::line(&state)
+                )?;
                 if let Some(question) = peer.state.as_ref().and_then(|s| s.waiting_on.as_ref()) {
                     writeln!(
                         out,
@@ -349,8 +360,8 @@ fn projects_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()
             writeln!(
                 out,
                 "  {}: {} — {} agents running, {} unread for owner",
-                project.name,
-                project.root.as_deref().unwrap_or("root unreadable"),
+                terminal::line(&project.name),
+                terminal::line(project.root.as_deref().unwrap_or("root unreadable")),
                 count(project.agents_running),
                 count(project.owner_unread)
             )?;
@@ -513,7 +524,10 @@ pub fn messages(value: &MessagePage, out: &mut impl Write) -> io::Result<()> {
         writeln!(
             out,
             "{}  {} → {}  {}",
-            message.id, message.from.name, message.to.name, message.sent_at
+            message.id,
+            terminal::line(&message.from.name),
+            terminal::line(&message.to.name),
+            message.sent_at
         )?;
         notification::message_state(message, out)?;
         notification::render(&message.notification, out)?;
@@ -540,7 +554,11 @@ pub fn messages(value: &MessagePage, out: &mut impl Write) -> io::Result<()> {
 }
 
 pub fn working_state(value: &WorkingStateOutput, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "Working state for {}", value.agent.name)?;
+    writeln!(
+        out,
+        "Working state for {}",
+        terminal::line(&value.agent.name)
+    )?;
     match &value.value {
         Read::Present { value } => {
             writeln!(
@@ -678,7 +696,8 @@ pub(super) fn repo_line(git: &GitView, out: &mut impl Write) -> io::Result<()> {
         None => "Existing repo: commit count unknown".to_owned(),
     };
     if let Some(branch) = &git.branch {
-        line.push_str(&format!(" on {branch}"));
+        line.push_str(" on ");
+        line.push_str(&terminal::line(branch));
     }
     if git.uncommitted == Some(true) {
         line.push_str("; uncommitted changes left untouched");

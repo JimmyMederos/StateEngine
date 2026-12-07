@@ -47,9 +47,11 @@ pub fn entry(args: &[OsString]) -> Option<std::process::ExitCode> {
         && let Ok(Some(output)) =
             receive.recv_timeout(end.saturating_duration_since(Instant::now()))
         && output.len() <= 600
-        && Instant::now() < end
     {
-        let _ = std::io::stdout().write_all(output.as_bytes());
+        let output = se_types::terminal::json(&output);
+        if output.len() <= 600 && Instant::now() < end {
+            let _ = std::io::stdout().write_all(output.as_bytes());
+        }
     }
     Some(std::process::ExitCode::SUCCESS)
 }

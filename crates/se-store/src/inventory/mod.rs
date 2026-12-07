@@ -11,6 +11,6 @@ use crate::{
     },
     *,
 };
-pub use launch::{LaunchCandidate, SavedLaunchProfile};
+pub use launch::{LaunchCandidate, SavedLaunchProfile, launch_cursor_key};
 use rusqlite::{Connection, OptionalExtension};
 pub use target::TargetFacts;

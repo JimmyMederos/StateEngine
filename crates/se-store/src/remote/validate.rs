@@ -99,25 +99,11 @@ fn send_grant_matches(
     info: &StoreInfo,
     now: i64,
 ) -> StoreResult<()> {
-    let g = read::grant(c, &attr.grant)?.ok_or_else(denied)?;
-    let stamp = &attr.attribution;
-    super::admit_source(c, stamp.source.as_ref())?;
+    let grant = read::grant_for(c, batch, info, now, &attr.attribution, &attr.target.project)?;
     if &attr.principal != principal
-        || g.principal != *principal
-        || g.store != info.id
-        || g.state != GrantState::Active
-        || g.expires_at_us <= now
-        || g.authority_revision != attr.authority_revision
-        || batch.admission.scope != Scope::Project(attr.target.project.clone())
-        || !g.scope.verbs.contains(&RemoteVerb::Send)
-        || !g.scope.allows(RemoteVerb::Send, &attr.target)
-        || stamp.host != g.host
-        || stamp.store != g.store
-        || stamp.principal != g.principal
-        || stamp.grant != g.grant
-        || stamp.device != g.device
-        || stamp.authority_revision != g.authority_revision.value.get()
-        || !g.subject.admits_source(stamp.source.as_ref())
+        || grant.grant != attr.grant
+        || grant.authority_revision != attr.authority_revision
+        || !grant.scope.allows(RemoteVerb::Send, &attr.target)
     {
         return Err(denied());
     }

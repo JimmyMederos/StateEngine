@@ -138,14 +138,20 @@ pub(super) async fn restart(config: &super::ForwardConfig) -> se_types::Result<(
     Ok(())
 }
 fn encoded(request: &Request) -> se_types::Result<zeroize::Zeroizing<Vec<u8>>> {
-    let mut bytes = zeroize::Zeroizing::new(
-        serde_json::to_vec(request)
-            .map_err(|_| super::unavailable("SSH request could not be encoded"))?,
-    );
-    bytes.push(b'\n');
-    if bytes.len() > 32768 {
-        return Err(super::unavailable("SSH request exceeded its input bound"));
-    }
+    use std::io::Write as _;
+
+    // The frame can hold a LinkSecret. Serialize into a fixed-size allocation
+    // so growing the output cannot leave a copy in an old allocation.
+    let mut bytes = zeroize::Zeroizing::new(vec![0; 32768]);
+    let mut frame = std::io::Cursor::new(bytes.as_mut_slice());
+    serde_json::to_writer(&mut frame, request).map_err(|_| {
+        super::unavailable("SSH request could not be encoded within its input bound")
+    })?;
+    frame
+        .write_all(b"\n")
+        .map_err(|_| super::unavailable("SSH request exceeded its input bound"))?;
+    let len = frame.position() as usize;
+    bytes.truncate(len);
     Ok(bytes)
 }
 
@@ -169,6 +175,16 @@ pub(super) async fn run(
         .result
         .map_err(|error| error.with_far_origin().into())
 }
+fn command(config: &super::ForwardConfig) -> tokio::process::Command {
+    let mut command = se_ssh_transport::client("ssh");
+    command
+        .arg("-T")
+        .args(se_ssh_transport::TRUSTED_HOST_OPTIONS)
+        .arg(&config.destination)
+        .arg(&config.command);
+    command
+}
+
 async fn exchange(
     config: &super::ForwardConfig,
     bytes: zeroize::Zeroizing<Vec<u8>>,
@@ -176,11 +192,9 @@ async fn exchange(
 ) -> se_types::Result<Vec<u8>> {
     use super::unavailable;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    config.validate()?;
     let mut child = se_harness::child_io::spawn(
-        se_ssh_transport::client("ssh")
-            .args(["-T", "-o", "BatchMode=yes"])
-            .arg(&config.destination)
-            .arg(&config.command),
+        &mut command(config),
         se_harness::child_io::Pipes {
             stdin: true,
             stdout: true,
@@ -217,7 +231,7 @@ async fn exchange(
             if let Some(error) = [&response, &diagnostics].into_iter().find_map(|bytes| {
                 serde_json::from_slice::<se_types::ErrorEnvelope>(bytes).ok()
             }) {
-                let body = error.body().clone();
+                let body = error.body().clone().with_far_origin();
                 let mut remedy = body.remedy(&se_types::RenderCx::default())?;
                 remedy.text = format!("On the destination machine: {}", remedy.text);
                 // A far-side native command must never run against the source's home.
@@ -239,5 +253,37 @@ async fn exchange(
                 )),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorization_requires_a_trusted_host_before_the_destination() {
+        let config = super::super::ForwardConfig {
+            destination: "localhost".into(),
+            local: ([127, 0, 0, 1], 1234).into(),
+            remote_port: 2345,
+            command: "se remote __authorize --json".into(),
+            host: RemoteHostId(se_types::Sha256::from_bytes([0; 32])),
+        };
+        let command = command(&config);
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=yes",
+                "-o",
+                "ControlPath=none",
+                "localhost",
+                "se remote __authorize --json",
+            ]
+        );
     }
 }

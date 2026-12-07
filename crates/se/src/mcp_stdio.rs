@@ -1,6 +1,6 @@
 //! Bounded newline JSON-RPC transport. Method decoding and execution live in
 //! se-host's common MCP consumer; stdout contains protocol frames only.
-use se_host::client::wire::{MAX_FRAME_BYTES, encode_json};
+use se_host::client::wire::{MAX_FRAME_BYTES, encode_terminal_json};
 use se_types::{Result, SeError};
 use std::io::{BufRead, Read, Write};
 use zeroize::Zeroizing;
@@ -34,7 +34,7 @@ pub fn serve(mut dispatch: impl FnMut(&[u8]) -> Result<Option<serde_json::Value>
 }
 fn write(output: &mut impl Write, reply: &serde_json::Value) -> Result<()> {
     // Encode before writing: the newline is part of the final byte budget.
-    let bytes = encode_json(reply, MAX_FRAME_BYTES - 1)?;
+    let bytes = encode_terminal_json(reply, MAX_FRAME_BYTES - 1)?;
     output
         .write_all(bytes.as_bytes())
         .and_then(|()| output.write_all(b"\n"))
@@ -46,4 +46,24 @@ fn io_error(subject: &str, error: std::io::Error) -> SeError {
         subject: subject.into(), reason: error.to_string(),
         next_step: "Restore the MCP pipe; after a lost reply, retry only with the original operation key".into(),
     })).with_cause(error)
+}
+
+#[test]
+fn escaped_mcp_reply_must_fit_before_the_frame_is_written() -> Result<()> {
+    let mut reply = serde_json::json!({"jsonrpc":"2.0","id":1,"result":""});
+    let limit = MAX_FRAME_BYTES - 1;
+    let empty_size = encode_terminal_json(&reply, limit)?.as_bytes().len();
+    let padding = "x".repeat(limit - empty_size - r"\u009b".len());
+    reply["result"] = format!("{padding}\u{009b}").into();
+    let mut output = Vec::new();
+    write(&mut output, &reply)?;
+    assert_eq!(output.len(), MAX_FRAME_BYTES);
+    assert!(output.ends_with(b"\\u009b\"}\n"));
+
+    reply["result"] = format!("{padding}\u{009b}x").into();
+    assert!(se_host::client::wire::encode_json(&reply, limit).is_ok());
+    output.clear();
+    assert!(write(&mut output, &reply).is_err());
+    assert!(output.is_empty());
+    Ok(())
 }

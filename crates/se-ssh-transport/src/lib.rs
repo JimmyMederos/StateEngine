@@ -28,6 +28,17 @@ pub use diagnostics::Diagnostics;
 use diagnostics::read_errors;
 pub use transfer::upload;
 
+/// Require an already trusted host key on every StateEngine SSH channel.
+pub const TRUSTED_HOST_OPTIONS: [&str; 6] = [
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "StrictHostKeyChecking=yes",
+    // A pre-existing SSH master may have connected under weaker policy.
+    "-o",
+    "ControlPath=none",
+];
+
 pub fn client(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::from(se_proc::background_command(program));
     command.kill_on_drop(true);
@@ -76,15 +87,9 @@ async fn run(
     validate_destination(destination)?;
     let mut child = se_harness::child_io::spawn(
         client(program)
-            .args([
-                "-T",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=yes",
-                destination,
-                &command,
-            ])
+            .arg("-T")
+            .args(TRUSTED_HOST_OPTIONS)
+            .args([destination, &command])
             .stdin(Stdio::null()),
         se_harness::child_io::Pipes {
             stdin: false,

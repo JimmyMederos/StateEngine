@@ -36,6 +36,7 @@ pub fn stop_key(
 pub fn authorize_stop(
     grant: GrantRecord,
     input: &RemoteStop,
+    caller: &RemoteAttribution,
     launched: se_types::Read<LaunchAttribution>,
     now: i64,
 ) -> Result<RemoteAdmission> {
@@ -66,10 +67,11 @@ pub fn authorize_stop(
     };
     if launched.target != input.target
         || launched.session != input.session
-        || launched.attribution.principal != grant.principal
+        || caller.principal != grant.principal
+        || !launched.may_be_stopped_by(caller)
     {
         return Err(foreign(
-            "the recorded launch differs from this exact target and session".into(),
+            "the recorded launch differs from this caller, target or session".into(),
         ));
     }
     grant.scope.validate()?;
@@ -93,6 +95,7 @@ pub fn plan_stop<R: Snapshot>(
     if !admitted(&admission, RemoteVerb::Stop, &input.target, attribution, cx)
         || launched.target != input.target
         || launched.session != input.session
+        || !launched.may_be_stopped_by(attribution)
     {
         return Err(scope::unreadable(
             "remote stop authority",

@@ -60,15 +60,9 @@ impl Forward {
         // must not suppress the diagnostic read by this owned process.
         let mut child = se_harness::child_io::spawn(
             se_ssh_transport::client("ssh")
+                .args(["-N", "-T", "-o", "LogLevel=INFO"])
+                .args(se_ssh_transport::TRUSTED_HOST_OPTIONS)
                 .args([
-                    "-N",
-                    "-T",
-                    "-o",
-                    "LogLevel=INFO",
-                    "-o",
-                    "BatchMode=yes",
-                    "-o",
-                    "StrictHostKeyChecking=yes",
                     "-o",
                     "ExitOnForwardFailure=yes",
                     "-o",

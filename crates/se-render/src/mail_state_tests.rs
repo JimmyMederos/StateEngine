@@ -208,3 +208,50 @@ fn public_generated_schemas_explain_notification_and_recipient_markers_independe
     }
     Ok(())
 }
+
+#[test]
+fn message_list_and_read_escape_terminal_controls_but_keep_prose_layout() -> Check {
+    let text =
+        "\x1b]0;label\x07\x1b[31m\u{009b}31m\u{009d}control\u{202e}\u{2066}\u{061c}\r\n\tcontinued";
+    for value in [page("pending", "unread")?, read("pending", "unread", true)?] {
+        let mut wire = serde_json::to_value(&value)?;
+        let row = if wire["message"].is_object() {
+            &mut wire["message"]
+        } else {
+            &mut wire["items"][0]
+        };
+        row["body"]["text"] = json!(text);
+        row["body"]["bytes"] = json!(text.len());
+        row["from"]["name"] = json!("\u{200f}Reader");
+        let value: AnyOutput = serde_json::from_value(wire)?;
+        let rendered = plain(&value)?;
+        for control in [
+            '\x1b', '\x07', '\u{009b}', '\u{009d}', '\u{202e}', '\u{2066}', '\u{061c}', '\u{200f}',
+            '\r',
+        ] {
+            assert!(!rendered.contains(control), "{rendered:?}");
+        }
+        assert!(rendered.contains("\n\tcontinued"), "{rendered:?}");
+        assert!(
+            rendered.contains(r"\u{1b}]0;label\u{7}\u{1b}[31m"),
+            "{rendered:?}"
+        );
+        let mut bytes = Vec::new();
+        output(&value, true, false, &mut bytes)?;
+        let serialized = String::from_utf8(bytes)?;
+        assert!(serialized.contains(r"\u202e\u2066\u061c"));
+        assert!(serialized.contains(r"\u009b"));
+        assert!(!serialized.contains([
+            '\u{009b}', '\u{009d}', '\u{202e}', '\u{2066}', '\u{061c}', '\u{200f}'
+        ]));
+        let decoded: Value = serde_json::from_str(&serialized)?;
+        let row = if decoded["message"].is_object() {
+            &decoded["message"]
+        } else {
+            &decoded["items"][0]
+        };
+        assert_eq!(row["body"]["text"], text);
+        assert_eq!(row["from"]["name"], "\u{200f}Reader");
+    }
+    Ok(())
+}

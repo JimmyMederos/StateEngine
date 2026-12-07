@@ -192,10 +192,7 @@ pub fn foreground(
     cx: &Bootstrap,
     ready: &mut (dyn FnMut(AnyOutput) -> Result<()> + Send),
 ) -> Result<u8> {
-    let setup = super::setup::inspect_phase(
-        &cx.home,
-        se_core::ops::receipt::timestamp(execute::now_us()?)?,
-    )?;
+    let setup = super::setup::inspect_phase(&cx.home, None)?;
     let super::setup::Setup::Present((files, (reader, mut phase))) = setup else {
         return Err(super::setup::required(cx));
     };

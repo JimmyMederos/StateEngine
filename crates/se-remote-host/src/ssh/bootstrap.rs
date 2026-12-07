@@ -31,21 +31,13 @@ pub async fn connect(
     let image = super::image::describe(destination, &distribution).await?;
     let remote = image.remote();
     let windows = image.windows;
-    let invoke = |args: &[&str]| {
-        if windows {
-            build_remote_se_command(&remote, true, args)
-        } else {
-            // Only fixed subcommands and the hexadecimal host ID reach here.
-            format!("./{remote} {}", args.join(" "))
-        }
-    };
-    let acceptance = invoke(&[
+    let args = [
         "remote",
         "__accept",
         "--source-host",
         &source.0.hex(),
         "--json",
-    ]);
+    ];
     // The upload's bytes were hash-verified at publication in this same
     // pairing, and the promotion is a byte-preserving rename of that
     // verified file inside a directory only the destination account can
@@ -59,9 +51,9 @@ pub async fn connect(
         if !verified {
             return Err(super::command::verification_error(detail));
         }
-        acceptance
+        build_remote_se_command(&remote, true, &args)
     } else {
-        image_commands::accept(&identity, &acceptance)
+        image_commands::accept(&identity, &posix_invocation(&remote, &args))
     };
     let outcome = ssh(destination, command).await?;
     let bytes = zeroize::Zeroizing::new(outcome.stdout);
@@ -87,7 +79,9 @@ pub async fn connect(
             "remote bootstrap changed the authenticated source machine",
         ));
     }
-    Ok((session, invoke(&["remote", "__authorize", "--json"])))
+    let authorization =
+        build_remote_se_command(&remote, windows, &["remote", "__authorize", "--json"]);
+    Ok((session, authorization))
 }
 
 /// POSIX single-quote escaping: neutralizes every shell metacharacter.
@@ -129,8 +123,8 @@ fn powershell_b64_expr(value: &str) -> String {
 }
 
 /// Build an injection-safe remote `se` invocation for Unix or Windows.
-/// Both executable path and arguments are passed as literal data (POSIX single
-/// quotes on Unix; Base64-decoded UTF-8 strings inside `-EncodedCommand` on
+/// Both executable path and arguments are passed as literal data (POSIX quoting
+/// inside an encoded script on Unix; Base64-decoded UTF-8 strings inside `-EncodedCommand` on
 /// Windows so PowerShell string delimiters and typographic quotes cannot break
 /// out of argument boundaries).
 pub fn build_remote_se_command(remote_bin: &str, windows: bool, args: &[&str]) -> String {
@@ -145,14 +139,17 @@ pub fn build_remote_se_command(remote_bin: &str, windows: bool, args: &[&str]) -
             arg_exprs.join(", ")
         ))
     } else {
-        let exe = posix_single_quote(&format!("./{remote_bin}"));
-        let quoted: Vec<String> = args.iter().map(|arg| posix_single_quote(arg)).collect();
-        if quoted.is_empty() {
-            exe
-        } else {
-            format!("{exe} {}", quoted.join(" "))
-        }
+        staging::sh(&posix_invocation(remote_bin, args))
     }
+}
+
+fn posix_invocation(remote_bin: &str, args: &[&str]) -> String {
+    let mut invocation = posix_single_quote(&format!("./{remote_bin}"));
+    for arg in args {
+        invocation.push(' ');
+        invocation.push_str(&posix_single_quote(arg));
+    }
+    invocation
 }
 
 /// Run one verified remote `se` command over strict `BatchMode=yes` SSH after
@@ -167,15 +164,14 @@ pub async fn run_verified_se_command(
     let remote_bin = img.remote();
     let windows = img.windows;
     let identity = staging::check(&remote_bin, windows, img.apple);
-    let invocation = build_remote_se_command(&remote_bin, windows, args);
     let command = if windows {
         let check = ssh(destination, identity).await?;
         if !check.success {
             return Err(super::command::verification_error(&check.stdout));
         }
-        invocation
+        build_remote_se_command(&remote_bin, true, args)
     } else {
-        image_commands::accept(&identity, &invocation)
+        image_commands::accept(&identity, &posix_invocation(&remote_bin, args))
     };
     let outcome = ssh(destination, command).await?;
     if !outcome.success {

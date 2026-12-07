@@ -58,20 +58,24 @@ pub fn key(
     if let Some(bytes) = old {
         return Ok(bytes);
     }
-    let mut hash = Sha256::new();
-    hash.update(kind);
-    hash.update([0]);
-    hash.update(scope);
-    hash.update([0]);
-    hash.update(wire);
-    let mut bytes = hash.finalize()[..16].to_vec();
-    bytes[6] = (bytes[6] & 15) | 0x80;
-    bytes[8] = (bytes[8] & 63) | 0x80;
+    let bytes = historical_key(kind, wire, scope).to_vec();
     if insert {
         db.execute("INSERT INTO identities(storage_key,kind,wire_id,scope_key,encoding) VALUES(?,?,?,?,'legacy-shape')",crate::sql_value::sql_params![bytes,kind,wire,scope]).map_err(sql)?;
     }
     Ok(bytes)
 }
+pub fn historical_key(kind: &str, wire: &str, scope: &[u8]) -> [u8; 16] {
+    let mut hash = Sha256::new();
+    for part in [kind.as_bytes(), &[0], scope, &[0], wire.as_bytes()] {
+        hash.update(part);
+    }
+    let digest = hash.finalize();
+    let mut bytes = std::array::from_fn(|index| digest[index]);
+    bytes[6] = (bytes[6] & 15) | 0x80;
+    bytes[8] = (bytes[8] & 63) | 0x80;
+    bytes
+}
+
 pub fn scope_key(db: &Connection, scope: &Scope, insert: bool) -> StoreResult<Vec<u8>> {
     match scope {
         Scope::Registry => Ok(vec![0]),
@@ -227,13 +231,11 @@ impl se_types::LegacyIdRegistry for StoredLegacyRegistry<'_> {
     }
 }
 pub fn decode_agent(c: &Connection, text: String, scope: &[u8]) -> StoreResult<se_types::AgentId> {
-    match se_types::AgentId::from_legacy(text.clone()) {
-        Ok(id) => Ok(id),
-        Err(_) => {
+    se_types::AgentId::from_legacy(text.clone())
+        .or_else(|_| {
             se_types::AgentId::from_registered_legacy(text, &StoredLegacyRegistry { db: c, scope })
-                .map_err(invalid)
-        }
-    }
+        })
+        .map_err(invalid)
 }
 pub fn actor_value(c: &Connection, v: &serde_json::Value, scope: &[u8]) -> StoreResult<Actor> {
     if let Some(text) = v.get("Agent").and_then(serde_json::Value::as_str) {

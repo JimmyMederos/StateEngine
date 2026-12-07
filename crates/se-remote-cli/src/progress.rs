@@ -6,7 +6,7 @@ use std::io::Write;
 pub(super) fn write(event: ImageProgress, json: bool, output: &mut dyn Write) -> Result<()> {
     let result = (|| -> std::io::Result<()> {
         if json {
-            serde_json::to_writer(
+            se_types::terminal::write_json_line(
                 &mut *output,
                 &serde_json::json!({
                     "schema":"stateengine.remote-setup-progress/v1",
@@ -15,9 +15,7 @@ pub(super) fn write(event: ImageProgress, json: bool, output: &mut dyn Write) ->
                     "total_bytes":event.total_bytes,
                     "elapsed_ms":event.elapsed_ms,
                 }),
-            )
-            .map_err(std::io::Error::other)?;
-            writeln!(output)?;
+            )?;
         } else {
             match event.stage {
                 ImageStage::Discovering => writeln!(output, "Preparing the remote runtime image…")?,

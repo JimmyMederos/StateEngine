@@ -1,6 +1,9 @@
 //! Native image staging has its own clock between two short Owner admissions.
 use crate::{Input, OwnerCommands};
-use se_host::remote::{OwnerInput, ssh::ImageProgress};
+use se_host::{
+    client::lease::{CALL_TIMEOUT, Deadline},
+    remote::{OwnerInput, ssh::ImageProgress},
+};
 use se_types::{Result, SeError};
 use std::sync::{
     Arc,
@@ -88,9 +91,24 @@ pub(crate) async fn request<H: OwnerCommands + 'static>(
     input: OwnerInput,
     cancelled: Arc<AtomicBool>,
 ) -> Result<se_host::OperationOutput> {
+    bounded_request(
+        host,
+        context,
+        input,
+        Deadline::new(CALL_TIMEOUT, cancelled)?,
+    )
+    .await
+}
+
+pub(crate) async fn bounded_request<H: OwnerCommands + 'static>(
+    host: &'static H,
+    context: &H::Context,
+    input: OwnerInput,
+    bound: Deadline,
+) -> Result<se_host::OperationOutput> {
     let (home, no_color, json) = host.owner_args(context);
     tokio::task::spawn_blocking(move || {
-        host.execute_owner_with_cancel(home, no_color, json, Input::Ready(input), cancelled)
+        host.execute_owner_bounded(home, no_color, json, Input::Ready(input), bound)
     })
     .await
     .map_err(|_| SeError::invalid("remote setup admission", "a joined native Owner request"))?

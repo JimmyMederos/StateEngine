@@ -44,7 +44,9 @@ fn child(case: &str) -> Check {
         println!("SERIALIZED 4096");
         return Ok(());
     }
-    let text = if case.contains("escaped") {
+    let text = if case == "terminal" {
+        "synthetic-private-body-\u{007f}\u{009b}\u{202e}".repeat(128)
+    } else if case.contains("escaped") {
         "\"\n\\é".repeat(1024)
     } else {
         "synthetic-private-body-".repeat(128)
@@ -63,6 +65,11 @@ fn child(case: &str) -> Check {
         "response" => wire::encode_response(&response, wire::MAX_FRAME_BYTES)?
             .as_bytes()
             .to_vec(),
+        "terminal" => format!(
+            "\"{}\"",
+            r"synthetic-private-body-\u007f\u009b\u202e".repeat(128)
+        )
+        .into_bytes(),
         _ => serde_json::to_vec(&text)?,
     };
     let framed = matches!(case, "frame" | "call" | "response");
@@ -78,6 +85,7 @@ fn child(case: &str) -> Check {
         "frame" => wire::encode_frame(&text, limit),
         "over_frame" => wire::encode_frame(&text, limit),
         "error" => wire::encode_json(&Failing(&text), limit),
+        "terminal" => wire::encode_terminal_json(&text, limit),
         _ => wire::encode_json(&text, limit),
     };
     let correct = if matches!(case, "over" | "over_frame" | "error") {
@@ -194,7 +202,7 @@ fn wire_capacity_tracks_serialized_payload() -> Check {
     if delegated()? {
         return Ok(());
     }
-    for case in ["json", "escaped", "frame", "call", "response"] {
+    for case in ["json", "escaped", "terminal", "frame", "call", "response"] {
         observe(test, case, |(length, events)| {
             let allocations: Vec<_> = events.iter().filter(|row| row.0 == 'A').collect();
             assert!(
@@ -235,6 +243,7 @@ fn wire_release_erases_every_allocated_byte() -> Check {
     for case in [
         "json",
         "escaped",
+        "terminal",
         "frame",
         "call",
         "response",

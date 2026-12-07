@@ -40,6 +40,10 @@ pub(crate) struct Phases {
     pub sync: Option<Duration>,
     pub checkpoint: Option<Duration>,
 }
+type StopAuthority = Option<std::sync::Arc<crate::remote::RemoteStopAuthority>>;
+type PreparedBatch = (StoreResult<AtomicBatch>, StopAuthority);
+type GroupResult = StoreResult<(Vec<StoreResult<CommitReceipt>>, Phases)>;
+
 impl Engine {
     pub(crate) fn ensure_memory_temp_store(&mut self) {
         if !self.temp_store_memory && connection::set_temp_store(&self.db, &self.path, true).is_ok()
@@ -49,9 +53,9 @@ impl Engine {
     }
     pub(crate) fn group(
         &mut self,
-        batches: Vec<AtomicBatch>,
+        batches: Vec<(AtomicBatch, StopAuthority)>,
         maintenance: bool,
-    ) -> StoreResult<(Vec<StoreResult<CommitReceipt>>, Phases)> {
+    ) -> GroupResult {
         if !maintenance {
             self.ensure_memory_temp_store();
         }
@@ -59,20 +63,21 @@ impl Engine {
     }
     fn commit(
         &mut self,
-        batches: Vec<AtomicBatch>,
+        batches: Vec<(AtomicBatch, StopAuthority)>,
         maintenance: bool,
         coupled: bool,
-    ) -> StoreResult<(Vec<StoreResult<CommitReceipt>>, Phases)> {
+    ) -> GroupResult {
         let attempted = batches
             .iter()
-            .map(Uncertain::from_batch)
+            .map(|(batch, _)| Uncertain::from_batch(batch))
             .collect::<Vec<_>>();
         let info = connection::info(&self.db)?;
         let batches = batches
             .into_iter()
-            .map(|batch| {
-                batch_sizes(&batch)?;
-                crate::staging::prepare(batch, &info, &self.identity)
+            .map(|(batch, stop)| {
+                let prepared = batch_sizes(&batch)
+                    .and_then(|_| crate::staging::prepare(batch, &info, &self.identity));
+                (prepared, stop)
             })
             .collect();
         let mut result = self.group_inner(batches, maintenance, coupled);
@@ -103,10 +108,10 @@ impl Engine {
     }
     fn group_inner(
         &mut self,
-        batches: Vec<StoreResult<AtomicBatch>>,
+        batches: Vec<PreparedBatch>,
         maintenance: bool,
         coupled: bool,
-    ) -> StoreResult<(Vec<StoreResult<CommitReceipt>>, Phases)> {
+    ) -> GroupResult {
         if self.poisoned {
             return Err(fail(
                 StoreErrorCode::WriterClosed,
@@ -119,7 +124,7 @@ impl Engine {
         let pressure_checkpoint = self.require_wal_capacity()?;
         let full = batches
             .iter()
-            .filter_map(|b| b.as_ref().ok())
+            .filter_map(|(batch, _)| batch.as_ref().ok())
             .flat_map(|b| &b.events)
             .any(|e| security(&e.body));
         self.db
@@ -142,7 +147,7 @@ impl Engine {
         if coupled {
             first_binding::check_pair(&self.db, &batches, &info)?;
         }
-        for batch in batches {
+        for (batch, stop) in batches {
             let batch = match batch {
                 Ok(batch) => batch,
                 Err(error) if coupled => {
@@ -154,17 +159,23 @@ impl Engine {
                     continue;
                 }
             };
+            if let Some(stop) = stop
+                && let Err(error) =
+                    crate::remote::validate_stop_write(&self.db, &batch, &info, &stop)
+            {
+                results.push(Err(error));
+                continue;
+            }
             let result = self.run_operation(batch, coupled, &info, recorded, full, maintenance)?;
             results.push(result);
         }
         self.finish_group(results, full, started.elapsed(), pressure_checkpoint)
     }
     fn open_writer(&mut self, maintenance: bool) -> StoreResult<(i64, StoreInfo)> {
-        let recorded = connection::now()?;
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(sql)?;
-        let info = match connection::info(&self.db) {
-            Ok(i) => i,
-            Err(e) => {
+        let (recorded, info) = match (connection::now(), connection::info(&self.db)) {
+            (Ok(recorded), Ok(info)) => (recorded, info),
+            (Err(e), _) | (_, Err(e)) => {
                 self.rollback();
                 return Err(e);
             }

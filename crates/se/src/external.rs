@@ -12,7 +12,7 @@ use se_host::{
     },
 };
 use se_store::{Scope, Snapshot};
-use se_types::{ProjectId, RenderCx, Result, SeError};
+use se_types::{ProjectId, RenderCx, Result, SeError, terminal};
 use std::{
     ffi::OsString,
     io::{self, Write},
@@ -167,9 +167,10 @@ fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
         let out = send_seat_request(&cx, request, Duration::from_secs(30))?;
         let reported: ExternalSessionActivityOutput = serde_json::from_value(out.value)
             .map_err(|e| se_core::scope::unreadable("session activity output", &e.to_string()))?;
-        let line = if json {
-            serde_json::to_string(&reported)
-                .map_err(|e| se_core::scope::unreadable("json", &e.to_string()))?
+        if json {
+            terminal::write_json_line(&mut stdout, &reported)
+        } else if quiet {
+            Ok(())
         } else {
             let state = match reported.state {
                 ActivityState::Busy => "busy: `se msg wait` holds new mail until it reports idle",
@@ -178,12 +179,9 @@ fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
                 }
                 ActivityState::Idle => "idle",
             };
-            format!("External seat {} is {state}", reported.agent_id)
-        };
-        if quiet && !json {
-            return Ok(());
+            writeln!(stdout, "External seat {} is {state}", reported.agent_id)
         }
-        writeln!(stdout, "{line}").map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))
+        .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))
     })();
     match result {
         Ok(()) => Ok(0),
@@ -309,13 +307,8 @@ fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
         let waited: ExternalMailWaitOutput = serde_json::from_value(out.value)
             .map_err(|e| se_core::scope::unreadable("mail wait output", &e.to_string()))?;
         if json {
-            writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string(&waited)
-                    .map_err(|e| se_core::scope::unreadable("json", &e.to_string()))?
-            )
-            .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))?;
+            terminal::write_json_line(&mut stdout, &waited)
+                .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))?;
         } else if !quiet {
             write_wait_plain(&waited, &mut stdout)
                 .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))?;
@@ -351,10 +344,7 @@ fn send_owner_external(
     timeout: Duration,
 ) -> Result<OperationOutput> {
     let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(
-            &cx.home,
-            se_core::ops::receipt::timestamp(crate::route::execute::now_us()?)?,
-        )?
+        crate::route::setup::inspect_phase(&cx.home, None)?
     else {
         return Err(crate::route::setup::required(cx));
     };
@@ -407,10 +397,7 @@ fn send_seat_request(
     timeout: Duration,
 ) -> Result<OperationOutput> {
     let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(
-            &cx.home,
-            se_core::ops::receipt::timestamp(crate::route::execute::now_us()?)?,
-        )?
+        crate::route::setup::inspect_phase(&cx.home, None)?
     else {
         return Err(crate::route::setup::required(cx));
     };
@@ -459,10 +446,7 @@ fn resolve_optional_project(
         return crate::route::select::resolve_project_selector(&cx.home, selector).map(Some);
     }
     let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(
-            &cx.home,
-            se_core::ops::receipt::timestamp(crate::route::execute::now_us()?)?,
-        )?
+        crate::route::setup::inspect_phase(&cx.home, None)?
     else {
         return Ok(None);
     };
@@ -504,7 +488,8 @@ fn write_wait_plain(waited: &ExternalMailWaitOutput, stdout: &mut impl Write) ->
         return writeln!(
             stdout,
             "No new mail (status: {}, cursor: {})",
-            waited.status, waited.cursor
+            terminal::line(&waited.status),
+            waited.cursor
         );
     }
     writeln!(
@@ -529,8 +514,7 @@ fn render_external_output(
     stdout: &mut impl Write,
 ) -> io::Result<()> {
     if json {
-        writeln!(stdout, "{}", out.value)?;
-        return Ok(());
+        return terminal::write_json_line(stdout, &out.value);
     }
     if quiet {
         return Ok(());
@@ -543,11 +527,11 @@ fn render_external_output(
                     writeln!(
                         stdout,
                         "  {} — agent {} ({}) pid {} scope {}",
-                        claim.claim_id,
-                        claim.agent_name,
+                        terminal::line(&claim.claim_id),
+                        terminal::line(&claim.agent_name),
                         claim.agent_id,
                         claim.peer_pid,
-                        claim.scope
+                        terminal::line(&claim.scope)
                     )?;
                     write_peer_binary(
                         stdout,
@@ -565,7 +549,7 @@ fn render_external_output(
                     writeln!(
                         stdout,
                         "  {} ({}) — session {} gen {} pid {}",
-                        lease.agent_name,
+                        terminal::line(&lease.agent_name),
                         lease.agent_id,
                         lease.session_id,
                         lease.lease_generation,
@@ -586,7 +570,9 @@ fn render_external_output(
                 writeln!(
                     stdout,
                     "Approved external seat {} (session {}, lease generation {})",
-                    approved.agent_name, approved.session_id, approved.lease_generation
+                    terminal::line(&approved.agent_name),
+                    approved.session_id,
+                    approved.lease_generation
                 )?;
                 write_peer_binary(
                     stdout,
@@ -605,13 +591,9 @@ fn render_external_output(
                 )?;
             }
         }
-        _ => writeln!(stdout, "{}", out.value)?,
+        _ => terminal::write_json_line(stdout, &out.value)?,
     }
     Ok(())
-}
-
-fn quote_terminal_text(raw: &str) -> String {
-    format!("{raw:?}")
 }
 
 fn write_peer_binary(
@@ -620,7 +602,8 @@ fn write_peer_binary(
     executable: Option<&str>,
     image_sha256: &str,
 ) -> io::Result<()> {
-    let safe_path = executable.map(quote_terminal_text);
+    let safe_path = executable.map(terminal::quoted);
+    let image_sha256 = terminal::line(image_sha256);
     match (safe_path.as_deref(), !image_sha256.is_empty()) {
         (Some(path), true) => writeln!(stdout, "{indent}binary: {path} (sha256: {image_sha256})"),
         (None, true) => writeln!(stdout, "{indent}sha256: {image_sha256}"),
@@ -631,17 +614,56 @@ fn write_peer_binary(
 
 #[cfg(test)]
 mod tests {
-    use super::quote_terminal_text;
+    use super::*;
+
+    #[test]
+    fn external_receipt_neutralizes_control_sequences_in_names_and_paths() -> io::Result<()> {
+        let controls = "\x1b]0;title\x07\x1b[31m\u{009b}\u{009d}\u{202e}\u{2069}\u{061c}";
+        let output = OperationOutput {
+            schema: "se.external-approve/v1".into(),
+            value: serde_json::json!({
+                "claim_id": "claim_fixture",
+                "project_id": "prj_01000000-0000-7000-8000-000000000001",
+                "agent_id": "ag_01000000-0000-7000-8000-000000000002",
+                "agent_name": format!("worker{controls}"),
+                "session_id": "ses_01000000-0000-7000-8000-000000000003",
+                "lease_generation": 1,
+                "peer_executable": format!("/fixture/probe{controls}"),
+                "expires_at_us": 1
+            }),
+            window: None,
+        };
+        let mut bytes = Vec::new();
+        render_external_output(&output, false, false, &mut bytes)?;
+        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+        assert!(text.contains("Approved external seat worker"), "{text:?}");
+        assert!(text.contains(r#"binary: "/fixture/probe"#), "{text:?}");
+        assert!(
+            !text
+                .chars()
+                .any(|ch| controls.contains(ch) && !ch.is_ascii_graphic()),
+            "{text:?}"
+        );
+        let mut bytes = Vec::new();
+        render_external_output(&output, true, false, &mut bytes)?;
+        let serialized = String::from_utf8(bytes).map_err(io::Error::other)?;
+        assert!(serialized.contains(r"\u009b\u009d\u202e\u2069\u061c"));
+        assert!(!serialized.contains(['\u{009b}', '\u{009d}', '\u{202e}', '\u{2069}', '\u{061c}']));
+        let value: serde_json::Value =
+            serde_json::from_str(&serialized).map_err(io::Error::other)?;
+        assert_eq!(value, output.value);
+        Ok(())
+    }
 
     #[test]
     fn quote_terminal_text_escapes_controls_bidi_and_prevents_collisions() {
-        let with_newline = quote_terminal_text("/tmp/a\nb");
-        let with_literal_backslash_n = quote_terminal_text(r"/tmp/a\nb");
+        let with_newline = terminal::quoted("/tmp/a\nb");
+        let with_literal_backslash_n = terminal::quoted(r"/tmp/a\nb");
         assert_ne!(with_newline, with_literal_backslash_n);
         assert_eq!(with_newline, r#""/tmp/a\nb""#);
         assert_eq!(with_literal_backslash_n, r#""/tmp/a\\nb""#);
 
-        let tricky = quote_terminal_text("/tmp/\u{202E}\u{200B}\u{2028}\u{2029}fake\x1b[31m\"x");
+        let tricky = terminal::quoted("/tmp/\u{202E}\u{200B}\u{2028}\u{2029}fake\x1b[31m\"x");
         assert!(!tricky.contains('\u{202E}'));
         assert!(!tricky.contains('\u{200B}'));
         assert!(!tricky.contains('\u{2028}'));

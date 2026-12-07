@@ -1,5 +1,5 @@
 use se_core::ops::{EventOutput, HistoryEvent};
-use se_types::Read;
+use se_types::{Read, terminal};
 use std::io::{self, Write};
 #[path = "event/tool.rs"]
 mod tool;
@@ -10,13 +10,18 @@ pub(super) fn output(value: &EventOutput, out: &mut impl Write) -> io::Result<()
             writeln!(out, "Use --json for full event details.")
         }
         EventOutput::Other(Read::Absent { checked }) => {
-            writeln!(out, "Event not found. Checked: {checked}")
+            writeln!(out, "Event not found. Checked: {}", terminal::line(checked))
         }
         EventOutput::Other(Read::Unreadable { source, reason, .. }) => {
-            writeln!(out, "Event unreadable from {source}: {reason}")
+            writeln!(
+                out,
+                "Event unreadable from {}: {}",
+                terminal::line(source),
+                terminal::line(reason)
+            )
         }
         EventOutput::Other(Read::Unknown { what }) => {
-            writeln!(out, "Event observation unknown: {what}")
+            writeln!(out, "Event observation unknown: {}", terminal::line(what))
         }
     }
 }
@@ -30,15 +35,15 @@ fn present(value: &HistoryEvent, conversation_page: bool, out: &mut impl Write) 
     writeln!(
         out,
         "{} — {}",
-        if captured_tool {
+        terminal::line(if captured_tool {
             "Tool action"
         } else {
             title(&value.kind)
-        },
-        value.project.name
+        }),
+        terminal::line(&value.project.name)
     )?;
     writeln!(out, "  Event: {}", value.event_id)?;
-    writeln!(out, "  By: {}", value.actor.name)?;
+    writeln!(out, "  By: {}", terminal::line(&value.actor.name))?;
     writeln!(out, "  At: {}", value.recorded_at)?;
     if captured_tool {
         return tool::render(value.payload.pointer("/metadata/captured_tool"), out);
