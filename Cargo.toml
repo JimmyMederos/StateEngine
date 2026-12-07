@@ -45,7 +45,6 @@ members = [
     "crates/se-atlas-query",
     "crates/se-atlas-service",
     "crates/se-atlas-host",
-    "crates/se-identifiers",
     "crates/se-repository",
     "crates/se-render",
     "crates/se",

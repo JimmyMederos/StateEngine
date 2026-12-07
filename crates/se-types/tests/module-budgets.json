@@ -49,8 +49,7 @@
     "se-provider-image": 693,
     "se-fsevents": 455,
     "se-trusted-path": 312,
-    "se-harness-registry": 89,
-    "se-identifiers": 83
+    "se-harness-registry": 89
   },
   "directories": {
     "crates/se-core/src/ops": 24327,

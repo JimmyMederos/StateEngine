@@ -1861,10 +1861,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "se-identifiers"
-version = "0.1.4"
-
-[[package]]
 name = "se-local-socket"
 version = "0.1.4"
 dependencies = [
