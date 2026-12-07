@@ -267,10 +267,23 @@ impl SqliteSnapshot {
         )?;
         // The newest session a launch may auto-resume: the same selector as
         // latest_session except a revoked preparation that never activated
-        // never shadows an older resumable session.
+        // never shadows an older resumable session. The activation probe
+        // reads session_data, which records the lifecycle subject itself:
+        // production commits SessionActivated under the caller's admission
+        // (none for the owner door, the parent session for an agent), so
+        // events.session_id does not identify the activated session.
+        // session_data carries no project column and canonical ids are
+        // scope-independent, so the probe joins the witness event by its
+        // primary key and binds the event's project: another project's
+        // activation of the same canonical (agent, session) can fall inside
+        // this project's event range, but is never this project's witness.
+        // No INDEXED BY hint: MIN_SCHEMA is 1 and session_data_agent_seq
+        // only exists from schema 007, so older schemas fall back to the
+        // event_seq primary key on their own; the witness join always seeks
+        // events through indexed columns — zero scans on every schema.
         let resume_session = self.head_with(
             "sessions",
-            "project_id=? AND agent_id=? AND first_seq=(SELECT MAX(s2.first_seq) FROM sessions s2 WHERE s2.project_id=? AND s2.agent_id=? AND (s2.state != 'revoked' OR EXISTS (SELECT 1 FROM events e WHERE e.session_id = s2.session_id AND e.kind = 'session.activated')))",
+            "project_id=? AND agent_id=? AND first_seq=(SELECT MAX(s2.first_seq) FROM sessions s2 WHERE s2.project_id=? AND s2.agent_id=? AND (s2.state != 'revoked' OR EXISTS (SELECT 1 FROM session_data sd JOIN events e ON e.seq = sd.event_seq WHERE sd.agent_id = s2.agent_id AND sd.event_seq >= s2.first_seq AND sd.event_seq <= s2.last_seq AND sd.session_id = s2.session_id AND sd.state = 'active' AND e.project_id = s2.project_id)))",
             &[&p, &a, &p, &a],
             Some("first_seq"),
             &load,
