@@ -54,13 +54,17 @@ fn wide_path(path: &Path) -> Result<Vec<u16>, WorkspaceWriteError> {
 
 /// Pin the registered root directory without `FILE_SHARE_DELETE` so neither
 /// the root nor any descendant in `chain` can be moved during `ReplaceFileW`.
+///
+/// NT enforces a share mode only for a handle whose access includes a data,
+/// execute or delete right (`IoCheckShareAccess`), so the pin also requests
+/// `FILE_LIST_DIRECTORY`; with attributes alone it would deny nothing.
 fn pin_root_no_delete(root: &File, root_path: &Path) -> Result<File, WorkspaceWriteError> {
     let name = wide_path(root_path)?;
     // SAFETY: terminated UTF-16 root path; no reparse traversal, no delete share.
     let raw = unsafe {
         CreateFileW(
             name.as_ptr(),
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             ptr::null(),
             OPEN_EXISTING,

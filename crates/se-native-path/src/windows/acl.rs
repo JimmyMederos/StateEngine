@@ -1,6 +1,6 @@
 //! Descriptor ownership and borrowed ACL traversal, without caller policy.
 use super::allocation::Allocation;
-use std::{io, marker::PhantomData, mem::size_of, ptr};
+use std::{io, marker::PhantomData, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, HANDLE},
     Security::{Authorization::*, *},
@@ -188,22 +188,75 @@ impl Ace<'_> {
         // SAFETY: successful GetAce supplies a header within the borrowed valid ACL.
         unsafe { &*self.raw.cast::<ACE_HEADER>() }
     }
-    pub fn allowed(&self) -> Option<&ACCESS_ALLOWED_ACE> {
-        if u32::from(self.header().AceType) != ACCESS_ALLOWED_ACE_TYPE
-            || usize::from(self.header().AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
-        {
-            return None;
-        }
-        // SAFETY: native header type/extent establish this layout inside the borrowed ACL.
-        Some(unsafe { &*self.raw.cast::<ACCESS_ALLOWED_ACE>() })
+    /// The mask and SID of an access-allowed ACE, or `None` for any other
+    /// type or an ACE too small to hold its whole SID.
+    pub fn allowed(&self) -> Option<SidAce<'_>> {
+        self.sid_ace(
+            ACCESS_ALLOWED_ACE_TYPE,
+            std::mem::offset_of!(ACCESS_ALLOWED_ACE, Mask),
+            std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart),
+        )
     }
-    pub fn mandatory_label(&self) -> Option<&SYSTEM_MANDATORY_LABEL_ACE> {
-        if u32::from(self.header().AceType) != SYSTEM_MANDATORY_LABEL_ACE_TYPE
-            || usize::from(self.header().AceSize) < size_of::<SYSTEM_MANDATORY_LABEL_ACE>()
+    /// The mask and SID of a mandatory-label ACE, as [`Ace::allowed`].
+    pub fn mandatory_label(&self) -> Option<SidAce<'_>> {
+        self.sid_ace(
+            SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+            std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, Mask),
+            std::mem::offset_of!(SYSTEM_MANDATORY_LABEL_ACE, SidStart),
+        )
+    }
+    /// Both ACE layouts end in a variable-length SID whose declared
+    /// `SidStart: u32` is only its first four bytes. A reference to the
+    /// struct or to `SidStart` would carry four bytes of provenance, so SID
+    /// APIs reading the rest of it would read out of bounds. The mask and SID
+    /// are instead read through raw pointers from the ACE base, which carries
+    /// the ACL's provenance, after the SID is proved to end within `AceSize`.
+    fn sid_ace(&self, kind: u32, mask_at: usize, sid_at: usize) -> Option<SidAce<'_>> {
+        let header = self.header();
+        let size = usize::from(header.AceSize);
+        // A SID is 8 header bytes (revision, sub-authority count, 6-byte
+        // authority) followed by `count` 4-byte sub-authorities.
+        const SID_HEADER: usize = 8;
+        if u32::from(header.AceType) != kind || size < sid_at.checked_add(SID_HEADER)? {
+            return None;
+        }
+        let base = self.raw.cast::<u8>();
+        // SAFETY: `sid_at + 1` < `AceSize`, so the sub-authority count byte
+        // lies inside this ACE within the borrowed ACL.
+        let count = usize::from(unsafe { base.add(sid_at + 1).read() });
+        if size
+            < sid_at
+                .checked_add(SID_HEADER)?
+                .checked_add(count.checked_mul(4)?)?
         {
             return None;
         }
-        // SAFETY: native header type/extent establish this layout inside the borrowed ACL.
-        Some(unsafe { &*self.raw.cast::<SYSTEM_MANDATORY_LABEL_ACE>() })
+        // SAFETY: `mask_at + 4` <= `sid_at` < `AceSize`; the read is unaligned
+        // because only the ACL format, not the pointer type, guarantees DWORD
+        // alignment.
+        let mask = unsafe { base.add(mask_at).cast::<u32>().read_unaligned() };
+        Some(SidAce {
+            mask,
+            // SAFETY: the whole SID was proved to end within `AceSize`.
+            sid: unsafe { base.add(sid_at) }.cast(),
+            _ace: PhantomData,
+        })
+    }
+}
+
+/// The mask and embedded SID of one ACE, borrowed from its ACL.
+pub struct SidAce<'a> {
+    mask: u32,
+    sid: *mut u8,
+    _ace: PhantomData<&'a Ace<'a>>,
+}
+impl SidAce<'_> {
+    pub fn mask(&self) -> u32 {
+        self.mask
+    }
+    /// The SID, valid while the ACL borrow lasts. It is proved to fit inside
+    /// its ACE; callers still check `IsValidSid` where policy requires.
+    pub fn sid(&self) -> PSID {
+        self.sid.cast()
     }
 }

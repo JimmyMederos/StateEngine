@@ -342,7 +342,12 @@ fn record_basis(
     {
         return Ok(Some(AgentTreeBasis::Ancestor));
     }
-    let ScopeIdentity::WindowsJob { host, name, .. } = &record.scope else {
+    let ScopeIdentity::WindowsJob {
+        host,
+        name,
+        persistent,
+    } = &record.scope
+    else {
         return Err(refuse(
             "inspect managed job",
             "unresolved recorded job scope",
@@ -361,29 +366,51 @@ fn record_basis(
     // SAFETY: bounded terminated recorded job name; query access grants no signal authority.
     let raw = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
     // SAFETY: reads this thread's immediately preceding native error without clearing it.
-    Ok(
-        if raw.is_null() && unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
-            None
+    if raw.is_null() && unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+        return if *persistent {
+            vanished_persistent_job(target_pin)
         } else {
-            // Query-only: this never reacquires signal or close authority.
-            // SAFETY: the OpenJobObjectW result is a newly opened handle or null, which
-            // `handle` rejects.
-            let job = unsafe { handle(raw, "open recorded job for membership query") }?;
-            let mut member = 0;
-            // SAFETY: retained query-only job/process handles and initialized membership output.
-            if unsafe {
-                IsProcessInJob(target_pin.as_raw_handle(), job.as_raw_handle(), &mut member)
-            } == 0
-            {
-                return Err(last("query native managed-job membership"));
-            }
-            if member != 0 {
-                Some(AgentTreeBasis::WindowsJob)
-            } else {
-                None
-            }
-        },
-    )
+            // Kill-on-close: the name vanishes only with the last handle,
+            // which terminates every member, so no descendant survives it.
+            Ok(None)
+        };
+    }
+    // Query-only: this never reacquires signal or close authority.
+    // SAFETY: the OpenJobObjectW result is a newly opened handle or null, which
+    // `handle` rejects.
+    let job = unsafe { handle(raw, "open recorded job for membership query") }?;
+    Ok(is_in_job(
+        target_pin,
+        job.as_raw_handle(),
+        "query native managed-job membership",
+    )?
+    .then_some(AgentTreeBasis::WindowsJob))
+}
+
+/// A persistent job's name is gone, but surviving descendants may still run
+/// in the unnamed job. Managed jobs never grant `BREAKAWAY_OK`, so ordinary
+/// descendants inherit and keep that membership: a target in no job at all is
+/// outside it, unless a same-user process changed the job's limits (same-user
+/// separation needs a distinct OS principal, which this probe does not claim). A target in any job cannot be told apart and counts
+/// as inside.
+fn vanished_persistent_job(target_pin: &OwnedHandle) -> Result<Option<AgentTreeBasis>> {
+    Ok(is_in_job(
+        target_pin,
+        std::ptr::null_mut(),
+        "query native job membership after persistent job vanished",
+    )?
+    .then_some(AgentTreeBasis::VanishedPersistentJob))
+}
+
+/// Whether the pinned target is in `job`, or in any job when `job` is null.
+fn is_in_job(target_pin: &OwnedHandle, job: HANDLE, operation: &'static str) -> Result<bool> {
+    let mut member = 0;
+    // SAFETY: retained query-capable process handle; `job` is a retained
+    // query-only job handle or null (any job); initialized membership output.
+    if unsafe { IsProcessInJob(target_pin.as_raw_handle(), job, &mut member) } == 0 {
+        return Err(last(operation));
+    }
+    Ok(member != 0)
 }
 
 impl Ancestry {

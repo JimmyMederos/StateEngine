@@ -74,8 +74,11 @@ impl<'a> Attributes<'a> {
         }
         Ok(())
     }
-    pub fn pointer(&self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.storage.as_ptr().cast_mut().cast()
+    /// The native list for `STARTUPINFOEXW::lpAttributeList`. Initialize,
+    /// update, process creation and delete all write through it, so it is
+    /// derived from a unique borrow of the storage, never from `&self`.
+    pub fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
     }
 }
 impl Drop for Attributes<'_> {

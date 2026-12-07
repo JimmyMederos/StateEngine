@@ -71,13 +71,17 @@ impl AdmissionContext {
                 se_core::scope::unreadable("session process custody", &error.to_string())
             })?;
             let valid = observation.agent_trees().iter().any(|matched| {
-                if !matches!(
-                    matched.basis,
+                // Only a positive, witnessed relation grants custody. A
+                // vanished persistent job is unproved membership: it excludes
+                // the process from owner authority but never vouches for it.
+                match matched.basis {
                     se_proc::AgentTreeBasis::ExactRoot
-                        | se_proc::AgentTreeBasis::Ancestor
-                        | se_proc::AgentTreeBasis::WindowsJob
-                ) {
-                    return false;
+                    | se_proc::AgentTreeBasis::Ancestor
+                    | se_proc::AgentTreeBasis::WindowsJob => {}
+                    se_proc::AgentTreeBasis::ProcessGroup
+                    | se_proc::AgentTreeBasis::Session
+                    | se_proc::AgentTreeBasis::Cgroup
+                    | se_proc::AgentTreeBasis::VanishedPersistentJob => return false,
                 }
                 records.get(matched.record_index).is_some_and(|record| {
                     inventory.processes.iter().any(|saved| {

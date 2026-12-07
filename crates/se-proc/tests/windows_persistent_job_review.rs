@@ -381,7 +381,7 @@ fn a_vanished_persistent_job_name_is_unproved_not_empty() -> Check {
                 return Err(format!("refusal lost its reason: {error:?}").into());
             };
             assert!(
-                reason.contains("absent") && reason.contains("before retrying"),
+                reason.contains("absent") && reason.contains("restart Windows"),
                 "refusal must name the cause and a working step: {reason}"
             );
         }

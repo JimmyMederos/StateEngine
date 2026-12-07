@@ -12,9 +12,37 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Threading::GetCurrentProcess},
 };
 
-pub(crate) const LIMITS: JOB_OBJECT_LIMIT =
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-pub(crate) const PERSISTENT_LIMITS: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+/// Managed jobs never grant `JOB_OBJECT_LIMIT_BREAKAWAY_OK` (or the silent
+/// variant): a member could otherwise create a child with
+/// `CREATE_BREAKAWAY_FROM_JOB`, let the intermediate exit, and leave a live
+/// grandchild outside every recorded job, which the owner probe would then
+/// certify as outside the agent tree. The host's own launches break away
+/// from the *host's* job, which needs that job's grant, never ours.
+pub(crate) const LIMITS: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+pub(crate) const PERSISTENT_LIMITS: JOB_OBJECT_LIMIT = 0;
+/// The breakaway grant earlier StateEngine releases added to every managed
+/// job. Recognized only so recovery can name and withdraw it.
+pub(crate) const LEGACY_BREAKAWAY: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+
+/// How a recorded job's queried limits relate to the policy it must carry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordedPolicy {
+    Current,
+    /// Written by an earlier release: the current policy plus breakaway.
+    LegacyBreakaway,
+    Changed,
+}
+
+pub(crate) const fn recorded_policy(flags: JOB_OBJECT_LIMIT, persistent: bool) -> RecordedPolicy {
+    let expected = expected_limits(persistent);
+    if flags == expected {
+        RecordedPolicy::Current
+    } else if flags == expected | LEGACY_BREAKAWAY {
+        RecordedPolicy::LegacyBreakaway
+    } else {
+        RecordedPolicy::Changed
+    }
+}
 
 pub(crate) const fn expected_limits(persistent: bool) -> JOB_OBJECT_LIMIT {
     if persistent {
@@ -110,11 +138,11 @@ pub(crate) unsafe fn verify_dacl(job: HANDLE) -> Result<(), DaclFailure> {
             .allowed()
             .filter(|_| entry.header().AceFlags == 0)
             .ok_or(DaclFailure::Policy("unexpected old job ACE"))?;
-        // SAFETY: `ace.SidStart` points into the retained security descriptor above.
-        let sid = unsafe { sid_text((&raw const ace.SidStart).cast_mut().cast()) }
+        // SAFETY: `ace.sid()` is a whole SID inside the retained security descriptor above.
+        let sid = unsafe { sid_text(ace.sid()) }
             .map_err(|e| DaclFailure::Native(e.operation, e.source))?;
         let full_access = 0x1f003f; // JOB_OBJECT_ALL_ACCESS, excluding reserved bits.
-        if ace.Mask != GENERIC_ALL && ace.Mask != full_access {
+        if ace.mask() != GENERIC_ALL && ace.mask() != full_access {
             return Err(DaclFailure::Policy("old job access mask changed"));
         }
         if sid == current && !seen_user {
@@ -154,6 +182,70 @@ pub(crate) unsafe fn query_limits(
         return Err(last(operation));
     }
     Ok(info.BasicLimitInformation.LimitFlags)
+}
+
+/// The job's process IDs, or `None` when more than `cap` are listed (the
+/// caller retries with a larger cap). The native list is variable length: its
+/// declared one-element `ProcessIdList` is a flexible array, so no reference
+/// to the header or the array is formed; every read goes through a raw
+/// pointer carrying the whole buffer's provenance, bounded by its byte size.
+///
+/// SAFETY: caller retains the live query-capable job handle.
+pub(crate) unsafe fn process_id_list(job: HANDLE, cap: usize) -> Result<Option<Vec<usize>>, Error> {
+    let mut buffer = vec![0usize; cap.saturating_add(2)];
+    // SAFETY: caller upholds the job handle; the aligned buffer's exact byte
+    // size is passed, so the query writes within it.
+    if unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicProcessIdList,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(buffer.as_slice()) as u32,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        // SAFETY: thread-local error from the immediately preceding query.
+        return match unsafe { GetLastError() } {
+            ERROR_MORE_DATA => Ok(None),
+            _ => Err(last("query job PID diagnostics")),
+        };
+    }
+    let list = buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+    // SAFETY: the successful query wrote the header at the start of the
+    // aligned buffer; both counts are read by value through `list`.
+    let (assigned, count) = unsafe {
+        (
+            ptr::addr_of!((*list).NumberOfAssignedProcesses).read() as usize,
+            ptr::addr_of!((*list).NumberOfProcessIdsInList).read() as usize,
+        )
+    };
+    let end = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+        .checked_add(count.saturating_mul(size_of::<usize>()));
+    if count > cap || assigned > count || end.is_none_or(|end| end > size_of_val(buffer.as_slice()))
+    {
+        return Ok(None);
+    }
+    // SAFETY: `count` entries end within the allocation (checked above), the
+    // array is usize-aligned inside the aligned buffer, and the pointer
+    // derives from the buffer itself.
+    let pids = unsafe {
+        std::slice::from_raw_parts(ptr::addr_of!((*list).ProcessIdList).cast::<usize>(), count)
+    };
+    Ok(Some(pids.to_vec()))
+}
+
+/// Remove the breakaway grant an earlier release put on a persistent job and
+/// prove the job now carries exactly the current policy. Members that already
+/// broke away are outside the job either way; this stops any further escape.
+///
+/// SAFETY: caller retains the live job handle with query access and
+/// JOB_OBJECT_SET_ATTRIBUTES.
+pub(crate) unsafe fn withdraw_legacy_breakaway(job: HANDLE) -> Result<bool, Error> {
+    // SAFETY: caller upholds the handle and its rights.
+    unsafe { set_limits(job, PERSISTENT_LIMITS) }?;
+    // SAFETY: as above.
+    Ok(unsafe { query_limits(job, "verify withdrawn job breakaway") }? == PERSISTENT_LIMITS)
 }
 
 /// SAFETY: caller retains the live job handle with JOB_OBJECT_SET_ATTRIBUTES.

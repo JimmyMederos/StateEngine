@@ -344,11 +344,11 @@ pub(in crate::state_files) fn verify_for(
         let ace = entry
             .allowed()
             .ok_or_else(|| unsafe_path("unexpected protection ACE", path))?;
-        let principal = (&ace.SidStart as *const u32).cast_mut().cast();
+        let principal = ace.sid();
         // SAFETY: SID is embedded in this validated native allowed ACE.
         if unsafe { IsValidSid(principal) } == 0
             || ((layout == Layout::State || !inherited_from_protected_parent)
-                && ace.Mask != windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS)
+                && ace.mask() != windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS)
         {
             return Err(unsafe_path(
                 match layout {
@@ -417,7 +417,7 @@ pub(in crate::state_files) fn verify_no_foreign_writer(file: &File, path: &Path)
         let ace = entry
             .allowed()
             .ok_or_else(|| unsafe_path("uninterpretable installation protection ACE", path))?;
-        let principal = (&ace.SidStart as *const u32).cast_mut().cast();
+        let principal = ace.sid();
         // SAFETY: native SID is embedded in the retained validated ACE.
         if unsafe { IsValidSid(principal) } == 0 {
             return Err(unsafe_path("invalid installation protection SID", path));
@@ -434,7 +434,7 @@ pub(in crate::state_files) fn verify_no_foreign_writer(file: &File, path: &Path)
             | windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD;
         if !equal(principal, user.sid())
             && !equal(principal, system.as_ptr())
-            && ace.Mask & MUTATE != 0
+            && ace.mask() & MUTATE != 0
         {
             return Err(unsafe_path(
                 "installation DACL permits another native writer",

@@ -62,7 +62,7 @@ impl Parent {
         let raw = unsafe {
             CreateFileW(
                 name.as_ptr(),
-                READ_CONTROL | FILE_READ_ATTRIBUTES | access,
+                SHARE_ENFORCING_ACCESS | READ_CONTROL | FILE_READ_ATTRIBUTES | access,
                 share,
                 ptr::null(),
                 OPEN_EXISTING,
@@ -89,7 +89,8 @@ impl Parent {
         let parent_handle = pins
             .last()
             .ok_or_else(|| unsafe_path("ancestor pin missing", prefix))?;
-        let read_access = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+        let read_access =
+            SHARE_ENFORCING_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
         match created::open_directory_at(parent_handle, leaf, prefix, read_access, share, true) {
             Ok(file) => Ok(file),
             Err(err) if create_missing && absent(&err) => {
@@ -149,7 +150,7 @@ impl Parent {
                 &pins[p_idx],
                 leaf,
                 prefix,
-                FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                SHARE_ENFORCING_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
                 FILE_SHARE_READ,
                 true,
             )?;
@@ -161,7 +162,7 @@ impl Parent {
                 &pins[p_idx],
                 leaf,
                 prefix,
-                FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+                SHARE_ENFORCING_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
                 share,
                 false,
             )?;
@@ -175,7 +176,7 @@ impl Parent {
         let raw = unsafe {
             CreateFileW(
                 raw_name.as_ptr(),
-                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                SHARE_ENFORCING_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL,
                 share,
                 ptr::null(),
                 OPEN_EXISTING,

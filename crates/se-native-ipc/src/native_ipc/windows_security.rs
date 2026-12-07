@@ -100,9 +100,9 @@ pub(super) fn verify(handle: HANDLE) -> IpcNativeResult<()> {
                     "unexpected IPC protection ACE",
                 )
             })?;
-        // SAFETY: the queried descriptor owns this ACE SID buffer for the duration of the call.
-        let entry_matches =
-            unsafe { sid_text((&raw const ace.SidStart).cast_mut().cast()) }? == current;
+        // SAFETY: `ace.sid()` is a whole SID inside the queried descriptor,
+        // which outlives the call.
+        let entry_matches = unsafe { sid_text(ace.sid()) }? == current;
         if !entry_matches {
             return Err(refuse(
                 IpcNativeErrorCode::UnsafeEndpoint,

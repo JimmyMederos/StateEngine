@@ -78,6 +78,9 @@ pub(super) fn endpoint_with_origin(
                     };
                     return Err(retain(error, Some(failed)));
                 }
+                if origin == StartupOrigin::Automatic {
+                    refuse_inside_agent_job(cx)?;
+                }
                 let machine = super::identity::require_machine(files)?;
                 // Explicit callers size their own bound. An automatic start is the
                 // only point a command pays for the migration probe.
@@ -103,6 +106,53 @@ pub(super) fn endpoint_with_origin(
             }
         }
     }
+}
+/// Windows managed jobs forbid breakaway, so a host started automatically
+/// from inside an agent tree could not leave that agent's job: it would run,
+/// and be killed, as part of the agent. Refuse before any child exists and
+/// name the owner's explicit start. Elsewhere a started host detaches from
+/// the caller, and an enclosing non-StateEngine job (an IDE or CI runner) is
+/// no agent tree, so both still start automatically.
+#[cfg(windows)]
+fn refuse_inside_agent_job(cx: &Bootstrap) -> Result<()> {
+    let at = se_core::ops::receipt::timestamp(super::execute::now_us()?)?;
+    let observed = match super::setup::inspect(&cx.home, at)? {
+        super::setup::Setup::Absent(_) => super::owner::without_store(&cx.home)?,
+        super::setup::Setup::Present(reader) => {
+            let files = Files::open(&cx.home).map_err(|e| se_core::store_error::store_error(&e))?;
+            super::owner::from_inventory(&super::owner::inventory(&reader, &files)?)?
+        }
+    };
+    inside_agent_job(observed.native_observation().agent_trees())
+}
+/// The refusal for an automatic start whose caller matched any agent tree.
+#[cfg(any(windows, test))]
+fn inside_agent_job(trees: &[se_proc::AgentTreeMatch]) -> Result<()> {
+    // The shared precedence (`AgentTreeRelation`): definite membership is
+    // stated as such; a vanished persistent job alone is stated as unproved.
+    let text = match se_proc::AgentTreeRelation::of(trees) {
+        se_proc::AgentTreeRelation::Outside => return Ok(()),
+        se_proc::AgentTreeRelation::Witnessed(_) => {
+            "No StateEngine host is running, and this process is inside a StateEngine-managed agent's Windows job, which forbids breaking away: a host started here would run and stop as part of that agent. The owner starts the host from their own terminal with `se up`."
+        }
+        se_proc::AgentTreeRelation::UnobservablePersistentJob(_) => {
+            "No StateEngine host is running, and this process runs inside a Windows job while a recorded agent's persistent job can no longer be observed, so it may be inside that agent's job and a host started here could run and stop as part of it. The owner starts the host with `se up` from a process outside every Windows job, for example a Command Prompt opened from the Run dialog (Win+R, then cmd)."
+        }
+    };
+    let mut refusal = SeError::new(se_types::Detail::OwnerRequired(
+        se_types::details::OwnerRequired {
+            op: "automatic host start".into(),
+        },
+    ));
+    refusal.body = refusal.body.with_remedy(se_types::Remedy {
+        text: text.into(),
+        command: None,
+    });
+    Err(refusal)
+}
+#[cfg(not(windows))]
+fn refuse_inside_agent_job(_cx: &Bootstrap) -> Result<()> {
+    Ok(())
 }
 /// The rest of `bound` plus the pre-migration backup allowance, keeping its
 /// cancellation and the lifecycle cap.
@@ -327,3 +377,40 @@ impl std::fmt::Display for RetainedStartup {
     }
 }
 impl std::error::Error for RetainedStartup {}
+
+#[cfg(test)]
+mod tests {
+    use se_proc::{AgentTreeBasis, AgentTreeMatch};
+
+    /// Every agent-tree relation, including an unobservable persistent job,
+    /// refuses an automatic start and names the owner's `se up`; no relation
+    /// lets an IDE or CI job start the host as before.
+    #[test]
+    fn an_automatic_start_inside_any_agent_tree_names_se_up() {
+        let remedy = |trees: &[AgentTreeMatch]| {
+            super::inside_agent_job(trees)
+                .err()
+                .and_then(|error| error.body.remedy(&se_types::RenderCx::default()).ok())
+                .map(|remedy| remedy.text)
+                .unwrap_or_default()
+        };
+        let vanished = AgentTreeMatch {
+            record_index: 0,
+            basis: AgentTreeBasis::VanishedPersistentJob,
+        };
+        let witnessed = AgentTreeMatch {
+            record_index: 1,
+            basis: AgentTreeBasis::WindowsJob,
+        };
+        assert!(super::inside_agent_job(&[]).is_ok());
+        let alone = remedy(std::slice::from_ref(&vanished));
+        assert!(alone.contains("`se up`") && alone.contains("can no longer be observed"));
+        for trees in [vec![witnessed.clone()], vec![vanished, witnessed]] {
+            let definite = remedy(&trees);
+            assert!(
+                definite.contains("`se up`") && definite.contains("managed agent's Windows job"),
+                "{trees:?}: {definite}"
+            );
+        }
+    }
+}

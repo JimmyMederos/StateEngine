@@ -3,11 +3,12 @@
 //! descriptor, so the result does not depend on the machine's defaults.
 #![cfg(windows)]
 use se_windows_ipc_client::{
-    ErrorKind, PrivateStateDir, observe_self_process, verify_connected_pipe,
+    ErrorKind, PrivateStateDir, connect_pipe, observe_self_process, verify_connected_pipe,
 };
 use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
+    io::Write,
     os::windows::{
         ffi::OsStrExt,
         fs::OpenOptionsExt,
@@ -21,14 +22,22 @@ use windows_sys::Win32::{
     Foundation::{INVALID_HANDLE_VALUE, LocalFree},
     Security::{
         Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-        SECURITY_ATTRIBUTES, SetFileSecurityW, SetKernelObjectSecurity,
+        DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, RevertToSelf, SECURITY_ATTRIBUTES,
+        SECURITY_IMPERSONATION_LEVEL, SecurityIdentification, SecurityImpersonation,
+        SetFileSecurityW, SetKernelObjectSecurity, TOKEN_QUERY, TokenImpersonationLevel,
     },
     Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, PIPE_ACCESS_DUPLEX, READ_CONTROL,
-        WRITE_DAC,
+        ReadFile, WRITE_DAC,
     },
-    System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE},
+    System::{
+        Pipes::{
+            CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_BYTE,
+        },
+        Threading::{GetCurrentThread, OpenThreadToken},
+    },
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
@@ -337,9 +346,17 @@ fn directories_that_are_absent_shared_or_relative_are_refused_distinctly() -> Ch
     Ok(())
 }
 
-/// A server end of a fresh local pipe with the given DACL, and a connected
-/// client end.
+/// A server end of a fresh local pipe with the given DACL, and a client end
+/// connected through the crate's [`connect_pipe`].
 fn pipe(dacl: &str) -> Result<(OwnedHandle, File), Box<dyn std::error::Error>> {
+    pipe_with(dacl, |name| Ok(connect_pipe(OsStr::new(name))?))
+}
+
+/// As [`pipe`], with the client end opened by `connect`.
+fn pipe_with(
+    dacl: &str,
+    connect: impl FnOnce(&str) -> Result<File, Box<dyn std::error::Error>>,
+) -> Result<(OwnedHandle, File), Box<dyn std::error::Error>> {
     let sid = user_sid()?;
     let descriptor = Descriptor::parse(&format!("O:{sid}D:P{dacl}"))?;
     let attributes = SECURITY_ATTRIBUTES {
@@ -367,7 +384,7 @@ fn pipe(dacl: &str) -> Result<(OwnedHandle, File), Box<dyn std::error::Error>> {
     }
     // SAFETY: a successful CreateNamedPipeW returned one owned handle.
     let server = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let client = OpenOptions::new().read(true).write(true).open(&name)?;
+    let client = connect(&name)?;
     Ok((server, client))
 }
 
@@ -431,6 +448,115 @@ fn a_pipe_that_also_grants_the_system_account_is_refused() -> Check {
             std::process::id()
         )),
         Some(ErrorKind::SecurityRefusal)
+    );
+    Ok(())
+}
+
+/// The impersonation level the server end obtains from its connected client.
+fn impersonation_level(
+    server: &OwnedHandle,
+    client: &mut File,
+) -> Result<SECURITY_IMPERSONATION_LEVEL, Box<dyn std::error::Error>> {
+    // A server may impersonate only after reading from the pipe.
+    client.write_all(b"x")?;
+    let (mut byte, mut read) = (0u8, 0u32);
+    // SAFETY: connected synchronous server end, one writable byte and count.
+    if unsafe {
+        ReadFile(
+            server.as_raw_handle(),
+            &mut byte,
+            1,
+            &mut read,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: connected server end that has read client data; impersonation
+    // applies to this test thread only and is reverted below.
+    if unsafe { ImpersonateNamedPipeClient(server.as_raw_handle()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let level = (|| -> Result<SECURITY_IMPERSONATION_LEVEL, Box<dyn std::error::Error>> {
+        let mut token = ptr::null_mut();
+        // SAFETY: this thread's pseudo handle, query access, writable output;
+        // `OpenAsSelf` reads the token with the process's own identity.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: a successful OpenThreadToken transferred one owned handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let (mut level, mut length): (SECURITY_IMPERSONATION_LEVEL, u32) = (0, 0);
+        // SAFETY: query-capable token and an exactly sized writable output.
+        if unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenImpersonationLevel,
+                (&mut level as *mut SECURITY_IMPERSONATION_LEVEL).cast(),
+                size_of::<SECURITY_IMPERSONATION_LEVEL>() as u32,
+                &mut length,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(level)
+    })();
+    // SAFETY: ends this thread's impersonation started above.
+    if unsafe { RevertToSelf() } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    level
+}
+
+/// Fails on a client opened without `SECURITY_SQOS_PRESENT |
+/// SECURITY_IDENTIFICATION`: the server then impersonates it fully.
+#[test]
+fn a_connected_client_caps_the_server_at_identification() -> Check {
+    let sid = user_sid()?;
+    let dacl = format!("(A;;GA;;;{sid})");
+    let (server, mut client) = pipe(&dacl)?;
+    assert_eq!(
+        impersonation_level(&server, &mut client)?,
+        SecurityIdentification,
+        "the pipe server could impersonate a connect_pipe client"
+    );
+    // The hole connect_pipe closes: a plain open grants full impersonation.
+    let (server, mut client) = pipe_with(&dacl, |name| {
+        Ok(OpenOptions::new().read(true).write(true).open(name)?)
+    })?;
+    assert_eq!(
+        impersonation_level(&server, &mut client)?,
+        SecurityImpersonation
+    );
+    Ok(())
+}
+
+#[test]
+fn connect_pipe_reaches_only_the_local_pipe_namespace() -> Check {
+    for name in [
+        r"\\.\pipe\",
+        r"\\.\pipe\..\C:\Windows\win.ini",
+        r"\\.\pipe\a\.\b",
+        r"\\.\pipe\.. \C:\Windows\win.ini",
+        r"\\.\pipe\name.",
+        r"\\.\pipe\name ",
+        r"\\.\pipe\a/b",
+        r"\\server\pipe\name",
+        r"\\?\pipe\name",
+        r"C:\Windows\win.ini",
+    ] {
+        assert_eq!(
+            kind(connect_pipe(OsStr::new(name))),
+            Some(ErrorKind::InvalidInput),
+            "{name}"
+        );
+    }
+    let absent = format!(r"\\.\PIPE\{}", unique("se-ipc-client-absent"));
+    assert_eq!(
+        kind(connect_pipe(OsStr::new(&absent))),
+        Some(ErrorKind::Absent)
     );
     Ok(())
 }

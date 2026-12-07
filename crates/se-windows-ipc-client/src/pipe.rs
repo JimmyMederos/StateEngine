@@ -5,13 +5,18 @@ use crate::{
     security,
 };
 use std::{
-    fs::File,
+    ffi::OsStr,
+    fs::{File, OpenOptions},
     io,
-    os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    },
     ptr,
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE},
+    Storage::FileSystem::SECURITY_IDENTIFICATION,
     System::{
         Pipes::{GetNamedPipeInfo, GetNamedPipeServerProcessId, PIPE_SERVER_END},
         Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE},
@@ -26,6 +31,47 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct VerifiedPipeServer {
     facts: ProcessFacts,
     process: OwnedHandle,
+}
+
+/// Open the client end of the local named pipe `name` (`\\.\pipe\...`) for
+/// reading and writing, then hand it to [`verify_connected_pipe`].
+///
+/// The open sets `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`: the server
+/// can query who connected but never impersonate this process, which a plain
+/// `OpenOptions::open` would let any process serving the name do before
+/// verification runs. Only the local pipe namespace is accepted.
+pub fn connect_pipe(name: &OsStr) -> Result<File> {
+    const OPERATION: &str = "connect to local pipe";
+    const LOCAL: &str = r"\\.\pipe\";
+    // Win32 maps `/` to `\`, collapses `.`/`..` and trims trailing dots and
+    // spaces (`.. ` is `..`), so such components could leave the namespace.
+    let local = name.to_str().is_some_and(|text| {
+        text.get(..LOCAL.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(LOCAL))
+            && !text.contains(['/', '\0'])
+            && text.get(LOCAL.len()..).is_some_and(|rest| {
+                rest.split('\\')
+                    .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
+            })
+    });
+    if !local {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            r"a local pipe name of the form \\.\pipe\NAME is required",
+        ));
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)
+        .map_err(|cause| {
+            let kind = match cause.kind() {
+                io::ErrorKind::NotFound => ErrorKind::Absent,
+                _ => ErrorKind::Unreadable,
+            };
+            Error::with_source(kind, OPERATION, cause)
+        })
 }
 
 /// Verify the connected client end `pipe` of a local named pipe:

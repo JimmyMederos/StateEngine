@@ -81,6 +81,8 @@ pub use stdio::*;
 
 #[cfg(unix)]
 pub use se_native_proc::pty_bridge;
+mod agent_tree;
+pub use agent_tree::AgentTreeRelation;
 pub use se_native_proc::{
     AgentTreeBasis, AgentTreeMatch, AncestryBound, ArenaEntry, ArenaSnapshot, BootIdentity,
     Capability, ContainedChild, ContainedChildSpec, ContainedExit, ContainedKiller,

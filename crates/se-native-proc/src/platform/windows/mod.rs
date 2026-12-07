@@ -18,7 +18,7 @@ use crate::*;
 pub(crate) use identity::verify_live_identity;
 use identity::*;
 pub use identity::{read_process, read_process_until};
-use std::{ptr, sync::Arc};
+use std::sync::Arc;
 pub use stdio::NativeStdio;
 use windows_sys::Win32::{Foundation::*, System::JobObjects::*};
 
@@ -133,7 +133,8 @@ impl Driver {
                 persistent,
             },
             guarantee: ContainmentGuarantee::KernelScope {
-                explicit_breakaway: true,
+                // Managed jobs never grant breakaway (`job::LIMITS`).
+                explicit_breakaway: false,
             },
             entry: EntryMethod::WindowsJobList,
             max_members: limits.max_diagnostic_members as usize,
@@ -271,66 +272,40 @@ impl Scope {
             .clone();
         let mut cap = 16usize.min(self.max_members);
         loop {
-            let mut buffer = vec![0usize; cap + 2];
-            // SAFETY: aligned variable-length native buffer; at most cap PID
-            // entries are read after validating both native counts below.
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    self.job.0,
-                    JobObjectBasicProcessIdList,
-                    buffer.as_mut_ptr().cast(),
-                    std::mem::size_of_val(buffer.as_slice()) as u32,
-                    ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                // SAFETY: thread-local error from the immediately preceding query.
-                if unsafe { GetLastError() } != ERROR_MORE_DATA {
-                    return Err(last(
-                        ProcErrorCode::ScopeUnreadable,
-                        "query job PID diagnostics",
-                    ));
-                }
-            } else {
-                // SAFETY: successful query filled the aligned buffer with this native header.
-                let list = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
-                let count = list.NumberOfProcessIdsInList as usize;
-                if count <= cap && list.NumberOfAssignedProcesses as usize <= count {
-                    // SAFETY: both native counts were validated against allocated PID capacity.
-                    let pids =
-                        unsafe { std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), count) };
-                    let mut members = Vec::new();
-                    for &pid in pids {
-                        let pid = ProcessId(
-                            u32::try_from(pid).map_err(|_| input("job PID", "overflow"))?,
-                        );
-                        let Some(handle) = lookup(pid)? else {
-                            continue;
-                        };
-                        let mut yes = 0;
-                        // SAFETY: retained query-only candidate and original job, writable membership output.
-                        if unsafe { IsProcessInJob(handle.0, self.job.0, &mut yes) } == 0 {
-                            return Err(last(
-                                ProcErrorCode::ScopeUnreadable,
-                                "verify diagnostic job member",
-                            ));
-                        }
-                        if yes != 0 {
-                            match identity(machine.clone(), pid, &handle) {
-                                Ok(member) => members.push(member),
-                                Err(original) => {
-                                    // Diagnostic enumeration races process exit.
-                                    // Skip only an independently signalled original
-                                    // kernel object; unreadable live members refuse.
-                                    if exit_status(&handle)?.is_none() {
-                                        return Err(original);
-                                    }
+            // SAFETY: retained original job handle with query access.
+            let listed = unsafe { job::process_id_list(self.job.0, cap) }
+                .map_err(|e| native(ProcErrorCode::ScopeUnreadable, e.operation, e.source))?;
+            if let Some(pids) = listed {
+                let mut members = Vec::new();
+                for pid in pids {
+                    let pid =
+                        ProcessId(u32::try_from(pid).map_err(|_| input("job PID", "overflow"))?);
+                    let Some(handle) = lookup(pid)? else {
+                        continue;
+                    };
+                    let mut yes = 0;
+                    // SAFETY: retained query-only candidate and original job, writable membership output.
+                    if unsafe { IsProcessInJob(handle.0, self.job.0, &mut yes) } == 0 {
+                        return Err(last(
+                            ProcErrorCode::ScopeUnreadable,
+                            "verify diagnostic job member",
+                        ));
+                    }
+                    if yes != 0 {
+                        match identity(machine.clone(), pid, &handle) {
+                            Ok(member) => members.push(member),
+                            Err(original) => {
+                                // Diagnostic enumeration races process exit.
+                                // Skip only an independently signalled original
+                                // kernel object; unreadable live members refuse.
+                                if exit_status(&handle)?.is_none() {
+                                    return Err(original);
                                 }
                             }
                         }
                     }
-                    return Ok(members);
                 }
+                return Ok(members);
             }
             if cap >= self.max_members {
                 return Err(capacity("job diagnostic members", self.max_members as u64));

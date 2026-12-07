@@ -102,12 +102,7 @@ pub fn observe(records: &[ProcessRecord]) -> Result<FileOwner> {
         }
         NativeOwner::Windows { sid } => sid.clone(),
     };
-    let agent_tree = match observed.agent_trees().first() {
-        None => AgentTreeCheck::Outside,
-        Some(found) => AgentTreeCheck::Inside {
-            record: format!("record {} ({:?})", found.record_index, found.basis),
-        },
-    };
+    let agent_tree = agent_tree_check(observed.agent_trees());
     Ok(FileOwner {
         observed: OwnerObservations {
             os_owner: owner,
@@ -119,4 +114,19 @@ pub fn observe(records: &[ProcessRecord]) -> Result<FileOwner> {
         session_present: observed.session_present(),
         native: observed,
     })
+}
+/// The shared precedence (`AgentTreeRelation`): a witnessed match wins, and
+/// a vanished persistent job alone is named so the refusal says how to recover.
+fn agent_tree_check(trees: &[se_proc::AgentTreeMatch]) -> AgentTreeCheck {
+    match se_proc::AgentTreeRelation::of(trees) {
+        se_proc::AgentTreeRelation::Outside => AgentTreeCheck::Outside,
+        se_proc::AgentTreeRelation::Witnessed(found) => AgentTreeCheck::Inside {
+            record: format!("record {} ({:?})", found.record_index, found.basis),
+        },
+        se_proc::AgentTreeRelation::UnobservablePersistentJob(found) => {
+            AgentTreeCheck::UnobservablePersistentJob {
+                record: format!("record {}", found.record_index),
+            }
+        }
+    }
 }

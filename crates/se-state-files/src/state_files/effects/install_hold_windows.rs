@@ -141,7 +141,7 @@ pub fn run(
         }
     }
     let handles: Vec<_> = owned.iter().map(AsRawHandle::as_raw_handle).collect();
-    let attributes = attributes(&handles, path)?;
+    let mut attributes = attributes(&handles, path)?;
     // SAFETY: native POD initialized before all required startup fields below.
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;

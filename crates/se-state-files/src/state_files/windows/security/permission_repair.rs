@@ -30,7 +30,7 @@ pub(super) fn require_existing_access(file: &File, path: &Path, directory: bool)
                 path,
             )
         })?;
-        let principal = (&ace.SidStart as *const u32).cast_mut().cast();
+        let principal = ace.sid();
         // SAFETY: SID is embedded in the retained native ACE allocation.
         if unsafe { IsValidSid(principal) } == 0 {
             return Err(unsafe_path(
@@ -52,7 +52,7 @@ pub(super) fn require_existing_access(file: &File, path: &Path, directory: bool)
                 path,
             ));
         }
-        let mut mask = ace.Mask;
+        let mut mask = ace.mask();
         let mapping = GENERIC_MAPPING {
             GenericRead: FILE_GENERIC_READ,
             GenericWrite: FILE_GENERIC_WRITE,

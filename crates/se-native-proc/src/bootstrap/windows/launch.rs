@@ -99,7 +99,7 @@ fn create(
     if bytes.len() > MAX_FRAME {
         return Err(capacity("runtime frame bytes", MAX_FRAME as u64));
     }
-    let attributes = process_attributes(&inherited)?;
+    let mut attributes = process_attributes(&inherited)?;
     // SAFETY: startup and process outputs are native POD; used fields are initialized below.
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;

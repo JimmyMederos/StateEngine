@@ -127,12 +127,11 @@ pub(super) fn verify_high(file: &File, directory: bool) -> Result<()> {
                 "applicable inheritable mandatory label required",
             )
         })?;
-    // SAFETY: `ace` borrows a validated mandatory-label ACE retained in the descriptor buffer.
-    let sid = unsafe {
-        se_native_ipc::windows_process::sid_text((&raw const ace.SidStart).cast_mut().cast())
-    }
-    .map_err(|e| error(e.operation, e.source))?;
-    if sid != "S-1-16-12288" || ace.Mask & 1 == 0 {
+    // SAFETY: `ace.sid()` is a whole SID proved to lie inside the borrowed
+    // mandatory-label ACE retained in the descriptor buffer.
+    let sid = unsafe { se_native_ipc::windows_process::sid_text(ace.sid()) }
+        .map_err(|e| error(e.operation, e.source))?;
+    if sid != "S-1-16-12288" || ace.mask() & 1 == 0 {
         return Err(refuse(
             "verify mandatory uninstall label",
             "High no-write-up label required",

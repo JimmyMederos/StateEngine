@@ -77,3 +77,29 @@ fn write_relative_creates_replaces_and_refuses_concurrent_create() -> Check {
     assert_eq!(std::fs::read(dir.0.join("existing.txt"))?, b"other-writer");
     Ok(())
 }
+
+/// Fails on a root pin opened with attributes only: NT records a share mode
+/// only for a handle with a data, execute or delete right, so it would grant
+/// the `DELETE` open (the access a root rename needs) the pin claims to deny.
+#[test]
+fn root_pin_denies_deleting_the_registered_root() -> Check {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = scratch("root-pin")?;
+    let root = NativeSourceRoot::open(&dir.0)?;
+    let delete_open = || {
+        std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&dir.0)
+    };
+    let pin = pin_root_no_delete(&root.directory, &dir.0).map_err(|e| format!("{e:?}"))?;
+    assert_eq!(
+        delete_open().err().and_then(|e| e.raw_os_error()),
+        Some(ERROR_SHARING_VIOLATION as i32),
+        "the root pin did not deny delete sharing"
+    );
+    drop(pin);
+    drop(delete_open()?);
+    Ok(())
+}

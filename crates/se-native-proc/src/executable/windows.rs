@@ -24,11 +24,14 @@ fn open(path: &Path, directory: bool) -> Result<File> {
     // SAFETY: terminated native path and no inherited handles. Directory handles
     // deny writes and deletion, including directory reparse-point changes. All
     // handles remain owned by the invocation through native process creation.
+    // NT enforces that sharing only for a handle with a data, execute or delete
+    // right (`IoCheckShareAccess`), so directories also request
+    // `FILE_LIST_DIRECTORY`; attributes alone would deny nothing.
     let raw = unsafe {
         CreateFileW(
             name.as_ptr(),
             if directory {
-                FILE_READ_ATTRIBUTES
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
             } else {
                 GENERIC_READ | READ_CONTROL
             },

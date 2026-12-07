@@ -60,7 +60,7 @@ fn empty_job(scope: &ScopeIdentity) -> ProcResult<ScopeObservation> {
                     ProcErrorCode::RecoveryUnproved,
                     ProcErrorDetail::Input {
                         field: "cold recovery job".into(),
-                        reason: "persistent job name is absent after owner/root exit, so remaining descendants cannot be observed; verify no StateEngine-started processes remain and stop them before retrying or removing the record".into(),
+                        reason: "persistent job name is absent after owner/root exit, so remaining descendants cannot be observed; stop any StateEngine-started processes that remain, or restart Windows (no descendant survives a restart, and the record from the earlier boot is then retired)".into(),
                     },
                 ));
             }
@@ -77,16 +77,22 @@ fn empty_job(scope: &ScopeIdentity) -> ProcResult<ScopeObservation> {
     }
     let job_handle = Handle(raw);
     security::verify_job(&job_handle)?;
-    if query_limits(
+    let flags = query_limits(
         &job_handle,
         ProcErrorCode::RecoveryUnproved,
         "query old job policy",
-    )? != job::expected_limits(*persistent)
-    {
-        return Err(input(
-            "cold recovery job",
-            "recorded job policy changed; preserve the object",
-        ));
+    )?;
+    match job::recorded_policy(flags, *persistent) {
+        // An earlier release's breakaway grant changes nothing about this
+        // query-only population read; it is withdrawn whenever a live job is
+        // re-adopted (see `open_persistent_job`).
+        job::RecordedPolicy::Current | job::RecordedPolicy::LegacyBreakaway => {}
+        job::RecordedPolicy::Changed => {
+            return Err(input(
+                "cold recovery job",
+                "recorded job policy changed; preserve the object",
+            ));
+        }
     }
     // SAFETY: retained query-capable job handle.
     let active = unsafe { job::active_processes(job_handle.0, "read old job population") }
@@ -97,7 +103,11 @@ fn empty_job(scope: &ScopeIdentity) -> ProcResult<ScopeObservation> {
     }
     empty(scope.clone())
 }
-fn open_persistent_job(name: &str, root_pin: &Handle, access: u32) -> ProcResult<Handle> {
+pub(super) fn open_persistent_job(
+    name: &str,
+    root_pin: &Handle,
+    access: u32,
+) -> ProcResult<Handle> {
     let wide_name = wide(std::ffi::OsStr::new(name));
     // SAFETY: bounded terminated recorded job name; caller verifies DACL, limits,
     // and original root membership before exercising any control right.
@@ -107,17 +117,20 @@ fn open_persistent_job(name: &str, root_pin: &Handle, access: u32) -> ProcResult
     }
     let job_handle = Handle(raw);
     security::verify_job(&job_handle)?;
-    if query_limits(
+    let flags = query_limits(
         &job_handle,
         ProcErrorCode::RecoveryUnproved,
         "query persistent job policy",
-    )? != job::PERSISTENT_LIMITS
-    {
+    )?;
+    let policy = job::recorded_policy(flags, true);
+    if policy == job::RecordedPolicy::Changed {
         return Err(input(
             "cold recovery job",
             "recorded persistent job policy changed; preserve the object",
         ));
     }
+    // Membership is proved before any mutation: a same-name job that does not
+    // hold the pinned original root is refused untouched.
     // SAFETY: retained original root process pin and opened job handle.
     if !unsafe {
         job::is_member(
@@ -132,6 +145,20 @@ fn open_persistent_job(name: &str, root_pin: &Handle, access: u32) -> ProcResult
             "cold recovery job",
             "original live root is outside the recorded persistent job",
         ));
+    }
+    // A query-only verification leaves the object untouched; the re-adoption
+    // that takes control withdraws an earlier release's breakaway grant.
+    if policy == job::RecordedPolicy::LegacyBreakaway && access & JOB_OBJECT_SET_ATTRIBUTES != 0 {
+        // SAFETY: retained verified job handle opened with query and
+        // JOB_OBJECT_SET_ATTRIBUTES rights, holding the original root.
+        if !unsafe { job::withdraw_legacy_breakaway(job_handle.0) }
+            .map_err(|e| native(ProcErrorCode::RecoveryUnproved, e.operation, e.source))?
+        {
+            return Err(input(
+                "cold recovery job",
+                "the earlier breakaway grant could not be withdrawn; preserve the object",
+            ));
+        }
     }
     Ok(job_handle)
 }
@@ -316,7 +343,8 @@ fn reconcile(source: &RecoverySource) -> ProcResult<StopWitness> {
                 persistent: false,
             },
             ContainmentGuarantee::KernelScope {
-                explicit_breakaway: true,
+                // Managed jobs never grant breakaway (`job::LIMITS`).
+                explicit_breakaway: false,
             },
             None,
         ),
@@ -365,7 +393,8 @@ pub fn uncreated_scope(
     Ok((
         empty_job(&scope)?,
         ContainmentGuarantee::KernelScope {
-            explicit_breakaway: true,
+            // Managed jobs never grant breakaway (`job::LIMITS`).
+            explicit_breakaway: false,
         },
     ))
 }

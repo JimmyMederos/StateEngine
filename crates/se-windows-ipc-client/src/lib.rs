@@ -14,6 +14,9 @@
 //!   literal name relative to that pinned directory and applies the same rules
 //!   to the file, plus a single hard link and a size bound.
 //! - [`observe_self_process`] reports this process's owner, birth and image.
+//! - [`connect_pipe`] opens the client end of a local pipe so its server can
+//!   identify but never impersonate this process; pass it to
+//!   [`verify_connected_pipe`].
 //! - [`verify_connected_pipe`] proves a connected pipe is protected for the
 //!   current user alone and that its server is the expected live process of
 //!   the same user, and keeps that process pinned for later rechecks.
@@ -40,7 +43,7 @@ mod state_dir;
 mod volume;
 
 #[cfg(windows)]
-pub use pipe::{VerifiedPipeServer, verify_connected_pipe};
+pub use pipe::{VerifiedPipeServer, connect_pipe, verify_connected_pipe};
 #[cfg(windows)]
 pub use process::{SelfProcessObservation, observe_self_process};
 #[cfg(windows)]

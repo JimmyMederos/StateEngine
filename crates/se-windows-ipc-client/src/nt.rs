@@ -24,8 +24,8 @@ use windows_sys::{
             UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            READ_CONTROL, SYNCHRONIZE,
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, READ_CONTROL, SYNCHRONIZE,
         },
         System::{
             IO::IO_STATUS_BLOCK,
@@ -88,8 +88,12 @@ pub(crate) fn open_relative(
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             FILE_DIRECTORY_FILE | if follow { 0 } else { FILE_OPEN_REPARSE_POINT },
         ),
+        // The pin withholds delete sharing. NT enforces a share mode only for
+        // a handle with a data, execute or delete right (`IoCheckShareAccess`),
+        // so it also requests `FILE_LIST_DIRECTORY`; attributes alone would
+        // deny nothing. An ancestor walk shares everything and needs no pin.
         Relative::PinnedLink => (
-            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
         ),
@@ -206,4 +210,34 @@ pub(crate) unsafe fn maps_image(process: HANDLE, file: &File) -> Result<bool, Er
             io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(other) } as i32),
         )),
     }
+}
+
+/// Fails on a link pin opened with attributes only: NT then grants the
+/// `DELETE` open (the access a link replacement needs) the pin claims to deny.
+#[cfg(test)]
+#[test]
+fn pinned_link_denies_deleting_its_entry() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_BACKUP_SEMANTICS};
+    let open = |path: &std::path::Path, access| {
+        std::fs::OpenOptions::new()
+            .access_mode(access)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    let leaf = format!("se-pinned-link-{}", std::process::id());
+    let path = std::env::temp_dir().join(&leaf);
+    std::fs::create_dir(&path)?;
+    // `_pin` lives to the closure's end; the removal after it proves release.
+    let denied = (|| -> std::result::Result<_, Box<dyn std::error::Error>> {
+        let parent = open(&std::env::temp_dir(), GENERIC_READ)?;
+        let mut name: Vec<u16> = leaf.encode_utf16().collect();
+        let _pin = open_relative(&parent, &mut name, Relative::PinnedLink, "pin")?;
+        Ok(open(&path, DELETE).err().and_then(|e| e.raw_os_error()))
+    })();
+    std::fs::remove_dir(&path)?;
+    let sharing = windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32;
+    assert_eq!(denied?, Some(sharing), "the link pin allowed DELETE");
+    Ok(())
 }

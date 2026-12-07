@@ -12,6 +12,14 @@ use std::{
 };
 use windows_sys::Win32::{Foundation::*, Security::*, Storage::FileSystem::*};
 
+/// NT records and enforces a handle's share mode only when its desired access
+/// includes a data, execute or delete right (`IoCheckShareAccess`); an open
+/// asking only for attributes, `READ_CONTROL` or `SYNCHRONIZE` pins nothing,
+/// whatever sharing it withholds. Every pin that withholds write or delete
+/// sharing therefore also requests this bit: `FILE_LIST_DIRECTORY` on a
+/// directory, the same bit as `FILE_READ_DATA` on a file.
+const SHARE_ENFORCING_ACCESS: u32 = FILE_LIST_DIRECTORY;
+
 #[path = "permissions_windows.rs"]
 pub(in crate::state_files) mod permissions;
 

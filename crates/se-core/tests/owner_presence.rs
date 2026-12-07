@@ -200,3 +200,30 @@ fn allows_live_pending_custody_only_for_ops_that_never_need_presence() -> Check 
     assert_eq!(seen_strict, 6);
     Ok(())
 }
+
+/// The CLI owner check (doctor --fix, diagnostic-bundle, local rebind) names a
+/// vanished persistent Windows job and a working recovery, exactly as the
+/// host's IPC owner check does, instead of a bare owner refusal.
+#[test]
+fn an_unobservable_persistent_job_names_its_cause_and_recovery() -> Check {
+    let observed = OwnerObservations {
+        agent_tree: AgentTreeCheck::UnobservablePersistentJob {
+            record: "record 0".into(),
+        },
+        ..owner(true, true)
+    };
+    let error = authorize_file_owner("doctor.fix", "native-owner", false, false, &observed)
+        .err()
+        .ok_or("a caller in a vanished persistent job passed owner admission")?;
+    assert_eq!(error.code(), Code::OwnerRequired);
+    let remedy = error.body.remedy(&se_types::RenderCx::default())?;
+    assert_eq!(
+        remedy.text,
+        se_core::admission::UNOBSERVABLE_PERSISTENT_JOB_REMEDY
+    );
+    assert!(
+        remedy.text.contains("outside every Windows job")
+            && remedy.text.contains("restart Windows")
+    );
+    Ok(())
+}

@@ -148,9 +148,22 @@ pub fn read_scope(admission: &Admission) -> se_store::ReadScope {
 #[derive(Clone, Debug)]
 pub enum AgentTreeCheck {
     Outside,
-    Inside { record: String },
-    Unreadable { reason: String },
+    Inside {
+        record: String,
+    },
+    /// Only a vanished persistent Windows job relates the caller to a record:
+    /// the caller is in some job, so it may be one of that agent's survivors.
+    UnobservablePersistentJob {
+        record: String,
+    },
+    Unreadable {
+        reason: String,
+    },
 }
+/// Why an owner operation refused a caller related to a recorded agent only by
+/// a vanished persistent Windows job, and how the owner recovers. Shared by
+/// the CLI owner check and the host's IPC owner check.
+pub const UNOBSERVABLE_PERSISTENT_JOB_REMEDY: &str = "A recorded agent's persistent Windows job can no longer be observed, and this process runs inside a Windows job, so it may be one of that agent's surviving descendants. Run the command from a process outside every Windows job, for example a Command Prompt opened from the Run dialog (Win+R, then cmd). Or restart Windows: no descendant survives a restart, and the host retires the earlier boot's record when it next starts.";
 #[derive(Clone, Debug)]
 pub struct OwnerObservations {
     pub os_owner: String,
@@ -191,6 +204,14 @@ pub fn authorize_file_owner(
     }
     match &observed.agent_tree {
         AgentTreeCheck::Inside {..}=>return Err(SeError::new(Detail::OwnerRequired(details::OwnerRequired {op:op.into()}))),
+        AgentTreeCheck::UnobservablePersistentJob { .. } => {
+            let mut refusal = SeError::new(Detail::OwnerRequired(details::OwnerRequired { op: op.into() }));
+            refusal.body = refusal.body.with_remedy(se_types::Remedy {
+                text: UNOBSERVABLE_PERSISTENT_JOB_REMEDY.into(),
+                command: None,
+            });
+            return Err(refusal);
+        }
         AgentTreeCheck::Unreadable {reason}=>return Err(SeError::new(Detail::SourceUnreadable(details::SourceUnreadable {subject:"native agent ancestry".into(),reason:reason.clone(),next_step:"Restore access or let the runtime resolve its recorded custody; missing endpoint information is not proof of no agents.".into()}))),
         AgentTreeCheck::Outside=>(),
     }

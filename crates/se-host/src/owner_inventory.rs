@@ -577,18 +577,67 @@ pub(crate) fn verify_owner_peer(
             },
         )));
     }
-    if !observed.agent_trees().is_empty() {
-        return Err(se_types::SeError::new(se_types::Detail::OwnerRequired(
+    ipc_owner_tree(observed.agent_trees())?;
+    Ok(decoded.has_live_pending_custody)
+}
+
+/// The IPC owner refusal for a peer in any agent tree, under the shared
+/// precedence (`AgentTreeRelation`): the vanished-job remedy is attached only
+/// when no witnessed match exists.
+#[cfg(any(feature = "runtime", test))]
+fn ipc_owner_tree(trees: &[se_proc::AgentTreeMatch]) -> Result<()> {
+    let refusal = || {
+        se_types::SeError::new(se_types::Detail::OwnerRequired(
             se_types::details::OwnerRequired {
                 op: "IPC owner".into(),
             },
-        )));
+        ))
+    };
+    match se_proc::AgentTreeRelation::of(trees) {
+        se_proc::AgentTreeRelation::Outside => Ok(()),
+        se_proc::AgentTreeRelation::Witnessed(_) => Err(refusal()),
+        se_proc::AgentTreeRelation::UnobservablePersistentJob(_) => {
+            let mut refusal = refusal();
+            refusal.body = refusal.body.with_remedy(se_types::Remedy {
+                text: se_core::admission::UNOBSERVABLE_PERSISTENT_JOB_REMEDY.into(),
+                command: None,
+            });
+            Err(refusal)
+        }
     }
-    Ok(decoded.has_live_pending_custody)
 }
 
 #[cfg(test)]
 mod tests {
+    /// The host's IPC owner check attaches the vanished-job remedy only to a
+    /// vanished-only observation; a witnessed match keeps the plain refusal.
+    #[test]
+    fn the_ipc_remedy_names_a_vanished_job_only_when_nothing_is_witnessed() {
+        use se_proc::{AgentTreeBasis as B, AgentTreeMatch};
+        let remedy = |trees: &[AgentTreeMatch]| {
+            super::ipc_owner_tree(trees)
+                .err()
+                .and_then(|error| error.body.remedy(&se_types::RenderCx::default()).ok())
+                .map(|remedy| remedy.text)
+        };
+        let vanished = AgentTreeMatch {
+            record_index: 0,
+            basis: B::VanishedPersistentJob,
+        };
+        let witnessed = AgentTreeMatch {
+            record_index: 1,
+            basis: B::WindowsJob,
+        };
+        assert!(super::ipc_owner_tree(&[]).is_ok());
+        let named = se_core::admission::UNOBSERVABLE_PERSISTENT_JOB_REMEDY;
+        assert_eq!(
+            remedy(std::slice::from_ref(&vanished)).as_deref(),
+            Some(named)
+        );
+        let mixed = remedy(&[vanished, witnessed]);
+        assert!(mixed.is_some_and(|text| text != named));
+    }
+
     use super::*;
     use std::time::Duration;
 

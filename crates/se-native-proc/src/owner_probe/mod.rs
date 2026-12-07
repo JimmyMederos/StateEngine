@@ -31,6 +31,13 @@ pub enum AgentTreeBasis {
     Session,
     Cgroup,
     WindowsJob,
+    /// The record's persistent Windows job name has vanished while the target
+    /// is in some job. A persistent job has no kill-on-close, so its name
+    /// disappears once the host and root close their handles even while
+    /// descendants keep running in the now-unnamed job: membership can no
+    /// longer be disproved. Counts as inside for every exclusion and never
+    /// as positive custody.
+    VanishedPersistentJob,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentTreeMatch {

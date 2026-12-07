@@ -1,6 +1,7 @@
-//! Metadata-only custody for a single file or directory. Neither data access nor
-//! delete sharing is requested, and DACL repair never visits descendants.
-use super::{Parent, metadata, security, wide};
+//! Pinned custody for a single file or directory. Delete sharing is withheld
+//! (enforced through `SHARE_ENFORCING_ACCESS`), no data is read, and DACL
+//! repair never visits descendants.
+use super::{Parent, SHARE_ENFORCING_ACCESS, metadata, security, wide};
 use crate::state_files::{
     Result, StateFileErrorCode,
     effects::{absent, changed},
@@ -30,12 +31,16 @@ pub(in crate::state_files) struct Pin {
 }
 fn open_metadata(path: &Path, repair: bool) -> Result<File> {
     let name = wide(path)?;
-    // SAFETY: retained terminated path, metadata/security rights only, no handle
-    // inheritance, no leaf reparse traversal and no delete sharing for this pin.
+    // SAFETY: retained terminated path, metadata/security rights plus the one
+    // share-enforcing right, no handle inheritance, no leaf reparse traversal
+    // and no delete sharing for this pin.
     let raw = unsafe {
         CreateFileW(
             name.as_ptr(),
-            FILE_READ_ATTRIBUTES | READ_CONTROL | if repair { WRITE_DAC } else { 0 },
+            SHARE_ENFORCING_ACCESS
+                | FILE_READ_ATTRIBUTES
+                | READ_CONTROL
+                | if repair { WRITE_DAC } else { 0 },
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             ptr::null(),
             OPEN_EXISTING,
