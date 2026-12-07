@@ -237,25 +237,31 @@ impl<'a> Engine<'a> {
     }
 
     fn arm(&mut self, directories: &[String]) {
+        self.arm_with(|shared| Watcher::arm(shared, directories));
+    }
+
+    fn arm_with(&mut self, start: impl FnOnce(&Arc<Shared>) -> Outcome<Watcher>) {
         if let Some(watcher) = self.watcher.take() {
             watcher.stop();
         }
-        let watch = match Watcher::arm(self.shared, directories) {
-            Ok((watcher, count)) => {
+        match start(self.shared) {
+            Ok(watcher) => {
                 self.watcher = Some(watcher);
-                self.watch_backoff = None;
-                Watch::Armed { directories: count }
+                if let Ok(progress) = self.shared.progress()
+                    && matches!(progress.watch, Watch::Armed { .. })
+                {
+                    self.watch_backoff = None;
+                }
             }
             Err(reason) => {
                 let n = self.watch_backoff.map_or(0, |(_, n)| n).saturating_add(1);
                 let delay = Duration::from_secs(60u64 << n.saturating_sub(1).min(4))
                     .min(Duration::from_secs(600));
                 self.watch_backoff = Some((Instant::now() + delay, n));
-                Watch::Failed(reason)
+                if let Ok(mut progress) = self.shared.progress() {
+                    progress.watch = Watch::Failed(reason);
+                }
             }
-        };
-        if let Ok(mut progress) = self.shared.progress() {
-            progress.watch = watch;
         }
     }
 
@@ -712,6 +718,55 @@ mod tests {
             [path],
             |row| row.get(0),
         )
+    }
+
+    #[test]
+    fn a_watcher_failure_during_startup_preserves_retry_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = Scratch(scratch_dir("watch-startup")?);
+        let source = scratch.0.join("source");
+        std::fs::create_dir(&source)?;
+        let (shared, _writer_mailbox) = Shared::new(RootSpec {
+            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
+            source,
+            directory: scratch.0.join("index"),
+        });
+        let mut engine = Engine::open(&shared)?;
+        let retry = Some((Instant::now(), 2));
+        engine.watch_backoff = retry;
+        let mut published = None;
+        let reason = "the native filesystem watch stopped after repeated overflows";
+
+        engine.arm_with(|shared| {
+            let watcher = Watcher::arm(shared, &[])?;
+            // Deliver the worker's failure at a fixed point before arm completes.
+            if let Ok(mut progress) = shared.progress() {
+                published = Some(std::mem::replace(
+                    &mut progress.watch,
+                    Watch::Failed(reason.into()),
+                ));
+            }
+            Ok(watcher)
+        });
+
+        let watch_after_start = shared.progress()?.watch.clone();
+        let retry_after_start = engine.watch_backoff;
+        engine.last_reconcile = Instant::now()
+            .checked_sub(UNWATCHED_RECONCILE)
+            .ok_or("cannot set the retry deadline")?;
+        engine.idle(false);
+        engine
+            .watcher
+            .take()
+            .ok_or("failed watch was not rearmed")?
+            .stop();
+        assert_eq!(published, Some(Watch::Armed { directories: 1 }));
+        assert_eq!(watch_after_start, Watch::Failed(reason.into()));
+        assert_eq!(retry_after_start, retry);
+        assert_eq!(shared.progress()?.watch, Watch::Armed { directories: 1 });
+        assert_eq!(engine.watch_backoff, None);
+        Ok(())
     }
 
     /// A removal reported for a file the ignore rules exclude is a forget,

@@ -10,7 +10,12 @@ use std::{
     path::Component,
     ptr,
 };
-use windows_sys::Win32::{Foundation::*, Security::*, Storage::FileSystem::*};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::*,
+    Storage::FileSystem::*,
+    System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
+};
 
 mod metadata;
 mod relative;
@@ -18,23 +23,23 @@ pub(crate) mod security;
 use security::{Layout, descriptor};
 fn validate_component(value: &std::ffi::OsStr, path: &Path) -> Result<()> {
     let units: Vec<_> = value.encode_wide().collect();
-    if units.contains(&(b':' as u16))
+    if units
+        .iter()
+        .any(|unit| matches!(*unit, 0 | 0x2f | 0x5c | 0x3a))
         || units
             .last()
-            .is_some_and(|unit| *unit == b'.' as u16 || *unit == b' ' as u16)
+            .is_some_and(|unit| matches!(*unit, 0x2e | 0x20))
     {
         return Err(unsafe_path("ambiguous native path component", path));
     }
     Ok(())
 }
+
 /// One bounded literal name beneath a held directory: never a path or alias.
 fn literal_leaf(leaf: &std::ffi::OsStr, path: &Path) -> Result<Vec<u16>> {
     validate_component(leaf, path)?;
     let units: Vec<u16> = leaf.encode_wide().collect();
-    if units.is_empty()
-        || units.len() > u16::MAX as usize / 2
-        || units.iter().any(|unit| matches!(*unit, 0 | 0x2f | 0x5c))
-    {
+    if units.is_empty() || units.len() > u16::MAX as usize / 2 {
         return Err(unsafe_path(
             "one bounded literal native name required",
             path,
@@ -42,50 +47,65 @@ fn literal_leaf(leaf: &std::ffi::OsStr, path: &Path) -> Result<Vec<u16>> {
     }
     Ok(units)
 }
+
 pub fn wide(path: &Path) -> Result<Vec<u16>> {
+    encode_path(path).map(|(_, value)| value)
+}
+
+fn encode_path(path: &Path) -> Result<(u8, Vec<u16>)> {
     use std::path::Prefix;
-    for component in path.components() {
-        match component {
-            Component::Normal(value) => validate_component(value, path)?,
-            Component::Prefix(_) | Component::RootDir => (),
-            _ => return Err(unsafe_path("normalized native path required", path)),
-        }
-    }
-    let units: Vec<_> = path.as_os_str().encode_wide().collect();
-    let prefix = path.components().next();
-    let mut value: Vec<u16> = match prefix {
-        Some(Component::Prefix(p)) => match p.kind() {
-            Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(_, _) => units,
-            Prefix::Disk(_) if path.is_absolute() => {
-                "\\\\?\\".encode_utf16().chain(units).collect()
-            }
-            Prefix::UNC(_, _) => "\\\\?\\UNC\\"
-                .encode_utf16()
-                .chain(units.into_iter().skip(2))
-                .collect(),
+    let mut components = path.components();
+    let disk = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(disk) | Prefix::VerbatimDisk(disk) => disk,
             _ => {
                 return Err(unsafe_path(
-                    "absolute disk or UNC state path required",
+                    "local drive path required; UNC and device paths are unsupported",
                     path,
                 ));
             }
         },
-        _ => return Err(unsafe_path("absolute native state path required", path)),
+        _ => return Err(unsafe_path("absolute local drive path required", path)),
     };
-    for unit in &mut value {
-        if *unit == b'/' as u16 {
-            *unit = b'\\' as u16;
+    if components.next() != Some(Component::RootDir) {
+        return Err(unsafe_path("absolute local drive path required", path));
+    }
+
+    // Only the separators recognized by Path are separators in the native
+    // name. In a verbatim path a forward slash inside a component is refused.
+    let mut value: Vec<u16> = "\\\\?\\".encode_utf16().collect();
+    value.extend([u16::from(disk), u16::from(b':'), u16::from(b'\\')]);
+    for (index, component) in components.enumerate() {
+        let Component::Normal(name) = component else {
+            return Err(unsafe_path("normalized native path required", path));
+        };
+        validate_component(name, path)?;
+        if index != 0 {
+            value.push(u16::from(b'\\'));
+        }
+        value.extend(name.encode_wide());
+        if value.len() >= 32767 {
+            return Err(unsafe_path("bounded native path required", path));
         }
     }
-    if value.contains(&0) || value.len() >= 32767 {
+    value.push(0);
+    Ok((disk, value))
+}
+
+fn require_local_volume(path: &Path) -> Result<()> {
+    let (disk, _) = encode_path(path)?;
+    let root = [u16::from(disk), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: a drive letter from a validated prefix and a terminated root.
+    let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if !matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE) {
         return Err(unsafe_path(
-            "bounded native path without NUL required",
+            "use an available local fixed or removable drive",
             path,
         ));
     }
-    value.push(0);
-    Ok(value)
+    Ok(())
 }
+
 fn last(operation: &'static str, path: &Path) -> StateFileError {
     io_error(operation, path, io::Error::last_os_error())
 }
@@ -216,14 +236,21 @@ fn walk_with_parent(
     layout: Layout,
     retain_parent: bool,
 ) -> Result<(File, bool, Option<File>)> {
-    if !path.is_absolute() {
-        return Err(unsafe_path("absolute state directory required", path));
-    }
+    require_local_volume(path)?;
     let mut prefix = PathBuf::new();
     let mut last_file = None;
     let mut root_parent = None;
-    let mut ordinary_ancestry = true;
-    for component in path.components() {
+    let mut reparse_pins = Vec::new();
+    // Admission follows the original component positions even if a junction
+    // resolves to a path with a different number of ancestors.
+    let private_depth = private_from
+        .filter(|root| path.starts_with(root))
+        .map_or(usize::MAX, |root| root.components().count());
+    let components = path.components();
+    let final_depth = components.clone().count();
+    for (index, component) in components.enumerate() {
+        let depth = index + 1;
+        let at_root = depth == final_depth;
         match component {
             Component::Prefix(p) => {
                 prefix.push(p.as_os_str());
@@ -262,74 +289,128 @@ fn walk_with_parent(
         }
         // Ancestors need query/traverse only. The final private root and every
         // descendant receive full protection checks, never an inherited-DACL guess.
-        let file = if prefix == path || private_from.is_some_and(|root| prefix.starts_with(root)) {
+        let file = if at_root || depth >= private_depth {
             let file = open(&prefix, true, false, true)?;
             metadata_for(&file, &prefix, true, layout)?;
             file
         } else {
             let data = wide(&prefix)?;
-            // SAFETY: terminated path, no-follow query handle for ancestor inspection.
-            let raw = unsafe {
-                CreateFileW(
-                    data.as_ptr(),
-                    FILE_READ_ATTRIBUTES | READ_CONTROL,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                    ptr::null_mut(),
-                )
-            };
-            if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-                return Err(last("open native ancestor", &prefix));
-            }
-            // SAFETY: successful open transfers one uniquely owned handle.
-            let mut file = unsafe { File::from_raw_handle(raw) };
-            // SAFETY: POD output buffer, live handle and writable output.
-            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-            // SAFETY: immutable metadata query using the retained ancestor handle.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                return Err(last("read native ancestor", &prefix));
-            }
-            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                ordinary_ancestry = false;
-                security::verify_system_ancestor(&file, &prefix)?;
-                // SAFETY: only this inspected trusted system ancestor may resolve a reparse point.
-                let raw = unsafe {
-                    CreateFileW(
-                        data.as_ptr(),
-                        FILE_READ_ATTRIBUTES | READ_CONTROL,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        ptr::null(),
-                        OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS,
-                        ptr::null_mut(),
-                    )
-                };
-                if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-                    return Err(last("resolve trusted native ancestor", &prefix));
+            let observed = open_walk_ancestor(&prefix, &data, AncestorOpen::Inspect)?;
+            let info = ancestor_information(&observed, &prefix)?;
+            let file = if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                let pin = open_walk_ancestor(&prefix, &data, AncestorOpen::PinLink)?;
+                let pinned = ancestor_information(&pin, &prefix)?;
+                if pinned.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    || pinned.dwVolumeSerialNumber != info.dwVolumeSerialNumber
+                    || pinned.nFileIndexHigh != info.nFileIndexHigh
+                    || pinned.nFileIndexLow != info.nFileIndexLow
+                {
+                    return Err(super::effects::changed(
+                        "reparse ancestor changed before follow",
+                        &prefix,
+                    ));
                 }
-                // SAFETY: successful open transfers one uniquely owned handle.
-                file = unsafe { File::from_raw_handle(raw) };
-                security::verify_system_ancestor(&file, &prefix)?;
-            }
+                security::verify_system_ancestor(&pin, &prefix)?;
+                let target = open_walk_ancestor(&prefix, &data, AncestorOpen::FollowLink)?;
+                let resolved = final_local_path(&target, &prefix)?;
+                security::verify_resolved_ancestor_owner(&target, &resolved)?;
+                reparse_pins.push(pin);
+                prefix = resolved;
+                target
+            } else {
+                observed
+            };
             metadata(&file, &prefix, true, false)?;
             file
         };
-        if retain_parent && prefix == path {
+        if retain_parent && at_root {
             root_parent = last_file.take();
         }
         last_file = Some(file);
     }
     last_file
-        .map(|file| (file, ordinary_ancestry, root_parent))
+        .map(|file| (file, reparse_pins.is_empty(), root_parent))
         .ok_or_else(|| unsafe_path("state directory missing", path))
 }
+enum AncestorOpen {
+    Inspect,
+    PinLink,
+    FollowLink,
+}
+
+fn open_walk_ancestor(path: &Path, name: &[u16], how: AncestorOpen) -> Result<File> {
+    let shared = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let (access, share, flags, operation) = match how {
+        AncestorOpen::Inspect => (
+            0,
+            shared,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            "open native ancestor",
+        ),
+        AncestorOpen::PinLink => (
+            FILE_LIST_DIRECTORY,
+            FILE_SHARE_READ,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            "pin reparse ancestor",
+        ),
+        AncestorOpen::FollowLink => (0, shared, 0, "open trusted reparse target"),
+    };
+    // SAFETY: the caller retains the validated NUL-terminated native name.
+    // Only FollowLink omits OPEN_REPARSE_POINT, under a verified link pin.
+    let raw = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access | FILE_READ_ATTRIBUTES | READ_CONTROL,
+            share,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags | FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(last(operation, path));
+    }
+    // SAFETY: successful open transfers a single owned native handle.
+    Ok(unsafe { File::from_raw_handle(raw) })
+}
+
+fn ancestor_information(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFORMATION> {
+    se_native_path::windows::file::file_information(file)
+        .map_err(|error| io_error("read native ancestor", path, error))
+}
+
 pub(super) fn create_directories(path: &Path) -> Result<()> {
     let file = walk(path, true, None)?;
     file.sync_all()
         .map_err(|e| io_error("flush created state directory", path, e))
 }
+fn final_local_path(file: &File, path: &Path) -> Result<PathBuf> {
+    let mut buffer = vec![0u16; 32768];
+    // SAFETY: retained directory handle, writable UTF-16 buffer and explicit
+    // capacity. Resolve once from the pinned object, not a caller pathname.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+        )
+    };
+    if length == 0 {
+        return Err(last("resolve held state directory", path));
+    }
+    if length as usize >= buffer.len() {
+        return Err(unsafe_path(
+            "resolved state directory exceeds native path capacity",
+            path,
+        ));
+    }
+    let resolved_root = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize]));
+    require_local_volume(&resolved_root)?;
+    Ok(resolved_root)
+}
+
 pub(super) struct Directory {
     file: File,
     identity: Identity,
@@ -374,27 +455,7 @@ impl Directory {
     fn open_for(path: &Path, layout: Layout, retain: bool) -> Result<Self> {
         let (file, _, parent) = walk_with_parent(path, false, None, layout, retain)?;
         let identity = metadata_for(&file, path, true, layout)?;
-        let mut buffer = vec![0u16; 32768];
-        // SAFETY: retained directory handle, writable UTF-16 buffer and explicit
-        // capacity. Resolve once from the pinned object, not a caller pathname.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        };
-        if length == 0 {
-            return Err(last("resolve held state directory", path));
-        }
-        if length as usize >= buffer.len() {
-            return Err(unsafe_path(
-                "resolved state directory exceeds native path capacity",
-                path,
-            ));
-        }
-        let resolved_root = std::ffi::OsString::from_wide(&buffer[..length as usize]).into();
+        let resolved_root = final_local_path(&file, path)?;
         Ok(Self {
             file,
             identity,
@@ -429,16 +490,19 @@ impl Directory {
         Ok(())
     }
     fn absolute(&self, path: &Path, root: &Path) -> Result<PathBuf> {
+        // A relative Path loses the verbatim prefix and its separator rules.
+        encode_path(path)?;
         let relative = path
             .strip_prefix(root)
             .map_err(|_| unsafe_path("path outside held root", path))?;
-        if relative
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            return Err(unsafe_path("normalized relative state path required", path));
+        let mut absolute = self.resolved_root.clone();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(unsafe_path("normalized relative state path required", path));
+            };
+            absolute.push(name);
         }
-        Ok(self.resolved_root.join(relative))
+        Ok(absolute)
     }
     /// The protected directory at `path`: the held root handle itself, or a
     /// descendant walked privately from the resolved held root.
@@ -659,4 +723,75 @@ pub(super) fn random(path: &Path) -> Result<[u8; 16]> {
     crate::fill_entropy(&mut bytes)
         .map_err(|e| io_error("native staging entropy", path, io::Error::other(e)))?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_io_and_path_components_agree_on_separators() -> Result<()> {
+        let expected: Vec<_> = r"\\?\C:\state\child"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        assert_eq!(wide(Path::new(r"C:/state\child"))?, expected);
+        assert_eq!(wide(Path::new(r"\\?\C:\state\child"))?, expected);
+        for name in [r"\\?\C:\state/child", r"\\?\C:\state\child/"] {
+            assert!(wide(Path::new(name)).is_err());
+            assert!(walk(Path::new(name), false, None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_open_refuses_both_unc_forms_before_native_io() {
+        for name in [r"\\127.0.0.1\share\state", r"\\?\UNC\127.0.0.1\share\state"] {
+            let result = Directory::open(Path::new(name));
+            assert!(
+                matches!(result, Err(error) if error.code == StateFileErrorCode::LocationUnsafe)
+            );
+        }
+    }
+
+    #[test]
+    fn ancestor_security_allows_foreign_reads_but_refuses_foreign_writes() -> Result<()> {
+        let temp = std::env::temp_dir();
+        let sid = security::current_owner_sid(&temp)?;
+        for (permission, valid) in [("GR", true), ("GW", false)] {
+            let name = se_types::hex_lower(&random(&temp)?);
+            let path = temp.join(format!("se-state-dacl-{name}"));
+            let acl = format!("O:{sid}D:P(A;;FA;;;{sid})(A;;FA;;;BA)(A;;{permission};;;WD)");
+            let descriptor = security::descriptor_from_sddl(&acl, &path)?;
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor.as_ptr(),
+                bInheritHandle: 0,
+            };
+            let data = wide(&path)?;
+            // SAFETY: terminated name and live descriptor. CREATE_NEW owns a
+            // throwaway file, removed by the OS on close of this test handle.
+            let raw = unsafe {
+                CreateFileW(
+                    data.as_ptr(),
+                    READ_CONTROL | DELETE,
+                    0,
+                    &attributes,
+                    CREATE_NEW,
+                    FILE_FLAG_DELETE_ON_CLOSE,
+                    ptr::null_mut(),
+                )
+            };
+            if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+                return Err(last("create test security descriptor fixture", &path));
+            }
+            // SAFETY: creation transferred this unique native handle.
+            let file = unsafe { File::from_raw_handle(raw) };
+            assert_eq!(
+                security::verify_system_ancestor(&file, &path).is_ok(),
+                valid
+            );
+        }
+        Ok(())
+    }
 }

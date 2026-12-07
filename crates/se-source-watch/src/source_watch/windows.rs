@@ -8,7 +8,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_IO_PENDING, ERROR_NOT_FOUND, INVALID_HANDLE_VALUE},
+    Foundation::{ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE},
     Storage::FileSystem::*,
     System::IO::{
         CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -23,38 +23,91 @@ pub use events::NativeWatchEvents;
 const BUFFER: usize = 64 * 1024;
 const MAX_WATCHES: usize = 128;
 const MAX_QUEUE: usize = 16384;
+const MAX_CONSECUTIVE_RESCANS: u8 = 6;
 const COMMAND: usize = usize::MAX;
 type Signal = Arc<dyn Fn() + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Ended {
+    Invalidated = 4,
+    Overflow = 6,
+}
+
+#[derive(Default)]
 struct Queue {
     events: VecDeque<Vec<u8>>,
-    invalidated: VecDeque<u32>,
+    ended: VecDeque<(u32, Ended)>,
     bytes: usize,
     lost: bool,
     signal: Option<Signal>,
 }
 impl Queue {
-    fn lost(&mut self) {
+    fn pending_signal(&self) -> Option<Signal> {
+        if !self.lost && self.events.is_empty() && self.ended.is_empty() {
+            return None;
+        }
+        self.signal.clone()
+    }
+
+    fn mark_lost(&mut self) {
         self.events.clear();
         self.bytes = 0;
         self.lost = true;
-        if let Some(signal) = &self.signal {
-            signal();
-        }
     }
-    fn push(&mut self, event: Vec<u8>) {
+
+    fn push(&mut self, event: Vec<u8>) -> Option<Signal> {
         if self.lost {
-            return;
+            return None;
         }
         if self.bytes.saturating_add(event.len()) > MAX_QUEUE {
-            self.lost();
-            return;
+            self.mark_lost();
+        } else {
+            self.bytes += event.len();
+            self.events.push_back(event);
         }
-        self.bytes += event.len();
-        self.events.push_back(event);
-        if let Some(signal) = &self.signal {
-            signal();
+        self.signal.clone()
+    }
+
+    fn read(&mut self, buffer: &mut [u8], maximum: usize) -> usize {
+        if let Some((id, reason)) = self.ended.pop_front() {
+            buffer[..12].fill(0);
+            buffer[..4].copy_from_slice(&id.to_le_bytes());
+            buffer[4] = reason as u8;
+            return 12;
         }
+        // A single record larger than the reader's buffer would leave the
+        // queue permanently readable without ever making progress.
+        if self.lost
+            || self
+                .events
+                .front()
+                .is_some_and(|event| event.len() > buffer.len())
+        {
+            self.mark_lost();
+            self.lost = false;
+            buffer[..12].fill(0);
+            buffer[4] = 5;
+            return 12;
+        }
+        let mut used = 0;
+        for _ in 0..maximum {
+            let Some(event) = self
+                .events
+                .pop_front_if(|event| used + event.len() <= buffer.len())
+            else {
+                break;
+            };
+            buffer[used..used + event.len()].copy_from_slice(&event);
+            used += event.len();
+            self.bytes -= event.len();
+        }
+        used
+    }
+}
+
+fn notify(signal: Option<Signal>) {
+    if let Some(signal) = signal {
+        signal();
     }
 }
 
@@ -93,13 +146,7 @@ impl NativeSourceWatch {
         }
         // SAFETY: successful creation transfers a unique handle to this owner.
         let port = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw) });
-        let queue = Arc::new(Mutex::new(Queue {
-            events: VecDeque::new(),
-            invalidated: VecDeque::new(),
-            bytes: 0,
-            lost: false,
-            signal: None,
-        }));
+        let queue = Arc::new(Mutex::new(Queue::default()));
         let (commands, receiver) = mpsc::channel();
         let (finished_sender, finished) = mpsc::channel();
         let worker_port = port.clone();
@@ -126,16 +173,15 @@ impl NativeSourceWatch {
         })
     }
     pub fn set_signal(&self, signal: Signal) -> io::Result<()> {
-        let mut queue = self
-            .queue
-            .lock()
-            .map_err(|_| io::Error::other("watch queue poisoned"))?;
-        queue.signal = Some(signal);
-        if (queue.lost || !queue.events.is_empty() || !queue.invalidated.is_empty())
-            && let Some(signal) = &queue.signal
-        {
-            signal();
-        }
+        let (previous, pending) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .map_err(|_| io::Error::other("watch queue poisoned"))?;
+            (queue.signal.replace(signal), queue.pending_signal())
+        };
+        drop(previous);
+        notify(pending);
         Ok(())
     }
     fn post(&self, command: Command) -> io::Result<()> {
@@ -259,47 +305,14 @@ impl NativeSourceWatch {
         if !(4096..=32768).contains(&buffer.len()) {
             return Err(invalid("native watch buffer must be 4096..32768 bytes"));
         }
-        let mut queue = self
-            .queue
-            .lock()
-            .map_err(|_| io::Error::other("watch queue poisoned"))?;
-        if let Some(id) = queue.invalidated.pop_front() {
-            buffer[..12].fill(0);
-            buffer[..4].copy_from_slice(&id.to_le_bytes());
-            buffer[4] = 4;
-            if (queue.lost || !queue.events.is_empty() || !queue.invalidated.is_empty())
-                && let Some(signal) = &queue.signal
-            {
-                signal();
-            }
-            return Ok(12);
-        }
-        if queue.lost {
-            queue.lost = false;
-            buffer[..12].fill(0);
-            buffer[4] = 5;
-            return Ok(12);
-        }
-        let mut used = 0;
-        let mut records = 0;
-        while let Some(event) = queue.events.front() {
-            if records == maximum || used + event.len() > buffer.len() {
-                break;
-            }
-            let event = queue
-                .events
-                .pop_front()
-                .ok_or_else(|| io::Error::other("watch queue changed"))?;
-            buffer[used..used + event.len()].copy_from_slice(&event);
-            used += event.len();
-            queue.bytes -= event.len();
-            records += 1;
-        }
-        if !queue.events.is_empty()
-            && let Some(signal) = &queue.signal
-        {
-            signal();
-        }
+        let (used, pending) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .map_err(|_| io::Error::other("watch queue poisoned"))?;
+            (queue.read(buffer, maximum), queue.pending_signal())
+        };
+        notify(pending);
         Ok(used)
     }
     pub fn observed_limit() -> io::Result<u64> {
@@ -373,10 +386,43 @@ impl Drop for NativeSourceWatch {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Completion {
+    Records(u32),
+    Rescan,
+    Failed,
+}
+
+impl Completion {
+    fn from_result(received: io::Result<u32>) -> Self {
+        match received.map_err(|error| error.raw_os_error()) {
+            Ok(count) if count > 0 && count as usize <= BUFFER => Self::Records(count),
+            Ok(_) => Self::Rescan,
+            Err(Some(code)) if code == ERROR_NOTIFY_ENUM_DIR as i32 => Self::Rescan,
+            Err(_) => Self::Failed,
+        }
+    }
+
+    fn ended(&self, consecutive_rescans: &mut u8) -> Option<Ended> {
+        match self {
+            Self::Records(_) => {
+                *consecutive_rescans = 0;
+                None
+            }
+            Self::Rescan => {
+                *consecutive_rescans = consecutive_rescans.saturating_add(1);
+                (*consecutive_rescans >= MAX_CONSECUTIVE_RESCANS).then_some(Ended::Overflow)
+            }
+            Self::Failed => Some(Ended::Invalidated),
+        }
+    }
+}
+
 struct Subscription {
     file: File,
     overlapped: OVERLAPPED,
     buffer: Box<[u32; BUFFER / 4]>,
+    consecutive_rescans: u8,
     active: bool,
     sentinel: Option<(u32, String)>,
     recursive: bool,
@@ -407,15 +453,26 @@ impl Worker {
         }
     }
     fn lose(&self) {
-        if let Ok(mut q) = self.queue.lock() {
-            q.lost();
-        }
+        let signal = self.queue.lock().ok().and_then(|mut queue| {
+            queue.mark_lost();
+            queue.signal.clone()
+        });
+        notify(signal);
+    }
+    fn enqueue(&self, event: Vec<u8>) -> io::Result<()> {
+        let signal = self
+            .queue
+            .lock()
+            .map_err(|_| io::Error::other("watch queue poisoned"))?
+            .push(event);
+        notify(signal);
+        Ok(())
     }
     fn fail_all(&self) {
         self.lose();
         for (&id, item) in &self.subscriptions {
             if item.active && item.sentinel.is_none() {
-                self.invalidate(id);
+                self.end(id, Ended::Invalidated);
             }
         }
     }
@@ -458,33 +515,39 @@ impl Worker {
             if !item.active {
                 continue;
             }
-            if ok == 0 {
-                self.lose();
-                self.invalidate(item.sentinel.as_ref().map_or(id, |(owner, _)| *owner));
-                continue;
-            } else if count == 0
-                || count as usize > BUFFER
-                || self.decode_completion(id, &item, count).is_err()
-            {
+            let received = if ok == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(count)
+            };
+            let completion = Completion::from_result(received);
+            let ended = completion.ended(&mut item.consecutive_rescans);
+            let lost = match completion {
+                Completion::Records(count) => self.decode_completion(id, &item, count).is_err(),
+                Completion::Rescan | Completion::Failed => true,
+            };
+            if lost {
                 self.lose();
             }
-            if !self.stopping && Self::arm(&mut item).is_ok() {
+            if !self.stopping && ended.is_none() && Self::arm(&mut item).is_ok() {
                 self.subscriptions.insert(id, item);
             } else if !self.stopping {
-                self.lose();
-                self.invalidate(item.sentinel.as_ref().map_or(id, |(owner, _)| *owner));
+                if !lost {
+                    self.lose();
+                }
+                let owner = item.sentinel.as_ref().map_or(id, |(owner, _)| *owner);
+                self.end(owner, ended.unwrap_or(Ended::Invalidated));
             }
         }
     }
-    fn invalidate(&self, id: u32) {
-        if let Ok(mut queue) = self.queue.lock() {
-            if !queue.invalidated.contains(&id) {
-                queue.invalidated.push_back(id);
+    fn end(&self, id: u32, reason: Ended) {
+        let signal = self.queue.lock().ok().and_then(|mut queue| {
+            if !queue.ended.contains(&(id, reason)) {
+                queue.ended.push_back((id, reason));
             }
-            if let Some(signal) = &queue.signal {
-                signal();
-            }
-        }
+            queue.signal.clone()
+        });
+        notify(signal);
     }
     fn commands(&mut self) {
         if let Ok(command) = self.commands.try_recv() {
@@ -576,6 +639,7 @@ impl Worker {
             file,
             overlapped: OVERLAPPED::default(),
             buffer: Box::new([0; BUFFER / 4]),
+            consecutive_rescans: 0,
             active: true,
             sentinel,
             recursive,
@@ -640,6 +704,85 @@ impl Worker {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn overflow_forms_share_a_retry_limit_that_resets_on_records() {
+        assert_eq!(
+            Completion::from_result(Ok(16 * 1024)),
+            Completion::Records(16 * 1024)
+        );
+        assert_eq!(Completion::from_result(Ok(0)), Completion::Rescan);
+        let overflow = io::Error::from_raw_os_error(ERROR_NOTIFY_ENUM_DIR as i32);
+        assert_eq!(Completion::from_result(Err(overflow)), Completion::Rescan);
+        let mut consecutive = MAX_CONSECUTIVE_RESCANS - 1;
+        assert!(Completion::Records(16).ended(&mut consecutive).is_none());
+        for _ in 0..MAX_CONSECUTIVE_RESCANS - 1 {
+            assert!(Completion::Rescan.ended(&mut consecutive).is_none());
+        }
+        assert_eq!(
+            Completion::Rescan.ended(&mut consecutive),
+            Some(Ended::Overflow)
+        );
+    }
+
+    #[test]
+    fn oversized_record_requests_one_rescan_and_allows_later_reads() -> io::Result<()> {
+        let watch = NativeSourceWatch::new()?;
+        let (_, commands) = mpsc::channel();
+        let worker = Worker::new(watch.port.clone(), watch.queue.clone(), commands);
+        worker.enqueue(vec![0; 4097])?;
+        let mut buffer = [0; 4096];
+        let count = watch.read(&mut buffer)?;
+        let event = NativeWatchEvents::new(&buffer[..count])
+            .next()
+            .transpose()?
+            .ok_or_else(|| io::Error::other("missing overflow event"))?;
+        assert_eq!(event.action, NativeWatchAction::Overflow);
+        assert_eq!(watch.read(&mut buffer)?, 0);
+        worker.enqueue(vec![0; 16])?;
+        assert_eq!(watch.read(&mut buffer)?, 16);
+        Ok(())
+    }
+
+    #[test]
+    fn signal_callbacks_can_inspect_the_queue() -> io::Result<()> {
+        let watch = NativeSourceWatch::new()?;
+        let (_, commands) = mpsc::channel();
+        let worker = Worker::new(watch.port.clone(), watch.queue.clone(), commands);
+        let queue = Arc::downgrade(&watch.queue);
+        let (sender, receiver) = mpsc::channel();
+        let observed = || {
+            receiver
+                .recv_timeout(Duration::from_secs(1))
+                .map_err(io::Error::other)
+        };
+        worker.enqueue(vec![0; 12])?;
+        watch.set_signal(Arc::new(move || {
+            let unlocked = queue
+                .upgrade()
+                .is_some_and(|queue| queue.try_lock().is_ok());
+            assert!(sender.send(unlocked).is_ok());
+        }))?;
+        assert!(observed()?);
+        worker.enqueue(vec![0; 12])?;
+        assert!(observed()?);
+        let mut buffer = [0; 4096];
+        assert_eq!(watch.read_one(&mut buffer)?, 12);
+        assert!(observed()?);
+        worker.lose();
+        assert!(observed()?);
+        worker.end(1, Ended::Invalidated);
+        assert!(observed()?);
+        assert_eq!(watch.read_one(&mut buffer)?, 12);
+        assert!(observed()?);
         Ok(())
     }
 }

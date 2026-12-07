@@ -302,7 +302,9 @@ impl Worker {
                 }
                 if matches!(
                     event.action,
-                    NativeWatchAction::Overflow | NativeWatchAction::Invalidated
+                    NativeWatchAction::Overflow
+                        | NativeWatchAction::Invalidated
+                        | NativeWatchAction::RetiredAfterOverflow
                 ) {
                     return Err("watch coverage was lost; fresh reconciliation required".into());
                 }

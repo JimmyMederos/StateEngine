@@ -14,7 +14,9 @@ use crate::{
     root::{Msg, Shared},
     settle::Watch,
 };
-use se_proc::{NativeSourceRoot, NativeSourceWatch, NativeWatchAction, NativeWatchEvents};
+use se_proc::{
+    NativeSourceRoot, NativeSourceWatch, NativeWatchAction, NativeWatchEvent, NativeWatchEvents,
+};
 #[cfg(any(windows, target_os = "macos"))]
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::{
@@ -55,7 +57,7 @@ pub(crate) struct Watcher {
 impl Watcher {
     /// Arm the watch and start its thread. `directories` lists the tree's
     /// directories for platforms that watch each one.
-    pub fn arm(shared: &Arc<Shared>, directories: &[String]) -> Result<(Self, u64), String> {
+    pub fn arm(shared: &Arc<Shared>, directories: &[String]) -> Result<Self, String> {
         let root = NativeSourceRoot::open(&shared.spec.source).map_err(|e| e.to_string())?;
         let watch = NativeSourceWatch::new().map_err(|e| e.to_string())?;
         let (names, watched_count, refs_root) =
@@ -68,6 +70,10 @@ impl Watcher {
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let (wake, woken) = signal(&watch)?;
+        // The thread can report a failure as soon as it starts draining events.
+        shared.progress().map_err(|e| e.to_string())?.watch = Watch::Armed {
+            directories: watched_count,
+        };
         let thread = std::thread::Builder::new()
             .name("atlas-watch".into())
             .spawn({
@@ -86,15 +92,12 @@ impl Watcher {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok((
-            Self {
-                stop,
-                wake,
-                watched,
-                thread: Some(thread),
-            },
-            watched_count,
-        ))
+        Ok(Self {
+            stop,
+            wake,
+            watched,
+            thread: Some(thread),
+        })
     }
 
     /// True when every directory in `directories` is currently subscribed.
@@ -258,7 +261,9 @@ impl Thread<'_> {
             match self.watch.read(&mut buffer) {
                 Ok(0) => {}
                 Ok(read) => {
-                    self.events(&buffer[..read]);
+                    if !self.events(NativeWatchEvents::new(&buffer[..read])) {
+                        break;
+                    }
                     continue;
                 }
                 Err(error) => return self.fail(&error.to_string()),
@@ -289,9 +294,12 @@ impl Thread<'_> {
         woken.recv().is_ok()
     }
 
-    fn events(&mut self, bytes: &[u8]) {
+    fn events<'a>(
+        &mut self,
+        events: impl Iterator<Item = std::io::Result<NativeWatchEvent<'a>>>,
+    ) -> bool {
         let mut marked = false;
-        for event in NativeWatchEvents::new(bytes) {
+        for event in events {
             let Ok(event) = event else {
                 self.lose();
                 continue;
@@ -301,6 +309,10 @@ impl Thread<'_> {
                     self.lose();
                     continue;
                 }
+                NativeWatchAction::RetiredAfterOverflow => {
+                    self.fail("the native filesystem watch stopped after repeated overflows");
+                    return false;
+                }
                 NativeWatchAction::Invalidated if event.name.is_empty() => {
                     if self.root_lost(event.descriptor) {
                         self.fail("the project folder was moved, replaced or removed");
@@ -309,7 +321,11 @@ impl Thread<'_> {
                     }
                     continue;
                 }
-                _ => {}
+                NativeWatchAction::Changed
+                | NativeWatchAction::Removed
+                | NativeWatchAction::MovedFrom
+                | NativeWatchAction::MovedTo
+                | NativeWatchAction::Invalidated => {}
             }
             let Some(name) = event.name.to_str() else {
                 self.lose();
@@ -324,6 +340,7 @@ impl Thread<'_> {
         if marked {
             self.shared.send(Msg::Wake);
         }
+        true
     }
 
     /// Handle one named event. True when a path was marked dirty.
@@ -578,5 +595,51 @@ impl Thread<'_> {
             progress.watch = Watch::Failed(reason.to_owned());
         }
         self.lose();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::root::RootSpec;
+    use se_types::{ProjectId, code::RootId};
+
+    #[test]
+    fn overflow_retirement_preserves_the_reason_for_an_existing_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let source = std::env::current_dir()?.canonicalize()?;
+        let root = NativeSourceRoot::open(&source)?;
+        let (shared, mailbox) = Shared::new(RootSpec {
+            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
+            source: source.clone(),
+            directory: source.join("unused-test-index"),
+        });
+        shared.progress()?.watch = Watch::Armed { directories: 1 };
+        let mut thread = Thread {
+            shared: &shared,
+            watch: NativeSourceWatch::new()?,
+            root,
+            refs_root: None,
+            names: Names::new(),
+            watched: Arc::default(),
+            ignores: Ignores::default(),
+        };
+        let event = NativeWatchEvent {
+            descriptor: Some(1),
+            action: NativeWatchAction::RetiredAfterOverflow,
+            name: std::ffi::OsStr::new(""),
+            directory: false,
+            watch_removed: false,
+            cookie: 0,
+        };
+        assert!(!thread.events(std::iter::once(Ok(event))));
+        assert!(source.is_dir());
+        assert_eq!(
+            shared.progress()?.watch,
+            Watch::Failed("the native filesystem watch stopped after repeated overflows".into())
+        );
+        assert!(matches!(mailbox.try_recv()?, Msg::Wake));
+        Ok(())
     }
 }

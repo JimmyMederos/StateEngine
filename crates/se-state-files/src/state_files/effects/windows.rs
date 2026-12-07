@@ -1,4 +1,4 @@
-use super::{Identity, last, literal_leaf, metadata, random, security, wide};
+use super::{Identity, last, literal_leaf, metadata, random, require_local_volume, security, wide};
 use crate::state_files::effects::{DirectoryRemoval, absent, changed, digest, verify};
 use crate::state_files::{Result, io_error, unsafe_path};
 use sha2::{Digest, Sha256};

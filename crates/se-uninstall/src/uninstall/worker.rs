@@ -2,7 +2,11 @@
 use super::*;
 use serde::Deserialize;
 use std::{collections::HashSet, os::windows::io::FromRawHandle, ptr};
-use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
+
+const STANDARD_SLOTS: [u32; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,12 +34,28 @@ struct Object {
     file: File,
 }
 fn raw(value: u64) -> Result<HANDLE> {
-    let value = usize::try_from(value)
-        .map_err(|_| refuse("read carrier handle", "handle value out of range"))?;
-    if value == 0 || value == usize::MAX {
-        return Err(refuse("read carrier handle", "invalid inherited handle"));
+    // Table handles occupy the positive 32-bit range. Reject pseudo handles,
+    // standard selectors and aliases with extra high bits or low tag bits.
+    let value = i32::try_from(value)
+        .ok()
+        .filter(|value| *value > 0 && value & 3 == 0)
+        .ok_or_else(|| {
+            refuse(
+                "read carrier handle",
+                "invalid or reserved inherited handle",
+            )
+        })?;
+    let handle = value as usize as HANDLE;
+    for slot in STANDARD_SLOTS {
+        // SAFETY: querying the private carrier's standard-handle slots does not borrow ownership.
+        if unsafe { GetStdHandle(slot) } == handle {
+            return Err(refuse(
+                "read carrier handle",
+                "standard stream handle is reserved",
+            ));
+        }
     }
-    Ok(value as HANDLE)
+    Ok(handle)
 }
 fn owned(value: u64) -> Result<OwnedHandle> {
     let handle = raw(value)?;
@@ -74,11 +94,20 @@ fn input() -> Result<File> {
     // SAFETY: standard input is inherited exclusively by this native child.
     let standard = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
     let copy = native::duplicate_same(standard, false)?;
-    // SAFETY: close the inherited original after making an independently owned duplicate.
-    if unsafe { CloseHandle(standard) } == 0 {
-        return Err(native::last("close carrier input"));
-    }
+    close_standard(STD_INPUT_HANDLE, standard)?;
     Ok(File::from(copy))
+}
+fn close_standard(slot: u32, handle: HANDLE) -> Result<()> {
+    // SAFETY: the carrier owns the inherited handle and its process-local slot.
+    // Clear the slot first so a subsequent write can never use a recycled handle.
+    if unsafe { SetStdHandle(slot, INVALID_HANDLE_VALUE) } == 0 {
+        return Err(native::last("clear carrier standard stream"));
+    }
+    // SAFETY: the caller supplies the live inherited original from this slot.
+    if unsafe { CloseHandle(handle) } == 0 {
+        return Err(native::last("close carrier standard stream"));
+    }
+    Ok(())
 }
 fn remaining(deadline: u64) -> Result<u32> {
     let left = deadline
@@ -277,14 +306,8 @@ fn perform(parent: &OwnedHandle, objects: &mut [Object], deadline: u64) -> Resul
     if let Some(stage) = objects.iter().find(|object| object.entry.kind == "staging") {
         // SAFETY: the private diagnostic handle is no longer needed before stage removal.
         let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
-        let closed = if !stderr.is_null() && stderr != INVALID_HANDLE_VALUE {
-            // SAFETY: this inherited diagnostic handle is owned by the carrier.
-            unsafe { CloseHandle(stderr) }
-        } else {
-            1
-        };
-        if closed == 0 {
-            return Err(native::last("close carrier diagnostic"));
+        if !stderr.is_null() && stderr != INVALID_HANDLE_VALUE {
+            close_standard(STD_ERROR_HANDLE, stderr)?;
         }
         unlink_directory(stage, true)?;
     }
@@ -347,9 +370,67 @@ pub fn entry() -> i32 {
     match run() {
         Ok(()) => 0,
         Err(cause) => {
-            let _ = writeln!(io::stderr().lock(), "{cause}");
+            // SAFETY: query only. Stage removal may have deliberately closed stderr.
+            let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+            if !stderr.is_null()
+                && stderr != INVALID_HANDLE_VALUE
+                && writeln!(io::stderr().lock(), "{cause}").is_err()
+            {
+                return 74;
+            }
             78
         }
     }
 }
 mod finish;
+
+#[cfg(test)]
+#[test]
+fn owned_refuses_pseudo_handles_and_standard_streams() {
+    // SAFETY: retrieving the process and thread pseudo handles does not transfer ownership.
+    let pseudo = unsafe { [GetCurrentProcess(), GetCurrentThread()] };
+    for handle in pseudo {
+        assert!(owned(handle as usize as u64).is_err());
+    }
+    for slot in STANDARD_SLOTS {
+        assert!(owned(u64::from(slot)).is_err());
+        // SAFETY: querying an existing standard slot does not transfer ownership.
+        let handle = unsafe { GetStdHandle(slot) };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            assert!(owned(handle as usize as u64).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn closing_standard_error_invalidates_the_slot() -> Result<()> {
+    const CHILD_TEST: &str = "STATEENGINE_TEST_CLOSE_CARRIER_STDERR";
+    if std::env::var_os(CHILD_TEST).is_some() {
+        // SAFETY: this test process inherited its own dedicated diagnostic pipe.
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        assert!(!stderr.is_null() && stderr != INVALID_HANDLE_VALUE);
+        close_standard(STD_ERROR_HANDLE, stderr)?;
+        // SAFETY: read the process-local slot after invalidation.
+        let cleared = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        assert_eq!(cleared, INVALID_HANDLE_VALUE);
+        return Ok(());
+    }
+
+    let exe = std::env::current_exe().map_err(|e| error("locate test executable", e))?;
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "uninstall::worker::closing_standard_error_invalidates_the_slot",
+        ])
+        .env(CHILD_TEST, "1")
+        .output()
+        .map_err(|e| error("run standard stream test child", e))?;
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "standard stream test child failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}

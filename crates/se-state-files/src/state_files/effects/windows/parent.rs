@@ -198,7 +198,7 @@ impl Parent {
         allow_final_reparse: bool,
         create_missing: bool,
     ) -> Result<Self> {
-        wide(path)?;
+        require_local_volume(path)?;
         let components: Vec<_> = path.components().collect();
         let mut prefix = PathBuf::new();
         let mut pins = Vec::new();
@@ -253,6 +253,7 @@ impl Parent {
                 )?;
                 metadata(&target, &prefix, true, false)?;
                 prefix = final_path(&target, &prefix)?;
+                require_local_volume(&prefix)?;
                 last_normal = None;
                 target
             } else {

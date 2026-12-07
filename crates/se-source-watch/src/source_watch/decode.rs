@@ -70,7 +70,7 @@ impl Worker {
                 if invalidates
                     && (!target.is_ascii() || !name.is_ascii() || name.eq_ignore_ascii_case(target))
                 {
-                    self.invalidate(*owner);
+                    self.end(*owner, Ended::Invalidated);
                 }
                 if next == 0 {
                     return Ok(());
@@ -98,10 +98,7 @@ impl Worker {
             event.extend_from_slice(&[0, 0]);
             event.extend_from_slice(&(name.len() as u32).to_le_bytes());
             event.extend_from_slice(name.as_bytes());
-            self.queue
-                .lock()
-                .map_err(|_| io::Error::other("watch queue poisoned"))?
-                .push(event);
+            self.enqueue(event)?;
             if next == 0 {
                 return Ok(());
             }

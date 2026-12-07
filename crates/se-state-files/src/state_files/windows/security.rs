@@ -165,7 +165,11 @@ pub(in crate::state_files) fn descriptor_for(
         String::new()
     };
     let sddl = format!("O:{sid}D:P{system}(A;{flags};FA;;;{sid})");
-    let data: Vec<_> = OsStr::new(&sddl).encode_wide().chain(Some(0)).collect();
+    descriptor_from_sddl(&sddl, path)
+}
+
+pub(super) fn descriptor_from_sddl(sddl: &str, path: &Path) -> Result<Allocation> {
+    let data: Vec<_> = OsStr::new(sddl).encode_wide().chain(Some(0)).collect();
     let mut raw = ptr::null_mut();
     // SAFETY: owned terminated SDDL input and writable LocalFree-owned output.
     if unsafe {
@@ -261,8 +265,16 @@ fn security(
     .map_err(|e| io_error("read file security", path, e))
 }
 pub(super) fn verify_system_ancestor(file: &File, path: &Path) -> Result<()> {
+    verify_ancestor(file, path, true)
+}
+
+pub(super) fn verify_resolved_ancestor_owner(file: &File, path: &Path) -> Result<()> {
+    verify_ancestor(file, path, false)
+}
+
+fn verify_ancestor(file: &File, path: &Path, reparse_point: bool) -> Result<()> {
     let user = User::current(path)?;
-    let descriptor = security(file, path, false)?;
+    let descriptor = security(file, path, reparse_point)?;
     let owner = descriptor.owner;
     let system = sid("S-1-5-18", path)?;
     let administrators = sid("S-1-5-32-544", path)?;
@@ -274,6 +286,10 @@ pub(super) fn verify_system_ancestor(file: &File, path: &Path) -> Result<()> {
             "reparse ancestor owner must be user or system administrator",
             path,
         ));
+    }
+    if reparse_point {
+        let trusted = [user.sid(), system.as_ptr(), administrators.as_ptr()];
+        verify_writer_aces(&descriptor, path, &trusted)?;
     }
     Ok(())
 }
@@ -402,44 +418,49 @@ pub(in crate::state_files) fn verify_no_foreign_writer(file: &File, path: &Path)
             path,
         ));
     }
+    let system = sid("S-1-5-18", path)?;
+    verify_writer_aces(&descriptor, path, &[user.sid(), system.as_ptr()])
+}
+
+fn verify_writer_aces(
+    descriptor: &se_native_path::windows::acl::SecurityDescriptor,
+    path: &Path,
+    trusted: &[PSID],
+) -> Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_ALL, GENERIC_WRITE},
+        Storage::FileSystem::*,
+    };
+    const MUTATE: u32 = GENERIC_ALL
+        | GENERIC_WRITE
+        | DELETE
+        | WRITE_DAC
+        | WRITE_OWNER
+        | FILE_WRITE_DATA
+        | FILE_APPEND_DATA
+        | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES
+        | FILE_DELETE_CHILD;
     let dacl = descriptor
         .dacl()
-        .ok_or_else(|| unsafe_path("current-user owned valid installation DACL required", path))?;
-    let system = sid("S-1-5-18", path)?;
+        .ok_or_else(|| unsafe_path("valid DACL required to exclude other writers", path))?;
     for index in 0..dacl.len() {
         let entry = dacl
             .ace(index)
-            .map_err(|e| io_error("read installation protection ACE", path, e))?;
-        let header = entry.header();
-        if header.AceType == ACCESS_DENIED_ACE_TYPE as u8 {
+            .map_err(|e| io_error("read writer protection ACE", path, e))?;
+        if entry.header().AceType == ACCESS_DENIED_ACE_TYPE as u8 {
             continue;
         }
         let ace = entry
             .allowed()
-            .ok_or_else(|| unsafe_path("uninterpretable installation protection ACE", path))?;
+            .ok_or_else(|| unsafe_path("uninterpretable writer protection ACE", path))?;
         let principal = ace.sid();
         // SAFETY: native SID is embedded in the retained validated ACE.
         if unsafe { IsValidSid(principal) } == 0 {
-            return Err(unsafe_path("invalid installation protection SID", path));
+            return Err(unsafe_path("invalid writer protection SID", path));
         }
-        const MUTATE: u32 = 0x10000000
-            | 0x40000000
-            | windows_sys::Win32::Storage::FileSystem::DELETE
-            | windows_sys::Win32::Storage::FileSystem::WRITE_DAC
-            | windows_sys::Win32::Storage::FileSystem::WRITE_OWNER
-            | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_DATA
-            | windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA
-            | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_EA
-            | windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES
-            | windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD;
-        if !equal(principal, user.sid())
-            && !equal(principal, system.as_ptr())
-            && ace.mask() & MUTATE != 0
-        {
-            return Err(unsafe_path(
-                "installation DACL permits another native writer",
-                path,
-            ));
+        if ace.mask() & MUTATE != 0 && !trusted.iter().any(|&sid| equal(principal, sid)) {
+            return Err(unsafe_path("DACL permits another native writer", path));
         }
     }
     Ok(())

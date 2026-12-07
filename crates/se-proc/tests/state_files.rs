@@ -352,22 +352,65 @@ fn junction_inside_the_root_refuses_without_claiming_absence() -> Check {
     fs::create_dir(&target)?;
     protect(&target)?;
     let junction = home.root().join("junction");
-    let output = std::process::Command::new("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(&junction)
-        .arg(&target)
-        .output()?;
-    assert!(
-        output.status.success(),
-        "junction fixture: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    create_junction(&junction, &target)?;
     use std::os::windows::fs::MetadataExt;
     assert_ne!(
         fs::symlink_metadata(&junction)?.file_attributes() & 0x400,
         0
     );
     assert!(files.readback(&junction.join("absent")).is_err());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_junction(link: &Path, target: &Path) -> Check {
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "junction fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn protected_state_root_can_open_through_a_trusted_junction() -> Check {
+    let home = Home::new()?;
+    drop(home.existing()?);
+    let alias = Home::new()?;
+    let junction = alias.0.join("junction");
+    create_junction(&junction, &home.0)?;
+    let opened = NativeStateFiles::open(&junction.join("state"));
+    fs::remove_dir(&junction)?;
+    assert_eq!(opened?.root(), junction.join("state"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn held_verbatim_root_refuses_malformed_descendants() -> Check {
+    let home = Home::new()?;
+    drop(home.existing()?);
+    let root = fs::canonicalize(home.root())?;
+    let files = NativeStateFiles::open(&root)?;
+    let mut name = root.as_os_str().to_owned();
+    name.push(r"\missing/child\file");
+    assert!(matches!(
+        files.readback(Path::new(&name)),
+        Err(error) if error.code == StateFileErrorCode::LocationUnsafe
+    ));
+    let mut directory = root.as_os_str().to_owned();
+    directory.push(r"\absent/child");
+    assert!(matches!(
+        files.prepare_new_directory(Path::new(&directory)),
+        Err(error) if error.code == StateFileErrorCode::LocationUnsafe
+    ));
+    assert!(fs::read_dir(&root)?.next().is_none());
     Ok(())
 }
 

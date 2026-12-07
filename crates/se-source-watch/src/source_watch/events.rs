@@ -22,6 +22,7 @@ impl<'a> NativeWatchEvents<'a> {
             3 => NativeWatchAction::MovedTo,
             4 => NativeWatchAction::Invalidated,
             5 => NativeWatchAction::Overflow,
+            6 => NativeWatchAction::RetiredAfterOverflow,
             _ => return Err(invalid("watch action")),
         };
         let len = u32::from_le_bytes(

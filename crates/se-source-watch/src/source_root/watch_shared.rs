@@ -14,6 +14,7 @@ pub enum NativeWatchAction {
     MovedTo,
     Invalidated,
     Overflow,
+    RetiredAfterOverflow,
 }
 #[derive(Debug)]
 pub struct NativeWatchEvent<'a> {
