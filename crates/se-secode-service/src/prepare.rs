@@ -2,7 +2,7 @@
 //! under the accepted client reservation and their original journal identities.
 use super::*;
 use se_harness::secode_process::{
-    Acceptance, Control, Images, ServiceIdentity, initial_input, vendor_session,
+    Acceptance, Control, ImagePair, Images, ServiceIdentity, initial_input, vendor_session,
 };
 use se_proc::{CheckpointKind, ProcessRuntime, StopObservation};
 use sha2::{Digest, Sha256};
@@ -32,7 +32,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         &self,
         work: &mut impl SecodeWork,
         request: &se_harness::HarnessRequest,
-        images: Arc<std::sync::Mutex<Images>>,
+        images: &ImagePair,
         deadline: &Deadline,
     ) -> Result<Prepared> {
         let slot = self.acquire_secode_slot(request, deadline).await?;
@@ -48,6 +48,8 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         service.persist(self.0, deadline).await?;
         let profile = service.journal.profile.to_local()?;
+        let resume_supported = images.resume_supported();
+        let images = images.pins().clone();
         let checked_images = images.clone();
         let image_info = self
             .run_blocking(deadline, move || {
@@ -56,14 +58,14 @@ impl<H: HostPort> Coordinator<'_, H> {
                     .map_err(|_| error("SE Code executable custody", "poisoned selected images"))?;
                 images.validate()?;
                 Ok(SelectedImageInfo {
-                    resume_supported: images.resume_supported,
+                    resume_supported,
                     server_sha256: images.server_sha256(),
                 })
             })
             .await?;
         self.ensure_secode_bootstrap(&mut service, request, &profile, &images, deadline)
             .await?;
-        self.configure_secode(&mut service, request, deadline)
+        self.configure_secode(&mut service, request, &images, deadline)
             .await?;
         let service_record = self
             .ensure_secode_service_process(
@@ -271,6 +273,14 @@ impl<H: HostPort> Coordinator<'_, H> {
         image_info: &SelectedImageInfo,
         deadline: &Deadline,
     ) -> Result<se_proc::ProcessRecord> {
+        if service.journal.service.is_some()
+            && service.journal.server_sha256 != Some(image_info.server_sha256)
+        {
+            return Err(error(
+                "SE Code private service image",
+                "the retained service differs from the qualified server",
+            ));
+        }
         if service.journal.service.is_none() {
             service.register_image(image_info.server_sha256, image_info.resume_supported);
             service.persist(self.0, deadline).await?;

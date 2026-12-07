@@ -30,6 +30,7 @@ pub(super) fn atomic(
         request: None,
         events,
         import_checkpoint: checkpoint,
+        delegated: None,
     }
 }
 pub(super) fn start(cx: &NodeContext, source: NativePath) -> Result<AtomicBatch> {

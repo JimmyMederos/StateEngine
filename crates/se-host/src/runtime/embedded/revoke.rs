@@ -66,6 +66,7 @@ impl EmbeddedHost {
                     },
                 )],
                 import_checkpoint: None,
+                delegated: None,
             })
         })
         .await?;

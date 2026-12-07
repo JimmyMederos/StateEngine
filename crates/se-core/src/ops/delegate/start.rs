@@ -309,14 +309,22 @@ pub fn create_ephemeral_batch<R: Snapshot>(
             },
         });
     }
-    process_commit::batch(
+    let mut batch = process_commit::batch(
         kernel,
         operation,
         plan.idempotency_key.clone(),
         plan.normalized_intent.clone(),
         bodies,
         cx,
-    )
+    )?;
+    if matches!(cx.admission.actor, Actor::Agent(_)) {
+        batch.delegated = Some(se_store::DelegatedWrite {
+            max_active_children: plan.max_active_per_parent,
+            ttl_seconds: plan.ephemeral.ttl_seconds,
+            launch_profile: None,
+        });
+    }
+    Ok(batch)
 }
 
 /// Refuse when this parent already has `cap` active temporary children: a

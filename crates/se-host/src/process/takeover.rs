@@ -1,7 +1,8 @@
 //! A live launch never silently stops work. Inspection precedes even credential
 //! revocation; explicit takeover reuses native stop, capture and outside witness.
+use super::supervisor::LaunchHandoff;
 use super::*;
-use crate::client::lease::Deadline;
+use crate::{client::lease::Deadline, harness::secode_process::ImagePair};
 use se_core::ops::{
     AnyOutput, LaunchReply,
     agent_launch::{LaunchPlan, TakeoverJob, TakeoverReport},
@@ -16,6 +17,12 @@ mod selection;
 type Stopped =
     Arc<tokio::sync::Mutex<std::collections::BTreeMap<se_types::LifecycleId, TakeoverReport>>>;
 use selection::{combine_reports, process_identity};
+
+#[derive(Clone)]
+struct ReplacementPreflight {
+    images: Option<ImagePair>,
+    fallback: Option<se_types::Read<se_types::ProviderSessionId>>,
+}
 
 struct TakeoverStop<'a> {
     job: &'a Arc<supervisor::Job>,
@@ -103,15 +110,18 @@ impl LaunchCoordinator {
         }
         if plan.replayed || (plan.control.processes.is_empty() && plan.control.sessions.is_empty())
         {
-            self.preflight_relaunch(&mut plan, &admission, deadline)
+            let images = self
+                .preflight_relaunch(&mut plan, &admission, deadline)
                 .await?;
             return self
                 .launch_prepared(
                     plan,
                     admission,
                     deadline,
-                    None,
-                    None,
+                    LaunchHandoff {
+                        images,
+                        takeover: None,
+                    },
                     #[cfg(feature = "remote")]
                     None,
                 )
@@ -123,13 +133,17 @@ impl LaunchCoordinator {
             return Err(self.confirm_relaunch(&plan, &admission, deadline).await);
         }
         let original_conversation = plan.conversation.clone();
-        self.preflight_relaunch(&mut plan, &admission, deadline)
+        let images = self
+            .preflight_relaunch(&mut plan, &admission, deadline)
             .await?;
         // Anything the successor's launch would refuse is refused here, while
         // the original agent is still running.
-        self.qualify(&plan, deadline).await?;
-        let fallback =
-            (plan.conversation != original_conversation).then(|| plan.conversation.clone());
+        self.qualify(&plan, images.clone(), deadline).await?;
+        let preflight = ReplacementPreflight {
+            images,
+            fallback: (plan.conversation != original_conversation)
+                .then(|| plan.conversation.clone()),
+        };
         let key = format!(
             "takeover/{:?}/{:?}/{}",
             admission.scope, admission.actor, plan.input.idempotency_key
@@ -149,19 +163,19 @@ impl LaunchCoordinator {
         );
         let output = self
             .supervise_control(key, intent, deadline, move |deadline| {
-                let (coordinator, plan, admission, stopped, fallback) = (
+                let (coordinator, plan, admission, stopped, preflight) = (
                     coordinator.clone(),
                     plan.clone(),
                     admission.clone(),
                     stopped.clone(),
-                    fallback.clone(),
+                    preflight.clone(),
                 );
                 async move {
                     let coordinator = coordinator
                         .upgrade()
                         .ok_or_else(|| error("takeover retry", "the original host retired"))?;
                     coordinator
-                        .replace_selected(plan, admission, &deadline, stopped, fallback)
+                        .replace_selected(plan, admission, &deadline, stopped, preflight)
                         .await
                 }
             })

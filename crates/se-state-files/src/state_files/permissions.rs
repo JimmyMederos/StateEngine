@@ -1,7 +1,6 @@
 //! Metadata-only repair custody. A permission snapshot is data, never authority
 //! to open another object or to mutate its contents or ownership.
 use super::Result;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::effects::changed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::unix::effects::permissions as os;
@@ -82,6 +81,17 @@ impl PermissionRepairPin {
         &self.observed
     }
 
+    pub fn reopen_unchanged(&self) -> Result<Self> {
+        Self::open(&self.path)?
+            .filter(|current| current.snapshot() == self.snapshot())
+            .ok_or_else(|| {
+                changed(
+                    "named permission repair target disappeared or changed",
+                    &self.path,
+                )
+            })
+    }
+
     /// Read-only native policy observation. Unreadable metadata and changed
     /// ownership remain errors; a readable loose mode/DACL is false.
     pub fn is_owner_only(&self) -> Result<bool> {
@@ -91,7 +101,7 @@ impl PermissionRepairPin {
             let before = self.pin.snapshot()?;
             let private = self.pin.is_owner_only()?;
             self.pin.check()?;
-            if before != self.pin.snapshot()? {
+            if before != self.observed || before != self.pin.snapshot()? {
                 return Err(changed(
                     "permission metadata changed during observation",
                     &self.path,
@@ -105,6 +115,11 @@ impl PermissionRepairPin {
             "permission observation requires Linux, macOS or Windows",
             &self.path,
         ))
+    }
+
+    #[cfg(windows)]
+    pub fn verify_no_foreign_writer(&self) -> Result<()> {
+        self.pin.verify_no_foreign_writer()
     }
 
     /// Compare on the held object and an independently reopened name before
@@ -123,14 +138,7 @@ impl PermissionRepairPin {
                 ));
             }
             self.pin.check()?;
-            let before = Self::open(&self.path)?
-                .ok_or_else(|| changed("permission repair target disappeared", &self.path))?;
-            if before.snapshot() != expected {
-                return Err(changed(
-                    "named permission repair target changed",
-                    &self.path,
-                ));
-            }
+            self.reopen_unchanged()?;
             let already_private = self.pin.is_owner_only()?;
             if self.pin.snapshot()? != *expected {
                 return Err(changed(

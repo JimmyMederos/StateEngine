@@ -210,6 +210,7 @@ pub enum LaunchWorkspace {
 /// closes. The coordinator never substitutes a different target or profile.
 #[derive(Clone)]
 pub struct LaunchPlan {
+    pub(crate) delegated: Option<se_store::DelegatedWrite>,
     /// Native authenticated origin; never supplied by a local operation DTO.
     pub remote: Option<se_types::remote::RemoteAttribution>,
     /// A remote delegated worker's anchor, whose consent admits this start.

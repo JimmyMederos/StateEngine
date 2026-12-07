@@ -12,8 +12,8 @@ use crate::{
 };
 use se_config::config_policy::{ConfigFile, EffectiveSandbox, Provider};
 use se_store::{
-    Actor, AtomicBatch, EventBody, Expected, GrantKey, PermissionProfile, PrincipalKind, Profile,
-    Snapshot,
+    Actor, AtomicBatch, EphemeralSpec, EventBody, Expected, PermissionProfile, PrincipalKind,
+    Profile, Snapshot,
 };
 use se_types::{AgentId, Detail, IdempotencyKey, Read, Result, SeError, details};
 
@@ -48,16 +48,26 @@ pub fn create<R: Snapshot>(
             "original owner registration is unavailable",
         ));
     };
-    require_create_grant(cx)?;
+    let delegated = match &cx.admission.actor {
+        Actor::Human(human) if human == owner => None,
+        Actor::Agent(_) => {
+            super::delegate::require_delegate_authority("agent.create", cx)?;
+            Some(delegated_write(configuration, None))
+        }
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
+            return Err(SeError::new(Detail::OwnerRequired(
+                details::OwnerRequired {
+                    op: "agent.create".into(),
+                },
+            )));
+        }
+    };
     let normalized = serde_json::to_value(&input)
         .map_err(|error| scope::unreadable("agent creation intent", &error.to_string()))?;
-    if matches!(cx.admission.actor, Actor::Agent(_)) && !input.provider_settings.is_empty() {
-        return Err(SeError::invalid(
-            "provider_settings",
-            "agent callers cannot supply custom provider_settings or base_url",
-        ));
-    }
     let profile = new_profile(configuration, &input)?;
+    if delegated.is_some() {
+        require_delegated_profile(configuration, &profile, false)?;
+    }
     let facts = kernel.facts()?;
     let agent = facts.agent.clone();
     let identity = kernel.event(
@@ -68,7 +78,10 @@ pub fn create<R: Snapshot>(
             created_by: Some(cx.admission.actor.clone()),
             name: input.name,
             role: String::new(),
-            ephemeral: None,
+            ephemeral: delegated.map(|policy| EphemeralSpec {
+                one_shot: false,
+                ttl_seconds: policy.ttl_seconds,
+            }),
             expected: Expected::Absent,
         },
         cx,
@@ -85,6 +98,7 @@ pub fn create<R: Snapshot>(
     let key = input.idempotency_key;
     let mut batch = kernel.batch("agent.create", key.clone(), normalized, identity, cx)?;
     batch.events.push(profile);
+    batch.delegated = delegated;
     Ok((batch, AgentCreateThen { request: key }))
 }
 
@@ -121,35 +135,43 @@ pub(crate) fn new_profile(configuration: &ConfigFile, input: &AgentCreate) -> Re
     })
 }
 
-fn require_create_grant<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<()> {
-    if let Actor::Agent(creator) = &cx.admission.actor {
-        let grant = cx
-            .read
-            .grant(
-                Actor::Agent(creator.clone()),
-                GrantKey::AgentCanCreate(creator.clone()),
-            )
-            .map_err(|error| store_error(&error))?;
-        match grant {
-            Read::Present { value }
-                if matches!(
-                    value.current.body,
-                    EventBody::GrantRecorded { active: true, .. }
-                ) => {}
-            Read::Absent { .. } | Read::Present { .. } => {
-                return Err(SeError::new(Detail::OwnerRequired(
-                    details::OwnerRequired {
-                        op: "agent.create without a current create grant".into(),
-                    },
-                )));
-            }
-            Read::Unreadable { source, reason, .. } => {
-                return Err(scope::unreadable(&source, &reason));
-            }
-            Read::Unknown { what } => return Err(scope::unreadable("agent creation grant", &what)),
-        }
+pub(super) fn require_delegated_profile(
+    configuration: &ConfigFile,
+    profile: &Profile,
+    remote: bool,
+) -> Result<()> {
+    if profile.external || profile.permission == PermissionProfile::NamedFullBypass {
+        return Err(SeError::invalid(
+            "delegated profile",
+            "a non-external profile without full bypass",
+        ));
     }
-    Ok(())
+    if !profile.provider_settings.is_empty() {
+        return Err(SeError::invalid(
+            "provider_settings",
+            "delegated agents cannot use custom provider settings or base_url",
+        ));
+    }
+    if remote {
+        configuration
+            .delegation
+            .require_remote_allowed(profile.provider.into(), &profile.named_profile)
+    } else {
+        configuration
+            .delegation
+            .require_allowed(profile.provider.into(), &profile.named_profile)
+    }
+}
+
+pub(crate) fn delegated_write(
+    configuration: &ConfigFile,
+    launch_profile: Option<se_store::Revision>,
+) -> se_store::DelegatedWrite {
+    se_store::DelegatedWrite {
+        max_active_children: configuration.delegation.max_active_per_parent(),
+        ttl_seconds: configuration.delegation.ttl_seconds(),
+        launch_profile,
+    }
 }
 
 pub fn committed<R: Snapshot>(

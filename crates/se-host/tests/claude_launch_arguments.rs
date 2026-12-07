@@ -17,7 +17,7 @@ fn transcript_directory_matches_native_claude_long_slug_vectors()
         (format!("/tmp/{}", "😀".repeat(98)), format!("-tmp{}-24ezzn", "-".repeat(196))),
     ];
     for (cwd, slug) in cases {
-        let path = claude::transcript_path(Path::new("config"), Path::new(&cwd), &conversation);
+        let path = claude::transcript_path(Path::new("config"), Path::new(&cwd), &conversation)?;
         assert_eq!(
             path,
             Path::new("config")

@@ -246,6 +246,7 @@ pub(crate) async fn build_approve_batch(
                         },
                     }),
                     import_checkpoint: None,
+                    delegated: None,
                     events,
                 };
                 Ok((batch, session_id, credential_id, key))
@@ -555,6 +556,7 @@ fn build_revocation_batch(
             admission,
             request: Some(request),
             import_checkpoint: None,
+            delegated: None,
             events,
         })
     })();

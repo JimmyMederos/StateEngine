@@ -419,6 +419,7 @@ impl Fixture {
             request,
             events,
             import_checkpoint: None,
+            delegated: None,
         })
     }
     pub fn direct(&self) -> Result<(SqliteDirect, Arc<Lease>), Box<dyn Error>> {

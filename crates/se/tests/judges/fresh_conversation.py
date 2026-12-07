@@ -40,7 +40,8 @@ def run(args):
         print(f'ok {len(result["checks"])} - {text}', flush=True)
     try:
         f = Fixture(args.se, args.output / 'fixture',
-                    provider_helper=Path(__file__).with_name('fresh_conversation_provider.py'))
+                    provider_helper=Path(__file__).with_name('fresh_conversation_provider.py'),
+                    allow_agent_launch=True)
         wrapper = f.root / 'provider.rs'
         wrapper.write_text(wrapper.read_text().replace('2.1.287', '2.1.318'))
         subprocess.run(['rustc', '--edition=2024', str(wrapper), '-o', str(f.root / 'provider')],

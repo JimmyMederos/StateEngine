@@ -202,6 +202,7 @@ fn build_capture_batch(
             request: None,
             events,
             import_checkpoint: None,
+            delegated: None,
         },
         delivery_key: turn.idempotency_key,
     })

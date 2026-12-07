@@ -309,6 +309,7 @@ fn build_bind_batch(
         request: Some(identity),
         events,
         import_checkpoint: None,
+        delegated: None,
     })
 }
 

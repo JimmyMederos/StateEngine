@@ -5,6 +5,20 @@ pub struct Harness {
     pub client: SqliteClient,
     pub target: AgentId,
 }
+pub fn launch_configuration() -> ConfigFile {
+    use se_config::config_policy::{DelegationAllowEntry, Provider};
+
+    let mut configuration = ConfigFile::default();
+    configuration.delegation.allow = [Provider::Claude, Provider::Codex]
+        .into_iter()
+        .map(|provider| DelegationAllowEntry {
+            provider,
+            profile: "default".into(),
+        })
+        .collect();
+    configuration
+}
+
 pub fn kernel() -> Result<Kernel, Box<dyn std::error::Error>> {
     let now = i64::try_from(
         std::time::SystemTime::now()
@@ -131,7 +145,7 @@ impl Harness {
                 owner_agent: None,
                 owner_provider: None,
             },
-            &ConfigFile::default(),
+            &launch_configuration(),
             &mut cx,
         )?;
         Ok((kernel, plan))

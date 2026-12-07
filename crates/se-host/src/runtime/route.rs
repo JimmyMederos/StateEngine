@@ -131,8 +131,18 @@ impl HostedRouter {
     ) -> Result<AcceptedPeer> {
         self.check_open()?;
         if matches!(pending.input(), HandshakeInput::Rebind(_)) {
+            let context = self.context.clone();
+            let bound = deadline.clone();
+            let (pending, admitted) = self
+                .execution
+                .blocking
+                .run_owned(deadline, move || {
+                    let admitted = context.admit_rebind(&pending, &bound);
+                    Ok((pending, admitted))
+                })
+                .await?;
             let result = async {
-                pending.validate_rebind()?;
+                admitted?;
                 let custody = self.execution.custody.get().ok_or_else(|| {
                     SeError::invalid(
                         "rebind",

@@ -1,6 +1,9 @@
 use crate::{error::*, identity, *};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, functions::FunctionFlags};
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 pub const APP: u32 = 0x53454e47;
 pub const SCHEMA: u32 = 20;
 /// Oldest schema still served: 002 only adds indexes, so the same SQL reads
@@ -33,10 +36,14 @@ pub fn connect_checked(
     Ok(c)
 }
 pub fn open(path: &Path, flags: OpenFlags) -> StoreResult<Connection> {
-    // SQLite appends `-wal`/`-shm` to the name it is given and opens them with
-    // its own Win32 calls, so an ordinary drive path is capped at MAX_PATH
-    // there. The verbatim form keeps every sidecar reachable; the file opened
-    // is the one the caller named.
+    open_with_name(path, flags, Ok)
+}
+pub fn open_with_name(
+    path: &Path,
+    flags: OpenFlags,
+    name: impl FnOnce(PathBuf) -> std::io::Result<PathBuf>,
+) -> StoreResult<Connection> {
+    // Use a verbatim Windows path to keep SQLite sidecars reachable past MAX_PATH.
     let target = se_proc::sqlite_path(path);
     // The verbatim exception is decided before ancestor resolution: only the
     // verbatim prefix cannot honour NOFOLLOW, and a Unix path resolved by
@@ -59,9 +66,11 @@ pub fn open(path: &Path, flags: OpenFlags) -> StoreResult<Connection> {
         // the caller's pin already named the exact file.
         effective.remove(OpenFlags::SQLITE_OPEN_NOFOLLOW);
     }
-    Connection::open_with_flags(&target, effective)
+    let name = name(target).map_err(|error| io(error, path, StoreIoStage::Open))?;
+    Connection::open_with_flags(name, effective)
         .map_err(|error| sqlite_context(error, path, StoreIoStage::Open))
 }
+
 pub fn begin_snapshot(c: &Connection, path: &Path) -> StoreResult<()> {
     c.execute_batch("BEGIN")
         .map_err(|error| sqlite_context(error, path, StoreIoStage::BeginSnapshot))

@@ -12,8 +12,6 @@ mod image_review;
 pub struct Images {
     pub cli: PathBuf,
     pub server: PathBuf,
-    pub version: String,
-    pub resume_supported: bool,
     cli_pin: se_proc::NativeExecutablePin,
     server_pin: se_proc::NativeExecutablePin,
     cli_digest: [u8; 32],
@@ -63,8 +61,6 @@ impl Images {
         let mut images = Self {
             cli,
             server,
-            version: String::new(),
-            resume_supported: false,
             cli_pin,
             server_pin,
             cli_digest,

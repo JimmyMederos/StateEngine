@@ -207,9 +207,7 @@ fn chief(db: &Connection, bytes: &[u8], scope: &[u8]) -> StoreResult<Option<crat
     let mut home_scope = vec![1];
     home_scope.extend_from_slice(&home);
     Ok(Some(crate::ChiefRef {
-        home: wire(db, "project", &home, &[0])?
-            .try_into()
-            .map_err(invalid)?,
+        home: project_from_key(db, &home)?,
         agent: decode_agent(db, wire(db, "agent", bytes, &home_scope)?, &home_scope)?,
     }))
 }

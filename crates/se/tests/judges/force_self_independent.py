@@ -89,7 +89,8 @@ def provider_readiness():
 
 
 def self_relaunch(binary, root):
-    f = Fixture(binary, root, provider_helper=Path(__file__).with_name('force_self_provider.py'), log_directory='calls')
+    f = Fixture(binary, root, provider_helper=Path(__file__).with_name('force_self_provider.py'),
+                log_directory='calls', allow_agent_launch=True)
     identities, rows = [], {}
     failure = None
     try:

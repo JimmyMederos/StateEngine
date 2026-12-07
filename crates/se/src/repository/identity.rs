@@ -86,6 +86,7 @@ fn common_dir(root: &Path) -> Result<PathBuf> {
     })
 }
 fn marker_path(root: &Path, project_id: &str) -> Result<PathBuf> {
+    se_types::validate_id_filename(project_id, "Git marker project ID")?;
     Ok(common_dir(root)?
         .join("stateengine")
         .join(format!("project-{project_id}")))

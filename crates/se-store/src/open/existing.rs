@@ -1,6 +1,16 @@
 //! Read existing stores without bootstrap or migration.
 use super::*;
 impl SqliteFactory {
+    /// Dedicated to the tighten-only doctor path. The returned lock keeps
+    /// cooperating writers out until the caller finishes repairing permissions.
+    pub fn permission_repair_owner_guard(
+        database: &se_proc::PermissionRepairPin,
+        runtime: &se_proc::PermissionRepairPin,
+        budget: ReadBudget,
+    ) -> StoreResult<(OwnerGuardInventory, std::fs::File)> {
+        crate::owner_guard::read_for_permission_repair(database, runtime, budget)
+    }
+
     pub(super) fn existing(o: &StoreOptions) -> StoreResult<Read<SqliteReader>> {
         Self::existing_with_slots(o, crate::read_slots::ReadSlots::default())
     }

@@ -33,6 +33,10 @@ impl Cleanup {
 
 pub(super) fn remove(root: &Path, project: &str) -> Cleanup {
     let mut result = Cleanup::default();
+    if let Err(error) = se_types::validate_id_filename(project, "Git marker project ID") {
+        result.keep(root, "git identity marker", error.to_string());
+        return result;
+    }
     let fallback = root
         .join(".git/stateengine")
         .join(format!("project-{project}"));

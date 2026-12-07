@@ -265,3 +265,43 @@ fn reuse_probe_script_packages_never_reuse_native_qualification_between_probes()
     assert!(Images::open(&package.cli).is_ok());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn versioned_wrapper_selects_the_native_cli_held_for_execution() -> Check {
+    let mut package = Package::new()?;
+    let prefix = package.root.clone();
+    let version = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let relative = PathBuf::from("versions").join(version);
+    let native_bin = prefix.join(&relative).join("bin");
+    fs::create_dir_all(&native_bin)?;
+    fs::create_dir(prefix.join("bin"))?;
+    let wrapper = prefix.join("bin/secode");
+    fs::write(&wrapper, b"#!/bin/sh\nexit 99\n")?;
+    for (path, name) in [
+        (&mut package.cli, "secode"),
+        (&mut package.server, "secode-server"),
+    ] {
+        let destination = native_bin.join(name);
+        fs::rename(&*path, &destination)?;
+        *path = destination;
+    }
+    package.root = native_bin;
+    package.declare_bundle()?;
+    fs::write(
+        prefix.join("state.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "secode.install.state.v1",
+            "current": version,
+            "previous": null,
+        }))?,
+    )?;
+    std::os::unix::fs::symlink(&relative, prefix.join("current"))?;
+
+    let mut images = Images::open(&wrapper)?;
+    let selected = images.cli.clone();
+    let pinned = images.cli_invocation()?;
+    assert_eq!(selected, se_proc::canonicalize_path(&package.cli)?);
+    assert_eq!(selected, pinned.original_path());
+    Ok(())
+}

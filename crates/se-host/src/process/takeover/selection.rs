@@ -243,14 +243,16 @@ impl LaunchCoordinator {
         plan: &mut LaunchPlan,
         admission: &Admission,
         deadline: &Deadline,
-    ) -> Result<()> {
+    ) -> Result<Option<ImagePair>> {
         plan.input.require_launch_mode(plan.profile.provider)?;
         if plan.replayed {
-            return Ok(());
+            return Ok(None);
         }
-        if plan.profile.provider == se_store::Provider::SeCode {
-            self.preflight_secode(plan, deadline).await?;
-        }
+        let images = if plan.profile.provider == se_store::Provider::SeCode {
+            Some(self.preflight_secode(plan, deadline).await?)
+        } else {
+            None
+        };
         if plan.profile.provider == se_store::Provider::Acp {
             self.preflight_acp(plan, admission, deadline).await?;
         }
@@ -262,7 +264,7 @@ impl LaunchCoordinator {
             }
             plan.start_new_conversation(format!("Forced relaunch preserved the previous history and starts a new conversation because its saved source could not be resumed: {failure}"));
         }
-        Ok(())
+        Ok(images)
     }
 }
 

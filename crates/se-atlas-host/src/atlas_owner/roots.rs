@@ -73,6 +73,7 @@ pub(super) fn specs(
     roots: &[se_store::Root],
     home: &std::path::Path,
 ) -> Result<Vec<RootSpec>> {
+    se_types::validate_id_filename(project.as_str(), "Atlas project ID")?;
     roots
         .iter()
         .map(|root| {

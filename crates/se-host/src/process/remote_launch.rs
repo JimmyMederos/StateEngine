@@ -1,5 +1,5 @@
 //! A remote launch cannot take over existing work or broaden its saved profile.
-use super::*;
+use super::{supervisor::LaunchHandoff, *};
 use crate::{client::lease::Deadline, remote::auth::AdmissionPermit};
 use se_core::ops::{LaunchReply, agent_launch::LaunchPlan, delegate::DelegateStartPlan};
 use se_store::{Actor, Admission, Scope};
@@ -31,10 +31,20 @@ impl LaunchCoordinator {
             ));
         }
         self.harness_for(plan.profile.provider)?;
-        self.preflight_relaunch(&mut plan, &admission, deadline)
+        let images = self
+            .preflight_relaunch(&mut plan, &admission, deadline)
             .await?;
-        self.launch_prepared(plan, admission, deadline, None, None, Some(permit))
-            .await
+        self.launch_prepared(
+            plan,
+            admission,
+            deadline,
+            LaunchHandoff {
+                images,
+                takeover: None,
+            },
+            Some(permit),
+        )
+        .await
     }
 
     /// A remote delegated worker: created under the caller's admitted permit,

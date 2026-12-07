@@ -114,6 +114,19 @@ fn console_diagnostics_preserve_owner_policy() -> Check {
     .err()
     .ok_or("provider marker unexpectedly passed human-only admission")?;
     assert_eq!(error.code(), Code::HumanTerminalRequired);
+    let repair = authorize_file_owner(
+        "doctor.repair",
+        "native-owner",
+        false,
+        true,
+        &OwnerObservations {
+            provider_marker: true,
+            ..owner(true, true)
+        },
+    )
+    .err()
+    .ok_or("doctor repair accepted a provider-marked caller")?;
+    assert_eq!(repair.code(), Code::HumanTerminalRequired);
     for (observed, session) in [
         (owner(true, true), true),
         (
@@ -126,16 +139,14 @@ fn console_diagnostics_preserve_owner_policy() -> Check {
             false,
         ),
     ] {
-        for human_only in [false, true] {
-            let error = authorize_file_owner(
-                "installation.uninstall",
-                "native-owner",
-                session,
-                human_only,
-                &observed,
-            )
-            .err()
-            .ok_or("agent admission unexpectedly passed")?;
+        for (op, human_only) in [
+            ("installation.uninstall", false),
+            ("installation.uninstall", true),
+            ("doctor.repair", true),
+        ] {
+            let error = authorize_file_owner(op, "native-owner", session, human_only, &observed)
+                .err()
+                .ok_or("agent admission unexpectedly passed")?;
             assert_eq!(error.code(), Code::OwnerRequired);
         }
     }

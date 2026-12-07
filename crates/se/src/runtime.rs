@@ -72,6 +72,80 @@ pub struct Installation {
 }
 
 impl Installation {
+    pub(crate) fn read(home: &Path) -> Result<Option<Self>> {
+        let path = home.join("standalone-install.json");
+        let native = |error: se_proc::StateFileError| {
+            se_core::scope::unreadable("installation record", &error.to_string())
+        };
+        let Some(mut pin) = se_proc::OwnedFile::open(&path).map_err(native)? else {
+            return Ok(None);
+        };
+        let bytes = pin.read(1024 * 1024).map_err(native)?;
+        Self::decode(path, &bytes).map(Some)
+    }
+
+    fn decode(path: PathBuf, bytes: &[u8]) -> Result<Self> {
+        let record: InstallRecord = serde_json::from_slice(bytes).map_err(|error| {
+            invalid("preserve the unreadable installation record").with_cause(error)
+        })?;
+        if record.schema != "stateengine-install/v1" {
+            return Err(invalid("unsupported installation record schema"));
+        }
+        let installed = Self {
+            record_path: path,
+            record,
+        };
+        installed.plan()?;
+        Ok(installed)
+    }
+
+    /// Require a present, independently protected marker before changing modes.
+    pub(crate) fn verify_repair_marker(home: &Path, owner: &str) -> Result<()> {
+        use std::io::Read;
+        const MAX_RECORD_BYTES: u64 = 1024 * 1024;
+        let path = home.join("standalone-install.json");
+        let native = |error: se_proc::StateFileError| {
+            se_core::scope::unreadable("installation record protection", &error.to_string())
+        };
+        let missing =
+            || invalid("permission repair requires the owned standalone installation record");
+        let marker = se_proc::PermissionRepairPin::open(&path)
+            .map_err(native)?
+            .ok_or_else(missing)?;
+        let source = se_proc::NativeSourcePin::open(&path)
+            .map_err(native)?
+            .ok_or_else(missing)?;
+        if marker.snapshot().object != source.identity()
+            || marker.snapshot().owner != owner
+            || !marker.is_owner_only().map_err(native)?
+        {
+            return Err(invalid(
+                "permission repair requires the original owner-only installation record",
+            ));
+        }
+        let mut bytes = Vec::new();
+        source
+            .try_clone_file()
+            .map_err(native)?
+            .take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                se_core::scope::unreadable("installation record", &error.to_string())
+            })?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(invalid("the installation record exceeds the one-MiB bound"));
+        }
+        marker.reopen_unchanged().map_err(native)?;
+        source.validate_path(&path).map_err(native)?;
+        let installed = Self::decode(path, &bytes)?;
+        if installed.plan()?.state_home() != home || installed.record.owner != owner {
+            return Err(invalid(
+                "the installation record must match the state home and its owner",
+            ));
+        }
+        Ok(())
+    }
+
     /// Translate observations into the one core-owned plan. This validates
     /// protected history/configuration exclusions before any executor runs.
     pub fn plan(&self) -> Result<ValidatedUninstallPlan> {
@@ -210,11 +284,15 @@ fn conflict(path: &str) -> SeError {
 }
 
 fn invalid(reason: &str) -> SeError {
-    SeError::new(Detail::ConfigurationInvalid(details::ConfigurationInvalid {
-        subject: "installation record".into(),
-        reason: reason.into(),
-        next_step: "Preserve the installation and restore its matching owned record before retrying uninstall".into(),
-    }))
+    SeError::new(Detail::ConfigurationInvalid(
+        details::ConfigurationInvalid {
+            subject: "installation record".into(),
+            reason: reason.into(),
+            next_step:
+                "Preserve the installation and restore its matching owned record before retrying"
+                    .into(),
+        },
+    ))
 }
 
 fn unreadable(path: &Path, error: std::io::Error) -> SeError {
@@ -248,3 +326,30 @@ pub(crate) mod helper_cleanup;
 pub mod host;
 
 pub(crate) mod uninstall_completion;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn permission_repair_requires_an_owned_installation_marker()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let parent = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("se-permission-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&parent)?;
+        let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
+            let before = se_proc::PermissionRepairPin::open(&parent)?.ok_or("state root absent")?;
+            assert!(Installation::verify_repair_marker(&parent, &before.snapshot().owner).is_err());
+            assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o755);
+            Ok(())
+        })();
+        fs::remove_dir(&parent)?;
+        result
+    }
+}

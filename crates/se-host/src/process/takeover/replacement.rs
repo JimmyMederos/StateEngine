@@ -7,7 +7,7 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
         stopped: Stopped,
-        fallback: Option<se_types::Read<se_types::ProviderSessionId>>,
+        preflight: ReplacementPreflight,
     ) -> Result<AnyOutput> {
         let agent_guard = self
             .lock_agent_launch(&plan.project.id, &plan.agent.id, deadline)
@@ -76,15 +76,17 @@ impl LaunchCoordinator {
                 ),
             ));
         }
-        next.prepare_replacement(&plan, fallback, report.new_conversation)
+        next.prepare_replacement(&plan, preflight.fallback, report.new_conversation)
             .map_err(|failure| successor_failure(&report, failure))?;
         let successor_admission = next.successor_admission(admission);
         self.launch_prepared(
             next,
             successor_admission,
             deadline,
-            Some(report.clone()),
-            Some(agent_guard),
+            LaunchHandoff {
+                images: preflight.images,
+                takeover: Some((report.clone(), agent_guard)),
+            },
             #[cfg(feature = "remote")]
             None,
         )

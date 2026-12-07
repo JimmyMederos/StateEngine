@@ -17,6 +17,7 @@ mod codec;
 mod completion;
 mod creator;
 mod credential;
+mod delegation;
 mod erasure;
 mod event;
 pub mod import;

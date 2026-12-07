@@ -85,9 +85,7 @@ pub(crate) fn coordination(
 }
 
 fn project_id(db: &Connection, bytes: &[u8]) -> StoreResult<se_types::ProjectId> {
-    identity::wire(db, "project", bytes, &[0])?
-        .try_into()
-        .map_err(invalid)
+    identity::project_from_key(db, bytes)
 }
 
 fn home_record(

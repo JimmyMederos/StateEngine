@@ -112,6 +112,10 @@ fn opaque_text_limits_agree() -> Check {
     assert_eq!(schema["minLength"], 1);
     assert_eq!(schema["maxLength"], 4096);
     assert_eq!(schema["pattern"], "^[!-~]+$");
+    let config_page = "config-list/v1/123";
+    assert_eq!(Cursor::new(config_page)?.as_str(), config_page);
+    let schema = serde_json::to_value(schemars::schema_for!(se_types::ProviderSessionId))?;
+    assert_eq!(schema["pattern"], r"^(?!-)(?!.*(?:[\\/]|[.][.]))[!-~]+$");
     let schema = serde_json::to_value(schemars::schema_for!(BootId))?;
     assert_eq!(schema["maxLength"], 256);
     Ok(())

@@ -332,8 +332,7 @@ fn registered_native_service_rebinds_and_releases_the_seat() -> Check {
     f._root = f._root.take().map(|root| root.until_success());
     seed(&f)?;
     let session = seed_session(&f)?;
-    let profile = f.home.join("service-profile");
-    private_profile(&profile)?;
+    let profile = Journal::profile(&f.options.state_directory, &f.project, &f.a);
     let mut cleanup = ServiceCleanup {
         profile: profile.clone(),
         replacement: None,
@@ -355,6 +354,7 @@ fn registered_native_service_rebinds_and_releases_the_seat() -> Check {
             maximum_sessions: 4, restore_deadline_ms: 20_000, stop_grace_ms: None,
         }, &deadline).await?;
         assert!(reconciliation.unproved.is_empty());
+        private_profile(&profile)?;
         let listener = host.listen(rt.handle().clone(), &deadline).await?;
         let (slot, original) = register_fixture(&coordinator, &f, session.clone(), &profile,
             &executable, observed.image_sha256(), &deadline).await?;
@@ -372,6 +372,13 @@ fn registered_native_service_rebinds_and_releases_the_seat() -> Check {
                 let old_url = old["endpoint"].as_str().ok_or("old endpoint absent")?;
                 reject_wrong_image(&f, &executable).await?;
                 server::post(old_url, "/fixture/restart", &serde_json::json!({"home":f.options.state_directory,"project_id":f.project,"agent_id":f.a}))?;
+                server::post(old_url, "/fixture/exit", &serde_json::json!({}))?;
+                let until = tokio::time::Instant::now() + Duration::from_secs(20);
+                loop {
+                    if matches!(coordinator.native.witness_exit(&original).map_err(|error| format!("native exit witness: {error:?}"))?, se_proc::StopObservation::Complete(_)) { break; }
+                    if tokio::time::Instant::now() >= until { return Err("original scope did not exit".into()); }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
                 cleanup.replacement = Some(std::process::Command::new(&executable)
                     .args(["--exact", "process::secode::registered_rebind_test::fixture_child", "--ignored", "--nocapture"])
                     .env("SE_REBIND_PROFILE", &profile).spawn()?);
@@ -393,13 +400,6 @@ fn registered_native_service_rebinds_and_releases_the_seat() -> Check {
                 let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state_path)?)?;
                 assert!(state["not_ready_count"].as_u64().is_some_and(|count| count > 0));
                 server::post(endpoint, "/fixture/ready", &serde_json::json!({}))?;
-                server::post(old_url, "/fixture/exit", &serde_json::json!({}))?;
-                let until = tokio::time::Instant::now() + Duration::from_secs(20);
-                loop {
-                    if matches!(coordinator.native.witness_exit(&original).map_err(|error| format!("native exit witness: {error:?}"))?, se_proc::StopObservation::Complete(_)) { break; }
-                    if tokio::time::Instant::now() >= until { return Err("original scope did not exit".into()); }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
                 Ok(())
             }.await;
             stop.request();

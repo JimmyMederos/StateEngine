@@ -71,18 +71,12 @@ impl ReadPhase {
             .into_iter()
             .take(usize::from(limit))
             .map(|(p, a)| {
-                let project: se_types::ProjectId =
-                    crate::identity::wire(&self.db, "project", &p, &[0])?
-                        .try_into()
-                        .map_err(invalid)?;
+                let project = crate::identity::project_from_key(&self.db, &p)?;
                 let scope =
                     crate::identity::scope_key(&self.db, &Scope::Project(project.clone()), false)?;
-                let target = RemoteTarget {
-                    project,
-                    agent: crate::identity::wire(&self.db, "agent", &a, &scope)?
-                        .try_into()
-                        .map_err(invalid)?,
-                };
+                let wire = crate::identity::wire(&self.db, "agent", &a, &scope)?;
+                let agent = crate::identity::decode_agent(&self.db, wire, &scope)?;
+                let target = RemoteTarget { project, agent };
                 let facts = self.client_target_facts(&target)?;
                 let agent_name = match facts.principal.current.body {
                     EventBody::PrincipalRegistered { name, .. }

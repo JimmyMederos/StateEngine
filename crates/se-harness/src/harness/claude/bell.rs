@@ -82,11 +82,13 @@ pub fn configuration(
     launch: &ClaudeLaunch<'_>,
     bells: &dyn crate::BellRegistry,
 ) -> Result<(PathBuf, OwnedLaunchFile)> {
-    let plugin = install(launch.state_home)?;
-    let data = directory(&root(launch.state_home).join("data"))?;
     let request = launch.request;
     let agent = &request.identity.agent;
     let project = &request.identity.project;
+    se_types::validate_id_filename(agent.as_str(), "Claude agent ID")?;
+    se_types::validate_id_filename(project.as_str(), "Claude project ID")?;
+    let plugin = install(launch.state_home)?;
+    let data = directory(&root(launch.state_home).join("data"))?;
     let hold = publish(
         &data,
         &format!("{project}-{agent}-hold.json"),
@@ -129,10 +131,12 @@ pub fn pending_status(home: &Path, output: &mut se_core::ops::StatusOutput) {
             && a.session.state == "running"
             && a.session.surface.as_deref() == Some("window")
     }) {
-        let path = root(home)
-            .join("data")
-            .join(format!("{}-{}-status.json", project.id, agent.id));
         let state = (|| -> Result<String> {
+            se_types::validate_id_filename(agent.id.as_str(), "Claude agent ID")?;
+            se_types::validate_id_filename(project.id.as_str(), "Claude project ID")?;
+            let path = root(home)
+                .join("data")
+                .join(format!("{}-{}-status.json", project.id, agent.id));
             let file = se_proc::OwnedFile::open(&path)
                 .map_err(failure)?
                 .ok_or_else(|| failure("plugin has not confirmed readiness"))?;

@@ -2,7 +2,7 @@
 //! operations. A disconnected write is reconciled by reading that same object.
 use super::*;
 use reqwest::Method;
-use se_harness::secode_process::{Control, sandbox};
+use se_harness::secode_process::{Control, Images, sandbox};
 use se_proc::{NetworkPolicy, WritePolicy};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,13 +19,14 @@ impl<H: HostPort> Coordinator<'_, H> {
         &self,
         service: &mut Service,
         request: &se_harness::HarnessRequest,
+        images: &Arc<std::sync::Mutex<Images>>,
         deadline: &Deadline,
     ) -> Result<()> {
         let built = self.build_secode_policy(service, request)?;
         self.publish_secode_policy(service, &built, deadline)
             .await?;
         if built.protect_git {
-            self.verify_secode_git_sandbox(service, request, deadline)
+            self.verify_secode_git_sandbox(service, request, images, deadline)
                 .await?;
         }
         Ok(())
@@ -168,14 +169,11 @@ impl<H: HostPort> Coordinator<'_, H> {
         &self,
         service: &Service,
         request: &se_harness::HarnessRequest,
+        images: &Arc<std::sync::Mutex<Images>>,
         deadline: &Deadline,
     ) -> Result<()> {
-        let selected = self
-            .0
-            .secode_harness()
-            .images(&request.executable.to_local()?)?;
         let server = self
-            .secode_server_invocation(&selected, "SE Code sandbox policy", deadline)
+            .secode_server_invocation(images, "SE Code sandbox policy", deadline)
             .await?;
         let profile = service.journal.profile.to_local()?;
         let directory = request.cwd.to_local()?;

@@ -165,6 +165,7 @@ impl SecurityStore {
                 body: EventBody::RemoteSecurity { transition },
             }],
             import_checkpoint: None,
+            delegated: None,
         };
         let fault = self.owner_fault.clone();
         let completion = self.writer.submit(batch).map_err(|error| {

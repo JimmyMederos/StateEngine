@@ -110,7 +110,7 @@ impl se_types::LegacyIdRegistry for DeclaredAgent<'_> {
 }
 fn declared_agent(id: &str) -> StoreResult<AgentId> {
     AgentId::from_legacy(id)
-        .or_else(|_| AgentId::from_registered_legacy(id, &DeclaredAgent(id)))
+        .or_else(|_| AgentId::from_registered_legacy_input(id, &DeclaredAgent(id)))
         .map_err(invalid)
 }
 fn mapped_human(cx: &NodeContext, source: HumanId) -> HumanId {

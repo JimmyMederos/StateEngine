@@ -390,6 +390,7 @@ fn record(
             },
         }],
         import_checkpoint: None,
+        delegated: None,
     };
     let (mut results, _) = host.engine.group(vec![batch], true)?;
     let committed = results

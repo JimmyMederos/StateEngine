@@ -380,6 +380,7 @@ fn ownership_batch(
         admission: admission.clone(),
         request: None,
         import_checkpoint: None,
+        delegated: None,
         events: vec![se_store::NewEvent {
             header: se_store::EventHeader {
                 event: facts.event,

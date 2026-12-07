@@ -715,6 +715,22 @@ impl AdmissionContext {
             terminal,
         ))
     }
+    pub(super) fn admit_rebind(
+        &self,
+        pending: &PendingIpcHandshake,
+        deadline: &crate::client::lease::Deadline,
+    ) -> Result<()> {
+        pending.validate_rebind()?;
+        pending.recheck_rebind_peer(deadline)?;
+        let peer = pending.peer();
+        let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let result = self.check_generation(&phase).and_then(|()| {
+            self.owner_peer(&mut phase, peer, OwnerInventoryMode::Strict)
+                .map(|_| ())
+        });
+        super::executor::close_read(result, phase.close())
+    }
+
     fn owner_peer(
         &self,
         phase: &mut se_store::ReadPhase,

@@ -1,46 +1,18 @@
 //! Compare only the owned installation record and its exact recorded PATH edits.
 //! Edited user data is preserved; no guessed executable or profile path is used.
 use super::{check, refused};
-use crate::{
-    bootstrap::Bootstrap,
-    runtime::{InstallRecord, Installation},
-};
+use crate::{bootstrap::Bootstrap, runtime::Installation};
 use se_core::ops::doctor::*;
 use se_types::{Result, SeError};
 use sha2::{Digest, Sha256};
 #[cfg(not(windows))]
 use std::path::Path;
+#[cfg(not(windows))]
 fn native(error: se_proc::StateFileError) -> SeError {
     se_core::scope::unreadable("doctor installation", &error.to_string())
 }
-fn record(cx: &Bootstrap) -> Result<Option<Installation>> {
-    let path = cx.home.join("standalone-install.json");
-    let Some(mut pin) = se_proc::OwnedFile::open(&path).map_err(native)? else {
-        return Ok(None);
-    };
-    let record: InstallRecord = serde_json::from_slice(&pin.read(1024 * 1024).map_err(native)?)
-        .map_err(|error| {
-            refused(
-                "installation.record",
-                "the owned record is invalid; preserve it and the matching release archive",
-            )
-            .with_cause(error)
-        })?;
-    if record.schema != "stateengine-install/v1" {
-        return Err(refused(
-            "installation.record",
-            "unsupported installation record schema",
-        ));
-    }
-    let installed = Installation {
-        record_path: path,
-        record,
-    };
-    installed.plan()?;
-    Ok(Some(installed))
-}
 pub(super) fn checks(cx: &Bootstrap, at: &str) -> Vec<DiagnosisCheck> {
-    let installed = match record(cx) {
+    let installed = match Installation::read(&cx.home) {
         Ok(Some(installed)) => installed,
         Ok(None) => return vec![check("installation.record","Owned installation record",CheckState::NotApplicable,"No standalone installation record in this state home; no installation repair is inferred".into(),at)],
         Err(error) => return vec![unmeasured("installation.record", "Owned installation record", error, at)],
@@ -162,8 +134,8 @@ pub(super) fn repair(
     id: &str,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<RepairOutput> {
-    let installed =
-        record(cx)?.ok_or_else(|| refused(id, "the owned installation record is absent"))?;
+    let installed = Installation::read(&cx.home)?
+        .ok_or_else(|| refused(id, "the owned installation record is absent"))?;
     caller
         .owner
         .as_ref()

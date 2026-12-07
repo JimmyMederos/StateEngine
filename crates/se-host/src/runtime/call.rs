@@ -96,6 +96,8 @@ pub trait CustodyExecutor: Send + Sync {
     fn prepares_status(&self) -> bool {
         false
     }
+    /// Arm the existing TTL timer after a bounded child registration commits.
+    fn schedule_ephemeral_expiry(&self, _ttl: std::time::Duration) {}
     /// A failed native hook leaves its cursor with the existing session monitor.
     /// This wake supplies no transcript, capture authority or completion proof.
     fn notify_capture(&self, _session: &crate::SessionIdentity) -> se_types::Result<()> {

@@ -197,113 +197,120 @@ fn other_body(
     kind: &str,
     scope: &Scope,
 ) -> StoreResult<EventBody<StoredText>> {
+    use EventBody::*;
     let v = facts(c, seq)?;
+    let project = || decode_project(c, field(&v, "project")?);
     Ok(match kind {
-        "project.captain_changed" => project_captain_changed(v)?,
-        "captain.message_routed" => captain_message_routed(v)?,
-        "assignment.opened" => assignment_opened(v)?,
-        "assignment.transitioned" => assignment_transitioned(v)?,
-        "project.updated" => project_updated(v)?,
-        "project.moved" => project_moved(v)?,
-        "project.registered" => project_registered(v)?,
+        "project.captain_changed" => ProjectCaptainChanged {
+            project: project()?,
+            captain: field::<Option<serde_json::Value>>(&v, "captain")?
+                .map(|value| actor_value(c, &value, &scope_key(c, scope, false)?))
+                .transpose()?,
+            expected: field(&v, "expected")?,
+        },
+        "captain.message_routed" => CaptainMessageRouted {
+            message_event: field(&v, "message_event")?,
+            captain: actor_field(c, &v, "captain", scope)?,
+        },
+        "assignment.opened" => AssignmentOpened {
+            project: project()?,
+            assignment: field(&v, "assignment")?,
+            assignee: decode_agent(c, field(&v, "assignee")?, &scope_key(c, scope, false)?)?,
+            captain: actor_field(c, &v, "captain", scope)?,
+            floor_event: field(&v, "floor_event")?,
+            expected: field(&v, "expected")?,
+        },
+        "assignment.transitioned" => AssignmentTransitioned {
+            assignment: field(&v, "assignment")?,
+            action: field(&v, "action")?,
+            captain: actor_field(c, &v, "captain", scope)?,
+            floor_event: field(&v, "floor_event")?,
+            expected: field(&v, "expected")?,
+        },
+        "project.updated" => ProjectUpdated {
+            project: project()?,
+            name: field(&v, "name")?,
+            roots: field(&v, "roots")?,
+            expected: field(&v, "expected")?,
+        },
+        "project.moved" => ProjectMoved {
+            project: project()?,
+            name: field(&v, "name")?,
+            from: field(&v, "from")?,
+            to: field(&v, "to")?,
+            head: field(&v, "head")?,
+            branch: field(&v, "branch")?,
+            expected: field(&v, "expected")?,
+        },
+        "project.registered" => ProjectRegistered {
+            project: project()?,
+            name: field(&v, "name")?,
+            roots: field(&v, "roots")?,
+            owner: field(&v, "owner")?,
+            history_from: field::<Option<String>>(&v, "history_from")?
+                .map(|text| decode_project(c, text))
+                .transpose()?,
+            expected: field(&v, "expected")?,
+        },
         "principal.registered" => principal_registered(c, v, scope)?,
         "principal.renamed" => principal_renamed(c, v, scope)?,
-        "agent.retired" => agent_retired(v)?,
+        "agent.retired" => AgentRetired {
+            agent: decode_agent(c, field(&v, "agent")?, &scope_key(c, scope, false)?)?,
+            reason: field(&v, "reason")?,
+            final_session: field::<Option<String>>(&v, "final_session")?
+                .map(|text| decode_session(c, scope, text))
+                .transpose()?,
+        },
         "profile.saved" => profile_saved(c, v, scope)?,
         "grant.recorded" => grant_recorded(c, v, scope)?,
-        "credential.issued" => credential_issued(v)?,
-        "credential.activated" => credential_activated(v)?,
-        "credential.rotated" => credential_rotated(v)?,
+        "credential.issued" => credential_issued(c, v, scope)?,
+        "credential.activated" => credential_activated(c, v, scope)?,
+        "credential.rotated" => credential_rotated(c, v, scope)?,
         "credential.revoked" => credential_revoked(c, seq, v)?,
         "cursor.recorded" => cursor_recorded(v)?,
         "cursor.acknowledged" => cursor_acknowledged(v)?,
-        "project.removed" => project_removed(v)?,
+        "project.removed" => ProjectRemoved {
+            project: project()?,
+            expected: field(&v, "expected")?,
+            witnesses: field(&v, "witnesses")?,
+            preserved: field(&v, "preserved")?,
+        },
         "effect.requested" => effect_requested(c, v, scope)?,
         "effect.offered" => effect_offered(c, v, scope)?,
         "effect.settled" => effect_settled(v)?,
         "integration.recorded" => integration_recorded(v)?,
-        _ => se_store_codec::chief::decode(kind, &v)?.ok_or_else(|| {
-            fail(
-                StoreErrorCode::Unreadable,
-                format!("unsupported stored event kind {kind}"),
-            )
-        })?,
+        _ => se_store_codec::chief::decode(kind, &v, |id| decode_project(c, id))?.ok_or_else(
+            || {
+                fail(
+                    StoreErrorCode::Unreadable,
+                    format!("unsupported stored event kind {kind}"),
+                )
+            },
+        )?,
     })
 }
 
-fn project_captain_changed(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(ProjectCaptainChanged {
-        project: field(&v, "project")?,
-        captain: field(&v, "captain")?,
-        expected: field(&v, "expected")?,
-    })
+fn decode_project(c: &Connection, text: String) -> StoreResult<se_types::ProjectId> {
+    se_types::ProjectId::from_legacy(text.clone())
+        .or_else(|_| se_types::ProjectId::from_registered_legacy(text, &registered_ids(c, &[0])))
+        .map_err(invalid)
 }
 
-fn captain_message_routed(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(CaptainMessageRouted {
-        message_event: field(&v, "message_event")?,
-        captain: field(&v, "captain")?,
-    })
+fn decode_session(c: &Connection, scope: &Scope, text: String) -> StoreResult<se_types::SessionId> {
+    if let Ok(session) = se_types::SessionId::from_legacy(text.clone()) {
+        return Ok(session);
+    }
+    let scope = scope_key(c, scope, false)?;
+    se_types::SessionId::from_registered_legacy(text, &registered_ids(c, &scope)).map_err(invalid)
 }
 
-fn assignment_opened(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(AssignmentOpened {
-        project: field(&v, "project")?,
-        assignment: field(&v, "assignment")?,
-        assignee: field(&v, "assignee")?,
-        captain: field(&v, "captain")?,
-        floor_event: field(&v, "floor_event")?,
-        expected: field(&v, "expected")?,
-    })
-}
-
-fn assignment_transitioned(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(AssignmentTransitioned {
-        assignment: field(&v, "assignment")?,
-        action: field(&v, "action")?,
-        captain: field(&v, "captain")?,
-        floor_event: field(&v, "floor_event")?,
-        expected: field(&v, "expected")?,
-    })
-}
-
-fn project_updated(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(ProjectUpdated {
-        project: field(&v, "project")?,
-        name: field(&v, "name")?,
-        roots: field(&v, "roots")?,
-        expected: field(&v, "expected")?,
-    })
-}
-
-fn project_moved(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(ProjectMoved {
-        project: field(&v, "project")?,
-        name: field(&v, "name")?,
-        from: field(&v, "from")?,
-        to: field(&v, "to")?,
-        head: field(&v, "head")?,
-        branch: field(&v, "branch")?,
-        expected: field(&v, "expected")?,
-    })
-}
-
-fn project_registered(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(ProjectRegistered {
-        project: field(&v, "project")?,
-        name: field(&v, "name")?,
-        roots: field(&v, "roots")?,
-        owner: field(&v, "owner")?,
-        history_from: field(&v, "history_from")?,
-        expected: field(&v, "expected")?,
-    })
+fn actor_field(
+    c: &Connection,
+    v: &serde_json::Value,
+    name: &str,
+    scope: &Scope,
+) -> StoreResult<Actor> {
+    actor_value(c, &field(v, name)?, &scope_key(c, scope, false)?)
 }
 
 fn principal_registered(
@@ -313,12 +320,7 @@ fn principal_registered(
 ) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(PrincipalRegistered {
-        principal: actor_value(
-            c,
-            v.get("principal")
-                .ok_or_else(|| invalid("principal metadata absent"))?,
-            &scope_key(c, scope, false)?,
-        )?,
+        principal: actor_field(c, &v, "principal", scope)?,
         kind: field(&v, "kind")?,
         owner: field(&v, "owner")?,
         created_by: v
@@ -337,15 +339,6 @@ fn principal_registered(
     })
 }
 
-fn agent_retired(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(AgentRetired {
-        agent: field(&v, "agent")?,
-        reason: field(&v, "reason")?,
-        final_session: field(&v, "final_session")?,
-    })
-}
-
 fn principal_renamed(
     c: &Connection,
     v: serde_json::Value,
@@ -353,12 +346,7 @@ fn principal_renamed(
 ) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(PrincipalRenamed {
-        principal: actor_value(
-            c,
-            v.get("principal")
-                .ok_or_else(|| invalid("principal metadata absent"))?,
-            &scope_key(c, scope, false)?,
-        )?,
+        principal: actor_field(c, &v, "principal", scope)?,
         name: field(&v, "name")?,
         expected: field(&v, "expected")?,
     })
@@ -377,6 +365,11 @@ fn profile_saved(
     })
 }
 
+#[derive(serde::Deserialize)]
+enum StoredGrantKey {
+    AgentCanCreate(String),
+}
+
 fn grant_recorded(
     c: &Connection,
     v: serde_json::Value,
@@ -384,23 +377,26 @@ fn grant_recorded(
 ) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(GrantRecorded {
-        principal: actor_value(
-            c,
-            v.get("principal")
-                .ok_or_else(|| invalid("principal metadata absent"))?,
-            &scope_key(c, scope, false)?,
-        )?,
-        key: field(&v, "key")?,
+        principal: actor_field(c, &v, "principal", scope)?,
+        key: match field(&v, "key")? {
+            StoredGrantKey::AgentCanCreate(agent) => {
+                GrantKey::AgentCanCreate(decode_agent(c, agent, &scope_key(c, scope, false)?)?)
+            }
+        },
         active: field(&v, "active")?,
         expected: field(&v, "expected")?,
     })
 }
 
-fn credential_issued(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
+fn credential_issued(
+    c: &Connection,
+    v: serde_json::Value,
+    scope: &Scope,
+) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(CredentialIssued {
         credential: field(&v, "credential")?,
-        session: field(&v, "session")?,
+        session: decode_session(c, scope, field(&v, "session")?)?,
         purpose: field(&v, "purpose")?,
         secret_sha256: field(&v, "secret_sha256")?,
         expires_at_us: field(&v, "expires_at_us")?,
@@ -409,21 +405,29 @@ fn credential_issued(v: serde_json::Value) -> StoreResult<EventBody<StoredText>>
     })
 }
 
-fn credential_activated(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
+fn credential_activated(
+    c: &Connection,
+    v: serde_json::Value,
+    scope: &Scope,
+) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(CredentialActivated {
         credential: field(&v, "credential")?,
-        session: field(&v, "session")?,
+        session: decode_session(c, scope, field(&v, "session")?)?,
         expected: field(&v, "expected")?,
         first_request: field(&v, "first_request")?,
     })
 }
 
-fn credential_rotated(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
+fn credential_rotated(
+    c: &Connection,
+    v: serde_json::Value,
+    scope: &Scope,
+) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(CredentialRotated {
         credential: field(&v, "credential")?,
-        session: field(&v, "session")?,
+        session: decode_session(c, scope, field(&v, "session")?)?,
         secret_sha256: field(&v, "secret_sha256")?,
         expires_at_us: field(&v, "expires_at_us")?,
         restart: field(&v, "restart")?,
@@ -460,16 +464,6 @@ fn cursor_acknowledged(v: serde_json::Value) -> StoreResult<EventBody<StoredText
         cursor: field(&v, "cursor")?,
         expected: field(&v, "expected")?,
         evidence: field(&v, "evidence")?,
-    })
-}
-
-fn project_removed(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
-    use EventBody::*;
-    Ok(ProjectRemoved {
-        project: field(&v, "project")?,
-        expected: field(&v, "expected")?,
-        witnesses: field(&v, "witnesses")?,
-        preserved: field(&v, "preserved")?,
     })
 }
 
@@ -519,12 +513,7 @@ fn effect_offered(
     }
     Ok(EffectOffered {
         effect: field(&v, "effect")?,
-        principal: actor_value(
-            c,
-            v.get("principal")
-                .ok_or_else(|| invalid("principal metadata absent"))?,
-            &scope_key(c, scope, false)?,
-        )?,
+        principal: actor_field(c, &v, "principal", scope)?,
         attempt: field(&v, "attempt")?,
         evidence,
     })

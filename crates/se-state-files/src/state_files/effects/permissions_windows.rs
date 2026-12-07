@@ -154,6 +154,10 @@ impl Pin {
         }
         Ok(())
     }
+    pub(in crate::state_files) fn verify_no_foreign_writer(&self) -> Result<()> {
+        security::verify_no_foreign_writer(&self.file, &self.path)
+    }
+
     pub(in crate::state_files) fn tighten(&self, expected: &PermissionSnapshot) -> Result<()> {
         if self.snapshot()? != *expected {
             return Err(changed(

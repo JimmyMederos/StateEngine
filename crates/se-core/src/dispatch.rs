@@ -179,6 +179,7 @@ impl Kernel {
             request: Some(identity),
             events: vec![event],
             import_checkpoint: None,
+            delegated: None,
         })
     }
     pub(crate) fn batch<R: Snapshot>(

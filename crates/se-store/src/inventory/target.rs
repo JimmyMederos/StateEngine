@@ -228,14 +228,11 @@ impl ReadPhase {
             .map_err(sql)?;
         rows.into_iter()
             .map(|(p, a)| {
-                let project = crate::identity::wire(&self.db, "project", &p, &[0])?
-                    .try_into()
-                    .map_err(invalid)?;
+                let project = crate::identity::project_from_key(&self.db, &p)?;
                 let mut namespace = vec![1];
                 namespace.extend_from_slice(&p);
-                let agent = crate::identity::wire(&self.db, "agent", &a, &namespace)?
-                    .try_into()
-                    .map_err(invalid)?;
+                let wire = crate::identity::wire(&self.db, "agent", &a, &namespace)?;
+                let agent = crate::identity::decode_agent(&self.db, wire, &namespace)?;
                 Ok(RemoteTarget { project, agent })
             })
             .collect()

@@ -42,7 +42,7 @@ pub fn read<R: Snapshot>(input: EventRead, cx: &mut Cx<'_, R>) -> Result<EventOu
     scope::project(cx.admission)?;
     let registry = cx.read.legacy_registry().map_err(|e| store_error(&e))?;
     let id = EventId::from_legacy(input.event_id.clone())
-        .or_else(|_| EventId::from_registered_legacy(input.event_id, &registry))?;
+        .or_else(|_| EventId::from_registered_legacy_input(input.event_id, &registry))?;
     drop(registry);
     let event = match cx.read.event(id).map_err(|e| store_error(&e))? {
         Read::Present { value } => value,

@@ -61,11 +61,17 @@ macro_rules! ids {
                 }
                 Ok(Self(value))
             }
+            /// Admission of an exact registered spelling supplied by a caller.
+            pub fn from_registered_legacy_input(value:impl Into<String>,registry:&dyn LegacyIdRegistry)->Result<Self> {
+                let value=value.into();
+                validate_opaque(&value,512,stringify!($name))?;
+                Self::from_registered_legacy(value,registry)
+            }
             /// Only a contextual, source/project-scoped registry may accept a
             /// historical custom spelling. No ambient registry is used by serde.
             pub fn from_registered_legacy(value:impl Into<String>,registry:&dyn LegacyIdRegistry)->Result<Self> {
                 let value=value.into();
-                validate_opaque(&value,512,stringify!($name))?;
+                validate_graphic(&value,512,stringify!($name))?;
                 if value.starts_with("selp-") { return Err(SeError::invalid(stringify!($name),"a public ID, never a bearer credential")); }
                 if strict_remote_kind(IdKind::$name) || known_id_prefix(&value).is_some() { return value.parse(); }
                 if !registry.contains(IdKind::$name,&value)? {
@@ -214,7 +220,7 @@ fn legacy_matches(kind: IdKind, value: &str) -> bool {
 fn legacy_pattern(kind: IdKind) -> &'static str {
     match kind {
         IdKind::ProjectId => {
-            r"^(?!(?:prj_|ag_|hu_|ses_|msg_|dec_|ev_|lch_|obs_|store_|life_|aroot_|aidx_|agt-|hum-|msg-|evt-|se-|semantic-observation:|observation-|health-terminal-lineage-|selp-|cred_))(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])(?:\..*)?$)(?![0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$)[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?$"
+            r"^(?!.*[.][.])(?!(?:prj_|ag_|hu_|ses_|msg_|dec_|ev_|lch_|obs_|store_|life_|aroot_|aidx_|agt-|hum-|msg-|evt-|se-|semantic-observation:|observation-|health-terminal-lineage-|selp-|cred_))(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9]|[lL][pP][tT][1-9])(?:\..*)?$)(?![0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$)[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9_-])?$"
         }
         IdKind::AgentId => {
             r"^agt-[0-9a-hjkmnp-tv-z]{4}-[0-9a-hjkmnp-tv-z]{4}-[0-9a-hjkmnp-tv-z]{4}$"
@@ -240,31 +246,54 @@ fn legacy_pattern(kind: IdKind) -> &'static str {
     }
 }
 
-pub(crate) fn validate_opaque(value: &str, max: usize, field: &str) -> Result<()> {
+fn validate_graphic(value: &str, max: usize, field: &str) -> Result<()> {
     if value.len() > max {
         return Err(SeError::too_large(field, max, value.len()));
     }
-    if value.is_empty() || value.len() > max || value.bytes().any(|b| !b.is_ascii_graphic()) {
+    if value.is_empty() || value.bytes().any(|b| !b.is_ascii_graphic()) {
         return Err(SeError::invalid(
             field,
-            "bounded nonempty ASCII without whitespace or controls",
+            "nonempty bounded ASCII without whitespace or controls",
         ));
     }
     Ok(())
 }
+
+pub(crate) fn validate_opaque(value: &str, max: usize, field: &str) -> Result<()> {
+    validate_graphic(value, max, field)?;
+    if value.starts_with('-') || value.contains("..") || value.contains(['/', '\\']) {
+        return Err(SeError::invalid(
+            field,
+            "an identifier without path separators, double dots or a leading hyphen",
+        ));
+    }
+    Ok(())
+}
+
+/// Check an identifier at the point where it becomes a native filename.
+pub fn validate_id_filename(value: &str, field: &str) -> Result<()> {
+    validate_opaque(value, 512, field)?;
+    if value.contains(['<', '>', '"', '|', '?', '*'])
+        || crate::code::RelativePath::new(value).is_err()
+    {
+        return Err(SeError::invalid(field, "one portable filename component"));
+    }
+    Ok(())
+}
+
 macro_rules! opaque {
-    ($($name:ident => $max:literal),+ $(,)?) => {$ (
+    ($validate:ident, $pattern:expr; $($name:ident => $max:literal),+ $(,)?) => {$ (
         #[derive(Clone,Debug,Eq,PartialEq,Ord,PartialOrd,Hash,Serialize,Deserialize)]
         #[serde(try_from="String",into="String")]
         pub struct $name(String);
         impl JsonSchema for $name {
             fn schema_name()->Cow<'static,str>{stringify!($name).into()}
             fn json_schema(_: &mut SchemaGenerator)->Schema {
-                json_schema!({"type":"string","minLength":1,"maxLength":$max,"pattern":"^[!-~]+$"})
+                json_schema!({"type":"string","minLength":1,"maxLength":$max,"pattern":$pattern})
             }
         }
         impl $name {
-            pub fn new(value:impl Into<String>)->Result<Self>{let value=value.into();validate_opaque(&value,$max,stringify!($name))?;Ok(Self(value))}
+            pub fn new(value:impl Into<String>)->Result<Self>{let value=value.into();$validate(&value,$max,stringify!($name))?;Ok(Self(value))}
             pub fn as_str(&self)->&str{&self.0}
         }
         impl FromStr for $name {type Err=SeError;fn from_str(value:&str)->Result<Self>{Self::new(value)}}
@@ -273,7 +302,9 @@ macro_rules! opaque {
         impl fmt::Display for $name {fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{f.write_str(&self.0)}}
     )+};
 }
-opaque!(Cursor=>4096,MachineId=>256,BootId=>256,HostSessionId=>512,HostEventId=>512,HostPendingId=>512,ProviderSessionId=>512,IdempotencyKey=>128,NoticeId=>256);
+// Configuration cursors and caller-supplied retry keys have slash-bearing wire spellings.
+opaque!(validate_graphic, r"^[!-~]+$"; Cursor=>4096,IdempotencyKey=>128);
+opaque!(validate_opaque, r"^(?!-)(?!.*(?:[\\/]|[.][.]))[!-~]+$"; MachineId=>256,BootId=>256,HostSessionId=>512,HostEventId=>512,HostPendingId=>512,ProviderSessionId=>512,NoticeId=>256);
 
 macro_rules! counter {
     ($name:ident,$zero:expr) => {
@@ -438,4 +469,18 @@ impl fmt::Display for UnixMicros {
             self.get() % 1_000_000
         )
     }
+}
+
+#[cfg(test)]
+#[test]
+fn opaque_identity_and_filename_policies_are_distinct() -> Result<()> {
+    let session = ProviderSessionId::new("00000000-0000-4000-8000-000000000001")?;
+    validate_id_filename(session.as_str(), "session")?;
+    assert!(AgentId::from_legacy("agt-0000-0000-0001").is_ok());
+    for value in ["two/parts", "two\\parts", "two..dots", "-flag"] {
+        assert!(ProviderSessionId::new(value).is_err());
+    }
+    assert!(ProviderSessionId::new("native:label").is_ok());
+    assert!(validate_id_filename("native:label", "session").is_err());
+    Ok(())
 }

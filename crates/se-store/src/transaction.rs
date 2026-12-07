@@ -558,6 +558,7 @@ impl Engine {
             return Ok(retained);
         }
         self.validate_post_admission(&mut batch, info)?;
+        crate::delegation::validate(&self.db, &batch, info, recorded)?;
         let descriptors = self.describe_batch(&batch, maintenance)?;
         if batch.request.is_none() {
             let prior = batch

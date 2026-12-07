@@ -152,7 +152,7 @@ fn message_identity<R: Snapshot>(
         .iter()
         .map(|id| {
             EventId::from_legacy(id.clone())
-                .or_else(|_| EventId::from_registered_legacy(id.clone(), &registry))
+                .or_else(|_| EventId::from_registered_legacy_input(id.clone(), &registry))
         })
         .collect::<Result<Vec<_>>>()?;
     drop(registry);

@@ -157,6 +157,38 @@ fn validate_rebind_service(
     Ok(())
 }
 
+fn require_prior_exit(
+    machine: se_types::MachineId,
+    pid: se_proc::ProcessId,
+    start: &se_proc::StartIdentity,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    let observed = se_proc::read_process_until(machine, pid, deadline).map_err(|error| {
+        se_core::scope::unreadable("previous SE Code service process", &format!("{error:?}"))
+    })?;
+    verify_prior_exit(&observed, start)
+}
+
+fn verify_prior_exit(
+    observed: &se_proc::ProcessRead,
+    start: &se_proc::StartIdentity,
+) -> Result<()> {
+    match observed {
+        se_proc::ProcessRead::Absent { .. } | se_proc::ProcessRead::ExitedRecord { .. } => Ok(()),
+        se_proc::ProcessRead::Present(value)
+            if matches!(
+                value.state,
+                se_proc::NativeState::ExitedAwaitingReap | se_proc::NativeState::Exited
+            ) || value.identity.start != *start =>
+        {
+            Ok(())
+        }
+        se_proc::ProcessRead::Present(_) => Err(refusal(
+            "the previous registered service process is still active",
+        )),
+    }
+}
+
 fn native_restart(
     peer: &crate::PeerProof,
     boot: &se_types::BootId,
@@ -198,6 +230,14 @@ impl LaunchCoordinator {
         let mut service = lock_service(&slot, deadline).await?;
         validate_rebind_service(&service, peer, &self.owner.boot)?;
         let journal = service.journal();
+        let original = original_process(journal)?.clone();
+        if original.boot == self.owner.boot {
+            let at = deadline.at();
+            self.on_pool(deadline, move || {
+                require_prior_exit(original.machine, original.pid, &original.start, at)
+            })
+            .await?;
+        }
         let project = journal.project.clone();
         let agent = journal.agent.clone();
         let session = journal.session.clone();
@@ -284,6 +324,8 @@ impl LaunchCoordinator {
         };
         let selected_session = selected.session.clone();
         let expected_restart = request.restart.clone();
+        let machine = self.options.epoch.owner.fields().machine.clone();
+        let at = deadline.at();
         let already = self
             .store
             .read(admission.clone(), deadline, move |cx| {
@@ -315,13 +357,20 @@ impl LaunchCoordinator {
                     if old == &expected_restart {
                         return Ok(true);
                     }
-                    if old.boot == expected_restart.boot
-                        && (start_order(&expected_restart.started).0 != start_order(&old.started).0
-                            || start_order(&expected_restart.started) <= start_order(&old.started))
-                    {
-                        return Err(refusal(
-                            "an older or ambiguous process cannot replace the current grant",
-                        ));
+                    if old.boot == expected_restart.boot {
+                        if start_order(&expected_restart.started).0 != start_order(&old.started).0
+                            || start_order(&expected_restart.started) <= start_order(&old.started)
+                        {
+                            return Err(refusal(
+                                "an older or ambiguous process cannot replace the current grant",
+                            ));
+                        }
+                        require_prior_exit(
+                            machine,
+                            se_proc::ProcessId(old.pid.get()),
+                            &crate::host_process::proc_start(&old.started),
+                            at,
+                        )?;
                     }
                 }
                 Ok(false)
@@ -599,5 +648,39 @@ impl LaunchCoordinator {
                 deadline,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_requires_native_evidence_that_the_prior_birth_exited() -> Result<()> {
+        let start = se_proc::StartIdentity::Linux { start_ticks: 10 };
+        let mut observed = se_proc::LiveObservation {
+            identity: se_proc::ProcessIdentity {
+                machine: se_types::MachineId::new("fixture-machine")?,
+                boot: se_proc::BootIdentity::Linux { boot_id: [1; 16] },
+                pid: se_proc::ProcessId(10),
+                start: start.clone(),
+                image: "service-fixture".into(),
+            },
+            state: se_proc::NativeState::Running,
+            parent: None,
+            observed_at_unix_ns: 1,
+        };
+        assert!(
+            verify_prior_exit(&se_proc::ProcessRead::Present(observed.clone()), &start).is_err()
+        );
+        observed.state = se_proc::NativeState::Stopped;
+        assert!(
+            verify_prior_exit(&se_proc::ProcessRead::Present(observed.clone()), &start).is_err()
+        );
+        observed.state = se_proc::NativeState::ExitedAwaitingReap;
+        verify_prior_exit(&se_proc::ProcessRead::Present(observed.clone()), &start)?;
+        observed.state = se_proc::NativeState::Running;
+        observed.identity.start = se_proc::StartIdentity::Linux { start_ticks: 11 };
+        verify_prior_exit(&se_proc::ProcessRead::Present(observed), &start)
     }
 }

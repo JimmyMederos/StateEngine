@@ -27,12 +27,21 @@ pub struct NewEvent {
     pub header: EventHeader,
     pub body: EventBody<InputText>,
 }
+/// Current trusted policy carried by the planner into an agent writer batch.
+#[derive(Clone, Copy)]
+pub struct DelegatedWrite {
+    pub max_active_children: u32,
+    pub ttl_seconds: u32,
+    pub launch_profile: Option<Revision>,
+}
+
 pub struct AtomicBatch {
     pub expected_incarnation: u64,
     pub admission: crate::Admission,
     pub request: Option<crate::RequestIdentity>,
     pub events: Vec<NewEvent>,
     pub import_checkpoint: Option<ImportCheckpoint>,
+    pub delegated: Option<DelegatedWrite>,
 }
 #[cfg(all(test, any(target_os = "linux", windows)))]
 #[path = "event_tests.rs"]

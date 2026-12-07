@@ -126,7 +126,7 @@ fn launch(
             owner_agent: None,
             owner_provider: None,
         },
-        &ConfigFile::default(),
+        &launch_configuration(),
         &mut Cx {
             read: &mut read,
             admission: &admission,

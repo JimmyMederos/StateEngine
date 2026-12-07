@@ -413,14 +413,14 @@ impl LaunchCoordinator {
         &self,
         plan: &se_core::ops::agent_launch::LaunchPlan,
         deadline: &Deadline,
-    ) -> Result<()> {
+    ) -> Result<crate::harness::secode_process::ImagePair> {
         Coordinator(self).preflight_secode(plan, deadline).await
     }
     pub(in crate::process) async fn prepare_secode(
         &self,
         work: &mut owned::Work,
         request: &crate::HarnessRequest,
-        images: Arc<std::sync::Mutex<crate::harness::secode_process::Images>>,
+        images: &crate::harness::secode_process::ImagePair,
         deadline: &Deadline,
     ) -> Result<Prepared> {
         Coordinator(self)

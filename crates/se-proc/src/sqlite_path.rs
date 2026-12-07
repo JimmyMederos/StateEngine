@@ -29,6 +29,23 @@ pub fn sqlite_path(path: &Path) -> PathBuf {
     }
 }
 
+/// URI encoding for SQLite's read-only immutable open of a checkpointed store.
+pub fn sqlite_checkpoint_uri(path: &Path) -> std::io::Result<String> {
+    use std::{fmt::Write, io};
+    let path = path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "checkpoint path must be valid Unicode",
+        )
+    })?;
+    let mut uri = String::from("file:");
+    for byte in path.bytes() {
+        write!(uri, "%{byte:02x}").map_err(io::Error::other)?;
+    }
+    uri.push_str("?mode=ro&immutable=1");
+    Ok(uri)
+}
+
 #[cfg(windows)]
 fn verbatim(path: &Path) -> PathBuf {
     use std::{

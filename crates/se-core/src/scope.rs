@@ -168,7 +168,7 @@ fn legacy_registry_lookup<R: Snapshot>(
     let registry = read.legacy_registry().map_err(|e| store_error(&e))?;
     let registered =
         if se_types::LegacyIdRegistry::contains(&registry, se_types::IdKind::AgentId, selector)? {
-            Some(AgentId::from_registered_legacy(
+            Some(AgentId::from_registered_legacy_input(
                 selector.to_owned(),
                 &registry,
             )?)

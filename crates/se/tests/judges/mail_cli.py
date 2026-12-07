@@ -23,7 +23,7 @@ def provider_bootstrap():
 
 
 class Fixture:
-    def __init__(self, se, root, provider_helper=None, log_directory=None):
+    def __init__(self, se, root, provider_helper=None, log_directory=None, *, allow_agent_launch=False):
         self.se, self.root = se.resolve(), root.resolve()
         self.root.mkdir(parents=True, exist_ok=False)
         self.log_root = self.root / log_directory if log_directory else self.root
@@ -45,6 +45,8 @@ class Fixture:
         # The actual host owns its OS-selected listener from bind through shutdown.
         text = config.read_text().replace(f'listen_port = {init["profile"]["native_server_port"]}',
                                          "", 1)
+        if allow_agent_launch:
+            text += '\n[[delegation.allow]]\nprovider = "claude"\nprofile = "default"\n'
         helper = (provider_helper or Path(__file__).with_name("mail_provider.py")).resolve()
         source = self.root / "provider.rs"
         source.write_text('''fn main(){let a:Vec<String>=std::env::args().collect();

@@ -153,14 +153,54 @@ pub(super) fn missing_database(files: &Files, init: bool, recovered: bool) -> Re
 
 /// Protect the absent-store admission path without scanning unrelated files.
 pub(in crate::route) fn require_no_prior_store(files: &Files, first_init: bool) -> Result<()> {
-    let root = files.0.root();
+    require_no_prior_store_with(files.0.root(), first_init, |path| {
+        match files.readback(path).map_err(|e| store_error(&e))? {
+            Read::Present { .. } => Ok(true),
+            Read::Absent { .. } => Ok(false),
+            Read::Unreadable { source, reason, .. } => {
+                Err(se_core::scope::unreadable(&source, &reason))
+            }
+            Read::Unknown { what } => Err(se_core::scope::unreadable("recorded state", &what)),
+        }
+    })
+}
+
+/// A loose root still needs positive evidence that no earlier store existed.
+pub(in crate::route) fn require_no_prior_store_metadata(root: &Path) -> Result<()> {
+    let unreadable = |reason: &str| se_core::scope::unreadable("prior-store evidence", reason);
+    let pin = |path: &Path| {
+        se_proc::PermissionRepairPin::open(path).map_err(|error| unreadable(&error.to_string()))
+    };
+    require_no_prior_store_with(root, false, |path| {
+        // Establish the intermediate directory without following a link,
+        // even when the final backup index is missing.
+        if path.file_name() == Some("backup-index.json".as_ref()) {
+            let parent = root.join("backups");
+            let Some(backups) = pin(&parent)? else {
+                return Ok(false);
+            };
+            if backups.snapshot().kind != se_proc::PermissionKind::Directory {
+                return Err(unreadable("backups is not a directory"));
+            }
+            se_proc::verify_repair_read(&backups)
+                .map_err(|error| unreadable(&error.to_string()))?;
+        }
+        Ok(pin(path)?.is_some())
+    })
+}
+
+fn require_no_prior_store_with(
+    root: &Path,
+    first_init: bool,
+    mut present: impl FnMut(&Path) -> Result<bool>,
+) -> Result<()> {
     // Installation creates machine.json before the first database. Like a
     // user-provided config or runtime.lock, it cannot prove a prior store.
-    // Credentials, database sidecars and published runtime/backup records do.
     for name in [
         "credential",
         "state.db-wal",
         "state.db-shm",
+        "state.db-journal",
         "runtime-info.json",
         "endpoint.json",
         "backups/backup-index.json",
@@ -168,28 +208,17 @@ pub(in crate::route) fn require_no_prior_store(files: &Files, first_init: bool) 
         if name == "credential" && first_init {
             continue;
         }
-        match files
-            .readback(&root.join(name))
-            .map_err(|e| store_error(&e))?
-        {
-            Read::Present { .. } => {
-                return Err(conflict(
-                    "recorded state database",
-                    format!(
-                        "Recorded state is missing: {} is absent while {} survives; initialization may have been interrupted or the database removed",
-                        root.join("state.db").display(),
-                        root.join(name).display()
-                    ),
-                    &remedy(root, false)?,
-                ));
-            }
-            Read::Absent { .. } => (),
-            Read::Unreadable { source, reason, .. } => {
-                return Err(se_core::scope::unreadable(&source, &reason));
-            }
-            Read::Unknown { what } => {
-                return Err(se_core::scope::unreadable("recorded state", &what));
-            }
+        let path = root.join(name);
+        if present(&path)? {
+            return Err(conflict(
+                "recorded state database",
+                format!(
+                    "Recorded state is missing: {} is absent while {} survives; initialization may have been interrupted or the database removed",
+                    root.join("state.db").display(),
+                    path.display()
+                ),
+                &remedy(root, false)?,
+            ));
         }
     }
     Ok(())

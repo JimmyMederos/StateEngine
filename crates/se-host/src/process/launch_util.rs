@@ -1,4 +1,5 @@
 use super::*;
+use crate::client::lease::Deadline;
 use se_core::ops::agent_launch::LaunchPlan;
 use se_types::{Result, Secret};
 
@@ -20,6 +21,52 @@ pub(super) fn resolve_provider_launch(
         harness,
         |path| se_provider_image::package_launch(path, provider),
     )
+}
+
+impl LaunchCoordinator {
+    pub(super) async fn probe_launch_command(
+        &self,
+        harness: &dyn crate::Harness,
+        provider: se_types::Provider,
+        harness_name: Option<String>,
+        deadline: &Deadline,
+    ) -> Result<ProviderExecutable> {
+        let (configuration, configuration_file) = (
+            self.options.configuration.clone(),
+            self.configuration_file.clone(),
+        );
+        let (command, qualification) = self
+            .on_pool(deadline, move || {
+                let command = resolve_provider_launch(
+                    &configuration,
+                    provider,
+                    configuration_file.as_deref(),
+                    harness_name.as_deref(),
+                )?;
+                // Reuse this existing filesystem job instead of adding queue
+                // round trips to the warm qualification path.
+                let qualification = if provider == se_types::Provider::Codex {
+                    se_proc::native_ipc::ExecutableStamp::observe(&command.executable)
+                        .map_err(|e| error("Codex qualification image", e))?
+                } else {
+                    None
+                };
+                Ok((command, qualification))
+            })
+            .await?;
+        let request = crate::ProbeRequest {
+            kind: harness.kind(),
+            command: command.executable.clone(),
+        };
+        harness
+            .probe_direct(
+                request,
+                qualification,
+                call(self.store.generation, deadline)?,
+            )
+            .await?;
+        Ok(command)
+    }
 }
 
 pub fn resolve_provider(

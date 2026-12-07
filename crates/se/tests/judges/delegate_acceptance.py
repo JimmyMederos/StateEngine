@@ -212,16 +212,20 @@ def run_agent(f):
     error = refused(delegate(f, "a0", "complete", recipient=True), "configuration-invalid")
     assert error["detail"]["subject"] == "delegation.allow", error
     assert not temporary_names(f, "--include-temp"), "a refused delegation left an agent behind"
+    denied = refused(f.call("--project", f.project, "--key", str(uuid.uuid4()),
+                            "agent", "add", "Saved Child", "--provider", "claude", recipient=True),
+                     "configuration-invalid")
+    assert denied["detail"]["subject"] == "delegation.allow", denied
+
+    append_config(f, '[[delegation.allow]]\nprovider = "claude"\nprofile = "default"\n')
+    relaunch_parent(f)
     saved = f.ok("--project", f.project, "--key", str(uuid.uuid4()), "agent", "add", "Saved Child",
                  "--provider", "claude", recipient=True)
     launched = f.ok("--project", f.project, "--key", str(uuid.uuid4()), "launch", saved["agent"]["id"],
                     "--task", "Saved child task", "--detach", recipient=True)
     assert launched["state"] == "running", launched
-    print("ok 8 - without [delegation].allow an agent's delegation is refused by name, "
-          "while its saved child still creates and launches", flush=True)
-
-    append_config(f, '[[delegation.allow]]\nprovider = "claude"\nprofile = "default"\n')
-    relaunch_parent(f)
+    print("ok 8 - delegation and direct creation require the allowlist, and an approved child launches",
+          flush=True)
     nested = delegated(f, "a9", "nest", recipient=True)
     attempt = wait_json(f.repo / "child-a9-nested.json", seconds=60)
     reply = json.dumps(attempt["reply"])

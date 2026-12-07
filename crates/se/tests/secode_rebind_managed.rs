@@ -4,8 +4,23 @@
 mod directory;
 
 #[test]
-fn managed_service_restart_reoffers_uncertain_mail_after_possession_proof()
--> Result<(), Box<dyn std::error::Error>> {
+fn managed_service_restart_reoffers_uncertain_mail_after_possession_proof() -> Check {
+    managed_rebind(&[])
+}
+
+#[test]
+fn versioned_wrapper_launches_the_pinned_native_image_and_rebinds() -> Check {
+    managed_rebind(&["--versioned"])
+}
+
+#[test]
+fn forced_successor_keeps_preflight_images_when_the_active_version_changes() -> Check {
+    managed_rebind(&["--versioned", "--force-pair"])
+}
+
+type Check = Result<(), Box<dyn std::error::Error>>;
+
+fn managed_rebind(options: &[&str]) -> Check {
     let root = directory::private_case_directory()?;
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_se"));
     let image = if source.metadata()?.len() > 512 * 1024 * 1024 {
@@ -34,6 +49,7 @@ fn managed_service_restart_reoffers_uncertain_mail_after_possession_proof()
         .arg(env!("CARGO_BIN_EXE_secode-rebind-fixture"))
         .arg("--root")
         .arg(root.as_ref())
+        .args(options)
         .output()?;
     if !output.status.success() {
         return Err(format!(

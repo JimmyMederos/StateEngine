@@ -163,7 +163,7 @@ impl crate::import::ImportSnapshot for SqliteSnapshot {
             .optional()
             .map_err(sql)?;
         project
-            .map(|id| typed_wire(&self.db, "project", &id, &[0]))
+            .map(|id| crate::identity::project_from_key(&self.db, &id))
             .transpose()
     }
 }

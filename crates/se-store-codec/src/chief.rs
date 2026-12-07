@@ -51,27 +51,31 @@ pub fn metadata<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value)> {
 
 /// Decode one coordination kind from its stored facts, or `None` for any
 /// other kind.
-pub fn decode<T>(kind: &str, v: &Value) -> StoreResult<Option<EventBody<T>>> {
+pub fn decode<T>(
+    kind: &str,
+    v: &Value,
+    project: impl Fn(String) -> StoreResult<se_types::ProjectId>,
+) -> StoreResult<Option<EventBody<T>>> {
     Ok(Some(match kind {
         "coordination.home_created" => CoordinationHomeCreated {
-            home: field(v, "home")?,
+            home: project(field(v, "home")?)?,
             name: field(v, "name")?,
             owner: field(v, "owner")?,
             expected: field(v, "expected")?,
         },
         "chief.designated" => ChiefDesignated {
-            home: field(v, "home")?,
+            home: project(field(v, "home")?)?,
             chief: field(v, "chief")?,
             expected: field(v, "expected")?,
         },
         "project.attached" => ProjectAttached {
-            project: field(v, "project")?,
-            home: field(v, "home")?,
+            project: project(field(v, "project")?)?,
+            home: project(field(v, "home")?)?,
             expected: field(v, "expected")?,
         },
         "project.attachment_revoked" => ProjectAttachmentRevoked {
-            project: field(v, "project")?,
-            home: field(v, "home")?,
+            project: project(field(v, "project")?)?,
+            home: project(field(v, "home")?)?,
             expected: field(v, "expected")?,
         },
         "chief.directive_routed" => ChiefDirectiveRouted {

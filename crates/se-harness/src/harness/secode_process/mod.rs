@@ -19,7 +19,7 @@ pub use contract::{CanonicalMessage, CaptureRow};
 pub use contract::{CapabilityRepair, RepairPlan, registration_fields};
 pub use control::Control;
 pub use control::service_registration;
-pub use managed::{Binding, Managed, SecodeHarness};
+pub use managed::{Binding, ImagePair, Managed, SecodeHarness};
 pub use managed::{LiveBinding, QualifiedControl};
 pub use managed::{input as initial_input, session as vendor_session};
 

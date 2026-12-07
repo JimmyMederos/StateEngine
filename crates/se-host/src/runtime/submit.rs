@@ -4,7 +4,10 @@ use super::{CommittedWrite, ExecutionContext, failure::WriteIdentity};
 use crate::client::lease::Deadline;
 use se_store::{AtomicBatch, CommitReceipt, WriterClient};
 use se_types::Result;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(crate) enum RetainedCommit {
     /// The writer durably committed the batch. `observer_warning` preserves any
@@ -74,6 +77,7 @@ pub(super) async fn enqueue_and_await_retained(
                     revocations,
                     recipients,
                     custody,
+                    ephemeral_ttl: None,
                     witness: Some(witness_tx),
                 }
                 .spawn(&runtime)),
@@ -248,6 +252,10 @@ async fn measured_with(
     let recipients = super::mail::recipients(&batch);
     let revocations = super::mail::revocations(&batch);
     let custody = context.custody.get().cloned();
+    let ephemeral_ttl = batch
+        .delegated
+        .filter(|policy| policy.launch_profile.is_none())
+        .map(|policy| Duration::from_secs(policy.ttl_seconds.into()));
     let mail_waits = Arc::clone(&context.mail_waits);
     let writer = context.writer.clone();
     let submit_deadline = deadline.clone();
@@ -277,6 +285,7 @@ async fn measured_with(
                         revocations,
                         recipients,
                         custody,
+                        ephemeral_ttl,
                         witness: None,
                     }
                     .spawn(&runtime))
@@ -337,6 +346,7 @@ pub(super) struct CommitObserver {
     pub(super) revocations: super::mail::Revocations,
     pub(super) recipients: Vec<super::mail::MailRecipient>,
     pub(super) custody: Option<Arc<dyn super::CustodyExecutor>>,
+    pub(super) ephemeral_ttl: Option<Duration>,
     pub(super) witness: Option<tokio::sync::oneshot::Sender<WriterWitness>>,
 }
 
@@ -357,10 +367,15 @@ impl CommitObserver {
                 };
                 let _ = tx.send(witness);
             }
-            if receipt
+            let uncertain = receipt
                 .as_ref()
-                .is_err_and(|e| e.code == se_store::StoreErrorCode::CommitOutcomeUnknown)
+                .is_err_and(|e| e.code == se_store::StoreErrorCode::CommitOutcomeUnknown);
+            if (receipt.is_ok() || uncertain)
+                && let (Some(custody), Some(ttl)) = (&self.custody, self.ephemeral_ttl)
             {
+                custody.schedule_ephemeral_expiry(ttl);
+            }
+            if uncertain {
                 self.record_write.uncertain();
             } else {
                 drop(self.record_write);

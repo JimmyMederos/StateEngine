@@ -1,10 +1,10 @@
 //! Ordered launch barriers and real provider readiness. The supervisor retains
 //! every intermediate native reference and file digest through failures.
-use super::launch_util::{call, chief_folder, policy, resolve_provider_launch, token, wait};
+use super::launch_util::{call, chief_folder, policy, token, wait};
 use super::*;
 use crate::{
-    ConfigPlan, HarnessRequest, ProbeRequest, ProviderInvocation, ProviderTransport,
-    SessionIdentity, client::lease::Deadline,
+    ConfigPlan, HarnessRequest, ProviderInvocation, ProviderTransport, SessionIdentity,
+    client::lease::Deadline,
 };
 use se_core::ops::{LaunchResult, agent_launch::LaunchPlan, process_commit};
 use se_core::scope::unreadable;
@@ -20,6 +20,7 @@ pub(super) use super::owned::Work;
 /// What a launch would refuse before any native effect, checked by a forced
 /// relaunch before it stops the live agent.
 pub(super) struct Qualified {
+    secode: Option<crate::harness::secode_process::ImagePair>,
     pub command: super::launch_util::ProviderExecutable,
     pub window: Option<super::window::SelectedWindow>,
     pub mode: se_proc::LaunchMode,
@@ -34,6 +35,7 @@ struct LaunchHashes {
     http: [u8; 32],
 }
 struct PreparedScope {
+    secode: Option<crate::harness::secode_process::ImagePair>,
     owner: Arc<OwnedProcess>,
     prepared: PreparedLaunch,
     argv_sha256: [u8; 32],
@@ -78,9 +80,14 @@ impl LaunchCoordinator {
         } else {
             None
         };
-        let mut invocation = harness
-            .invocation(request, call(self.store.generation, deadline)?)
-            .await?;
+        let mut invocation = match &qualified.secode {
+            Some(images) => self.secode.launch_invocation(request, images)?,
+            None => {
+                harness
+                    .invocation(request, call(self.store.generation, deadline)?)
+                    .await?
+            }
+        };
         super::launch_util::route_temporary_files(&mut invocation.environment, &qualified.policy);
         // A Codex agent's own process is a forwarder; the Codex executable, its
         // package environment and any alias supervisor belong to the login's
@@ -222,11 +229,11 @@ impl LaunchCoordinator {
     ) -> Result<PreparedScope> {
         // Retain native custody before fallible file/service preparation. The
         // original owner must be able to prove no exec and finish its cleanup.
-        let executable_custody = if plan.details().provider == se_types::Provider::SeCode {
-            let images = self.secode.images(&qualified.command.executable)?;
+        let executable_custody = if let Some(images) = qualified.secode.clone() {
             Some(
                 self.on_pool(deadline, move || {
                     images
+                        .pins()
                         .lock()
                         .map_err(|_| error("SE Code client image", "poisoned custody"))?
                         .cli_invocation()
@@ -283,6 +290,7 @@ impl LaunchCoordinator {
         )
         .await?;
         Ok(PreparedScope {
+            secode: qualified.secode,
             owner,
             prepared: prepared.prepared,
             argv_sha256: prepared.argv_sha256,
@@ -343,12 +351,11 @@ impl LaunchCoordinator {
         harness
             .prepare(&request, call(self.store.generation, deadline)?)
             .await?;
-        if plan.profile.provider == se_store::Provider::SeCode {
-            let images = self.secode.images(&request.executable.to_local()?)?;
+        if let Some(images) = scope.secode {
             let prepared = self
-                .prepare_secode(work, &request, images, deadline)
+                .prepare_secode(work, &request, &images, deadline)
                 .await?;
-            self.secode.register(&plan.session, prepared)?;
+            self.secode.register(&plan.session, prepared, &images)?;
             self.secode_input_intent(&request.identity, deadline)
                 .await?;
         }
@@ -422,7 +429,7 @@ impl LaunchCoordinator {
         }
         // A plain native-provider symlink qualifies through its image
         // too. Multicall dispatch still needs its invoked path.
-        let probe = ProbeRequest {
+        let probe = crate::ProbeRequest {
             kind: harness.kind(),
             command: image,
         };
@@ -447,6 +454,7 @@ impl LaunchCoordinator {
         &self,
         work: &mut Work,
         launch_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
+        images: Option<crate::harness::secode_process::ImagePair>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
         work.startup_timing = (work.meta.provider == se_store::Provider::Codex)
@@ -480,11 +488,14 @@ impl LaunchCoordinator {
         }
         self.check_resume_source(&plan, &work.admission, deadline)
             .await?;
-        let mut qualified = self.qualify(&plan, deadline).await?;
+        let mut qualified = self.qualify(&plan, images, deadline).await?;
         #[cfg(unix)]
-        let alias_parent = self
-            .alias_parent(harness, &qualified.command.executable, deadline)
-            .await?;
+        // Managed SE Code invokes the qualified native image retained by its
+        // capability probe, including when the configured name is a shim.
+        let alias_parent = plan.details().provider != se_types::Provider::SeCode
+            && self
+                .alias_parent(harness, &qualified.command.executable, deadline)
+                .await?;
         let (pin, bearer) = (token(&format!("sec1.{}.", plan.session))?, token("sels-")?);
         let hashes = LaunchHashes {
             session: Sha256::digest(pin.expose()).into(),
@@ -733,6 +744,7 @@ impl LaunchCoordinator {
     pub(super) async fn qualify(
         &self,
         plan: &LaunchPlan,
+        secode: Option<crate::harness::secode_process::ImagePair>,
         deadline: &Deadline,
     ) -> Result<Qualified> {
         let (selected, home) = (plan.clone(), self.options.home.clone());
@@ -754,41 +766,20 @@ impl LaunchCoordinator {
         };
         let harness = self.harness_for(plan.profile.provider)?;
         let provider = plan.details().provider;
-        let (configuration, configuration_file, harness_name) = (
-            self.options.configuration.clone(),
-            self.configuration_file.clone(),
-            plan.profile.harness.clone(),
-        );
-        let (command, qualification) = self
-            .on_pool(deadline, move || {
-                let command = resolve_provider_launch(
-                    &configuration,
-                    provider,
-                    configuration_file.as_deref(),
-                    harness_name.as_deref(),
-                )?;
-                // Reuse this existing filesystem job instead of adding queue
-                // round trips to the warm qualification path.
-                let qualification = if provider == se_types::Provider::Codex {
-                    se_proc::native_ipc::ExecutableStamp::observe(&command.executable)
-                        .map_err(|e| error("Codex qualification image", e))?
-                } else {
-                    None
-                };
-                Ok((command, qualification))
-            })
-            .await?;
-        harness
-            .probe_direct(
-                ProbeRequest {
-                    kind: harness.kind(),
-                    command: command.executable.clone(),
-                },
-                qualification,
-                call(self.store.generation, deadline)?,
-            )
-            .await?;
+        let command = if provider == se_types::Provider::SeCode {
+            let images = secode.as_ref().ok_or_else(|| {
+                error(
+                    "SE Code launch",
+                    "the preflight-qualified image pair is missing",
+                )
+            })?;
+            super::launch_util::ProviderExecutable::direct(images.executable().to_local()?)
+        } else {
+            self.probe_launch_command(harness, provider, plan.profile.harness.clone(), deadline)
+                .await?
+        };
         Ok(Qualified {
+            secode,
             command,
             window,
             mode,

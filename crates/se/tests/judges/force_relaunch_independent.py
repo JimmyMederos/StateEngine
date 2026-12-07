@@ -79,7 +79,8 @@ def interrupted(binary, root):
 
 def managed(binary, root):
     # No detached/escaped work in this fixture: all jobs must close with the scope.
-    f = Fixture(binary, root, provider_helper=Path(__file__).with_name('force_relaunch_provider.py'), log_directory='calls')
+    f = Fixture(binary, root, provider_helper=Path(__file__).with_name('force_relaunch_provider.py'),
+                log_directory='calls', allow_agent_launch=True)
     # The fixture provider dies only in the force phase, so the takeover
     # and close stops would otherwise wait out the full 5 s default
     # graceful window; the witnessed job inventory and exits are unaffected.

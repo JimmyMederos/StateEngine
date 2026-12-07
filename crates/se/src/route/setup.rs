@@ -11,7 +11,7 @@ use std::{path::Path, time::Duration};
 mod recovery;
 #[path = "setup/space.rs"]
 mod space;
-pub(super) use recovery::quarantine;
+pub(super) use recovery::{quarantine, require_no_prior_store_metadata};
 
 /// CLI presentation adds literal home-bound commands without changing the cause.
 pub fn with_recovery_remedy(mut error: se_types::SeError, home: &Path) -> se_types::SeError {

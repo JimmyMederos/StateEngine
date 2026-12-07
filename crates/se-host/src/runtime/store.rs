@@ -316,6 +316,7 @@ impl Store {
                         revocations,
                         recipients,
                         custody: None,
+                        ephemeral_ttl: None,
                         witness: None,
                     }
                     .spawn(&runtime)),

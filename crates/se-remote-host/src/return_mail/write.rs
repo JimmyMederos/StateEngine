@@ -38,6 +38,7 @@ pub(super) async fn commit(
         expected_incarnation: info.incarnation,
         events,
         import_checkpoint: None,
+        delegated: None,
         request: Some(RequestIdentity {
             key: key.clone(),
             intent: IntentDigest {

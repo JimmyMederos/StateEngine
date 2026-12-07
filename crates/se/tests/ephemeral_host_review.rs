@@ -129,6 +129,7 @@ fn inject_temporary_agent() -> Check {
             request: Some(request(&format!("review-temporary-{name}-{ms}"))?),
             events,
             import_checkpoint: None,
+            delegated: None,
         },
         &*lease,
     )?;

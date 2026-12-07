@@ -114,15 +114,7 @@ pub fn plan<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<OpStep<super::AnyOutput, Then>> {
     let project = scope::project(cx.admission)?;
-    let (Actor::Agent(agent), Some(session)) = (&cx.admission.actor, &cx.admission.session) else {
-        return Err(SeError::new(Detail::SessionRequired(
-            details::SessionRequired {
-                op: "hook.claude".into(),
-            },
-        )));
-    };
-    let session = session.clone();
-    let agent = agent.clone();
+    let (agent, session) = capture_caller(cx.admission)?;
     super::inputs::bounded(
         "vendor turn",
         &input.vendor_turn,
@@ -212,10 +204,22 @@ pub fn plan<R: Snapshot>(
             request: None,
             events,
             import_checkpoint: None,
+            delegated: None,
         },
         then: Then::Capture(then),
     })
 }
+fn capture_caller(admission: &se_store::Admission) -> Result<(AgentId, SessionId)> {
+    let (Actor::Agent(agent), Some(session)) = (&admission.actor, &admission.session) else {
+        return Err(SeError::new(Detail::SessionRequired(
+            details::SessionRequired {
+                op: "hook.claude".into(),
+            },
+        )));
+    };
+    Ok((agent.clone(), session.clone()))
+}
+
 fn validate_system_notice<R: Snapshot>(
     input: &mut CaptureRequest,
     session: &SessionId,

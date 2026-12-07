@@ -233,7 +233,8 @@ pub fn transcript_path(
     config_home: &Path,
     cwd: &Path,
     conversation: &ProviderSessionId,
-) -> PathBuf {
+) -> Result<PathBuf> {
+    se_types::validate_id_filename(conversation.as_str(), "Claude conversation ID")?;
     let cwd = cwd.to_string_lossy();
     let mut slug: String = cwd
         .encode_utf16()
@@ -261,10 +262,10 @@ pub fn transcript_path(
         slug.push('-');
         slug.extend(suffix.into_iter().rev());
     }
-    config_home
+    Ok(config_home
         .join("projects")
         .join(slug)
-        .join(format!("{}.jsonl", conversation.as_str()))
+        .join(format!("{}.jsonl", conversation.as_str())))
 }
 /// The transcript file the launch watches. A resumed conversation keeps its
 /// file under the slug of the root where it was written, so every registered
@@ -284,7 +285,7 @@ pub fn transcript_location(
             .to_local()
             .map_err(|e| se_core::scope::unreadable("launch working directory", &e.to_string()))?,
         conversation,
-    );
+    )?;
     if !matches!(&request.resume, Read::Present { .. }) {
         return Ok(primary);
     }
@@ -295,7 +296,7 @@ pub fn transcript_location(
                 .to_local()
                 .map_err(|e| se_core::scope::unreadable("moved project root", &e.to_string()))?,
             conversation,
-        );
+        )?;
         if std::fs::metadata(&path).is_ok() {
             return Ok(path);
         }
@@ -387,7 +388,10 @@ const CLAUDE_ENVIRONMENT: &[&str] = &[
 /// by the reservation before any provider runs. Resume uses the saved one.
 pub fn conversation(request: &HarnessRequest) -> Result<ProviderSessionId> {
     match &request.resume {
-        Read::Present { value } => Ok(value.clone()),
+        Read::Present { value } => {
+            se_types::validate_id_filename(value.as_str(), "Claude conversation ID")?;
+            Ok(value.clone())
+        }
         Read::Absent { .. } => ProviderSessionId::new(session_uuid(request)?),
         Read::Unreadable { reason, .. } => Err(se_core::scope::unreadable(
             "saved Claude conversation",
@@ -568,7 +572,7 @@ mod transcript_location_tests {
         let conversation = ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?;
         // The provider wrote the conversation while the project lived at the
         // oldest root; the newer root holds nothing for it.
-        let held = transcript_path(&config_home, &oldest_root, &conversation);
+        let held = transcript_path(&config_home, &oldest_root, &conversation)?;
         std::fs::create_dir_all(held.parent().ok_or("held transcript has no parent")?)?;
         std::fs::write(&held, "{}\n")?;
         let newer = NativePath::from_local(newer_root.clone())?;
@@ -588,15 +592,26 @@ mod transcript_location_tests {
             &request(&cwd, true, vec![newer])?,
             &conversation,
         )?;
-        assert_eq!(fallback, transcript_path(&config_home, &cwd, &conversation));
+        assert_eq!(
+            fallback,
+            transcript_path(&config_home, &cwd, &conversation)?
+        );
         // A brand-new conversation never probes moved roots.
         let fresh = transcript_location(
             &config_home,
             &request(&cwd, false, vec![oldest])?,
             &conversation,
         )?;
-        assert_eq!(fresh, transcript_path(&config_home, &cwd, &conversation));
+        assert_eq!(fresh, transcript_path(&config_home, &cwd, &conversation)?);
         let _ = std::fs::remove_dir_all(&base);
         _root_owner.finish(Ok(()))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_path_refuses_a_nonportable_conversation_leaf() -> Result<()> {
+    let session = ProviderSessionId::new("archive:conversation")?;
+    assert!(transcript_path(Path::new("unused-home"), Path::new("unused-root"), &session).is_err());
+    Ok(())
 }

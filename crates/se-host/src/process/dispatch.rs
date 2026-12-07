@@ -25,6 +25,10 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         })
     }
 
+    fn schedule_ephemeral_expiry(&self, ttl: std::time::Duration) {
+        self.arm_ephemeral_ttl(ttl);
+    }
+
     fn prepares_status(&self) -> bool {
         true
     }

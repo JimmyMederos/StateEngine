@@ -354,6 +354,7 @@ fn batch(
             })
             .collect(),
         import_checkpoint: None,
+        delegated: None,
     })
 }
 fn commit(host: &mut SqliteHost, batch: AtomicBatch) -> StoreResult<CommitReceipt> {

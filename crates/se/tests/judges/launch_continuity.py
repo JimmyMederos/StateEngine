@@ -32,7 +32,8 @@ def run(options):
     result = {'case': options.case, 'checks': [], 'failures': []}
     try:
         fixture = Fixture(options.se, options.output / 'fixture',
-                          provider_helper=Path(__file__).with_name('launch_continuity_provider.py'))
+                          provider_helper=Path(__file__).with_name('launch_continuity_provider.py'),
+                          allow_agent_launch=True)
         wrapper = fixture.root / 'provider.rs'
         wrapper.write_text(wrapper.read_text().replace('2.1.287', '2.1.318'))
         subprocess.run(['rustc', '--edition=2024', str(wrapper), '-o', str(fixture.root / 'provider')],

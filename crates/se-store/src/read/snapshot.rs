@@ -389,6 +389,7 @@ impl Snapshot for SqliteSnapshot {
             request: Some(request.clone()),
             events: vec![],
             import_checkpoint: None,
+            delegated: None,
         };
         Ok(
             match crate::transaction::idempotency::lookup(&self.db, &probe, &self.info)? {

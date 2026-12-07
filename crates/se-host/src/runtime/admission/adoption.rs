@@ -10,6 +10,7 @@ impl AdmissionContext {
         input: crate::adoption::Input,
     ) -> Result<crate::adoption::NativeCall> {
         self.native_owner(peer, connection, authority, grant)?;
+        se_types::validate_id_filename(input.conversation.as_str(), "provider conversation")?;
         if (input.action == crate::adoption::Action::Context) != input.context.is_some() {
             return Err(crate::adoption::invalid(
                 "a lookup target on context calls and on no other action",
@@ -65,7 +66,7 @@ impl AdmissionContext {
                 &registration.config_home.to_local()?,
                 &root,
                 &input.conversation,
-            )
+            )?
         };
         if input.transcript.to_local()? != expected {
             return Err(crate::adoption::invalid(

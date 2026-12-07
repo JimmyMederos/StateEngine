@@ -8,13 +8,13 @@ use se_core::{
 };
 use se_proc::{PermissionKind, PermissionRepairPin};
 use se_types::{Result, SeError};
-use std::{io::IsTerminal, path::Path};
+use std::path::Path;
 
 struct Target {
     pin: PermissionRepairPin,
     check: DiagnosisCheck,
 }
-fn native(error: se_proc::StateFileError) -> SeError {
+fn native(error: impl std::fmt::Display) -> SeError {
     scope::unreadable("doctor permission metadata", &error.to_string())
 }
 fn target(path: &Path, id: &str, title: &str, kind: PermissionKind, at: &str) -> Result<Target> {
@@ -200,25 +200,35 @@ pub(super) fn repair<R: se_store::ReadStore>(
     )?;
     let at = se_core::ops::receipt::timestamp(crate::route::execute::now_us()?)?;
     let mut current = target(&cx.home.join(leaf), id, title, PermissionKind::File, &at)?;
-    let (plan, fact, readback, changed) = tighten(&mut current, id, &at, cx.json, diagnostic)?;
+    let effect = tighten(&mut current, id, &at, cx.json, diagnostic)?;
     let after = super::observe(cx, files, reader, &[])?.diagnosis;
     let complete = after
         .checks
         .iter()
         .any(|check| check.id == id && check.state == CheckState::Ok);
-    Ok(RepairOutput {
+    let remaining = after
+        .checks
+        .into_iter()
+        .filter(|check| !matches!(check.state, CheckState::Ok | CheckState::NotApplicable))
+        .collect();
+    Ok(repair_output(id, effect, complete, remaining))
+}
+
+fn repair_output(
+    id: &str,
+    (plan, fact, readback, changed): (RepairPlan, RepairFact, RepairFact, bool),
+    complete: bool,
+    remaining_checks: Vec<DiagnosisCheck>,
+) -> RepairOutput {
+    RepairOutput {
         check_id: id.into(),
         plan,
         complete,
         applied: if changed { vec![fact.clone()] } else { vec![] },
         skipped: if changed { vec![] } else { vec![fact] },
         readbacks: vec![readback],
-        remaining_checks: after
-            .checks
-            .into_iter()
-            .filter(|check| !matches!(check.state, CheckState::Ok | CheckState::NotApplicable))
-            .collect(),
-    })
+        remaining_checks,
+    }
 }
 fn tighten(
     current: &mut Target,
@@ -309,34 +319,6 @@ fn unmeasured(at: &str, reason: &str) -> DiagnosisCheck {
         at,
     )
 }
-fn installation(cx: &Bootstrap, owner: &str) -> Result<()> {
-    let path = cx.home.join("standalone-install.json");
-    let mut pin = se_proc::OwnedFile::open(&path).map_err(native)?
-        .ok_or_else(|| refused("home.permissions", "the owned installation record is absent; recovery only applies to an installed state home"))?;
-    let bytes = pin.read(1024 * 1024).map_err(native)?;
-    let record: crate::runtime::InstallRecord =
-        serde_json::from_slice(&bytes).map_err(|error| {
-            refused("home.permissions", "the installation record is unreadable").with_cause(error)
-        })?;
-    if record.schema != "stateengine-install/v1" || record.owner != owner {
-        return Err(refused(
-            "home.permissions",
-            "installation record schema or owner does not match the pinned state root",
-        ));
-    }
-    let installed = crate::runtime::Installation {
-        record_path: path,
-        record,
-    };
-    if installed.plan()?.state_home() != cx.home {
-        return Err(refused(
-            "installation.record",
-            "the installation record does not match the selected state root; no further repair was attempted",
-        ));
-    }
-    // No file listed by the record becomes a permission repair target.
-    Ok(())
-}
 /// Some returns a complete bounded diagnosis or exactly one named tightening.
 /// None continues ordinary owner-human admission, including the full inventory.
 pub(in crate::route) fn recover(
@@ -391,12 +373,10 @@ pub(in crate::route) fn recover(
     {
         return Ok(None);
     }
-    let mut checks = vec![root.check.clone()];
-    if let Some(db) = &database {
-        checks.push(db.check.clone());
-    }
-    checks.push(unmeasured(&at,"Store bytes and custody inventory have not been opened; permission metadata supplies no admission authority"));
     let Some(id) = selected else {
+        let mut checks = vec![root.check.clone()];
+        checks.extend(database.iter().map(|db| db.check.clone()));
+        checks.push(unmeasured(&at,"Store bytes and custody inventory have not been opened; permission metadata supplies no admission authority"));
         return Ok(Some(
             Diagnosis::new(
                 at,
@@ -409,7 +389,7 @@ pub(in crate::route) fn recover(
             .into(),
         ));
     };
-    authorize(cx, id, &root)?;
+    let authority = authorize(cx, id, &root, database.as_ref(), &at)?;
     let current = if id == "home.permissions" {
         &mut root
     } else {
@@ -420,80 +400,120 @@ pub(in crate::route) fn recover(
             )
         })?
     };
-    let (plan, fact, readback, changed) = tighten(current, id, &at, cx.json, diagnostic)?;
-    if id == "home.permissions" {
-        // The regular file reader is usable only after root protection has
-        // been independently witnessed. A failed record check leaves the
-        // tightening in place but grants no database or store authority.
-        installation(cx, &root.pin.snapshot().owner).map_err(|error| {
-            refused(
-                "installation.record",
-                &format!("the state root now has owner-only protection, but its installation record could not be verified; no database or store access was attempted: {error}"),
-            )
-        })?;
-    }
+    let effect = tighten(current, id, &at, cx.json, diagnostic)?;
+    drop(authority);
     let remaining = resume_custody(cx, &at);
     Ok(Some(
-        RepairOutput {
-            check_id: id.into(),
-            plan,
-            complete: remaining.is_empty(),
-            applied: if changed { vec![fact.clone()] } else { vec![] },
-            skipped: if changed { vec![] } else { vec![fact] },
-            readbacks: vec![readback],
-            remaining_checks: remaining,
-        }
-        .into(),
+        repair_output(id, effect, remaining.is_empty(), remaining).into(),
     ))
 }
+struct PinnedStore {
+    _database: PermissionRepairPin,
+    _runtime: PermissionRepairPin,
+    _runtime_lock: std::fs::File,
+}
+
+fn require_no_store(home: &Path, id: &str) -> Result<()> {
+    match PermissionRepairPin::open(&home.join("state.db")).map_err(native)? {
+        Some(_) => Err(refused(
+            id,
+            "state.db appeared during permission repair admission",
+        )),
+        None => crate::route::setup::require_no_prior_store_metadata(home),
+    }
+}
+
 /// Admits one named tightening only for an interactive owner at the selected
 /// installation; it never grants store or custody authority.
-fn authorize(cx: &Bootstrap, id: &str, root: &Target) -> Result<()> {
+fn authorize(
+    cx: &Bootstrap,
+    id: &str,
+    root: &Target,
+    observed_database: Option<&Target>,
+    at: &str,
+) -> Result<Option<PinnedStore>> {
     if !matches!(id, "home.permissions" | "store.permissions") {
         return Err(refused(
             id,
             "restore the named permission invariant first; other repairs require normal store and custody admission",
         ));
     }
-    // This exception grants only permission tightening, never owner admission.
-    // Preserve explicit human presence without treating a terminal as an empty
-    // custody inventory or as authority for any subsequent operation.
-    if cx.session.is_some() || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    if cx.session.is_some() {
         return Err(refused(
             id,
-            "this explicit recovery needs an interactive terminal and no managed session; no store authority is inferred",
+            "permission repair requires native owner presence",
         ));
     }
-    if id == "home.permissions" {
-        // Use the installer's selection policy, without inspecting anything
-        // inside a loose root. A caller-supplied arbitrary --home is not a
-        // platform installation and cannot acquire this recovery exception.
-        if cx.home != crate::bootstrap::state_home(None)? {
-            return Err(refused(
-                id,
-                "root recovery requires the selected per-user installation home; restore the matching HOME/XDG/SE_HOME selection and retry",
-            ));
-        }
-    } else {
-        installation(cx, &root.pin.snapshot().owner)?;
+    let owner = &root.pin.snapshot().owner;
+    crate::runtime::Installation::verify_repair_marker(&cx.home, owner)?;
+    if root.check.state == CheckState::Ok
+        && observed_database.is_some_and(|database| database.check.state == CheckState::Ok)
+    {
+        let caller = protected_custody(cx, at)?
+            .and_then(|caller| caller.owner)
+            .ok_or_else(|| refused(id, "protected owner admission is unavailable"))?;
+        caller.authorize("doctor.repair", owner, false, true)?;
+        return Ok(None);
     }
-    Ok(())
+    se_proc::verify_repair_read(&root.pin).map_err(native)?;
+
+    let database = match observed_database {
+        Some(target) => Some(target.pin.reopen_unchanged().map_err(native)?),
+        None => PermissionRepairPin::open(&cx.home.join("state.db")).map_err(native)?,
+    };
+    let Some(database) = database else {
+        crate::route::setup::require_no_prior_store_metadata(&cx.home)?;
+        crate::route::owner::without_store(&cx.home)?.authorize(
+            "doctor.repair",
+            owner,
+            false,
+            true,
+        )?;
+        require_no_store(&cx.home, id)?;
+        return Ok(None);
+    };
+    let runtime = PermissionRepairPin::open(&cx.home.join("runtime.lock"))
+        .map_err(native)?
+        .ok_or_else(|| refused(id, "the initialized home's runtime lock is missing"))?;
+    let (inventory, runtime_lock) = se_store::SqliteFactory::permission_repair_owner_guard(
+        &database,
+        &runtime,
+        crate::route::owner::budget()?,
+    )
+    .map_err(|error| se_core::store_error::store_error(&error))?;
+    if inventory.owners.len() != 1 {
+        return Err(refused(id, "expected one protected owner registration"));
+    }
+    crate::route::owner::from_inventory(&inventory)?.authorize(
+        "doctor.repair",
+        owner,
+        false,
+        true,
+    )?;
+    Ok(Some(PinnedStore {
+        _database: database,
+        _runtime: runtime,
+        _runtime_lock: runtime_lock,
+    }))
 }
-/// Resumes the regular protected reader and completes the custody guard. Any
-/// failure remains an obligation; it never erases the achieved tightening.
+
+fn protected_custody(cx: &Bootstrap, at: &str) -> Result<Option<super::Caller>> {
+    use crate::route::{admit, execute, setup};
+    use se_core::store_error::store_error;
+    let setup::Setup::Present((files, (_reader, mut phase))) =
+        setup::inspect_diagnostic(&cx.home, at.to_owned())?
+    else {
+        return Ok(None);
+    };
+    let result = admit::observe(cx, &mut phase, &files);
+    execute::finish_read(result, phase.close().map_err(|error| store_error(&error))).map(Some)
+}
+
+/// Any custody failure remains an obligation after the achieved tightening.
 fn resume_custody(cx: &Bootstrap, at: &str) -> Vec<DiagnosisCheck> {
-    let mut remaining = Vec::new();
-    match super::super::setup::inspect_phase(&cx.home, at.to_owned()) {
-        Ok(super::super::setup::Setup::Present((files, (reader, mut phase)))) => {
-            let admission = super::super::admit::observe(cx, &mut phase, &files);
-            drop(phase);
-            drop(reader);
-            if let Err(error) = admission {
-                remaining.push(unmeasured(at, &error.to_string()));
-            }
-        }
-        Ok(super::super::setup::Setup::Absent(_)) => remaining.push(super::setup_check(cx, at)),
-        Err(error) => remaining.push(unmeasured(at, &error.to_string())),
+    match protected_custody(cx, at) {
+        Ok(Some(_)) => Vec::new(),
+        Ok(None) => vec![super::setup_check(cx, at)],
+        Err(error) => vec![unmeasured(at, &error.to_string())],
     }
-    remaining
 }

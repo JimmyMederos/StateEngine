@@ -22,7 +22,7 @@ struct State {
     http_bearer: Option<Vec<u8>>,
     restart_key: Option<String>,
     ready: bool,
-    held: bool,
+    held_session: Option<String>,
 }
 type Request = (String, String, BTreeMap<String, String>, Value);
 fn identity() -> Value {
@@ -161,7 +161,8 @@ fn signature(state: &State, domain: &[u8], body: &Value, release: bool) -> Check
     Ok(se_types::hex_lower(&hash))
 }
 fn notice(state: &State, session: &str) -> Value {
-    json!({"service":identity(),"sessionID":session,"targetID":"fixture-target","binding":"11".repeat(32),"holdID":if state.held {Some("fixture-hold")} else {None},"status":if state.held {"held"} else {"ready"}})
+    let held = state.held_session.as_deref() == Some(session);
+    json!({"service":identity(),"sessionID":session,"targetID":"fixture-target","binding":"11".repeat(32),"holdID":if held {Some("fixture-hold")} else {None},"status":if held {"held"} else {"ready"}})
 }
 fn route(
     method: &str,
@@ -351,7 +352,7 @@ fn session_route(method: &str, path: &str, body: &Value, state: &mut State) -> C
         return Ok((200, json!({"data":rows,"cursor":{}})));
     }
     if tail == ["interrupt"] && method == "POST" {
-        state.held = true;
+        state.held_session = Some(session.to_owned());
         return Ok((200, json!({"ok":true})));
     }
     if tail == ["reconcile"] && method == "POST" {
@@ -456,7 +457,7 @@ pub fn serve(profile: PathBuf, is_restart: bool) -> Check {
         http_bearer: None,
         restart_key: None,
         ready: !is_restart,
-        held: false,
+        held_session: None,
     };
     if !is_restart {
         let pid = std::process::id();

@@ -49,14 +49,16 @@ pub fn reserve<R: Snapshot>(
         bodies.push(body);
     }
     let intent = plan.input.intent(&plan.agent.id)?;
-    batch(
+    let mut batch = batch(
         kernel,
         "agent.launch",
         plan.input.idempotency_key.clone(),
         intent,
         bodies,
         cx,
-    )
+    )?;
+    batch.delegated = plan.delegated;
+    Ok(batch)
 }
 fn initial_bodies(
     plan: &LaunchPlan,

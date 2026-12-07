@@ -157,4 +157,6 @@ mod sqlite_path;
 pub use session_pin::{
     SessionPinRemoval, publish_session_pin, read_session_pin, remove_session_pin, session_launch_id,
 };
-pub use sqlite_path::sqlite_path;
+pub use sqlite_path::{sqlite_checkpoint_uri, sqlite_path};
+mod state_file_repair;
+pub use state_file_repair::verify_repair_read;

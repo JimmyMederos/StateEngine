@@ -85,6 +85,208 @@ fn creator_control_checks_grant_and_direct_child_in_one_snapshot() -> Check {
     Ok(())
 }
 
+#[test]
+fn delegated_creation_rechecks_grants_and_capacity_in_the_writer() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(256)?, lease)?;
+    let client = writer.client();
+    let change_grant = |active, expected| -> Check {
+        wait(client.submit(f.batch(
+            f.owner_project(),
+            Some(request(&format!("delegated-grant-{}", serial()))?),
+            vec![grant(&f.a, active, expected)],
+        )?)?)??;
+        Ok(())
+    };
+    change_grant(true, Expected::Absent)?;
+    let first = agent()?;
+    wait(client.submit(delegated_creation(&f, &first, 1)?)?)??;
+    let extra = agent()?;
+    let capped = wait(client.submit(delegated_creation(&f, &extra, 1)?)?)?
+        .err()
+        .ok_or("child limit did not apply in writer")?;
+    assert_eq!(capped.code, StoreErrorCode::CreatorControlRefused);
+    let planned = delegated_creation(&f, &extra, 4)?;
+    change_grant(false, revision(1)?)?;
+    let revoked = wait(client.submit(planned)?)?
+        .err()
+        .ok_or("writer accepted a stale create grant")?;
+    assert_eq!(revoked.code, StoreErrorCode::CreatorControlRefused);
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
+    assert!(matches!(
+        snapshot.principal(Actor::Agent(extra))?,
+        Read::Absent { .. }
+    ));
+    assert!(matches!(
+        present(snapshot.principal(Actor::Agent(first))?)?
+            .current
+            .body,
+        EventBody::PrincipalRegistered {
+            ephemeral: Some(EphemeralSpec {
+                one_shot: false,
+                ttl_seconds: 60
+            }),
+            ..
+        }
+    ));
+    drop(snapshot);
+    drop(reader);
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}
+
+fn delegated_creation(
+    f: &Fixture,
+    child: &AgentId,
+    cap: u32,
+) -> Result<AtomicBatch, Box<dyn std::error::Error>> {
+    let mut identity = request(&format!("delegated-registration-{}", serial()))?;
+    identity.intent.operation = "agent.create";
+    let mut batch = f.batch(
+        f.admission(Scope::Project(f.project.clone()), Actor::Agent(f.a.clone())),
+        Some(identity),
+        vec![
+            temporary_child(f, child),
+            read_only_profile(child, None, Expected::Absent),
+        ],
+    )?;
+    batch.delegated = Some(DelegatedWrite {
+        max_active_children: cap,
+        ttl_seconds: 60,
+        launch_profile: None,
+    });
+    Ok(batch)
+}
+
+#[test]
+fn delegated_reservation_fences_the_profile_revision_and_created_lifetime() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(256)?, lease)?;
+    let client = writer.client();
+    let temporary = agent()?;
+    let legacy = agent()?;
+    let mut bodies = vec![
+        grant(&f.a, true, Expected::Absent),
+        temporary_child(&f, &temporary),
+        helper(&f, &legacy, Some(&f.a)),
+    ];
+    for target in [&temporary, &legacy, &f.a] {
+        bodies.push(read_only_profile(target, None, Expected::Absent));
+    }
+    wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("reservation-policy-fixture-setup")?),
+        bodies,
+    )?)?)??;
+
+    let first_revision = Revision {
+        value: std::num::NonZeroU64::MIN,
+    };
+    let (stale_session, stale) = delegated_reservation(&f, &temporary, first_revision, 60)?;
+    wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("reservation-policy-fixture-edit")?),
+        vec![read_only_profile(
+            &temporary,
+            Some("updated-model".into()),
+            revision(1)?,
+        )],
+    )?)?)??;
+    let conflict = wait(client.submit(stale)?)?
+        .err()
+        .ok_or("profile change was not fenced")?;
+    assert_eq!(conflict.code, StoreErrorCode::RevisionConflict);
+
+    let second_revision = Revision {
+        value: std::num::NonZeroU64::new(2).ok_or("revision zero")?,
+    };
+    let (_, current) = delegated_reservation(&f, &temporary, second_revision, 60)?;
+    wait(client.submit(current)?)??;
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let mut denied = vec![stale_session];
+    for (target, rev) in [(&temporary, second_revision), (&legacy, first_revision)] {
+        let (session, expired) = delegated_reservation(&f, target, rev, 1)?;
+        let error = wait(client.submit(expired)?)?
+            .err()
+            .ok_or("expired target was prepared")?;
+        assert_eq!(error.code, StoreErrorCode::CreatorControlRefused);
+        assert!(error.cause.contains("lifetime has expired"));
+        denied.push(session);
+    }
+    let (owner_session, owner_target) = delegated_reservation(&f, &f.a, first_revision, 1)?;
+    wait(client.submit(owner_target)?)??;
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
+    for session in denied {
+        assert!(matches!(snapshot.session(session)?, Read::Absent { .. }));
+    }
+    assert!(matches!(
+        snapshot.session(owner_session)?,
+        Read::Present { .. }
+    ));
+    drop(snapshot);
+    drop(reader);
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}
+
+fn temporary_child(f: &Fixture, child: &AgentId) -> EventBody<InputText> {
+    let mut registration = helper(f, child, Some(&f.a));
+    if let EventBody::PrincipalRegistered { ephemeral, .. } = &mut registration {
+        *ephemeral = Some(EphemeralSpec {
+            one_shot: false,
+            ttl_seconds: 60,
+        });
+    }
+    registration
+}
+
+fn read_only_profile(
+    target: &AgentId,
+    model: Option<String>,
+    expected: Expected,
+) -> EventBody<InputText> {
+    EventBody::ProfileSaved {
+        agent: target.clone(),
+        profile: Profile {
+            provider: Provider::Claude,
+            named_profile: "default".into(),
+            permission: PermissionProfile::ReadOnly,
+            provider_settings: Default::default(),
+            harness: None,
+            model,
+            effort: None,
+            external: false,
+        },
+        expected,
+    }
+}
+
+fn delegated_reservation(
+    f: &Fixture,
+    target: &AgentId,
+    revision: Revision,
+    ttl_seconds: u32,
+) -> Result<(SessionId, AtomicBatch), Box<dyn std::error::Error>> {
+    let session = capture::session()?;
+    let mut request = request(&format!("delegated-reservation-{}", serial()))?;
+    request.intent.operation = "agent.launch";
+    let mut batch = f.batch(
+        f.admission(Scope::Project(f.project.clone()), Actor::Agent(f.a.clone())),
+        Some(request),
+        vec![launched(f, &session, target)],
+    )?;
+    batch.delegated = Some(DelegatedWrite {
+        max_active_children: 4,
+        ttl_seconds,
+        launch_profile: Some(revision),
+    });
+    Ok((session, batch))
+}
+
 fn seed_agents(
     f: &Fixture,
     client: &SqliteClient,

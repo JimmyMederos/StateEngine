@@ -29,8 +29,8 @@ pub use se_harness::secode_process::Managed as Prepared;
 use custody::{InitialInputIntent, Journal, RestartJournal, ResumeSupport};
 use port::error;
 use se_harness::{
-    Deadline, Harness, HarnessKind, ProbeRequest, ProviderIoPlatform, ProviderStream,
-    SessionIdentity, StreamRead,
+    Deadline, HarnessKind, ProbeRequest, ProviderIoPlatform, ProviderStream, SessionIdentity,
+    StreamRead,
 };
 use se_proc::NativeProcessRuntime;
 use se_types::{NativePath, Result};
@@ -536,7 +536,7 @@ impl<H: HostPort> Coordinator<'_, H> {
         &self,
         plan: &se_core::ops::agent_launch::LaunchPlan,
         deadline: &Deadline,
-    ) -> Result<()> {
+    ) -> Result<se_harness::secode_process::ImagePair> {
         if cfg!(windows) {
             return Err(se_types::SeError::new(se_types::Detail::FeatureUnavailable(
                 se_types::details::FeatureUnavailable {
@@ -581,12 +581,13 @@ impl<H: HostPort> Coordinator<'_, H> {
             return Err(error("SE Code custody inventory", failure));
         }
         let executable = self.0.resolve_secode_provider(deadline).await?;
-        self.0
+        let images = self
+            .0
             .secode_harness()
-            .probe(
+            .probe_images(
                 ProbeRequest {
                     kind: HarnessKind::Secode,
-                    command: executable.clone(),
+                    command: executable,
                 },
                 port::call_context(self.0.generation(), deadline)?,
             )
@@ -596,7 +597,7 @@ impl<H: HostPort> Coordinator<'_, H> {
             se_config::config_policy::EffectiveSandbox::WorkspaceWrite
         ) && !git_write
         {
-            let selected = self.0.secode_harness().images(&executable)?;
+            let selected = images.pins().clone();
             let server = self
                 .0
                 .run_blocking(deadline, move || {
@@ -610,18 +611,12 @@ impl<H: HostPort> Coordinator<'_, H> {
         }
         if !plan.replayed
             && matches!(plan.conversation, se_types::Read::Present { .. })
-            && !self
-                .0
-                .secode_harness()
-                .images(&executable)?
-                .lock()
-                .map_err(|_| error("SE Code resume capabilities", "poisoned image registry"))?
-                .resume_supported
+            && !images.resume_supported()
         {
             return Err(se_harness::secode_process::incompatible(
                 "the selected service has no qualified input-free release of a human-stop hold; retain the saved session, or explicitly omit --resume for a different conversation",
             ));
         }
-        Ok(())
+        Ok(images)
     }
 }

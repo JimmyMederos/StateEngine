@@ -11,6 +11,7 @@ from urllib import request
 
 from secode_host_guards import Fixture
 from secode_headless_policy import launch
+from secode_external import image_hash
 
 AUTH = 'Basic ' + base64.b64encode(b'fixture:synthetic-secret').decode('ascii')
 
@@ -53,25 +54,79 @@ def wait_value(label, fn, timeout=60):
     raise AssertionError('timed out waiting for ' + label)
 
 
+def exited(pid):
+    try:
+        return Path(f'/proc/{pid}/stat').read_text().rsplit(') ', 1)[1].split()[0] == 'Z'
+    except FileNotFoundError:
+        return True
+
+
+def force_with_version_switch(f, prefix, images, profile):
+    version = 'c' * 40
+    destination = prefix / 'versions' / version / 'bin'
+    shutil.copytree(images, destination, ignore=shutil.ignore_patterns('bootstrap-*'))
+    manifest_path = destination / 'release-manifest.json'
+    manifest = read_json(manifest_path)
+    for binary in manifest['binaries'].values():
+        binary['source_commit'] = version
+    manifest_path.write_text(json.dumps(manifest))
+    # The original CLI has already served once. Its next version response
+    # completes preflight using the old pins and switches the active pointer.
+    (images / 'switch-active-on-version').write_text(version)
+    before = read_json(profile / 'fixture-state.json')['input']['id']
+    result = f.ok('--project', f.project, '--key', 'force-preflight-image-pair',
+                  'launch', f.agent, '--detach', '--force', '--task', 'New fixture task.')
+    assert result['takeover'], result
+    assert (prefix / 'current').readlink() == Path('versions') / version
+    observed = read_json(profile / 'fixture-state.json')['input']
+    assert observed['id'] != before and Path(observed['image']) == images / 'secode', observed
+    registration = read_json(profile / 'fixture-registration.json')
+    service_executable = (Path('/proc') / str(registration['pid']) / 'exe').resolve(strict=True)
+    assert service_executable == images / 'secode-server', registration
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--se', type=Path, required=True)
     parser.add_argument('--fixture', type=Path, required=True)
     parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--versioned', action='store_true')
+    parser.add_argument('--force-pair', action='store_true')
     args = parser.parse_args()
-    images = args.root / 'images'
-    images.mkdir()
+    version = 'b' * 40
+    prefix = args.root / 'images'
+    images = prefix / 'versions' / version / 'bin' if args.versioned else prefix
+    images.mkdir(parents=True)
     cli = images / 'secode'
     server = images / 'secode-server'
     shutil.copy2(args.fixture, cli)
     shutil.copy2(args.fixture, server)
     cli.chmod(0o700)
     server.chmod(0o700)
-    f = Fixture(args.se, args.root / 'case', cli, 'read-only', 'never')
+    command = cli
+    if args.versioned:
+        (prefix / 'current').symlink_to(Path('versions') / version)
+        (prefix / 'state.json').write_text(json.dumps({
+            'schema': 'secode.install.state.v1', 'current': version, 'previous': None,
+        }))
+        target = 'synthetic-native-target'
+        (images / 'release-manifest.json').write_text(json.dumps({
+            'schema': 'secode.release.package.v1', 'target': target,
+            'binaries': {binary.name: {
+                'bin': binary.name, 'bytes': binary.stat().st_size,
+                'sha256': image_hash(binary), 'source_commit': version, 'target': target,
+            } for binary in [cli, server]},
+        }))
+        command = prefix / 'bin' / 'secode'
+        command.parent.mkdir()
+        command.write_text('#!/bin/sh\nexit 99\n')
+        command.chmod(0o700)
+    f = Fixture(args.se, args.root / 'case', command, 'read-only', 'never')
     old_endpoint = new_endpoint = None
     old_pid = new_pid = None
     replacement_process = None
     closed = False
+    original_exited = False
     try:
         launched = launch(f, images)
         assert launched.returncode == 0, (launched.stdout, launched.stderr)
@@ -81,6 +136,13 @@ def main():
         assert 'result' in initialize_with_original_pair(policy), 'original pair never worked'
         old_endpoint = old['endpoint']
         old_pid = old['pid']
+        if args.force_pair:
+            force_with_version_switch(f, prefix, images, profile)
+            registration = read_json(profile / 'fixture-registration.json')
+            new_endpoint, new_pid = registration['endpoint'], registration['pid']
+            f.ok('down')
+            closed = True
+            return
         assert post(old_endpoint, '/fixture/uncertain', {})['armed']
         f.ok('--project', f.project, 'msg', 'send', f.agent, 'Synthetic unresolved mail.')
         state_path = profile / 'fixture-state.json'
@@ -88,6 +150,9 @@ def main():
         old_notice = initial['notices'][0]
         coords = {'home': str(f.home), 'project_id': f.project, 'agent_id': f.agent}
         assert post(old_endpoint, '/fixture/restart', coords)['started']
+        assert post(old_endpoint, '/fixture/exit', {})['exiting']
+        wait_value('original service exit', lambda: exited(old_pid))
+        original_exited = True
         replacement_process = subprocess.Popen([str(server), 'fixture-restart', '--service', str(profile)],
                                                cwd=f.repo, env=f.env, stdin=subprocess.DEVNULL,
                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -97,7 +162,6 @@ def main():
         new_pid = replacement['pid']
         assert new_pid != old_pid
         wait_value('rebind response and 409 window', lambda: (state if (state := read_json(state_path)) and state.get('rebound') and state.get('not_ready_count', 0) > 0 else None))
-        assert post(old_endpoint, '/fixture/exit', {})['exiting']
         assert 'error' in initialize_with_original_pair(policy), 'old grants remained usable after rebind'
         still = read_json(state_path)
         assert len(still['notices']) == 1, 'mail was offered before the challenge became ready'
@@ -131,7 +195,7 @@ def main():
             old_pid = old_pid or old.get('pid')
             new_pid = new_pid or replacement.get('pid')
         # The fixture owns itself and exits cooperatively; never signal by name.
-        for endpoint in (new_endpoint, old_endpoint):
+        for endpoint in (new_endpoint, None if original_exited else old_endpoint):
             if endpoint:
                 try:
                     post(endpoint, '/fixture/exit', {})

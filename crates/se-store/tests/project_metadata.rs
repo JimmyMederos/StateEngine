@@ -158,3 +158,84 @@ fn metadata_access_does_not_open_event_or_private_body_visibility() -> Check {
     alpha.close()?;
     Ok(())
 }
+
+#[test]
+fn historical_project_facts_decode_through_the_retained_registry() -> Check {
+    const HISTORICAL: &str = "alpha..beta";
+    struct ArchivedRegistry;
+    impl se_types::LegacyIdRegistry for ArchivedRegistry {
+        fn contains(&self, kind: se_types::IdKind, text: &str) -> se_types::Result<bool> {
+            Ok(kind == se_types::IdKind::ProjectId && text == HISTORICAL)
+        }
+    }
+    let mut fixture = Fixture::new()?;
+    // Seed a registration the old spelling rules admitted. The real writer
+    // persists its exact dictionary entry and the original project facts.
+    fixture.project = ProjectId::from_registered_legacy(HISTORICAL, &ArchivedRegistry)?;
+    let root = |name: &str| -> Result<Root, Box<dyn std::error::Error>> {
+        let path = se_types::NativePath::from_local(fixture.home.join(name))?;
+        Ok(Root {
+            canonical_key: serde_json::to_vec(&path)?,
+            path,
+        })
+    };
+    let (old, new) = (root("original")?, root("moved")?);
+    let (mut direct, lease) = fixture.direct()?;
+    let registry = fixture.admission(Scope::Registry, Actor::Human(fixture.owner.clone()));
+    let mut update = fixture.batch(
+        registry.clone(),
+        Some(request("legacy-project-update")?),
+        vec![EventBody::ProjectUpdated {
+            project: fixture.project.clone(),
+            name: "Project".into(),
+            roots: vec![old.clone()],
+            expected: revision(1)?,
+        }],
+    )?;
+    update.events[0].header.door = Door::Import;
+    let revision_event = direct.append(update, &*lease)?.primary_event;
+    direct.append(
+        fixture.batch(
+            fixture.owner_project(),
+            Some(request("legacy-project-move")?),
+            vec![EventBody::ProjectMoved {
+                project: fixture.project.clone(),
+                name: "Project".into(),
+                from: vec![old],
+                to: new,
+                head: None,
+                branch: None,
+                expected: revision(2)?,
+            }],
+        )?,
+        &*lease,
+    )?;
+    drop(direct);
+    drop(lease);
+
+    let reader = present(SqliteFactory::open_reader(&fixture.options)?)?;
+    let mut snapshot = reader.snapshot(ReadScope {
+        admission: registry,
+        visibility: Visibility::Owner,
+    })?;
+    let projects = snapshot.projects(budget(20, 65536, None)?)?;
+    let [projection] = projects.items() else {
+        return Err("expected one readable project".into());
+    };
+    let EventBody::ProjectMoved { project, .. } = &projection.current.body else {
+        return Err("expected the persisted move head".into());
+    };
+    assert_eq!(project.as_str(), HISTORICAL);
+    assert!(matches!(
+        projection.original.as_deref().map(|event| &event.body),
+        Some(EventBody::ProjectRegistered { project, .. }) if project.as_str() == HISTORICAL
+    ));
+    assert!(matches!(
+        present(snapshot.event(revision_event)?)?.body,
+        EventBody::ProjectUpdated { project, .. } if project.as_str() == HISTORICAL
+    ));
+    snapshot.close()?;
+    assert!(ProjectId::from_legacy(HISTORICAL).is_err());
+    assert!(se_types::validate_id_filename(HISTORICAL, "project ID").is_err());
+    Ok(())
+}

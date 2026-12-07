@@ -518,3 +518,136 @@ fn move_replay_identifies_a_gone_target_spelled_through_a_folder_symlink() -> Ch
         "a different dangling target must refuse",
     )
 }
+
+#[cfg(target_os = "linux")]
+fn repair_console(home: &Path, id: &str) -> Result<std::process::Output, Box<dyn Error>> {
+    let mut cli = Command::new("python3");
+    provider_home::for_state(&mut cli, home);
+    Ok(cli
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/custody_terminal.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_se"))
+        .arg(home)
+        .args(["20000", "doctor", "--fix", id])
+        .output()?)
+}
+
+#[cfg(target_os = "linux")]
+fn repair_marker(fixture: &Fixture) -> Check {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    let home = &fixture.options.state_directory;
+    let asset = fixture.home.join("installed-asset");
+    let bytes = b"synthetic installation asset";
+    std::fs::write(&asset, bytes)?;
+    let marker = serde_json::to_vec(&serde_json::json!({
+        "schema": "stateengine-install/v1",
+        "owner": home.metadata()?.uid().to_string(),
+        "files": [{"path": asset, "sha256": format!("{:x}", Sha256::digest(bytes))}],
+        "created_directories": [],
+        "path_edits": [],
+    }))?;
+    se_proc::OwnedFile::create_new(&home.join("standalone-install.json"), &marker)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_repairs_a_marked_initialized_home_and_database_from_a_terminal() -> Check {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut fixture = Fixture::new()?;
+    fixture.options.state_directory = fixture.home.join("state home ?#");
+    let home = &fixture.options.state_directory;
+    let repo = fixture.home.join("repair repository");
+    std::fs::create_dir(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    git(&repo, &["config", "user.email", "se@stateengine.local"])?;
+    git(&repo, &["config", "user.name", "SE"])?;
+    git(&repo, &["commit", "--allow-empty", "-qm", "base"])?;
+    let init = command(home, &repo, true, None)
+        .args(["init", "--name", "Repair"])
+        .output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stdout)
+    );
+    repair_marker(&fixture)?;
+    let database = home.join("state.db");
+    let wal = home.join("state.db-wal");
+    let bytes = std::fs::read(&database)?;
+    for (id, path, before, after) in [
+        ("home.permissions", home.as_path(), 0o755, 0o700),
+        ("store.permissions", database.as_path(), 0o644, 0o600),
+    ] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(before))?;
+        let native = path.metadata()?;
+        let result = repair_console(home, id)?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let readback = path.metadata()?;
+        assert_eq!(readback.mode() & 0o777, after);
+        assert_eq!(
+            (readback.dev(), readback.ino()),
+            (native.dev(), native.ino())
+        );
+        assert_eq!(std::fs::read(&database)?, bytes);
+        match wal.metadata() {
+            Ok(metadata) => assert_eq!(metadata.len(), 0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        assert!(!home.join("state.db-journal").try_exists()?);
+    }
+    std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644))?;
+    let lock = std::fs::File::open(home.join("runtime.lock"))?;
+    lock.try_lock()?;
+    let busy = repair_console(home, "store.permissions")?;
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stdout).contains("runtime.lock is held"));
+    assert_eq!(database.metadata()?.mode() & 0o777, 0o644);
+    drop(lock);
+
+    let pending = b"synthetic pending SQLite recovery evidence";
+    std::fs::write(&wal, pending)?;
+    let refused = repair_console(home, "store.permissions")?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("state.db-wal"));
+    assert_eq!(database.metadata()?.mode() & 0o777, 0o644);
+    assert_eq!(std::fs::read(&wal)?, pending);
+    assert_eq!(std::fs::read(&database)?, bytes);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_requires_a_marker_and_refuses_surviving_prior_store_evidence() -> Check {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let fixture = Fixture::new()?;
+    let home = &fixture.options.state_directory;
+    drop(se_proc::NativeStateFiles::create(home)?);
+    std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o755))?;
+    let unmarked = repair_console(home, "home.permissions")?;
+    assert!(!unmarked.status.success());
+    assert!(String::from_utf8_lossy(&unmarked.stdout).contains("installation record"));
+    assert_eq!(home.metadata()?.mode() & 0o777, 0o755);
+    repair_marker(&fixture)?;
+    se_proc::OwnedFile::create_new(
+        &home.join("state.db-wal"),
+        b"synthetic prior-store evidence",
+    )?;
+    let prior = repair_console(home, "home.permissions")?;
+    assert!(!prior.status.success());
+    assert!(String::from_utf8_lossy(&prior.stdout).contains("state.db-wal"));
+    assert_eq!(home.metadata()?.mode() & 0o777, 0o755);
+    Ok(())
+}

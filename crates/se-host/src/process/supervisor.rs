@@ -33,6 +33,14 @@ pub(super) struct CodexBinding {
     pub server: Option<se_proc::ProcessIdentity>,
 }
 
+pub(super) struct LaunchHandoff {
+    pub images: Option<crate::harness::secode_process::ImagePair>,
+    pub takeover: Option<(
+        se_core::ops::agent_launch::TakeoverReport,
+        tokio::sync::OwnedMutexGuard<()>,
+    )>,
+}
+
 #[derive(Default)]
 pub(super) struct Jobs(pub Mutex<BTreeMap<String, Arc<Job>>>);
 pub(super) struct Job {
@@ -228,6 +236,7 @@ impl LaunchCoordinator {
         job: &Arc<Job>,
         retained_deadline: Deadline,
         launch_guard: tokio::sync::OwnedMutexGuard<()>,
+        images: Option<crate::harness::secode_process::ImagePair>,
     ) -> Result<()> {
         let (coordinator, owned) = (self.clone(), job.clone());
         let sign_in = crate::launch_sign_in::current(); // `None` for a host restore.
@@ -238,7 +247,7 @@ impl LaunchCoordinator {
                 let mut launch_guard = Some(launch_guard);
                 let start = crate::launch_sign_in::scope(
                     sign_in,
-                    coordinator.start(&mut state, &mut launch_guard, &deadline),
+                    coordinator.start(&mut state, &mut launch_guard, images, &deadline),
                 );
                 let started = crate::runtime::tasks::caught(start, false).await
                     .unwrap_or_else(|()| Err(error("launch session task", "panicked with its original key and partial custody retained; reconcile before retry")));
@@ -310,8 +319,7 @@ impl LaunchCoordinator {
         plan: LaunchPlan,
         admission: Admission,
         deadline: &Deadline,
-        takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
-        launch_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+        handoff: LaunchHandoff,
         #[cfg(feature = "remote")] permit: Option<crate::remote::auth::AdmissionPermit>,
     ) -> Result<LaunchReply> {
         if self.stopping.load(Ordering::Acquire) {
@@ -342,12 +350,13 @@ impl LaunchCoordinator {
         // Serialize job-slot admission with any active takeover for this agent
         // through C1 reservation; the guard drops immediately after C1 (or on
         // any pre-C1 error/panic) inside the retained launch task.
-        let launch_guard = match launch_guard {
-            Some(guard) => guard,
-            None => {
+        let (takeover, launch_guard) = match handoff.takeover {
+            Some((report, guard)) => (Some(report), guard),
+            None => (
+                None,
                 self.lock_agent_launch(&plan.project.id, &plan.agent.id, deadline)
-                    .await?
-            }
+                    .await?,
+            ),
         };
         let admitted = self.admit_job(
             plan,
@@ -357,7 +366,12 @@ impl LaunchCoordinator {
             permit,
         )?;
         if admitted.created {
-            self.spawn_launch_task(&admitted.job, retained_deadline, launch_guard)?;
+            self.spawn_launch_task(
+                &admitted.job,
+                retained_deadline,
+                launch_guard,
+                handoff.images,
+            )?;
         } else {
             drop(launch_guard);
         }

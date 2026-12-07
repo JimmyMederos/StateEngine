@@ -134,7 +134,7 @@ def main():
     parser.add_argument("--se", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    f = Fixture(args.se, args.output)
+    f = Fixture(args.se, args.output, allow_agent_launch=True)
     print("1..8", flush=True)
     try:
         run(f)

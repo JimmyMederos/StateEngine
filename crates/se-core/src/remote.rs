@@ -308,6 +308,7 @@ fn plan_message(
             },
         ],
         import_checkpoint: None,
+        delegated: None,
     })
 }
 

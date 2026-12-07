@@ -5,7 +5,7 @@ use super::{
     inputs::Validate,
 };
 use crate::{commit::Cx, dispatch::Kernel, scope, store_error::store_error};
-use se_config::config_policy::{ConfigFile, DelegationConfig, EffectiveSandbox, Provider};
+use se_config::config_policy::{ConfigFile, EffectiveSandbox, Provider};
 use se_store::{Actor, EventBody, PermissionProfile, Snapshot};
 use se_types::{
     AgentId, Detail, Named, ProviderSessionId, Read, Result, ResumeSelection, SeError,
@@ -63,32 +63,53 @@ fn refuse_retired_or_expired(
     kernel: &Kernel,
     control: &se_store::ControlTarget,
     replayed: bool,
-    op: &str,
+    delegation_ttl: Option<u32>,
 ) -> Result<Option<se_store::EphemeralSpec>> {
     let registration = control
         .principal
         .original
         .as_deref()
         .unwrap_or(&control.principal.current);
-    let ephemeral = match &registration.body {
-        EventBody::PrincipalRegistered { ephemeral, .. } => *ephemeral,
-        _ => None,
+    let EventBody::PrincipalRegistered {
+        ephemeral,
+        created_by,
+        ..
+    } = &registration.body
+    else {
+        return Err(scope::unreadable(
+            "launch target",
+            "original agent registration is unavailable",
+        ));
     };
+    let ephemeral = *ephemeral;
     if replayed {
         return Ok(ephemeral);
     }
     if control.retired {
-        return Err(retired_agent_refusal(op));
+        return Err(retired_agent_refusal("agent.launch"));
     }
-    if let Some(spec) = ephemeral {
-        let ttl_us = i64::from(spec.ttl_seconds).saturating_mul(1_000_000);
-        if kernel
-            .facts()?
-            .occurred_at_us
-            .saturating_sub(super::receipt::event_time(registration))
-            > ttl_us
-        {
-            return Err(retired_agent_refusal(op));
+    let lifetime = match ephemeral {
+        Some(spec) => {
+            Some(delegation_ttl.map_or(spec.ttl_seconds, |limit| spec.ttl_seconds.min(limit)))
+        }
+        None if matches!(created_by, Some(Actor::Agent(_))) => delegation_ttl,
+        None => None,
+    };
+    if let Some(seconds) = lifetime {
+        let ttl_us = i64::from(seconds).saturating_mul(1_000_000);
+        let created = if delegation_ttl.is_some() {
+            registration.recorded_at_us
+        } else {
+            super::receipt::event_time(registration)
+        };
+        if kernel.facts()?.occurred_at_us.saturating_sub(created) >= ttl_us {
+            return Err(SeError::new(Detail::StateConflict(
+                se_types::details::StateConflict {
+                    subject: "agent.launch".into(),
+                    reason: "the agent's launch lifetime has expired".into(),
+                    next_step: "Start a new child for this work.".into(),
+                },
+            )));
         }
     }
     Ok(ephemeral)
@@ -97,27 +118,18 @@ fn refuse_retired_or_expired(
 fn recheck_delegated_launch(
     actor: &Actor,
     ephemeral: Option<se_store::EphemeralSpec>,
-    provider: Provider,
     profile: &se_store::Profile,
     configuration: &ConfigFile,
 ) -> Result<()> {
     // The pair checked is the one this launch reserves; the store fences the
     // saved profile's revision, so a later edit cannot slip past it.
-    let allowed = match actor {
-        Actor::Agent(_) => DelegationConfig::require_allowed,
-        Actor::Remote(_) => DelegationConfig::require_remote_allowed,
-        _ => return Ok(()),
-    };
-    if ephemeral.is_some() {
-        if !profile.provider_settings.is_empty() {
-            return Err(SeError::invalid(
-                "provider_settings",
-                "delegated launches cannot use custom provider_settings or base_url",
-            ));
+    match actor {
+        Actor::Agent(_) => super::agent::require_delegated_profile(configuration, profile, false),
+        Actor::Remote(_) if ephemeral.is_some() => {
+            super::agent::require_delegated_profile(configuration, profile, true)
         }
-        allowed(&configuration.delegation, provider, &profile.named_profile)?;
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => Ok(()),
     }
-    Ok(())
 }
 
 pub fn launch<R: Snapshot>(
@@ -143,7 +155,9 @@ pub fn launch<R: Snapshot>(
         "Choose a saved agent in this project that you own or are currently allowed to control.",
     )?;
     let (seed, replayed) = launch_seed(kernel, cx, &input, &agent)?;
-    let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, "agent.launch")?;
+    let delegation_ttl = matches!(cx.admission.actor, Actor::Agent(_))
+        .then(|| configuration.delegation.ttl_seconds());
+    let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, delegation_ttl)?;
     let name = match &control.principal.current.body {
         EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
             name.clone()
@@ -160,14 +174,9 @@ pub fn launch<R: Snapshot>(
         "saved launch profile",
         "Save a profile for this agent before launching it.",
     )?;
+    let profile_revision = saved.revision;
     let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
-    recheck_delegated_launch(
-        &cx.admission.actor,
-        ephemeral,
-        provider,
-        &profile,
-        configuration,
-    )?;
+    recheck_delegated_launch(&cx.admission.actor, ephemeral, &profile, configuration)?;
     let resolved = configuration.resolve_profile(&profile.named_profile, provider, input.detach)?;
     let permission = match resolved.sandbox {
         EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
@@ -197,6 +206,8 @@ pub fn launch<R: Snapshot>(
         .ok_or_else(|| SeError::invalid("launch allocation", "canonical UUIDv7 event identity"))?;
     Ok(LaunchPlan {
         remote: None,
+        delegated: matches!(cx.admission.actor, Actor::Agent(_))
+            .then(|| super::agent::delegated_write(configuration, Some(profile_revision))),
         delegated_from: None,
         channel_resume: None,
         input,
@@ -615,6 +626,70 @@ mod tests {
             })
             .is_err()
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+    use se_config::config_policy::DelegationAllowEntry;
+    use se_store::{EphemeralSpec, Profile};
+
+    #[test]
+    fn agent_create_and_launch_require_a_safe_allowed_profile() -> Result<()> {
+        let actor = Actor::Agent(AgentId::from_parts(1, [0; 10])?);
+        let mut config = ConfigFile::default();
+        let profile = Profile {
+            provider: se_store::Provider::Claude,
+            named_profile: "default".into(),
+            permission: PermissionProfile::ReadOnly,
+            provider_settings: Default::default(),
+            harness: None,
+            model: None,
+            effort: None,
+            external: false,
+        };
+        assert!(crate::ops::agent::require_delegated_profile(&config, &profile, false).is_err());
+        for lease in [
+            None,
+            Some(EphemeralSpec {
+                one_shot: true,
+                ttl_seconds: 60,
+            }),
+        ] {
+            assert!(recheck_delegated_launch(&actor, lease, &profile, &config).is_err());
+        }
+        config.delegation.allow.push(DelegationAllowEntry {
+            provider: Provider::Claude,
+            profile: "default".into(),
+        });
+        crate::ops::agent::require_delegated_profile(&config, &profile, false)?;
+        for lease in [
+            None,
+            Some(EphemeralSpec {
+                one_shot: true,
+                ttl_seconds: 60,
+            }),
+        ] {
+            recheck_delegated_launch(&actor, lease, &profile, &config)?;
+            for rejected in [
+                Profile {
+                    external: true,
+                    ..profile.clone()
+                },
+                Profile {
+                    permission: PermissionProfile::NamedFullBypass,
+                    ..profile.clone()
+                },
+            ] {
+                assert!(
+                    crate::ops::agent::require_delegated_profile(&config, &rejected, false)
+                        .is_err()
+                );
+                assert!(recheck_delegated_launch(&actor, lease, &rejected, &config).is_err());
+            }
+        }
         Ok(())
     }
 }
