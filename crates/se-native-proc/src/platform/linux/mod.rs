@@ -25,7 +25,7 @@ pub struct Scope {
     pub guarantee: ContainmentGuarantee,
     pub entry: EntryMethod,
     max_members: usize,
-    escaped: bool,
+    escape: crate::tracked_history::EscapeDebt,
     executable: std::path::PathBuf,
 }
 impl Driver {
@@ -117,7 +117,7 @@ impl Driver {
             },
             entry: EntryMethod::LinuxProcessGroup,
             max_members: limits.max_diagnostic_members as usize,
-            escaped: false,
+            escape: crate::tracked_history::EscapeDebt::Clear,
             executable,
         })
     }
@@ -173,18 +173,24 @@ impl Driver {
         {
             return Err(changed(&record.root, None));
         }
+        let max_members = limits.max_diagnostic_members as usize;
+        let (tracked, escape) = crate::tracked_history::restore(
+            record.tracked_obligations.as_ref(),
+            root,
+            max_members,
+        )?;
         let mut scope = Scope {
             child: None,
             launch: None,
             recovered: Some(root.clone()),
-            tracked: vec![root.clone()],
+            tracked,
             registrations: Vec::new(),
             group: Some(*process_group),
             scope: record.scope.clone(),
             guarantee: record.guarantee,
             entry: record.entry,
-            max_members: limits.max_diagnostic_members as usize,
-            escaped: false,
+            max_members,
+            escape,
             executable: record.root.image.clone(),
         };
         // A protected record and a matching original live member establish this
@@ -243,18 +249,24 @@ impl Driver {
         else {
             return Ok(None);
         };
+        let max_members = limits.max_diagnostic_members as usize;
+        let (tracked, escape) = crate::tracked_history::restore(
+            record.tracked_obligations.as_ref(),
+            root,
+            max_members,
+        )?;
         let mut scope = Scope {
             child: None,
             launch: None,
             recovered: Some(root.clone()),
-            tracked: vec![root.clone()],
+            tracked,
             registrations: Vec::new(),
             group: Some(*process_group),
             scope: record.scope.clone(),
             guarantee: record.guarantee,
             entry: record.entry,
-            max_members: limits.max_diagnostic_members as usize,
-            escaped: false,
+            max_members,
+            escape,
             executable: root.image.clone(),
         };
         let observed = scope.observe()?;
@@ -262,8 +274,21 @@ impl Driver {
             || observed.exit_basis.is_none()
             || !matches!(observed.remaining.extent, EnumerationExtent::Complete)
         {
-            return Err(error(ProcErrorCode::RecoveryUnproved, ProcErrorDetail::Input {
-                    field: "cold Linux recovery".into(), reason: "original root exited but tracked group exit remains unproved; preserve the record without attaching replacement PIDs".into() }));
+            let cause = match &observed.remaining.extent {
+                EnumerationExtent::Partial { reason, .. } => reason.as_str(),
+                EnumerationExtent::Complete | EnumerationExtent::NotRequested => {
+                    "live or unproved members remain in the tracked group"
+                }
+            };
+            return Err(error(
+                ProcErrorCode::RecoveryUnproved,
+                ProcErrorDetail::Input {
+                    field: "cold Linux recovery".into(),
+                    reason: format!(
+                        "original root exited but tracked group exit remains unproved: {cause}; preserve the record without attaching replacement PIDs"
+                    ),
+                },
+            ));
         }
         Ok(Some(StopWitness {
             lifecycle: record.lifecycle.clone(),
@@ -282,6 +307,12 @@ impl Driver {
 impl Scope {
     pub fn bind_stdio(&mut self, child: StandardIo) -> ProcResult<()> {
         crate::validate::ValidatedLaunch::bind_in(&mut self.launch, child)
+    }
+    /// Members and escape debt for the protected record, so a cold recovery
+    /// keeps every escape this host witnessed. A legacy record without
+    /// history stays without it until an escape is witnessed.
+    pub fn retained_obligations(&self) -> Option<TrackedObligations> {
+        self.escape.retained(&self.tracked, self.root_identity())
     }
     pub fn intended_executable(&self) -> std::path::PathBuf {
         self.executable.clone()

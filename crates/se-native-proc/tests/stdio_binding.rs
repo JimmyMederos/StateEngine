@@ -14,6 +14,9 @@ type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
 #[path = "support/interrupt_boundary_review.rs"]
 mod interrupt_boundary_review;
 #[cfg(target_os = "linux")]
+#[path = "support/legacy_record_review.rs"]
+mod legacy_record_review;
+#[cfg(target_os = "linux")]
 #[path = "support/stop_census_review.rs"]
 mod stop_census_review;
 #[cfg(target_os = "linux")]

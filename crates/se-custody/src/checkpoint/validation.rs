@@ -240,9 +240,11 @@ pub(super) fn process(value: &ProcessRecord, lifecycle: &LifecycleId) -> Result<
     validate_macos_boot(&value.root, value.macos_boot_session.as_ref())?;
     if let Some(history) = &value.tracked_obligations {
         require(
-            matches!(value.scope, ScopeIdentity::MacOsTracked { .. })
-                && history.members.contains(&value.root),
-            "tracking history requires its exact Darwin root",
+            matches!(
+                value.scope,
+                ScopeIdentity::MacOsTracked { .. } | ScopeIdentity::LinuxTracked { .. }
+            ) && history.members.contains(&value.root),
+            "tracking history requires a tracked group and its exact root",
         )?;
         for member in &history.members {
             identity(member)?;
@@ -396,7 +398,7 @@ fn released(
     source(retained, lifecycle)?;
     remaining(&release.remaining)?;
     scope(&release.scope)?;
-    let (expected, generation, publication) = match retained {
+    let (expected, publication) = match retained {
         CheckpointSource::Reservation(v) => {
             let scope = match v.parent {
                 ReservationParent::LinuxTracked => ScopeIdentity::LinuxPrepared {
@@ -411,24 +413,16 @@ fn released(
                     ));
                 }
             };
-            (scope, v.generation, RootPublication::NoChildCreated)
+            (scope, RootPublication::NoChildCreated)
         }
-        CheckpointSource::Scope(v) => (
-            v.scope.clone(),
-            v.reservation.generation,
-            RootPublication::Unpublished,
-        ),
-        CheckpointSource::Root(v) => (
-            v.scope.scope.clone(),
-            v.scope.reservation.generation,
-            RootPublication::Identified,
-        ),
+        CheckpointSource::Scope(v) => (v.scope.clone(), RootPublication::Unpublished),
+        CheckpointSource::Root(v) => (v.scope.scope.clone(), RootPublication::Identified),
         CheckpointSource::Process(v) => {
             require(
                 v.ownership_release.is_none(),
                 "release source already carries a release marker",
             )?;
-            (v.scope.clone(), v.generation, RootPublication::Identified)
+            (v.scope.clone(), RootPublication::Identified)
         }
     };
     require(
@@ -441,13 +435,26 @@ fn released(
         ),
         "owner release cannot relinquish a kernel job or cgroup",
     )?;
+    // No order is required between the release and retained generations:
+    // custody generations are random 63-bit host epoch nonces, so a later host
+    // may draw a lower one. Freshness is bound by exact equality instead, at
+    // commit against the current owner epoch (se-store apply/process/release.rs)
+    // and natively against the held slot (se-proc release_uncontained).
     require(
-        &release.lifecycle == lifecycle
-            && release.scope == expected
-            && release.generation.get() >= generation.get()
-            && release.released_at_unix_ns != 0
-            && release.remaining.observed_at_unix_ns <= release.released_at_unix_ns,
-        "owner release lifecycle/scope/generation/time differs from retained custody",
+        &release.lifecycle == lifecycle,
+        "owner release lifecycle differs from retained custody",
+    )?;
+    require(
+        release.scope == expected,
+        "owner release scope differs from retained custody",
+    )?;
+    require(
+        release.released_at_unix_ns != 0,
+        "owner release has no release time",
+    )?;
+    require(
+        release.remaining.observed_at_unix_ns <= release.released_at_unix_ns,
+        "owner release time precedes its remaining-scope observation",
     )?;
     Ok(publication)
 }

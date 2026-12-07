@@ -13,8 +13,12 @@ mod windows_package;
 pub use windows_package::process_has_package_identity;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod allocator;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod child_descriptors;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod tracked_history;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub use allocator::{reclaim_unused_allocator_pages, release_read_only_mapped_pages};
+pub use allocator::reclaim_unused_allocator_pages;
 
 #[cfg(windows)]
 pub(crate) use se_custody::NativeFailure;

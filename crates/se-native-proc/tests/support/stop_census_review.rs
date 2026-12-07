@@ -2,7 +2,7 @@
 use super::*;
 use std::process::Command;
 
-fn wait_for(path: &std::path::Path) -> Check {
+pub(super) fn wait_for(path: &std::path::Path) -> Check {
     let until = Instant::now() + Duration::from_secs(10);
     while !path.try_exists()? {
         assert!(
@@ -221,7 +221,7 @@ fn census_child_spec(
     })
 }
 
-fn launched_record(
+pub(super) fn launched_record(
     runtime: &NativeProcessRuntime,
     ticket: &LaunchTicket,
     until: Instant,

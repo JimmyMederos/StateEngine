@@ -12,9 +12,11 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt, net::UnixStream},
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicI32, Ordering},
     time::Instant,
 };
+
+mod signal_pipe;
+pub use signal_pipe::SignalPipe;
 
 pub const PTY_BRIDGE_TAG_DATA: u8 = 0x01;
 pub const PTY_BRIDGE_TAG_RESIZE: u8 = 0x02;
@@ -31,13 +33,26 @@ pub struct PtyPair {
 /// Allocate one private close-on-exec PTY `(master, slave)` pair without
 /// acquiring a controlling terminal in the host process.
 pub fn open_pty_pair() -> io::Result<PtyPair> {
-    // SAFETY: posix_openpt allocates a fresh private close-on-exec master FD.
-    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    // Linux accepts O_CLOEXEC atomically. macOS posix_openpt refuses any flag
+    // beyond O_RDWR | O_NOCTTY with EINVAL, so there the master is opened
+    // without it and marked close-on-exec immediately below, before use.
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_RDWR | libc::O_NOCTTY;
+    // SAFETY: posix_openpt allocates a fresh private master FD.
+    let master_fd = unsafe { libc::posix_openpt(flags) };
     if master_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: newly allocated owned descriptor.
+    // SAFETY: newly allocated owned descriptor; dropping `master` closes it
+    // on every error path below.
     let master = unsafe { File::from_raw_fd(master_fd) };
+    // SAFETY: F_SETFD on the live master owned above (a no-op where
+    // posix_openpt already applied O_CLOEXEC).
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: master is a valid live PTY master FD.
     if unsafe { libc::grantpt(master.as_raw_fd()) < 0 || libc::unlockpt(master.as_raw_fd()) < 0 } {
         return Err(io::Error::last_os_error());
@@ -303,19 +318,6 @@ pub fn read_exact_until(
     Ok(())
 }
 
-static SIGNAL_PIPE_W: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn handle_signal(sig: libc::c_int) {
-    let fd = SIGNAL_PIPE_W.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte = if sig == libc::SIGWINCH { b'W' } else { b'T' };
-        // SAFETY: write(2) is async-signal-safe; nonblocking self-pipe wakeup.
-        unsafe {
-            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
-        }
-    }
-}
-
 /// RAII raw-mode guard for a real controlling TTY; always restores saved termios on drop.
 pub struct RawTerminal {
     fd: RawFd,
@@ -355,95 +357,6 @@ impl Drop for RawTerminal {
         // SAFETY: restore saved original termios cleanly on normal exit or signal teardown.
         unsafe {
             let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
-        }
-    }
-}
-
-pub struct SignalPipe {
-    read_fd: RawFd,
-    write_fd: RawFd,
-    prev: [(libc::c_int, libc::sigaction); 4],
-}
-
-impl SignalPipe {
-    pub fn install() -> io::Result<Self> {
-        let mut fds = [-1i32; 2];
-        // SAFETY: pipe creates two fresh descriptors.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        for &fd in &fds {
-            // SAFETY: set CLOEXEC and NONBLOCK on our freshly created pipe ends.
-            unsafe {
-                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                let flags = libc::fcntl(fd, libc::F_GETFL);
-                if flags >= 0 {
-                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
-        }
-        SIGNAL_PIPE_W.store(fds[1], Ordering::Release);
-        let sigs = [libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
-        // SAFETY: sigaction is POD; initialized before sigaction() fills previous handlers.
-        let mut prev: [(libc::c_int, libc::sigaction); 4] = unsafe { std::mem::zeroed() };
-        for (slot, &sig) in prev.iter_mut().zip(&sigs) {
-            slot.0 = sig;
-            // SAFETY: install async-signal-safe handler and save previous action for restore.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handle_signal as *const () as usize;
-                action.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut action.sa_mask);
-                let _ = libc::sigaction(sig, &action, &mut slot.1);
-            }
-        }
-        Ok(Self {
-            read_fd: fds[0],
-            write_fd: fds[1],
-            prev,
-        })
-    }
-
-    pub fn read_fd(&self) -> RawFd {
-        self.read_fd
-    }
-
-    /// Drain pending signal notifications: returns `(saw_resize, saw_terminate)`.
-    pub fn drain(&self) -> (bool, bool) {
-        let mut buf = [0u8; 64];
-        let mut resize = false;
-        let mut terminate = false;
-        loop {
-            // SAFETY: nonblocking read from owned self-pipe.
-            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-            for &b in &buf[..n as usize] {
-                if b == b'W' {
-                    resize = true;
-                } else {
-                    terminate = true;
-                }
-            }
-        }
-        (resize, terminate)
-    }
-}
-
-impl Drop for SignalPipe {
-    fn drop(&mut self) {
-        SIGNAL_PIPE_W.store(-1, Ordering::Release);
-        for &(sig, ref old) in &self.prev {
-            // SAFETY: restore previously saved signal action.
-            unsafe {
-                let _ = libc::sigaction(sig, old, std::ptr::null_mut());
-            }
-        }
-        // SAFETY: close owned pipe descriptors.
-        unsafe {
-            let _ = libc::close(self.read_fd);
-            let _ = libc::close(self.write_fd);
         }
     }
 }

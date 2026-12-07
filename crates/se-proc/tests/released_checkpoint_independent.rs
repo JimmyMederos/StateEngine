@@ -224,15 +224,14 @@ fn released_sources_roundtrip_without_fabricated_process_or_exit() -> Check {
     }
     Ok(())
 }
-/// Protects: indexed publication, retained identity, generation and observation
-/// time must remain bound; only the current-or-adopted generation is legal.
+/// Protects: indexed publication, retained identity and observation time must
+/// remain bound. Generation is not a drift: see the test below.
 #[test]
 fn released_checkpoint_refuses_drift_and_malformed_wire() -> Check {
     for stage in 0..4 {
         for fault in [
             "lifecycle",
             "scope",
-            "generation",
             "time-zero",
             "observation",
             "publication",
@@ -247,7 +246,6 @@ fn released_checkpoint_refuses_drift_and_malformed_wire() -> Check {
                     release(&mut checkpoint).scope =
                         ScopeIdentity::LinuxPrepared { nonce: [99; 16] }
                 }
-                "generation" => release(&mut checkpoint).generation = GenerationId::new(1)?,
                 "time-zero" => release(&mut checkpoint).released_at_unix_ns = 0,
                 "observation" => release(&mut checkpoint).remaining.observed_at_unix_ns = 4,
                 "publication" => checkpoint.root_identity = RootPublication::Unknown,
@@ -272,6 +270,27 @@ fn released_checkpoint_refuses_drift_and_malformed_wire() -> Check {
     trailing.extend_from_slice(b"{}");
     assert!(decode_checkpoint(1, &trailing).is_err());
     assert!(decode_checkpoint(1, &vec![b' '; 1024 * 1024 + 1]).is_err());
+    Ok(())
+}
+/// Protects: custody generations are random 63-bit host epoch nonces, so the
+/// host that releases custody may hold a lower one than the host that retained
+/// it. The codec imposes no order; the release is bound by exact equality to
+/// the current owner epoch at commit and to the held native slot.
+#[test]
+fn a_later_hosts_lower_nonce_releases_retained_custody() -> Check {
+    for mac in [false, true] {
+        for stage in 0..4 {
+            let mut checkpoint = fixture(mac, stage)?;
+            // Retained under 2 by the fixture; released by a host that drew 1.
+            release(&mut checkpoint).generation = GenerationId::new(1)?;
+            let bytes = encode_checkpoint(&checkpoint)?;
+            let decoded = decode_checkpoint(1, &bytes)?;
+            let CheckpointKind::Released { release, .. } = decoded.checkpoint else {
+                return Err("release variant lost".into());
+            };
+            assert_eq!(release.generation, GenerationId::new(1)?);
+        }
+    }
     Ok(())
 }
 /// Protects: a kernel scope remains native custody; its owner cannot turn it

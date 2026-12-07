@@ -2,13 +2,7 @@
 //! remain in the reserved group; no terminal broker creates an escaped child.
 use super::spawn::{die_in_child, launch_err};
 use crate::{support::*, *};
-use std::{
-    ffi::CString,
-    fs::File,
-    io,
-    os::fd::{AsRawFd, FromRawFd},
-    os::unix::ffi::OsStrExt,
-};
+use std::{ffi::CString, fs::File, io, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
 
 pub(super) struct Terminal {
     pub master: File,
@@ -19,12 +13,10 @@ pub(super) struct Terminal {
     saved: libc::termios,
     retain_viewer: bool,
 }
+/// The PTY master and slave are kept or copied by fork children, so they
+/// live clear of the standard streams (see `crate::child_descriptors`).
 fn descriptor(value: i32, api: &str) -> ProcResult<File> {
-    if value < 0 {
-        return Err(launch_err(api));
-    }
-    // SAFETY: the successful allocation returned a new owned descriptor.
-    Ok(unsafe { File::from_raw_fd(value) })
+    crate::child_descriptors::owned_above_standard_streams(value, api)
 }
 fn open_pty_pair() -> ProcResult<(File, File, CString, libc::termios)> {
     // SAFETY: posix_openpt allocates one private close-on-exec master.

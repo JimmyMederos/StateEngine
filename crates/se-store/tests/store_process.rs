@@ -800,3 +800,79 @@ fn exec_observation_commits_once(
     assert_eq!(head(f, i.record)?.revision.value.get(), 5);
     Ok(())
 }
+
+/// Protects: an owner release of an uncontained StopUnproved process names the
+/// generation of the host committing it. Custody generations are random host
+/// epoch nonces with no order, so the store binds the release by exact
+/// equality to the current runtime owner's epoch: any other generation is
+/// refused, and the current one commits.
+#[test]
+fn ownership_release_is_bound_to_the_current_owner_epoch() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let owner = host.start_writer(options(256)?, lease.clone())?;
+    let client = owner.client();
+    let mut i = identity(&f, false)?;
+    i.containment = ContainmentFact::Uncontained {
+        cause: ContainmentCause::NoDelegation,
+        observed_at_us: 1,
+        probe: None,
+    };
+    let first = wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request(&format!("fixture-release-epoch-{}", serial()))?),
+        vec![registration(&i, ProcessState::Reserved)],
+    )?)?)??;
+    let observation = first.primary_event.clone();
+    i.root_identity = RootIdentityState::Unpublished;
+    for (rev, from, to) in [
+        (1, ProcessState::Reserved, ProcessState::Starting),
+        (2, ProcessState::Starting, ProcessState::StopRequested),
+        (3, ProcessState::StopRequested, ProcessState::StopUnproved),
+    ] {
+        wait(client.submit(f.batch(
+            f.owner_project(),
+            Some(request(&format!("fixture-release-epoch-{}", serial()))?),
+            vec![transition(&i, rev, from, to, observation.clone())?],
+        )?)?)??;
+    }
+    // The store reads only the marker fields of the custody codec.
+    let released = |generation: u64| -> Result<ProcessIdentityRecord, Box<dyn std::error::Error>> {
+        let lifecycle = serde_json::to_value(&i.record)?;
+        let mut identity = i.clone();
+        identity.custody.record = serde_json::to_vec(&serde_json::json!({
+            "format_version": 1,
+            "lifecycle": lifecycle,
+            "checkpoint": {"kind": "process", "value": {"ownership_release": {
+                "lifecycle": lifecycle, "generation": generation, "revision": 5
+            }}},
+        }))?;
+        Ok(identity)
+    };
+    let release = |generation: u64| -> Result<StoreResult<_>, Box<dyn std::error::Error>> {
+        wait(client.submit(f.batch(
+            f.owner_project(),
+            Some(request(&format!("fixture-release-epoch-{}", serial()))?),
+            vec![transition(
+                &released(generation)?,
+                4,
+                ProcessState::StopUnproved,
+                ProcessState::StopUnproved,
+                observation.clone(),
+            )?],
+        )?)?)
+    };
+    let current = epoch()?.generation.get();
+    for other in [current + 1, 7_977_467_786_905_180_903] {
+        let refused = release(other)?
+            .err()
+            .ok_or("a release naming another host generation committed")?;
+        assert!(
+            format!("{refused:?}").contains("host generation"),
+            "{refused:?}"
+        );
+    }
+    release(current)??;
+    drop(wait_drained(owner.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}

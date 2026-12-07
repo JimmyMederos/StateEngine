@@ -15,6 +15,9 @@ use std::{
 };
 
 pub(crate) const ENTRY: &str = "--stateengine-private-process-attach";
+/// The same helper for a PTY-bridge launch: only this entry may adopt its
+/// stdin terminal as the controlling terminal of its new session.
+pub(crate) const TERMINAL_ENTRY: &str = "--stateengine-private-process-attach-terminal";
 pub(super) const CONTROL: i32 = 3;
 pub(super) const EVENTS: i32 = 4;
 const MAX_FRAME: usize = 512 * 1024;
@@ -189,13 +192,13 @@ fn cstring(bytes: Vec<u8>) -> ProcResult<CString> {
     CString::new(bytes).map_err(|_| input("attach payload", "native string contains NUL"))
 }
 
-pub(crate) fn entry() -> ProcResult<()> {
+pub(crate) fn entry(acquire_terminal: bool) -> ProcResult<()> {
     // SAFETY: this function runs only at the installed private process entry,
     // before threads/file owners, and adopts the two designated inherited endpoints.
     let mut control = unsafe { File::from_raw_fd(CONTROL) };
     // SAFETY: distinct inherited write endpoint owned exclusively by this helper.
     let mut events = unsafe { File::from_raw_fd(EVENTS) };
-    let result = execute(&mut control, &mut events);
+    let result = execute(&mut control, &mut events, acquire_terminal);
     if let Err(error) = &result {
         let code = error
             .native
@@ -216,7 +219,7 @@ pub(crate) fn entry() -> ProcResult<()> {
     }
     result
 }
-fn execute(control: &mut File, events: &mut File) -> ProcResult<()> {
+fn execute(control: &mut File, events: &mut File, acquire_terminal: bool) -> ProcResult<()> {
     // The descriptors must close at vendor exec, but remain open while paused.
     for file in [&*control, &*events] {
         // SAFETY: adopted private descriptor; no shared host flags are changed.
@@ -289,9 +292,11 @@ fn execute(control: &mut File, events: &mut File) -> ProcResult<()> {
             "explicit exec permit required",
         ));
     }
-    // SAFETY: when stdin is a private PTY slave and this child is a session leader
-    // (POSIX_SPAWN_SETSID), acquire it as the controlling terminal before execve.
-    if unsafe { libc::isatty(0) == 1 } {
+    // Every launch is a session leader (POSIX_SPAWN_SETSID), but only a
+    // PTY-bridge launch adopts its private PTY slave as the controlling
+    // terminal; a headless launch never takes a terminal it was handed.
+    // SAFETY: isatty only inspects descriptor 0.
+    if acquire_terminal && unsafe { libc::isatty(0) == 1 } {
         // SAFETY: fd 0 is a verified TTY and this helper is a session leader.
         unsafe {
             let _ = libc::ioctl(0, libc::TIOCSCTTY as _, 0);

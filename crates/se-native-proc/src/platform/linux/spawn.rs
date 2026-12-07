@@ -51,11 +51,7 @@ fn fd(rc: i32, api: &str) -> ProcResult<File> {
     Ok(unsafe { File::from_raw_fd(rc) })
 }
 fn duplicate(file: &File) -> ProcResult<File> {
-    // SAFETY: borrowed descriptor is live; F_DUPFD_CLOEXEC returns independent ownership >=3.
-    fd(
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) },
-        "duplicate child descriptor",
-    )
+    crate::child_descriptors::duplicate_from(file, 3, "duplicate child descriptor")
 }
 fn pipe() -> ProcResult<(File, File)> {
     let mut pair = [-1; 2];
@@ -397,7 +393,9 @@ fn open_bridge_slave(window: Option<&WindowSpec>) -> ProcResult<Option<File>> {
             libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
         )
     };
-    Ok(Some(fd(raw, "open bridge PTY slave")?))
+    Ok(Some(
+        crate::child_descriptors::owned_above_standard_streams(raw, "open bridge PTY slave")?,
+    ))
 }
 
 pub(super) fn begin(spec: LaunchSpec) -> ProcResult<Child> {
@@ -450,6 +448,13 @@ pub(super) fn begin(spec: LaunchSpec) -> ProcResult<Child> {
         kept.push(window.master.as_raw_fd());
     }
     kept.sort_unstable();
+    crate::child_descriptors::require_above_standard_streams(
+        kept.iter()
+            .chain(&console_fds)
+            .chain(&stream_fds)
+            .copied()
+            .chain(terminal.as_ref().map(|window| window.slave.as_raw_fd())),
+    )?;
     let plan = ChildPlan {
         executable: &exec.executable,
         execution_path: &exec.execution_path,

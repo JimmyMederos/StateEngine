@@ -219,11 +219,13 @@ impl Slot {
     }
     fn retained_record(&self, record: &ProcessRecord) -> ProcessRecord {
         let record = record.clone();
-        #[cfg(target_os = "macos")]
+        // Linux and macOS tracked groups carry their witnessed members and
+        // escape debt into the record, so a cold recovery never forgets them.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let record = {
             let mut record = record;
             if let Some(native) = &self.native {
-                record.tracked_obligations = Some(native.retained_obligations());
+                record.tracked_obligations = native.retained_obligations();
             }
             record
         };

@@ -476,9 +476,17 @@ impl LaunchCoordinator {
                         &work.meta.project.id,
                     )
                     .map(|command| format!("{} --release", command.command));
+                    let cause = match UnprovedCause::of(work.record.as_ref()) {
+                        UnprovedCause::LegacyRecord => {
+                            "The root exited, but this agent's saved custody record predates process-group history tracking, so its descendants cannot be proved from it. Retrying this stop cannot change that."
+                        }
+                        UnprovedCause::Observed => {
+                            "The root exited, but the uncontained scope retains unproved descendants. Inspect them before retrying this stop."
+                        }
+                    };
                     failure.body = failure.body.with_remedy(se_types::Remedy {
                         text: format!(
-                            "The root exited, but the uncontained scope retains unproved descendants. Inspect them before retrying this stop. Only an owner who accepts that scope closure remains unproved may explicitly release custody{}; release does not stop unobserved descendants or prove their exit.",
+                            "{cause} Only an owner who accepts that scope closure remains unproved may explicitly release custody{}; release does not stop unobserved descendants or prove their exit.",
                             release.as_ref().map_or_else(
                                 || "; use the same home and project with stop AGENT --release".into(),
                                 |command| format!(" with {command}"),
@@ -608,6 +616,37 @@ impl LaunchCoordinator {
 /// its receipt commit, so cap it at half of what remains to keep that final
 /// half bounded, however large the injected window is. The default window
 /// keeps its original size.
+/// Why an uncontained scope stayed unproved after its root exited.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnprovedCause {
+    /// A Linux tracked-group record saved before process-group history
+    /// tracking: it holds no member history, so nothing can prove closure.
+    LegacyRecord,
+    /// The native observation itself left descendants unproved.
+    Observed,
+}
+
+impl UnprovedCause {
+    fn of(record: Option<&se_proc::ProcessRecord>) -> Self {
+        use se_proc::ScopeIdentity as S;
+        let Some(record) = record else {
+            return Self::Observed;
+        };
+        match (&record.scope, &record.tracked_obligations) {
+            (S::LinuxTracked { .. }, None) => Self::LegacyRecord,
+            (S::LinuxTracked { .. }, Some(_))
+            | (
+                S::WindowsJob { .. }
+                | S::LinuxCgroup { .. }
+                | S::LinuxPrepared { .. }
+                | S::MacOsTracked { .. }
+                | S::MacOsPrepared { .. },
+                _,
+            ) => Self::Observed,
+        }
+    }
+}
+
 fn grace_window(options: &ProcessConfiguration, deadline: &Deadline) -> Result<Duration> {
     match options.stop_grace_ms {
         Some(explicit) => {
@@ -617,5 +656,72 @@ fn grace_window(options: &ProcessConfiguration, deadline: &Deadline) -> Result<D
         None => Ok(Duration::from_millis(u64::from(
             ProcessOptions::DEFAULT_STOP_GRACE_MS,
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UnprovedCause;
+    use se_proc::*;
+
+    fn record(
+        scope_tracked: bool,
+        history: bool,
+    ) -> Result<ProcessRecord, Box<dyn std::error::Error>> {
+        let machine = MachineId::new("unproved-cause-test")?;
+        let me = current_process_identity(machine).map_err(|e| format!("{e:?}"))?;
+        let scope = if scope_tracked {
+            ScopeIdentity::LinuxTracked {
+                process_group: me.pid,
+                root: me.clone(),
+            }
+        } else {
+            ScopeIdentity::LinuxPrepared { nonce: [7; 16] }
+        };
+        Ok(ProcessRecord {
+            format_version: 1,
+            lifecycle: LifecycleId::from_parts(1_700_000_000_000, [3; 10])?,
+            host: HostInstanceId([5; 16]),
+            owner: me.clone(),
+            generation: GenerationId::new(1)?,
+            root: me.clone(),
+            macos_boot_session: None,
+            scope,
+            tracked_obligations: history.then(|| TrackedObligations {
+                members: vec![me.clone()],
+                escaped: false,
+            }),
+            guarantee: ContainmentGuarantee::Uncontained {
+                reason: UncontainedReason::NoDelegation,
+            },
+            entry: EntryMethod::LinuxProcessGroup,
+            state: LifecycleState::StopUnproved,
+            ownership_release: None,
+            exit_status: None,
+            observed_at_unix_ns: 1,
+            argv_sha256: [0; 32],
+        })
+    }
+
+    /// Only a Linux tracked record without retained history is blamed on its
+    /// age; a record with history, or no record, reports the observation.
+    #[test]
+    fn only_a_history_less_linux_tracked_record_is_a_legacy_cause()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let legacy = record(true, false)?;
+        assert_eq!(
+            UnprovedCause::of(Some(&legacy)),
+            UnprovedCause::LegacyRecord
+        );
+        assert_eq!(
+            UnprovedCause::of(Some(&record(true, true)?)),
+            UnprovedCause::Observed
+        );
+        assert_eq!(
+            UnprovedCause::of(Some(&record(false, false)?)),
+            UnprovedCause::Observed
+        );
+        assert_eq!(UnprovedCause::of(None), UnprovedCause::Observed);
+        Ok(())
     }
 }

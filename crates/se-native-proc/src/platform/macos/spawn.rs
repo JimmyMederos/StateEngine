@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
     mem::MaybeUninit,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream},
     },
     path::Path,
@@ -41,18 +41,10 @@ fn check(api: &str, code: i32) -> ProcResult<()> {
     }
     Ok(())
 }
+/// A close-on-exec copy above the standard streams and the helper's fixed
+/// control/event slots (3 and 4).
 fn duplicate(file: &File) -> ProcResult<File> {
-    // SAFETY: retained source; a new close-on-exec descriptor above the helper slots.
-    let raw = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if raw < 0 {
-        return Err(native(
-            ProcErrorCode::LaunchFailed,
-            "duplicate attach endpoint",
-            io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: successful fcntl returns exclusive descriptor ownership.
-    Ok(unsafe { File::from_raw_fd(raw) })
+    crate::child_descriptors::duplicate_from(file, 10, "duplicate attach endpoint")
 }
 fn pair() -> ProcResult<(File, File)> {
     // std serializes its close-on-exec fallback with std process creation;
@@ -113,7 +105,12 @@ impl Drop for Actions {
 }
 struct Attributes(libc::posix_spawnattr_t);
 impl Attributes {
-    fn new(new_session: bool) -> ProcResult<Self> {
+    /// Every launch, headless or PTY bridge, gets its own session: it can
+    /// never share the owner's session, receive the owner terminal's
+    /// job-control signals (SIGHUP, SIGINT, SIGTSTP) or reach its controlling
+    /// terminal through /dev/tty. A new session also makes the child its own
+    /// process group leader (pgid == pid), the tracked group's anchor.
+    fn new() -> ProcResult<Self> {
         let mut value = MaybeUninit::uninit();
         // SAFETY: native constructor initializes the exact opaque output on success.
         check("posix_spawnattr_init", unsafe {
@@ -141,19 +138,11 @@ impl Attributes {
         check("posix_spawnattr_setsigdefault", unsafe {
             libc::posix_spawnattr_setsigdefault(&mut value.0, &mask)
         })?;
-        let group_flag = if new_session {
-            // macOS <spawn.h> POSIX_SPAWN_SETSID (0x0400, macOS 10.15+); not exported by libc 0.2.191 on Apple.
-            // Creates a new session and sets pgid == pid atomically, enabling TIOCSCTTY on the PTY slave.
-            const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
-            POSIX_SPAWN_SETSID as _
-        } else {
-            // SAFETY: zero requests the new child's own PID as its process group.
-            check("posix_spawnattr_setpgroup", unsafe {
-                libc::posix_spawnattr_setpgroup(&mut value.0, 0)
-            })?;
-            libc::POSIX_SPAWN_SETPGROUP
-        };
-        let flags = group_flag
+        // macOS <spawn.h> POSIX_SPAWN_SETSID (0x0400, macOS 10.15+); not
+        // exported by libc 0.2.191 on Apple. It creates the new session and
+        // sets pgid == pid atomically in the spawn, before the child runs.
+        const POSIX_SPAWN_SETSID: libc::c_int = 0x0400;
+        let flags = POSIX_SPAWN_SETSID
             | libc::POSIX_SPAWN_SETSIGMASK
             | libc::POSIX_SPAWN_SETSIGDEF
             | libc::POSIX_SPAWN_CLOEXEC_DEFAULT;
@@ -177,8 +166,12 @@ pub(super) fn begin(spec: LaunchSpec, helper: &Path) -> ProcResult<Child> {
     let payload = attach::Payload::encode(&spec)?;
     let helper = CString::new(helper.as_os_str().as_bytes())
         .map_err(|_| input("helper image", "NUL is not permitted"))?;
-    let entry =
-        CString::new(attach::ENTRY).map_err(|_| input("helper entry", "NUL is not permitted"))?;
+    let entry = if spec.window == Some(WindowSpec::UnixPtyBridge) {
+        attach::TERMINAL_ENTRY
+    } else {
+        attach::ENTRY
+    };
+    let entry = CString::new(entry).map_err(|_| input("helper entry", "NUL is not permitted"))?;
     let arguments = [
         helper.as_ptr().cast_mut(),
         entry.as_ptr().cast_mut(),
@@ -204,7 +197,7 @@ pub(super) fn begin(spec: LaunchSpec, helper: &Path) -> ProcResult<Child> {
     }
     actions.dup(&child_control, attach::CONTROL)?;
     actions.dup(&child_events, attach::EVENTS)?;
-    let attributes = Attributes::new(spec.window == Some(WindowSpec::UnixPtyBridge))?;
+    let attributes = Attributes::new()?;
     // Allocate all retained bookkeeping before the child can exist.
     let protocol = Vec::with_capacity(8);
     let mut pid: libc::pid_t = 0;

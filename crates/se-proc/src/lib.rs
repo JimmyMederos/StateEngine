@@ -10,10 +10,10 @@ extern crate self as se_proc;
 
 #[cfg(windows)]
 pub use se_native_proc::process_has_package_identity;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub use se_native_proc::reclaim_unused_allocator_pages;
 #[cfg(windows)]
 pub use se_native_proc::windows_directory;
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub use se_native_proc::{reclaim_unused_allocator_pages, release_read_only_mapped_pages};
 #[cfg(unix)]
 pub use se_state_files::advisory_lock;
 

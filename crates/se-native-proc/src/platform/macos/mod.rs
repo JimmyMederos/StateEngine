@@ -174,18 +174,17 @@ impl Driver {
                 reason: "record has no retained original members or escape history; retain custody as unproved".into(),
             })
         })?;
-        if history.members.len() > limits.max_diagnostic_members as usize {
-            return Err(capacity(
-                "retained tracked identities",
-                limits.max_diagnostic_members as u64,
-            ));
-        }
+        let (tracked, escaped) = crate::tracked_history::restore_retained(
+            history,
+            root,
+            limits.max_diagnostic_members as usize,
+        )?;
         Ok(Scope {
             image_custody: None,
             child: None,
             launch: None,
             recovered: Some(root.clone()),
-            tracked: history.members.clone(),
+            tracked,
             group: Some(*process_group),
             registrations: Vec::new(),
             watch: watch::Watch::new(limits.max_diagnostic_members as usize)?,
@@ -194,7 +193,7 @@ impl Driver {
             entry: record.entry,
             max_members: limits.max_diagnostic_members as usize,
             max_bytes: limits.max_observation_bytes,
-            escaped: history.escaped,
+            escaped,
             exec_seen: false,
             executable: root.image.clone(),
         })
@@ -275,11 +274,12 @@ impl Scope {
     pub fn bind_stdio(&mut self, child: StandardIo) -> ProcResult<()> {
         crate::validate::ValidatedLaunch::bind_in(&mut self.launch, child)
     }
-    pub fn retained_obligations(&self) -> TrackedObligations {
-        TrackedObligations {
+    /// Darwin records always carry history: recovery refuses one without it.
+    pub fn retained_obligations(&self) -> Option<TrackedObligations> {
+        Some(TrackedObligations {
             members: self.tracked.clone(),
             escaped: self.escaped,
-        }
+        })
     }
     fn drain_watch(&mut self) -> ProcResult<()> {
         let executed = self.watch.drain()?;
@@ -542,11 +542,13 @@ pub fn uncreated_scope(
     ))
 }
 pub fn process_attach_entry(args: &[std::ffi::OsString]) -> Option<ProcResult<()>> {
-    if args.get(1).is_none_or(|arg| arg != attach::ENTRY) {
-        return None;
-    }
+    let acquire_terminal = match args.get(1).and_then(|arg| arg.to_str()) {
+        Some(attach::ENTRY) => false,
+        Some(attach::TERMINAL_ENTRY) => true,
+        _ => return None,
+    };
     Some(if args.len() == 2 {
-        attach::entry()
+        attach::entry(acquire_terminal)
     } else {
         Err(input(
             "process attach entry",

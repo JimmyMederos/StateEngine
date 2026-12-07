@@ -121,16 +121,22 @@ impl Scope {
         } else {
             Population::Unknown
         };
-        let incomplete = self.escaped || (!anchored && !live.is_empty());
+        let unproved = self.escape.unproved_reason().or_else(|| {
+            (!anchored && !live.is_empty()).then_some(
+                "no original tracked member anchors the group, so its continuity is unproved; unobserved descendants may remain",
+            )
+        });
         Ok(ScopeObservation {
             scope: self.scope.clone(),
             remaining: RemainingScope {
                 population,
                 known_live: live,
-                extent: if incomplete {
-                    EnumerationExtent::Partial { reason: "original group continuity or an escaped member is unproved; unobserved descendants may remain".into(), omitted: None }
-                } else {
-                    EnumerationExtent::Complete
+                extent: match unproved {
+                    Some(reason) => EnumerationExtent::Partial {
+                        reason: reason.into(),
+                        omitted: None,
+                    },
+                    None => EnumerationExtent::Complete,
                 },
                 observed_at_unix_ns: now()?,
             },
@@ -236,7 +242,7 @@ impl Scope {
                 // A census miss or an exec within the group is not an escape.
                 // Retain escape debt only after a same-birth live membership read.
                 if current_group != group {
-                    self.escaped = true;
+                    self.escape.witness_escape();
                 }
                 if let Some(previous) = live.iter_mut().find(|p| same_birth(p, &member.identity)) {
                     *previous = member.identity;
