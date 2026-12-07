@@ -58,7 +58,13 @@ impl DirtySet {
     /// Note that changes were lost (a watch overflow or failure), so only a
     /// full reconcile can tell what changed.
     pub fn lose(&mut self) {
+        self.serial += 1;
         self.dropped += 1;
+    }
+
+    /// Changes that arrived while an attempted reconcile was failing.
+    pub(crate) fn revision(&self) -> u64 {
+        self.serial
     }
 
     pub fn overflowed(&self) -> bool {

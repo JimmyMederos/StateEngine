@@ -25,9 +25,15 @@ mod host_fixture;
 mod support;
 
 use se_atlas_host::{
-    atlas_owner::records::{Fed, chunk},
+    atlas_owner::{
+        Service,
+        records::{Fed, chunk},
+    },
     atlas_records::AtlasRecordReader,
-    atlas_runtime::record_fence::{RecordFeedFence, RecordFeedScope},
+    atlas_runtime::{
+        read_port::AtlasReadPort,
+        record_fence::{RecordFeedFence, RecordFeedScope},
+    },
     host::{AtlasHost, BoxedWork, HostFuture},
 };
 use se_atlas_service::{RecordCheck, Root, RootSpec};
@@ -57,7 +63,10 @@ use std::{
     fs,
     num::NonZeroU32,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -73,11 +82,12 @@ struct TurnFact {
     key: RecordKey,
 }
 
-/// Reader-side host double: real committed store, no background work.
+/// Run the real Atlas owner and record store without a host listener.
 struct FeedHost {
     reader: Arc<SqliteReader>,
     generation: Generation,
     fence: Arc<RecordFeedFence>,
+    background_passes: AtomicUsize,
 }
 
 impl AtlasHost for FeedHost {
@@ -117,25 +127,23 @@ impl AtlasHost for FeedHost {
     fn run_background_owned(
         &self,
         _timeout: Duration,
-        _work: BoxedWork,
+        work: BoxedWork,
     ) -> HostFuture<'_, Box<dyn Any + Send>> {
-        Box::pin(async {
-            Err(SeError::invalid(
-                "Atlas host test double",
-                "no background work in this test",
-            ))
+        Box::pin(async move {
+            let result = self.run_owned(Duration::from_secs(5), work).await;
+            self.background_passes.fetch_add(1, Ordering::Release);
+            result
         })
     }
     fn run_owned(
         &self,
         _remaining: Duration,
-        _work: BoxedWork,
+        work: BoxedWork,
     ) -> HostFuture<'_, Box<dyn Any + Send>> {
-        Box::pin(async {
-            Err(SeError::invalid(
-                "Atlas host test double",
-                "no foreground work in this test",
-            ))
+        Box::pin(async move {
+            tokio::task::spawn_blocking(work)
+                .await
+                .map_err(|error| scope::unreadable("Atlas owner test job", &error.to_string()))?
         })
     }
 }
@@ -175,6 +183,7 @@ fn transcript_text(
     source: RecordId,
     cwd: &str,
     length: u64,
+    padding: &str,
 ) -> Result<String, Box<dyn Error>> {
     let observation = Observation {
         schema: SCHEMA.to_owned(),
@@ -198,7 +207,7 @@ fn transcript_text(
     let mut record = Record::new("captured-tool", None);
     record.position = observation.position.clone();
     record.captured_tool = Some(observation);
-    Ok(serde_json::to_string(&record)?)
+    Ok(serde_json::to_string(&record)? + padding)
 }
 
 fn expected_tool_key(
@@ -233,6 +242,7 @@ fn stage_capture(
     source: RecordId,
     turn: RecordId,
     worktree: &Path,
+    padding: &str,
 ) -> Result<TurnFact, Box<dyn Error>> {
     let (mut direct, lease) = f.direct()?;
     direct.append(
@@ -248,16 +258,16 @@ fn stage_capture(
         &*lease,
     )?;
     let cwd = worktree.to_string_lossy().into_owned();
-    let mut text = transcript_text(&f.a, session, source, &cwd, 1)?;
+    let mut text = transcript_text(&f.a, session, source, &cwd, 1, padding)?;
     for _ in 0..32 {
-        let candidate = transcript_text(&f.a, session, source, &cwd, text.len() as u64)?;
+        let candidate = transcript_text(&f.a, session, source, &cwd, text.len() as u64, padding)?;
         if candidate == text {
             break;
         }
         text = candidate;
     }
     let length = text.len() as u64;
-    if transcript_text(&f.a, session, source, &cwd, length)? != text {
+    if transcript_text(&f.a, session, source, &cwd, length, padding)? != text {
         return Err("the transcript length did not converge".into());
     }
     fs::write(f.home.join("transcript.jsonl"), text.as_bytes())?;
@@ -500,7 +510,7 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
     let session = SessionId::from_parts(TURN_BASE + 1, [1; 10])?;
     let source = RecordId::from_parts(TURN_BASE + 2, [2; 10])?;
     let turn = RecordId::from_parts(TURN_BASE + 3, [3; 10])?;
-    let fact = stage_capture(&f, &session, source, turn, &worktree)?;
+    let fact = stage_capture(&f, &session, source, turn, &worktree, "")?;
     drop(host_fixture::host_from_existing(&f)?);
     let reader = Arc::new(support::present(SqliteFactory::open_reader_with_capacity(
         &f.options,
@@ -519,13 +529,15 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
         reader,
         generation: Generation::new(1)?,
         fence: Arc::new(RecordFeedFence::default()),
+        background_passes: AtomicUsize::new(0),
     };
     support::wait_until(
         support::SETTLE_TIMEOUT,
         "record feed current",
         || match chunk(&feed_host, &f.owner, &root) {
             Ok(Fed::Current) => Ok(Some(())),
-            Ok(Fed::More | Fed::Waiting) => Ok(None),
+            Ok(Fed::More | Fed::Waiting | Fed::Opening) => Ok(None),
+            Ok(Fed::Degraded | Fed::Unavailable) => Err("unexpected incomplete feed".into()),
             Err(error) => Err(format!("record chunk: {error}").into()),
         },
     )?;
@@ -546,4 +558,99 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
     assert_sql(&state_dir, &fact, &f.a)?;
     root.stop(support::STOP_TIMEOUT)?;
     Ok(())
+}
+
+#[test]
+fn owner_parks_after_a_skipped_record_and_failed_root_then_feeds_new_activity() -> Check {
+    let f = Fixture::new()?;
+    let worktree = f.home.join("worktree");
+    fs::create_dir(&worktree)?;
+    let worktree = fs::canonicalize(worktree)?;
+    let fact = stage_capture(
+        &f,
+        &SessionId::from_parts(TURN_BASE + 1, [1; 10])?,
+        RecordId::from_parts(TURN_BASE + 2, [2; 10])?,
+        RecordId::from_parts(TURN_BASE + 3, [3; 10])?,
+        &worktree,
+        &" ".repeat(8192),
+    )?;
+    let (writer_host, lease) = host_fixture::host_from_existing(&f)?;
+    let writer = writer_host.start_writer(host_fixture::options(256)?, lease)?;
+    let client = writer.client();
+    let host = Arc::new(FeedHost {
+        reader: Arc::new(support::present(SqliteFactory::open_reader(&f.options)?)?),
+        generation: Generation::new(1)?,
+        fence: Arc::new(RecordFeedFence::default()),
+        background_passes: AtomicUsize::new(0),
+    });
+    let service = Service::new(&f.home, f.owner.clone(), true, host.fence.clone())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    runtime.block_on(async {
+        let (stop, stopped) = tokio::sync::watch::channel(None::<()>);
+        let runner = tokio::spawn(service.clone().run(host.clone(), stopped));
+        let observed: Check = async {
+            wait_for_owner(|| Ok(host.background_passes.load(Ordering::Acquire) > 0)).await?;
+            let registered = |path| -> Result<se_store::Root, Box<dyn Error>> {
+                let path = NativePath::from_local(path)?;
+                Ok(se_store::Root {
+                    canonical_key: serde_json::to_vec(&path)?,
+                    path,
+                })
+            };
+            let healthy = registered(worktree)?;
+            service.observe_project(&f.project, std::slice::from_ref(&healthy))?;
+            let root = service.engine(&f.project, None)?;
+            service.observe_project(&f.project, &[healthy, registered(f.home.join("missing"))?])?;
+            wait_for_owner(|| {
+                Ok(root.summary()?.epoch.is_some()
+                    && root.feed_cursor()?.as_ref() == Some(&fact.event))
+            })
+            .await?;
+            assert!(root.feed_degraded()?);
+            assert_owner_parks(&host).await;
+
+            let fence = host
+                .fence
+                .before_scoped_write(&Scope::Project(f.project.clone()))?;
+            let committed = client
+                .submit(f.working("new record", Expected::Absent, "new-record")?)?
+                .await?;
+            drop(fence);
+            let event = committed.primary_event;
+            wait_for_owner(|| Ok(root.feed_cursor()?.as_ref() == Some(&event))).await?;
+            assert!(root.feed_degraded()?);
+            assert_owner_parks(&host).await;
+            Ok(())
+        }
+        .await;
+        stop.send(Some(()))?;
+        runner.await??;
+        service.close(host.as_ref(), support::STOP_TIMEOUT).await?;
+        observed
+    })?;
+    host_fixture::wait_drained(writer.drain(host_fixture::DRAIN_DEADLINE))??;
+    Ok(())
+}
+
+async fn wait_for_owner(mut ready: impl FnMut() -> Result<bool, Box<dyn Error>>) -> Check {
+    tokio::time::timeout(support::SETTLE_TIMEOUT, async {
+        while !ready()? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+async fn assert_owner_parks(host: &FeedHost) {
+    let before = host.background_passes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let additional = host.background_passes.load(Ordering::Acquire) - before;
+    // A root finishing preparation may already have a notice queued.
+    assert!(
+        additional <= 2,
+        "owner ran {additional} more passes with no new activity"
+    );
 }

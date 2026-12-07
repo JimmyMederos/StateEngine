@@ -3,15 +3,17 @@
 //! for [`DEBOUNCE`] after the last event (at most [`MAX_DEBOUNCE`] after the
 //! first) and written path by path, with lazy delta compaction when due.
 //! Every long loop checks for a stop between files, so shutdown is prompt.
+mod batch;
+
 use crate::{
-    dirty::{Change, DirtyPath},
     filter, githead,
-    ignores::{self, Ignores},
-    reconcile, records,
+    ignores::Ignores,
+    records,
     root::{FeedReceipt, Msg, Shared},
     settle::{Phase, Watch},
     watch::Watcher,
 };
+use batch::ReconcileFailure;
 use se_atlas_index::{
     IndexError,
     custody::IndexSourceRoot,
@@ -44,30 +46,27 @@ const HEAD_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 type Outcome<T> = std::result::Result<T, String>;
 
-pub(crate) fn run(shared: &Arc<Shared>, receiver: &Receiver<Msg>) {
-    let mut engine = match Engine::open(shared) {
+pub(crate) fn run(shared: &Arc<Shared>, receiver: &Receiver<Msg>, on_available: impl Fn()) {
+    let prepared = Engine::open(shared).and_then(|mut engine| {
+        engine.prepare()?;
+        Ok(engine)
+    });
+    let mut engine = match prepared {
         Ok(engine) => engine,
         Err(reason) => {
+            // Readers keep seeing the failure reason until the stop.
             set_phase(shared, Phase::Failed(reason));
+            on_available();
             refuse_feeds(receiver);
             return;
         }
     };
-    let prepared = engine.prepare();
-    if prepared.is_ok() {
-        engine.serve(receiver);
-    }
+    on_available();
+    engine.serve(receiver, &on_available);
     if let Some(watcher) = engine.watcher.take() {
         watcher.stop();
     }
-    match prepared {
-        // Readers keep seeing why, not a closed index, until the stop.
-        Err(reason) => {
-            set_phase(shared, Phase::Failed(reason));
-            refuse_feeds(receiver);
-        }
-        Ok(()) => set_phase(shared, Phase::Stopped),
-    }
+    set_phase(shared, Phase::Stopped);
 }
 
 fn set_phase(shared: &Shared, phase: Phase) {
@@ -123,6 +122,7 @@ struct Engine<'a> {
     last_reconcile: Instant,
     last_retry: Instant,
     watch_backoff: Option<(Instant, u32)>,
+    reconcile_failure: Option<ReconcileFailure>,
     jobs: u64,
     rebuild: bool,
     /// File counts written since readers last saw them, published with
@@ -172,6 +172,7 @@ impl<'a> Engine<'a> {
             last_reconcile: Instant::now(),
             last_retry: Instant::now(),
             watch_backoff: None,
+            reconcile_failure: None,
             jobs: 0,
             rebuild: rebuild.is_some(),
             counted: Counted::default(),
@@ -211,29 +212,17 @@ impl<'a> Engine<'a> {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        // Arm before building, so edits made during the build are not lost.
-        let dirs = self.directories().map_err(|e| e.to_string())?;
-        self.arm(&dirs);
-        if self.rebuild || done == 0 {
-            self.cold(None).map_err(|e| e.to_string())?;
-        } else {
-            set_phase(self.shared, Phase::Reconciling);
-            self.reconcile().map_err(|e| e.to_string())?;
+        self.rebuild |= done == 0;
+        let revision = self.shared.dirty().map_err(|e| e.to_string())?.revision();
+        // Recursive watches need no prior discovery of individual directories.
+        if !cfg!(target_os = "linux") {
+            self.arm(&[]);
         }
+        self.reconcile_batch(revision, false);
         self.record_head();
         self.refresh();
         settle_phase(self.shared);
         Ok(())
-    }
-
-    /// Every directory discovery enters, empty ones included, where each
-    /// needs its own watch.
-    fn directories(&self) -> se_atlas_index::Result<Vec<String>> {
-        if cfg!(target_os = "linux") {
-            Ok(walk::discover(&self.source, &walk_options())?.directories)
-        } else {
-            Ok(Vec::new())
-        }
     }
 
     fn arm(&mut self, directories: &[String]) {
@@ -254,10 +243,7 @@ impl<'a> Engine<'a> {
                 }
             }
             Err(reason) => {
-                let n = self.watch_backoff.map_or(0, |(_, n)| n).saturating_add(1);
-                let delay = Duration::from_secs(60u64 << n.saturating_sub(1).min(4))
-                    .min(Duration::from_secs(600));
-                self.watch_backoff = Some((Instant::now() + delay, n));
+                self.seed_watch_backoff();
                 if let Ok(mut progress) = self.shared.progress() {
                     progress.watch = Watch::Failed(reason);
                 }
@@ -265,25 +251,73 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn discover_watched(&mut self) -> se_atlas_index::Result<walk::Discovery> {
-        let mut d = walk::discover(&self.source, &walk_options())?;
-        for _ in 0..4 {
-            if !cfg!(target_os = "linux")
-                || self
-                    .watcher
-                    .as_ref()
-                    .is_none_or(|watcher| watcher.covers(&d.directories))
-            {
+    fn seed_watch_backoff(&mut self) {
+        let n = self.watch_backoff.map_or(0, |(_, n)| n).saturating_add(1);
+        let delay = (60u64 << n.saturating_sub(1).min(4)).min(600);
+        self.watch_backoff = Some((Instant::now() + Duration::from_secs(delay), n));
+    }
+
+    fn discover(&mut self) -> se_atlas_index::Result<walk::Discovery> {
+        let due = self.watch_due();
+        let mut failure = match walk::discover_for_watch(&self.source, &walk_options()) {
+            Ok(discovery) => return Ok(discovery),
+            Err(failure) => failure,
+        };
+        let expanded = cfg!(target_os = "linux")
+            && self
+                .watcher
+                .as_ref()
+                .is_some_and(|watch| watch.missing(&mut failure.directories, true));
+        if expanded || self.needs_watch() && due {
+            self.arm(&failure.directories);
+            if self.watcher.is_some() {
+                return walk::discover(&self.source, &walk_options());
+            }
+        }
+        Err(failure.error)
+    }
+
+    fn discover_watched(&mut self, rules_changed: bool) -> se_atlas_index::Result<walk::Discovery> {
+        let mut d = self.discover()?;
+        for attempt in 0..4 {
+            let expand = cfg!(target_os = "linux")
+                && (attempt == 0 && rules_changed
+                    || self
+                        .watcher
+                        .as_ref()
+                        .is_some_and(|watch| watch.missing(&mut d.directories, false)));
+            if !expand && (!self.needs_watch() || !self.watch_due()) {
                 return Ok(d);
             }
+            // Drop watches for newly ignored directories and catch edits during the swap.
             self.arm(&d.directories);
             if self.watcher.is_none() {
                 return Ok(d);
             }
-            d = walk::discover(&self.source, &walk_options())?;
+            d = self.discover()?;
         }
         self.lose();
         Ok(d)
+    }
+
+    /// Retire a watcher whose thread failed after arming; the backoff holds the re-arm off.
+    fn watch_due(&mut self) -> bool {
+        if self.watcher.is_some() && self.needs_watch() {
+            if let Some(watcher) = self.watcher.take() {
+                watcher.stop();
+            }
+            if self.watch_backoff.is_none() {
+                self.seed_watch_backoff();
+            }
+        }
+        self.watch_backoff
+            .is_none_or(|(at, _)| Instant::now() >= at)
+    }
+
+    fn needs_watch(&self) -> bool {
+        self.shared
+            .progress()
+            .is_ok_and(|p| !matches!(p.watch, Watch::Armed { .. }))
     }
 
     /// Rebuild the store. Files the build could not read are counted, and a
@@ -304,7 +338,7 @@ impl<'a> Engine<'a> {
             walk: walk_options(),
             ..BuildOptions::default()
         };
-        let d = discovery.map_or_else(|| self.discover_watched(), Ok)?;
+        let d = discovery.map_or_else(|| self.discover_watched(false), Ok)?;
         let report = self
             .store
             .cold_build_with_discovery(&self.source, &options, d)?;
@@ -334,39 +368,6 @@ impl<'a> Engine<'a> {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Resolver::new(paths.iter().map(String::as_str)))
-    }
-
-    /// Re-index what changed since the store was last written, and remove
-    /// what discovery no longer lists (deleted, newly ignored or denied).
-    fn reconcile(&mut self) -> se_atlas_index::Result<()> {
-        if self.shared.stopping() {
-            return Ok(());
-        }
-        self.last_reconcile = Instant::now();
-        let discovery = self.discover_watched()?;
-        let delta = reconcile::changed(&self.store, &self.source, &discovery.files)?;
-        if delta.changed.len() + delta.gone.len() > 2_000.max(discovery.files.len() / 2) {
-            return self.cold(Some(discovery));
-        }
-        self.resolver = Resolver::new(discovery.files.iter().map(String::as_str));
-        self.unnamed_failed = 0;
-        self.failed
-            .retain(|path| discovery.files.binary_search(path).is_ok());
-        self.failed.extend(delta.failed);
-        for path in delta.gone.iter().take_while(|_| !self.shared.stopping()) {
-            self.forget(path);
-        }
-        for path in delta.changed.iter().take_while(|_| !self.shared.stopping()) {
-            self.index(path);
-        }
-        // The listing is authoritative once its delta is written; recording it
-        // earlier would count the delta's new files twice.
-        self.record_discovery(
-            discovery.complete,
-            discovery.files.len(),
-            u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
-        );
-        Ok(())
     }
 
     /// Index one path, retrying once a file that changed while it was read.
@@ -412,15 +413,15 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn serve(&mut self, receiver: &Receiver<Msg>) {
+    fn serve(&mut self, receiver: &Receiver<Msg>, on_available: &impl Fn()) {
         loop {
+            let recovering = self.reconcile_failure.is_some();
             let pending = self.shared.dirty().is_ok_and(|dirty| !dirty.is_empty());
-            let wait = if pending || self.head_waiting.is_some() {
-                DEBOUNCE
-            } else {
-                IDLE_TICK
+            let message = match self.wait_duration(pending) {
+                Some(wait) => receiver.recv_timeout(wait),
+                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
-            match receiver.recv_timeout(wait) {
+            match message {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Ok(Msg::Wake) if self.debounce(receiver) => return,
                 Ok(Msg::Wake) => self.flush(),
@@ -432,6 +433,9 @@ impl<'a> Engine<'a> {
             }
             if self.shared.stopping() {
                 return;
+            }
+            if recovering && self.reconcile_failure.is_none() {
+                on_available();
             }
         }
     }
@@ -460,20 +464,13 @@ impl<'a> Engine<'a> {
         if self.head_waiting.is_some() {
             self.record_head();
         }
-        let unwatched = self
-            .shared
-            .progress()
-            .is_ok_and(|p| !matches!(p.watch, Watch::Armed { .. }));
+        if self.reconcile_failure.is_some() {
+            self.flush();
+            return;
+        }
         let retry = (!self.failed.is_empty() || self.unnamed_failed > 0)
             && self.last_retry.elapsed() >= RETRY_FAILED;
-        if unwatched && self.last_reconcile.elapsed() >= UNWATCHED_RECONCILE {
-            if self
-                .watch_backoff
-                .is_none_or(|(at, _)| Instant::now() >= at)
-                && let Ok(dirs) = self.directories()
-            {
-                self.arm(&dirs);
-            }
+        if self.needs_watch() && self.last_reconcile.elapsed() >= UNWATCHED_RECONCILE {
             self.lose();
             self.flush();
         } else if retry {
@@ -483,100 +480,6 @@ impl<'a> Engine<'a> {
         } else {
             self.compact();
         }
-    }
-
-    /// Try unreadable files again, so a transient lock (an antivirus scan,
-    /// a sharing violation) recovers to current without an edit.
-    fn retry(&mut self) {
-        self.last_retry = Instant::now();
-        if self.unnamed_failed > 0 {
-            self.lose();
-            self.flush();
-            return;
-        }
-        let failed: Vec<String> = self.failed.iter().cloned().collect();
-        for path in &failed {
-            if self.shared.stopping() {
-                return;
-            }
-            self.index(path);
-        }
-        self.refresh();
-    }
-
-    fn lose(&self) {
-        if let Ok(mut dirty) = self.shared.dirty() {
-            dirty.lose();
-        }
-    }
-
-    /// Commit every dirty path; reconcile first when changes were lost or an
-    /// ignore rule file changed.
-    fn flush(&mut self) {
-        let Ok((paths, overflowed, token)) = self
-            .shared
-            .dirty()
-            .map(|d| (d.snapshot(), d.overflowed(), d.begin_reconcile()))
-        else {
-            return;
-        };
-        if let Ok(mut progress) = self.shared.progress() {
-            progress.batch_running = true;
-        }
-        let rules = paths.iter().any(|dirty| ignores::is_rule_file(&dirty.path));
-        let removed = paths.iter().any(|dirty| dirty.change == Change::Removed);
-        if rules || overflowed || removed {
-            self.ignores.clear();
-        }
-        if rules {
-            // A per-directory watch must also cover folders a rule stopped
-            // ignoring; the reconcile below catches what the swap misses.
-            if cfg!(target_os = "linux")
-                && let Ok(dirs) = self.directories()
-            {
-                self.arm(&dirs);
-            }
-        }
-        if overflowed || rules {
-            match self.reconcile() {
-                Ok(()) if overflowed => {
-                    let _ = self.shared.dirty().map(|mut d| d.end_reconcile(token));
-                }
-                Ok(()) => {}
-                Err(error) => set_phase(self.shared, Phase::Failed(error.to_string())),
-            }
-        }
-        let mut done = Vec::with_capacity(paths.len());
-        for path in &paths {
-            if self.shared.stopping() {
-                break;
-            }
-            self.commit(path);
-            done.push(path);
-        }
-        if let Ok(mut dirty) = self.shared.dirty() {
-            done.into_iter()
-                .for_each(|p| dirty.settle(&p.path, p.serial));
-        }
-        self.compact();
-        self.refresh();
-    }
-
-    /// Write one dirty path. A path the ignore rules exclude is removed, not
-    /// read; a removed name also drops every indexed file below it.
-    fn commit(&mut self, path: &DirtyPath) {
-        if path.change == Change::Removed {
-            match reconcile::under(&self.store, &path.path) {
-                Ok(children) => children.iter().for_each(|child| self.index(child)),
-                // Unknown children: the next pass reconciles the tree.
-                Err(_) => self.lose(),
-            }
-        }
-        if self.ignores.ignored(&self.source, &path.path) {
-            self.forget(&path.path);
-            return;
-        }
-        self.index(&path.path);
     }
 
     fn compact(&mut self) {
@@ -672,6 +575,9 @@ impl<'a> Engine<'a> {
     }
 
     fn feed(&mut self, feed: &se_types::code::RecordFeed) -> se_types::Result<FeedReceipt> {
+        if let Phase::Failed(reason) = &self.shared.progress()?.phase {
+            return Err(crate::error::unavailable(reason));
+        }
         records::apply(self.store.connection(), &self.shared.spec.project, feed)
     }
 }
@@ -683,13 +589,14 @@ pub(crate) fn feed_state(shared: &Shared) -> se_types::Result<(Option<se_types::
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{batch::RECONCILE_RETRIES, *};
+    use crate::dirty::{Change, DirtyPath};
     use crate::root::{RootSpec, Shared};
-    use se_atlas_index::store::PathOutcome;
     use se_types::{ProjectId, code::RootId};
     use std::path::PathBuf;
 
-    /// A scratch dir one test owns; unique per process and run, gone on drop.
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
     struct Scratch(PathBuf);
 
     impl Drop for Scratch {
@@ -698,7 +605,7 @@ mod tests {
         }
     }
 
-    fn scratch_dir(label: &str) -> std::io::Result<PathBuf> {
+    fn fresh_root(label: &str) -> Result<(Arc<Shared>, Scratch), Box<dyn std::error::Error>> {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let path = std::env::temp_dir().join(format!(
             "se-atlas-service-{label}-{}-{}",
@@ -709,7 +616,15 @@ mod tests {
         std::fs::create_dir_all(&path)?;
         #[cfg(unix)]
         let path = std::fs::canonicalize(&path)?;
-        Ok(path)
+        let scratch = Scratch(path);
+        std::fs::create_dir(scratch.0.join("source"))?;
+        let (shared, _mailbox) = Shared::new(RootSpec {
+            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
+            source: scratch.0.join("source"),
+            directory: scratch.0.join("index"),
+        });
+        Ok((shared, scratch))
     }
 
     fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
@@ -721,17 +636,49 @@ mod tests {
     }
 
     #[test]
-    fn a_watcher_failure_during_startup_preserves_retry_state()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = Scratch(scratch_dir("watch-startup")?);
+    fn reconcile_retries_back_off_then_wait_for_new_dirty_work() -> TestResult {
+        let (shared, scratch) = fresh_root("reconcile-retry")?;
         let source = scratch.0.join("source");
-        std::fs::create_dir(&source)?;
-        let (shared, _writer_mailbox) = Shared::new(RootSpec {
-            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
-            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
-            source,
-            directory: scratch.0.join("index"),
-        });
+        let mut engine = Engine::open(&shared)?;
+        let rule = source.join(".atlasignore");
+        std::fs::write(&rule, vec![b'#'; 65_537])?;
+        shared.dirty()?.lose();
+        engine.flush();
+        assert!(matches!(shared.progress()?.phase, Phase::Failed(_)));
+        for (index, delay) in RECONCILE_RETRIES.into_iter().enumerate() {
+            let failure = engine.reconcile_failure.as_ref().ok_or("retry missing")?;
+            let (at, attempt) = failure.next.ok_or("retry missing")?;
+            assert_eq!(attempt, index);
+            assert!(at.saturating_duration_since(Instant::now()) <= delay);
+            let walked = engine.last_reconcile;
+            engine.idle(true);
+            assert_eq!(engine.last_reconcile, walked);
+            // Simulate the deadline without sleeping or depending on CPU load.
+            let retry = engine.reconcile_failure.as_mut().ok_or("retry missing")?;
+            retry.next = Some((Instant::now(), attempt));
+            engine.idle(true);
+        }
+        assert_eq!(engine.wait_duration(true), None);
+        let walked = engine.last_reconcile;
+        engine.flush();
+        assert_eq!(engine.last_reconcile, walked);
+        assert!(shared.dirty()?.overflowed());
+        // Stop the watch first: its async event for the rewrite below would race the manual mark.
+        if let Some(watcher) = engine.watcher.take() {
+            watcher.stop();
+        }
+        std::fs::write(&rule, "# ordinary ignore rule\n")?;
+        shared.dirty()?.mark(".atlasignore", Change::Modified);
+        engine.flush();
+        assert_eq!(shared.progress()?.phase, Phase::Ready);
+        assert!(engine.reconcile_failure.is_none());
+        assert!(shared.dirty()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_watcher_failure_during_startup_preserves_retry_state() -> TestResult {
+        let (shared, _scratch) = fresh_root("watch-startup")?;
         let mut engine = Engine::open(&shared)?;
         let retry = Some((Instant::now(), 2));
         engine.watch_backoff = retry;
@@ -756,11 +703,11 @@ mod tests {
             .checked_sub(UNWATCHED_RECONCILE)
             .ok_or("cannot set the retry deadline")?;
         engine.idle(false);
-        engine
+        let rearmed = engine
             .watcher
             .take()
-            .ok_or("failed watch was not rearmed")?
-            .stop();
+            .ok_or("failed watch was not rearmed")?;
+        rearmed.stop();
         assert_eq!(published, Some(Watch::Armed { directories: 1 }));
         assert_eq!(watch_after_start, Watch::Failed(reason.into()));
         assert_eq!(retry_after_start, retry);
@@ -769,25 +716,31 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_post_arm_watch_failure_defers_rearming() -> TestResult {
+        let (shared, _scratch) = fresh_root("watch-defer")?;
+        let mut engine = Engine::open(&shared)?;
+        engine.arm(&[]);
+        assert!(engine.watcher.is_some());
+        shared.progress()?.watch = Watch::Failed("the watch stopped".into());
+        shared.dirty()?.lose();
+        engine.flush();
+        assert!(matches!(shared.progress()?.watch, Watch::Failed(_)));
+        assert!(engine.watch_backoff.is_some());
+        assert!(engine.watcher.is_none());
+        Ok(())
+    }
+
     /// A removal reported for a file the ignore rules exclude is a forget,
     /// even while the file is still on disk: it is never re-indexed.
     #[test]
-    fn a_removed_ignored_file_is_forgotten_not_indexed() -> Result<(), Box<dyn std::error::Error>> {
-        let scratch = Scratch(scratch_dir("ignored-remove")?);
+    fn a_removed_ignored_file_is_forgotten_not_indexed() -> TestResult {
+        let (shared, scratch) = fresh_root("ignored-remove")?;
         let source = scratch.0.join("source");
-        std::fs::create_dir_all(&source)?;
         std::fs::write(source.join("scratch.txt"), b"still on disk\n")?;
-
-        let (shared, _writer_mailbox) = Shared::new(RootSpec {
-            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
-            root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
-            source: source.clone(),
-            directory: scratch.0.join("index"),
-        });
         let mut engine = Engine::open(&shared)?;
 
-        // The state before the rule: the file was indexed, then a rule
-        // excluded it while it stayed on disk.
+        // The state before the rule: indexed, then excluded while still on disk.
         let outcome =
             engine
                 .store
@@ -804,11 +757,8 @@ mod tests {
             serial: 1,
         });
 
-        assert_eq!(
-            file_count(&engine.store, "scratch.txt")?,
-            0,
-            "an ignored file is forgotten, not re-indexed"
-        );
+        let count = file_count(&engine.store, "scratch.txt")?;
+        assert_eq!(count, 0, "forgotten, not re-indexed");
         assert!(engine.failed.is_empty());
         Ok(())
     }

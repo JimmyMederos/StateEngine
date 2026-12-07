@@ -228,17 +228,16 @@ impl ChangeBaseline {
             };
             return full.map(Self::ObservedCommit).ok_or_else(invalid);
         }
-        let scale = match text.as_bytes().last() {
-            Some(b's') => 1_000u64,
-            Some(b'm') => 60_000,
-            Some(b'h') => 3_600_000,
-            Some(b'd') => 86_400_000,
-            _ => 0,
-        };
-        let count = &text[..text.len().saturating_sub(1)];
-        if scale > 0 && digits(count) {
-            let ago = count.parse::<u64>().ok().and_then(|n| n.checked_mul(scale));
-            return Ok(Self::RelativeMillis(ago.ok_or_else(invalid)?));
+        for (unit, scale) in [
+            ('s', 1_000),
+            ('m', 60_000),
+            ('h', 3_600_000),
+            ('d', 86_400_000),
+        ] {
+            if let Some(count) = text.strip_suffix(unit).filter(|count| digits(count)) {
+                let ago = count.parse::<u64>().ok().and_then(|n| n.checked_mul(scale));
+                return Ok(Self::RelativeMillis(ago.ok_or_else(invalid)?));
+            }
         }
         if let Some(time) = iso_millis(text) {
             return Ok(Self::ObservedUnixMillis(time));

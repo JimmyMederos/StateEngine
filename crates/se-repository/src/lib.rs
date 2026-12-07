@@ -39,6 +39,18 @@ pub struct Facts {
 pub enum Read {
     Known(Facts),
     Fallback(String),
+    Unreadable(String),
+}
+
+enum ScanError {
+    Fallback(String),
+    Unreadable(&'static str),
+}
+
+impl From<String> for ScanError {
+    fn from(reason: String) -> Self {
+        Self::Fallback(reason)
+    }
 }
 
 static SCANS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
@@ -69,51 +81,55 @@ impl Drop for Flight {
 pub fn observe(root: &Path, deadline: Instant) -> Read {
     match read(root, deadline) {
         Ok(facts) => Read::Known(facts),
-        Err(reason) => Read::Fallback(reason),
+        Err(ScanError::Fallback(reason)) => {
+            // The command-line observer must pass the same v4 guard. Failure
+            // to finish that check cannot authorize an unbounded fallback.
+            let root = root.to_owned();
+            match scan(deadline, move || backend::check_fallback_index(&root)) {
+                Ok(Some(())) => Read::Fallback(reason),
+                Ok(None) => Read::Unreadable("deadline expired checking the Git index".into()),
+                Err(ScanError::Fallback(reason)) => Read::Unreadable(reason),
+                Err(ScanError::Unreadable(reason)) => Read::Unreadable(reason.into()),
+            }
+        }
+        Err(ScanError::Unreadable(reason)) => Read::Unreadable(reason.into()),
     }
 }
 
-fn read(root: &Path, deadline: Instant) -> Result<Facts, String> {
+fn read(root: &Path, deadline: Instant) -> Result<Facts, ScanError> {
     // Reopen metadata/configuration on every call. No cached dirtiness or
     // repository handle can conceal a global configuration change.
     let prepared = backend::Prepared::open(root)?;
-    let facts = prepared.facts().clone();
-    if facts.head.is_none() || Instant::now() >= deadline {
-        return Ok(facts);
+    let mut facts = prepared.facts().clone();
+    if facts.head.is_some() && Instant::now() < deadline {
+        facts.dirty = scan(deadline, move || {
+            let _flight = Flight::reserve(prepared.key().to_owned())?;
+            prepared.scan()
+        })?;
     }
-    scan(facts, prepared.key().to_owned(), deadline, move || {
-        prepared.scan()
-    })
+    Ok(facts)
 }
 
-fn scan(
-    mut facts: Facts,
-    key: PathBuf,
+fn scan<T: Send + 'static>(
     deadline: Instant,
-    work: impl FnOnce() -> Result<bool, String> + Send + 'static,
-) -> Result<Facts, String> {
-    let flight = Flight::reserve(key)?;
+    work: impl FnOnce() -> Result<T, ScanError> + Send + 'static,
+) -> Result<Option<T>, ScanError> {
+    if Instant::now() >= deadline {
+        return Ok(None);
+    }
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("repository-status".into())
         .spawn(move || {
-            let _flight = flight;
-            let result = work();
-            // A caller that timed out has dropped its receiver. Completion
-            // still releases this flight; it never publishes an old snapshot.
-            let _ = sender.send(result);
+            let _ = sender.send(work());
         })
         .map_err(|error| format!("cannot start working-tree scan: {error}"))?;
-    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return Ok(facts);
-    };
-    match receiver.recv_timeout(remaining) {
-        Ok(result) if Instant::now() < deadline => facts.dirty = Some(result?),
-        Ok(_) => {}
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
+    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Err(error @ ScanError::Unreadable(_))) => Err(error),
+        Ok(result) if Instant::now() < deadline => result.map(Some),
+        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            return Err("working-tree scan ended without a result".into());
+            Err("working-tree scan ended without a result".to_owned().into())
         }
     }
-    Ok(facts)
 }

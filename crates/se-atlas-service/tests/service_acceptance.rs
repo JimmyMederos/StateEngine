@@ -19,6 +19,34 @@ use std::{
 use support::*;
 
 #[test]
+fn repairing_nested_ignore_rules_wakes_parked_startup() -> TestResult {
+    for rules in ["src/.atlasignore", "src/.gitignore"] {
+        let mut live = LiveRoot::start(
+            "nested-rules",
+            &[
+                (rules, &"#".repeat(65_537)),
+                ("src/lib.rs", "pub fn repaired() {}\n"),
+            ],
+        )?;
+        let root = live.root()?;
+        wait_until(QUERY_TIMEOUT, "oversized nested rule is unreadable", || {
+            Ok(matches!(root.summary()?.state, IndexState::Unreadable { .. }).then_some(()))
+        })?;
+        // The writer gets retries at 250 ms, 500 ms and 1 s before parking.
+        thread::sleep(Duration::from_secs(3));
+        assert!(matches!(
+            root.summary()?.state,
+            IndexState::Unreadable { .. }
+        ));
+        fs::write(live.repo.path().join(rules), "# valid rules\n")?;
+        wait_current(root, SETTLE_TIMEOUT)?;
+        wait_find_path(root, "repaired", "src/lib.rs")?;
+        live.stop(STOP_TIMEOUT)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn live_watcher_settles_tracks_edits_deletes_and_git_head() -> TestResult {
     let commit_one = "1111111111111111111111111111111111111111";
     let commit_two = "2222222222222222222222222222222222222222";

@@ -74,11 +74,36 @@ struct Frame<'a> {
 
 /// Walk the registered root depth-first without following any link.
 pub fn discover(root: &IndexSourceRoot, options: &WalkOptions) -> Result<Discovery> {
+    discover_for_watch(root, options).map_err(|failure| failure.error)
+}
+
+/// A failed walk retains the directories it safely opened for a recovery watch.
+pub struct DiscoveryFailure {
+    pub error: IndexError,
+    pub directories: Vec<String>,
+}
+
+/// Walk the root, retaining watch targets even if discovery cannot finish.
+pub fn discover_for_watch(
+    root: &IndexSourceRoot,
+    options: &WalkOptions,
+) -> std::result::Result<Discovery, DiscoveryFailure> {
     let mut out = Discovery::default();
+    if let Err(error) = walk(root, options, &mut out) {
+        return Err(DiscoveryFailure {
+            error,
+            directories: out.directories,
+        });
+    }
+    out.files.sort_unstable();
+    Ok(out)
+}
+
+fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> Result<()> {
     let physical = root.physical_root();
     let global = build_rules(physical, options.global_patterns.iter().map(String::as_str))?;
     out.invalid_ignore_lines += global.1;
-    let Some(top) = open_frame(root, String::new(), &mut out)? else {
+    let Some(top) = open_frame(root, String::new(), out)? else {
         let gone = io::Error::new(io::ErrorKind::NotFound, "the source root is gone");
         return Err(gone.into());
     };
@@ -90,8 +115,7 @@ pub fn discover(root: &IndexSourceRoot, options: &WalkOptions) -> Result<Discove
             .deadline
             .is_some_and(|until| Instant::now() >= until)
         {
-            out.files.sort_unstable();
-            return Ok(out);
+            return Ok(());
         }
         let entry = match next_entry(frame) {
             Ok(Some(entry)) => entry,
@@ -101,14 +125,14 @@ pub fn discover(root: &IndexSourceRoot, options: &WalkOptions) -> Result<Discove
             }
             // The root itself is exempt: losing it is never a skip.
             Err(error) if stack.len() > 1 => {
-                skip(root, &mut out, &error)?;
+                skip(root, out, &error)?;
                 skipped = true;
                 stack.pop();
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
-        let Some(path) = child_path(&frame.path, &entry, &mut out) else {
+        let Some(path) = child_path(&frame.path, &entry, out) else {
             continue;
         };
         let directory = entry.kind == NativeSourceKind::Directory;
@@ -123,35 +147,29 @@ pub fn discover(root: &IndexSourceRoot, options: &WalkOptions) -> Result<Discove
         if !directory {
             out.files.push(path);
             if out.files.len() >= options.max_files {
-                out.files.sort_unstable();
-                return Ok(out);
+                return Ok(());
             }
             continue;
         }
         directories += 1;
         if stack.len() >= MAX_DEPTH || directories > MAX_DIRECTORIES {
-            out.files.sort_unstable();
-            return Ok(out);
+            return Ok(());
         }
-        match open_frame(root, path, &mut out) {
-            Ok(Some(frame)) => {
-                out.directories.push(frame.path.clone());
-                stack.push(frame);
-            }
+        match open_frame(root, path, out) {
+            Ok(Some(frame)) => stack.push(frame),
             Ok(None) => {
                 out.vanished_dirs += 1;
                 skipped = true;
             }
             Err(IndexError::Io(error)) => {
-                skip(root, &mut out, &error)?;
+                skip(root, out, &error)?;
                 skipped = true;
             }
             Err(error) => return Err(error),
         }
     }
-    out.files.sort_unstable();
     out.complete = !skipped;
-    Ok(out)
+    Ok(())
 }
 
 /// Count a directory that could not be entered or listed. Custody's verdict
@@ -238,6 +256,9 @@ fn open_frame<'a>(
     let Some(cursor) = root.native().open_directory(&path)? else {
         return Ok(None);
     };
+    if !path.is_empty() {
+        out.directories.push(path.clone());
+    }
     let base = root.physical_root().join(&path);
     let mut rules = Vec::new();
     for name in IGNORE_FILES {

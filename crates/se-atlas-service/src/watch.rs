@@ -100,11 +100,23 @@ impl Watcher {
         })
     }
 
-    /// True when every directory in `directories` is currently subscribed.
-    pub fn covers(&self, directories: &[String]) -> bool {
-        self.watched
-            .lock()
-            .is_ok_and(|watched| directories.iter().all(|dir| watched.contains(dir)))
+    /// Check for unwatched directories and preserve prior source watches on a partial walk.
+    pub fn missing(&self, directories: &mut Vec<String>, preserve: bool) -> bool {
+        let Ok(watched) = self.watched.lock() else {
+            return true;
+        };
+        let missing = directories.iter().any(|dir| !watched.contains(dir));
+        if missing && preserve {
+            directories.extend(
+                watched
+                    .iter()
+                    .filter(|dir| filter::classify_directory(dir) == Reported::Source)
+                    .cloned(),
+            );
+            directories.sort_unstable();
+            directories.dedup();
+        }
+        missing
     }
 
     /// Stop the thread at once: it is woken, not left to find out later.

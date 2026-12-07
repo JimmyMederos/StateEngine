@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-listener = ["dep:tokio", "tokio/net", "tokio/sync", "tokio/time"]
+listener = ["dep:tokio", "tokio/macros", "tokio/net", "tokio/sync", "tokio/time"]
 
 [dependencies]
 se-atlas = { path = "../se-atlas" }

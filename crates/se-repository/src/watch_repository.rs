@@ -326,6 +326,7 @@ impl Worker {
                             "repository configuration changed; reconciliation required".into()
                         );
                     }
+                    observed.check_index()?;
                     current = Some(observed);
                 }
                 let changed = current

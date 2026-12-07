@@ -2,18 +2,20 @@
 //!
 //! Returns `Ok(Some(dirty))` only when the result is proven without omitting
 //! staged, unstaged, deleted, untracked, or unreadable facts. Any unsupported
-//! index feature, case mismatch, or error returns `Ok(None)` so the caller
-//! falls back to the full `libgit2` status walk.
-use crate::index_format::{IndexEntry, ParsedIndex, Timestamp, parse_index};
+//! index feature or case mismatch falls back to the full `libgit2` status
+//! walk. A malformed or oversized v4 index is refused before that walk.
+use crate::ScanError;
+use crate::index_format::{
+    IndexEntry, MAX_INDEX_BYTES, ParsedIndex, Timestamp, is_v4, parse_index,
+};
 use git2::{DiffOptions, Oid, Repository, Status};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, DirEntry, File, Metadata},
-    io::{self, Read},
+    io::{self, Read, Seek},
     path::Path,
 };
 
-const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_STAT_CHECKS: usize = 16;
 const MAX_UNTRACKED_DIRS: usize = 64;
 
@@ -49,21 +51,33 @@ struct DirIndex<'a> {
     tracked_dirs: HashSet<&'a str>,
 }
 
+struct IndexFile {
+    bytes: Vec<u8>,
+    modified: Option<Timestamp>,
+}
+
 pub(super) fn try_scan(
     repository: &Repository,
     head_oid: &str,
     config: &ScanConfig,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<bool>, ScanError> {
     if head_oid.len() != 40 {
         return Ok(None);
     }
     let Some(workdir) = repository.workdir() else {
         return Ok(None);
     };
-    let Some((index_bytes, index_mtime)) = read_index_bytes(repository.path()) else {
+    let Some(IndexFile {
+        bytes: index_bytes,
+        modified: index_mtime,
+    }) = read_index_bytes(repository.path(), false).map_err(ScanError::Unreadable)?
+    else {
         return Ok(None);
     };
-    let Some(parsed) = parse_index(&index_bytes) else {
+    let Some(parsed) = parse_index(&index_bytes).map_err(ScanError::Unreadable)? else {
+        return Ok(None);
+    };
+    let Some(index_mtime) = index_mtime else {
         return Ok(None);
     };
     match check_head_vs_index(repository, head_oid, &parsed) {
@@ -83,24 +97,63 @@ pub(super) fn try_scan(
         &dir_index,
         config,
     )
+    .map_err(ScanError::Fallback)
 }
 
-fn read_index_bytes(git_dir: &Path) -> Option<(Vec<u8>, Timestamp)> {
-    let mut file = File::open(git_dir.join("index")).ok()?;
-    let index_meta = file.metadata().ok()?;
-    if index_meta.len() > MAX_INDEX_BYTES {
-        return None;
+pub(super) fn check_v4_index(git_dir: &Path) -> Result<(), &'static str> {
+    if let Some(index) = read_index_bytes(git_dir, true)? {
+        drop(parse_index(&index.bytes)?);
     }
-    let index_mtime = metadata_mtime(&index_meta)?;
+    Ok(())
+}
+
+fn read_index_bytes(git_dir: &Path, only_v4: bool) -> Result<Option<IndexFile>, &'static str> {
+    const TOO_LARGE: &str = "Git index v4 exceeds the supported input size";
+    let mut file = match File::open(git_dir.join("index")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot open the Git index"),
+    };
+    let index_meta = file
+        .metadata()
+        .map_err(|_| "cannot read Git index metadata")?;
+    let oversized = index_meta.len() > MAX_INDEX_BYTES as u64;
+    if oversized || only_v4 {
+        let mut header = [0; 8];
+        file.read_exact(&mut header)
+            .map_err(|_| "cannot read the Git index header")?;
+        if !is_v4(&header) {
+            return Ok(None);
+        }
+        if oversized {
+            return Err(TOO_LARGE);
+        }
+        file.rewind().map_err(|_| "cannot reread Git index v4")?;
+    }
+    let index_mtime = metadata_mtime(&index_meta);
     let mut bytes = Vec::with_capacity(usize::try_from(index_meta.len()).unwrap_or(0));
-    file.by_ref()
-        .take(MAX_INDEX_BYTES + 1)
+    if file
+        .take(MAX_INDEX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_INDEX_BYTES {
-        return None;
+        .is_err()
+    {
+        return if only_v4 || is_v4(&bytes) {
+            Err("cannot read Git index v4")
+        } else {
+            Ok(None)
+        };
     }
-    Some((bytes, index_mtime))
+    if bytes.len() > MAX_INDEX_BYTES {
+        return if is_v4(&bytes) {
+            Err(TOO_LARGE)
+        } else {
+            Ok(None)
+        };
+    }
+    Ok(Some(IndexFile {
+        bytes,
+        modified: index_mtime,
+    }))
 }
 
 enum HeadCheck {
@@ -652,7 +705,10 @@ mod tests {
                 trustctime: true,
                 case_policy,
             };
-            Ok(try_scan(&repo, &head, &config)?)
+            try_scan(&repo, &head, &config).map_err(|error| match error {
+                crate::ScanError::Fallback(reason) => reason.into(),
+                crate::ScanError::Unreadable(reason) => reason.into(),
+            })
         }
         fn scan(&self, untracked: bool) -> Result<Option<bool>, Box<dyn Error>> {
             let case_policy = if cfg!(any(windows, target_os = "macos")) {
@@ -665,13 +721,24 @@ mod tests {
     }
 
     #[test]
+    fn observes_a_git_written_v4_index() -> Check {
+        check_worktree_states("--index-version=4", true)
+    }
+
+    #[test]
     fn fast_scan_proves_clean_tracked_dirty_staged_deleted_and_untracked() -> Check {
+        check_worktree_states("--index-version=2", false)
+    }
+
+    fn check_worktree_states(version: &str, v4: bool) -> Check {
         let repo = TempRepo::new("states")?;
         fs::write(repo.0.join(".gitignore"), "ignored.log\nignored_dir/\n")?;
         fs::create_dir_all(repo.0.join("src"))?;
         fs::write(repo.0.join("src/lib.rs"), "pub fn a() {}\n")?;
         repo.git(&["add", "."])?;
         repo.git(&["commit", "-qm", "initial"])?;
+        repo.git(&["update-index", version])?;
+        assert_eq!(super::is_v4(&fs::read(repo.0.join(".git/index"))?), v4);
 
         fs::write(repo.0.join("ignored.log"), "skip")?;
         fs::create_dir_all(repo.0.join("ignored_dir"))?;

@@ -22,6 +22,9 @@ pub(super) fn status_within(root: &Path, deadline: Instant) -> Result<StatusRead
             },
             dirty: facts.dirty,
         }),
+        library::Read::Unreadable(reason) => {
+            Err(scope::unreadable("Git repository observation", &reason))
+        }
         library::Read::Fallback(reason) if Instant::now() >= deadline => Err(scope::unreadable(
             "Git repository observation",
             &format!(

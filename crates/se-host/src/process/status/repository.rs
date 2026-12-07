@@ -160,6 +160,8 @@ fn fresh_view(root: &Path, deadline: Instant) -> Result<Option<GitView>> {
             uncommitted: facts.dirty,
             observation: None,
         })),
-        se_repository::Read::Fallback(reason) => Err(error("repository observation", &reason)),
+        se_repository::Read::Fallback(reason) | se_repository::Read::Unreadable(reason) => {
+            Err(error("repository observation", &reason))
+        }
     }
 }

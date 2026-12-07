@@ -136,7 +136,7 @@ fn since_text_reads_durations_times_commits_and_unix_millis() -> Check {
         ChangeBaseline::from_text(sha)?,
         ChangeBaseline::ObservedCommit(GitObjectId::Sha1(_))
     ));
-    for bad in ["nope", "10x", "m", ""] {
+    for bad in ["nope", "10x", "m", "", "é", "東京", "10🕒", "é10s", "١٠m"] {
         let error = ChangeBaseline::from_text(bad)
             .err()
             .ok_or_else(|| format!("accepted {bad:?}"))?;
@@ -149,6 +149,7 @@ fn since_wire_accepts_typed_text_and_resolves_relative_against_now() -> Check {
     let text: ChangeBaseline = serde_json::from_value(serde_json::json!("10m"))?;
     assert!(matches!(text, ChangeBaseline::RelativeMillis(600_000)));
     assert!(serde_json::from_value::<ChangeBaseline>(serde_json::json!("nope")).is_err());
+    assert!(serde_json::from_value::<ChangeBaseline>(serde_json::json!("10時")).is_err());
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?

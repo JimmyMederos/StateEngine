@@ -1,10 +1,28 @@
 //! The replaceable native-library backend. It returns owned facts, never a
 //! library handle or status entry across the repository-observation interface.
-use super::Facts;
+use super::{Facts, Flight, ScanError};
 use git2::{ErrorCode, Repository, RepositoryOpenFlags, Status, StatusOptions};
 #[cfg(any(windows, target_os = "macos"))]
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+
+pub(super) fn open_repository(root: &Path) -> Result<Repository, git2::Error> {
+    // Omit FROM_ENV so inherited Git paths cannot redirect this worktree.
+    Repository::open_ext(root, RepositoryOpenFlags::empty(), None::<&Path>)
+}
+
+pub(super) fn check_fallback_index(root: &Path) -> Result<(), ScanError> {
+    match Repository::discover_path(root, None::<&Path>) {
+        Ok(git_dir) => {
+            let _flight = Flight::reserve(git_dir.clone())?;
+            crate::fast_scan::check_v4_index(&git_dir).map_err(ScanError::Unreadable)
+        }
+        Err(error) if error.code() == ErrorCode::NotFound => Ok(()),
+        Err(error) => Err(ScanError::Fallback(format!(
+            "cannot resolve the Git index: {error}"
+        ))),
+    }
+}
 
 pub(super) struct Prepared {
     repository: Repository,
@@ -26,14 +44,7 @@ impl Prepared {
         }) {
             return Err("environment configuration requires the command-line observer".into());
         }
-        // Deliberately omit FROM_ENV: GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE
-        // cannot redirect an observation of the caller's selected repository.
-        let repository = Repository::open_ext(
-            root,
-            RepositoryOpenFlags::empty(),
-            &[] as &[&std::ffi::OsStr],
-        )
-        .map_err(describe)?;
+        let repository = open_repository(root).map_err(describe)?;
         let config = repository.config().map_err(describe)?;
         // The library follows plain includes and these conditional includes.
         // Inspect inactive directives too: unknown conditions must select Git
@@ -204,7 +215,12 @@ impl Prepared {
         Some(count)
     }
     #[cfg(any(windows, target_os = "macos"))]
+    pub(super) fn check_index(&self) -> Result<(), String> {
+        Ok(crate::fast_scan::check_v4_index(self.repository.path())?)
+    }
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn inventory(&self) -> Result<std::collections::HashSet<String>, String> {
+        self.check_index()?;
         let index = self.repository.index().map_err(describe)?;
         if index.iter().any(|entry| entry.mode & 0o170000 == 0o160000) {
             return Err("submodules require a fresh observation".into());
@@ -314,7 +330,7 @@ impl Prepared {
         }
         Ok(relevant != Status::CURRENT)
     }
-    pub(super) fn scan(self) -> Result<bool, String> {
+    pub(super) fn scan(self) -> Result<bool, ScanError> {
         let dirty = if let Some(head) = self.facts.head.as_deref() {
             match crate::fast_scan::try_scan(&self.repository, head, &self.scan)? {
                 Some(dirty) => dirty,
@@ -324,7 +340,9 @@ impl Prepared {
             self.scan_libgit2()?
         };
         if header(&self.repository)? != self.facts {
-            return Err("repository HEAD or branch changed during the working-tree scan".into());
+            return Err(ScanError::Fallback(
+                "repository HEAD or branch changed during the working-tree scan".into(),
+            ));
         }
         Ok(dirty)
     }

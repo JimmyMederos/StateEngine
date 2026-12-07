@@ -4,7 +4,7 @@
 use super::*;
 use crate::atlas_runtime::record_fence::RecordFeedScope;
 use se_core::{admission::read_scope, ops::transcript::tool::ObservedPath};
-use se_types::code::RelativePath;
+use se_types::code::{IndexState, RelativePath};
 use std::path::{Component, Path};
 
 /// Bound for one feed chunk's write.
@@ -15,20 +15,35 @@ const FEED_WRITE: Duration = Duration::from_secs(1);
 pub enum Fed {
     /// Every committed record is in the store, certified for this ticket.
     Current,
+    /// The feed reached the end with a durable coverage gap.
+    Degraded,
     /// A chunk was written and more remain.
     More,
-    /// Nothing can progress now: a core write is pending, the store has no
-    /// epoch yet, or a write intervened before certification.
+    /// A core write intervened or an opened root is waiting for recovery.
     Waiting,
+    /// The writer is still opening its store.
+    Opening,
+    /// This writer stopped or failed before its store opened.
+    Unavailable,
 }
 
 pub fn chunk(host: &dyn AtlasHost, owner: &HumanId, root: &Root) -> Result<Fed> {
     let Some(ticket) = host.records().ticket()? else {
         return Ok(Fed::Waiting);
     };
-    let Some(epoch) = root.summary()?.epoch else {
-        return Ok(Fed::Waiting);
+    if root.is_preparing() {
+        return Ok(Fed::Opening);
+    }
+    let summary = root.summary()?;
+    let Some(epoch) = summary.epoch else {
+        return Ok(Fed::Unavailable);
     };
+    if summary.state == IndexState::Closed {
+        return Ok(Fed::Unavailable);
+    }
+    if matches!(summary.state, IndexState::Unreadable { .. }) {
+        return Ok(Fed::Waiting);
+    }
     let spec = root.spec();
     let admitted = admission(host, owner, Scope::Project(spec.project.clone()));
     let phase = host.checked_read_phase()?;
@@ -43,17 +58,19 @@ pub fn chunk(host: &dyn AtlasHost, owner: &HumanId, root: &Root) -> Result<Fed> 
             after,
             &mut |path| tool_path(root, path),
         )?;
-        let complete = match feed {
-            Some(feed) => root.apply_feed(feed, FEED_WRITE)?.complete,
-            None => {
-                if root.feed_degraded()? {
-                    return Ok(Fed::Waiting);
+        match feed {
+            Some(feed) => {
+                let exhausted = feed.complete;
+                let receipt = root.apply_feed(feed, FEED_WRITE)?;
+                if !exhausted {
+                    return Ok(Fed::More);
                 }
-                true
+                if !receipt.complete {
+                    return Ok(Fed::Degraded);
+                }
             }
-        };
-        if !complete {
-            return Ok(Fed::More);
+            None if root.feed_degraded()? => return Ok(Fed::Degraded),
+            None => {}
         }
         let scope = RecordFeedScope {
             project: spec.project.clone(),

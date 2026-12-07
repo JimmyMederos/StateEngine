@@ -14,11 +14,7 @@ pub fn registered_worktree(
     if !roots.iter().flatten().any(|root| cwd.starts_with(root)) {
         return Ok(None);
     }
-    let repository = match git2::Repository::open_ext(
-        cwd,
-        git2::RepositoryOpenFlags::empty(),
-        &[] as &[&std::ffi::OsStr],
-    ) {
+    let repository = match super::backend::open_repository(cwd) {
         Ok(repository) => repository,
         Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
         Err(error) => return Err(format!("cannot identify the Git worktree: {error}")),

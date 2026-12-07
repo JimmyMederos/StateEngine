@@ -49,6 +49,18 @@ pub(crate) fn is_terminal_method(method: &str) -> bool {
     matches!(method, CREATE | OUTPUT | WAIT_FOR_EXIT | KILL | RELEASE)
 }
 
+async fn wait_until<T>(notify: &Notify, mut check: impl FnMut() -> Option<T>) -> T {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(result) = check() {
+            return result;
+        }
+        notified.await;
+    }
+}
+
 struct OutputRing {
     bytes: VecDeque<u8>,
     limit: usize,
@@ -366,32 +378,35 @@ impl Terminals {
             });
         }
 
-        loop {
-            let notified = self.settled.notified();
-            let remaining = {
-                let table = self
-                    .table
-                    .lock()
-                    .map_err(|_| "terminal table is poisoned".to_owned())?;
-                let remaining = table.pending + table.releasing;
-                if remaining == 0 {
-                    return match table.unsettled_summary() {
-                        None => Ok(()),
-                        Some(summary) => Err(summary),
-                    };
-                }
-                remaining
-            };
-            if tokio::time::timeout_at(until, notified).await.is_err() {
-                let existing = self.table.lock().ok().and_then(|t| t.unsettled_summary());
-                let timeout_msg =
-                    format!("{remaining} terminal(s) did not settle before close deadline");
-                return match existing {
-                    Some(prev) => Err(format!("{prev}; {timeout_msg}")),
-                    None => Err(timeout_msg),
-                };
-            }
+        if let Ok(result) =
+            tokio::time::timeout_at(until, wait_until(&self.settled, || self.settlement())).await
+        {
+            return result;
         }
+        // Settlement and the timer may become ready together. Report the
+        // current state, including how many terminals still own resources.
+        let table = self
+            .table
+            .lock()
+            .map_err(|_| "terminal table is poisoned".to_owned())?;
+        let remaining = table.pending + table.releasing;
+        let existing = table.unsettled_summary();
+        if remaining == 0 {
+            return existing.map_or(Ok(()), Err);
+        }
+        let timeout = format!("{remaining} terminal(s) did not settle before close deadline");
+        match existing {
+            Some(prev) => Err(format!("{prev}; {timeout}")),
+            None => Err(timeout),
+        }
+    }
+
+    fn settlement(&self) -> Option<Result<(), String>> {
+        let Ok(table) = self.table.lock() else {
+            return Some(Err("terminal table is poisoned".to_owned()));
+        };
+        (table.pending + table.releasing == 0)
+            .then(|| table.unsettled_summary().map_or(Ok(()), Err))
     }
 
     fn reserve_slot(&self) -> Result<PendingSlot, Refusal> {
@@ -495,28 +510,7 @@ impl Terminals {
 
     async fn wait_for_exit(&self, params: &Value) -> Outcome {
         let entry = self.lookup(params)?;
-        loop {
-            let notified = entry.notify.notified();
-            if let Some(result) = entry
-                .exit
-                .lock()
-                .map_err(|_| Refusal::failed("terminal exit state is poisoned"))?
-                .clone()
-            {
-                return match result {
-                    Ok(status) => Ok(exit_json(status)),
-                    Err(err) => Err(Refusal::failed(format!(
-                        "observing terminal exit status failed: {err}"
-                    ))),
-                };
-            }
-            if entry.released.load(Ordering::Acquire) {
-                return Err(Refusal::missing(
-                    "terminal was released or session closed while waiting for exit",
-                ));
-            }
-            notified.await;
-        }
+        wait_until(&entry.notify, || exit_outcome(&entry.exit, &entry.released)).await
     }
 
     async fn kill(&self, params: &Value) -> Outcome {
@@ -573,6 +567,25 @@ impl Terminals {
             .get(id)
             .cloned()
             .ok_or_else(|| Refusal::missing(format!("terminal {id} does not exist")))
+    }
+}
+
+fn exit_outcome(
+    exit: &Mutex<Option<Result<ContainedExit, String>>>,
+    released: &AtomicBool,
+) -> Option<Outcome> {
+    let Ok(exit) = exit.lock() else {
+        return Some(Err(Refusal::failed("terminal exit state is poisoned")));
+    };
+    match exit.clone() {
+        Some(Ok(status)) => Some(Ok(exit_json(status))),
+        Some(Err(err)) => Some(Err(Refusal::failed(format!(
+            "observing terminal exit status failed: {err}"
+        )))),
+        None if released.load(Ordering::Acquire) => Some(Err(Refusal::missing(
+            "terminal was released or session closed while waiting for exit",
+        ))),
+        None => None,
     }
 }
 
@@ -684,7 +697,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::OutputRing;
+    use super::*;
 
     #[test]
     fn replacing_full_tail_with_exact_limit_chunk_marks_truncated() {
@@ -693,5 +706,52 @@ mod tests {
         assert_eq!(ring.snapshot(), Ok(("ab".into(), false)));
         ring.push(b"WXYZ");
         assert_eq!(ring.snapshot(), Ok(("WXYZ".into(), true)));
+    }
+
+    #[tokio::test]
+    async fn exit_between_check_and_await_wakes_waiter() -> Result<(), Box<dyn std::error::Error>> {
+        let exit = Mutex::new(None);
+        let released = AtomicBool::new(false);
+        let notify = Notify::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_until(&notify, || {
+                let observed = exit_outcome(&exit, &released);
+                if observed.is_none() {
+                    let Ok(mut exit) = exit.lock() else {
+                        return Some(Err(Refusal::failed("terminal exit state is poisoned")));
+                    };
+                    *exit = Some(Ok(ContainedExit {
+                        exit_code: Some(7),
+                        signal: None,
+                    }));
+                    drop(exit);
+                    notify.notify_waiters();
+                }
+                observed
+            }),
+        )
+        .await?
+        .map_err(|error| error.message)?;
+        assert_eq!(result["exitCode"], 7);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn settlement_between_check_and_await_wakes_close()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let terminals = Terminals::default();
+        let mut slot = Some(terminals.reserve_slot().map_err(|error| error.message)?);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_until(&terminals.settled, || {
+                let observed = terminals.settlement();
+                drop(slot.take());
+                observed
+            }),
+        )
+        .await??;
+        terminals.close_all(tokio::time::Instant::now()).await?;
+        Ok(())
     }
 }

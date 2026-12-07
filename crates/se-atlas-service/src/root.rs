@@ -78,6 +78,7 @@ pub(crate) struct Shared {
     pub dirty: Mutex<DirtySet>,
     pub progress: Mutex<Progress>,
     pub stopping: AtomicBool,
+    prepared: AtomicBool,
     readers: Mutex<ReaderPool>,
     sender: Sender<Msg>,
 }
@@ -95,6 +96,7 @@ impl Shared {
             dirty: Mutex::new(DirtySet::default()),
             progress: Mutex::new(Progress::default()),
             stopping: AtomicBool::new(false),
+            prepared: AtomicBool::new(false),
             readers: Mutex::new(ReaderPool::default()),
             sender,
         });
@@ -202,12 +204,25 @@ pub struct Root {
 impl Root {
     /// Start the writer thread. No disk work happens on the caller's thread.
     pub fn start(spec: RootSpec) -> Result<Arc<Self>> {
+        Self::start_notifying(spec, || {})
+    }
+
+    /// Notify the caller when initial preparation settles or a reconcile recovers.
+    pub fn start_notifying(
+        spec: RootSpec,
+        changed: impl Fn() + Send + 'static,
+    ) -> Result<Arc<Self>> {
         let (shared, receiver) = Shared::new(spec);
         let writer = std::thread::Builder::new()
             .name("atlas-writer".into())
             .spawn({
                 let shared = shared.clone();
-                move || crate::engine::run(&shared, &receiver)
+                move || {
+                    crate::engine::run(&shared, &receiver, || {
+                        shared.prepared.store(true, Ordering::Release);
+                        changed();
+                    })
+                }
             })
             .map_err(|error| index_error(&se_atlas_index::IndexError::Io(error)))?;
         Ok(Arc::new(Self {
@@ -222,6 +237,11 @@ impl Root {
 
     pub fn summary(&self) -> Result<IndexSummary> {
         self.shared.summary()
+    }
+
+    /// Whether the initial build or reconcile still owns the writer.
+    pub fn is_preparing(&self) -> bool {
+        !self.shared.prepared.load(Ordering::Acquire)
     }
 
     /// Fold one committed record feed batch into the store, through the writer.

@@ -2,6 +2,7 @@
 //! after readiness. Registration comes from the authoritative catalogue and
 //! from queries; the owner loop feeds committed records into each engine.
 //! No SQL handle crosses an await, and all disk work runs off the runtime.
+mod feed;
 mod read;
 pub mod records;
 mod roots;
@@ -10,8 +11,6 @@ use se_atlas_service::{Root, RootSpec};
 use se_core::store_error::store_error;
 use se_store::{Actor, Admission, Scope, Snapshot};
 use se_types::{HumanId, ProjectId, Result, SeError, code::RootId};
-use std::future::{Future, poll_fn};
-use std::task::Poll;
 use std::{
     any::Any,
     path::PathBuf,
@@ -28,6 +27,7 @@ pub struct Service {
     roots: Mutex<Vec<Registered>>,
     /// Projects whose committed records may not all be in their engines.
     feeding: Mutex<Vec<ProjectId>>,
+    pending_feed: Mutex<feed::Queue>,
 }
 
 /// One registered worktree; `root` is absent while Atlas is disabled.
@@ -38,10 +38,8 @@ struct Registered {
 
 /// Bound for stopping one replaced worktree's writer.
 const REPLACE_STOP: Duration = Duration::from_secs(2);
-/// Pause before the next pass while record feed is still waiting.
+/// Yield after a bounded pass that made progress.
 const FEED_AGAIN: Duration = Duration::from_millis(50);
-/// Pause before retrying a feed write that failed or timed out.
-const FEED_BACKOFF: Duration = Duration::from_millis(500);
 /// Time one pass spends feeding before it yields.
 const FEED_PASS: Duration = Duration::from_millis(250);
 
@@ -59,6 +57,7 @@ impl Service {
             interests,
             roots: Mutex::new(Vec::new()),
             feeding: Mutex::new(Vec::new()),
+            pending_feed: Mutex::new(feed::Queue::default()),
         }))
     }
 
@@ -89,7 +88,8 @@ impl Service {
                     continue;
                 }
                 let root = if self.enabled {
-                    match Root::start(spec.clone()) {
+                    let interests = self.interests.clone();
+                    match Root::start_notifying(spec.clone(), move || interests.wake_owner()) {
                         Ok(root) => Some(root),
                         Err(error) => {
                             // Retired writers still stop below.
@@ -162,14 +162,17 @@ fn busy() -> SeError {
 }
 
 /// What one background pass found.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Pass {
-    /// More record feed is waiting; run again soon.
-    again: bool,
-    /// A feed write failed (a writer busy with a rebuild); retry after a pause.
-    backoff: bool,
+    next: Option<Instant>,
     /// The catalogue changed; scan it on the next pass.
     rescan: bool,
+}
+
+impl Pass {
+    fn schedule(&mut self, at: Instant) {
+        self.next = Some(self.next.map_or(at, |due| due.min(at)));
+    }
 }
 
 impl Service {
@@ -179,85 +182,65 @@ impl Service {
         mut stopped: watch::Receiver<Option<T>>,
     ) -> Result<()> {
         let mut scan = true;
+        let mut failures = 0;
         loop {
             if stopped.borrow().is_some() {
                 break;
             }
-            let pass = if self.enabled {
+            let result = if self.enabled {
                 self.background(&host, scan).await
             } else {
-                Pass::default()
+                Ok(Pass::default())
+            };
+            let pass = match result {
+                Ok(pass) => {
+                    failures = 0;
+                    pass
+                }
+                Err(error) => {
+                    eprintln!("Code index maintenance paused: {error}");
+                    let next = feed::retry_delay(failures).map(|delay| Instant::now() + delay);
+                    failures += usize::from(next.is_some());
+                    Pass { next, rescan: true }
+                }
             };
             scan = pass.rescan;
-            // A catalogue left unscanned is due again, not on the next event;
-            // a failed pass waits out its pause first.
-            let retry = if pass.again || (pass.rescan && !pass.backoff) {
-                Some(FEED_AGAIN)
-            } else if pass.backoff {
-                Some(FEED_BACKOFF)
-            } else {
-                None
+            let retry = async {
+                match pass.next {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending::<()>().await,
+                }
             };
-            let stop = {
-                let stopped = stopped.changed();
-                let core = host.records().changed();
-                let timer = async {
-                    if let Some(delay) = retry {
-                        tokio::time::sleep(delay).await;
-                    } else {
-                        std::future::pending::<()>().await;
+            tokio::select! {
+                biased;
+                changed = stopped.changed() => {
+                    if changed.is_err() || stopped.borrow().is_some() {
+                        break;
                     }
-                };
-                let (mut stopped, mut core, mut timer) = (
-                    std::pin::pin!(stopped),
-                    std::pin::pin!(core),
-                    std::pin::pin!(timer),
-                );
-                poll_fn(|cx| {
-                    if let Poll::Ready(value) = stopped.as_mut().poll(cx) {
-                        return Poll::Ready(value.is_err());
-                    }
-                    if core.as_mut().poll(cx).is_ready() || timer.as_mut().poll(cx).is_ready() {
-                        return Poll::Ready(false);
-                    }
-                    Poll::Pending
-                })
-                .await
-            };
-            if stop || stopped.borrow().is_some() {
-                break;
+                }
+                () = host.records().changed() => failures = 0,
+                () = retry => {}
             }
         }
         Ok(())
     }
 
-    async fn background(self: &Arc<Self>, host: &Arc<dyn AtlasHost>, scan: bool) -> Pass {
+    async fn background(self: &Arc<Self>, host: &Arc<dyn AtlasHost>, scan: bool) -> Result<Pass> {
         let service = self.clone();
         let job = host.clone();
-        let work = host
-            .run_background_owned(
-                Duration::from_secs(5),
-                Box::new(move || {
-                    let pass = service.work(job.as_ref(), scan)?;
-                    Ok(Box::new(pass) as Box<dyn Any + Send>)
-                }),
-            )
-            .await
-            .and_then(|value| {
-                value
-                    .downcast::<Pass>()
-                    .map(|pass| *pass)
-                    .map_err(|_| busy())
-            });
-        work.unwrap_or_else(|error| {
-            eprintln!("Code index maintenance paused: {error}");
-            // A failed pass may have taken registry activity it never acted
-            // on, or left its catalogue scan unfinished: scan after the pause.
-            Pass {
-                backoff: true,
-                rescan: true,
-                ..Pass::default()
-            }
+        host.run_background_owned(
+            Duration::from_secs(5),
+            Box::new(move || {
+                let pass = service.work(job.as_ref(), scan)?;
+                Ok(Box::new(pass) as Box<dyn Any + Send>)
+            }),
+        )
+        .await
+        .and_then(|value| {
+            value
+                .downcast::<Pass>()
+                .map(|pass| *pass)
+                .map_err(|_| busy())
         })
     }
 
@@ -289,50 +272,15 @@ impl Service {
                 }
             }
         }
+        if pass.rescan {
+            pass.schedule(Instant::now() + FEED_AGAIN);
+        }
         let started = self.started()?;
         let waiting = std::mem::take(&mut *self.feeding.lock().map_err(|_| busy())?);
-        let until = Instant::now() + FEED_PASS;
-        let mut unsettled = Vec::new();
-        for project in waiting {
-            let mut complete = true;
-            for root in started.iter().filter(|root| root.spec().project == project) {
-                complete &= self.feed(host, root, until, &mut pass);
-            }
-            if !complete {
-                unsettled.push(project);
-            }
-        }
-        let mut feeding = self.feeding.lock().map_err(|_| busy())?;
-        // A project asked for during the pass is fed on the next one.
-        pass.again |= !feeding.is_empty();
-        for project in unsettled {
-            if !feeding.contains(&project) {
-                feeding.push(project);
-            }
-        }
+        let mut pending = self.pending_feed.lock().map_err(|_| busy())?;
+        pending.update(&started, &waiting);
+        pending.advance(host, &self.owner, &mut pass);
         Ok(pass)
-    }
-
-    /// Feed one worktree until it is current, cannot progress, or the pass
-    /// runs out of time. True once it is current.
-    fn feed(&self, host: &dyn AtlasHost, root: &Root, until: Instant, pass: &mut Pass) -> bool {
-        loop {
-            match records::chunk(host, &self.owner, root) {
-                Ok(records::Fed::Current) => return true,
-                Ok(records::Fed::More) if Instant::now() < until => {}
-                Ok(records::Fed::More | records::Fed::Waiting) => {
-                    pass.again = true;
-                    return false;
-                }
-                Err(error) => {
-                    // A writer busy with a rebuild times the write out; retry
-                    // after a pause so record lag clears without a new event.
-                    pass.backoff = true;
-                    eprintln!("Code index record feed paused: {error}");
-                    return false;
-                }
-            }
-        }
     }
 
     /// Mark projects whose records may be ahead of their engines.
