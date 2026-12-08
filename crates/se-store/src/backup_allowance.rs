@@ -28,6 +28,12 @@ pub fn backup_allowance(state_directory: &Path) -> Duration {
             Err(_) => return BACKUP_ALLOWANCE_CAP,
         }
     }
+    bytes_allowance(bytes)
+}
+
+/// Time beyond an ordinary call bound to copy, validate or hash `bytes` of
+/// backup data: one second per 8 MiB, capped at four minutes.
+pub(crate) fn bytes_allowance(bytes: u64) -> Duration {
     Duration::from_secs(bytes.div_ceil(ASSUMED_BYTES_PER_SECOND)).min(BACKUP_ALLOWANCE_CAP)
 }
 

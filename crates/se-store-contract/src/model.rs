@@ -381,6 +381,12 @@ pub struct BackupReport {
     pub published: BackupGeneration,
     pub retained: Vec<BackupGeneration>,
     pub removed: Vec<RecordId>,
+    /// Generation files kept beside the backups but outside the index, never
+    /// vouched for: a copy whose index publication failed, or a retained one
+    /// whose bytes no longer match its record.
+    pub set_aside: Vec<PathBuf>,
+    /// Generations that left the index because their file was measured absent.
+    pub missing: Vec<RecordId>,
 }
 /// Immutable outcome read from the published recovery fact, not current file state.
 #[derive(Clone)]

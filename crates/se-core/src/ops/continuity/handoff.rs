@@ -1,6 +1,7 @@
 //! Deterministic, model-agnostic cross-model context handoff export.
 //! Reads strictly through the caller's admitted Snapshot from committed
-//! `session.turn` events, working state, and active ratified decisions.
+//! captured and published turns, working state, and active ratified decisions.
+//! Every exported text passes the shared credential redaction first.
 use super::{identity, packet, read};
 use crate::{
     commit::Cx,
@@ -13,8 +14,8 @@ use crate::{
 };
 use schemars::JsonSchema;
 use se_store::{
-    EventBody, HistoryDirection, HistoryFamily, HistoryQuery, Role, Snapshot, StoredText,
-    TranscriptFilter,
+    EventBody, EventKind, HistoryDirection, HistoryFamily, HistoryQuery, Role, Snapshot,
+    StoredText, TranscriptFilter,
 };
 use se_types::{AgentId, Cursor, DecisionId, Named, Read, Result, SeError, SessionId};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,8 @@ pub const DEFAULT_HANDOFF_BYTES: u32 = 8192;
 pub const MAX_HANDOFF_BYTES: u32 = 16384;
 const TURN_LIMIT: u32 = 100;
 const DECISION_LIMIT: u32 = 100;
+/// Decision history pages replayed before the export reports itself incomplete.
+const DECISION_PAGES: usize = 10;
 
 fn default_budget() -> u32 {
     DEFAULT_HANDOFF_BYTES
@@ -241,7 +244,7 @@ pub fn export<R: Snapshot>(input: HandoffExport, cx: &mut Cx<'_, R>) -> Result<H
 
     let working = match receipt::working_state_get(agent.clone(), cx)?.value {
         Read::Present { value } if !value.text.is_empty() => WorkingNote::Present {
-            text: value.text,
+            text: clean(&value.text)?,
             clipped: false,
         },
         Read::Present { .. } | Read::Absent { .. } => WorkingNote::Absent,
@@ -290,29 +293,48 @@ pub fn export<R: Snapshot>(input: HandoffExport, cx: &mut Cx<'_, R>) -> Result<H
     })
 }
 
+/// Exported text never carries a credential-shaped value.
+fn clean(text: &str) -> Result<String> {
+    Ok(se_types::redact::redact_credentials(text)?.into_owned())
+}
+
 fn committed_turns<R: Snapshot>(
     agent: &AgentId,
     since: Option<se_store::StorePosition>,
     cx: &mut Cx<'_, R>,
 ) -> Result<(Vec<HandoffTurn>, bool)> {
+    // Captured and published turns alike, newest first, without notice rows.
+    let query = HistoryQuery {
+        agent: Some(agent.clone()),
+        session: None,
+        kinds: vec![EventKind::SessionTurn, EventKind::SessionTurnPublished],
+        families: Vec::new(),
+        transcript: TranscriptFilter::Chat,
+        since,
+        direction: HistoryDirection::NewestFirst,
+    };
     let page = cx
         .read
-        .recent_turns(agent.clone(), since, read::budget(TURN_LIMIT)?)
+        .history(query, read::budget(TURN_LIMIT)?)
         .map_err(|e| store_error(&e))?;
     let mut incomplete = !page.window().complete();
     let mut turns = Vec::new();
-    for event in page.into_items() {
-        let EventBody::SessionTurn {
-            agent: target,
-            text,
-            role,
-            ..
-        } = event.body
-        else {
-            return Err(scope::unreadable(
-                "handoff turns",
-                "the targeted turn read returned another kind",
-            ));
+    for event in page.into_items().into_iter().rev() {
+        let (target, text, role) = match event.body {
+            EventBody::SessionTurn {
+                agent, text, role, ..
+            } => (agent, TurnText::stored(text), role),
+            EventBody::SessionTurnPublished { turn, body } => (
+                turn.agent,
+                body.map_or(TurnText::NoProse, TurnText::published),
+                turn.role,
+            ),
+            _ => {
+                return Err(scope::unreadable(
+                    "handoff turns",
+                    "the targeted turn read returned another kind",
+                ));
+            }
         };
         if target != *agent || event.header.scope != cx.admission.scope {
             return Err(scope::unreadable(
@@ -320,9 +342,13 @@ fn committed_turns<R: Snapshot>(
                 "the targeted read returned another agent or project",
             ));
         }
-        let StoredText::Present(text) = text else {
-            incomplete = true;
-            continue;
+        let text = match text {
+            TurnText::Present(text) => text,
+            TurnText::NoProse => continue,
+            TurnText::Unavailable => {
+                incomplete = true;
+                continue;
+            }
         };
         let text = match role {
             Role::User => abbreviate_notice(&text).unwrap_or(text),
@@ -336,11 +362,42 @@ fn committed_turns<R: Snapshot>(
                 Role::Assistant => "assistant",
                 Role::Tool => "tool",
             },
-            text,
+            text: clean(&text)?,
             clipped: false,
         });
     }
     Ok((turns, incomplete))
+}
+
+/// One turn's chat text as the handoff may use it.
+enum TurnText {
+    Present(String),
+    /// A published turn without chat prose has no turn text to hand off.
+    NoProse,
+    /// Erased, or prose that is not the published JSON object.
+    Unavailable,
+}
+impl TurnText {
+    fn stored(text: StoredText) -> Self {
+        match text {
+            StoredText::Present(text) => Self::Present(text),
+            StoredText::Erased { .. } => Self::Unavailable,
+        }
+    }
+    /// A published turn's prose is one JSON object; its `text` is the chat.
+    fn published(body: StoredText) -> Self {
+        let StoredText::Present(doc) = body else {
+            return Self::Unavailable;
+        };
+        match serde_json::from_str::<serde_json::Value>(&doc) {
+            Ok(serde_json::Value::Object(mut prose)) => match prose.remove("text") {
+                Some(serde_json::Value::String(text)) => Self::Present(text),
+                None => Self::NoProse,
+                Some(_) => Self::Unavailable,
+            },
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 /// A StateEngine mail notice keeps its ID, its verified sender references and
@@ -356,24 +413,34 @@ fn abbreviate_notice(text: &str) -> Option<String> {
 }
 
 fn active_decisions<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<(Vec<ActiveDecision>, bool)> {
-    let page = cx
-        .read
-        .history(
-            HistoryQuery {
-                agent: None,
-                session: None,
-                kinds: Vec::new(),
-                families: vec![HistoryFamily::Decisions],
-                transcript: TranscriptFilter::All,
-                since: None,
-                direction: HistoryDirection::OldestFirst,
-            },
-            read::budget(DECISION_LIMIT)?,
-        )
-        .map_err(|e| store_error(&e))?;
-    let mut incomplete = !page.window().complete();
+    let query = HistoryQuery {
+        agent: None,
+        session: None,
+        kinds: Vec::new(),
+        families: vec![HistoryFamily::Decisions],
+        transcript: TranscriptFilter::All,
+        since: None,
+        direction: HistoryDirection::OldestFirst,
+    };
+    // A decision's state needs its whole history from the oldest event, so
+    // replay page after page; past the bound the export says it is incomplete.
+    let mut budget = read::budget(DECISION_LIMIT)?;
+    let (mut events, mut incomplete, mut more) = (Vec::new(), false, None);
+    for _ in 0..DECISION_PAGES {
+        let page = cx
+            .read
+            .history(query.clone(), budget.clone())
+            .map_err(|e| store_error(&e))?;
+        more = page.next().cloned();
+        incomplete |= page.window().fields().is_some_and(|f| f.unreadable > 0)
+            || (more.is_none() && !page.window().complete());
+        events.extend(page.into_items());
+        let Some(next) = &more else { break };
+        budget.page.after = Some(next.clone());
+    }
+    incomplete |= more.is_some();
     let mut entries: Vec<ActiveDecision> = Vec::new();
-    for event in page.into_items() {
+    for event in events {
         match event.body {
             EventBody::DecisionProposed {
                 decision,
@@ -388,7 +455,7 @@ fn active_decisions<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<(Vec<ActiveDecisi
                 };
                 let rationale = match rationale {
                     None => None,
-                    Some(StoredText::Present(text)) => Some(text),
+                    Some(StoredText::Present(text)) => Some(clean(&text)?),
                     Some(_) => {
                         incomplete = true;
                         None
@@ -396,8 +463,8 @@ fn active_decisions<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<(Vec<ActiveDecisi
                 };
                 entries.push(ActiveDecision {
                     id: decision,
-                    key,
-                    statement,
+                    key: clean(&key)?,
+                    statement: clean(&statement)?,
                     rationale,
                     active: false,
                 });

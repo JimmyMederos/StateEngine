@@ -332,3 +332,65 @@ fn foreign_cursor_is_refused() -> Check {
     );
     h.finish()
 }
+
+/// Protects: a handoff lists published turns beside captured ones and carries
+/// no credential-shaped value from working state or any turn.
+#[test]
+fn published_turns_join_and_credentials_never_leave_in_a_handoff() -> Check {
+    let mut h = Harness::new()?;
+    let turn = se_store::published_turn::PublishedTurn {
+        agent: h.f.a.clone(),
+        session: h.a.clone(),
+        conversation: "published-conversation".into(),
+        harness: "external".into(),
+        model_provider: "provider".into(),
+        model: "model".into(),
+        vendor_turn: "published-turn-1".into(),
+        occurred_at_us: 1_700_000_000_000_000,
+        role: Role::Assistant,
+        body_omitted_bytes: 0,
+        content_sha256: None,
+        content_verified: false,
+        usage: None,
+        diff: None,
+        nesting: None,
+    };
+    let prose = serde_json::json!({
+        "text": "published handoff marker; ran deploy --token synthetic-published-secret"
+    });
+    let lease = h.lease.clone();
+    h.direct.append(
+        h.f.batch(
+            h.f.owner_project(),
+            Some(fixture::request("handoff-published-turn")?),
+            vec![EventBody::SessionTurnPublished {
+                turn,
+                body: Some(InputText::Inline(prose.to_string())),
+            }],
+        )?,
+        &*lease,
+    )?;
+    h.direct.append(
+        h.f.working(
+            "notes: api_key=synthetic-working-secret",
+            revision(1)?,
+            "handoff-secret-state",
+        )?,
+        &*lease,
+    )?;
+    let output = h.owner(request(Some(&h.f.a), 16384, None))??;
+    assert!(
+        output.text.contains("published handoff marker"),
+        "{}",
+        output.text
+    );
+    assert!(output.text.contains("captured handoff-turn-5"));
+    for secret in ["synthetic-published-secret", "synthetic-working-secret"] {
+        assert!(
+            !output.text.contains(secret),
+            "{secret} left in the handoff"
+        );
+    }
+    honest_bytes(&output, 16384);
+    h.finish()
+}

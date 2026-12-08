@@ -67,7 +67,7 @@ pub(crate) fn lookup(
     }
     Ok(None)
 }
-pub(super) fn fingerprint(
+pub(crate) fn fingerprint(
     scope: &[u8],
     actor: &[u8],
     actor_kind: &str,

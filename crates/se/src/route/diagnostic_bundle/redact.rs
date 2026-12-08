@@ -2,19 +2,25 @@
 use crate::bootstrap::Bootstrap;
 use regex::Regex;
 use se_core::scope;
-use se_types::Result;
+use se_types::{
+    Result,
+    redact::{PRIVATE_KEY_BEGIN, PRIVATE_KEY_END, SENSITIVE_LABEL, credential_rules},
+};
 use serde_json::Value;
 
 // Includes both ordinary JSON nesting and JSON encoded inside string values.
 const MAX_DEPTH: usize = 32;
 const OMITTED: &str = "[redacted unparseable or deeply nested structured text]";
 const OPAQUE_REPLACEMENT: &str = "[redacted opaque value]";
-
-const SENSITIVE_LABEL: &str = r"token|secret|password|passwd|passphrase|credential|api[ _-]?key|access[ _-]?key|private[ _-]?key|authorization|cookie";
+// Structured scans may revisit a line after a stray opener. This many scanned
+// bytes per input byte keeps that linear; past it the suffix is withheld.
+const SCAN_PER_BYTE: usize = 64;
 
 pub(super) struct Redactor {
     sensitive_key: Regex,
     sensitive_prefix: Regex,
+    key_begin: Regex,
+    key_end: Regex,
     replacements: Vec<(Regex, &'static str)>,
     paths: Vec<Regex>,
     remotes: Vec<Regex>,
@@ -26,40 +32,12 @@ impl Redactor {
         remotes: &[String],
     ) -> Result<Self> {
         // One vocabulary covers structured fields, assignments and CLI flags.
-        let assignment = format!(
-            r#"(?is)(["']?[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;\]}}]+)"#
-        );
-        let flag = format!(
-            r#"(?i)(--[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*\s+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)"#
-        );
         let prefix = format!(
             r#"(?is)(?:["']?[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*["']?\s*[:=]\s*|--[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*\s+)"#
         );
-        let mut replacements = Vec::new();
+        let mut rules = credential_rules();
         for (pattern, replacement) in [
-            (
-                r"(?is)-----BEGIN [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----|\z)",
-                "[redacted private key]",
-            ),
-            (
-                r#"(?im)(\b(?:authorization|(?:set-)?cookie)["']?\s*:\s*)[^\r\n]+"#,
-                "$1[redacted authorization]",
-            ),
-            (
-                r"(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+",
-                "[redacted authorization]",
-            ),
-            (
-                r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/@]+@",
-                "[redacted URL credentials]@",
-            ),
             (r#"([?&][^=\s?&#"'<>]+=)[^\s&#"']+"#, "$1[redacted]"),
-            (assignment.as_str(), "$1[redacted]"),
-            (flag.as_str(), "$1[redacted]"),
-            (
-                r"\b(?:sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AKIA[A-Z0-9]{16})\b",
-                "[redacted token]",
-            ),
             (
                 r"(?i)(\b(?:ssh|scp|sftp)\s+(?:-[A-Za-z0-9]+(?:\s+[^\s]+)?\s+)*)[A-Za-z0-9._-]+@[A-Za-z0-9.-]+",
                 "$1[redacted ssh destination]",
@@ -72,11 +50,17 @@ impl Redactor {
             ),
             (r#"/root\b(?:/[^\r\n"'<>]*)?"#, "[redacted home path]"),
         ] {
-            replacements.push((compile_pattern(pattern)?, replacement));
+            rules.push((pattern.into(), replacement));
+        }
+        let mut replacements = Vec::new();
+        for (pattern, replacement) in rules {
+            replacements.push((compile_pattern(&pattern)?, replacement));
         }
         Ok(Self {
             sensitive_key: compile_pattern(&format!("(?i)({SENSITIVE_LABEL})"))?,
             sensitive_prefix: compile_pattern(&prefix)?,
+            key_begin: compile_pattern(&format!("(?i){PRIVATE_KEY_BEGIN}"))?,
+            key_end: compile_pattern(&format!("(?i){PRIVATE_KEY_END}"))?,
             replacements,
             paths: compile_paths(cx, project_roots)?,
             remotes: compile_remotes(remotes)?,
@@ -93,6 +77,7 @@ impl Redactor {
         let mut remaining = text;
         let mut decoded = String::new();
         let mut next_fragment: Option<Option<usize>> = None;
+        let mut scan = text.len().saturating_mul(SCAN_PER_BYTE);
         loop {
             let offset = text.len() - remaining.len();
             // JSON consumed on the previous iteration owns its internal labels;
@@ -119,7 +104,7 @@ impl Redactor {
                 prefixes.next();
                 // Lex the whole value, not just a JSON fragment in it. A prefix
                 // and suffix can belong to the same unquoted credential value.
-                let end = start + assigned_end(&text[start..]);
+                let end = start + assigned_end(&text[start..], &mut scan);
                 decoded.push_str(&text[offset..start]);
                 decoded.push_str("[redacted]");
                 remaining = &text[end..];
@@ -136,28 +121,29 @@ impl Redactor {
                 remaining = &fragment[tag_end..];
                 continue;
             }
-            let Some(end) = structured_end(fragment) else {
-                // Never export an undecodable suffix or re-scan it quadratically:
-                // it may contain an escaped credential label that prose patterns
-                // cannot recognize.
-                decoded.push_str(OMITTED);
-                remaining = "";
-                break;
-            };
-            let balanced = &fragment[..end];
-            match serde_json::from_str::<Value>(balanced) {
-                Ok(mut value) => {
+            let end = structured_end(fragment, &mut scan);
+            match end.map(|end| (end, serde_json::from_str::<Value>(&fragment[..end]))) {
+                Some((end, Ok(mut value))) => {
                     self.value_at(&mut value, depth + 1);
                     decoded.push_str(
                         &serde_json::to_string(&value).unwrap_or_else(|_| OMITTED.into()),
                     );
+                    remaining = &fragment[end..];
                 }
-                // Balanced structured fragment that is not valid JSON: withhold
-                // it rather than copying it verbatim so mixed prose + escaped
-                // JSON cannot leak credentials past prose patterns.
-                Err(_) => decoded.push_str(OMITTED),
+                // Never re-scan the suffix quadratically once the scan budget is spent.
+                _ if scan == 0 => {
+                    decoded.push_str(OMITTED);
+                    remaining = "";
+                    break;
+                }
+                // An undecodable fragment is withheld, never copied, so mixed prose
+                // and escaped JSON cannot leak past prose patterns.
+                _ => {
+                    let until = self.withheld_end(fragment, end, &mut scan);
+                    decoded.push_str(OMITTED);
+                    remaining = &fragment[until..];
+                }
             }
-            remaining = &fragment[end..];
         }
         decoded.push_str(remaining);
         let mut text = decoded;
@@ -173,12 +159,13 @@ impl Redactor {
         }
         for (pattern, replacement) in &self.replacements {
             if *replacement == OPAQUE_REPLACEMENT {
-                // Known identifier shapes (commit SHAs, digests, UUIDs) keep
-                // their correlation value; other long opaque tokens stay removed.
+                // Named commit SHAs and digests, UUIDs and typed IDs keep their
+                // correlation value; other long opaque tokens stay removed.
                 text = pattern
                     .replace_all(&text, |caps: &regex::Captures<'_>| {
                         let token = &caps[0];
-                        if keeps_opaque(token) {
+                        let before = caps.get(0).map_or("", |m| &text[..m.start()]);
+                        if se_types::redact::names_identifier(token, before) {
                             token.to_owned()
                         } else {
                             OPAQUE_REPLACEMENT.to_owned()
@@ -190,6 +177,28 @@ impl Redactor {
             }
         }
         text
+    }
+    /// Where a withheld undecodable fragment ends. A balanced container that
+    /// is not JSON (a Ruby or Perl hash dump) is withheld through its close.
+    /// An unclosed one ends at its first line end, so the next lines are
+    /// scanned again on their own and one stray quote or brace cannot erase
+    /// the rest. A private key begun on that line is withheld
+    /// through its end line, and a labelled value there through its own end;
+    /// either one that never ends takes the whole suffix, so no continuation
+    /// line of a credential is exported.
+    fn withheld_end(&self, fragment: &str, end: Option<usize>, scan: &mut usize) -> usize {
+        let line = fragment.find('\n').unwrap_or(fragment.len());
+        let first = &fragment[..line];
+        let mut until = end.unwrap_or(line);
+        if let Some(begin) = self.key_begin.find(first) {
+            let key = self.key_end.find_at(fragment, begin.end());
+            until = until.max(key.map_or(fragment.len(), |key| key.end()));
+        }
+        for prefix in self.sensitive_prefix.find_iter(first) {
+            let value = prefix.end();
+            until = until.max(value + assigned_end(&fragment[value..], scan));
+        }
+        until
     }
     pub(super) fn value(&self, value: &mut Value) {
         self.value_at(value, 0);
@@ -246,12 +255,13 @@ fn benign_bracket_tag_end(text: &str) -> Option<usize> {
 // A single linear scan isolates each candidate, including quoted scalar strings.
 // Do not repeatedly parse overlapping suffixes of malformed text. The JSON
 // parser validates delimiter types and has its own finite parsing depth bound.
-fn structured_end(text: &str) -> Option<usize> {
+fn structured_end(text: &str, scan: &mut usize) -> Option<usize> {
     let mut depth = 0usize;
     let quote = if text.starts_with('\'') { '\'' } else { '"' };
     let mut quoted = false;
     let mut escaped = false;
     for (index, ch) in text.char_indices() {
+        *scan = scan.checked_sub(1)?;
         if quoted {
             if escaped {
                 escaped = false;
@@ -282,15 +292,16 @@ fn structured_end(text: &str) -> Option<usize> {
 
 // Top-level whitespace and prose separators end an assigned value; separators
 // inside balanced containers or quoted segments do not. An unclosed segment
-// consumes the suffix rather than publishing an uncertain partial credential.
-fn assigned_end(text: &str) -> usize {
+// never closes anywhere after it, so it may continue on every later line: it
+// consumes the whole suffix rather than publishing a credential's tail.
+fn assigned_end(text: &str, scan: &mut usize) -> usize {
     let mut remaining = text;
     while let Some(ch) = remaining.chars().next() {
         if ch.is_whitespace() || matches!(ch, ',' | ';' | ']' | '}') {
             break;
         }
         if matches!(ch, '{' | '[' | '"' | '\'') {
-            let Some(end) = structured_end(remaining) else {
+            let Some(end) = structured_end(remaining, scan) else {
                 return text.len();
             };
             remaining = &remaining[end..];
@@ -365,32 +376,4 @@ fn compile_remotes(remotes: &[String]) -> Result<Vec<Regex>> {
         remote_patterns.push(compile_pattern(&format!("(?i){}", regex::escape(&remote)))?);
     }
     Ok(remote_patterns)
-}
-
-fn is_uuid(bytes: &[u8]) -> bool {
-    bytes.len() == 36
-        && [8usize, 13, 18, 23].iter().all(|at| bytes[*at] == b'-')
-        && (0..8).all(|at| bytes[at].is_ascii_hexdigit())
-        && (9..13).all(|at| bytes[at].is_ascii_hexdigit())
-        && (14..18).all(|at| bytes[at].is_ascii_hexdigit())
-        && (19..23).all(|at| bytes[at].is_ascii_hexdigit())
-        && (24..36).all(|at| bytes[at].is_ascii_hexdigit())
-}
-
-// A long token keeps its value only in known identifier shapes: a 40-char
-// commit SHA or 64-char SHA-256 digest in hex, a hyphenated 36-char UUID, or a
-// StateEngine typed ID (`<prefix>_<uuid>`). Anything else stays removed.
-fn keeps_opaque(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    if matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit) {
-        return true;
-    }
-    if is_uuid(bytes) {
-        return true;
-    }
-    token.split_once('_').is_some_and(|(prefix, rest)| {
-        (2..=6).contains(&prefix.len())
-            && prefix.bytes().all(|byte| byte.is_ascii_lowercase())
-            && is_uuid(rest.as_bytes())
-    })
 }

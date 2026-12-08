@@ -15,6 +15,7 @@ mod provider_settings;
 pub use provider_settings::ProviderSettings;
 mod read;
 mod receipt;
+pub mod redact;
 pub mod remote;
 mod sensitive;
 mod surface;

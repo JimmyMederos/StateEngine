@@ -15,6 +15,9 @@ use std::{
 };
 const INDEX: &str = "backup-index.json";
 const PENDING: &str = ".se-stage-backup-pending";
+/// Generation files kept outside the index, for inspection, before a new
+/// backup refuses: each is store-sized, so they must not pile up unnoticed.
+const MAX_SET_ASIDE: usize = 2;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -101,14 +104,14 @@ impl Entry {
         })
     }
 }
-/// Generations an erasure must replace: every indexed copy predates it.
+/// Generations an erasure must replace: every indexed copy predates it. A copy
+/// whose bytes changed must be replaced too, so none is hashed here.
 pub(crate) fn generation_ids(
     files: &dyn StateFiles,
     home: &Path,
     store: &StoreId,
-    deadline: Instant,
 ) -> StoreResult<Vec<RecordId>> {
-    let (index, _) = read_verified_index(files, &home.join("backups"), store, deadline)?;
+    let (index, _) = read_index(files, &home.join("backups"), store)?;
     Ok(index.generations.iter().map(|entry| entry.id).collect())
 }
 /// Indexed generations whose copy ends before sequence `seq` of this incarnation.
@@ -118,9 +121,8 @@ pub(crate) fn generations_before(
     home: &Path,
     info: &StoreInfo,
     seq: u64,
-    deadline: Instant,
 ) -> StoreResult<Vec<RecordId>> {
-    let (index, _) = read_verified_index(files, &home.join("backups"), &info.id, deadline)?;
+    let (index, _) = read_index(files, &home.join("backups"), &info.id)?;
     Ok(index
         .generations
         .iter()
@@ -171,45 +173,49 @@ fn read_index(
     }
     Ok((index, Some(Sha256::digest(&bytes).into())))
 }
-/// The index with every retained generation's bytes checked against it.
-fn read_verified_index(
-    files: &dyn StateFiles,
-    root: &Path,
-    store: &StoreId,
-    deadline: Instant,
-) -> StoreResult<(Index, Option<[u8; 32]>)> {
-    let read = read_index(files, root, store)?;
-    for entry in &read.0.generations {
-        verify_retained(files, root, entry, deadline)?;
-    }
-    Ok(read)
+/// What a retained generation's file shows now.
+enum Retained {
+    Intact,
+    /// Measured absent: nothing is left to vouch for.
+    Absent,
+    /// Fully read and different from its record: never vouched for again.
+    Changed,
 }
 fn verify_retained(
     files: &dyn StateFiles,
     root: &Path,
     entry: &Entry,
     deadline: Instant,
-) -> StoreResult<()> {
+) -> StoreResult<Retained> {
     let generation = entry.generation(root)?;
-    let (length, hash) = digest(present(files, &generation.path)?, deadline)?;
-    if length != entry.bytes || hash != entry.sha256 {
-        return Err(backup_err(format!(
-            "retained backup bytes differ: {}",
-            generation.path.display()
-        )));
-    }
-    Ok(())
+    let file = match files.readback(&generation.path)? {
+        se_types::Read::Absent { .. } => return Ok(Retained::Absent),
+        se_types::Read::Present { value } => value,
+        _ => {
+            return Err(backup_err(format!(
+                "retained backup generation is unreadable, not absent: {}",
+                generation.path.display()
+            )));
+        }
+    };
+    Ok(if digest(file, deadline)? == (entry.bytes, entry.sha256) {
+        Retained::Intact
+    } else {
+        Retained::Changed
+    })
 }
 /// Each retained generation is hashed on its own thread while `work` copies and
 /// validates the new one here. SHA-256 of a large file is the slowest step, so
 /// overlapping it takes the verification off the critical path without skipping it.
+/// Also returns each retained generation's state, in index order. A deadline
+/// or read failure is no verdict about the bytes and still fails the backup.
 fn alongside_retained_checks<T>(
     files: &dyn StateFiles,
     root: &Path,
     index: &Index,
     deadline: Instant,
     work: impl FnOnce() -> StoreResult<T>,
-) -> StoreResult<T> {
+) -> StoreResult<(T, Vec<Retained>)> {
     std::thread::scope(|scope| {
         let checks = index
             .generations
@@ -219,11 +225,14 @@ fn alongside_retained_checks<T>(
         let done = work();
         // Join every worker, so each failure is reported and none outlives the
         // scope; staging cleanup runs only after all of them have finished.
-        let mut verified = Ok(());
+        let mut verified = Ok(Vec::new());
         for check in checks {
-            verified = both(verified, joined(check)).map(|((), ())| ());
+            verified = both(verified, joined(check)).map(|(mut states, state)| {
+                states.push(state);
+                states
+            });
         }
-        both(done, verified).map(|(value, ())| value)
+        both(done, verified)
     })
 }
 fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, StoreResult<T>>) -> StoreResult<T> {
@@ -242,16 +251,38 @@ fn both<A, B>(first: StoreResult<A>, second: StoreResult<B>) -> StoreResult<(A, 
         (Err(error), _) | (_, Err(error)) => Err(error),
     }
 }
-fn refuse_unindexed(
+/// Generation files the index does not name: a copy whose index publication
+/// failed, or one set aside because its bytes changed. They are kept for
+/// inspection and never vouched for; past [`MAX_SET_ASIDE`] a backup refuses.
+fn unindexed(
     files: &dyn StateFiles,
     root: &Path,
     index: &Index,
     deadline: Instant,
-) -> StoreResult<()> {
+) -> StoreResult<Vec<std::path::PathBuf>> {
+    let unindexed = unindexed_paths(files, root, index, deadline)?;
+    if unindexed.len() > MAX_SET_ASIDE {
+        let names: Vec<String> = unindexed.iter().map(|p| p.display().to_string()).collect();
+        return Err(backup_err(format!(
+            "{} backup copies outside the backup index are kept for inspection: {}; move or delete them, then retry",
+            unindexed.len(),
+            names.join(", ")
+        )));
+    }
+    Ok(unindexed)
+}
+/// Every generation-named file in the backups folder that the index does not name.
+fn unindexed_paths(
+    files: &dyn StateFiles,
+    root: &Path,
+    index: &Index,
+    deadline: Instant,
+) -> StoreResult<Vec<std::path::PathBuf>> {
     let entries = files.list_owned(root, 4096)?;
     if entries.len() > 4096 {
         return Err(backup_err("native backup listing exceeded its bound"));
     }
+    let mut unindexed = Vec::new();
     for path in entries {
         check(deadline)?;
         if path.parent() != Some(root) {
@@ -265,11 +296,25 @@ fn refuse_unindexed(
             && name.ends_with(".db")
             && !index.generations.iter().any(|e| e.file == name)
         {
-            return Err(backup_err(format!(
-                "unindexed pending generation retained at {}; resolve it before creating another",
-                path.display()
-            )));
+            unindexed.push(path);
         }
+    }
+    Ok(unindexed)
+}
+/// Remove every backup copy outside the index. Any of them, set aside earlier
+/// or left by a failed publication, may hold text an approved erasure removes;
+/// the caller holds the backup fence, so no publication is in flight.
+pub(crate) fn remove_unindexed(
+    files: &dyn StateFiles,
+    home: &Path,
+    store: &StoreId,
+    deadline: Instant,
+) -> StoreResult<()> {
+    let root = &home.join("backups");
+    files.prepare_directory(root)?;
+    let (index, _) = read_index(files, root, store)?;
+    for path in unindexed_paths(files, root, &index, deadline)? {
+        remove_if_present(files, &path, deadline)?;
     }
     Ok(())
 }
@@ -504,6 +549,8 @@ fn publish_generation(
         published,
         retained,
         removed,
+        set_aside: Vec::new(),
+        missing: Vec::new(),
     })
 }
 pub(crate) fn run(
@@ -545,11 +592,11 @@ pub(crate) fn run(
     let identity = crate::open::validate_lease(&pre, lease, LeaseMode::Host)?;
     let pin = context.pin(&pre, &identity, &reader.path, held)?;
     let mut allocated_stage = None;
-    let result = (|| {
+    let result = (|| -> StoreResult<BackupReport> {
         files.prepare_directory(root)?;
         files.prepare_directory(staging)?;
         let (mut index, old_hash) = read_index(files, root, &pre.id)?;
-        refuse_unindexed(files, root, &index, deadline)?;
+        let mut set_aside = unindexed(files, root, &index, deadline)?;
         cleanup(files, staging, deadline)?;
         let stage = files.create_staging(staging)?;
         let stage_path = stage.path.clone();
@@ -557,7 +604,7 @@ pub(crate) fn run(
         drop(stage.file);
         // A fixed reserved pending name makes interrupted copies independently discoverable.
         files.publish_no_replace(&stage_path, &staging.join(PENDING))?;
-        let (info, copied_digest) =
+        let ((info, copied_digest), states) =
             alongside_retained_checks(files, root, &index, deadline, || {
                 let copied = copy(source, files, home, staging, &context, deadline);
                 pin.release_reader(); // keep the pending-generation reservation through publication/cleanup.
@@ -566,14 +613,35 @@ pub(crate) fn run(
                 let hashed = validate_and_digest(files, &pending, &info, deadline)?;
                 Ok((info, hashed))
             })?;
-        publish_generation(
+        // A retained copy that is gone or whose bytes changed leaves the index
+        // instead of failing every later backup. It is reported, never removed
+        // or vouched for again; a changed file stays in place for inspection.
+        let mut states = states.into_iter();
+        let mut missing = Vec::new();
+        index.generations.retain(|entry| match states.next() {
+            Some(Retained::Intact) | None => true,
+            Some(Retained::Absent) => {
+                missing.push(entry.id);
+                false
+            }
+            Some(Retained::Changed) => {
+                set_aside.push(root.join(&entry.file));
+                false
+            }
+        });
+        let report = publish_generation(
             files,
             (root, staging, &stage_path),
             &info,
             &mut index,
             old_hash,
             copied_digest,
-        )
+        )?;
+        Ok(BackupReport {
+            set_aside,
+            missing,
+            ..report
+        })
     })();
     if let Err(mut error) = result {
         // Removing a store-sized staging copy gets this backup's own bound again.
@@ -629,14 +697,21 @@ pub(crate) fn inventory(
     budget: ReadBudget,
 ) -> StoreResult<se_types::Page<se_types::Read<BackupGeneration>>> {
     use se_types::{Omission, Read, Sequence, Source, StopReason, Window, WindowFields};
-    let deadline = Instant::now()
-        .checked_add(budget.deadline)
-        .ok_or_else(|| invalid("backup inventory deadline overflow"))?;
+    let started = Instant::now();
     let unreadable = |e: se_proc::StateFileError| fail(StoreErrorCode::Unreadable, e.to_string());
     let home = &options.state_directory;
     let root = home.join("backups");
     let files = se_proc::NativeStateFiles::open(home).map_err(unreadable)?;
     let (store, entries) = listed_generations(&files, &root)?;
+    // Hashing is the work bounded here, so the caller's bound grows with the
+    // recorded size of what must be hashed; a large store's copies still verify.
+    let recorded = entries
+        .iter()
+        .fold(0u64, |sum, e| sum.saturating_add(e.bytes));
+    let deadline = started
+        .checked_add(budget.deadline)
+        .and_then(|at| at.checked_add(crate::backup_allowance::bytes_allowance(recorded)))
+        .ok_or_else(|| invalid("backup inventory deadline overflow"))?;
     if entries.len() > budget.page.limit.get() as usize {
         return Err(fail(
             StoreErrorCode::ReadBudgetTooSmall,

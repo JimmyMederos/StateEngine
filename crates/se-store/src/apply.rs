@@ -523,7 +523,7 @@ const MESSAGE_KINDS: [&str; 8] = [
     "note", "task", "question", "answer", "blocker", "done", "handoff", "finding",
 ];
 fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
-    let (c, header, s, seq, revision) = (x.c, x.header, x.s, x.seq, x.revision);
+    let (c, header, s, seq) = (x.c, x.header, x.s, x.seq);
     let EventBody::MessageSent {
         message,
         recipient,
@@ -605,7 +605,8 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
         count(c, x.project()?, &recipient, 1, seq)?;
     }
     if let Some(old) = &header.supersedes {
-        message::supersede_from_header(c, header, old, &message, seq, revision)?;
+        let counted = !is_remote_reply && !to_chief;
+        message::supersede_from_header(c, header, old, &message, seq, counted)?;
     }
     Ok(())
 }

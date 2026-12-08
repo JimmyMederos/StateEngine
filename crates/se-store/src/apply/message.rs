@@ -29,39 +29,51 @@ pub(super) fn supersede(
         scope: &scope,
         old: &key_for(&message)?,
         new: &key_for(&replacement)?,
+        counted: true,
     };
     supersede_rows(c, &keys, h, seq, rev)?;
     codec::aux(c, seq, facts)
 }
 /// Header-carried replacement: the new message event itself supersedes the
-/// recorded send event of an earlier direct message.
+/// recorded send event of an earlier direct message. The new event's own
+/// revision belongs to the new message; the replaced one advances its own head.
+/// `counted` is false for mail that never entered an unread count: a remote
+/// reply or mail to the Chief of Staff, whose replacement shares its recipient.
 pub(super) fn supersede_from_header(
     c: &Connection,
     h: &EventHeader,
     old_event: &se_types::EventId,
     new_message: &se_types::MessageId,
     seq: i64,
-    rev: u64,
+    counted: bool,
 ) -> StoreResult<()> {
     let p = project_id(c, &h.scope, false)?;
     let scope = scope_key(c, &h.scope, false)?;
     let event = key(c, "event", old_event.as_str(), &scope, false)?;
-    let old: Option<Vec<u8>> = c
+    let old: Option<(Vec<u8>, u64)> = c
         .query_row(
-            "SELECT d.message_id FROM events e JOIN messages d ON d.sent_seq = e.seq WHERE e.project_id = ? AND e.event_id = ?",
+            &format!(
+                "SELECT d.message_id,(SELECT MAX(x.revision) FROM {} x WHERE x.project_id=d.project_id AND x.message_id=d.message_id) FROM events e JOIN messages d ON d.sent_seq = e.seq WHERE e.project_id = ? AND e.event_id = ?",
+                connection::mail_table(c)?
+            ),
             rusqlite::params![p, event],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, crate::sql_value::value(r, 1)?)),
         )
         .optional()
         .map_err(sql)?;
-    let old =
+    let (old, revision) =
         old.ok_or_else(|| reference_missing("supersession target event has no recorded message"))?;
+    let rev = revision
+        .checked_add(1)
+        .filter(|v| *v <= i64::MAX as u64)
+        .ok_or_else(|| invalid("message revision exhausted"))?;
     let new = key(c, "message", new_message.as_str(), &scope, false)?;
     let keys = SupersedeKeys {
         project: &p,
         scope: &scope,
         old: &old,
         new: &new,
+        counted,
     };
     supersede_rows(c, &keys, h, seq, rev)
 }
@@ -70,6 +82,7 @@ struct SupersedeKeys<'a> {
     scope: &'a [u8],
     old: &'a [u8],
     new: &'a [u8],
+    counted: bool,
 }
 fn supersede_rows(
     c: &Connection,
@@ -129,7 +142,7 @@ fn supersede_rows(
         )
         .map_err(sql)?;
     }
-    if unread {
+    if unread && k.counted {
         count(c, k.project, &recipient, -1, seq)?;
     }
     Ok(())

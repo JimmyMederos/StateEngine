@@ -151,11 +151,5 @@ pub(super) fn committed_generations(
             |r| crate::sql_value::value(r, 0),
         )
         .map_err(sql)?;
-    crate::backup::generations_before(
-        lease.files(),
-        &options.state_directory,
-        info,
-        requested,
-        super::deadline(super::backup_bound(options))?,
-    )
+    crate::backup::generations_before(lease.files(), &options.state_directory, info, requested)
 }

@@ -67,7 +67,11 @@ pub(super) fn command(value: Option<&Value>) -> Target {
     if text.len() > 1024 {
         Target::Unknown(UnknownReason::OverBudget)
     } else if valid(&text) {
-        Target::Command(text)
+        // A kept command never retains a credential-shaped argument.
+        se_types::redact::redact_credentials(&text)
+            .map_or(Target::Unknown(UnknownReason::UnsupportedShape), |text| {
+                Target::Command(text.into_owned())
+            })
     } else {
         Target::Unknown(UnknownReason::UnsupportedShape)
     }

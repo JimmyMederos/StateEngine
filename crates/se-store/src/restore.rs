@@ -98,12 +98,15 @@ fn verify_backup(
             "the backup generation does not open as the store it records",
         ));
     }
+    // Every owner the copy registers: restore compares the whole set with the
+    // live store's, so no count bound may stand in for an owner registration.
     let mut owners = Vec::new();
     let mut q = c
-        .prepare("SELECT human_id FROM owners ORDER BY human_id LIMIT 17")
+        .prepare("SELECT human_id FROM owners ORDER BY human_id")
         .map_err(sql)?;
     let mut rows = q.query([]).map_err(sql)?;
     while let Some(row) = rows.next().map_err(sql)? {
+        check(deadline)?;
         let id: Vec<u8> = row.get(0).map_err(sql)?;
         owners.push(
             identity::wire(&c, "human", &id, &[0])?
@@ -116,7 +119,7 @@ fn verify_backup(
             "the backup was taken before any history was saved and holds nothing to restore",
         ));
     }
-    if owners.is_empty() || owners.len() > 16 {
+    if owners.is_empty() {
         return Err(restore_failed(
             "the backup generation has no owner registration",
         ));
@@ -427,15 +430,22 @@ pub(crate) fn receipt(
         false,
     )?;
     let scope = crate::identity::scope_key(&c, &Scope::Registry, false)?;
-    let seq: Option<i64> = c
+    let found: Option<(i64, Option<Vec<u8>>, u16, bool)> = c
         .query_row(
-            "SELECT e.seq FROM operations o JOIN events e ON e.operation_id=o.operation_id WHERE o.scope_key=? AND o.actor_id=? AND o.request_key=? AND e.kind='recovery.recorded'",
+            "SELECT e.seq,o.fingerprint,o.fingerprint_codec,o.erased FROM operations o JOIN events e ON e.operation_id=o.operation_id WHERE o.scope_key=? AND o.actor_id=? AND o.request_key=? AND e.kind='recovery.recorded'",
             crate::sql_value::sql_params![scope, actor, request.key.as_str()],
-            |r| crate::sql_value::value(r, 0),
+            |r| {
+                Ok((
+                    crate::sql_value::value(r, 0)?,
+                    crate::sql_value::value(r, 1)?,
+                    crate::sql_value::value(r, 2)?,
+                    crate::sql_value::value(r, 3)?,
+                ))
+            },
         )
         .optional()
         .map_err(sql)?;
-    let Some(seq) = seq else {
+    let Some((seq, fingerprint, codec, erased)) = found else {
         return Ok(se_types::Read::Absent {
             checked: format!(
                 "no restore was published for this request key in {}",
@@ -444,6 +454,32 @@ pub(crate) fn receipt(
         });
     };
     let event = crate::read::load_event(&c, seq, &info)?;
+    // A replay answers only the intent that key recorded, as every keyed write does.
+    if erased {
+        return Err(fail(
+            StoreErrorCode::ContentErased,
+            "this restore request key's recorded intent was erased; use a new key",
+        ));
+    }
+    let expected = crate::transaction::idempotency::fingerprint(
+        &scope,
+        &actor,
+        admission.actor.kind(),
+        &request.intent,
+    )?;
+    if codec != request.intent.codec_version || fingerprint.as_deref() != Some(&expected) {
+        let mut error = fail(
+            StoreErrorCode::IdempotencyKeyReused,
+            "this restore request key already recorded a different intent; use a new key",
+        );
+        error.detail = StoreDetail::Request {
+            scope: Scope::Registry,
+            actor: admission.actor.clone(),
+            key: request.key.clone(),
+            original_event: Some(event.header.event),
+        };
+        return Err(error);
+    }
     let EventBody::RecoveryRecorded {
         request_key,
         source,

@@ -476,12 +476,11 @@ const BACKUP_WAIT: Duration = Duration::from_secs(60);
 /// keeps the count so far.
 fn replace_backups(
     host: &SqliteHost,
-    lease: &dyn RuntimeLease,
-    options: &StoreOptions,
-    owned: &[RecordId],
-    fence: &crate::backup_context::Fence,
+    cleanup: &Cleanup<'_>,
     retired: &mut usize,
 ) -> StoreResult<()> {
+    let (lease, options, owned, fence) =
+        (cleanup.lease, cleanup.options, cleanup.owned, cleanup.fence);
     let mut witnessed: Vec<RecordId> = Vec::new();
     let mut witness = |removed: &[RecordId], retired: &mut usize| -> StoreResult<()> {
         for id in owned {
@@ -499,6 +498,15 @@ fn replace_backups(
         }
         Ok(())
     };
+    // Any copy outside the index, set aside or left by a failed publication,
+    // may still hold the erased bodies; this approved erasure removes them all,
+    // before the backups below and after each one sets another aside.
+    let (files, home) = (lease.files(), &options.state_directory);
+    let sweep = || {
+        let bound = deadline(backup_bound(options))?;
+        crate::backup::remove_unindexed(files, home, &cleanup.info.id, bound)
+    };
+    sweep()?;
     witness(&[], retired)?;
     for _ in 0..2 {
         if *retired == owned.len() {
@@ -506,6 +514,7 @@ fn replace_backups(
         }
         let (context, bound) = (host.context.clone(), backup_bound(options));
         let report = crate::backup::run(options, lease, context, bound, Some(fence))?;
+        sweep()?;
         witness(&report.removed, retired)?;
     }
     Ok(())
@@ -622,12 +631,7 @@ fn generations(
     options: &StoreOptions,
     info: &StoreInfo,
 ) -> StoreResult<Vec<RecordId>> {
-    crate::backup::generation_ids(
-        lease.files(),
-        &options.state_directory,
-        &info.id,
-        deadline(backup_bound(options))?,
-    )
+    crate::backup::generation_ids(lease.files(), &options.state_directory, &info.id)
 }
 /// The generations a committed request replaces, read under the backup fence.
 fn resumed_generations(
@@ -657,16 +661,15 @@ impl Cleanup<'_> {
     fn run(&self, host: &mut SqliteHost, report: &mut ErasureReport) -> StoreResult<()> {
         let Self {
             lease,
-            options,
             info,
             plan,
             approval,
             owned,
-            fence,
+            ..
         } = *self;
         rewrite(host, lease)?;
         let replaced = &mut report.backups_replaced;
-        replace_backups(host, lease, options, owned, fence, replaced)?;
+        replace_backups(host, self, replaced)?;
         if report.backups_replaced != owned.len() {
             return Err(fail(
                 StoreErrorCode::BackupFailed,

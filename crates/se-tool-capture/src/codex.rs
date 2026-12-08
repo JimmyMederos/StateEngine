@@ -35,8 +35,9 @@ pub fn notification(value: &Value, conversation: &ProviderSessionId) -> Result<O
         && matches!(&fact.tool, ToolName::Known(name) if name == "CommandExecution")
         && matches!(&fact.target, Target::Command(text) if text.contains("[REDACTED_SECRET]"))
     {
-        // Codex's RPC presentation can redact native command arguments. It
-        // cannot attest to those bytes; keep the pinned rollout authoritative.
+        // Codex's RPC presentation can redact native command arguments, so it
+        // cannot attest to those bytes. The pinned rollout stays authoritative;
+        // its command already passed the same credential redaction as this one.
         fact.target = Target::Unknown(UnknownReason::UnsupportedShape);
     }
     Ok(fact)

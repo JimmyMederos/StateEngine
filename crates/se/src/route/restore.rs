@@ -90,7 +90,11 @@ pub(super) fn newest(options: &StoreOptions) -> Result<Option<BackupGeneration>>
             Read::Present { value } => Some(value),
             _ => None,
         })
-        .max_by_key(|generation| generation.through.sequence()))
+        // Sequence orders copies within one incarnation; each restore starts a later one.
+        .max_by_key(|generation| {
+            let (_, incarnation, sequence) = generation.through.storage_parts();
+            (incarnation, sequence)
+        }))
 }
 /// Agents with live sessions, by name where the store can still say.
 fn agents(reader: &SqliteReader, inventory: &OwnerGuardInventory, owner: &HumanId) -> Vec<String> {

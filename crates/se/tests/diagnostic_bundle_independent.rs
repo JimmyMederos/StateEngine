@@ -352,6 +352,98 @@ fn actual_allowlisted_log_redacts_credentials_and_homes_but_preserves_benign_tex
     Ok(())
 }
 
+/// Protects: an unnamed 64-hex value, the shape of a StateEngine bearer or
+/// capability secret, is removed while a named commit SHA and digest keep their
+/// correlation value; and one stray quote or bracket withholds only its own
+/// line, never the rest of the log.
+#[test]
+fn unnamed_hex_secrets_go_and_a_stray_opener_withholds_only_its_line() -> Check {
+    let fixture = Fixture::new()?;
+    let capability = "5e".repeat(32);
+    let commit = "c0ffee".repeat(6) + "c0ff";
+    let digest = "d1".repeat(32);
+    let text = format!(
+        "benign first marker\ncapability {capability}\ncommit {commit} recorded\n\
+         sha256:{digest}\nstarting {{\"unterminated\": \"value\nbenign after quote marker\n\
+         broken [ bracket line\nbenign after bracket marker\n"
+    );
+    let name = fixture.log(12, text.as_bytes(), 1)?;
+    let bundle = fixture.collect(true)?;
+    assert_no_leaks(&bundle, &[capability])?;
+    let observed = entry(&bundle.document, &name)?;
+    let content = observed["content"]
+        .as_str()
+        .ok_or("observed log content missing")?;
+    for kept in [
+        commit.as_str(),
+        digest.as_str(),
+        "benign first marker",
+        "benign after quote marker",
+        "benign after bracket marker",
+    ] {
+        assert!(content.contains(kept), "{kept} was removed: {content}");
+    }
+    assert!(
+        !content.contains("unterminated"),
+        "the undecodable line was exported"
+    );
+    Ok(())
+}
+
+/// Protects: a withheld undecodable line that opens a labelled value or a
+/// private key never exports that value's continuation lines, while a later
+/// ordinary line after a closed value stays readable.
+#[test]
+fn withheld_line_never_exports_a_credential_continuation() -> Check {
+    let fixture = Fixture::new()?;
+    // Short tails stay under the opaque-token length, so only withholding hides them.
+    let quoted_tail = "q7tail-synthetic";
+    let closed_tail = "c4tail-synthetic";
+    let key_tail = "k9tail-synthetic";
+    let closed = format!(
+        "benign before marker\n{{\"password\": \"hunter\n{closed_tail}\"\nbenign after closed marker\n"
+    );
+    let closed_name = fixture.log(13, closed.as_bytes(), 1)?;
+    let open = format!("{{\"password\": \"hunter\n{quoted_tail}\nlater line\n");
+    let open_name = fixture.log(14, open.as_bytes(), 2)?;
+    let key = format!("{{\"note\": \"-----BEGIN PRIVATE KEY-----\nMIIE\n{key_tail}\n");
+    let key_name = fixture.log(15, key.as_bytes(), 3)?;
+    let bundle = fixture.collect(true)?;
+    let forbidden = [quoted_tail, closed_tail, key_tail].map(String::from);
+    assert_no_leaks(&bundle, &forbidden)?;
+    for name in [&open_name, &key_name] {
+        assert!(entry(&bundle.document, name)?["content"].is_string());
+    }
+    let content = entry(&bundle.document, &closed_name)?["content"]
+        .as_str()
+        .ok_or("observed log content missing")?;
+    for kept in ["benign before marker", "benign after closed marker"] {
+        assert!(content.contains(kept), "{kept} was removed: {content}");
+    }
+    Ok(())
+}
+
+/// Protects: a balanced container that is not JSON, such as a Ruby or Perl
+/// hash dump, is withheld through its close, so a `=>` assigned value inside
+/// it is never rescanned as prose and exported.
+#[test]
+fn balanced_non_json_container_is_withheld_through_its_close() -> Check {
+    let fixture = Fixture::new()?;
+    let tail = "rb7tail-synthetic value";
+    let text =
+        format!("benign before marker\n{{\n  \"token\" => \"{tail}\",\n}}\nbenign after marker\n");
+    let name = fixture.log(16, text.as_bytes(), 1)?;
+    let bundle = fixture.collect(true)?;
+    assert_no_leaks(&bundle, &[tail.to_owned()])?;
+    let content = entry(&bundle.document, &name)?["content"]
+        .as_str()
+        .ok_or("observed log content missing")?;
+    for kept in ["benign before marker", "benign after marker"] {
+        assert!(content.contains(kept), "{kept} was removed: {content}");
+    }
+    Ok(())
+}
+
 fn synthetic_log_text(fixture: &Fixture) -> String {
     // Every value below is synthetic and deliberately useless as a credential.
     let mut text = String::from(concat!(

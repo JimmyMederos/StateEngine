@@ -193,33 +193,10 @@ impl Snapshot for SqliteSnapshot {
     fn message(&mut self, id: se_types::MessageId) -> StoreResult<Read<MessageRecord>> {
         self.require_local_port()?;
         self.mail_source()?;
-        let p = self.project_bytes()?;
-        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-        let m = key(&self.db, "message", id.as_str(), &scope, false)?;
-        let statement = if self.info.schema_version >= 3 {
-            "SELECT d.sent_seq,d.revision,d.delivered_seq,d.read_seq,d.dismissed_seq FROM message_deliveries d WHERE d.project_id=? AND d.message_id=? LIMIT 1"
-        } else {
-            "SELECT d.sent_seq,d.revision,m.delivered_seq,m.read_seq,m.dismissed_seq FROM messages d JOIN marks m ON m.message_seq=d.sent_seq WHERE d.project_id=? AND d.message_id=?"
-        };
-        let row: Option<message::MarkRow> = self
-            .db
-            .query_row(statement, crate::sql_value::sql_params![p, m], |r| {
-                Ok((
-                    crate::sql_value::value(r, 0)?,
-                    crate::sql_value::value(r, 1)?,
-                    crate::sql_value::value(r, 2)?,
-                    crate::sql_value::value(r, 3)?,
-                    crate::sql_value::value(r, 4)?,
-                ))
-            })
-            .optional()
-            .map_err(|error| self.read_sql(error))?;
-        match row {
-            None => Ok(self.absent("message ID")),
-            Some((s, v, d, r, x)) => Ok(Read::Present {
-                value: self.message_at(s, v, d, r, x, None)?,
-            }),
-        }
+        // Another principal's private message refuses exactly like a missing one.
+        let reader = self.event_reader()?;
+        let read = self.read_message(id);
+        self.settle_point(reader, "message", read)
     }
     fn remote_message_attribution(
         &mut self,
@@ -397,7 +374,8 @@ impl Snapshot for SqliteSnapshot {
         self.db
             .query_row(
                 "SELECT COUNT(*) FROM principals p JOIN events e ON e.seq=p.first_seq
-                 WHERE p.retired_seq IS NULL AND p.ephemeral_one_shot IS NOT NULL AND e.actor_id=?",
+                 WHERE p.retired_seq IS NULL AND e.actor_id=?
+                   AND (p.ephemeral_one_shot!=0 OR p.ephemeral_ttl_seconds IS NOT NULL)",
                 rusqlite::params![creator],
                 |r| r.get(0),
             )
