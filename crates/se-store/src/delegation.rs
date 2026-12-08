@@ -56,20 +56,21 @@ pub(crate) fn validate(
     };
 
     let target = key(c, "agent", agent.as_str(), &scope, false)?;
-    let row: Option<(i64, Option<i64>, i64, bool)> = c
+    let row: Option<(i64, Option<i64>, i64, bool, i64)> = c
         .query_row(
             "SELECT s.last_seq, p.ephemeral_ttl_seconds, e.recorded_at_us,
            EXISTS(SELECT 1 FROM principals creator WHERE creator.project_id=p.project_id
-             AND creator.principal_id=p.created_by AND creator.principal_kind='agent')
+             AND creator.principal_id=p.created_by AND creator.principal_kind='agent'),
+           p.first_seq
          FROM principals p JOIN profiles s ON s.project_id=p.project_id AND s.agent_id=p.principal_id
          JOIN events e ON e.seq=p.first_seq WHERE p.project_id=? AND p.principal_id=?
            AND p.principal_kind='agent' AND p.retired_seq IS NULL",
             params![project, target],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )
         .optional()
         .map_err(sql)?;
-    let Some((profile_seq, ttl, created, agent_created)) = row else {
+    let Some((profile_seq, ttl, created, agent_created, registered)) = row else {
         return Err(refused(
             "delegated launch requires an active agent and saved profile",
         ));
@@ -94,22 +95,55 @@ pub(crate) fn validate(
             "the delegated launch profile changed before reservation",
         ));
     }
-    let EventBody::ProfileSaved { profile, .. } = event.body else {
+    let EventBody::ProfileSaved { profile, .. } = &event.body else {
         return Err(refused("the delegated launch profile is unavailable"));
     };
-    check_profile(&profile)?;
-    if target != parent {
-        enforce_cap(
-            c,
-            &project,
-            &parent,
-            Some(&target),
-            policy.max_active_children,
-        )?;
+    let owner_seat = policy.allow_captain_owner_profiles
+        && !profile.external
+        && ttl.is_none()
+        && !agent_created
+        && crate::captain::active(c, &project, &scope)? == Some(Actor::Agent(actor.clone()))
+        && owner_authored(c, info, &project, (agent, registered), &event)?;
+    // An Owner-authored permanent seat launched by the current captain keeps
+    // the profile the Owner saved and is not one of the captain's children.
+    if !owner_seat {
+        check_profile(profile)?;
+        if target != parent {
+            enforce_cap(
+                c,
+                &project,
+                &parent,
+                Some(&target),
+                policy.max_active_children,
+            )?;
+        }
     }
     // Session preparation separately checks the current creator/captain
     // control (or exact self authority) before committing any credentials.
     Ok(())
+}
+
+/// The project's Owner registered `agent` (at `seq`) as a permanent seat and
+/// authored its `saved` profile, as `owner_authored_seat` decides.
+fn owner_authored(
+    c: &Connection,
+    info: &StoreInfo,
+    project: &[u8],
+    (agent, seq): (&se_types::AgentId, i64),
+    saved: &StoredEvent,
+) -> StoreResult<bool> {
+    let registration = crate::read::load_event(c, seq, info)?;
+    let by = &registration.header.actor;
+    let same = matches!(&registration.body, EventBody::PrincipalRegistered {
+        principal: Actor::Agent(registered), ..
+    } if registered == agent);
+    Ok(same
+        && crate::apply::project::is_owner(c, &registration.header, project)?
+        && owner_authored_seat(
+            by,
+            (by, &registration.body),
+            (&saved.header.actor, &saved.body),
+        ))
 }
 
 fn change(batch: &AtomicBatch) -> StoreResult<Option<Change<'_>>> {

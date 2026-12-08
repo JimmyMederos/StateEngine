@@ -84,6 +84,33 @@ pub(crate) fn active_captain<R: Snapshot>(
     scope::require_present(read, "captain", remedy)
 }
 
+/// `[delegation].allow_captain_owner_profiles`: the current captain launches an
+/// Owner-authored permanent local seat. The writer re-proves this in its transaction.
+pub(super) fn launches_owner_seat<R: Snapshot>(
+    configuration: &se_config::config_policy::ConfigFile,
+    control: &se_store::ControlTarget,
+    profile: &se_store::ProjectionRecord,
+    owner: &se_types::HumanId,
+    cx: &mut Cx<'_, R>,
+) -> Result<bool> {
+    let caller = match &cx.admission.actor {
+        Actor::Agent(caller) => caller.clone(),
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => return Ok(false),
+    };
+    let principal = &control.principal;
+    let registration = principal.original.as_deref().unwrap_or(&principal.current);
+    let authored = se_store::owner_authored_seat(
+        &Actor::Human(owner.clone()),
+        (&registration.header.actor, &registration.body),
+        (&profile.current.header.actor, &profile.current.body),
+    );
+    if !configuration.delegation.allow_captain_owner_profiles || !authored {
+        return Ok(false);
+    }
+    let remedy = "Run se up or restore access to the project store, then retry the launch.";
+    Ok(active_captain(cx, remedy)? == Some(Actor::Agent(caller)))
+}
+
 pub fn show<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<CaptainShowOutput> {
     let captain = active_captain(
         cx,

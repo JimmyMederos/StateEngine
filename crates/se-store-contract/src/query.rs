@@ -204,6 +204,28 @@ pub struct LaunchControlTarget {
     /// A resumed provider transcript may still be under an earlier root.
     pub moved_from_roots: Vec<se_types::NativePath>,
 }
+/// One recorded event as `[delegation].allow_captain_owner_profiles` sees
+/// it: who wrote it and what it says.
+pub type Authored<'a> = (&'a Actor, &'a EventBody<StoredText>);
+/// Whether `owner` registered a seat as permanent, naming no agent as its
+/// creator, and saved its current profile, which is not an external seat.
+/// The planner and the writer transaction both decide with this.
+pub fn owner_authored_seat(owner: &Actor, registration: Authored<'_>, saved: Authored<'_>) -> bool {
+    let registered = matches!(
+        registration.1,
+        EventBody::PrincipalRegistered { created_by, ephemeral: None, .. }
+            if created_by.as_ref().is_none_or(|by| by == owner)
+    );
+    let local = matches!(
+        saved.1,
+        EventBody::ProfileSaved { profile, .. } if !profile.external
+    );
+    matches!(owner, Actor::Human(_))
+        && registered
+        && local
+        && registration.0 == owner
+        && saved.0 == owner
+}
 /// Active (unretired) ephemeral agent projection row for host cascade and TTL sweeps.
 #[derive(Clone, Debug)]
 pub struct EphemeralAgentRecord {
@@ -219,4 +241,88 @@ pub struct EphemeralAgentRecord {
 pub enum RemovedProjectQuery {
     Name(String),
     Root(se_types::NativePath),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_types::HumanId;
+
+    fn seat(
+        owner: &HumanId,
+        by: Option<Actor>,
+        ttl: Option<u32>,
+    ) -> se_types::Result<EventBody<StoredText>> {
+        Ok(EventBody::PrincipalRegistered {
+            principal: Actor::Agent(AgentId::from_parts(1, [3; 10])?),
+            kind: PrincipalKind::Agent,
+            owner: owner.clone(),
+            created_by: by,
+            name: "seat".into(),
+            role: "seat".into(),
+            ephemeral: ttl.map(|ttl_seconds| EphemeralSpec {
+                one_shot: false,
+                ttl_seconds,
+            }),
+            expected: Expected::Absent,
+        })
+    }
+
+    fn bypass(external: bool) -> se_types::Result<EventBody<StoredText>> {
+        Ok(EventBody::ProfileSaved {
+            agent: AgentId::from_parts(1, [3; 10])?,
+            profile: Profile {
+                provider: Provider::Claude,
+                named_profile: "full".into(),
+                permission: PermissionProfile::NamedFullBypass,
+                provider_settings: Default::default(),
+                harness: None,
+                model: None,
+                effort: None,
+                external,
+            },
+            expected: Expected::Absent,
+        })
+    }
+
+    #[test]
+    fn only_owner_authored_permanent_local_seats_qualify() -> se_types::Result<()> {
+        let human = HumanId::from_parts(1, [1; 10])?;
+        let owner = Actor::Human(human.clone());
+        let agent = Actor::Agent(AgentId::from_parts(1, [2; 10])?);
+        let permanent = seat(&human, None, None)?;
+        let self_named = seat(&human, Some(owner.clone()), None)?;
+        let local = bypass(false)?;
+        for registered in [&permanent, &self_named] {
+            assert!(owner_authored_seat(
+                &owner,
+                (&owner, registered),
+                (&owner, &local)
+            ));
+        }
+        let agent_named = seat(&human, Some(agent.clone()), None)?;
+        let temporary = seat(&human, None, Some(600))?;
+        let external = bypass(true)?;
+        for (by, registered, saved_by, saved) in [
+            (&agent, &permanent, &owner, &local),
+            (&owner, &agent_named, &owner, &local),
+            (&owner, &temporary, &owner, &local),
+            (&owner, &permanent, &agent, &local),
+            (&owner, &permanent, &owner, &external),
+            (&owner, &local, &owner, &permanent),
+        ] {
+            assert!(!owner_authored_seat(
+                &owner,
+                (by, registered),
+                (saved_by, saved)
+            ));
+        }
+        // An agent "owner" never qualifies, even for its own writes.
+        assert!(!owner_authored_seat(
+            &agent,
+            (&agent, &permanent),
+            (&agent, &local)
+        ));
+        Ok(())
+    }
 }

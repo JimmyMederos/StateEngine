@@ -2,6 +2,7 @@
 //! private child history enter these owned plans.
 use super::{
     agent_launch::{AgentLaunch, LaunchPlan},
+    captain::launches_owner_seat,
     inputs::Validate,
 };
 use crate::{commit::Cx, dispatch::Kernel, scope, store_error::store_error};
@@ -175,8 +176,12 @@ pub fn launch<R: Snapshot>(
         "Save a profile for this agent before launching it.",
     )?;
     let profile_revision = saved.revision;
+    let (id, owner, project_name, cwd, workspace) = project_facts(kernel, cx)?;
+    let owner_seat = launches_owner_seat(configuration, &control, &saved, &owner, cx)?;
     let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
-    recheck_delegated_launch(&cx.admission.actor, ephemeral, &profile, configuration)?;
+    if !owner_seat {
+        recheck_delegated_launch(&cx.admission.actor, ephemeral, &profile, configuration)?;
+    }
     let resolved = configuration.resolve_profile(&profile.named_profile, provider, input.detach)?;
     let permission = match resolved.sandbox {
         EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
@@ -192,7 +197,6 @@ pub fn launch<R: Snapshot>(
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
     }
-    let (id, owner, project_name, cwd, workspace) = project_facts(kernel, cx)?;
     let identity = LaunchIdentity {
         project: id.clone(),
         agent: agent.clone(),

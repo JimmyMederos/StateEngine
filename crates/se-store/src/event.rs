@@ -33,6 +33,9 @@ pub struct DelegatedWrite {
     pub max_active_children: u32,
     pub ttl_seconds: u32,
     pub launch_profile: Option<Revision>,
+    /// `[delegation].allow_captain_owner_profiles`: the store still proves
+    /// captaincy and Owner authorship in the write transaction.
+    pub allow_captain_owner_profiles: bool,
 }
 
 pub struct AtomicBatch {

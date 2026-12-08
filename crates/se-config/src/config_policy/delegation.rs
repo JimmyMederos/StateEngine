@@ -33,6 +33,13 @@ pub struct DelegationConfig {
     /// (the default) refuses every remote delegation, whatever `allow` lists.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub remote_allow: Vec<DelegationAllowEntry>,
+    /// Lets the project's current Captain launch a permanent seat whose
+    /// registration and saved profile the Owner authored, with that profile
+    /// as saved (bypass included). Off by default; external seats, temporary
+    /// or agent-created seats, agent-saved profiles, and every creation path
+    /// keep the `allow` rules above.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_captain_owner_profiles: bool,
 }
 
 impl DelegationConfig {
@@ -41,6 +48,7 @@ impl DelegationConfig {
             && self.ttl_seconds.is_none()
             && self.allow.is_empty()
             && self.remote_allow.is_empty()
+            && !self.allow_captain_owner_profiles
     }
 
     pub fn max_active_per_parent(&self) -> u32 {

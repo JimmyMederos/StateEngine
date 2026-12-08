@@ -322,6 +322,8 @@ pub fn create_ephemeral_batch<R: Snapshot>(
             max_active_children: plan.max_active_per_parent,
             ttl_seconds: plan.ephemeral.ttl_seconds,
             launch_profile: None,
+            // Creation never takes the captain launch exception.
+            allow_captain_owner_profiles: false,
         });
     }
     Ok(batch)

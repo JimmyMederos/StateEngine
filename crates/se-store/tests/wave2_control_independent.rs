@@ -156,6 +156,7 @@ fn delegated_creation(
         max_active_children: cap,
         ttl_seconds: 60,
         launch_profile: None,
+        allow_captain_owner_profiles: false,
     });
     Ok(batch)
 }
@@ -283,6 +284,7 @@ fn delegated_reservation(
         max_active_children: 4,
         ttl_seconds,
         launch_profile: Some(revision),
+        allow_captain_owner_profiles: false,
     });
     Ok((session, batch))
 }
