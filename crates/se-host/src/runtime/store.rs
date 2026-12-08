@@ -249,13 +249,15 @@ impl Store {
         deadline: &Deadline,
     ) -> Result<super::submit::RetainedCommit> {
         super::submit::enqueue_and_await_retained(
-            &self.pool,
-            self.writer.clone(),
-            self.record_feed.clone(),
-            self.pending.clone(),
-            Arc::clone(&self.mail_waits),
-            self.fault.clone(),
-            None,
+            super::submit::WriterEnv {
+                blocking: &self.pool,
+                writer: self.writer.clone(),
+                record_feed: self.record_feed.clone(),
+                pending: self.pending.clone(),
+                mail_waits: Arc::clone(&self.mail_waits),
+                fault: self.fault.clone(),
+                custody: None,
+            },
             batch,
             &identity,
             deadline,

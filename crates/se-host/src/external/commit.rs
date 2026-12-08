@@ -221,19 +221,19 @@ pub(crate) async fn build_approve_batch(
                 });
                 let intent_bytes = serde_json::to_vec(&intent)
                     .map_err(|_| SeError::invalid("external approve intent", "valid JSON"))?;
-                let events = approve_events(
-                    &admission,
-                    &info.id,
-                    &session_id,
+                let events = approve_events(&SeatApproval {
+                    admission: &admission,
+                    origin: &info.id,
+                    session_id: &session_id,
                     credential_id,
-                    &agent_id,
+                    agent_id: &agent_id,
                     provider,
-                    &claim_id,
+                    claim_id: &claim_id,
                     lease_generation,
                     secret_sha256,
                     now_us,
                     expires_at_us,
-                )?;
+                })?;
                 let batch = AtomicBatch {
                     expected_incarnation: info.incarnation,
                     admission,
@@ -256,76 +256,80 @@ pub(crate) async fn build_approve_batch(
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
-fn approve_events(
-    admission: &Admission,
-    origin: &se_types::StoreId,
-    session_id: &SessionId,
+/// One external-seat approval as the durable write that commits it: the seat
+/// being approved and the credential that will gate its first request.
+struct SeatApproval<'a> {
+    admission: &'a Admission,
+    origin: &'a se_types::StoreId,
+    session_id: &'a SessionId,
     credential_id: RecordId,
-    agent_id: &AgentId,
+    agent_id: &'a AgentId,
     provider: se_store::Provider,
-    claim_id: &str,
+    claim_id: &'a str,
     lease_generation: u64,
     secret_sha256: [u8; 32],
     now_us: i64,
     expires_at_us: i64,
-) -> Result<Vec<NewEvent>> {
-    let activation_deadline_us = now_us
+}
+
+fn approve_events(approval: &SeatApproval<'_>) -> Result<Vec<NewEvent>> {
+    let activation_deadline_us = approval
+        .now_us
         .checked_add(600_000_000)
         .ok_or_else(|| SeError::invalid("activation deadline", "clock overflow"))?;
     Ok(vec![
         make_event(
-            admission,
-            origin,
-            now_us,
+            approval.admission,
+            approval.origin,
+            approval.now_us,
             EventBody::SessionPrepared {
-                session: session_id.clone(),
-                agent: agent_id.clone(),
-                provider,
+                session: approval.session_id.clone(),
+                agent: approval.agent_id.clone(),
+                provider: approval.provider,
                 surface: Some(SessionSurface::External),
-                native_ref: format!("external:{claim_id}"),
+                native_ref: format!("external:{}", approval.claim_id),
                 consent: Consent::Suppressed,
-                generation: admission.generation,
+                generation: approval.admission.generation,
                 expected: Expected::Absent,
             },
         )?,
         make_event(
-            admission,
-            origin,
-            now_us,
+            approval.admission,
+            approval.origin,
+            approval.now_us,
             EventBody::SessionActivated {
-                session: session_id.clone(),
+                session: approval.session_id.clone(),
                 expected: Expected::Revision(rev(1)),
                 incumbent: None,
                 process: None,
                 containment: ContainmentFact::ExternalSeat {
-                    lease_generation,
-                    observed_at_us: now_us,
+                    lease_generation: approval.lease_generation,
+                    observed_at_us: approval.now_us,
                 },
                 witnesses: Vec::new(),
             },
         )?,
         make_event(
-            admission,
-            origin,
-            now_us,
+            approval.admission,
+            approval.origin,
+            approval.now_us,
             EventBody::CredentialIssued {
-                credential: credential_id,
-                session: session_id.clone(),
+                credential: approval.credential_id,
+                session: approval.session_id.clone(),
                 purpose: EXTERNAL_SESSION_CAPABILITY.to_owned(),
-                secret_sha256,
-                expires_at_us,
+                secret_sha256: approval.secret_sha256,
+                expires_at_us: approval.expires_at_us,
                 activation_deadline_us,
                 expected: Expected::Absent,
             },
         )?,
         make_event(
-            admission,
-            origin,
-            now_us,
+            approval.admission,
+            approval.origin,
+            approval.now_us,
             EventBody::CredentialActivated {
-                credential: credential_id,
-                session: session_id.clone(),
+                credential: approval.credential_id,
+                session: approval.session_id.clone(),
                 first_request: None,
                 expected: Expected::Revision(rev(1)),
             },
@@ -466,35 +470,22 @@ pub(crate) fn fresh_revoke_identity(session_id: &SessionId) -> Result<WriteIdent
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn commit_revocation(
-    router: &HostedRouter,
-    project: &ProjectId,
-    session_id: &SessionId,
-    session_rev: Revision,
-    cred: Option<(RecordId, Revision)>,
-    reason: &str,
-    identity: WriteIdentity,
-    deadline: &Deadline,
-) -> Result<Option<SeError>> {
-    commit_revocation_on_execution(
-        &router.execution,
-        &router.context.owner,
-        project,
-        session_id,
-        session_rev,
-        cred,
-        reason,
-        identity,
-        deadline,
-    )
-    .await
+/// One durable external-seat revocation: the seat and credential being
+/// revoked, the write identity that makes the revocation idempotent, and the
+/// deadline bounding the commit.
+pub(crate) struct Revocation<'a> {
+    pub project: &'a ProjectId,
+    pub session_id: &'a SessionId,
+    pub session_rev: Revision,
+    pub cred: Option<(RecordId, Revision)>,
+    pub reason: &'a str,
+    pub identity: WriteIdentity,
+    pub deadline: &'a Deadline,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_revocation_batch(
-    reads: &se_store::ReadPhasePool,
-    generation: se_types::Generation,
+/// The owned revocation payload the blocking batch builder needs once the
+/// read phase runs off the async task.
+struct RevocationWrite {
     owner: se_types::HumanId,
     project: ProjectId,
     session_id: SessionId,
@@ -503,6 +494,19 @@ fn build_revocation_batch(
     reason: String,
     key: IdempotencyKey,
     now_us: i64,
+}
+
+pub(crate) async fn commit_revocation(
+    router: &HostedRouter,
+    revocation: Revocation<'_>,
+) -> Result<Option<SeError>> {
+    commit_revocation_on_execution(&router.execution, &router.context.owner, revocation).await
+}
+
+fn build_revocation_batch(
+    reads: &se_store::ReadPhasePool,
+    generation: se_types::Generation,
+    write: RevocationWrite,
 ) -> Result<AtomicBatch> {
     let phase = reads.read_phase().map_err(|e| store_error(&e))?;
     let current_owner = phase.runtime_owner().map_err(|e| store_error(&e))?;
@@ -517,8 +521,8 @@ fn build_revocation_batch(
         );
     }
     let admission = Admission {
-        scope: Scope::Project(project),
-        actor: Actor::Human(owner),
+        scope: Scope::Project(write.project),
+        actor: Actor::Human(write.owner),
         session: None,
         generation: generation.get(),
     };
@@ -527,28 +531,28 @@ fn build_revocation_batch(
         .map_err(|e| store_error(&e))?;
     let info = snap.info();
     let res = (|| {
-        let request = revoke_request_identity(&session_id, key)?;
+        let request = revoke_request_identity(&write.session_id, write.key)?;
         let mut events = Vec::new();
-        if let Some((cred_id, cred_rev)) = cred {
+        if let Some((cred_id, cred_rev)) = write.cred {
             events.push(make_event(
                 &admission,
                 &info.id,
-                now_us,
+                write.now_us,
                 EventBody::CredentialRevoked {
                     credential: cred_id,
                     expected: Expected::Revision(cred_rev),
-                    reason: InputText::Inline(reason.clone()),
+                    reason: InputText::Inline(write.reason.clone()),
                 },
             )?);
         }
         events.push(make_event(
             &admission,
             &info.id,
-            now_us,
+            write.now_us,
             EventBody::SessionRevoked {
-                session: session_id,
-                expected: Expected::Revision(session_rev),
-                reason: InputText::Inline(reason),
+                session: write.session_id,
+                expected: Expected::Revision(write.session_rev),
+                reason: InputText::Inline(write.reason),
             },
         )?);
         Ok(AtomicBatch {
@@ -563,18 +567,20 @@ fn build_revocation_batch(
     crate::runtime::executor::close_read(res, snap.close())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_revocation_on_store(
     store: &crate::runtime::store::Store,
     owner: &se_types::HumanId,
-    project: &ProjectId,
-    session_id: &SessionId,
-    session_rev: Revision,
-    cred: Option<(RecordId, Revision)>,
-    reason: &str,
-    identity: WriteIdentity,
-    deadline: &Deadline,
+    revocation: Revocation<'_>,
 ) -> Result<Option<SeError>> {
+    let Revocation {
+        project,
+        session_id,
+        session_rev,
+        cred,
+        reason,
+        identity,
+        deadline,
+    } = revocation;
     let key = identity
         .key
         .clone()
@@ -582,25 +588,20 @@ pub(crate) async fn commit_revocation_on_store(
     let now_us = now_unix_micros()?;
     let reads = store.reads.clone();
     let generation = store.generation;
-    let owner_cloned = owner.clone();
-    let project_cloned = project.clone();
-    let session_cloned = session_id.clone();
-    let reason_owned = reason.to_owned();
+    let write = RevocationWrite {
+        owner: owner.clone(),
+        project: project.clone(),
+        session_id: session_id.clone(),
+        session_rev,
+        cred,
+        reason: reason.to_owned(),
+        key,
+        now_us,
+    };
     let batch = store
         .pool
         .run_owned(deadline, move || {
-            build_revocation_batch(
-                &reads,
-                generation,
-                owner_cloned,
-                project_cloned,
-                session_cloned,
-                session_rev,
-                cred,
-                reason_owned,
-                key,
-                now_us,
-            )
+            build_revocation_batch(&reads, generation, write)
         })
         .await?;
     let observer_warning = match store
@@ -622,31 +623,13 @@ pub(crate) async fn commit_revocation_on_store(
     Ok(observer_warning)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_revocation_on_execution(
     execution: &crate::runtime::ExecutionContext,
     owner: &se_types::HumanId,
-    project: &ProjectId,
-    session_id: &SessionId,
-    session_rev: Revision,
-    cred: Option<(RecordId, Revision)>,
-    reason: &str,
-    identity: WriteIdentity,
-    deadline: &Deadline,
+    revocation: Revocation<'_>,
 ) -> Result<Option<SeError>> {
     let store = crate::runtime::store::Store::for_execution(execution);
-    commit_revocation_on_store(
-        &store,
-        owner,
-        project,
-        session_id,
-        session_rev,
-        cred,
-        reason,
-        identity,
-        deadline,
-    )
-    .await
+    commit_revocation_on_store(&store, owner, revocation).await
 }
 
 pub(crate) fn find_active_external_session(

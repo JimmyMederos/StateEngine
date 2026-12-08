@@ -75,15 +75,10 @@ impl AdmissionContext {
         Ok((project, agent_id))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn require_external_owner(
         &self,
         phase: &mut se_store::ReadPhase,
-        peer: &PeerProof,
-        connection: &PresentedAuthority,
-        override_authority: Option<&PresentedAuthority>,
-        grant: &ConnectionGrant,
-        presence: Option<&crate::client::presence::OwnerPresence>,
+        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         op: &str,
     ) -> Result<()> {
         if override_authority.is_some() {

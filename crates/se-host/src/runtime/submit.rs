@@ -34,25 +34,39 @@ pub(super) enum WriterWitness {
     DefiniteFailure(se_types::SeError),
 }
 
+/// The durable-write environment the retained submission path needs,
+/// gathered by whichever writer host (`ExecutionContext` or `Store`) owns it.
+pub(super) struct WriterEnv<'a> {
+    pub blocking: &'a crate::BlockingPool,
+    pub writer: se_store::SqliteClient,
+    pub record_feed: Arc<crate::atlas_runtime::record_fence::RecordFeedFence>,
+    pub pending: super::failure::PendingWrites,
+    pub mail_waits: Arc<crate::http::mail::Waits>,
+    pub fault: Arc<super::tasks::OwnershipFault>,
+    pub custody: Option<Arc<dyn super::CustodyExecutor>>,
+}
+
 /// Shared retained submission path used by both `ExecutionContext` and `Store`:
 /// enqueues under `enqueue_deadline`, then awaits the writer's authoritative
 /// durable outcome without cutting off an already-accepted write. If the
 /// observer task fails to join after the writer already replied, the direct
 /// `WriterWitness` channel preserves the exact durable outcome; only a join
 /// failure with no writer settlement witness maps to `ObserverLost`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn enqueue_and_await_retained(
-    blocking: &crate::BlockingPool,
-    writer: se_store::SqliteClient,
-    record_feed: Arc<crate::atlas_runtime::record_fence::RecordFeedFence>,
-    pending: super::failure::PendingWrites,
-    mail_waits: Arc<crate::http::mail::Waits>,
-    fault: Arc<super::tasks::OwnershipFault>,
-    custody: Option<Arc<dyn super::CustodyExecutor>>,
+    env: WriterEnv<'_>,
     batch: AtomicBatch,
     identity: &WriteIdentity,
     enqueue_deadline: &Deadline,
 ) -> Result<RetainedCommit> {
+    let WriterEnv {
+        blocking,
+        writer,
+        record_feed,
+        pending,
+        mail_waits,
+        fault,
+        custody,
+    } = env;
     let recipients = super::mail::recipients(&batch);
     let revocations = super::mail::revocations(&batch);
     let submit_deadline = enqueue_deadline.clone();
@@ -175,13 +189,15 @@ pub(crate) async fn submit_retained(
     enqueue_deadline: &Deadline,
 ) -> Result<RetainedCommit> {
     enqueue_and_await_retained(
-        &context.blocking,
-        context.writer.clone(),
-        context.atlas.records.clone(),
-        context.pending_writes.clone(),
-        Arc::clone(&context.mail_waits),
-        context.ownership_fault.clone(),
-        context.custody.get().cloned(),
+        WriterEnv {
+            blocking: &context.blocking,
+            writer: context.writer.clone(),
+            record_feed: context.atlas.records.clone(),
+            pending: context.pending_writes.clone(),
+            mail_waits: Arc::clone(&context.mail_waits),
+            fault: context.ownership_fault.clone(),
+            custody: context.custody.get().cloned(),
+        },
         batch,
         identity,
         enqueue_deadline,

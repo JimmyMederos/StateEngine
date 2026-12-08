@@ -9,7 +9,7 @@ use se_native_path::dir_ops::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
@@ -612,11 +612,13 @@ fn delete_dir_contents(
         }
         if info.kind == ChildKind::Dir {
             delete_child_dir_recursive(
-                dir_handle,
-                &name,
-                &entry_path,
+                AncestorLink {
+                    parent: dir_handle,
+                    name: name.as_os_str(),
+                    id: info.id,
+                    path: &entry_path,
+                },
                 depth + 1,
-                info.id,
                 ancestors,
                 ctx,
                 removed_any,
@@ -636,31 +638,27 @@ fn delete_dir_contents(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn delete_child_dir_recursive(
-    parent_handle: &DirHandle,
-    name: &OsString,
-    entry_path: &Path,
+    link: AncestorLink<'_>,
     child_depth: usize,
-    inspected_id: NodeId,
     ancestors: &[AncestorLink<'_>],
     ctx: &DeleteCtx<'_>,
     removed_any: &mut bool,
 ) -> Result<(), WorktreeRemoveError> {
     let expected_id = if let Some(map) = ctx.expected_dirs {
-        let Some(&scanned) = map.get(entry_path) else {
+        let Some(&scanned) = map.get(link.path) else {
             return Err(late_guard_err(
                 WorktreeRemoveError::CustodyChanged {
-                    path: entry_path.to_path_buf(),
+                    path: link.path.to_path_buf(),
                     reason: "directory appeared after pre-removal scan".to_owned(),
                 },
                 *removed_any,
             ));
         };
-        if scanned != inspected_id {
+        if scanned != link.id {
             return Err(late_guard_err(
                 WorktreeRemoveError::CustodyChanged {
-                    path: entry_path.to_path_buf(),
+                    path: link.path.to_path_buf(),
                     reason: "directory changed identity between scan and removal".to_owned(),
                 },
                 *removed_any,
@@ -668,18 +666,19 @@ fn delete_child_dir_recursive(
         }
         scanned
     } else {
-        inspected_id
+        link.id
     };
 
-    let child_handle = parent_handle
-        .open_child_dir(name)
+    let child_handle = link
+        .parent
+        .open_child_dir(link.name)
         .map_err(|err| match err {
             DirOpError::Link(kind) => late_guard_err(
-                WorktreeRemoveError::single_link(entry_path.to_path_buf(), kind),
+                WorktreeRemoveError::single_link(link.path.to_path_buf(), kind),
                 *removed_any,
             ),
             other => WorktreeRemoveError::DeleteFailed {
-                path: entry_path.to_path_buf(),
+                path: link.path.to_path_buf(),
                 reason: format_dir_op_err(&other),
                 partial: *removed_any,
                 dot_git_preserved: true,
@@ -688,7 +687,7 @@ fn delete_child_dir_recursive(
     let (actual_id, is_mount_root) = child_handle.stat_self().map_err(|err| {
         late_guard_err(
             WorktreeRemoveError::CustodyChanged {
-                path: entry_path.to_path_buf(),
+                path: link.path.to_path_buf(),
                 reason: format!("cannot stat opened directory handle: {err}"),
             },
             *removed_any,
@@ -696,17 +695,17 @@ fn delete_child_dir_recursive(
     })?;
     if is_mount_root
         || actual_id.crosses_mount_from(ctx.root_id)
-        || live_mountinfo_contains(entry_path, ctx.root_id)?
+        || live_mountinfo_contains(link.path, ctx.root_id)?
     {
         return Err(late_guard_err(
-            WorktreeRemoveError::single_link(entry_path.to_path_buf(), "mount point / bind mount"),
+            WorktreeRemoveError::single_link(link.path.to_path_buf(), "mount point / bind mount"),
             *removed_any,
         ));
     }
     if actual_id != expected_id {
         return Err(late_guard_err(
             WorktreeRemoveError::CustodyChanged {
-                path: entry_path.to_path_buf(),
+                path: link.path.to_path_buf(),
                 reason: "directory changed identity on open".to_owned(),
             },
             *removed_any,
@@ -716,14 +715,14 @@ fn delete_child_dir_recursive(
     let mut child_ancestors = Vec::with_capacity(ancestors.len() + 1);
     child_ancestors.extend_from_slice(ancestors);
     child_ancestors.push(AncestorLink {
-        parent: parent_handle,
-        name: name.as_os_str(),
+        parent: link.parent,
+        name: link.name,
         id: expected_id,
-        path: entry_path,
+        path: link.path,
     });
     delete_dir_contents(
         &child_handle,
-        entry_path,
+        link.path,
         child_depth,
         &child_ancestors,
         ctx,
@@ -735,11 +734,11 @@ fn delete_child_dir_recursive(
     drop(child_handle);
 
     verify_ancestors(&child_ancestors, *removed_any)?;
-    parent_handle
-        .remove_child_dir(name, Some(expected_id))
+    link.parent
+        .remove_child_dir(link.name, Some(expected_id))
         .map_err(|err| {
             late_guard_err(
-                map_delete_err(err, entry_path, *removed_any, true),
+                map_delete_err(err, link.path, *removed_any, true),
                 *removed_any,
             )
         })?;

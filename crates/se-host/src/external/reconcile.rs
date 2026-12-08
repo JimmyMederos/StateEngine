@@ -147,10 +147,12 @@ pub(crate) async fn reconcile_expired_on_execution(
         let outcome = fenced_disconnect_locked_on_execution(
             execution,
             owner,
-            &lease.project_id,
-            &lease.agent_id,
-            &lease.session_id,
-            lease.lease_generation,
+            DisconnectTarget {
+                project_id: &lease.project_id,
+                agent_id: &lease.agent_id,
+                session_id: &lease.session_id,
+                lease_generation: lease.lease_generation,
+            },
             EXPIRED_LEASE_REASON,
             deadline,
         )
@@ -215,13 +217,15 @@ async fn revoke_expired_lease_on_store(
         let warn = commit::commit_revocation_on_store(
             store,
             owner,
-            &lease.project_id,
-            &lease.session_id,
-            session_rev,
-            Some((lease.credential_id, commit::rev(2))),
-            EXPIRED_LEASE_REASON,
-            revoke_identity,
-            deadline,
+            commit::Revocation {
+                project: &lease.project_id,
+                session_id: &lease.session_id,
+                session_rev,
+                cred: Some((lease.credential_id, commit::rev(2))),
+                reason: EXPIRED_LEASE_REASON,
+                identity: revoke_identity,
+                deadline,
+            },
         )
         .await?;
         let _ = external.settle_pending_revocation(
@@ -297,13 +301,15 @@ pub(crate) async fn reconcile_external_for_launch_on_store(
         let warn = commit::commit_revocation_on_store(
             store,
             owner,
-            project_id,
-            &stale.session_id,
-            stale.session_rev,
-            stale.cred,
-            reason,
-            revoke_identity,
-            deadline,
+            commit::Revocation {
+                project: project_id,
+                session_id: &stale.session_id,
+                session_rev: stale.session_rev,
+                cred: stale.cred,
+                reason,
+                identity: revoke_identity,
+                deadline,
+            },
         )
         .await?;
         let _ = external.settle_pending_revocation(
@@ -415,10 +421,7 @@ pub(crate) async fn fenced_disconnect_locked_with_retry(
         match fenced_disconnect_locked_on_execution(
             &router.execution,
             &router.context.owner,
-            target.project_id,
-            target.agent_id,
-            target.session_id,
-            target.lease_generation,
+            target,
             reason,
             &deadline,
         )
@@ -504,21 +507,19 @@ async fn read_live_session_rev_on_execution(
         .await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn fenced_disconnect_locked_on_execution(
     execution: &ExecutionContext,
     owner: &HumanId,
-    project_id: &ProjectId,
-    agent_id: &AgentId,
-    session_id: &SessionId,
-    lease_generation: u64,
+    target: DisconnectTarget<'_>,
     reason: &str,
     deadline: &Deadline,
 ) -> Result<DisconnectOutcome> {
-    let Some(lease) =
-        execution
-            .external
-            .matching_lease(project_id, agent_id, session_id, lease_generation)?
+    let Some(lease) = execution.external.matching_lease(
+        target.project_id,
+        target.agent_id,
+        target.session_id,
+        target.lease_generation,
+    )?
     else {
         return Ok(DisconnectOutcome {
             revoked: false,
@@ -528,8 +529,8 @@ pub(crate) async fn fenced_disconnect_locked_on_execution(
     let rev_info = read_live_session_rev_on_execution(
         execution,
         owner,
-        project_id,
-        session_id,
+        target.project_id,
+        target.session_id,
         lease.credential_id,
         deadline,
     )
@@ -543,36 +544,41 @@ pub(crate) async fn fenced_disconnect_locked_on_execution(
         }
         let _ = execution.external.remove_if_matching_and_retire(
             &execution.pending_writes,
-            project_id,
-            agent_id,
-            session_id,
-            lease_generation,
+            target.project_id,
+            target.agent_id,
+            target.session_id,
+            target.lease_generation,
         )?;
         return Ok(DisconnectOutcome {
             revoked: false,
             observer_warning: None,
         });
     };
-    let revoke_identity = execution
-        .external
-        .ensure_revoke_identity(project_id, agent_id, session_id, false)?;
+    let revoke_identity = execution.external.ensure_revoke_identity(
+        target.project_id,
+        target.agent_id,
+        target.session_id,
+        false,
+    )?;
     let observer_warning = commit::commit_revocation_on_execution(
         execution,
         owner,
-        project_id,
-        session_id,
-        session_rev,
-        Some((cred_id, cred_rev)),
-        reason,
-        revoke_identity,
-        deadline,
+        commit::Revocation {
+            project: target.project_id,
+            session_id: target.session_id,
+            session_rev,
+            cred: Some((cred_id, cred_rev)),
+            reason,
+            identity: revoke_identity,
+            deadline,
+        },
     )
     .await?;
     let _ = execution.external.settle_pending_revocation(
         &execution.pending_writes,
-        project_id,
-        agent_id,
-        session_id,
+        target.project_id,
+        target.agent_id,
+        target.session_id,
         false,
     )?;
     Ok(DisconnectOutcome {

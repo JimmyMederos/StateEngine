@@ -327,11 +327,7 @@ impl AdmissionContext {
                 ExternalRequest::List { project } => {
                     self.require_external_owner(
                         &mut phase,
-                        peer,
-                        connection,
-                        override_authority,
-                        grant,
-                        presence,
+                        (peer, connection, override_authority, grant, presence),
                         "external.list",
                     )?;
                     Ok(ExternalCall::List { project })
@@ -339,11 +335,7 @@ impl AdmissionContext {
                 ExternalRequest::Approve { claim_id } => {
                     self.require_external_owner(
                         &mut phase,
-                        peer,
-                        connection,
-                        override_authority,
-                        grant,
-                        presence,
+                        (peer, connection, override_authority, grant, presence),
                         "external.approve",
                     )?;
                     Ok(ExternalCall::Approve { claim_id })
@@ -351,11 +343,7 @@ impl AdmissionContext {
                 ExternalRequest::ApproveTarget { project, target } => {
                     self.require_external_owner(
                         &mut phase,
-                        peer,
-                        connection,
-                        override_authority,
-                        grant,
-                        presence,
+                        (peer, connection, override_authority, grant, presence),
                         "external.approve",
                     )?;
                     Ok(ExternalCall::ApproveTarget { project, target })
@@ -363,11 +351,7 @@ impl AdmissionContext {
                 ExternalRequest::Revoke { project, agent } => {
                     self.require_external_owner(
                         &mut phase,
-                        peer,
-                        connection,
-                        override_authority,
-                        grant,
-                        presence,
+                        (peer, connection, override_authority, grant, presence),
                         "external.revoke",
                     )?;
                     let project = project.ok_or_else(|| {
@@ -384,11 +368,7 @@ impl AdmissionContext {
                     timeout_ms,
                 } => self.admit_mail_wait(
                     &mut phase,
-                    peer,
-                    connection,
-                    override_authority,
-                    grant,
-                    presence,
+                    (peer, connection, override_authority, grant, presence),
                     project,
                     agent,
                     after,
@@ -401,11 +381,7 @@ impl AdmissionContext {
                 } => self
                     .admit_session_activity(
                         &mut phase,
-                        peer,
-                        connection,
-                        override_authority,
-                        grant,
-                        presence,
+                        (peer, connection, override_authority, grant, presence),
                         project,
                         agent,
                     )
@@ -486,15 +462,10 @@ impl AdmissionContext {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn admit_mail_wait(
         &self,
         phase: &mut se_store::ReadPhase,
-        peer: &PeerProof,
-        connection: &PresentedAuthority,
-        override_authority: Option<&PresentedAuthority>,
-        grant: &ConnectionGrant,
-        presence: Option<&crate::client::presence::OwnerPresence>,
+        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         project: Option<ProjectId>,
         agent: Option<String>,
         after: Option<String>,
@@ -623,15 +594,10 @@ impl AdmissionContext {
 
     /// Only the seat's own external capability, or an Owner naming the seat,
     /// may report its turns. Managed seats' turns are observed by the host.
-    #[allow(clippy::too_many_arguments)]
     fn admit_session_activity(
         &self,
         phase: &mut se_store::ReadPhase,
-        peer: &PeerProof,
-        connection: &PresentedAuthority,
-        override_authority: Option<&PresentedAuthority>,
-        grant: &ConnectionGrant,
-        presence: Option<&crate::client::presence::OwnerPresence>,
+        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<crate::external::ActiveLease> {

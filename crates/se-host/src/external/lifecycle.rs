@@ -41,10 +41,12 @@ async fn ensure_agent_clear_locked(
             let outcome = reconcile::fenced_disconnect_locked_on_execution(
                 &router.execution,
                 &router.context.owner,
-                &lease.project_id,
-                &lease.agent_id,
-                &lease.session_id,
-                lease.lease_generation,
+                DisconnectTarget {
+                    project_id: &lease.project_id,
+                    agent_id: &lease.agent_id,
+                    session_id: &lease.session_id,
+                    lease_generation: lease.lease_generation,
+                },
                 EXPIRED_LEASE_REASON,
                 deadline,
             )
@@ -86,13 +88,15 @@ async fn ensure_agent_clear_locked(
             )?;
             let warn = commit::commit_revocation(
                 router,
-                project_id,
-                &stale.session_id,
-                stale.session_rev,
-                stale.cred,
-                reason,
-                revoke_identity,
-                deadline,
+                commit::Revocation {
+                    project: project_id,
+                    session_id: &stale.session_id,
+                    session_rev: stale.session_rev,
+                    cred: stale.cred,
+                    reason,
+                    identity: revoke_identity,
+                    deadline,
+                },
             )
             .await?;
             let _ = router.execution.external.settle_pending_revocation(
@@ -542,13 +546,15 @@ pub(crate) async fn revoke_seat(
     )?;
     let observer_warning = commit::commit_revocation(
         router,
-        &project,
-        &active.session_id,
-        active.session_rev,
-        active.cred,
-        reason,
-        revoke_identity,
-        deadline,
+        commit::Revocation {
+            project: &project,
+            session_id: &active.session_id,
+            session_rev: active.session_rev,
+            cred: active.cred,
+            reason,
+            identity: revoke_identity,
+            deadline,
+        },
     )
     .await?;
 
