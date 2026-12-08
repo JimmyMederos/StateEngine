@@ -122,21 +122,8 @@ impl SqliteSnapshot {
     ) -> StoreResult<Read<ProjectionRecord>> {
         // Use the same native/remote grant and creator checks as ordinary
         // launch selection before reading any requested historical session.
-        match self.read_control_target(target.clone(), MoveHistory::Skip)? {
-            Read::Present { .. } => (),
-            Read::Absent { checked } => return Ok(Read::Absent { checked }),
-            Read::Unknown { what } => return Ok(Read::Unknown { what }),
-            Read::Unreadable {
-                source,
-                reason,
-                error,
-            } => {
-                return Ok(Read::Unreadable {
-                    source,
-                    reason,
-                    error,
-                });
-            }
+        if let Some(refused) = self.uncontrolled(&target)? {
+            return Ok(refused);
         }
         let project = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
@@ -146,6 +133,46 @@ impl SqliteSnapshot {
             "sessions",
             "project_id=? AND agent_id=? AND session_id=?",
             &[&project, &agent, &session],
+            Some("first_seq"),
+            &|seq| self.control_event(seq, &target),
+        )
+    }
+    /// The control target's non-present read, or `None` once this caller may
+    /// control `target` (the grant and creator checks of launch selection).
+    fn uncontrolled(&self, target: &AgentId) -> StoreResult<Option<Read<ProjectionRecord>>> {
+        Ok(
+            match self.read_control_target(target.clone(), MoveHistory::Skip)? {
+                Read::Present { .. } => None,
+                Read::Absent { checked } => Some(Read::Absent { checked }),
+                Read::Unknown { what } => Some(Read::Unknown { what }),
+                Read::Unreadable {
+                    source,
+                    reason,
+                    error,
+                } => Some(Read::Unreadable {
+                    source,
+                    reason,
+                    error,
+                }),
+            },
+        )
+    }
+    /// `target`'s exact process checkpoint, admitted like [`Self::read_control_session`].
+    pub(super) fn read_control_process(
+        &self,
+        target: AgentId,
+        lifecycle: LifecycleId,
+    ) -> StoreResult<Read<ProjectionRecord>> {
+        if let Some(refused) = self.uncontrolled(&target)? {
+            return Ok(refused);
+        }
+        let project = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let process = key(&self.db, "lifecycle", lifecycle.as_str(), &scope, false)?;
+        self.head_with(
+            "processes",
+            "project_id=? AND process_id=?",
+            &[&project, &process],
             Some("first_seq"),
             &|seq| self.control_event(seq, &target),
         )

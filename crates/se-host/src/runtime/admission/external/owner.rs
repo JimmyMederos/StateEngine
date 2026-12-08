@@ -75,6 +75,30 @@ impl AdmissionContext {
         Ok((project, agent_id))
     }
 
+    /// The coordination home: its Chief of Staff seat is never addressed with
+    /// a project, so no project scope may hide it from the Owner.
+    pub(super) fn coordination_home(&self) -> Result<Option<ProjectId>> {
+        let admission = se_store::Admission {
+            scope: se_store::Scope::Registry,
+            actor: Actor::Human(self.owner.clone()),
+            session: None,
+            generation: self.generation.get(),
+        };
+        let mut snap = (self.reads.read_phase().map_err(|e| store_error(&e))?)
+            .into_snapshot(se_core::admission::read_scope(&admission))
+            .map_err(|e| store_error(&e))?;
+        let read = snap.coordination().map_err(|e| store_error(&e));
+        snap.close().map_err(|e| store_error(&e))?;
+        match read? {
+            se_types::Read::Present { value } => Ok(value.home.map(|home| home.project)),
+            // No home yet, or a store too old to hold one.
+            se_types::Read::Absent { .. } | se_types::Read::Unknown { .. } => Ok(None),
+            se_types::Read::Unreadable { source, reason, .. } => {
+                Err(se_core::scope::unreadable(&source, &reason))
+            }
+        }
+    }
+
     pub(super) fn require_external_owner(
         &self,
         phase: &mut se_store::ReadPhase,

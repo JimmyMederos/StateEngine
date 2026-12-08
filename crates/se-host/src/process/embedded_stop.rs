@@ -3,7 +3,7 @@ use super::*;
 use crate::client::lease::Deadline;
 use se_core::ops::{agent_launch::TakeoverReport, process_commit};
 use se_store::{Admission, ControlTarget, EventBody, Snapshot};
-use se_types::{EventId, IdempotencyKey, Read, SessionId};
+use se_types::{AgentId, EventId, IdempotencyKey, Read, SessionId};
 
 pub(super) struct EmbeddedRetirement {
     pub session: SessionId,
@@ -90,7 +90,9 @@ impl LaunchCoordinator {
                 ),
             };
             let reason = format!("Engine binding retired; jobs in {service} were not stopped.");
-            let observed = self.embedded_binding(&session, admission, deadline).await?;
+            let observed = self
+                .embedded_binding(agent, &session, admission, deadline)
+                .await?;
             let changed = matches!(
                 observed.current.body,
                 EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
@@ -115,7 +117,9 @@ impl LaunchCoordinator {
                     })
                     .await?;
             }
-            let observed = self.embedded_binding(&session, admission, deadline).await?;
+            let observed = self
+                .embedded_binding(agent, &session, admission, deadline)
+                .await?;
             if process_commit::embedded_session(&observed).is_none()
                 || !matches!(
                     observed.current.body,
@@ -136,17 +140,21 @@ impl LaunchCoordinator {
         }
         Ok(retired)
     }
+    /// Read under target control, so a creator or captain can retire it.
     async fn embedded_binding(
         &self,
+        agent: &AgentId,
         session: &SessionId,
         admission: &Admission,
         deadline: &Deadline,
     ) -> Result<se_store::ProjectionRecord> {
-        let session = session.clone();
+        let (agent, session) = (agent.clone(), session.clone());
         self.store
             .read(admission.clone(), deadline, move |cx| {
                 se_core::scope::require_present(
-                    cx.read.session(session).map_err(store_error)?,
+                    cx.read
+                        .control_session(agent, session)
+                        .map_err(store_error)?,
                     "embedded stop binding",
                     "Restore the exact original binding before retrying.",
                 )

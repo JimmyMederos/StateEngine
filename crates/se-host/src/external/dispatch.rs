@@ -67,10 +67,17 @@ pub(crate) async fn execute(
             )
             .await
         }
-        ExternalCall::List { project } => {
+        ExternalCall::List {
+            project,
+            chief_home,
+        } => {
             lifecycle::reconcile_expired_leases(router, project.as_ref()).await?;
+            if chief_home.is_some() {
+                lifecycle::reconcile_expired_leases(router, chief_home.as_ref()).await?;
+            }
             let now_us = crate::runtime::start::now_unix_micros()?;
-            let output = router.execution.external.list(project.as_ref(), now_us)?;
+            let scope = (project.as_ref(), chief_home.as_ref());
+            let output = router.execution.external.list(scope, now_us)?;
             Ok(DispatchOutput::plain(encode(
                 "se.external-list/v1",
                 &output,

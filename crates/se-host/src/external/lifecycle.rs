@@ -164,7 +164,7 @@ pub(crate) async fn approve_target(
     let claim_id = if validate_claim_id(target).is_ok() {
         target.to_owned()
     } else {
-        let pending = registry.list(project, now_us)?.pending_claims;
+        let pending = registry.list((project, None), now_us)?.pending_claims;
         let mut matching: Vec<String> = pending
             .into_iter()
             .filter(|claim| claim.agent_id.as_str() == target || claim.agent_name == target)

@@ -445,6 +445,11 @@ impl BlockingConnection {
     pub fn negotiated(&self) -> &crate::ServerHello {
         &self.hello
     }
+    /// An incomplete exchange took the channel: only rediscovery continues.
+    /// A pending renewal is not consumed; the next exchange reconnects itself.
+    pub fn is_consumed(&self) -> bool {
+        self.stream.is_none() && !self.renew_needed
+    }
     pub fn exchange(
         &mut self,
         call: crate::IpcEnvelope,

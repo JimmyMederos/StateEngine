@@ -55,7 +55,13 @@ pub(super) fn resolve(
     snapshot: &mut impl Snapshot,
 ) -> Result<()> {
     if input.request.targets.is_empty() && input.target_selectors.is_empty() {
-        input.request.targets = saved_targets(snapshot, &scope::project(admission)?)?;
+        let saved = saved_targets(snapshot, &scope::project(admission)?)?;
+        // A retired agent leaves the saved set, so a follow page ends its cursor.
+        input
+            .request
+            .cursors
+            .retain(|cursor| saved.contains(&cursor.target));
+        input.request.targets = saved;
     }
     if !input.target_selectors.is_empty() {
         let project = scope::project(admission)?;

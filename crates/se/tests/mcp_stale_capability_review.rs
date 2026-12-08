@@ -1,7 +1,9 @@
 //! The stdio door memoizes a capability's bound principal. The memo must never
 //! stand in for host admission: a capability that expires while its door stays
 //! up is refused on every later call (caller field or not), and a failed first
-//! identity read is never remembered as a binding.
+//! identity read is never remembered as a binding. An exchange the host never
+//! completed consumes the door's channel; the next call must rediscover rather
+//! than reuse the dead channel forever.
 #![cfg(any(target_os = "linux", windows))]
 use se_host::*;
 use se_store::*;
@@ -354,4 +356,75 @@ async fn recovered(door: &mut Door, capability: &str, agent: &str) -> Check {
     )?;
     door.close().await?;
     Ok(())
+}
+
+/// Serve one host until `client` finishes, then retire it cleanly.
+async fn serve_while(
+    f: &Fixture,
+    runtime: &tokio::runtime::Runtime,
+    client: impl std::future::Future<Output = Check>,
+) -> Check {
+    let initialized = initialize_host_process()?;
+    let mut host =
+        HostedRuntime::prepare(initialized, start(f)?, runtime.handle().clone(), &bound()?).await?;
+    host.configure(se_config::config_policy::ConfigFile::default())?;
+    let listener = host.listen(runtime.handle().clone(), &bound()?).await?;
+    let stop = host.local_stop();
+    let client = async {
+        let result = client.await;
+        stop.request();
+        result
+    };
+    let (exit, result) = join(host.serve(listener), client).await;
+    let report = exit.finish(&bound()?).await;
+    result?;
+    require(
+        report.transport_closed && report.endpoint_retired && report.errors.is_empty(),
+        "runtime shutdown incomplete",
+    )
+}
+
+/// A cold connect under load may time out once; a dead channel never recovers.
+async fn answers(door: &mut Door, capability: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    for _ in 0..5 {
+        let reply = door
+            .tool("stateengine_whoami", json!({}), capability)
+            .await?;
+        if !is_error(&reply) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn a_door_rediscovers_after_an_incomplete_exchange() -> Check {
+    let f = Fixture::new()?;
+    seed(&f)?;
+    let capability = provision(&f, 300_000_000)?;
+    let state_dir = f.options.state_directory.clone();
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let mut door = Door::spawn(&state_dir).await?;
+        serve_while(&f, &runtime, async {
+            require(
+                answers(&mut door, &capability).await?,
+                "setup: the first host never answered",
+            )
+        })
+        .await?;
+        // The retained channel's host is gone: this exchange cannot complete.
+        let lost = door
+            .tool("stateengine_whoami", json!({}), &capability)
+            .await?;
+        require(is_error(&lost), format!("a retired host answered: {lost}"))?;
+        serve_while(&f, &runtime, async {
+            require(
+                answers(&mut door, &capability).await?,
+                "the door kept its consumed channel after the host returned",
+            )
+        })
+        .await?;
+        door.close().await
+    })
 }

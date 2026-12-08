@@ -311,6 +311,9 @@ impl SessionForwarder {
     pub fn is_leased(&self) -> bool {
         self.connection.negotiated().lease.is_some()
     }
+    pub fn is_consumed(&self) -> bool {
+        self.connection.is_consumed()
+    }
     pub fn connect_renewed(
         endpoint: &EndpointRecord,
         secret: &se_types::Secret,

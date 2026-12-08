@@ -154,8 +154,8 @@ fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
         } else {
             crate::bootstrap::Bootstrap::resolve_either(home, project_arg.clone(), false, json)?
         };
-        let project = if agent.is_some() {
-            Some(resolve_required_project(&cx, project_arg.as_deref())?)
+        let project = if let Some(seat) = &agent {
+            Some(seat_project(&cx, project_arg.as_deref(), seat)?)
         } else {
             resolve_optional_project(&cx, project_arg.as_deref())?
         };
@@ -238,16 +238,7 @@ fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
                     .get_one::<String>("agent")
                     .cloned()
                     .ok_or_else(|| SeError::invalid("agent", "an agent name or ID"))?;
-                // The Chief of Staff's seat lives in the coordination home,
-                // which no -p names: the bare form revokes it there.
-                let chief = match &project_arg {
-                    None => crate::route::chief::seat(&cx.home, &agent, &cx.cwd)?,
-                    Some(_) => None,
-                };
-                let project = match chief {
-                    Some((home, _)) => home,
-                    None => resolve_required_project(&cx, project_arg.as_deref())?,
-                };
+                let project = seat_project(&cx, project_arg.as_deref(), &agent)?;
                 (
                     ExternalRequest::Revoke {
                         project: Some(project),
@@ -288,8 +279,8 @@ fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
         } else {
             crate::bootstrap::Bootstrap::resolve_either(home, project_arg.clone(), false, json)?
         };
-        let project = if agent.is_some() {
-            Some(resolve_required_project(&cx, project_arg.as_deref())?)
+        let project = if let Some(seat) = &agent {
+            Some(seat_project(&cx, project_arg.as_deref(), seat)?)
         } else {
             resolve_optional_project(&cx, project_arg.as_deref())?
         };
@@ -462,6 +453,22 @@ fn resolve_optional_project(
         Scope::Project(project) => Some(project),
         Scope::Registry => None,
     })
+}
+
+/// The project of the seat `--as` or `revoke` names. The Chief of Staff's
+/// seat lives in the coordination home, which no -p or folder names: the
+/// bare form acts there.
+fn seat_project(
+    cx: &crate::bootstrap::Bootstrap,
+    explicit: Option<&str>,
+    seat: &str,
+) -> Result<ProjectId> {
+    if explicit.is_none()
+        && let Some((home, _)) = crate::route::chief::seat(&cx.home, seat, &cx.cwd)?
+    {
+        return Ok(home);
+    }
+    resolve_required_project(cx, explicit)
 }
 
 fn resolve_required_project(

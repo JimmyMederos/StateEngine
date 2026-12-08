@@ -615,6 +615,13 @@ impl Snapshot for SqliteSnapshot {
     ) -> StoreResult<Read<ProjectionRecord>> {
         self.read_control_session(target, session)
     }
+    fn control_process(
+        &mut self,
+        target: AgentId,
+        lifecycle: LifecycleId,
+    ) -> StoreResult<Read<ProjectionRecord>> {
+        self.read_control_process(target, lifecycle)
+    }
     fn credential_head(&self, id: RecordId) -> StoreResult<Read<CredentialHead>> {
         self.read_credential_head(id)
     }

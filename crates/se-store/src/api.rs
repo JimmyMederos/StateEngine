@@ -506,6 +506,17 @@ pub trait Snapshot {
             what: "exact saved-session selection is not implemented by this snapshot".into(),
         })
     }
+    /// One exact process checkpoint under the same target-control authority,
+    /// so a creator or captain can stop what another principal launched.
+    fn control_process(
+        &mut self,
+        _target: AgentId,
+        _lifecycle: LifecycleId,
+    ) -> StoreResult<Read<ProjectionRecord>> {
+        Ok(Read::Unknown {
+            what: "exact process control selection is not implemented by this snapshot".into(),
+        })
+    }
     /// Exact credential head for host-owned rotation and cleanup; owner-only.
     fn credential_head(&self, _id: RecordId) -> StoreResult<Read<CredentialHead>> {
         Ok(Read::Unknown {

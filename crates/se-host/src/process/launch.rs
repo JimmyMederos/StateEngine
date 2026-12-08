@@ -686,17 +686,13 @@ impl LaunchCoordinator {
         let (target, lifecycle) = (work.meta.agent.id.clone(), work.meta.lifecycle.clone());
         self.store
             .read(work.admission.clone(), deadline, move |cx| {
-                se_core::scope::require_present(
-                    cx.read
-                        .control_target(target.clone())
-                        .map_err(store_error)?,
-                    "process control target",
-                    "Restore the current control grant or use the owner terminal.",
-                )?;
+                // A creator or captain controls what another principal launched.
                 let head = se_core::scope::require_present(
-                    cx.read.process(lifecycle.clone()).map_err(store_error)?,
+                    cx.read
+                        .control_process(target.clone(), lifecycle.clone())
+                        .map_err(store_error)?,
                     "exact process checkpoint",
-                    "Keep its original lifecycle for cleanup.",
+                    "Restore the current control grant or use the owner terminal.",
                 )?;
                 let identity = match &head.current.body {
                     se_store::EventBody::ProcessRegistered { identity, .. }

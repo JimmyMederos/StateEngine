@@ -691,17 +691,19 @@ impl ExternalRegistry {
             .collect())
     }
 
+    /// Every seat, or those in `project` and the coordination home `chief_home`.
     pub(crate) fn list(
         &self,
-        project: Option<&ProjectId>,
+        (project, chief_home): (Option<&ProjectId>, Option<&ProjectId>),
         now_us: i64,
     ) -> Result<ExternalListOutput> {
+        let listed = |id: &ProjectId| project.is_none_or(|p| id == p) || chief_home == Some(id);
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
         prune_expired(&mut guard);
         let pending_claims = guard
             .pending
             .values()
-            .filter(|entry| project.is_none_or(|p| &entry.project_id == p))
+            .filter(|entry| listed(&entry.project_id))
             .map(|entry| PendingClaimView {
                 claim_id: entry.claim_id.clone(),
                 project_id: entry.project_id.clone(),
@@ -721,7 +723,7 @@ impl ExternalRegistry {
             .filter(|lease| {
                 !lease.reconcile_required
                     && lease.expires_at_us > now_us
-                    && project.is_none_or(|p| &lease.project_id == p)
+                    && listed(&lease.project_id)
             })
             .map(|lease| ActiveExternalLeaseView {
                 project_id: lease.project_id.clone(),

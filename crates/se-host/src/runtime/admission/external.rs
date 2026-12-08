@@ -21,8 +21,10 @@ pub(crate) enum ExternalCall {
         peer_binding: Vec<u8>,
         connection_nonce: [u8; 32],
     },
+    /// `chief_home` keeps the Chief of Staff's seat beside a project scope.
     List {
         project: Option<ProjectId>,
+        chief_home: Option<ProjectId>,
     },
     Approve {
         claim_id: String,
@@ -330,7 +332,14 @@ impl AdmissionContext {
                         (peer, connection, override_authority, grant, presence),
                         "external.list",
                     )?;
-                    Ok(ExternalCall::List { project })
+                    let chief_home = match project {
+                        Some(_) => self.coordination_home()?,
+                        None => None,
+                    };
+                    Ok(ExternalCall::List {
+                        project,
+                        chief_home,
+                    })
                 }
                 ExternalRequest::Approve { claim_id } => {
                     self.require_external_owner(

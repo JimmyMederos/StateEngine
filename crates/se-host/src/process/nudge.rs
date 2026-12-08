@@ -98,8 +98,10 @@ impl LaunchCoordinator {
 
     /// Wake the Chief of Staff for `message` in `project`: write the one note
     /// for that message in its coordination home, then wake its running
-    /// session only when the note is new. The note's key is the message's,
-    /// so repeating this for the same message writes nothing more.
+    /// session. The note's key is the message's, so repeating this for the
+    /// same message writes nothing more; a replayed note still wakes, since
+    /// the attempt that wrote it may have ended before its wake, and a wake
+    /// only re-checks unread mail.
     pub(super) async fn wake_chief(
         self: &Arc<Self>,
         chief: &se_store::ChiefRef,
@@ -118,7 +120,7 @@ impl LaunchCoordinator {
             reason: "the engine writes this note".into(),
         };
         let deadline = &deadline.stage(Duration::from_secs(10))?;
-        let written = mail::commit::step(
+        mail::commit::step(
             &self.store,
             admission,
             deadline,
@@ -136,10 +138,7 @@ impl LaunchCoordinator {
                 )),
             },
             |kernel, cx, then, receipt| match kernel.committed(then, receipt, cx)? {
-                se_core::ops::AnyOutput::MessageSend(receipt) => Ok(matches!(
-                    receipt.value.state,
-                    se_types::CommitState::Committed
-                )),
+                se_core::ops::AnyOutput::MessageSend(_) => Ok(()),
                 _ => Err(se_core::scope::unreadable(
                     "Chief of Staff note",
                     "the note did not return a message receipt",
@@ -147,9 +146,6 @@ impl LaunchCoordinator {
             },
         )
         .await?;
-        if !written {
-            return Ok(());
-        }
         CustodyExecutor::notify_mail(
             self,
             &[crate::runtime::MailRecipient {

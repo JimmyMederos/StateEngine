@@ -118,8 +118,8 @@ pub(crate) async fn wait_seat_mail(
     router.check_open()?;
     let _work = router.execution.mail_waits.client_work()?;
     let bounded_ms = timeout_ms.clamp(1, MAX_WAIT_TIMEOUT_MS);
-    let deadline =
-        crate::runtime::serve::options(Duration::from_millis(bounded_ms.saturating_add(5_000)))?;
+    let stage = Duration::from_millis(bounded_ms.saturating_add(5_000));
+    let deadline = crate::runtime::serve::long_poll_options(stage)?;
     let until = tokio::time::Instant::now() + Duration::from_millis(bounded_ms);
     let after = after.as_ref();
     // Check the seat and cursor before this wait can replace a live one, then

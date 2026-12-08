@@ -57,24 +57,12 @@ impl Backend {
                         )
                     })?;
                 let secret = metadata_secret(text)?;
-                if self
-                    .client
-                    .as_ref()
-                    .is_some_and(crate::ipc::SessionForwarder::is_leased)
-                {
-                    self.client = None;
-                }
+                self.drop_leased();
                 return Ok(Some(Arc::new(secret)));
             }
         }
         if supplied.is_some() {
-            if self
-                .client
-                .as_ref()
-                .is_some_and(crate::ipc::SessionForwarder::is_leased)
-            {
-                self.client = None;
-            }
+            self.drop_leased();
             return Ok(supplied);
         }
         if std::env::var_os("SE_SESSION").is_none() {
@@ -96,6 +84,9 @@ impl Backend {
         }
         self.managed_hash = Some(hash);
         Ok(Some(Arc::new(secret)))
+    }
+    fn drop_leased(&mut self) {
+        self.client.take_if(|client| client.is_leased());
     }
     /// A fresh authenticated read on every call: the contract is liveness, so
     /// this deliberately does not read the principal memo. During launch, a
@@ -160,6 +151,8 @@ impl Backend {
         operation: &AnyOp,
         started: Instant,
     ) -> Result<()> {
+        // An incomplete exchange consumed the retained channel; rediscover.
+        self.client.take_if(|client| client.is_consumed());
         if self.client.is_some() {
             return Ok(());
         }
@@ -270,6 +263,7 @@ impl Backend {
     }
 
     fn ensure_guest(&mut self, started: Instant) -> Result<()> {
+        self.client.take_if(|client| client.is_consumed());
         if self
             .client
             .as_ref()
