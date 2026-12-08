@@ -182,7 +182,7 @@ fn parent(dir: &str) -> &str {
 }
 
 /// Source files a test's name says it covers.
-fn name_candidates(path: &str) -> Vec<String> {
+pub(crate) fn name_candidates(path: &str) -> Vec<String> {
     let (dir, name) = path
         .rfind('/')
         .map_or(("", path), |at| path.split_at(at + 1));

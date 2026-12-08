@@ -326,15 +326,44 @@ fn sql_create(
         if SQL_FILLER.contains(&upper.as_str()) {
             continue;
         }
-        let raw = text.get(at..at + word.len())?;
-        let name = raw
-            .split('(')
-            .next()
-            .unwrap_or(raw)
-            .trim_matches(['"', '`', '[', ']', '\'']);
-        return Some((section(name, kind?)?, (create_at, at + word.len())));
+        let (name, end) = sql_name(text, at)?;
+        return Some((section(name, kind?)?, (create_at, end)));
     }
     None
+}
+
+/// The object a `CREATE` names at `at`: a dotted chain of bare or quoted
+/// (`"x"`, `` `x` ``, `[x]`) parts, such as `"app"."users"`, whose last part
+/// is the name; and the offset just past the chain. The masked copy blanks
+/// double-quoted text, so the name is read from the source.
+fn sql_name(text: &str, mut at: usize) -> Option<(&str, usize)> {
+    loop {
+        let rest = text.get(at..)?;
+        let close = match rest.as_bytes().first()? {
+            b'"' => Some('"'),
+            b'`' => Some('`'),
+            b'[' => Some(']'),
+            _ => None,
+        };
+        let (name, len) = match close {
+            Some(close) => {
+                let inner = rest.get(1..)?;
+                let end = inner.find(close)?;
+                (inner.get(..end)?, end + 2)
+            }
+            None => {
+                let bare = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+                let end = rest.find(|c: char| !bare(c)).unwrap_or(rest.len());
+                (rest.get(..end)?, end)
+            }
+        };
+        at += len;
+        if text.get(at..)?.starts_with('.') {
+            at += 1;
+            continue;
+        }
+        return (!name.is_empty()).then_some((name, at));
+    }
 }
 
 fn sql_kind(word: &str) -> Option<SymbolKind> {

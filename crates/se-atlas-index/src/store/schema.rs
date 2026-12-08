@@ -64,6 +64,9 @@ pub(crate) fn configure_writer(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// How long a reader waits on a locked store by default.
+pub(crate) const READER_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Reader settings: query-only with a small page cache and a bounded map.
 pub(crate) fn configure_reader(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -72,7 +75,7 @@ pub(crate) fn configure_reader(conn: &Connection) -> Result<()> {
          PRAGMA cache_size=-2048;
          PRAGMA mmap_size=67108864;",
     )?;
-    conn.busy_timeout(std::time::Duration::from_millis(250))?;
+    conn.busy_timeout(READER_BUSY_TIMEOUT)?;
     Ok(())
 }
 

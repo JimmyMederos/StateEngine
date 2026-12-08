@@ -165,6 +165,28 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize) -> AtlasResult<String> 
         max,
     )
 }
+/// Trim an impact answer until [`impact`] renders it in `max` bytes, the way
+/// the service fits one to its byte budget. An impact page is cut by bytes,
+/// never by a result limit, so asking again with a smaller limit would only
+/// return the same page.
+pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
+    while impact(answer, max).is_err() {
+        let Read::Present { value } = &mut answer.data else {
+            return;
+        };
+        let dropped = if value.tests.len() > value.dependents.len() {
+            value.tests.pop().is_some()
+        } else {
+            value.dependents.pop().is_some() || value.records.pop().is_some()
+        };
+        if !dropped {
+            return;
+        }
+        value.omitted_frontier += 1;
+        value.complete = false;
+    }
+}
+
 pub fn changes(answer: &Answer<Read<Page<CodeChange>>>, max: usize) -> AtlasResult<String> {
     let mut output = String::new();
     let value = match available(&answer.data) {

@@ -4,9 +4,9 @@
 #[cfg(feature = "listener")]
 use crate::atlas_records::AtlasRecordReader;
 use se_atlas::errors::AtlasResult;
-use se_store::Snapshot;
 #[cfg(feature = "listener")]
-use se_store::{Actor, Admission, Scope};
+use se_store::Scope;
+use se_store::{Actor, Admission, Snapshot};
 #[cfg(feature = "listener")]
 use se_types::{ProjectId, Read};
 use se_types::{SeError, code::*};
@@ -15,7 +15,6 @@ use se_types::{SeError, code::*};
 pub use se_mcp::compact;
 
 /// The admitted viewer; remote grants never read Atlas.
-#[cfg(feature = "listener")]
 pub(crate) fn principal(admission: &Admission) -> AtlasResult<AtlasPrincipal> {
     match &admission.actor {
         Actor::Agent(agent) => Ok(AtlasPrincipal::Agent(agent.clone())),
@@ -188,11 +187,11 @@ fn inspect(
         |limit| engine.refs(&queries.refs(limit)),
         |answer| room(1).is_none_or(|room| render::refs(answer, room).is_ok()),
     )?;
-    let impact = fitted(
-        impact_limit,
-        |limit| engine.impact(&queries.impact(limit), records),
-        |answer| room(2).is_none_or(|room| render::impact(answer, room).is_ok()),
-    )?;
+    // One impact answer, trimmed to fit: its page is cut by bytes, not limit.
+    let mut impact = engine.impact(&queries.impact(impact_limit), records)?;
+    if let Some(room) = room(2) {
+        render::fit_impact(&mut impact, room);
+    }
     let (files, capped) = engine.defining_files(&input.target)?;
     // A capped definition set may hide other defining files, so even one
     // listed file is not the one file that defines the target.

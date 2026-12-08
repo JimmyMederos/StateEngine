@@ -41,6 +41,8 @@ const IDLE_TICK: Duration = Duration::from_secs(2);
 const UNWATCHED_RECONCILE: Duration = Duration::from_secs(30);
 /// How often files that could not be read are tried again.
 const RETRY_FAILED: Duration = Duration::from_secs(10);
+/// The longest a failed relink waits before its next attempt.
+const RELINK_RETRY_MAX: Duration = Duration::from_secs(600);
 /// The longest a head change waits for Git to release its index lock.
 const HEAD_LOCK_WAIT: Duration = Duration::from_secs(2);
 
@@ -123,6 +125,8 @@ struct Engine<'a> {
     last_retry: Instant,
     watch_backoff: Option<(Instant, u32)>,
     reconcile_failure: Option<ReconcileFailure>,
+    /// When a failed relink is next tried, and how many attempts failed.
+    relink_retry: Option<(Instant, u32)>,
     jobs: u64,
     rebuild: bool,
     /// File counts written since readers last saw them, published with
@@ -173,6 +177,7 @@ impl<'a> Engine<'a> {
             last_retry: Instant::now(),
             watch_backoff: None,
             reconcile_failure: None,
+            relink_retry: None,
             jobs: 0,
             rebuild: rebuild.is_some(),
             counted: Counted::default(),
@@ -475,6 +480,8 @@ impl<'a> Engine<'a> {
             self.flush();
         } else if retry {
             self.retry();
+        } else if self.relink_due() {
+            self.refresh();
         } else if pending {
             self.flush();
         } else {
@@ -510,24 +517,32 @@ impl<'a> Engine<'a> {
         self.counted.delta += delta;
     }
 
-    /// Publish file counts and the generation after a write.
+    /// Settle the links a batch left across files, then publish file counts
+    /// and the generation. A failed relink stays noted in the store and is
+    /// tried again on a backoff ([`Self::relink_due`]), never by a reconcile:
+    /// the walk would not clear it, so the writer would spin.
     fn refresh(&mut self) {
+        let unlinked = match self.store.relink(&self.resolver) {
+            Ok(()) => {
+                self.relink_retry = None;
+                None
+            }
+            Err(error) => {
+                self.seed_relink_retry();
+                Some(error.to_string())
+            }
+        };
         let conn = self.store.connection();
-        let count = |sql: &str| -> Option<u64> {
-            conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+        let count = |sql: &str, params: &[i64]| -> Option<u64> {
+            let params = rusqlite::params_from_iter(params);
+            conn.query_row(sql, params, |row| row.get::<_, i64>(0))
                 .ok()
                 .and_then(|n| u64::try_from(n).ok())
         };
-        let indexed = count("SELECT count(*) FROM files");
-        let generation = count("SELECT generation FROM meta WHERE singleton=1");
-        let extract_failed = conn
-            .query_row(
-                "SELECT count(*) FROM files WHERE flags & ?1 != 0",
-                [i64::from(flags::EXTRACT_FAILED)],
-                |row| row.get::<_, i64>(0),
-            )
-            .ok()
-            .and_then(|n| u64::try_from(n).ok());
+        let indexed = count("SELECT count(*) FROM files", &[]);
+        let generation = count("SELECT generation FROM meta WHERE singleton=1", &[]);
+        let failed = [i64::from(flags::EXTRACT_FAILED)];
+        let extract_failed = count("SELECT count(*) FROM files WHERE flags & ?1 != 0", &failed);
         let counted = std::mem::take(&mut self.counted);
         if let Ok(mut progress) = self.shared.progress() {
             // Discovery and the index count change under one lock, so a
@@ -551,7 +566,23 @@ impl<'a> Engine<'a> {
                 progress.counts.extract_failed = extract_failed;
             }
             progress.generation = generation;
+            progress.unlinked = unlinked;
         }
+    }
+
+    /// Double the wait after each failed relink, from [`RETRY_FAILED`] up
+    /// to [`RELINK_RETRY_MAX`].
+    fn seed_relink_retry(&mut self) {
+        let n = self.relink_retry.map_or(0, |(_, n)| n).saturating_add(1);
+        let delay = RETRY_FAILED
+            .saturating_mul(1 << n.saturating_sub(1).min(6))
+            .min(RELINK_RETRY_MAX);
+        self.relink_retry = Some((Instant::now() + delay, n));
+    }
+
+    fn relink_due(&self) -> bool {
+        self.relink_retry
+            .is_some_and(|(at, _)| Instant::now() >= at)
     }
 
     /// Record the commit `HEAD` names, once Git has let go of its index lock

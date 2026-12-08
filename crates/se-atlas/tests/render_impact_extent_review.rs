@@ -143,3 +143,42 @@ fn empty_byte_span_shows_no_size_not_zero_bytes() -> Check {
     assert!(output.contains("src/sized.rs:3 (12 B)"), "{output}");
     Ok(())
 }
+
+#[test]
+fn fit_impact_trims_one_answer_until_it_renders() -> Check {
+    let mut dependents = Vec::new();
+    for n in 0..60u8 {
+        let path = format!("src/caller_{n:02}.rs");
+        dependents.push(dependent(at(n, &path, None)?, Vec::new()));
+    }
+    let mut tests = Vec::new();
+    for n in 0..20u8 {
+        let path = format!("tests/check_{n:02}.rs");
+        tests.push(dependent(at(100 + n, &path, None)?, Vec::new()));
+    }
+    let mut fitted = answer(Impact {
+        dependents,
+        tests,
+        records: Vec::new(),
+        omitted_frontier: 3,
+        frontier_count_complete: true,
+        next: None,
+        complete: true,
+    })?;
+    let room = 2_000;
+    assert!(render::impact(&fitted, room).is_err());
+    render::fit_impact(&mut fitted, room);
+    render::impact(&fitted, room)?;
+    let Read::Present { value } = &fitted.data else {
+        return Err("a trimmed answer stays present".into());
+    };
+    let kept = value.dependents.len() + value.tests.len();
+    assert!(kept > 0 && kept < 80, "{kept}");
+    assert_eq!(value.omitted_frontier, 3 + (80 - kept) as u64);
+    assert!(!value.complete);
+    // An answer that already fits is left as it is.
+    let before = fitted.clone();
+    render::fit_impact(&mut fitted, room);
+    assert_eq!(fitted, before);
+    Ok(())
+}

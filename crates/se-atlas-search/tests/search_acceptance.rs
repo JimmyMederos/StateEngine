@@ -261,12 +261,9 @@ fn typo_queries_find_the_intended_identifier_first() -> TestResult {
 #[test]
 fn an_exact_line_outranks_a_typo_match_in_a_better_field() -> TestResult {
     let repo = TempDir::new("exact-first")?;
-    // `QueryReader::new` indexes the joined token and its parts, never
+    // `app-QueryReader` indexes the joined token and its parts, never
     // `queryreader` alone, so the only token near the query is the typo.
-    repo.write(
-        "src/call.rs",
-        "fn run() {\n    let reader = QueryReader::new();\n}\n",
-    )?;
+    repo.write("src/call.yaml", "service:\n  reader: app-QueryReader\n")?;
     repo.write("src/decl.rs", "pub struct QueryReadr;\n")?;
     let index = Indexed::build(&repo)?;
 
@@ -274,7 +271,7 @@ fn an_exact_line_outranks_a_typo_match_in_a_better_field() -> TestResult {
     let top = outcome.hits.first().ok_or("QueryReader found nothing")?;
     assert_eq!(
         (top.path.as_str(), top.line, top.match_kind),
-        ("src/call.rs", 2, MatchKind::Exact),
+        ("src/call.yaml", 2, MatchKind::Exact),
         "{}",
         describe(&outcome.hits)
     );

@@ -35,7 +35,7 @@ pub mod flags {
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
-pub const EXTRACTOR_VERSION: i64 = 4;
+pub const EXTRACTOR_VERSION: i64 = 5;
 const BINARY_SNIFF: usize = 8 * 1024;
 const MAX_LINE: usize = 4 * 1024;
 const MINIFIED_AVERAGE_LINE: usize = 300;
@@ -214,6 +214,15 @@ pub enum ImportKind {
     Module = 2,
     /// A runtime load such as `require()` or `import()`.
     Dynamic = 3,
+}
+
+impl ImportKind {
+    /// The kind stored as `code` in `imp.kind`.
+    pub fn from_code(code: i64) -> Option<Self> {
+        [Self::Import, Self::Module, Self::Dynamic]
+            .into_iter()
+            .find(|kind| *kind as i64 == code)
+    }
 }
 
 /// Everything extracted from one file.

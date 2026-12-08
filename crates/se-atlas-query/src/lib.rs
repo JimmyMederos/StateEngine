@@ -21,8 +21,11 @@ pub mod target;
 
 pub use target::{FileRef, Resolved, SymbolRef, Target, resolve};
 
-use se_atlas_index::{Result, store::ReadSnapshot};
-use std::collections::HashSet;
+use se_atlas_index::{
+    Result,
+    store::{ReadSnapshot, Reader},
+};
+use std::{collections::HashSet, time::Instant};
 
 /// A query's answer about its target. `Refused` (the private-file policy)
 /// and `NotFound` (nothing indexed answers to the name) are distinct facts,
@@ -120,6 +123,20 @@ impl<T> Section<T> {
             more_is_floor: false,
         }
     }
+}
+
+/// Run `read` with the reader's statements interrupted, and its lock waits
+/// cut short, at `deadline`; the reader defaults return afterwards, whatever
+/// `read` returned.
+pub fn within<T>(
+    reader: &mut Reader,
+    deadline: Instant,
+    read: impl FnOnce(&Reader) -> Result<T>,
+) -> Result<T> {
+    reader.interrupt_at(Some(deadline))?;
+    let result = read(reader);
+    reader.interrupt_at(None)?;
+    result
 }
 
 /// A page size: zero picks the default, anything else is capped.

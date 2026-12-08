@@ -70,7 +70,16 @@ pub(crate) fn parse(query: &str, mode: QueryMode) -> Result<Parsed> {
         return Err(IndexError::Invalid("search query is empty"));
     }
     match mode {
-        QueryMode::Text => Ok(parse_text(query)),
+        // Only quotes, such as `""`: there is nothing to match, and an empty
+        // pattern would scan every file for every line.
+        QueryMode::Text => match parse_text(query) {
+            Parsed::Text { words, literals } if words.is_empty() && literals.is_empty() => {
+                Err(IndexError::Invalid(
+                    "search query has no words; an empty quoted phrase matches nothing",
+                ))
+            }
+            parsed => Ok(parsed),
+        },
         QueryMode::Regex => Ok(Parsed::Regex {
             pattern: query.to_owned(),
             pieces: regex_pieces(query)?,

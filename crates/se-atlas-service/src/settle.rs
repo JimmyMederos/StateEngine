@@ -59,6 +59,9 @@ pub struct Progress {
     pub watch: Watch,
     pub epoch: Option<CacheEpoch>,
     pub generation: Option<u64>,
+    /// Why the cross-file links a batch left could not be settled; the
+    /// writer retries on a backoff while this is set.
+    pub unlinked: Option<String>,
 }
 
 impl Default for Progress {
@@ -71,6 +74,7 @@ impl Default for Progress {
             watch: Watch::Pending,
             epoch: None,
             generation: None,
+            unlinked: None,
         }
     }
 }
@@ -84,6 +88,7 @@ impl Progress {
             && dirty.is_empty()
             && self.counts.failed == 0
             && self.counts.extract_failed == 0
+            && self.unlinked.is_none()
             && matches!(self.watch, Watch::Armed { .. })
     }
 
@@ -106,6 +111,12 @@ impl Progress {
             Phase::Ready => match &self.watch {
                 Watch::Failed(_) | Watch::Pending => IndexState::VerificationNeeded {
                     reason: CoverageReason::WatchLoss,
+                },
+                Watch::Armed { .. } if self.unlinked.is_some() => IndexState::Partial {
+                    error: partial(&format!(
+                        "cross-file links could not be settled ({}); retried with backoff",
+                        self.unlinked.as_deref().unwrap_or_default()
+                    )),
                 },
                 Watch::Armed { .. } if self.counts.failed > 0 => IndexState::Partial {
                     error: partial(&format!(
@@ -143,7 +154,7 @@ impl Progress {
             _ => (0, false),
         };
         let mut reasons = Vec::new();
-        if !dirty.is_empty() || self.batch_running {
+        if !dirty.is_empty() || self.batch_running || self.unlinked.is_some() {
             reasons.push(CoverageReason::StaleSnapshot);
         }
         if !armed && self.phase == Phase::Ready {
@@ -243,6 +254,9 @@ mod tests {
         let mut failed = ready();
         failed.counts.failed = 1;
         assert!(matches!(failed.state(&clean), IndexState::Partial { .. }));
+        let mut unlinked = ready();
+        unlinked.unlinked = Some("imp.kind is not an import kind".into());
+        assert!(matches!(unlinked.state(&clean), IndexState::Partial { .. }));
         let mut walk = ready();
         walk.discovery_complete = false;
         assert!(matches!(walk.state(&clean), IndexState::Partial { .. }));

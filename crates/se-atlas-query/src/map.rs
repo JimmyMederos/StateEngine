@@ -53,11 +53,9 @@ fn area(path: &str, split: Option<&str>) -> String {
 /// The map, or `None` once `deadline` passes. SQLite is interrupted mid-query,
 /// so a slow index never holds the caller past its deadline.
 pub fn map(reader: &mut Reader, deadline: Instant) -> Result<Option<Map>> {
-    reader.interrupt_at(Some(deadline))?;
-    let built = reader
-        .snapshot()
-        .and_then(|snapshot| build(snapshot.connection()));
-    reader.interrupt_at(None)?;
+    let built = super::within(reader, deadline, |reader| {
+        build(reader.snapshot()?.connection())
+    });
     match built {
         Err(IndexError::Sqlite(error))
             if error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) =>

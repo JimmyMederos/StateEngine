@@ -47,7 +47,8 @@ pub struct Discovery {
     pub denied: u32,
     pub ignored: u32,
     pub links: u32,
-    /// Names that are not portable UTF-8 path components.
+    /// Names that are not portable UTF-8 path components (see the custody
+    /// rule), such as a Windows device name.
     pub unnameable: u32,
     /// Ignore-file lines the matcher could not compile, skipped like Git does.
     pub invalid_ignore_lines: u32,
@@ -59,7 +60,9 @@ pub struct Discovery {
     pub vanished_dirs: u32,
     /// Directories the walker had no permission to list.
     pub unreadable_dirs: u32,
-    /// Directories custody refused to enter, such as one swapped for a link.
+    /// Directories custody refused to enter, such as one swapped for a link,
+    /// and directories nested past the depth bound; each is skipped with
+    /// everything below it while the rest of the tree is still walked.
     pub refused_dirs: u32,
     /// False when a bound stopped the walk or any directory was skipped.
     pub complete: bool,
@@ -151,8 +154,13 @@ fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> R
             }
             continue;
         }
+        if stack.len() >= MAX_DEPTH {
+            out.refused_dirs += 1;
+            skipped = true;
+            continue;
+        }
         directories += 1;
-        if stack.len() >= MAX_DEPTH || directories > MAX_DIRECTORIES {
+        if directories > MAX_DIRECTORIES {
             return Ok(());
         }
         match open_frame(root, path, out) {
@@ -216,7 +224,7 @@ fn child_path(parent: &str, entry: &NativeSourceEntry, out: &mut Discovery) -> O
         out.unnameable += 1;
         return None;
     };
-    if name.is_empty() || name == "." || name == ".." || name.contains(['\\', ':', '\0']) {
+    if !custody::portable_name(name) {
         out.unnameable += 1;
         return None;
     }

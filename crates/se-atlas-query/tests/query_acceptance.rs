@@ -81,7 +81,7 @@ fn target_normalization_policy_refusal_and_allowed_sources() -> TestResult {
             Answer::Refused { .. }
         ));
         assert!(matches!(
-            hooks(&reader, &Target::Auto(denied.into()))?,
+            hooks(&reader, &Target::Auto(denied.into()), None)?,
             Answer::Refused { .. }
         ));
     }
@@ -839,7 +839,7 @@ fn hooks_sql_only_no_self_import_and_restricted_acl() -> TestResult {
     // Delete the entire source tree; hooks must answer from SQLite alone.
     repo.delete_sources()?;
 
-    let Answer::Found(ans) = hooks(&reader, &Target::Symbol("shared".into()))? else {
+    let Answer::Found(ans) = hooks(&reader, &Target::Symbol("shared".into()), None)? else {
         return Err("shared hooks must resolve after deleting sources".into());
     };
     let defining: Vec<&str> = ans.files.iter().map(|f| f.path.as_str()).collect();

@@ -58,6 +58,11 @@ impl<'c> FileRows<'c> {
     }
 }
 
+/// Ranked files past the read cap whose scope is checked to count them
+/// unread; the rest are counted whatever their scope, so a tally never
+/// spends the deadline the confirming reads need.
+const MAX_SCOPE_TALLY: usize = 4 * MAX_CONFIRM_FILES;
+
 /// The files to read, in rank order, and the candidate counts.
 pub(crate) fn choose(
     ranked: &[i64],
@@ -67,16 +72,19 @@ pub(crate) fn choose(
     outcome: &mut SearchOutcome,
 ) -> Result<Vec<(i64, Rc<FileRow>)>> {
     let mut chosen = Vec::new();
-    let mut unread = 0usize;
+    let (mut unread, mut tallied) = (0usize, 0usize);
     for (index, &file) in ranked.iter().enumerate() {
-        // Past the cap only a scope filter needs each row; at the deadline
-        // the rest are counted unread whatever their scope.
+        // Past the cap only a scope filter needs each row, and only up to
+        // the tally cap; at the deadline the rest are counted unread
+        // whatever their scope.
         let full = chosen.len() == MAX_CONFIRM_FILES;
-        if full && (!scope.filters() || budget.expired()) {
-            outcome.deadline_reached |= scope.filters();
+        let expired = budget.expired();
+        if full && (!scope.filters() || tallied == MAX_SCOPE_TALLY || expired) {
+            outcome.deadline_reached |= scope.filters() && expired;
             unread += ranked.len() - index;
             break;
         }
+        tallied += usize::from(full);
         let Some(row) = rows.admitted(file, scope)? else {
             continue;
         };

@@ -2,15 +2,16 @@
 //! changed. It reads SQLite only, inside one snapshot, and never opens a
 //! source file: importers that hold the name (`imp_target` intersected with
 //! the name's postings), covering tests (`covers_target`), the latest index
-//! changes, and how many project-visible records mention the target.
+//! changes, and how many records the viewer may see mention the target.
 use super::{
-    Answer, Section, Target, TargetOf,
+    Answer, Section, SymbolRef, Target, TargetOf,
     impact::{CoveringTest, RecentChange, cover_how, keys, recent_changes},
     importers, name_postings,
     target::{FileRef, resolve_in},
 };
 use rusqlite::params;
 use se_atlas_index::{Result, store::Reader};
+use serde_json::Value;
 use std::collections::HashSet;
 
 /// Importers and tests listed; the rest are counted.
@@ -19,9 +20,9 @@ pub const MAX_LISTED: usize = 10;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hooks {
     pub files: Vec<FileRef>,
-    /// Display names of the symbols the target resolved to.
-    pub symbols: Vec<String>,
-    /// The name has more definitions than `symbols` lists; see
+    /// The symbol definitions the target resolved to.
+    pub definitions: Vec<SymbolRef>,
+    /// The name has more definitions than `definitions` lists; see
     /// [`super::target::MAX_DEFINITIONS`].
     pub definitions_capped: bool,
     /// Paths of files importing a defining file (and, for a symbol,
@@ -29,14 +30,17 @@ pub struct Hooks {
     pub importers: Section<String>,
     pub tests: Section<CoveringTest>,
     pub changes: Section<RecentChange>,
-    /// Project-visible records that mention the defining files or symbols,
-    /// each counted once, as impact lists them. Restricted records are not
+    /// Records that mention the defining files or symbols, each counted
+    /// once: project-visible ones, and restricted ones whose audience hint
+    /// names the viewer. A record the viewer is not named on is never
     /// counted, so this never reveals that one exists.
     pub mentions: usize,
 }
 
-/// Summarise the target for an edit hook.
-pub fn hooks(reader: &Reader, target: &Target) -> Result<Answer<Hooks>> {
+/// Summarise the target for an edit hook, for `viewer`: a principal as the
+/// record feed writes it into `records.audience`, or `None` to count only
+/// project-visible records.
+pub fn hooks(reader: &Reader, target: &Target, viewer: Option<&Value>) -> Result<Answer<Hooks>> {
     let snapshot = reader.snapshot()?;
     let target = match Answer::unresolved(resolve_in(&snapshot, target)?) {
         Ok(target) => target,
@@ -82,10 +86,10 @@ pub fn hooks(reader: &Reader, target: &Target) -> Result<Answer<Hooks>> {
             }
         }
     }
-    let mentions = mention_count(conn, &target)?;
+    let mentions = mention_count(conn, &target, viewer)?;
     Ok(Answer::Found(Hooks {
         files: target.files().into_iter().cloned().collect(),
-        symbols: target.symbols().iter().map(|s| s.name.clone()).collect(),
+        definitions: target.symbols().to_vec(),
         definitions_capped: target.capped(),
         importers: Section {
             items: listed,
@@ -98,19 +102,38 @@ pub fn hooks(reader: &Reader, target: &Target) -> Result<Answer<Hooks>> {
     }))
 }
 
-fn mention_count(conn: &rusqlite::Connection, target: &TargetOf) -> Result<usize> {
+fn mention_count(
+    conn: &rusqlite::Connection,
+    target: &TargetOf,
+    viewer: Option<&Value>,
+) -> Result<usize> {
     let mut select = conn.prepare_cached(
-        "SELECT m.source_id FROM mentions m JOIN records r ON r.id = m.source_id
-         WHERE m.target_kind=?1 AND m.target_key=?2 AND m.source_kind='record'
-           AND r.visibility='project'",
+        "SELECT m.source_id, r.visibility='project', r.audience FROM mentions m
+         JOIN records r ON r.id = m.source_id
+         WHERE m.target_kind=?1 AND m.target_key=?2 AND m.source_kind='record'",
     )?;
     let mut records = HashSet::new();
     for (kind, key) in keys(target) {
-        for record in select.query_map(params![kind, key], |row| row.get::<_, i64>(0))? {
-            records.insert(record?);
+        let rows = select.query_map(params![kind, key], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        for row in rows {
+            let (record, project, audience): (i64, bool, Option<Vec<u8>>) = row?;
+            if project || names(audience.as_deref(), viewer) {
+                records.insert(record);
+            }
         }
     }
     Ok(records.len())
+}
+
+/// Whether a restricted record's audience hint names `viewer`. A missing or
+/// unreadable audience names no one.
+fn names(audience: Option<&[u8]>, viewer: Option<&Value>) -> bool {
+    let (Some(audience), Some(viewer)) = (audience, viewer) else {
+        return false;
+    };
+    serde_json::from_slice::<Vec<Value>>(audience).is_ok_and(|keys| keys.contains(viewer))
 }
 
 #[cfg(test)]
@@ -134,17 +157,18 @@ mod tests {
         ])?;
         repo.delete_sources()?;
         let reader = repo.reader()?;
-        let Answer::Found(file) = hooks(&reader, &Target::Auto("src/door.js".into()))? else {
+        let Answer::Found(file) = hooks(&reader, &Target::Auto("src/door.js".into()), None)? else {
             return Err("the file must resolve".into());
         };
         let importers = ["src/other.js", "src/user.js", "test/door.test.js"];
         assert_eq!(file.importers.items, importers);
         assert_eq!(file.tests.items.len(), 1);
         assert_eq!(file.tests.items[0].path, "test/door.test.js");
-        let Answer::Found(symbol) = hooks(&reader, &Target::Auto("scan".into()))? else {
+        let Answer::Found(symbol) = hooks(&reader, &Target::Auto("scan".into()), None)? else {
             return Err("the symbol must resolve".into());
         };
-        assert_eq!(symbol.symbols, ["scan"]);
+        let names: Vec<&str> = symbol.definitions.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["scan"]);
         assert_eq!(symbol.importers.items, ["src/user.js", "test/door.test.js"]);
         Ok(())
     }

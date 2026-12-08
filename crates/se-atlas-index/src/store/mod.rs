@@ -12,6 +12,7 @@ mod files;
 mod history;
 mod incremental;
 pub mod read;
+mod relink;
 mod schema;
 pub mod varint;
 mod write;
@@ -45,6 +46,7 @@ pub enum RebuildReason {
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    relink: relink::Relink,
 }
 
 impl Store {
@@ -83,7 +85,8 @@ impl Store {
         }
         // Epochs a draining reader held at the last rebuild go now.
         files.reap(epoch);
-        Ok((Self { conn, path }, reason))
+        let relink = relink::Relink::default();
+        Ok((Self { conn, path, relink }, reason))
     }
 
     pub fn connection(&self) -> &Connection {

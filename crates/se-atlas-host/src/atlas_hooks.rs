@@ -1,9 +1,10 @@
 //! Best-effort, index-only context on the provider's critical path. No text
 //! search, source body or HitBody API is used; permission decisions are untouched.
 use crate::{
-    atlas_queries::{readable, request_project},
+    atlas_queries::{principal, readable, request_project},
     atlas_runtime::{read_port::AtlasOwnerPort, record_fence::RecordFeedTicket},
 };
+use se_atlas_service::{HookRead, Root};
 use se_core::ops::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 use se_store::{Admission, Scope, Snapshot};
 use se_types::{Result, code::*};
@@ -23,7 +24,7 @@ pub fn owner_augment<R: Snapshot>(
     };
     // An uncertain index/authority/IO/deadline is no augmentation, never a block.
     // Public Atlas operations retain these errors; this private hint is optional.
-    let text = augment_v5(owner, ticket, input, read, admission)
+    let text = augment_v5(owner, ticket, input, read, admission, end)
         .ok()
         .flatten();
     Ok(AtlasHookOutput {
@@ -34,12 +35,14 @@ pub fn owner_augment<R: Snapshot>(
 }
 
 /// Index-only context for the target; never starts a build or reads source.
+/// Store reads are interrupted at `end`, and a cold build is never scanned.
 fn augment_v5<R: Snapshot>(
     owner: &AtlasOwnerPort,
     ticket: Option<RecordFeedTicket>,
     input: &AtlasAugment,
     read: &mut R,
     admission: &Admission,
+    end: std::time::Instant,
 ) -> Result<Option<String>> {
     let Scope::Project(project) = &admission.scope else {
         return Ok(None);
@@ -47,7 +50,7 @@ fn augment_v5<R: Snapshot>(
     let root = input.root.as_ref();
     request_project(owner, read, project, root)?;
     let summary = owner.summary(project, root)?;
-    if !readable(&summary) {
+    if !readable(&summary) || matches!(summary.state, IndexState::ColdIndexing { .. }) {
         return Ok(None);
     }
     // A mention count from a feed that lags core would be a guess.
@@ -63,9 +66,10 @@ fn augment_v5<R: Snapshot>(
         None => false,
     };
     let engine = owner.engine(project, root)?;
+    let hook = HookRead::new(&principal(admission)?, end)?;
     match &input.target {
-        AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted),
-        AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted),
+        AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted, &hook),
+        AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted, &hook),
     }
 }
 
@@ -91,8 +95,8 @@ fn linked(text: &mut String, mentions: usize) {
         add(text, format!("linked (sample): {mentions} messages"));
     }
 }
-fn symbol(engine: &se_atlas_service::Root, name: &str, counted: bool) -> Result<Option<String>> {
-    let Some(found) = engine.hook_symbol(name)? else {
+fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<Option<String>> {
+    let Some(found) = engine.hook_symbol(name, hook)? else {
         return Ok(None);
     };
     let mut text = format!(
@@ -108,9 +112,10 @@ fn symbol(engine: &se_atlas_service::Root, name: &str, counted: bool) -> Result<
     Ok(encode(&text))
 }
 fn outline(
-    engine: &se_atlas_service::Root,
+    engine: &Root,
     path: &std::path::Path,
     counted: bool,
+    hook: &HookRead,
 ) -> Result<Option<String>> {
     let Ok(relative) = path.strip_prefix(&engine.spec().source) else {
         return Ok(None);
@@ -119,7 +124,7 @@ fn outline(
         return Ok(None);
     };
     let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
-    let Some(found) = engine.hook_outline(&relative)? else {
+    let Some(found) = engine.hook_outline(&relative, hook)? else {
         return Ok(None);
     };
     let mut text = format!("Atlas outline (sample): {}", found.path);

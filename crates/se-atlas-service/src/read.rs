@@ -2,13 +2,12 @@
 //! stood when the query began, taken together with the dirty paths the
 //! answer overlays; the host decides beforehand whether the root can answer.
 use crate::{
-    error::{index_error, sqlite},
+    error::index_error,
     reconcile,
     root::Root,
     wire::{find, history, nav, outline},
 };
-use rusqlite::OptionalExtension;
-use se_atlas_query::{Answer as Found, Resolved, Target, outline::OutlineRequest};
+use se_atlas_query::{Answer as Found, Resolved, Target, hooks::hooks, outline::OutlineRequest};
 use se_types::{
     EventId, Page, Read, Result,
     code::{
@@ -17,6 +16,7 @@ use se_types::{
         ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest, SearchResults,
     },
 };
+use std::time::Instant;
 
 /// The refusal while a root has no store to read yet.
 pub const STARTING: &str = "Atlas indexing is queued or starting; retry this query in 1 second, or use se status to watch progress";
@@ -42,6 +42,23 @@ pub struct HookSymbol {
     pub callers: Vec<String>,
     /// Project-visible records mentioning the symbol or its file.
     pub mentions: usize,
+}
+
+/// Who an edit hook reads for, and when its answer stops being useful.
+pub struct HookRead {
+    /// The viewer as the record feed writes it into a record's audience:
+    /// restricted records count toward mentions only when they name it.
+    viewer: serde_json::Value,
+    /// Store reads are interrupted, and lock waits cut short, here.
+    deadline: Instant,
+}
+
+impl HookRead {
+    pub fn new(viewer: &AtlasPrincipal, deadline: Instant) -> Result<Self> {
+        let viewer = serde_json::to_value(viewer)
+            .map_err(|e| se_types::SeError::invalid("Atlas hook viewer", &e.to_string()))?;
+        Ok(Self { viewer, deadline })
+    }
 }
 
 /// Index-only outline of a large file for an edit hook.
@@ -178,43 +195,31 @@ impl Root {
     }
 
     /// A unique definition of `name`, with its importers, from SQL alone.
-    pub fn hook_symbol(&self, name: &str) -> Result<Option<HookSymbol>> {
+    pub fn hook_symbol(&self, name: &str, hook: &HookRead) -> Result<Option<HookSymbol>> {
+        let target = Target::Symbol(name.to_owned());
         self.shared.with_reader(|reader| {
-            let found = se_atlas_query::hooks::hooks(reader, &Target::Symbol(name.to_owned()))
-                .map_err(|e| index_error(&e))?;
-            let Found::Found(hooks) = found else {
-                return Ok(None);
-            };
-            // One defining file; a type and its impl blocks are one target.
-            let (Some(symbol), [file]) = (hooks.symbols.first(), hooks.files.as_slice()) else {
-                return Ok(None);
-            };
-            let line: Option<u32> = reader
-                .connection()
-                .prepare_cached(
-                    "SELECT s.line FROM sym s JOIN vocab v ON v.id = s.name
-                     WHERE s.file=?1 AND v.tok=?2 ORDER BY s.line LIMIT 1",
-                )
-                .and_then(|mut select| {
-                    select
-                        .query_row(rusqlite::params![file.id, name.to_lowercase()], |row| {
-                            row.get(0)
-                        })
-                        .optional()
-                })
-                .map_err(|e| sqlite(&e))?;
-            Ok(Some(HookSymbol {
-                name: symbol.clone(),
-                path: file.path.clone(),
-                line: line.unwrap_or(1),
-                callers: hooks.importers.items.clone(),
-                mentions: hooks.mentions,
-            }))
+            se_atlas_query::within(reader, hook.deadline, |reader| {
+                let Found::Found(found) = hooks(reader, &target, Some(&hook.viewer))? else {
+                    return Ok(None);
+                };
+                // One defining file; a type and its impl blocks are one target.
+                let ([symbol, ..], [file]) = (&found.definitions[..], &found.files[..]) else {
+                    return Ok(None);
+                };
+                Ok(Some(HookSymbol {
+                    name: symbol.name.clone(),
+                    path: file.path.clone(),
+                    line: found.definitions.iter().map(|s| s.line).min().unwrap_or(1),
+                    callers: found.importers.items.clone(),
+                    mentions: found.mentions,
+                }))
+            })
+            .map_err(|e| index_error(&e))
         })
     }
 
     /// The outline of a large indexed file, or `None` for a small one.
-    pub fn hook_outline(&self, path: &str) -> Result<Option<HookOutline>> {
+    pub fn hook_outline(&self, path: &str, hook: &HookRead) -> Result<Option<HookOutline>> {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
@@ -222,32 +227,29 @@ impl Root {
             Some((size, _)) if size >= HOOK_OUTLINE_BYTES => {}
             _ => return Ok(None),
         }
+        let target = Target::File(path.to_owned());
+        let request = OutlineRequest {
+            target: target.clone(),
+            limit: HOOK_OUTLINE_ENTRIES,
+        };
         self.shared.with_reader(|reader| {
-            let request = OutlineRequest {
-                target: Target::File(path.to_owned()),
-                limit: HOOK_OUTLINE_ENTRIES,
-            };
-            let Found::Found(outline) =
-                se_atlas_query::outline::outline(reader, &request).map_err(|e| index_error(&e))?
-            else {
-                return Ok(None);
-            };
-            let mentions =
-                match se_atlas_query::hooks::hooks(reader, &Target::File(path.to_owned()))
-                    .map_err(|e| index_error(&e))?
-                {
-                    Found::Found(hooks) => hooks.mentions,
+            se_atlas_query::within(reader, hook.deadline, |reader| {
+                let Found::Found(outline) = se_atlas_query::outline::outline(reader, &request)?
+                else {
+                    return Ok(None);
+                };
+                let mentions = match hooks(reader, &target, Some(&hook.viewer))? {
+                    Found::Found(found) => found.mentions,
                     _ => 0,
                 };
-            Ok(Some(HookOutline {
-                path: outline.file.path.clone(),
-                symbols: outline
-                    .entries
-                    .iter()
-                    .map(|entry| (entry.name.clone(), entry.line))
-                    .collect(),
-                mentions,
-            }))
+                let symbols = outline.entries.iter().map(|e| (e.name.clone(), e.line));
+                Ok(Some(HookOutline {
+                    path: outline.file.path.clone(),
+                    symbols: symbols.collect(),
+                    mentions,
+                }))
+            })
+            .map_err(|e| index_error(&e))
         })
     }
 }

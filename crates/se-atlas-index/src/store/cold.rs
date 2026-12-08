@@ -124,6 +124,7 @@ impl Store {
             .map(|(p, id)| (p.as_str(), id))
             .collect();
         clear_index(self.connection_mut())?;
+        self.relink = Default::default();
         let workers = match options.workers {
             0 => thread::available_parallelism()
                 .map_or(4, |n| n.get())

@@ -126,7 +126,7 @@ impl Store {
         let file = write::upsert_file(&tx, None, &record)?;
         let (new_tokens, delta_rows) = diff_tokens(&tx, file, &record)?;
         let (symbols, changed) = diff_symbols(&tx, file, &record)?;
-        sync_imports(&tx, file, &record)?;
+        let imports_changed = sync_imports(&tx, file, &record)?;
         refresh_covers(&tx, file)?;
         let generation = history::record(
             &tx,
@@ -139,6 +139,12 @@ impl Store {
             },
         )?;
         tx.commit()?;
+        if previous.is_none() {
+            self.relink.created.insert(path.to_owned());
+        }
+        if imports_changed {
+            self.relink.changed.insert(file);
+        }
         Ok(UpdateReport {
             file,
             created: previous.is_none(),
@@ -181,6 +187,12 @@ impl Store {
         tx.execute("DELETE FROM file_tok WHERE file=?1", [file])?;
         tx.execute("DELETE FROM sym WHERE file=?1", [file])?;
         tx.execute("DELETE FROM imp WHERE file=?1", [file])?;
+        // Its importers lose an edge, and the tests that used it as a
+        // helper lose theirs; `relink` recomputes both.
+        let importers = tx
+            .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1")?
+            .query_map([file], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
         tx.execute(
             "UPDATE imp SET target_file=NULL WHERE target_file=?1",
             [file],
@@ -189,11 +201,13 @@ impl Store {
         tx.execute("DELETE FROM covers WHERE target_file=?1", [file])?;
         tx.execute("DELETE FROM files WHERE id=?1", [file])?;
         tx.commit()?;
+        self.relink.removed = true;
+        self.relink.changed.extend(importers);
         Ok(true)
     }
 }
 
-fn file_id(tx: &Transaction<'_>, path: &str) -> Result<Option<i64>> {
+pub(super) fn file_id(tx: &Transaction<'_>, path: &str) -> Result<Option<i64>> {
     Ok(tx
         .prepare_cached("SELECT id FROM files WHERE path=?1")?
         .query_row([path], |row| row.get(0))
@@ -402,8 +416,8 @@ fn diff_symbols(
     Ok((diff, changed))
 }
 
-/// Write only the import rows that changed.
-fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<()> {
+/// Write only the import rows that changed; whether any did.
+fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<bool> {
     let mut select =
         tx.prepare_cached("SELECT spelling, target_file, kind, reexport FROM imp WHERE file=?1")?;
     let mut existing = select
@@ -422,21 +436,24 @@ fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<
         "INSERT OR REPLACE INTO imp(file, spelling, target_file, kind, reexport)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
+    let mut changed = false;
     for (spec, target) in record.extracted.imports.iter().zip(&record.targets) {
         let row = (*target, spec.kind as i64, spec.reexport);
         if existing.remove(&spec.spelling) != Some(row) {
             upsert.execute(params![file, spec.spelling, row.0, row.1, row.2])?;
+            changed = true;
         }
     }
     let mut delete = tx.prepare_cached("DELETE FROM imp WHERE file=?1 AND spelling=?2")?;
     for spelling in existing.into_keys() {
         delete.execute(params![file, spelling])?;
+        changed = true;
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Recompute the edges of this file acting as a test, writing only changes.
-fn refresh_covers(tx: &Transaction<'_>, file: i64) -> Result<()> {
+pub(super) fn refresh_covers(tx: &Transaction<'_>, file: i64) -> Result<()> {
     let graph = SqlGraph { tx };
     let fresh = match graph.file(file)? {
         Some(test) => covers::covers_for(&test, &graph)?,

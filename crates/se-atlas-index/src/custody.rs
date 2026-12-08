@@ -106,7 +106,7 @@ impl IndexSourceRoot {
         if policy::file_denied(path) {
             return Ok(GuardedOpen::Denied);
         }
-        if short_name_alias(path) {
+        if short_name_alias(path) || !path.split('/').all(portable_name) {
             return Ok(GuardedOpen::Refused);
         }
         Ok(
@@ -140,7 +140,7 @@ impl GuardedReads<'_> {
         if policy::file_denied(path) {
             return Ok(GuardedRead::Denied);
         }
-        if short_name_alias(path) {
+        if short_name_alias(path) || !path.split('/').all(portable_name) {
             return Ok(GuardedRead::Refused);
         }
         match refusing(self.root, path, self.scan.open_relative(path))? {
@@ -200,6 +200,34 @@ pub(crate) fn refusal(error: &io::Error) -> bool {
         return true;
     }
     matches!(error.kind(), InvalidInput | NotADirectory | IsADirectory)
+}
+
+/// Whether a path component can be named on every platform and on the
+/// Atlas wire: no separator, colon or NUL, no dot or dot-dot, no trailing dot
+/// or space, and no Windows device name (`aux.py`, `con.rs`, `nul.txt`). A
+/// file with such a name is never indexed, even where the OS allows it, so
+/// one file can never make an answer that names it unrepresentable.
+pub(crate) fn portable_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let numbered = ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    );
+    !(part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.contains(['\\', ':', '\0'])
+        || part.ends_with(['.', ' '])
+        || device
+        || numbered)
 }
 
 /// Windows resolves an 8.3 short name such as `SECRE~1.YAM` or `.SSH~1` to

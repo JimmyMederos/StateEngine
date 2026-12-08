@@ -104,6 +104,14 @@ fn add_token(raw: &str, counts: &mut HashMap<String, u32>) {
             bump(counts, part);
         }
     }
+    // A path segment (`bar_baz` in `foo::bar_baz`, `QueryReader` in
+    // `crate::QueryReader::new`) is a name in its own right; a segment that
+    // is a single part was already counted above.
+    for segment in raw.split("::").filter(|_| raw.contains("::")) {
+        if segment.len() <= MAX_TOKEN_BYTES && split_parts(segment).len() > 1 {
+            bump(counts, segment.to_lowercase());
+        }
+    }
     if let Some(whole) = whole {
         bump(counts, whole);
     }
@@ -183,6 +191,20 @@ mod tests {
         assert!(!counts.contains_key("queryreader."));
         assert!(!counts.contains_key("self.conn") && counts.contains_key("conn"));
         assert!(counts.contains_key("v1.2.3"));
+        let qualified = tokens("foo::bar_baz(); crate::QueryReader::new(); a::b");
+        for token in [
+            "foo::bar_baz",
+            "bar_baz",
+            "queryreader",
+            "query",
+            "new",
+            "a",
+            "b",
+        ] {
+            assert!(qualified.contains_key(token), "missing {token}");
+        }
+        assert_eq!(qualified.get("bar"), Some(&1));
+        assert_eq!(qualified.get("a"), Some(&1));
         assert_eq!(split_parts("HTTPServer2go"), ["HTTP", "Server", "2", "go"]);
         assert_eq!(compact("app-server_x"), "appserverx");
         assert!(is_gram_token("query_reader") && !is_gram_token("app-server"));

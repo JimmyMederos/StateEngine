@@ -54,8 +54,15 @@ impl Reader {
     }
 
     /// Interrupt this connection's statements once `deadline` passes, so the
-    /// failing statement reports `OperationInterrupted`; `None` clears it.
+    /// failing statement reports `OperationInterrupted`, and cut a lock wait
+    /// short of it, so a busy store reports `DatabaseBusy` in time; `None`
+    /// restores the reader defaults.
     pub fn interrupt_at(&mut self, deadline: Option<Instant>) -> Result<()> {
+        let wait = deadline.map_or(schema::READER_BUSY_TIMEOUT, |deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left.min(schema::READER_BUSY_TIMEOUT)
+        });
+        self.conn.busy_timeout(wait)?;
         Ok(match deadline {
             Some(deadline) => self
                 .conn
