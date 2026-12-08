@@ -61,7 +61,8 @@ fn statx_query(
     let rc = unsafe { libc::statx(dirfd, name.as_ptr(), flags, mask, &mut stx) };
     if rc < 0 {
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOSYS) {
+        // Container seccomp profiles often deny statx as EPERM, not ENOSYS.
+        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
             return Ok(None);
         }
         return Err(err);
@@ -249,7 +250,9 @@ impl DirHandle {
         max_bytes: usize,
     ) -> Result<Vec<u8>, DirOpError> {
         let cname = c_literal_name(name).map_err(DirOpError::Io)?;
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // O_NONBLOCK: a FIFO open would wait for a writer before the regular
+        // file check below could refuse it; regular files ignore the flag.
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `self.fd` is a valid directory fd and `cname` is a single literal name.
         let raw = unsafe { libc::openat(self.fd.as_raw_fd(), cname.as_ptr(), flags) };
         if raw < 0 {

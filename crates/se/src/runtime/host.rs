@@ -30,6 +30,13 @@ pub use launch::{StartedHost, StartupFailure, start, start_with_origin};
 
 use se_types::{Result, SeError};
 use std::ffi::OsString;
+/// Best-effort host stderr line: a detached host's closed stderr drops it
+/// instead of panicking like `eprintln!`, as there is no other destination.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn report(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
 /// Authenticated private-frame policy, never selected from an environment flag.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,11 +82,11 @@ pub fn dispatch(args: &[OsString]) -> Option<Result<u8>> {
             })
             .and_then(child::receive);
         #[cfg(windows)]
-        eprintln!(
+        report(format_args!(
             "host shutdown pid={} stage=private-entry-return exit_code={}",
             std::process::id(),
             result.as_ref().copied().unwrap_or(1)
-        );
+        ));
         Some(result)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

@@ -170,7 +170,8 @@ impl Control {
             .ok_or_else(|| {
                 unreadable("SE Code credential", "private service credential is absent")
             })?;
-        let mut credential = zeroize::Zeroizing::new(Vec::new());
+        // Capacity past the take bound: no regrowth strands an unzeroized copy.
+        let mut credential = zeroize::Zeroizing::new(Vec::with_capacity(514));
         Read::by_ref(&mut file)
             .take(513)
             .read_to_end(&mut credential)

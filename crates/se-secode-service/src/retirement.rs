@@ -149,7 +149,8 @@ impl<H: HostPort> Coordinator<'_, H> {
                             "original credential absent",
                         )
                     })?;
-                let mut raw = zeroize::Zeroizing::new(Vec::new());
+                // Capacity past the take bound: no regrowth strands an unzeroized copy.
+                let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(258));
                 Read::by_ref(&mut source)
                     .take(257)
                     .read_to_end(&mut raw)

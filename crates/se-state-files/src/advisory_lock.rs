@@ -4,7 +4,7 @@
 //! Atlas cache writer. It lives outside `state_files` so it is not charged
 //! against that directory's structure budget.
 use std::fs::File;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::fd::AsRawFd;
 
 /// How a guard's lock ends when the guard goes away.
@@ -89,7 +89,7 @@ impl Drop for AdvisoryLock {
         // A failed unlock is not actionable during drop, but it must not vanish:
         // the lock stays held by this description until it closes.
         if let Err(error) = self.release() {
-            eprintln!("advisory lock release failed: {error}");
+            let _ = writeln!(io::stderr(), "advisory lock release failed: {error}");
         }
     }
 }

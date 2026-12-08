@@ -171,11 +171,11 @@ fn cleanup(creation: &mut se_proc::NativeDirectoryCreation) {
     for entry in creation.rollback() {
         match entry.result {
             Ok(se_proc::DirectoryRemoval::Removed | se_proc::DirectoryRemoval::AlreadyAbsent) => (),
-            Ok(se_proc::DirectoryRemoval::NotEmpty) => eprintln!(
+            Ok(se_proc::DirectoryRemoval::NotEmpty) => diagnostic!(
                 "Installation cleanup preserved a nonempty directory: {}",
                 entry.path.display()
             ),
-            Err(error) => eprintln!(
+            Err(error) => diagnostic!(
                 "Installation directory cleanup pending at {}: {error}",
                 entry.path.display()
             ),

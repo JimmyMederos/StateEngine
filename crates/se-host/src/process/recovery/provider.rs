@@ -28,14 +28,14 @@ impl LaunchCoordinator {
             if let Ok(mut fault) = job.fault.lock() {
                 *fault = Some(reason.clone());
             }
-            eprintln!("{reason}");
+            diagnostic!("{reason}");
             work.cleanup.failure = Some(error.body);
             let diagnostic = match deadline.stage(std::time::Duration::from_secs(2)) {
                 Ok(bound) => self.provider_recovery_failed(work, reason, &bound).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = diagnostic {
-                eprintln!("Provider recovery failure could not be retained: {error}");
+                diagnostic!("Provider recovery failure could not be retained: {error}");
                 work.cleanup.failure = Some(error.body);
             }
             return false;

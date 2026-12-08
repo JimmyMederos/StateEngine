@@ -4,7 +4,7 @@ use super::*;
 
 pub(in crate::process) fn report(work: &owned::Work, failure: &se_types::SeError) {
     let flight = work.mail.flight.as_ref();
-    eprintln!(
+    diagnostic!(
         "{}",
         serde_json::json!({
             "diagnostic":"mail.delivery-pending",

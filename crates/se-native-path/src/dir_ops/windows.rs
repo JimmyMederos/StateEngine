@@ -259,6 +259,48 @@ fn delete_on_verified_handle(
     Ok(())
 }
 
+/// Read a record's `u32` field from bytes, never via `&FILE_FULL_DIR_INFO`: its
+/// flexible `FileName` array makes such a reference claim bytes it does not own.
+fn record_u32(raw: &[u8], record: usize, field: usize) -> io::Result<u32> {
+    record
+        .checked_add(field)
+        .and_then(|at| raw.get(at..at.checked_add(4)?))
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map(u32::from_ne_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated directory record"))
+}
+
+/// Walk one `FILE_FULL_DIR_INFO` buffer by byte offsets, refusing a malformed
+/// record rather than silently dropping the entry it names.
+fn parse_full_dir_records(raw: &[u8], names: &mut Vec<OsString>) -> io::Result<()> {
+    let name_field = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let next_field = std::mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset);
+    let length_field = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+    let mut offset = 0usize;
+    loop {
+        let next = record_u32(raw, offset, next_field)? as usize;
+        let name_bytes = record_u32(raw, offset, length_field)? as usize;
+        let start = offset.saturating_add(name_field);
+        let name = raw
+            .get(start..start.saturating_add(name_bytes))
+            .filter(|name| name.len().is_multiple_of(2))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "malformed directory name")
+            })?;
+        let units: Vec<u16> = name
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        if units != [b'.' as u16] && units != [b'.' as u16, b'.' as u16] {
+            names.push(OsString::from_wide(&units));
+        }
+        if next == 0 {
+            return Ok(());
+        }
+        offset = offset.saturating_add(next);
+    }
+}
+
 impl DirHandle {
     pub(super) fn open_root(path: &Path) -> Result<Self, DirOpError> {
         let wide = wide_path_nul(path).map_err(DirOpError::Io)?;
@@ -350,30 +392,7 @@ impl DirHandle {
             let raw_bytes: &[u8] =
                 // SAFETY: `buf` is initialized `u64` backing `byte_len` readable bytes.
                 unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), byte_len as usize) };
-            let mut offset = 0usize;
-            loop {
-                if offset + size_of::<FILE_FULL_DIR_INFO>() > raw_bytes.len() {
-                    break;
-                }
-                // SAFETY: `offset` is aligned per kernel `NextEntryOffset` contract and in bounds.
-                let entry =
-                    unsafe { &*(raw_bytes.as_ptr().add(offset).cast::<FILE_FULL_DIR_INFO>()) };
-                let name_bytes = entry.FileNameLength as usize;
-                let name_offset = offset + std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
-                if name_offset + name_bytes <= raw_bytes.len() && name_bytes.is_multiple_of(2) {
-                    let units: Vec<u16> = raw_bytes[name_offset..name_offset + name_bytes]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    if units != [b'.' as u16] && units != [b'.' as u16, b'.' as u16] {
-                        names.push(OsString::from_wide(&units));
-                    }
-                }
-                if entry.NextEntryOffset == 0 {
-                    break;
-                }
-                offset = offset.saturating_add(entry.NextEntryOffset as usize);
-            }
+            parse_full_dir_records(raw_bytes, &mut names)?;
         }
         Ok(names)
     }

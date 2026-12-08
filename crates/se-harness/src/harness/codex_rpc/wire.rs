@@ -119,6 +119,14 @@ impl Lines {
             self.poisoned = true;
             return Err(invalid("an app-server line at most 1 MiB"));
         }
+        if self.pending.capacity() - self.pending.len() < count {
+            // Grow into a fresh buffer and drop the old one zeroized; an
+            // in-place realloc would strand an unzeroized partial line.
+            let wanted = (self.pending.len() + count).max(self.pending.capacity() * 2);
+            let mut grown = Zeroizing::new(Vec::with_capacity(wanted.min(MAX_LINE_BYTES)));
+            grown.extend_from_slice(&self.pending);
+            self.pending = grown;
+        }
         self.pending.extend_from_slice(&bytes[..count]);
         if newline.is_none() {
             return Ok((count, None));

@@ -305,3 +305,69 @@ fn unsafe_paths_and_replaced_socket_refuse_without_removing_foreign_data() -> Re
     fs::remove_dir(root)?;
     Ok(())
 }
+
+/// Linux reports a full `AF_UNIX` listen backlog as `EAGAIN` with no connect
+/// in flight. The client must retry within its bound, never treat the idle
+/// socket's instant writability as a connection.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_listen_backlog_is_retried_within_the_bound_and_never_faked() -> Result<()> {
+    use std::os::unix::{
+        ffi::OsStrExt,
+        fs::PermissionsExt,
+        io::{AsRawFd, FromRawFd, OwnedFd},
+        net::UnixListener,
+    };
+    let root = std::env::temp_dir().join(format!("se-ipc-{}-backlog", std::process::id()));
+    fs::create_dir(&root)?;
+    let _root_owner = cleanup_directory::PrivateDirectory::for_case(root.clone());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    let path = root.join("ipc.sock");
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    // SAFETY: re-listening on the live listener only shrinks its backlog.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    // SAFETY: zeroed sockaddr_un is valid; the bounded path is copied below.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+        *slot = *byte as libc::c_char;
+    }
+    let mut pending = Vec::new();
+    loop {
+        let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        // SAFETY: a fresh socket with no borrowed pointers.
+        let raw = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
+        assert!(raw >= 0, "socket: {}", std::io::Error::last_os_error());
+        // SAFETY: the successful socket call transferred unique ownership.
+        let socket = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: the initialized address and live socket outlive this call.
+        let rc = unsafe {
+            libc::connect(
+                socket.as_raw_fd(),
+                (&address as *const libc::sockaddr_un).cast(),
+                std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            )
+        };
+        if rc < 0 {
+            let cause = std::io::Error::last_os_error();
+            assert_eq!(cause.raw_os_error(), Some(libc::EAGAIN), "{cause}");
+            break;
+        }
+        pending.push(socket);
+        assert!(pending.len() < 64, "the listen backlog never filled");
+    }
+    let refusal = NativeUnixStream::connect(&path, bound(200))
+        .err()
+        .ok_or("a full listen backlog produced a connection")?;
+    assert_eq!(refusal.code, IpcNativeErrorCode::TimedOut, "{refusal:?}");
+    let accepter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        listener.accept().map(|accepted| (listener, accepted))
+    });
+    let connected = NativeUnixStream::connect(&path, bound(5_000));
+    let (_listener, _accepted) = accepter.join().map_err(|_| "accepter panicked")??;
+    connected?;
+    drop(pending);
+    Ok(())
+}

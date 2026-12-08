@@ -306,13 +306,13 @@ async fn close_bridge_and_revoke(
                         b.active = None;
                     }
                     if let Some(warn) = outcome.observer_warning {
-                        eprintln!(
+                        diagnostic!(
                             "stateengine: external disconnect cleanup committed with observer warning: session={session_id} lease_generation={lease_generation} error={warn}"
                         );
                     }
                 }
                 Err(err) => {
-                    eprintln!(
+                    diagnostic!(
                         "stateengine: external disconnect cleanup failed; retaining lease for reconciliation: session={session_id} lease_generation={lease_generation} error={err}"
                     );
                     router.execution.external.mark_reconcile_required(
@@ -344,16 +344,18 @@ async fn close_bridge_and_revoke(
             {
                 Ok(outcome) => {
                     if let Some(warn) = outcome.observer_warning {
-                        eprintln!(
+                        diagnostic!(
                             "stateengine: external undelivered-claim cleanup committed with observer warning: session={} lease_generation={} error={warn}",
-                            undelivered.session_id, undelivered.lease_generation
+                            undelivered.session_id,
+                            undelivered.lease_generation
                         );
                     }
                 }
                 Err(err) => {
-                    eprintln!(
+                    diagnostic!(
                         "stateengine: external undelivered-claim cleanup failed; retaining lease for reconciliation: session={} lease_generation={} error={err}",
-                        undelivered.session_id, undelivered.lease_generation
+                        undelivered.session_id,
+                        undelivered.lease_generation
                     );
                     router.execution.external.mark_reconcile_required(
                         &undelivered.project_id,

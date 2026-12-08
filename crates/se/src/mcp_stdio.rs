@@ -3,13 +3,20 @@
 use se_host::client::wire::{MAX_FRAME_BYTES, encode_terminal_json};
 use se_types::{Result, SeError};
 use std::io::{BufRead, Read, Write};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub fn serve(mut dispatch: impl FnMut(&[u8]) -> Result<Option<serde_json::Value>>) -> Result<u8> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
+    // One buffer past the frame bound for the whole session: a frame never
+    // regrows it, so no unzeroized copy of a request is left in freed memory.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FRAME_BYTES + 1));
     loop {
-        let mut bytes = Zeroizing::new(Vec::new());
+        // Wipe only the previous frame's bytes: zeroizing the whole Vec would
+        // also touch its spare 1 MiB capacity on every small frame. The final
+        // drop still wipes the full allocation once.
+        bytes.as_mut_slice().zeroize();
+        bytes.clear();
         let read = input
             .by_ref()
             .take(MAX_FRAME_BYTES as u64 + 1)

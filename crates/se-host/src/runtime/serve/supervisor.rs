@@ -168,7 +168,7 @@ impl Supervisor {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Ok(Ok(ConnectionEnd::Atlas(result))) => {
                 if let Err(error) = result {
-                    eprintln!("Code index owner paused: {error}");
+                    diagnostic!("Code index owner paused: {error}");
                 }
             }
             Ok(Ok(ConnectionEnd::CatchUp(result))) => {

@@ -466,7 +466,7 @@ async fn close_remote(
 /// Private Windows host diagnostics contain only fixed stages and measured time.
 #[cfg(windows)]
 pub(crate) fn trace(stage: &str, started: std::time::Instant, succeeded: bool) {
-    eprintln!(
+    diagnostic!(
         "host shutdown pid={} stage={stage} elapsed_ms={} succeeded={succeeded}",
         std::process::id(),
         started.elapsed().as_millis()

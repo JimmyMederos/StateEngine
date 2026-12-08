@@ -106,7 +106,8 @@ impl AdmissionContext {
             .readback(&profile.join("host-policy.json"))
             .map_err(policy_error)?
             .ok_or_else(|| policy_error("original policy is absent"))?;
-        let mut bytes = Zeroizing::new(Vec::new());
+        // Capacity past the take bound: no regrowth strands an unzeroized copy.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(1_048_578));
         std::io::Read::by_ref(&mut file)
             .take(1_048_577)
             .read_to_end(&mut bytes)

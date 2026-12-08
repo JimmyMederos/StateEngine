@@ -206,6 +206,51 @@ fn attach_loop_drains_tail_when_outbound_write_fails_after_host_close() -> io::R
     Ok(())
 }
 
+/// A hung-up viewer output with nothing queued for it reports POLLHUP/POLLERR
+/// on every poll. The loop must end, not spin on that readiness forever.
+#[test]
+fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
+    let mut in_pipe = [-1i32; 2];
+    let mut out_pipe = [-1i32; 2];
+    // SAFETY: pipe creates fresh descriptors for stdin and stdout.
+    assert_eq!(unsafe { libc::pipe(in_pipe.as_mut_ptr()) }, 0);
+    // SAFETY: pipe creates fresh descriptors for stdin and stdout.
+    assert_eq!(unsafe { libc::pipe(out_pipe.as_mut_ptr()) }, 0);
+    // SAFETY: freshly created owned pipe ends.
+    let in_read = unsafe { File::from_raw_fd(in_pipe[0]) };
+    // SAFETY: freshly created owned pipe ends; the writer stays open and silent.
+    let in_write = unsafe { File::from_raw_fd(in_pipe[1]) };
+    // SAFETY: freshly created owned pipe ends; closing the reader hangs up stdout.
+    drop(unsafe { File::from_raw_fd(out_pipe[0]) });
+    // SAFETY: freshly created owned pipe ends.
+    let out_write = unsafe { File::from_raw_fd(out_pipe[1]) };
+    let (mut client, mut server) = UnixStream::pair()?;
+    let signals = SignalPipe::install()?;
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = run_tty_attach_loop_fds(
+            in_read.as_raw_fd(),
+            out_write.as_raw_fd(),
+            &mut client,
+            &signals,
+        );
+        let _ = done.send(outcome.map(|()| (in_read, out_write)));
+    });
+    let outcome = finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| io::Error::other("attach loop kept polling a hung-up viewer"))?;
+    outcome?;
+    server.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let mut eof = [0u8; 5];
+    server.read_exact(&mut eof)?;
+    assert_eq!(
+        eof[0], PTY_BRIDGE_TAG_EOF,
+        "the host must learn the viewer left"
+    );
+    drop(in_write);
+    Ok(())
+}
+
 #[test]
 fn read_exact_until_rejects_expired_deadline_with_queued_bytes() -> io::Result<()> {
     let (mut a, mut b) = UnixStream::pair()?;

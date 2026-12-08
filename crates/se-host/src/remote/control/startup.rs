@@ -268,7 +268,7 @@ impl Control {
                 context.generation,
                 Arc::new(RemoteBlockingRunner(context.blocking.clone())),
             )?);
-            eprintln!("{}", self.startup.notice());
+            diagnostic!("{}", self.startup.notice());
         }
         let files = self.files.clone();
         let root = context.state_directory.clone();

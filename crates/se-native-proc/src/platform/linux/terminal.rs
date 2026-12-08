@@ -165,7 +165,9 @@ impl Terminal {
         unsafe {
             // The viewer must not keep a slave endpoint alive after the
             // provider closes its console. Only its inherited master lives.
-            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            // No O_CLOEXEC: if null lands on 0..=2, dup2 onto itself keeps
+            // its flags, and a close-on-exec stream would vanish at exec.
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
             if null < 0 {
                 libc::_exit(127);
             }

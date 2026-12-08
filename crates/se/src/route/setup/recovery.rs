@@ -91,7 +91,7 @@ pub(in crate::route) fn quarantine(files: &Files) -> Result<Vec<String>> {
         names.len(),
         directory.display()
     );
-    eprintln!("{note}");
+    diagnostic!("{note}");
     Ok(vec![note])
 }
 

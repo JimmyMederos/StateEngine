@@ -420,9 +420,10 @@ impl LaunchCoordinator {
             )
             .await
         {
-            eprintln!(
+            diagnostic!(
                 "One-shot completion notice/retire deferred for {}: {}",
-                work.meta.agent.id, failure.body
+                work.meta.agent.id,
+                failure.body
             );
         }
     }

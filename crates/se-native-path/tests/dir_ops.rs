@@ -286,6 +286,31 @@ fn bounded_read_returns_exact_bytes_and_refuses_a_longer_file() -> Check {
     Ok(())
 }
 
+/// A FIFO planted where a regular file is expected must be refused at once:
+/// opening it for reading without `O_NONBLOCK` would wait for a writer forever.
+#[cfg(unix)]
+#[test]
+fn bounded_read_refuses_a_fifo_without_waiting_for_a_writer() -> Check {
+    use std::os::unix::ffi::OsStrExt;
+    let scratch = Scratch::new("read-fifo")?;
+    let fifo = std::ffi::CString::new(scratch.child("planted").as_os_str().as_bytes())
+        .map_err(|error| error.to_string())?;
+    // SAFETY: NUL-terminated path inside the private scratch directory.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let path = scratch.path().to_path_buf();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = DirHandle::open_root(&path)
+            .and_then(|root| root.read_child_file(OsStr::new("planted"), 64));
+        let _ = done.send(outcome.map_err(|error| format!("{error:?}")));
+    });
+    let outcome = finished
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| "reading a planted FIFO blocked waiting for a writer")?;
+    assert!(outcome.is_err(), "a FIFO was read as a regular file");
+    Ok(())
+}
+
 #[test]
 fn bounded_read_refuses_a_directory() -> Check {
     let scratch = Scratch::new("read-directory")?;

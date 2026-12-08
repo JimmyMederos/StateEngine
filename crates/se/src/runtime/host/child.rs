@@ -211,7 +211,7 @@ fn serve(
         note(&mut phases, "Host state preparation finished");
         let config = reselect(&state_home, &configuration, selection.as_deref(), &config, blocking_jobs)?;
         let restored=host.restore_transcripts(&bound).await?;
-        if !restored.unavailable.is_empty() {eprintln!("capture recovery: {} binding(s) unavailable; their original cursors remain protected",restored.unavailable.len());}
+        if !restored.unavailable.is_empty() {super::report(format_args!("capture recovery: {} binding(s) unavailable; their original cursors remain protected",restored.unavailable.len()));}
         match config.origin {
             crate::config::Origin::File(path) => host.configure_file(config.value, path)?,
             crate::config::Origin::BuiltIn => host.configure(config.value)?,
@@ -228,7 +228,7 @@ fn serve(
         )
         .await?;
         for failure in &reconciliation.unproved {
-            eprintln!("Agent recovery incomplete; its custody remains fenced: {failure}");
+            super::report(format_args!("Agent recovery incomplete; its custody remains fenced: {failure}"));
         }
         // Install the native event source before publishing readiness, so a
         // Ctrl-C sent as soon as ready is printed cannot escape the drain path.
@@ -322,9 +322,9 @@ fn configure(
     let cores = match std::thread::available_parallelism() {
         Ok(cores) => Some(cores),
         Err(error) => {
-            eprintln!(
+            super::report(format_args!(
                 "host core count unavailable: {error}; using one foreground and one maintenance slot"
-            );
+            ));
             None
         }
     };
@@ -429,17 +429,17 @@ fn drop_engine(engine: tokio::runtime::Runtime) {
     #[cfg(windows)]
     let started = std::time::Instant::now();
     #[cfg(windows)]
-    eprintln!(
+    super::report(format_args!(
         "host shutdown pid={} stage=runtime-drop-start elapsed_ms=0",
         std::process::id()
-    );
+    ));
     drop(engine);
     #[cfg(windows)]
-    eprintln!(
+    super::report(format_args!(
         "host shutdown pid={} stage=runtime-drop-return elapsed_ms={}",
         std::process::id(),
         started.elapsed().as_millis()
-    );
+    ));
 }
 fn note(phases: &mut Option<super::startup_log::StartupLog>, phase: &str) {
     if let Some(log) = phases {

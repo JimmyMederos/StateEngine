@@ -212,7 +212,8 @@ pub(super) fn publish(
             .ok_or_else(|| {
                 se_core::scope::unreadable("launch configuration", "published file is absent")
             })?;
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        // Capacity past the take bound: no regrowth strands an unzeroized copy.
+        let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(65538));
         std::io::Read::by_ref(&mut reopened)
             .take(65537)
             .read_to_end(&mut bytes)

@@ -224,24 +224,7 @@ impl NativeUnixStream {
         bound
             .remaining()
             .map_err(|e| error("connect IPC deadline", e))?;
-        // SAFETY: the exact initialized sockaddr_un buffer and live socket outlive synchronous connect.
-        let rc = unsafe {
-            libc::connect(
-                stream.as_raw_fd(),
-                (&address as *const libc::sockaddr_un).cast(),
-                size_of::<libc::sockaddr_un>() as _,
-            )
-        };
-        if rc < 0 {
-            let cause = io::Error::last_os_error();
-            if !matches!(
-                cause.raw_os_error(),
-                Some(libc::EINPROGRESS) | Some(libc::EAGAIN)
-            ) {
-                return Err(error("connect native IPC", cause));
-            }
-            await_connect(&stream, &bound)?;
-        }
+        connect_within(&stream, &address, &bound)?;
         if stamp(&private_directory(parent)?)? != stamp(&directory)?
             || socket_stamp(path)? != before
         {
@@ -319,6 +302,40 @@ fn client_socket() -> IpcNativeResult<UnixStream> {
     Ok(stream)
 }
 
+/// Connect within `bound`. `EINPROGRESS` (and `EINTR`) leave a connect in
+/// flight to await. Linux `AF_UNIX` instead reports a full listen backlog as
+/// `EAGAIN` with nothing started: the socket stays unconnected and would poll
+/// writable at once, so the connect is retried until the deadline instead.
+fn connect_within(
+    stream: &UnixStream,
+    address: &libc::sockaddr_un,
+    bound: &IpcIoBound,
+) -> IpcNativeResult<()> {
+    loop {
+        // SAFETY: the exact initialized sockaddr_un and live socket outlive this synchronous call.
+        let rc = unsafe {
+            libc::connect(
+                stream.as_raw_fd(),
+                (address as *const libc::sockaddr_un).cast(),
+                size_of::<libc::sockaddr_un>() as _,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let cause = io::Error::last_os_error();
+        match cause.raw_os_error() {
+            Some(libc::EINPROGRESS | libc::EINTR) => return await_connect(stream, bound),
+            Some(libc::EAGAIN) => {
+                let remaining = bound
+                    .remaining()
+                    .map_err(|e| error("connect IPC deadline: listen backlog stayed full", e))?;
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            _ => return Err(error("connect native IPC", cause)),
+        }
+    }
+}
 /// Wait within `bound` for an in-progress connect, then report its native result.
 fn await_connect(stream: &UnixStream, bound: &IpcIoBound) -> IpcNativeResult<()> {
     loop {

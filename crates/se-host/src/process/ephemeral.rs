@@ -121,9 +121,10 @@ impl LaunchCoordinator {
                 )
                 .await
             {
-                eprintln!(
+                diagnostic!(
                     "Parent-ended cascade could not stop ephemeral child {}: {}",
-                    child.agent, failure.body
+                    child.agent,
+                    failure.body
                 );
             }
         }
@@ -619,7 +620,7 @@ async fn run_ephemeral_ttl_loop(coordinator: std::sync::Weak<LaunchCoordinator>)
             Err(failure) => {
                 let msg = failure.body.to_string();
                 if last_warning.as_deref() != Some(msg.as_str()) {
-                    eprintln!("Ephemeral TTL sweep incomplete: {msg}");
+                    diagnostic!("Ephemeral TTL sweep incomplete: {msg}");
                     last_warning = Some(msg);
                 }
                 let retry = now + SWEEP_RETRY_INTERVAL;

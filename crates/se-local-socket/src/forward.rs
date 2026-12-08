@@ -246,7 +246,8 @@ fn pipe_socket(
         .unwrap_or_else(|_| io::Error::other("the private socket stopped accepting"));
     // Remove only the endpoint this forwarder bound; anything else is kept.
     if let Err(error) = bound.remove_local_socket(path) {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr().lock(),
             "codex forwarder: {} was not removed: {error}",
             path.display()
         );

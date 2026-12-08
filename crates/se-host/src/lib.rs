@@ -2,6 +2,15 @@
 //! Runtime/provider admission and dispatch are supplied by their host adapters.
 #[cfg(test)]
 extern crate self as se_host;
+/// Best-effort operator diagnostic on stderr. Unlike `eprintln!`, a closed or
+/// broken stderr (a detached host, an exited reader) never panics: the line has
+/// no other destination, so dropping it is the only outcome left.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = ::std::writeln!(::std::io::stderr().lock(), $($arg)*);
+    }};
+}
 #[cfg(feature = "listener")]
 pub use se_harness::acp;
 #[cfg(all(test, feature = "listener"))]

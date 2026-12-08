@@ -13,6 +13,7 @@ use se_store::{Actor, Admission, Scope, Snapshot};
 use se_types::{HumanId, ProjectId, Result, SeError, code::RootId};
 use std::{
     any::Any,
+    io::Write as _,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -107,16 +108,13 @@ impl Service {
         };
         for root in retired {
             if let Err(error) = root.stop(REPLACE_STOP) {
-                eprintln!("Code index writer for a removed worktree did not stop: {error}");
+                report("Removed worktree's code index writer did not stop", &error);
             }
         }
         if changed && self.enabled {
             self.need_feed([project.clone()])?;
         }
-        match failed {
-            Some(error) => Err(error),
-            None => Ok(changed),
-        }
+        failed.map_or(Ok(changed), Err)
     }
 
     /// The project's selected worktree.
@@ -152,6 +150,11 @@ impl Service {
             .filter_map(|registered| registered.root.clone())
             .collect())
     }
+}
+
+/// Best-effort: a detached host's closed stderr drops the line, never panics.
+fn report(context: &str, error: &dyn std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{context}: {error}");
 }
 
 fn busy() -> SeError {
@@ -198,7 +201,7 @@ impl Service {
                     pass
                 }
                 Err(error) => {
-                    eprintln!("Code index maintenance paused: {error}");
+                    report("Code index maintenance paused", &error);
                     let next = feed::retry_delay(failures).map(|delay| Instant::now() + delay);
                     failures += usize::from(next.is_some());
                     Pass { next, rescan: true }

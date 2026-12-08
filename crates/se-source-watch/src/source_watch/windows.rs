@@ -2,6 +2,7 @@
 use super::*;
 use std::{
     collections::{HashMap, VecDeque},
+    io::Write as _,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr,
     sync::{Arc, Mutex, mpsc},
@@ -381,7 +382,10 @@ impl Drop for NativeSourceWatch {
             && self.worker.is_some()
             && self.shutdown(std::time::Duration::from_secs(2)).is_err()
         {
-            eprintln!("source watch worker could not be stopped");
+            let _ = writeln!(
+                std::io::stderr(),
+                "source watch worker could not be stopped"
+            );
         }
     }
 }

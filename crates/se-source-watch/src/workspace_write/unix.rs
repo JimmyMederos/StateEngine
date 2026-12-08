@@ -74,27 +74,19 @@ fn owned(fd: libc::c_int) -> Result<File, io::Error> {
 }
 
 #[cfg(target_os = "linux")]
-fn stat_entry_at(
-    parent: &File,
-    name: &CStr,
-    flags: libc::c_int,
-) -> Result<Option<EntryMeta>, io::Error> {
+fn statx_entry_at(parent: &File, name: &CStr, flags: libc::c_int) -> Result<EntryMeta, io::Error> {
     // SAFETY: POD statx output zero-initialized before statx populates it.
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
     let mask = libc::STATX_BASIC_STATS | libc::STATX_MNT_ID;
     // SAFETY: retained fd, NUL-terminated leaf or empty path, valid flags and buffer.
     if unsafe { libc::statx(parent.as_raw_fd(), name.as_ptr(), flags, mask, &mut stx) } < 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(err);
+        return Err(io::Error::last_os_error());
     }
     let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor);
     let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
     let is_mount_root = (stx.stx_attributes_mask & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0)
         && (stx.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0);
-    Ok(Some(EntryMeta {
+    Ok(EntryMeta {
         dev,
         ino: stx.stx_ino,
         mode: libc::mode_t::from(stx.stx_mode),
@@ -103,18 +95,45 @@ fn stat_entry_at(
         mtime_nsec: i64::from(stx.stx_mtime.tv_nsec),
         mnt_id,
         is_mount_root,
-    }))
+    })
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Classic stat metadata: no mount ID, so mount checks fall back to `dev`.
+fn entry_from_stat(st: &libc::stat) -> EntryMeta {
+    #[cfg(target_os = "macos")]
+    let dev = st.st_dev as u64;
+    #[cfg(not(target_os = "macos"))]
+    let dev = st.st_dev;
+    EntryMeta {
+        dev,
+        ino: st.st_ino,
+        mode: st.st_mode,
+        size: st.st_size as u64,
+        mtime_sec: st.st_mtime,
+        mtime_nsec: st.st_mtime_nsec,
+        #[cfg(target_os = "linux")]
+        mnt_id: None,
+        #[cfg(target_os = "linux")]
+        is_mount_root: false,
+    }
+}
+
 fn stat_entry_at(
     parent: &File,
     name: &CStr,
     flags: libc::c_int,
 ) -> Result<Option<EntryMeta>, io::Error> {
+    // Seccomp filters (container runtimes) often deny statx with EPERM rather
+    // than ENOSYS; both fall back to fstatat.
+    #[cfg(target_os = "linux")]
+    match statx_entry_at(parent, name, flags) {
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => return other.map(Some),
+    }
     // SAFETY: POD stat output zero-initialized before fstatat populates it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: retained directory fd, NUL-terminated leaf, valid flags.
+    // SAFETY: retained directory fd, NUL-terminated leaf or empty path, valid flags.
     if unsafe { libc::fstatat(parent.as_raw_fd(), name.as_ptr(), &mut st, flags) } < 0 {
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::NotFound {
@@ -122,18 +141,7 @@ fn stat_entry_at(
         }
         return Err(err);
     }
-    #[cfg(target_os = "macos")]
-    let dev = st.st_dev as u64;
-    #[cfg(not(target_os = "macos"))]
-    let dev = st.st_dev;
-    Ok(Some(EntryMeta {
-        dev,
-        ino: st.st_ino,
-        mode: st.st_mode,
-        size: st.st_size as u64,
-        mtime_sec: st.st_mtime,
-        mtime_nsec: st.st_mtime_nsec,
-    }))
+    Ok(Some(entry_from_stat(&st)))
 }
 
 fn stat_fd(file: &File) -> Result<EntryMeta, io::Error> {
@@ -150,18 +158,7 @@ fn stat_fd(file: &File) -> Result<EntryMeta, io::Error> {
         if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        #[cfg(target_os = "macos")]
-        let dev = st.st_dev as u64;
-        #[cfg(not(target_os = "macos"))]
-        let dev = st.st_dev;
-        Ok(EntryMeta {
-            dev,
-            ino: st.st_ino,
-            mode: st.st_mode,
-            size: st.st_size as u64,
-            mtime_sec: st.st_mtime,
-            mtime_nsec: st.st_mtime_nsec,
-        })
+        Ok(entry_from_stat(&st))
     }
 }
 
@@ -230,7 +227,8 @@ fn open_dir_nofollow(parent: &File, name: &CString) -> Result<File, io::Error> {
             return owned(fd as libc::c_int);
         }
         let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ENOSYS) {
+        // openat2 is newer than most seccomp profiles, which deny it as EPERM.
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
             return Err(err);
         }
     }

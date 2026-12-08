@@ -444,7 +444,7 @@ fn refused(kind: Kind, operation: &str, output: &std::process::Output) -> SeErro
     if let Some(line) = stderr.lines().find(|line| !line.trim().is_empty()) {
         let shown = line.trim().chars().filter(|c| !c.is_control());
         let shown: String = shown.take(200).collect();
-        eprintln!("{} said: {shown}", kind.label());
+        diagnostic!("{} said: {shown}", kind.label());
     }
     let (label, name, status) = (kind.label(), kind.name(), output.status);
     failure(&format!("{label} `{name} {operation}` failed ({status})"))

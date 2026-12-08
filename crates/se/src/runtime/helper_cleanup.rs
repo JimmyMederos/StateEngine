@@ -73,7 +73,7 @@ pub(crate) fn retry(files: &NativeStateFiles, _claim: &NativeInstallationClaim) 
     {
         return Err(conflict(&files.root().join(NAME).to_string_lossy()));
     }
-    eprintln!(
+    diagnostic!(
         "Uninstall helper cleanup {}: {:?} (native outside readback)",
         paths(&debt),
         outcome

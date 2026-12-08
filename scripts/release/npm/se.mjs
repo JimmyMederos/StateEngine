@@ -50,7 +50,11 @@ const child = spawn(executable, args, { stdio: 'inherit', windowsHide: false });
 const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 const handlers = new Map();
 for (const signal of signals) {
+  // Windows delivers console Ctrl+C/close to se.exe itself, and child.kill()
+  // there is TerminateProcess, which would cut its own handling short. The
+  // listener still keeps this wrapper alive until se.exe reports its exit.
   const handler = () => {
+    if (process.platform === 'win32') return;
     if (child.exitCode === null && child.signalCode === null) child.kill(signal);
   };
   handlers.set(signal, handler);
@@ -62,8 +66,11 @@ child.once('error', error => {
 child.once('close', (code, signal) => {
   for (const [name, handler] of handlers) process.removeListener(name, handler);
   if (signal) {
+    // Re-raise so callers observe the same signal death. Node ignores SIGPIPE,
+    // so that re-raise is a no-op; the 128+N status is then the honest result
+    // rather than falling off the event loop with status 0.
     if (process.platform !== 'win32') {
-      try { process.kill(process.pid, signal); return; } catch { /* numeric fallback */ }
+      try { process.kill(process.pid, signal); } catch { /* numeric fallback */ }
     }
     process.exit(128 + (constants.signals[signal] || 1));
   }

@@ -203,22 +203,16 @@ fn quote_win_arg(arg: &OsStr, out: &mut Vec<u16>) {
         if u == b'\\' as u16 {
             backslashes += 1;
         } else if u == b'"' as u16 {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push(b'\\' as u16);
-            }
+            out.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2 + 1));
             out.push(b'"' as u16);
             backslashes = 0;
         } else {
-            for _ in 0..backslashes {
-                out.push(b'\\' as u16);
-            }
+            out.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
             backslashes = 0;
             out.push(u);
         }
     }
-    for _ in 0..(backslashes * 2) {
-        out.push(b'\\' as u16);
-    }
+    out.extend(std::iter::repeat_n(b'\\' as u16, backslashes * 2));
     out.push(b'"' as u16);
 }
 
@@ -233,9 +227,30 @@ fn build_win_cmdline(command: &OsStr, args: &[OsString]) -> Vec<u16> {
     out
 }
 
+/// `CreateProcessW` runs `.bat`/`.cmd` through `cmd.exe`, which ignores argv
+/// quoting (CVE-2024-24576); trailing dots/spaces, `C:` and `::$DATA` hide it.
+fn refuse_batch_script(command: &OsStr) -> io::Result<()> {
+    let text = command.to_string_lossy().to_ascii_lowercase();
+    let leaf = text.rsplit(['\\', '/']).next().unwrap_or_default();
+    let mut parts = leaf
+        .split(':')
+        .map(|part| part.trim_end_matches([' ', '.']));
+    if parts.any(|part| part.ends_with(".bat") || part.ends_with(".cmd")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch scripts cannot receive safely quoted arguments; run `cmd.exe /d /s /c` with an explicitly quoted command line instead",
+        ));
+    }
+    Ok(())
+}
+
+/// Win32 requires an environment block sorted by name, case-insensitively.
 fn build_win_env_block(entries: &[(OsString, OsString)]) -> Vec<u16> {
+    let upper = |u: u16| u8::try_from(u).map_or(u, |b| u16::from(b.to_ascii_uppercase()));
+    let mut sorted: Vec<_> = entries.iter().collect();
+    sorted.sort_by_cached_key(|(k, _)| k.encode_wide().map(upper).collect::<Vec<u16>>());
     let mut out = Vec::new();
-    for (k, v) in entries {
+    for (k, v) in sorted {
         out.extend(k.encode_wide());
         out.push(b'=' as u16);
         out.extend(v.encode_wide());
@@ -257,6 +272,7 @@ pub(super) struct Inner {
 
 impl Inner {
     pub(super) fn spawn(spec: ContainedChildSpec) -> io::Result<(Self, File, File)> {
+        refuse_batch_script(&spec.command)?;
         let job = Arc::new(JobGuard::create_kill_on_close()?);
         let stdin_nul = open_nul_inheritable()?;
         let (stdout_read, stdout_write) = create_inheritable_pipe()?;

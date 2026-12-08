@@ -90,7 +90,7 @@ pub fn read_session_pin(state: &NativeStateFiles, handle: &str) -> Result<Secret
             std::io::Error::from(std::io::ErrorKind::NotFound),
         )
     })?;
-    let mut bytes = Zeroizing::new(Vec::new());
+    let mut bytes = Zeroizing::new(Vec::with_capacity(258));
     file.take(257)
         .read_to_end(&mut bytes)
         .map_err(|e| io_error("read managed session pin", &path, e))?;

@@ -225,6 +225,11 @@ fn remaining(value: &RemainingScope) -> Result<()> {
         value.population != Population::Empty || value.known_live.is_empty(),
         "empty scope contains known live members",
     )?;
+    require(
+        !matches!(&value.extent, EnumerationExtent::Partial { reason, omitted }
+            if reason.trim().is_empty() || *omitted == Some(0)),
+        "partial enumeration must name its cause and cannot omit zero members",
+    )?;
     for member in &value.known_live {
         identity(member)?;
     }
@@ -474,6 +479,15 @@ fn exit(
             && witness.scope_exit.exit_basis.is_some(),
         "exit witness lifecycle/scope/empty proof mismatch",
     )?;
+    // An empty partial enumeration is not an empty scope: unobserved members
+    // may remain, so it can only ever support an unproved stop.
+    require(
+        !matches!(
+            witness.scope_exit.remaining.extent,
+            EnumerationExtent::Partial { .. }
+        ),
+        "exit witness rests on a partial scope enumeration",
+    )?;
     let (owner, host, guarantee) = match retained {
         CheckpointSource::Reservation(v) => (&v.owner, &v.host, None),
         CheckpointSource::Scope(v) => (
@@ -553,15 +567,21 @@ fn exit_root(retained: &CheckpointSource, root: &RootWitness) -> Result<RootPubl
                 )?,
                 ExitEvidence::Replaced { observed } => {
                     identity(observed)?;
+                    // Replacement is a different birth at the same PID on the
+                    // same machine and boot; an image change alone is the same
+                    // process, and a boot change has its own evidence.
                     require(
-                        observed.pid == expected.pid && observed != expected,
+                        observed.machine == expected.machine
+                            && observed.boot == expected.boot
+                            && observed.pid == expected.pid
+                            && observed.start != expected.start,
                         "invalid replaced-process evidence",
                     )?;
                 }
                 ExitEvidence::BootChanged { previous, observed } => {
                     validate_reboot(retained, expected, previous, observed)?;
                 }
-                _ => {}
+                ExitEvidence::KernelHandleSignalled | ExitEvidence::Absent => {}
             }
             RootPublication::Identified
         }

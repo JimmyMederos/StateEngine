@@ -1,4 +1,5 @@
 use super::*;
+use crate::state_files::unix::followable_link;
 use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
 
 pub(in crate::state_files) struct CreatedDirectory {
@@ -186,24 +187,10 @@ pub(in crate::state_files) fn prepare_created_directory(
     // is the owning walk's to resolve under the same ownership rule, and it
     // must not be mistaken for an owned child. A foreign link refuses here with
     // the walk's own verdict instead of the leaf's.
-    // SAFETY: initialized no-follow stat output, retained parent, literal name.
-    let mut entry: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: the same no-follow entry query into the initialized stat above.
-    if unsafe {
-        libc::fstatat(
-            parent.as_raw_fd(),
-            target.as_ptr(),
-            &mut entry,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-        && entry.st_mode & libc::S_IFMT == libc::S_IFLNK
-    {
-        // SAFETY: geteuid has no pointers or process-wide mutation.
-        if entry.st_uid != 0 && entry.st_uid != unsafe { libc::geteuid() } {
-            return Err(unsafe_path("untrusted or private-directory symlink", path));
-        }
-        return Ok(());
+    match followable_link(&parent, &target, false, path) {
+        Ok(true) => return Ok(()),
+        Err(error) if !absent(&error) => return Err(error),
+        Ok(false) | Err(_) => (),
     }
     // Each preparation component is only an anchor. Its caller separately
     // requires a readable final root; new staging objects still use leaf().
@@ -308,8 +295,15 @@ pub(in crate::state_files) fn ensure_user_directory(path: &Path) -> Result<()> {
         traversed.push(part);
         let leaf = name(part, &traversed)?;
         let final_component = index + 1 == parts.len();
+        // Follow only an inspected trusted ancestor link; all else is O_NOFOLLOW.
+        let followable = !final_component
+            && match followable_link(&current, &leaf, false, &traversed) {
+                Ok(symlink) => symlink,
+                Err(error) if absent(&error) => false,
+                Err(error) => return Err(error),
+            };
         let mut flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-        if final_component {
+        if !followable {
             flags |= libc::O_NOFOLLOW;
         }
         // SAFETY: held parent directory fd and literal NUL-terminated component.

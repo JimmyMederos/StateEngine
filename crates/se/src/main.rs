@@ -1,3 +1,5 @@
+#[macro_use]
+mod diagnostic;
 mod adoption;
 mod atlas_hook;
 mod bootstrap;
@@ -423,7 +425,7 @@ fn main() -> std::process::ExitCode {
     let args = match private_entry::retain_package_parent(args) {
         Ok(args) => args,
         Err(error) => {
-            eprintln!("Cannot retain package wrapper: {error}. Retry through @stateengine/cli.");
+            diagnostic!("Cannot retain package wrapper: {error}. Retry through @stateengine/cli.");
             return std::process::ExitCode::FAILURE;
         }
     };

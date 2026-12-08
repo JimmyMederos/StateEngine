@@ -330,7 +330,7 @@ async fn take_ownership(
         )
         .await?;
         for failure in &reconciliation.unproved {
-            eprintln!("Agent recovery incomplete; its custody remains fenced: {failure}");
+            diagnostic!("Agent recovery incomplete; its custody remains fenced: {failure}");
         }
     }
     let stop = host.local_stop();

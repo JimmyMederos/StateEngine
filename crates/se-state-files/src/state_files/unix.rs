@@ -172,30 +172,7 @@ fn walk_with_parent(
         let component = name(value, path)?;
         let created = create && create_component(&parent, &component, &traversed, path)?;
         private |= created || (private_root && index + 1 == parts.len());
-        // SAFETY: initialized writable stat output and held parent/component.
-        let mut link: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: no-follow stat inspects the actual named directory entry.
-        if unsafe {
-            libc::fstatat(
-                parent.as_raw_fd(),
-                component.as_ptr(),
-                &mut link,
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        } < 0
-        {
-            return Err(io_error(
-                "inspect directory entry",
-                path,
-                io::Error::last_os_error(),
-            ));
-        }
-        let symlink = link.st_mode & libc::S_IFMT == libc::S_IFLNK;
-        // SAFETY: geteuid reads the current native user without side effects.
-        let user = unsafe { libc::geteuid() };
-        if symlink && (private || (link.st_uid != 0 && link.st_uid != user)) {
-            return Err(unsafe_path("untrusted or private-directory symlink", path));
-        }
+        let symlink = followable_link(&parent, &component, private, path)?;
         let next = open_component(
             parent.as_raw_fd(),
             &component,
@@ -228,6 +205,39 @@ fn walk_with_parent(
         parent = next;
     }
     Ok((parent, root_parent))
+}
+
+/// Inspect one entry without following it: true for a symlink a walk may follow.
+/// Only root or the current user may own a followed link, and no link inside a
+/// private directory is followed, so no other account can redirect a walk.
+pub(super) fn followable_link(
+    parent: &File,
+    component: &std::ffi::CStr,
+    private: bool,
+    path: &Path,
+) -> Result<bool> {
+    // SAFETY: initialized writable stat output and held parent/component.
+    let mut link: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: no-follow stat inspects the actual named directory entry.
+    let rc = unsafe {
+        libc::fstatat(
+            parent.as_raw_fd(),
+            component.as_ptr(),
+            &mut link,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        let cause = io::Error::last_os_error();
+        return Err(io_error("inspect directory entry", path, cause));
+    }
+    let symlink = link.st_mode & libc::S_IFMT == libc::S_IFLNK;
+    // SAFETY: geteuid reads the current native user without side effects.
+    let user = unsafe { libc::geteuid() };
+    if symlink && (private || (link.st_uid != 0 && link.st_uid != user)) {
+        return Err(unsafe_path("untrusted or private-directory symlink", path));
+    }
+    Ok(symlink)
 }
 
 pub(super) fn pin_directory(path: &Path) -> Result<File> {

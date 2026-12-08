@@ -76,7 +76,7 @@ pub(crate) fn execute_bounded(
             &bound.native_bound(),
         )
     {
-        eprintln!(
+        diagnostic!(
             "Remote setup completed; the optional executable proof cache could not be saved: {error}"
         );
     }

@@ -569,6 +569,9 @@ fn run_tty_attach_loop_fds(
     let mut tty_out = Vec::with_capacity(4096);
     let mut remote_eof = false;
     let mut sock_write_closed = false;
+    // poll reports these even for unrequested events; leaving one unhandled
+    // makes every later poll return at once, a 100% CPU spin.
+    const GONE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 
     while !(remote_eof && tty_out.is_empty()) {
         let mut fds = build_attach_pollfds(
@@ -585,6 +588,16 @@ fn run_tty_attach_loop_fds(
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
+            }
+            break;
+        }
+        // The signal pipe or viewer output is gone: nothing can be shown or
+        // interrupted any more, so end the attach.
+        let idle = tty_out.is_empty();
+        let output_gone = fds[2].revents & if idle { GONE } else { libc::POLLNVAL } != 0;
+        if fds[3].revents & GONE != 0 || output_gone {
+            if !sock_write_closed {
+                queue_and_flush_eof(stream, &mut sock_out);
             }
             break;
         }
@@ -607,21 +620,20 @@ fn run_tty_attach_loop_fds(
             }
         }
         if !tty_out.is_empty()
-            && fds[2].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
+            && fds[2].revents & (libc::POLLOUT | GONE) != 0
             && !flush_nonblocking_fd(stdout_fd, &mut tty_out)
         {
             break;
         }
+        // An input-paused socket hang-up lands here: write progress or EPIPE.
         if !sock_out.is_empty()
-            && fds[1].revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) != 0
+            && fds[1].revents & (libc::POLLOUT | GONE) != 0
             && !flush_nonblocking_sock(stream, &mut sock_out)
         {
             sock_write_closed = true;
             sock_out.clear();
         }
-        if !sock_write_closed
-            && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-        {
+        if !sock_write_closed && fds[0].revents & (libc::POLLIN | GONE) != 0 {
             if fds[0].events == 0 {
                 queue_and_flush_eof(stream, &mut sock_out);
                 break;
@@ -640,9 +652,7 @@ fn run_tty_attach_loop_fds(
                 break;
             }
         }
-        if (fds[1].events & libc::POLLIN) != 0
-            && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-        {
+        if (fds[1].events & libc::POLLIN) != 0 && fds[1].revents & (libc::POLLIN | GONE) != 0 {
             match read_attach_socket(stream, &mut in_buf, &mut sock_in, &mut tty_out) {
                 Ok(true) => remote_eof = true,
                 Ok(false) => {}

@@ -82,7 +82,7 @@ impl Pending {
                     }
                 }
                 Err(error) => {
-                    eprintln!("Code index record feed paused: {error}");
+                    super::report("Code index record feed paused", &error);
                     let attempt = self.retry.map_or(0, |(_, attempt)| attempt + 1);
                     self.retry =
                         retry_delay(attempt).map(|delay| (Instant::now() + delay, attempt));

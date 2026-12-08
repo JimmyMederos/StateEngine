@@ -296,7 +296,7 @@ impl LaunchCoordinator {
                 }
                 .await;
                 if let Err(failure) = retired {
-                    eprintln!("Codex shared server was not stopped: {}", failure.body);
+                    diagnostic!("Codex shared server was not stopped: {}", failure.body);
                 }
                 drop(current);
                 if activity.changed().await.is_err() {

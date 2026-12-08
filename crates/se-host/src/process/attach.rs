@@ -254,7 +254,7 @@ impl LaunchCoordinator {
             })
             .await?;
         if let Some(diagnostic) = history_diagnostic {
-            eprintln!(
+            diagnostic!(
                 "Provider capture: native source verified; optional empty-history read failed: {diagnostic}"
             );
         }

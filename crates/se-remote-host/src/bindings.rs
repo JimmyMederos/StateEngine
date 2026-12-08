@@ -69,7 +69,8 @@ impl ProtectedBindings {
                     "machine credential",
                     "Restore the original protected credential; unreadable material is never replaced.",
                 )?;
-                let mut old = zeroize::Zeroizing::new(Vec::new());
+                // Capacity past the take bound: no regrowth strands an unzeroized copy.
+                let mut old = zeroize::Zeroizing::new(Vec::with_capacity(34));
                 file.take(33).read_to_end(&mut old).map_err(|_| {
                     se_types::SeError::invalid("machine credential", "readable original credential")
                 })?;

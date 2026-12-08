@@ -453,7 +453,9 @@ fn finish_pty_eof(
 ) {
     se_proc::pty_bridge::push_frame(sock_out, PTY_BRIDGE_TAG_EOF, &[]);
     if let Err((remaining, reason)) = drain_sock_out_bounded(stream, sock_out, cancel, timeout) {
-        eprintln!("se-pty-bridge: incomplete output drain ({reason}); {remaining} bytes undrained");
+        diagnostic!(
+            "se-pty-bridge: incomplete output drain ({reason}); {remaining} bytes undrained"
+        );
     }
 }
 
