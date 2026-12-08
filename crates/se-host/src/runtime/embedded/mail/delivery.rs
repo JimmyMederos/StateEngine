@@ -271,55 +271,64 @@ impl Generation {
             scope(native, self.negotiated.generation)?,
             deadline,
             move |read| {
-                let page = read
-                    .mail_notices(
-                        agent.clone(),
-                        crate::read_budget(None, 100, 262_144, Duration::from_secs(1)),
-                    )
-                    .map_err(|e| store_error(&e))?;
-                if !page.window().complete() {
-                    return Err(scope::unreadable(
-                        "native mail settlement",
-                        "bounded debt inventory is incomplete",
-                    ));
-                }
                 let mut ready = Vec::new();
-                for record in page.items() {
-                    let se_store::EventBody::EffectRequested {
-                        effect,
-                        intent: se_store::EffectIntent::MailNotice(notice),
-                        ..
-                    } = &record.original.as_deref().unwrap_or(&record.current).body
-                    else {
-                        return Err(scope::unreadable(
-                            "native mail settlement",
-                            "indexed debt differs from its immutable intent",
-                        ));
-                    };
-                    if notice.session != target_session {
-                        continue;
-                    }
-                    let mut evidence = Vec::new();
-                    for message in &notice.ids {
-                        match read
-                            .mail_resolution(message.clone(), agent.clone())
-                            .map_err(|e| store_error(&e))?
-                        {
-                            Read::Present { value } => evidence.push(value.header.event),
-                            Read::Absent { .. } => break,
-                            Read::Unreadable { source, reason, .. } => {
-                                return Err(scope::unreadable(&source, &reason));
-                            }
-                            Read::Unknown { what } => {
-                                return Err(scope::unreadable("native mail resolution", &what));
+                let mut after = None;
+                for _ in 0..100 {
+                    let mut budget = crate::read_budget(None, 100, 262_144, Duration::from_secs(1));
+                    budget.page.after = after;
+                    let page = read
+                        .mail_notices(agent.clone(), budget)
+                        .map_err(|e| store_error(&e))?;
+                    for record in page.items() {
+                        let se_store::EventBody::EffectRequested {
+                            effect,
+                            intent: se_store::EffectIntent::MailNotice(notice),
+                            ..
+                        } = &record.original.as_deref().unwrap_or(&record.current).body
+                        else {
+                            return Err(scope::unreadable(
+                                "native mail settlement",
+                                "indexed debt differs from its immutable intent",
+                            ));
+                        };
+                        if notice.session != target_session {
+                            continue;
+                        }
+                        let mut evidence = Vec::new();
+                        for message in &notice.ids {
+                            match read
+                                .mail_resolution(message.clone(), agent.clone())
+                                .map_err(|e| store_error(&e))?
+                            {
+                                Read::Present { value } => evidence.push(value.header.event),
+                                Read::Absent { .. } => break,
+                                Read::Unreadable { source, reason, .. } => {
+                                    return Err(scope::unreadable(&source, &reason));
+                                }
+                                Read::Unknown { what } => {
+                                    return Err(scope::unreadable("native mail resolution", &what));
+                                }
                             }
                         }
+                        if evidence.len() == notice.ids.len() {
+                            ready.push((*effect, evidence));
+                        }
                     }
-                    if evidence.len() == notice.ids.len() {
-                        ready.push((*effect, evidence));
-                    }
+                    let Some(next) = page.next() else {
+                        if !page.window().complete() {
+                            return Err(scope::unreadable(
+                                "native mail settlement",
+                                "bounded debt inventory is incomplete",
+                            ));
+                        }
+                        return Ok(ready);
+                    };
+                    after = Some(next.clone());
                 }
-                Ok(ready)
+                Err(scope::unreadable(
+                    "native mail settlement",
+                    "more than 10000 pending notices; settle the debt before this delivery",
+                ))
             },
         )
         .await?;

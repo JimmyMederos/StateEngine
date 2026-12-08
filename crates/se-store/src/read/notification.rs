@@ -72,12 +72,16 @@ impl SqliteSnapshot {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .map_err(|e| self.read_sql(e))?;
-        // No session here is woken for the Owner, nor for the Chief of Staff,
-        // which wakes through its coordination home.
-        let human = matches!(recipient, Actor::Human(_) | Actor::Chief(_));
-        validate_notification_state(sent, human, quiet, &row)?;
+        // No session here is woken for the Owner, for the Chief of Staff (which
+        // wakes through its coordination home) or for a remote principal, whose
+        // reply leaves through the remote outbox instead of a local wake.
+        let unwakeable = matches!(
+            recipient,
+            Actor::Human(_) | Actor::Chief(_) | Actor::Remote(_)
+        );
+        validate_notification_state(sent, unwakeable, quiet, &row)?;
         let (_, state, sequence, code) = row;
-        if quiet && !human && sequence != Some(sent) {
+        if quiet && !unwakeable && sequence != Some(sent) {
             let seq = sequence.ok_or_else(|| {
                 fail(
                     StoreErrorCode::ProjectionInconsistent,
@@ -131,7 +135,7 @@ impl SqliteSnapshot {
 
 fn validate_notification_state(
     sent: i64,
-    human: bool,
+    unwakeable: bool,
     quiet: bool,
     (stored_quiet, state, sequence, code): &(bool, String, Option<i64>, Option<String>),
 ) -> StoreResult<()> {
@@ -160,9 +164,9 @@ fn validate_notification_state(
                 | "not-applicable"
         )
         || (state == "quiet" && !quiet)
-        || (quiet && !human && state != "quiet")
-        || (state == "not-applicable" && !human)
-        || (human && !matches!(state, "not-applicable" | "unmeasured"))
+        || (quiet && !unwakeable && state != "quiet")
+        || (state == "not-applicable" && !unwakeable)
+        || (unwakeable && !matches!(state, "not-applicable" | "unmeasured"))
         || (sequence.is_none() != (state == "unmeasured"))
         || (matches!(state, "pending" | "not-applicable") && *sequence != Some(sent))
         || !code_valid

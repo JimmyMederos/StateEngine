@@ -339,10 +339,14 @@ fn render_row<R: Snapshot>(
         unreadable: None,
     })
 }
-/// The Owner reads mail without a delivery, and the Chief of Staff is woken
-/// through its coordination home, so neither has a delivery in a project.
+/// The Owner reads mail without a delivery, the Chief of Staff is woken through
+/// its coordination home, and a remote principal is answered through the remote
+/// outbox, so none of them has a delivery in a project.
 pub(crate) fn delivery_state(recipient: &Actor, delivered: bool) -> &'static str {
-    if matches!(recipient, Actor::Human(_) | Actor::Chief(_)) {
+    if matches!(
+        recipient,
+        Actor::Human(_) | Actor::Chief(_) | Actor::Remote(_)
+    ) {
         "not-applicable"
     } else if delivered {
         "delivered"

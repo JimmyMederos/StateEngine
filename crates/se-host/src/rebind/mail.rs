@@ -150,53 +150,69 @@ impl LaunchCoordinator {
         let effect = self
             .store
             .read(admission, deadline, move |cx| {
-                let page = cx
-                    .read
-                    .mail_notices(
-                        agent,
-                        se_store::ReadBudget {
-                            page: se_types::PageRequest {
-                                after: None,
-                                limit: std::num::NonZeroU32::MIN.saturating_add(99),
-                                max_bytes: std::num::NonZeroU32::MIN.saturating_add(262143),
-                            },
-                            deadline: Duration::from_secs(1),
-                        },
-                    )
-                    .map_err(|error| store_error(&error))?;
-                if !page.window().complete() {
-                    return Err(scope::unreadable(
-                        "restart notices",
-                        "the pending notice inventory is incomplete",
-                    ));
-                }
                 let mut found = None;
-                for record in page.items() {
-                    if let EventBody::EffectRequested {
-                        effect,
-                        intent: se_store::EffectIntent::MailNotice(notice),
-                        ..
-                    } = &record.original.as_deref().unwrap_or(&record.current).body
-                    {
-                        let notice_id = se_types::NoticeId::new(format!(
-                            "notice-{}",
-                            se_types::hex_lower(notice.notice_id.as_bytes())
-                        ))?;
-                        if super::mail::input(&notice_id) == input
-                            && notice
-                                .ids
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                == messages
-                            && found.replace(*effect).is_some()
+                let mut after = None;
+                for _ in 0..100 {
+                    let page = cx
+                        .read
+                        .mail_notices(
+                            agent.clone(),
+                            se_store::ReadBudget {
+                                page: se_types::PageRequest {
+                                    after: after.clone(),
+                                    limit: std::num::NonZeroU32::MIN.saturating_add(99),
+                                    max_bytes: std::num::NonZeroU32::MIN.saturating_add(262143),
+                                },
+                                deadline: Duration::from_secs(1),
+                            },
+                        )
+                        .map_err(|error| store_error(&error))?;
+                    for record in page.items() {
+                        if let EventBody::EffectRequested {
+                            effect,
+                            intent: se_store::EffectIntent::MailNotice(notice),
+                            ..
+                        } = &record.original.as_deref().unwrap_or(&record.current).body
                         {
-                            return Err(error(
+                            let notice_id = se_types::NoticeId::new(format!(
+                                "notice-{}",
+                                se_types::hex_lower(notice.notice_id.as_bytes())
+                            ))?;
+                            if super::mail::input(&notice_id) == input
+                                && notice
+                                    .ids
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    == messages
+                                && found.replace(*effect).is_some()
+                            {
+                                return Err(error(
+                                    "restart notices",
+                                    "multiple original notices match",
+                                ));
+                            }
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                    match page.next() {
+                        Some(next) => after = Some(next.clone()),
+                        None if page.window().complete() => break,
+                        None => {
+                            return Err(scope::unreadable(
                                 "restart notices",
-                                "multiple original notices match",
+                                "the pending notice inventory is incomplete",
                             ));
                         }
                     }
+                }
+                if found.is_none() && after.is_some() {
+                    return Err(scope::unreadable(
+                        "restart notices",
+                        "the pending notice inventory exceeded its bounded scan",
+                    ));
                 }
                 found
                     .ok_or_else(|| {

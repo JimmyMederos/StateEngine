@@ -1735,6 +1735,7 @@ version = "0.1.4"
 dependencies = [
  "schemars",
  "se-config",
+ "se-proc",
  "se-store",
  "se-types",
  "serde",

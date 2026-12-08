@@ -238,13 +238,7 @@ fn rotate_apply(
 ) -> StoreResult<()> {
     let project = project_id(c, &h.scope, true)?;
     let scope = scope_key(c, &h.scope, true)?;
-    let recorded: i64 = c
-        .query_row(
-            "SELECT recorded_at_us FROM events WHERE seq=?",
-            [seq],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
+    let recorded = recorded_at(c, seq)?;
     rotate(
         c,
         (h, authority),

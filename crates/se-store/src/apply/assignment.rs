@@ -210,6 +210,7 @@ pub(super) fn apply(
             if !registered {
                 return Err(reference_missing("choose a registered project agent"));
             }
+            principal::refuse_retired(c, &p, &a)?;
             (assignment, a, AssignmentState::Open, true)
         }
         EventBody::AssignmentTransitioned {

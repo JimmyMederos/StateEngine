@@ -36,13 +36,7 @@ pub fn settle_resolved<S: MailSnapshot>(
         evidence,
     } = request;
     authorize(cx, &target)?;
-    let record = scope::require_present(
-        cx.read
-            .effect(effect)
-            .map_err(|error| store_error(&error))?,
-        "original mail debt",
-        scope::COMMITTED_READ_RECOVERY,
-    )?;
+    let record = effect_record(cx, effect, "original mail debt")?;
     let (_, notice) = intent(&record)?;
     if notice.target_agent != target.agent {
         return Err(SeError::invalid(

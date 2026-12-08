@@ -45,7 +45,7 @@ fn changed_metadata_identity_is_refused_without_deleting_the_file() -> Check {
 fn scenario(case: &str) -> Check {
     let f = std::mem::ManuallyDrop::new(Fixture::new()?);
     seed(&f)?;
-    let sources = source_bindings(&f)?;
+    let sources = vec![adopted(&f, &f.a, 0)?.0, adopted(&f, &f.b, 1)?.0];
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(2)
@@ -110,31 +110,106 @@ fn scenario(case: &str) -> Check {
     Ok(())
 }
 
-fn source_bindings(
-    f: &Fixture,
-) -> std::result::Result<Vec<BoundSource>, Box<dyn std::error::Error>> {
-    let mut sources = Vec::new();
+/// Protects: a session whose final capture has settled leaves no protected
+/// transcript metadata behind, so sequential adoptions cannot overflow the
+/// inventory the next host start has to list.
+#[test]
+fn settled_sessions_leave_no_metadata_for_the_next_start() -> Check {
+    let f = std::mem::ManuallyDrop::new(Fixture::new()?);
+    seed(&f)?;
+    // An adoption is registered before the host takes its exclusive lease.
+    let mut adoptions = Vec::new();
+    for round in 0..5 {
+        adoptions.push(adopted(&f, &f.a, round)?);
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()?;
+    let result: Check = rt.block_on(async {
+        let mut host = HostedRuntime::prepare(
+            initialize_host_process()?,
+            start(&f)?,
+            rt.handle().clone(),
+            &bound()?,
+        )
+        .await?;
+        let capture = host.capture_handle();
+        // More sequential adoptions than this host admits bound at once.
+        for ((binding, source, pin), path) in adoptions {
+            let identity = binding.identity.clone();
+            capture.bind(binding, source, pin, &bound()?).await?;
+            assert!(
+                path.try_exists()?,
+                "a bound adoption left no transcript metadata to settle"
+            );
+            capture.retire(identity, true, &bound()?).await?;
+            assert!(
+                !path.try_exists()?,
+                "a settled adoption still owns its transcript metadata"
+            );
+        }
+        let report = host.restore_transcripts(&bound()?).await?;
+        assert!(
+            report.unavailable.is_empty(),
+            "settled adoptions made the transcript inventory unavailable"
+        );
+        drop(capture);
+        host.drain_storage(&bound()?).await?;
+        drop(host);
+        drop(Lease::acquire(
+            &f.options.state_directory,
+            LeaseMode::Host,
+            Some(f.store.clone()),
+        )?);
+        Ok(())
+    });
+    result?;
+    drop(std::mem::ManuallyDrop::into_inner(f));
+    Ok(())
+}
+
+type Adopted = std::result::Result<(BoundSource, std::path::PathBuf), Box<dyn std::error::Error>>;
+
+/// One adopted session: its own provider transcript, a fresh protected identity
+/// and the session registration an owner adoption commits before binding.
+fn adopted(f: &Fixture, agent: &se_types::AgentId, round: u64) -> Adopted {
+    let directory = f.home.join(format!("adopted-{round}"));
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("transcript.jsonl");
+    std::fs::write(&path, b"")?;
+    let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("native source absent")?;
+    let id = session::session()?;
+    let source = session::record()?;
     let (mut direct, lease) = direct(f)?;
-    for agent in [&f.a, &f.b] {
-        let id = session::session()?;
-        let conversation = ProviderSessionId::new(format!("provider-{}", agent.as_str()))?;
-        let path = f.home.join(format!("{id}.jsonl"));
-        std::fs::write(&path, b"")?;
-        let pin = se_proc::NativeSourcePin::open(&path)?.ok_or("native source absent")?;
-        let source = session::record()?;
-        direct.append(
-            f.batch(
-                f.owner_project(),
-                Some(fixture::request(id.as_str())?),
-                vec![
-                    session::prepared(f, &id, agent),
-                    session::activated(&id)?,
-                    session::source(source, &id, &pin.identity(), Expected::Absent),
-                ],
-            )?,
-            &*lease,
-        )?;
-        sources.push((
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(fixture::request(id.as_str())?),
+            vec![
+                session::prepared(f, &id, agent),
+                session::activated(&id)?,
+                session::source(source, &id, &pin.identity(), Expected::Absent),
+                EventBody::SessionEnded {
+                    session: id.clone(),
+                    expected: revision(2)?,
+                    reason: InputText::Inline("settled".into()),
+                    final_turn: None,
+                    final_cursor: None,
+                },
+            ],
+        )?,
+        &*lease,
+    )?;
+    direct.close()?;
+    drop(lease);
+    let metadata = f
+        .options
+        .state_directory
+        .join("transcripts")
+        .join(format!("{}.json", id));
+    Ok((
+        (
             TranscriptPin {
                 forked_from: None,
                 identity: SessionIdentity {
@@ -142,17 +217,15 @@ fn source_bindings(
                     agent: agent.clone(),
                     session: id,
                 },
-                conversation,
-                path: NativePath::from_local(path)?,
+                conversation: ProviderSessionId::new(format!("provider-{}", agent.as_str()))?,
+                path: NativePath::from_local(path.clone())?,
                 file_identity: Sha256::from_bytes(pin.identity()),
             },
             source,
             pin,
-        ));
-    }
-    direct.close()?;
-    drop(lease);
-    Ok(sources)
+        ),
+        metadata,
+    ))
 }
 
 async fn expired_case(

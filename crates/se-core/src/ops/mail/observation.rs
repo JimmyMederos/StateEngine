@@ -50,13 +50,7 @@ fn reservation<S: MailSnapshot>(
     effect: RecordId,
 ) -> Result<Reservation> {
     authorize(cx, target)?;
-    let record = scope::require_present(
-        cx.read
-            .effect(effect)
-            .map_err(|error| store_error(&error))?,
-        "original mail reservation",
-        scope::COMMITTED_READ_RECOVERY,
-    )?;
+    let record = effect_record(cx, effect, "original mail reservation")?;
     readback(cx, target, record)
 }
 fn replay<S: MailSnapshot>(
@@ -94,13 +88,7 @@ pub fn observe_offer<S: MailSnapshot>(
         .evidence
         .validate()
         .map_err(|error| store_error(&error))?;
-    let record = scope::require_present(
-        cx.read
-            .effect(input.effect)
-            .map_err(|error| store_error(&error))?,
-        "mail intent",
-        scope::COMMITTED_READ_RECOVERY,
-    )?;
+    let record = effect_record(cx, input.effect, "mail intent")?;
     let (_, notice) = intent(&record)?;
     if input.evidence.notice_id != notice.notice_id
         || input.evidence.target_agent != input.target.agent

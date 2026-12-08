@@ -190,52 +190,64 @@ impl LaunchCoordinator {
         let resolved = self
             .store
             .read(admission(target), deadline, move |cx| {
-                let notices = cx
-                    .read
-                    .mail_notices(recipient.clone(), budget())
-                    .map_err(|e| store_error(&e))?;
-                if !notices.window().complete() {
-                    return Err(scope::unreadable(
-                        "mail settlement inventory",
-                        "bounded notice inventory is incomplete; preserve unresolved debt",
-                    ));
-                }
                 let mut resolved = Vec::new();
-                for record in notices.items() {
-                    let original = record.original.as_deref().unwrap_or(&record.current);
-                    let EventBody::EffectRequested {
-                        effect,
-                        intent: se_store::EffectIntent::MailNotice(notice),
-                        ..
-                    } = &original.body
-                    else {
-                        return Err(scope::unreadable(
-                            "mail settlement",
-                            "notice inventory differs from its immutable Bell intent",
-                        ));
-                    };
-                    let mut evidence = Vec::new();
-                    for message in &notice.ids {
-                        match cx
-                            .read
-                            .mail_resolution(message.clone(), recipient.clone())
-                            .map_err(|e| store_error(&e))?
-                        {
-                            Read::Present { value } => evidence.push(value.header.event),
-                            Read::Absent { .. } => break,
-                            Read::Unknown { what } => {
-                                return Err(scope::unreadable("mail disposition", &what));
-                            }
-                            Read::Unreadable { source, reason, .. } => {
-                                return Err(scope::unreadable(&source, &reason));
+                let mut after = None;
+                for _ in 0..100 {
+                    let mut page = budget();
+                    page.page.after = after;
+                    let notices = cx
+                        .read
+                        .mail_notices(recipient.clone(), page)
+                        .map_err(|e| store_error(&e))?;
+                    for record in notices.items() {
+                        let original = record.original.as_deref().unwrap_or(&record.current);
+                        let EventBody::EffectRequested {
+                            effect,
+                            intent: se_store::EffectIntent::MailNotice(notice),
+                            ..
+                        } = &original.body
+                        else {
+                            return Err(scope::unreadable(
+                                "mail settlement",
+                                "notice inventory differs from its immutable Bell intent",
+                            ));
+                        };
+                        let mut evidence = Vec::new();
+                        for message in &notice.ids {
+                            match cx
+                                .read
+                                .mail_resolution(message.clone(), recipient.clone())
+                                .map_err(|e| store_error(&e))?
+                            {
+                                Read::Present { value } => evidence.push(value.header.event),
+                                Read::Absent { .. } => break,
+                                Read::Unknown { what } => {
+                                    return Err(scope::unreadable("mail disposition", &what));
+                                }
+                                Read::Unreadable { source, reason, .. } => {
+                                    return Err(scope::unreadable(&source, &reason));
+                                }
                             }
                         }
+                        if evidence.len() == notice.ids.len() {
+                            resolved.push((*effect, evidence));
+                        }
                     }
-                    if evidence.len() == notice.ids.len() {
-                        resolved.push((*effect, evidence));
-                    }
+                    let Some(next) = notices.next() else {
+                        if !notices.window().complete() {
+                            return Err(scope::unreadable(
+                                "mail settlement inventory",
+                                "bounded notice inventory is incomplete; preserve unresolved debt",
+                            ));
+                        }
+                        return Ok(resolved);
+                    };
+                    after = Some(next.clone());
                 }
-                Ok(resolved)
+                Err(scope::unreadable(
+                    "mail settlement inventory",
+                    "more than 10000 pending notices; settle the backlog before removing the project",
+                ))
             })
             .await?;
         let mut step = Ok(());
@@ -300,5 +312,94 @@ impl LaunchCoordinator {
             work.mail.flight = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "listener", target_os = "linux"))]
+mod settlement_tests {
+    //! The real coordinator's settlement over a real store, with no provider.
+    use super::*;
+    use crate::runtime::test_support as support;
+    use se_core::ops::remove_commit;
+    use support::*;
+
+    /// Protects: a resolved notice backlog past one bounded page settles in
+    /// full through the real settlement path with no new unread mail, so no
+    /// notice debt survives for project removal to inherit.
+    #[test]
+    fn a_resolved_backlog_past_one_page_settles_without_new_mail() -> Check {
+        const BACKLOG: usize = 120;
+        let f = Fixture::new()?;
+        seed(&f)?;
+        let session = support::session::session()?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build()?;
+        let result: Check = rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let execution = host.execution_context();
+            let target = mail_target(&f, &session)?;
+            resolved_notice_backlog(&f, &target, BACKLOG, &execution.writer, &execution.reader)
+                .await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let metadata = owned::LifecycleMetadata {
+                project: se_types::Named {
+                    id: f.project.clone(),
+                    name: "Fixture project".into(),
+                },
+                agent: se_types::Named {
+                    id: f.a.clone(),
+                    name: "Fixture agent".into(),
+                },
+                owner: f.owner.clone(),
+                session: session.clone(),
+                lifecycle: se_types::LifecycleId::from_parts(1_700_000_000_000, [3; 10])?,
+                request: "settlement-fixture".parse()?,
+                conversation: se_types::Read::Absent {
+                    checked: "fixture".into(),
+                },
+                model: None,
+                provider: se_store::Provider::Claude,
+                capture: true,
+                attended: false,
+                ephemeral_one_shot: false,
+            };
+            let mut work = owned::Work::recovered(metadata, admission(&target));
+            // The unpaginated reader stopped at the first page and refused the
+            // rest, so this is the debt removal would have had to inherit.
+            let before = pending_debt(&coordinator, &target, &bound()?).await?;
+            assert!(
+                before.len() >= BACKLOG,
+                "the seeded backlog was not removal debt: {}",
+                before.len()
+            );
+            coordinator
+                .settle_mail(&mut work, &target, &bound()?)
+                .await?;
+            let after = pending_debt(&coordinator, &target, &bound()?).await?;
+            assert!(
+                after.is_empty(),
+                "settled notices are still debt: {}",
+                after.len()
+            );
+            drop(coordinator);
+            drop(execution);
+            release_host(&f, host).await
+        });
+        result?;
+        Ok(())
+    }
+
+    async fn pending_debt(
+        coordinator: &LaunchCoordinator,
+        target: &core::MailTarget,
+        deadline: &Deadline,
+    ) -> Result<Vec<se_store::ProjectionRecord>> {
+        coordinator
+            .store
+            .read(admission(target), deadline, remove_commit::pending_effects)
+            .await
     }
 }

@@ -371,7 +371,11 @@ impl HostedRouter {
                 project: input.project.clone(),
                 agent: agent.clone(),
             }])?;
-        handle.retire(identity, false, deadline).await?;
+        // The catch-up above and the committed session end are the final
+        // capture for this adopted session, so its pin metadata is retired
+        // with it; keeping it would leak one file per adopted session and
+        // overflow the protected inventory on the next host start.
+        handle.retire(identity, true, deadline).await?;
         let state_dir = self.execution.state_directory.clone();
         let (generation, binding, input) =
             (self.execution.generation, provider.binding(), input.clone());

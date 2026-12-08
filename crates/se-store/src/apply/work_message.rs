@@ -30,10 +30,7 @@ pub(super) fn send(
     notification::require_schema(c, quiet)?;
     work.validate().map_err(invalid)?;
     if refs.len() > 20
-        || !matches!(
-            kind.as_str(),
-            "note" | "task" | "question" | "answer" | "blocker" | "done" | "handoff" | "finding"
-        )
+        || !super::MESSAGE_KINDS.contains(&kind.as_str())
         || (kind == "finding") != (work.action == se_types::WorkAction::Finding)
     {
         return Err(invalid("work message refs, kind or finding action"));
@@ -72,7 +69,16 @@ pub(super) fn send(
                 "work addressee is not registered in this project",
             ));
         }
-        principal::refuse_retired(c, &project, &recipient)?;
+        // Retirement may never make held work unclosable, so only the floor
+        // messages that settle a held assignment stay deliverable to its holder.
+        let closing = matches!(
+            (work.action, kind.as_str()),
+            (se_types::WorkAction::Notify, "done") | (se_types::WorkAction::Return, "handoff")
+        );
+        let held: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM assignments WHERE project_id=? AND assignee_id=? AND state IN ('open','working','blocked'))",crate::sql_value::sql_params![project,recipient],|row| row.get(0)).map_err(sql)?;
+        if !(held && closing) {
+            principal::refuse_retired(c, &project, &recipient)?;
+        }
         c.execute("INSERT INTO message_deliveries(project_id,message_id,sent_seq,sender_id,recipient_id,message_kind,is_floor,revision) VALUES(?,?,?,?,?,?,1,?)",crate::sql_value::sql_params![project,message,seq,sender,recipient,kind,revision]).map_err(sql)?;
         notification::sent(c, seq, &recipient, quiet)?;
         count(c, &project, &recipient, 1, seq)?;

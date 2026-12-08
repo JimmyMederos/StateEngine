@@ -195,7 +195,15 @@ impl LaunchCoordinator {
                         identity.session
                     ));
                 } else {
-                    self.capture.retire(identity, false, deadline).await?;
+                    // Retirement is committed and its catch-up settled, and
+                    // this session leaves the binding registry, so its pin
+                    // metadata is unreachable and must not accumulate.
+                    let session = identity.session.clone();
+                    if let Err(error) = self.capture.retire(identity, true, deadline).await {
+                        pending.push(format!(
+                            "Observed session {session} capture retirement is unconfirmed: {error}"
+                        ));
+                    }
                 }
             }
         }
@@ -238,6 +246,53 @@ impl LaunchCoordinator {
                 deadline,
             )
             .await?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "listener", target_os = "linux"))]
+mod shutdown_tests {
+    //! A real observed shutdown over a real binding registry and store.
+    use super::*;
+    use crate::runtime::test_support as support;
+    use support::*;
+
+    /// Protects: a real observed shutdown retires the session's protected
+    /// transcript metadata together with its engine binding, so sequential
+    /// adoptions cannot leave one metadata file behind per session.
+    #[test]
+    fn an_observed_shutdown_deletes_the_protected_transcript_metadata() -> Check {
+        let f = Fixture::new()?;
+        seed(&f)?;
+        let (binding, source, pin, metadata) = observed_adoption(&f, &f.a, 0)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build()?;
+        let result: Check = rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let capture = host.capture_handle();
+            capture.bind(binding, source, pin, &bound()?).await?;
+            assert!(
+                metadata.try_exists()?,
+                "the adoption left no metadata for the shutdown to retire"
+            );
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let pending = coordinator.shutdown_observed(&bound()?).await?;
+            assert!(
+                pending.is_empty(),
+                "the observed shutdown left unconfirmed work: {pending:?}"
+            );
+            assert!(
+                !metadata.try_exists()?,
+                "the observed shutdown left protected transcript metadata behind"
+            );
+            drop(coordinator);
+            drop(capture);
+            release_host(&f, host).await
+        });
+        result?;
         Ok(())
     }
 }

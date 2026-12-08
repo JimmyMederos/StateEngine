@@ -63,10 +63,8 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
             )?;
             let mut seen = excluded;
             seen.extend(reservation.ids.iter().cloned());
-            reservation.more_pending =
-                !select_unread(cx, &target, &seen, reoffer.any(), maximum_ids)?
-                    .0
-                    .is_empty();
+            let (waiting, _, _) = select_unread(cx, &target, &seen, reoffer.any(), maximum_ids)?;
+            reservation.more_pending = !waiting.is_empty();
             return Ok(OpStep::Complete(Read::Present { value: reservation }));
         }
         Read::Absent { .. } => {}
@@ -78,7 +76,7 @@ pub(super) fn reserve_coalesced_bounded<S: MailSnapshot>(
     if !reoffer.any() && excluded.is_empty() {
         let pending = cx
             .read
-            .mail_pending(request.target.agent.clone(), budget(1, 262144)?)
+            .mail_pending(request.target.agent.clone(), budget(1, 262144, None)?)
             .map_err(|e| store_error(&e))?;
         if pending.items().is_empty() {
             if !pending.window().complete() {
@@ -151,8 +149,7 @@ fn select_unread<S: MailSnapshot>(
                 "unread inventory exceeded its one-second scan bound",
             ));
         }
-        let mut page_budget = budget(100, 262144)?;
-        page_budget.page.after = after;
+        let page_budget = budget(100, 262144, after.clone())?;
         let page = cx
             .read
             .mail_unread(target.agent.clone(), page_budget)
@@ -202,6 +199,42 @@ fn select_unread<S: MailSnapshot>(
     Ok((selected, through, eligible))
 }
 
+/// How many notices one reservation may settle: the store admits 1..64 events
+/// per atomic batch, and the new notice itself takes one of them.
+const SETTLE_PER_BATCH: usize = 63;
+/// Every unsettled notice for `agent`, oldest first, across bounded pages. An
+/// inventory too large to complete would deadlock delivery and removal.
+pub(super) fn unsettled_notices<S: MailSnapshot>(
+    cx: &mut Cx<'_, S>,
+    agent: &AgentId,
+) -> Result<Vec<ProjectionRecord>> {
+    let mut seen = Vec::new();
+    let mut after = None;
+    for _ in 0..10 {
+        let page = budget(100, 262144, after.clone())?;
+        let notice = cx.read.mail_notices(agent.clone(), page);
+        let page = notice.map_err(|e| store_error(&e))?;
+        seen.extend(page.items().iter().cloned());
+        after = page.next().cloned();
+        if after.is_none() && !page.window().complete() {
+            return Err(scope::unreadable(
+                "mail notices",
+                "pending notice inventory is incomplete",
+            ));
+        }
+        if after.is_none() {
+            break;
+        }
+    }
+    if after.is_some() {
+        return Err(scope::unreadable(
+            "mail notices",
+            "pending notice inventory exceeded its bounded scan",
+        ));
+    }
+    Ok(seen)
+}
+
 fn build_notice<S: MailSnapshot>(
     cx: &mut Cx<'_, S>,
     request: &ReserveNotice,
@@ -214,18 +247,8 @@ fn build_notice<S: MailSnapshot>(
     EventBody<se_store::InputText>,
     bool,
 )> {
-    let notices = cx
-        .read
-        .mail_notices(request.target.agent.clone(), budget(100, 262144)?)
-        .map_err(|e| store_error(&e))?;
-    if !notices.window().complete() {
-        return Err(scope::unreadable(
-            "mail reservation debt",
-            "unresolved notice inventory is incomplete",
-        ));
-    }
+    let notices = unsettled_notices(cx, &request.target.agent)?;
     let mut more_pending = eligible > selected.len();
-    let ids: Vec<MessageId> = selected.iter().map(|m| m.message.clone()).collect();
     let info = cx.read.info();
     let mut notice = MailNotice {
         version: 1,
@@ -235,7 +258,7 @@ fn build_notice<S: MailSnapshot>(
         epoch: request.target.epoch.clone(),
         generation: request.target.generation,
         fingerprint: request.target.fingerprint,
-        ids: ids.clone(),
+        ids: selected.iter().map(|m| m.message.clone()).collect(),
         through: MailThrough {
             store: info.id.clone(),
             incarnation: info.incarnation,
@@ -270,7 +293,11 @@ fn build_notice<S: MailSnapshot>(
         request_key: request.key.clone(),
     };
     let mut bodies = Vec::new();
-    for record in notices.items() {
+    for record in &notices {
+        if bodies.len() == SETTLE_PER_BATCH {
+            more_pending = true;
+            break;
+        }
         let (effect, old) = intent(record)?;
         let mut unresolved = Vec::new();
         for id in &old.ids {

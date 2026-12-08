@@ -65,10 +65,10 @@ pub struct MailThen {
     more_pending: bool,
 }
 
-fn budget(limit: u32, bytes: u32) -> Result<ReadBudget> {
+fn budget(limit: u32, bytes: u32, after: Option<Cursor>) -> Result<ReadBudget> {
     Ok(ReadBudget {
         page: PageRequest {
-            after: None,
+            after,
             limit: NonZeroU32::new(limit)
                 .ok_or_else(|| SeError::invalid("mail limit", "positive"))?,
             max_bytes: NonZeroU32::new(bytes)
@@ -112,6 +112,20 @@ fn intent(record: &ProjectionRecord) -> Result<(RecordId, &MailNotice)> {
             "indexed debt is not its original Bell notice intent",
         )),
     }
+}
+/// The committed original of one mail effect, under the same recovery rule.
+fn effect_record<S: MailSnapshot>(
+    cx: &mut Cx<'_, S>,
+    effect: RecordId,
+    subject: &str,
+) -> Result<ProjectionRecord> {
+    scope::require_present(
+        cx.read
+            .effect(effect)
+            .map_err(|error| store_error(&error))?,
+        subject,
+        scope::COMMITTED_READ_RECOVERY,
+    )
 }
 fn readback<S: MailSnapshot>(
     cx: &mut Cx<'_, S>,
@@ -196,11 +210,8 @@ pub fn reserve_notice_bounded<S: MailSnapshot>(
         }
         Read::Unreadable { source, reason, .. } => return Err(scope::unreadable(&source, &reason)),
     }
-    let notices = cx
-        .read
-        .mail_notices(request.target.agent.clone(), budget(100, 262144)?)
-        .map_err(|error| store_error(&error))?;
-    for record in notices.items() {
+    let notices = coalesce::unsettled_notices(cx, &request.target.agent)?;
+    for record in &notices {
         let (_, notice) = intent(record)?;
         let mut pending = false;
         for id in &notice.ids {
@@ -220,12 +231,6 @@ pub fn reserve_notice_bounded<S: MailSnapshot>(
             return readback(cx, &request.target, record.clone())
                 .map(|value| OpStep::Complete(Read::Present { value }));
         }
-    }
-    if !notices.window().complete() {
-        return Err(scope::unreadable(
-            "mail reservation debt",
-            "unresolved notice inventory is incomplete; preserve original notice identities and continue its cursor",
-        ));
     }
     coalesce::reserve_coalesced_bounded(
         kernel,
@@ -291,13 +296,7 @@ pub fn committed<S: MailSnapshot>(
             "the original target bound to this request key",
         ));
     }
-    let record = scope::require_present(
-        cx.read
-            .effect(*effect)
-            .map_err(|error| store_error(&error))?,
-        "committed mail reservation",
-        scope::COMMITTED_READ_RECOVERY,
-    )?;
+    let record = effect_record(cx, *effect, "committed mail reservation")?;
     // A stable request receipt remains history after settlement. Replaying it
     // must not promote its old, resolved descriptor into live delivery work.
     if matches!(record.current.body, EventBody::EffectSettled { .. }) {
