@@ -73,7 +73,10 @@ pub(crate) fn revision_for(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
         | ImportUnreadable { .. }
         | LegacyRetained { .. }
         | AliasImported { .. } => crate::import::revision(c, e),
-        ChannelRecorded { change } => super::channel::revision(c, change),
+        ChannelRecorded { .. } => Err(fail(
+            StoreErrorCode::VersionUnsupported,
+            "messaging-channel writes are retired; existing events remain readable through history",
+        )),
         // An erasure is one record: requested creates it, completion is its one change.
         ErasureRequested { .. } | TurnErased { .. } | MessageErased { .. } => Ok(1),
         ErasureCompleted { .. } => Ok(2),

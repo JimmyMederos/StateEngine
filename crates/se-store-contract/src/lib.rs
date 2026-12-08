@@ -1,7 +1,6 @@
 //! Shared store value contracts; database custody and execution remain in the store.
 pub mod assignment;
 mod attended_setup;
-pub mod channel;
 pub mod chief;
 #[doc(hidden)]
 pub mod error;

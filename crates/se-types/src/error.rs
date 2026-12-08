@@ -1,6 +1,6 @@
 use crate::{
     AgentId, Cursor, DecisionId, EventId, Generation, LaunchId, LifecycleId, MessageId,
-    MessagingChannelError, ObservationId, ProjectId, SessionId, UnixMicros,
+    ObservationId, ProjectId, SessionId, UnixMicros,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -106,7 +106,6 @@ macro_rules! display_values {
 }
 display_values!(
     str,
-    MessagingChannelError,
     String,
     Cursor,
     u16,

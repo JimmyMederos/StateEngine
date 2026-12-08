@@ -91,8 +91,3 @@ impl<T: ReadValue> ReadValue for Option<T> {
 pub fn value<T: ReadValue>(row: &Row<'_>, index: usize) -> rusqlite::Result<T> {
     T::read(row, index)
 }
-impl<const MAX: usize> Param for se_store_contract::channel::Opaque<MAX> {
-    fn sql_value(&self) -> StoreResult<Value> {
-        Ok(Value::Text(self.as_str().to_owned()))
-    }
-}

@@ -1,8 +1,6 @@
 //! Transaction-only projections. No native, network or provider calls.
 mod assignment;
 pub(crate) mod capture;
-pub(crate) mod channel;
-pub(crate) use channel::capacity as channel_capacity;
 pub(crate) mod credential;
 pub(crate) mod cursor;
 pub(crate) mod effect;
@@ -42,7 +40,6 @@ fn revision_conflict(msg: impl Into<String>) -> Box<StoreError> {
 pub(crate) struct ApplyAuthority<'a> {
     pub lease: &'a LeaseIdentity,
     pub remote_launch: Option<&'a crate::remote::LaunchAuthority>,
-    pub channel_delay_us: i64,
 }
 pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> {
     let scope = scope_key(c, &e.header.scope, false)?;
@@ -197,15 +194,12 @@ pub(crate) fn apply(
         revision,
     };
     match body {
-        ChannelRecorded { change } => channel::apply(
-            c,
-            header,
-            change,
-            seq,
-            revision,
-            facts,
-            authority.channel_delay_us,
-        )?,
+        ChannelRecorded { .. } => {
+            return Err(fail(
+                StoreErrorCode::VersionUnsupported,
+                "messaging-channel writes are retired; existing events remain readable through history",
+            ));
+        }
         b @ (ProcessRegistered { .. } | ProcessTransition { .. }) => {
             process::apply(c, header, b, seq, revision, authority)?
         }

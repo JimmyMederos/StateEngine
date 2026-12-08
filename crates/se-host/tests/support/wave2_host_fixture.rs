@@ -84,9 +84,6 @@ pub fn credential(
         expected: Expected::Absent,
     })
 }
-pub fn start(f: &Fixture) -> Result<HostStart, Box<dyn std::error::Error>> {
-    start_channel_delay(f, se_store::CHANNEL_DELAY_US)
-}
 /// The epoch a judge's mail target must name: the same owner instance and
 /// generation the fixture host starts under.
 pub fn host_epoch() -> Result<HostEpoch, Box<dyn std::error::Error>> {
@@ -110,15 +107,9 @@ pub fn host_epoch() -> Result<HostEpoch, Box<dyn std::error::Error>> {
         generation: HostGeneration::new(1)?,
     })
 }
-/// The wave2 host start on a shortened channel delayed-status threshold,
-/// for the in-process judges that would otherwise wait out real time.
-pub fn start_channel_delay(
-    f: &Fixture,
-    channel_delay_us: i64,
-) -> Result<HostStart, Box<dyn std::error::Error>> {
+pub fn start(f: &Fixture) -> Result<HostStart, Box<dyn std::error::Error>> {
     Ok(HostStart {
         state_directory: f.options.state_directory.clone(),
-        channel_delay_us,
         epoch: host_epoch()?,
         kind: se_host::HostKind::Standalone,
         writer: WriterOptions {

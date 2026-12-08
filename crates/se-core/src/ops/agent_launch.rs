@@ -120,17 +120,10 @@ impl LaunchPlan {
             ));
         }
         self.remote = original.remote.clone();
-        self.channel_resume = original.channel_resume.clone();
         if new_conversation {
             self.start_new_conversation("Forced relaunch preserved the previous history and starts a new conversation because the previous service was forcibly retired or final capture remained unavailable.".into());
         } else if let Some(Read::Absent { checked }) = fallback {
             self.start_new_conversation(checked);
-        }
-        if self.channel_resume.is_some() && self.conversation != original.conversation {
-            return Err(se_types::SeError::invalid(
-                "takeover channel resume",
-                "the confirmed channel resume conversation changed during takeover; reconfirm before retrying",
-            ));
         }
         Ok(())
     }
@@ -216,7 +209,6 @@ pub struct LaunchPlan {
     /// A remote delegated worker's anchor, whose consent admits this start.
     pub delegated_from: Option<se_types::remote::RemoteTarget>,
     pub input: AgentLaunch,
-    pub channel_resume: Option<(se_store::channel::ChannelId, se_store::channel::ActionId)>,
     pub project: Named<ProjectId>,
     pub owner: se_types::HumanId,
     pub agent: Named<AgentId>,

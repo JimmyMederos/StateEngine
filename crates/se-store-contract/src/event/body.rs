@@ -82,8 +82,11 @@ pub enum EventKind {
 
 #[derive(Clone)]
 pub enum EventBody<T> {
+    /// A retired messaging-channel fact. The stored payload is retained exactly
+    /// as an older build committed it so history stays readable; nothing in this
+    /// build interprets or records one, so it is kept as inert JSON.
     ChannelRecorded {
-        change: crate::channel::Change,
+        change: serde_json::Value,
     },
     RemoteSecurity {
         transition: crate::remote::SecurityTransition,

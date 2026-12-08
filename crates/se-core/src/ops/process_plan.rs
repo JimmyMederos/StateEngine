@@ -209,7 +209,6 @@ pub fn launch<R: Snapshot>(
         delegated: matches!(cx.admission.actor, Actor::Agent(_))
             .then(|| super::agent::delegated_write(configuration, Some(profile_revision))),
         delegated_from: None,
-        channel_resume: None,
         input,
         owner,
         project: Named {

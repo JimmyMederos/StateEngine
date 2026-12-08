@@ -168,18 +168,12 @@ impl SqliteFactory {
         })?;
         Ok((db, info))
     }
-    /// Trusted in-process test hook opening the host writer on a shortened
-    /// channel delayed-status threshold. Production keeps the sixty-second
-    /// constant and no user configuration surface grows.
+    /// Open this home's host writer. No user configuration surface grows.
     #[doc(hidden)]
-    pub fn open_host_with_channel_delay(
+    pub fn open_host_writer(
         o: &StoreOptions,
         lease: &dyn RuntimeLease,
-        channel_delay_us: i64,
     ) -> StoreResult<Read<SqliteHost>> {
-        if channel_delay_us <= 0 {
-            return Err(invalid("channel delay threshold must be positive"));
-        }
         match Self::existing_protected(o, lease)? {
             Read::Present { value: reader } => {
                 let (db, info) = Self::open_verified_writer(&reader, o.busy_timeout)?;
@@ -211,7 +205,6 @@ impl SqliteFactory {
                             maintenance: None,
                             backup: None,
                             checkpoints: Default::default(),
-                            channel_delay_us,
                             temp_store_memory: true,
                         },
                     )?,
@@ -258,7 +251,6 @@ impl StoreFactory for SqliteFactory {
                             maintenance: None,
                             backup: None,
                             checkpoints: Default::default(),
-                            channel_delay_us: crate::CHANNEL_DELAY_US,
                             temp_store_memory: true,
                         },
                     },
@@ -278,7 +270,7 @@ impl StoreFactory for SqliteFactory {
         }
     }
     fn open_host(o: &StoreOptions, lease: &dyn RuntimeLease) -> StoreResult<Read<Self::Host>> {
-        Self::open_host_with_channel_delay(o, lease, crate::CHANNEL_DELAY_US)
+        Self::open_host_writer(o, lease)
     }
     fn create_direct(
         o: &StoreOptions,

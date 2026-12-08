@@ -28,9 +28,6 @@ pub(crate) struct Engine {
     pub maintenance: Option<Box<StoreError>>,
     pub backup: Option<BackupContext>,
     pub(crate) checkpoints: checkpoint::Schedule,
-    /// The channel delayed-status threshold applied by this writer's commits;
-    /// the production constant except in trusted in-process test homes.
-    pub(crate) channel_delay_us: i64,
     pub(crate) temp_store_memory: bool,
 }
 #[derive(Default, Clone, Debug)]
@@ -541,7 +538,6 @@ impl Engine {
             &apply::ApplyAuthority {
                 lease: &self.identity,
                 remote_launch,
-                channel_delay_us: self.channel_delay_us,
             },
         )?;
         Ok(seq)

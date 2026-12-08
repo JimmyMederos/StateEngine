@@ -253,8 +253,6 @@ fn channel_schema_upgrade_preserves_schema_five_mail_and_original_backup() -> Ch
     assert_eq!(reader.info()?.schema_version, 5);
     let mut old = reader.snapshot(f.scoped(Visibility::Owner))?;
     assert!(old.channel_reply_route(&message)?.is_none());
-    assert!(old.channel_active()?.is_empty());
-    assert!(old.channel_connections(0)?.items.is_empty());
     old.close()?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -40,11 +40,6 @@ mod staging;
 mod transaction;
 mod transcript;
 mod writer;
-use se_store_sql::{connection, error, identity, sql_value};
-/// The channel delayed-phone-status threshold in microseconds after the
-/// Saved commit at which the status becomes due. Production keeps this
-/// constant; only the in-process test hook opens a writer on a shorter one.
-pub const CHANNEL_DELAY_US: i64 = 60_000_000;
 pub use api::*;
 pub use backup_allowance::{backup_allowance, migration_allowance};
 pub use chief::ChiefSnapshot;
@@ -57,5 +52,6 @@ pub use read_phase_pool::{ReadConnectionIdentity, ReadPhasePool};
 pub use se_store_contract::assignment;
 pub use se_store_contract::published_turn;
 pub use se_store_contract::values::*;
+use se_store_sql::{connection, error, identity, sql_value};
 pub use transcript::*;
 pub use writer::{SqliteClient, SqliteWriter};
