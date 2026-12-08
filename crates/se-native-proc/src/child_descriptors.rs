@@ -36,6 +36,7 @@ pub(crate) fn duplicate_from(file: &File, floor: RawFd, api: &str) -> ProcResult
 /// Own the result of a descriptor-allocating call (`open`, `posix_openpt`)
 /// at a number clear of the standard streams. A low original is closed once
 /// its copy exists.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn owned_above_standard_streams(rc: RawFd, api: &str) -> ProcResult<File> {
     if rc < 0 {
         return Err(native(
@@ -54,6 +55,7 @@ pub(crate) fn owned_above_standard_streams(rc: RawFd, api: &str) -> ProcResult<F
 
 /// Refuse a launch plan whose kept or copied descriptor sits on 0-2: the
 /// child's copy onto its standard streams would replace it before exec.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn require_above_standard_streams(
     fds: impl IntoIterator<Item = RawFd>,
 ) -> ProcResult<()> {

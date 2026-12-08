@@ -54,7 +54,7 @@ fn the_reader_rejects_every_buffer_outside_its_bounded_range() -> Check {
             .ok_or_else(|| format!("a {length}-byte watch buffer was accepted"))?;
         assert_eq!(
             error.kind(),
-            std::io::ErrorKind::InvalidInput,
+            std::io::ErrorKind::InvalidData,
             "a {length}-byte watch buffer was refused for the wrong reason: {error}"
         );
     }

@@ -338,9 +338,14 @@ mod tests {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let parent = std::env::temp_dir()
+        // PermissionRepairPin refuses a world-writable final mutation parent,
+        // so the test tree needs a private wrapper inside shared /tmp.
+        let root = std::env::temp_dir()
             .canonicalize()?
             .join(format!("se-permission-test-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let parent = root.join("home");
         fs::create_dir(&parent)?;
         let result = (|| -> std::result::Result<(), Box<dyn std::error::Error>> {
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o755))?;
@@ -349,7 +354,7 @@ mod tests {
             assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o755);
             Ok(())
         })();
-        fs::remove_dir(&parent)?;
+        fs::remove_dir_all(&root)?;
         result
     }
 }
