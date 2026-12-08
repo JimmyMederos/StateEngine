@@ -49,7 +49,7 @@ impl LaunchCoordinator {
             .as_ref()
             .is_some_and(|r| r.settled)
         {
-            work.pin_hash = Some(session_hash);
+            work.cleanup.pin_hash = Some(session_hash);
             if service.mark_restart_mail_notified() {
                 reoffer_unread(work);
             }
@@ -92,7 +92,7 @@ impl LaunchCoordinator {
         }
         service.settle_restart_mail(self, deadline).await?;
         reoffer_unread(work);
-        work.pin_hash = Some(session_hash);
+        work.cleanup.pin_hash = Some(session_hash);
         Ok(())
     }
     async fn settle_restart_notice(
@@ -107,7 +107,7 @@ impl LaunchCoordinator {
             session: work.meta.session.clone(),
             epoch: self.options.epoch.clone(),
             generation: self.store.generation.get(),
-            fingerprint: work.pin_hash.ok_or_else(|| {
+            fingerprint: work.cleanup.pin_hash.ok_or_else(|| {
                 error(
                     "restart notice",
                     "the original session fingerprint is unavailable",

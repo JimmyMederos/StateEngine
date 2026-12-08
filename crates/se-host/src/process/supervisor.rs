@@ -200,7 +200,7 @@ impl LaunchCoordinator {
         let lifecycle = plan.lifecycle.clone();
         let plan = Arc::new(plan);
         let mut work = Work::new(plan.clone(), admission);
-        work.takeover = takeover.clone();
+        work.launch.takeover = takeover.clone();
         #[cfg(feature = "remote")]
         {
             work.remote_permit = permit;
@@ -254,7 +254,7 @@ impl LaunchCoordinator {
                 // Drop any still-held pre-C1 launch guard unconditionally on
                 // every failure or panic path before cleanup/caching.
                 drop(launch_guard);
-                let mut timing = state.startup_timing.take();
+                let mut timing = state.launch.startup_timing.take();
                 match started {
                     Ok(output) => {
                         owned.ready.send_replace(Some(Ok(output)));
@@ -274,7 +274,7 @@ impl LaunchCoordinator {
                             }
                             Ok(false) => (),
                             Err(failure) => {
-                                state.cleanup_failure = Some(failure.body);
+                                state.cleanup.failure = Some(failure.body);
                             }
                         }
                         let cleanup = Deadline::idle().and_then(|value| value.stage(std::time::Duration::from_secs(6)));
@@ -282,7 +282,7 @@ impl LaunchCoordinator {
                         let failure = match result {
                             Ok(()) => { owned.settled.store(true, Ordering::Release); coordinator.dec_activity(); original.body }
                             Err(cleanup) => {
-                                state.cleanup_failure = Some(cleanup.body.clone());
+                                state.cleanup.failure = Some(cleanup.body.clone());
                                 if matches!(original.body.detail(), se_types::Detail::LaunchFailed(_)) {
                                     super::readiness::refused(&owned.target.1, "provider readiness with retained cleanup", format!("launch={original}; cleanup remains unproved: {cleanup}")).body
                                 } else {

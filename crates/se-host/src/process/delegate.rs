@@ -368,10 +368,10 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> super::monitor::StopOutcome {
         if !work.meta.ephemeral_one_shot
-            || !work.active
-            || !work.activated
-            || work.session_retired
-            || work.stop_key.is_some()
+            || !work.session.active
+            || !work.session.activated
+            || work.retirement.session_retired
+            || work.custody.key.is_some()
             || !work.mail.idle
             || work.mail.flight.is_some()
         {

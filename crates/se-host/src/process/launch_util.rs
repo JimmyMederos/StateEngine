@@ -445,9 +445,8 @@ pub(super) fn cwd_check(
     work: &super::owned::Work,
     root: &se_proc::RootCheckpoint,
 ) -> Option<(crate::chief::workdir::PreparedDir, u32)> {
-    work.chief_folder
-        .clone()
-        .map(|prepared| (prepared, root.pre_exec.pid.0))
+    let folder = work.launch.chief_folder.clone();
+    folder.map(|prepared| (prepared, root.pre_exec.pid.0))
 }
 
 /// Let the paused root exec, after `check` proves its working directory.

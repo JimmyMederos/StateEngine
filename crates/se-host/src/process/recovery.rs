@@ -68,10 +68,10 @@ impl LaunchCoordinator {
             })();
             crate::runtime::executor::close_read(result,phase.close())
         }).await?;
-        work.pin_hash = pin;
-        work.pin_file_hash = pin;
-        work.files = files;
-        work.cleanup_files_known = true;
+        work.cleanup.pin_hash = pin;
+        work.cleanup.pin_file_hash = pin;
+        work.cleanup.files = files;
+        work.cleanup.known = true;
         Ok(())
     }
     fn spawn_monitor(self: &Arc<Self>, job: &Arc<Job>, subject: &'static str) -> Result<()> {
@@ -131,21 +131,21 @@ impl LaunchCoordinator {
             .await
         {
             Ok(watch) => {
-                work.exit_watch = Some(watch);
+                work.custody.exit_watch = Some(watch);
                 None
             }
             Err(error) => Some(error),
         };
         work.process = Some(process);
         work.record = Some((*recovered.record).clone());
-        work.exec_observed = true;
+        work.launch.exec_observed = true;
         let (root, at) = (recovered.record.root.clone(), deadline.at());
         match self
             .on_pool(deadline, move || super::launch_util::view(&root, at))
             .await
         {
             Ok(view) => work.process_view = Some(view),
-            Err(error) => work.cleanup_failure = Some(error.body),
+            Err(error) => work.cleanup.failure = Some(error.body),
         }
         let mut failure = watch_failure;
         if let Err(error) = self.retire_unactivated(&mut work, deadline).await {
@@ -153,7 +153,7 @@ impl LaunchCoordinator {
         }
         if let Some(error) = &failure {
             report.unproved.push(format!("{lifecycle}: {error}"));
-            work.cleanup_failure = Some(error.body.clone());
+            work.cleanup.failure = Some(error.body.clone());
         }
         let stopping = matches!(
             recovered.state,
@@ -180,8 +180,8 @@ impl LaunchCoordinator {
             deadline,
         )
         .await?;
-        work.recover_provider =
-            failure.is_none() && work.active && !work.session_retired && !stopping;
+        let serving = work.session.active && !work.retirement.session_retired;
+        work.launch.recover_provider = failure.is_none() && serving && !stopping;
         let job = self.retain_recovered(work)?;
         if failure.is_none() {
             self.spawn_monitor(&job, "recovered monitor")?;
@@ -190,7 +190,7 @@ impl LaunchCoordinator {
         Ok(())
     }
     async fn retire_unactivated(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        if !work.active && !work.session_retired {
+        if !work.session.active && !work.retirement.session_retired {
             self.retire_session(work, "prepared launch interrupted before C3", deadline)
                 .await?;
         }
@@ -198,15 +198,15 @@ impl LaunchCoordinator {
     }
     async fn restore_work_state(&self, work: &mut Work, deadline: &Deadline) {
         if let Err(error) = self.restore_capture_status(work, deadline).await {
-            work.capture_failure = Some(error.body);
+            work.capture.failure = Some(error.body);
         }
         if let Err(error) = self.restore_cleanup(work, deadline).await {
-            work.cleanup_failure = Some(error.body);
+            work.cleanup.failure = Some(error.body);
         }
         if work.meta.provider == se_store::Provider::SeCode
             && let Err(error) = self.restore_secode_work(work, deadline).await
         {
-            work.cleanup_failure = Some(error.body);
+            work.cleanup.failure = Some(error.body);
         }
     }
     async fn load_retained_process(
@@ -274,7 +274,9 @@ impl LaunchCoordinator {
         {
             Ok((meta, active, retired, activated)) => {
                 let mut work = Work::recovered(meta, admission.clone());
-                (work.active, work.activated, work.session_retired) = (active, activated, retired);
+                work.session.active = active;
+                work.session.activated = activated;
+                work.retirement.session_retired = retired;
                 work
             }
             Err(error) => {
@@ -307,9 +309,9 @@ impl LaunchCoordinator {
                     .await;
             }
             Ok(RecoveryOutcome::Exited(witness)) => {
-                work.native_already_reconciled = true;
-                work.last_witness = Some((*witness).clone());
-                work.stop_method =
+                work.custody.reconciled = true;
+                work.custody.witness = Some((*witness).clone());
+                work.custody.method =
                     Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
                 // Trusted capture opens at listener publication. Keep the
                 // exited lifecycle until its monitor can capture the tail;
@@ -341,7 +343,7 @@ impl LaunchCoordinator {
         if let Err(failure) = self.retire_unactivated(&mut work, deadline).await {
             reason.push_str(&format!("; prepared credential cleanup remains: {failure}"));
         }
-        work.cleanup_failure =
+        work.cleanup.failure =
             Some(se_core::scope::unreadable("retained native custody", &reason).body);
         self.retain_recovered(work)?;
         report.unproved.push(format!("{lifecycle}: {reason}"));
@@ -444,10 +446,11 @@ impl LaunchCoordinator {
         };
         let job = Arc::new(Job {
             ended_by_reboot: work
-                .last_witness
+                .custody
+                .witness
                 .as_ref()
                 .is_some_and(se_proc::StopWitness::ended_by_reboot),
-            fault: std::sync::Mutex::new(work.recover_provider.then(|| {
+            fault: std::sync::Mutex::new(work.launch.recover_provider.then(|| {
                 format!(
                     "Restoring {:?} provider control for agent {} ({}) in its original session {}",
                     work.meta.provider, work.meta.agent.name, work.meta.agent.id, work.meta.session

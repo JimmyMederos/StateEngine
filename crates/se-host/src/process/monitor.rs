@@ -85,29 +85,30 @@ impl LaunchCoordinator {
         observation_failed: &mut bool,
     ) -> Pass {
         let mut state = job.state.lock().await;
-        if state.released {
+        if state.custody.released {
             return Pass::Done;
         }
         let mut deadline = match Deadline::idle() {
             Ok(value) => value,
             Err(error) => {
-                state.cleanup_failure = Some(error.body);
+                state.cleanup.failure = Some(error.body);
                 return Pass::Done;
             }
         };
-        if state.native_already_reconciled
+        if state.custody.reconciled
             && let Err(error) = self.capture.wait_until_open(&deadline).await
         {
-            state.cleanup_failure = Some(error.body);
+            state.cleanup.failure = Some(error.body);
             return Pass::Done;
         }
         if let Some(pass) = self.cleanup_unstarted(job, &mut state, &deadline).await {
             return pass;
         }
-        if state.recover_provider && !self.recover_control(&mut state, job, &deadline).await {
+        if state.launch.recover_provider && !self.recover_control(&mut state, job, &deadline).await
+        {
             return Pass::Done;
         }
-        if state.recover_provider {
+        if state.launch.recover_provider {
             return Pass::RetrySoon(state.wake.clone());
         }
         let capability_retry_at = self.maintain_secode_capability(&state, &deadline).await;
@@ -117,7 +118,7 @@ impl LaunchCoordinator {
         // agent before another window starts; accepted work is joined.
         drop(state);
         let mut state = job.state.lock().await;
-        if state.released {
+        if state.custody.released {
             return Pass::Done;
         }
         let result = self.exit_observation(&state, &deadline).await;
@@ -170,7 +171,7 @@ impl LaunchCoordinator {
                     ));
                 }
                 *observation_failed = true;
-                state.cleanup_failure = Some(error.body);
+                state.cleanup.failure = Some(error.body);
                 Pass::Wait {
                     wake: state.wake.clone(),
                     observation_retry_at: Some(
@@ -191,11 +192,12 @@ impl LaunchCoordinator {
         state: &mut owned::Work,
         deadline: &Deadline,
     ) -> Option<Pass> {
-        let failed_start = !state.setup_expired && matches!(&*job.ready.borrow(), Some(Err(_)));
+        let failed_start =
+            !state.session.setup_expired && matches!(&*job.ready.borrow(), Some(Err(_)));
         if !(failed_start
             || (state.meta.provider == se_store::Provider::SeCode
-                && !state.active
-                && !state.activated))
+                && !state.session.active
+                && !state.session.activated))
         {
             return None;
         }
@@ -212,7 +214,7 @@ impl LaunchCoordinator {
                 Pass::Done
             }
             Err(error) => {
-                state.cleanup_failure = Some(error.body);
+                state.cleanup.failure = Some(error.body);
                 // Retain the original lifecycle and release its lock
                 // between bounded cleanup attempts. Never replay input.
                 Pass::RetrySoon(state.wake.clone())
@@ -228,7 +230,7 @@ impl LaunchCoordinator {
         deadline: &mut Deadline,
     ) -> Option<tokio::time::Instant> {
         if let Err(error) = self.report_codex_capture_overflow(state).await {
-            state.cleanup_failure = Some(error.body);
+            state.cleanup.failure = Some(error.body);
             return Some(tokio::time::Instant::now() + Duration::from_secs(1));
         }
         let mut capture_pending = job.capture_pending.swap(false, Ordering::AcqRel);
@@ -246,10 +248,10 @@ impl LaunchCoordinator {
             capture_pending |= observed.capture_pending;
             if let Some(error) = observed.capture_failure {
                 let reported = self.report_capture_failure(state, &error).await;
-                state.cleanup_failure = Some(reported.err().unwrap_or(error).body);
+                state.cleanup.failure = Some(reported.err().unwrap_or(error).body);
             }
             if let Some(failure) = observed.failure {
-                state.cleanup_failure = Some(failure);
+                state.cleanup.failure = Some(failure);
             }
         }
         // Hook retries and native completions share one capture window.
@@ -259,7 +261,7 @@ impl LaunchCoordinator {
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
-                state.cleanup_failure = Some(error.body);
+                state.cleanup.failure = Some(error.body);
             }
         }
         None
@@ -278,7 +280,7 @@ impl LaunchCoordinator {
         work.admission = work.cleanup_admission.clone();
         match self.stop_native(work, &bound).await {
             Ok(witness) => {
-                work.last_witness = Some(witness.clone());
+                work.custody.witness = Some(witness.clone());
                 match self.finish(work, witness, &bound).await {
                     Ok(()) => {
                         if !job.settled.swap(true, Ordering::AcqRel) {
@@ -290,13 +292,13 @@ impl LaunchCoordinator {
                         StopOutcome::Settled
                     }
                     Err(failure) => {
-                        work.cleanup_failure = Some(failure.body);
+                        work.cleanup.failure = Some(failure.body);
                         StopOutcome::RetrySoon
                     }
                 }
             }
             Err(failure) => {
-                work.cleanup_failure = Some(failure.body);
+                work.cleanup.failure = Some(failure.body);
                 StopOutcome::RetrySoon
             }
         }
@@ -319,12 +321,12 @@ impl LaunchCoordinator {
                 true
             }
             Err(error) => {
-                if state.native_already_reconciled
+                if state.custody.reconciled
                     && let Ok(mut fault) = job.fault.lock()
                 {
                     *fault = Some(error.to_string());
                 }
-                state.cleanup_failure = Some(error.body);
+                state.cleanup.failure = Some(error.body);
                 false
             }
         }
@@ -358,7 +360,7 @@ impl LaunchCoordinator {
         pace_at: Option<tokio::time::Instant>,
         deadline: &Deadline,
     ) -> Option<tokio::time::Instant> {
-        if !(!state.setup_expired
+        if !(!state.session.setup_expired
             && retry.at.is_none_or(|at| tokio::time::Instant::now() >= at)
             && pace_at.is_none()
             && job.mail_pending.swap(false, Ordering::AcqRel))

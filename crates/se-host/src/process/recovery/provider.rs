@@ -7,7 +7,7 @@ impl LaunchCoordinator {
         job: &Job,
         deadline: &Deadline,
     ) -> bool {
-        work.recover_provider = false;
+        work.launch.recover_provider = false;
         let restore_window = std::time::Duration::from_millis(self.options.restore_deadline_ms);
         let recovered = match deadline.stage(restore_window) {
             Ok(bound) => self.restore_provider(work, &bound).await,
@@ -17,8 +17,8 @@ impl LaunchCoordinator {
             if work.meta.provider == se_store::Provider::SeCode
                 && self.restart_waiting(work, deadline).await
             {
-                work.recover_provider = true;
-                work.cleanup_failure = Some(error.body);
+                work.launch.recover_provider = true;
+                work.cleanup.failure = Some(error.body);
                 return true;
             }
             let reason = format!(
@@ -29,14 +29,14 @@ impl LaunchCoordinator {
                 *fault = Some(reason.clone());
             }
             eprintln!("{reason}");
-            work.cleanup_failure = Some(error.body);
+            work.cleanup.failure = Some(error.body);
             let diagnostic = match deadline.stage(std::time::Duration::from_secs(2)) {
                 Ok(bound) => self.provider_recovery_failed(work, reason, &bound).await,
                 Err(error) => Err(error),
             };
             if let Err(error) = diagnostic {
                 eprintln!("Provider recovery failure could not be retained: {error}");
-                work.cleanup_failure = Some(error.body);
+                work.cleanup.failure = Some(error.body);
             }
             return false;
         }
@@ -118,7 +118,7 @@ impl LaunchCoordinator {
                 crate::HarnessRecovery {
                     identity: &identity,
                     conversation: &conversation,
-                    transcript: work.transcript.as_ref(),
+                    transcript: work.capture.transcript.as_ref(),
                     attended: work.meta.attended,
                     retained: work.binding.as_ref(),
                 },
@@ -167,7 +167,7 @@ impl LaunchCoordinator {
         Ok(())
     }
     async fn verify_retained_session(&self, work: &Work, deadline: &Deadline) -> Result<()> {
-        let expected = work.pin_hash.ok_or_else(|| {
+        let expected = work.cleanup.pin_hash.ok_or_else(|| {
             error(
                 "provider recovery session",
                 "the protected cleanup/session record is unavailable",

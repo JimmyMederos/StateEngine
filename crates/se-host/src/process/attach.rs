@@ -20,7 +20,7 @@ impl LaunchCoordinator {
         prepared: Option<crate::BindingWitness>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
-        let plan = work.plan.clone().ok_or_else(|| {
+        let plan = work.launch.plan.clone().ok_or_else(|| {
             se_core::scope::unreadable(
                 "provider attach",
                 "only a new owned launch can bind its stdout transport",
@@ -29,7 +29,7 @@ impl LaunchCoordinator {
         let attended = request.mode == se_proc::LaunchMode::Window
             && plan.profile.provider == se_store::Provider::Claude;
         if attended {
-            work.attended_setup_deadline =
+            work.session.setup_deadline =
                 Some(self.window_activation_deadline(work, deadline).await?);
         }
         work.record = Some(record.clone());
@@ -153,13 +153,13 @@ impl LaunchCoordinator {
         let wake = work.wake.clone();
         let relaunch = self.window_command(work, true);
         let cx = call(self.store.generation, deadline)?;
-        let attach = if let Some(timing) = &mut work.startup_timing {
+        let attach = if let Some(timing) = &mut work.launch.startup_timing {
             self.codex.attach_timed(input, cx, timing)
         } else {
             self.harness_for(provider)?
                 .attach(input, &mut work.binding, cx)
         };
-        let Some(activation_deadline) = work.attended_setup_deadline else {
+        let Some(activation_deadline) = work.session.setup_deadline else {
             return wake.readiness(attach).await;
         };
         wake.awaiting_window
@@ -268,14 +268,14 @@ impl LaunchCoordinator {
             }
             (None, _) => None,
         };
-        work.transcript = Some(crate::TranscriptPin {
+        work.capture.transcript = Some(crate::TranscriptPin {
             forked_from,
             identity: witness.identity.clone(),
             conversation: witness.conversation.clone(),
             path: NativePath::from_local(pin.path().into())?,
             file_identity: se_types::Sha256::from_bytes(pin.identity()),
         });
-        work.capture_source = Some(process_commit::credential_id(plan, "capture-source")?);
+        work.capture.source = Some(process_commit::credential_id(plan, "capture-source")?);
         Ok(Some(pin))
     }
     /// A later ordinary resume of a fork has no fork witness of its own; the
@@ -429,8 +429,8 @@ impl LaunchCoordinator {
                 )
             })
             .await?;
-        work.active = true;
-        work.activated = true;
+        work.session.active = true;
+        work.session.activated = true;
         Ok(Activated {
             event_id: receipt.primary_event,
             containment_cause,
@@ -504,13 +504,11 @@ impl LaunchCoordinator {
         native_pin: se_proc::NativeSourcePin,
         deadline: &Deadline,
     ) -> Result<()> {
+        let (transcript, source) = (work.capture.transcript.clone(), work.capture.source);
         self.capture
             .bind(
-                work.transcript
-                    .clone()
-                    .ok_or_else(|| error("capture activation", "pin metadata absent"))?,
-                work.capture_source
-                    .ok_or_else(|| error("capture activation", "source absent"))?,
+                transcript.ok_or_else(|| error("capture activation", "pin metadata absent"))?,
+                source.ok_or_else(|| error("capture activation", "source absent"))?,
                 native_pin,
                 deadline,
             )
@@ -537,7 +535,7 @@ impl LaunchCoordinator {
             secode_binding: activated
                 .secode_binding
                 .map(|value| Read::Present { value }),
-            takeover: work.takeover.clone(),
+            takeover: work.launch.takeover.clone(),
             idempotency_key: plan.input.idempotency_key.clone(),
             event_id: activated.event_id,
             launch_id: se_proc::session_launch_id(&plan.session)
@@ -706,15 +704,14 @@ fn transcript_capture(
     plan: &se_core::ops::agent_launch::LaunchPlan,
     conversation: &se_types::ProviderSessionId,
 ) -> Result<Option<process_commit::CaptureActivation>> {
-    let capture = work
-        .transcript
-        .as_ref()
-        .zip(work.capture_source)
-        .map(|(pin, source)| process_commit::CaptureActivation {
+    let transcript = work.capture.transcript.as_ref();
+    let capture = transcript.zip(work.capture.source).map(|(pin, source)| {
+        process_commit::CaptureActivation {
             source,
             native_ref: pin.conversation.to_string(),
             incarnation: pin.file_identity.as_bytes().to_vec(),
-        });
+        }
+    });
     if plan.profile.provider == se_store::Provider::Codex && capture.is_none() {
         return Ok(Some(process_commit::CaptureActivation {
             source: process_commit::credential_id(plan, "capture-source")?,
@@ -738,7 +735,7 @@ fn bound_capture(
 ) -> Result<Option<process_commit::CaptureActivation>> {
     let capture = if let Some(binding) = secode_binding {
         let source = process_commit::credential_id(plan, "capture-source")?;
-        work.capture_source = Some(source);
+        work.capture.source = Some(source);
         Some(process_commit::CaptureActivation {
             source,
             native_ref: binding.session_id.clone(),
@@ -752,7 +749,7 @@ fn bound_capture(
         return Ok(capture);
     }
     let source = process_commit::credential_id(plan, "capture-source")?;
-    work.capture_source = Some(source);
+    work.capture.source = Some(source);
     Ok(Some(process_commit::CaptureActivation {
         source,
         native_ref: conversation.to_string(),

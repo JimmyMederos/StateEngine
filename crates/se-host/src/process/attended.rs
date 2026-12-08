@@ -13,9 +13,8 @@ impl LaunchCoordinator {
         work: &Work,
         deadline: &Deadline,
     ) -> Result<i64> {
-        let hash = work
-            .pin_hash
-            .ok_or_else(|| error("window setup", "launch pin is absent"))?;
+        let pin = work.cleanup.pin_hash;
+        let hash = pin.ok_or_else(|| error("window setup", "launch pin is absent"))?;
         let session = work.meta.session.clone();
         let reader = self.store.reader.clone();
         let generation = self.store.generation;
@@ -103,10 +102,10 @@ impl LaunchCoordinator {
 
     /// Expiration disconnects StateEngine, not the person's native window.
     pub(super) async fn retain_expired_window(&self, work: &mut Work) -> Result<bool> {
-        let Some(at) = work.attended_setup_deadline else {
+        let Some(at) = work.session.setup_deadline else {
             return Ok(false);
         };
-        if work.activated || crate::runtime::start::now_unix_micros()? < at {
+        if work.session.activated || crate::runtime::start::now_unix_micros()? < at {
             return Ok(false);
         }
         let Some(process) = work.process.clone() else {
@@ -134,7 +133,7 @@ impl LaunchCoordinator {
             .await?;
         self.retire_session(work, ATTENDED_SETUP_EXPIRED, &deadline)
             .await?;
-        work.setup_expired = true;
+        work.session.setup_expired = true;
         Ok(true)
     }
 

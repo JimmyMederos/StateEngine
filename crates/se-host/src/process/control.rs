@@ -159,18 +159,18 @@ impl LaunchCoordinator {
         admitted_here: Option<se_types::EventId>,
         deadline: &Deadline,
     ) -> Result<()> {
-        work.stop_key = Some(key.clone());
+        work.custody.key = Some(key.clone());
         work.admission = admission;
-        work.stop_fence = fence.clone();
-        work.stop_admitted_here = admitted_here;
+        work.custody.fence = fence.clone();
+        work.custody.admitted_here = admitted_here;
         let witness = self.stop_native(work, deadline).await;
         // Restore host custody on every outcome: a failed attempt must not
         // leave its request admission or fence on the retained job.
-        work.stop_admitted_here = None;
+        work.custody.admitted_here = None;
         work.admission = work.cleanup_admission.clone();
-        work.stop_fence = None;
+        work.custody.fence = None;
         let witness = witness?;
-        work.last_witness = Some(witness.clone());
+        work.custody.witness = Some(witness.clone());
         self.finish(work, witness, deadline).await
     }
     async fn stop_target(
@@ -227,17 +227,17 @@ impl LaunchCoordinator {
             };
             row.target.session_id=Some(work.meta.session.clone());row.target.launch_id=Some(se_proc::session_launch_id(&work.meta.session).map_err(|e|error("stop launch identity",e))?);
             row.target.process = work.process_view.clone();
-            if work.ownership_release.is_some(){self.fill_release(&mut row,&work,deadline).await?;return Ok(());}
+            if work.custody.ownership_release.is_some(){self.fill_release(&mut row,&work,deadline).await?;return Ok(());}
             if release {
-                work.stop_key=Some(key.clone());
+                work.custody.key=Some(key.clone());
                 work.admission=admission;
                 self.release_target(&mut work,&mut row,deadline).await?;
                 if !job.settled.swap(true,Ordering::AcqRel){self.activity.send_modify(|count|*count=count.saturating_sub(1));}
                 return Ok(());
             }
-            if work.released {
+            if work.custody.released {
                 if let Err(error) = self.flush_capture(&mut work, deadline).await
-                    && work.capture_failure.is_none()
+                    && work.capture.failure.is_none()
                 {
                     return Err(error);
                 }
@@ -523,7 +523,7 @@ fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
 fn own_stop_unfinished(job: &Job) -> bool {
     !job.settled.load(Ordering::Acquire)
         || job.state.try_lock().map_or(true, |work| {
-            !(work.capture_flushed || !work.meta.capture || !work.activated)
+            !(work.capture.flushed || !work.meta.capture || !work.session.activated)
         })
 }
 pub(super) fn fill_stopped(
@@ -532,7 +532,7 @@ pub(super) fn fill_stopped(
     already: bool,
     home: &std::path::Path,
 ) -> Result<()> {
-    let witness = work.last_witness.as_ref().ok_or_else(|| {
+    let witness = work.custody.witness.as_ref().ok_or_else(|| {
         se_core::scope::unreadable("stop receipt", "no retained outside exit witness")
     })?;
     row.result = if already {
@@ -544,12 +544,12 @@ pub(super) fn fill_stopped(
     row.event_id = if already {
         None
     } else {
-        work.last_stop_event.clone()
+        work.custody.published.clone()
     };
     row.method = if already {
         None
     } else {
-        work.stop_method.clone()
+        work.custody.method.clone()
     };
     row.witness = witnessed(witness)?;
     row.population = "empty".into();
@@ -560,7 +560,7 @@ pub(super) fn fill_stopped(
         _ => "best-effort",
     }
     .into();
-    if let Some(error) = &work.stop_failure {
+    if let Some(error) = &work.custody.failure {
         let error = SeError {
             body: error.clone(),
             cause: None,
@@ -570,17 +570,17 @@ pub(super) fn fill_stopped(
             &format!("graceful stop failed before the native fallback: {error}"),
         );
     }
-    if let Some(cleanup) = &work.unconfirmed_cleanup {
+    if let Some(cleanup) = &work.custody.unconfirmed_cleanup {
         note(
             &mut row.witness.detail,
             &format!("native exit is witnessed, but {cleanup}"),
         );
     }
     row.capture = StopCapture {
-        flushed: work.capture_flushed,
-        last_event_id: work.last_capture.clone(),
+        flushed: work.capture.flushed,
+        last_event_id: work.capture.last_event.clone(),
     };
-    if let Some(failure) = &work.capture_failure {
+    if let Some(failure) = &work.capture.failure {
         capture_incomplete(row, work, failure, home);
         return Ok(());
     }
@@ -650,7 +650,7 @@ fn capture_incomplete(
     row.resume.conversation_id = None;
     row.resume.argv.clear();
     row.resume.command.clear();
-    if work.secode_service_lost {
+    if work.capture.service_lost {
         row.resume.state = "service-lost".into();
         let next = se_core::ops::AgentCommand::launch_in_home(
             &work.meta.agent.id,
@@ -678,7 +678,7 @@ fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
         row.resume.command.clear();
         return;
     }
-    match (&work.meta.conversation, work.activated) {
+    match (&work.meta.conversation, work.session.activated) {
         (se_types::Read::Present { value }, true) if !row.resume.argv.is_empty() => {
             row.resume.state = "ready".into();
             row.resume.reason = None;

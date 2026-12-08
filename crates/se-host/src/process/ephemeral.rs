@@ -498,14 +498,14 @@ impl LaunchCoordinator {
         let mut stopped = false;
         for job in matching {
             let mut work = crate::runtime::pool::within(deadline, job.state.lock()).await?;
-            if !work.released && !work.session_retired {
+            if !work.custody.released && !work.retirement.session_retired {
                 work.one_shot_exit = exit_kind;
                 work.admission = work.cleanup_admission.clone();
-                if !work.active {
+                if !work.session.active {
                     self.cleanup_failed(&mut work, deadline).await?;
                 } else {
                     let witness = self.stop_native(&mut work, deadline).await?;
-                    work.last_witness = Some(witness.clone());
+                    work.custody.witness = Some(witness.clone());
                     self.finish(&mut work, witness, deadline).await?;
                 }
                 if !job.settled.swap(true, Ordering::AcqRel) {

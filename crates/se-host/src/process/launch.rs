@@ -181,7 +181,7 @@ impl LaunchCoordinator {
                 .map_err(|e| error("launch clock", e))?
                 .as_nanos(),
         };
-        work.reservation = Some(reservation.clone());
+        work.launch.reservation.held = Some(reservation.clone());
         let stored = native_record::identity(
             plan,
             CheckpointKind::Reservation(reservation.clone()),
@@ -208,13 +208,13 @@ impl LaunchCoordinator {
         #[cfg(not(feature = "remote"))]
         let reserved = self.store.commit(admission, deadline, seed, reserve).await;
         if let Err(failure) = reserved {
-            work.reservation_uncertain = matches!(
+            work.launch.reservation.uncertain = matches!(
                 failure.body.detail(),
                 Detail::CommitOutcomeUnknown(_) | Detail::CommittedResponseUnavailable(_)
             );
             return Err(failure);
         }
-        work.committed = true;
+        work.launch.committed = true;
         Ok(reservation)
     }
 
@@ -271,7 +271,7 @@ impl LaunchCoordinator {
                 super::launch_util::prepare_native(&native, reservation, spec, folder)
             })
             .await?;
-        work.chief_folder = folder;
+        work.launch.chief_folder = folder;
         let owner = Arc::new(prepared.process);
         work.process = Some(owner.clone());
         let stored = native_record::identity(
@@ -321,8 +321,9 @@ impl LaunchCoordinator {
             hashes.session,
             hashes.http,
         )?;
-        (work.pin_hash, work.pin_file_hash) = (Some(hashes.session), Some(hashes.session));
-        work.files = configuration
+        (work.cleanup.pin_hash, work.cleanup.pin_file_hash) =
+            (Some(hashes.session), Some(hashes.session));
+        work.cleanup.files = configuration
             .ephemeral_files
             .iter()
             .map(|i| {
@@ -333,8 +334,8 @@ impl LaunchCoordinator {
             })
             .collect::<Result<_>>()?;
         let manifest = files::manifest(&self.options.home, plan, hashes.session, &configuration)?;
-        work.files
-            .push((manifest.0.clone(), Sha256::digest(&manifest.1).into()));
+        let inventory = &mut work.cleanup.files;
+        inventory.push((manifest.0.clone(), Sha256::digest(&manifest.1).into()));
         let (home, session) = (self.options.home.clone(), plan.session.clone());
         let request = self
             .on_pool(deadline, move || {
@@ -457,9 +458,9 @@ impl LaunchCoordinator {
         images: Option<crate::harness::secode_process::ImagePair>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
-        work.startup_timing = (work.meta.provider == se_store::Provider::Codex)
+        work.launch.startup_timing = (work.meta.provider == se_store::Provider::Codex)
             .then(|| crate::startup_timing::Timing::new(&work.meta.conversation));
-        let plan = work.plan.clone().ok_or_else(|| {
+        let plan = work.launch.plan.clone().ok_or_else(|| {
             unreadable(
                 "launch execution",
                 "a recovered lifecycle cannot create another provider",
@@ -619,7 +620,7 @@ impl LaunchCoordinator {
             ticket = returned;
             match progress? {
                 LaunchProgress::Started(success) => {
-                    work.exec_observed =
+                    work.launch.exec_observed =
                         matches!(success.exec_observed, se_proc::ProcessObservation::Live(_));
                     work.record = Some(success.record.clone());
                     break success.record;
@@ -717,13 +718,14 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<se_types::EventId> {
         let previous = self.head(work, deadline).await?;
-        let request = work.stop_key.as_ref().unwrap_or(&work.meta.request).clone();
+        let retained_key = work.custody.key.clone();
+        let request = retained_key.as_ref().unwrap_or(&work.meta.request).clone();
         let receipt = self
             .store
             .commit_fenced(
                 work.admission.clone(),
                 deadline,
-                &work.stop_fence,
+                &work.custody.fence,
                 move |kernel, cx| {
                     process_commit::advance(
                         kernel,

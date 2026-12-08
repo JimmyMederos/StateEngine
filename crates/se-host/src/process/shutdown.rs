@@ -127,9 +127,9 @@ impl LaunchCoordinator {
                         "Wait a few seconds, then retry the same se down; the launch stays retained until then.",
                     )
                 })?;
-                if !work.released {
+                if !work.custody.released {
                     work.admission = work.cleanup_admission.clone();
-                    if !work.active {
+                    if !work.session.active {
                         self.cleanup_failed(&mut work, deadline).await?;
                     } else {
                         let witness = self.stop_native(&mut work, deadline).await?;

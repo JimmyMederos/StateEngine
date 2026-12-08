@@ -52,7 +52,7 @@ impl LaunchCoordinator {
                 remaining,
             )?
         };
-        if !work.session_retired {
+        if !work.retirement.session_retired {
             self.retire_session(work, "owner released an unproved tracked process", deadline)
                 .await?;
         }
@@ -74,9 +74,9 @@ impl LaunchCoordinator {
                     deadline,
                 )
                 .await?;
-            work.last_stop_event = Some(event);
+            work.custody.published = Some(event);
         }
-        work.ownership_release = Some(marker.clone());
+        work.custody.ownership_release = Some(marker.clone());
         if let Some(process) = work.process.clone() {
             let native = self.native.clone();
             self.store
@@ -88,8 +88,8 @@ impl LaunchCoordinator {
                 })
                 .await?;
         }
-        work.released = true;
-        work.active = false;
+        work.custody.released = true;
+        work.session.active = false;
         work.binding = None;
         #[cfg(feature = "remote")]
         {
@@ -144,14 +144,14 @@ impl LaunchCoordinator {
         work: &Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        let marker = work.ownership_release.as_ref().ok_or_else(|| {
+        let marker = work.custody.ownership_release.as_ref().ok_or_else(|| {
             se_core::scope::unreadable(
                 "ownership release receipt",
                 "the durable release marker is unavailable",
             )
         })?;
         row.result = "ownership-released".into();
-        row.event_id = work.last_stop_event.clone();
+        row.event_id = work.custody.published.clone();
         row.method = None;
         row.population = match marker.remaining.population {
             se_proc::Population::Empty => "empty",
@@ -203,8 +203,8 @@ impl LaunchCoordinator {
             observed_at: None,
             detail: Some("This is a human ownership release, not a process exit witness.".into()),
         };
-        row.capture.flushed = work.capture_flushed;
-        row.capture.last_event_id = work.last_capture.clone();
+        row.capture.flushed = work.capture.flushed;
+        row.capture.last_event_id = work.capture.last_event.clone();
         row.resume.state = "unavailable".into();
         row.resume.reason = Some(
             "An unwitnessed process may still be running; a new launch must be explicit.".into(),

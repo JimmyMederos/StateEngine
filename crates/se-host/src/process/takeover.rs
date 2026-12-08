@@ -205,10 +205,10 @@ impl LaunchCoordinator {
             return Ok(false);
         };
         let mut work = crate::runtime::pool::within(deadline, job.state.lock()).await?;
-        let Some(witness) = work.last_witness.clone().filter(|w| w.ended_by_reboot()) else {
+        let Some(witness) = work.custody.witness.clone().filter(|w| w.ended_by_reboot()) else {
             return Ok(false);
         };
-        if !work.released {
+        if !work.custody.released {
             work.admission = work.cleanup_admission.clone();
             self.finish(&mut work, witness, deadline).await?;
             if !job.settled.swap(true, Ordering::AcqRel) {
@@ -255,13 +255,13 @@ impl LaunchCoordinator {
                 next_step: "Wait for those jobs to finish, or use --force to explicitly stop this managed scope and reconnect.".into(),
             })));
         }
-        work.stop_key = Some(phase_key(
+        work.custody.key = Some(phase_key(
             &ctx.plan.input.idempotency_key,
             &format!("takeover-stop/{}", ctx.expected),
         )?);
         work.admission = ctx.admission.clone();
         let witness = self.stop_native(work, ctx.deadline).await.map_err(|failure| error("takeover stop incomplete", format!("selected jobs: {}; their stop outcome is unproved; inspect the original lifecycle before retrying: {failure}", job_names(&report.jobs_remaining))))?;
-        work.last_witness = Some(witness.clone());
+        work.custody.witness = Some(witness.clone());
         report.witness =
             "native root exit and empty owned scope witnessed; capture and lifecycle cleanup pending"
                 .into();
@@ -272,7 +272,7 @@ impl LaunchCoordinator {
         if !ctx.job.settled.swap(true, Ordering::AcqRel) {
             self.dec_activity();
         }
-        if let Some(failure) = &work.capture_failure
+        if let Some(failure) = &work.capture.failure
             && !ctx.plan.input.override_live
         {
             return Err(successor_failure(
@@ -312,8 +312,8 @@ impl LaunchCoordinator {
         report.jobs_stopped = stopped;
         report.jobs_remaining = remaining;
         report.jobs_unproved = unproved;
-        report.new_conversation = work.secode_service_lost || work.capture_failure.is_some();
-        report.witness = match &work.capture_failure {
+        report.new_conversation = work.capture.service_lost || work.capture.failure.is_some();
+        report.witness = match &work.capture.failure {
             Some(failure) => format!("native root exit and empty owned scope witnessed; session cleanup completed; final capture unavailable: {}", failure.message()),
             None => "native root exit and empty owned scope witnessed; capture and lifecycle cleanup completed".into(),
         };
@@ -354,26 +354,26 @@ impl LaunchCoordinator {
         } else {
             job.control_state(deadline).await?
         };
-        if work.meta.lifecycle != expected || work.ownership_release.is_some() {
+        if work.meta.lifecycle != expected || work.custody.ownership_release.is_some() {
             return Err(error(
                 "takeover selection",
                 "the selected lifecycle changed or its native ownership was released",
             ));
         }
         if stop
-            && work.native_already_reconciled
-            && !work.released
-            && let Some(witness) = work.last_witness.clone()
+            && work.custody.reconciled
+            && !work.custody.released
+            && let Some(witness) = work.custody.witness.clone()
         {
             self.finish(&mut work, witness, deadline).await?;
         }
-        if work.released && work.last_witness.is_some() {
+        if work.custody.released && work.custody.witness.is_some() {
             let mut report = empty_report(
                 work.meta.session.clone(),
                 "the original retained native scope".into(),
                 "original native scope already closed; retained session cleanup completed".into(),
             );
-            report.new_conversation = work.secode_service_lost || work.capture_failure.is_some();
+            report.new_conversation = work.capture.service_lost || work.capture.failure.is_some();
             return Ok(report);
         }
         let native = self.native.clone();

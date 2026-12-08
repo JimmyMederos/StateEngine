@@ -117,9 +117,9 @@ impl LaunchCoordinator {
             )
             .await?
         };
-        work.last_stop_event = Some(event);
-        work.process_retired = true;
-        work.last_witness = Some(witness.clone());
+        work.custody.published = Some(event);
+        work.retirement.process_retired = true;
+        work.custody.witness = Some(witness.clone());
         Ok(())
     }
 
@@ -129,16 +129,16 @@ impl LaunchCoordinator {
         witness: se_proc::StopWitness,
         deadline: &Deadline,
     ) -> Result<()> {
-        if !work.session_retired {
+        if !work.retirement.session_retired {
             self.revoke_credentials(work, deadline).await?;
         }
         if work.meta.provider == se_store::Provider::SeCode {
             self.settle_secode(work, &witness, deadline).await?;
         }
-        if work.native_already_reconciled
+        if work.custody.reconciled
             && !witness.ended_by_reboot()
-            && !work.session_retired
-            && !work.secode_service_lost
+            && !work.retirement.session_retired
+            && !work.capture.service_lost
         {
             self.flush_capture(work, deadline).await.map_err(|failure| {
                 let repair = se_core::ops::AgentCommand::stop_in_home(
@@ -153,15 +153,15 @@ impl LaunchCoordinator {
                 ))
             })?;
         }
-        if !work.process_retired {
+        if !work.retirement.process_retired {
             self.retire_process_state(work, &witness, deadline).await?;
         }
-        if !work.session_retired {
+        if !work.retirement.session_retired {
             let reason = crate::reboot::exit_reason(&witness, "native scope exit witnessed");
             self.retire_session(work, reason, deadline).await?;
-        } else if work.capture_failure.is_some()
+        } else if work.capture.failure.is_some()
             && let Err(error) = self.flush_capture(work, deadline).await
-            && work.capture_failure.is_none()
+            && work.capture.failure.is_none()
         {
             return Err(error);
         }
@@ -169,7 +169,7 @@ impl LaunchCoordinator {
         if work.meta.provider == se_store::Provider::SeCode {
             self.secode_client_closed(work, &witness, deadline).await?;
         }
-        if !work.native_already_reconciled {
+        if !work.custody.reconciled {
             let native = self.native.clone();
             let process = work.process.clone().ok_or_else(|| {
                 se_core::scope::unreadable("native release", "owned reference is absent")
@@ -181,8 +181,8 @@ impl LaunchCoordinator {
             })
             .await?;
         }
-        work.released = true;
-        work.active = false;
+        work.custody.released = true;
+        work.session.active = false;
         work.binding = None;
         #[cfg(unix)]
         {
@@ -209,7 +209,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         if work.meta.capture
-            && work.activated
+            && work.session.activated
             && let Some(binding) = work
                 .binding
                 .as_ref()
@@ -217,12 +217,13 @@ impl LaunchCoordinator {
             && let Err(pending) = binding.require_capture_settled()
         {
             return Err(work
-                .capture_failure
+                .capture
+                .failure
                 .clone()
                 .map_or(pending, se_types::SeError::from));
         }
         self.retire_capture(work, deadline).await?;
-        if !work.cleanup_files_known {
+        if !work.cleanup.known {
             self.restore_cleanup(work, deadline).await?;
         }
         if let Some(binding) = &work.binding {
@@ -239,8 +240,8 @@ impl LaunchCoordinator {
         let (home, session, pin, files, codex) = (
             self.options.home.clone(),
             work.meta.session.clone(),
-            work.pin_file_hash,
-            work.files.clone(),
+            work.cleanup.pin_file_hash,
+            work.cleanup.files.clone(),
             self.codex.clone(),
         );
         let is_codex = work.meta.provider == se_store::Provider::Codex;

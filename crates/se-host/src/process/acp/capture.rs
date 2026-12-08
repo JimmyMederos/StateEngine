@@ -30,8 +30,9 @@ impl LaunchCoordinator {
             )
         })?)?
         .clone();
+        let progress = &work.retirement;
         let final_capture =
-            work.process_retired || work.native_already_reconciled || work.session_retired;
+            progress.process_retired || work.custody.reconciled || progress.session_retired;
         if final_capture {
             self.drain_final_acp(work, &binding, deadline).await?;
         }
@@ -42,7 +43,8 @@ impl LaunchCoordinator {
                 .ok_or_else(|| error("ACP capture", "conversation absent"))?,
         )?;
         let source = work
-            .capture_source
+            .capture
+            .source
             .ok_or_else(|| error("ACP capture", "original source absent"))?;
         let incarnation = binding.source()?;
         let admission = self.session_admission(work);
@@ -92,7 +94,7 @@ impl LaunchCoordinator {
                 )
                 .await?;
                 if let Some(event) = result {
-                    work.last_capture = Some(event);
+                    work.capture.last_event = Some(event);
                 }
                 offset = end;
             }
@@ -121,7 +123,7 @@ impl LaunchCoordinator {
         binding: &crate::harness::acp::Binding,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.last_witness.is_none() {
+        if work.custody.witness.is_none() {
             return Err(error(
                 "ACP final capture",
                 "original native exit witness is absent",

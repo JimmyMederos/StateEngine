@@ -323,58 +323,58 @@ impl SecodeWork for owned::Work {
         &mut self.binding
     }
     fn secode_service_lost(&self) -> bool {
-        self.secode_service_lost
+        self.capture.service_lost
     }
     fn set_secode_service_lost(&mut self, lost: bool) {
-        self.secode_service_lost = lost;
+        self.capture.service_lost = lost;
     }
     fn capture_source(&self) -> Option<se_store::RecordId> {
-        self.capture_source
+        self.capture.source
     }
     fn set_capture_source(&mut self, source: Option<se_store::RecordId>) {
-        self.capture_source = source;
+        self.capture.source = source;
     }
     fn set_last_capture(&mut self, event: Option<se_types::EventId>) {
-        self.last_capture = event;
+        self.capture.last_event = event;
     }
     fn capture_failure(&self) -> Option<&se_types::ErrorBody> {
-        self.capture_failure.as_ref()
+        self.capture.failure.as_ref()
     }
     fn set_capture_failure(&mut self, failure: Option<se_types::ErrorBody>) {
-        self.capture_failure = failure;
+        self.capture.failure = failure;
     }
     fn capture_flushed(&self) -> bool {
-        self.capture_flushed
+        self.capture.flushed
     }
     fn set_capture_flushed(&mut self, flushed: bool) {
-        self.capture_flushed = flushed;
+        self.capture.flushed = flushed;
     }
     fn set_model(&mut self, model: Option<String>) {
         self.meta.model = model;
     }
     fn process_retired(&self) -> bool {
-        self.process_retired
+        self.retirement.process_retired
     }
     fn native_already_reconciled(&self) -> bool {
-        self.native_already_reconciled
+        self.custody.reconciled
     }
     fn session_retired(&self) -> bool {
-        self.session_retired
+        self.retirement.session_retired
     }
     fn credentials_revoked(&self) -> bool {
-        self.credentials_revoked
+        self.retirement.credentials_revoked
     }
     fn active(&self) -> bool {
-        self.active
+        self.session.active
     }
     fn set_active(&mut self, active: bool) {
-        self.active = active;
+        self.session.active = active;
     }
     fn activated(&self) -> bool {
-        self.activated
+        self.session.activated
     }
     fn stop_key(&self) -> Option<&se_types::IdempotencyKey> {
-        self.stop_key.as_ref()
+        self.custody.key.as_ref()
     }
     fn mail_in_flight(&self) -> bool {
         self.mail.flight.is_some()

@@ -7,7 +7,7 @@ use se_types::{Read, Result};
 impl LaunchCoordinator {
     pub(super) async fn report_codex_capture_overflow(&self, work: &Work) -> Result<()> {
         if work.meta.capture
-            && work.activated
+            && work.session.activated
             && let Some(binding) = work
                 .binding
                 .as_ref()
@@ -88,7 +88,7 @@ impl LaunchCoordinator {
             committed.push(notification.clone());
         }
         binding.acknowledge_notifications(&committed)?;
-        if committed.len() < pending.len() && work.process_retired {
+        if committed.len() < pending.len() && work.retirement.process_retired {
             return Err(error(
                 "Codex final capture",
                 "a completed provider item is missing from the pinned rollout; retain the queue and committed cursor",

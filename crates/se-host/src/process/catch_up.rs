@@ -30,7 +30,7 @@ impl LaunchCoordinator {
                             }
                         }
                         Err(error) => {
-                            work.cleanup_failure = Some(error.body.clone());
+                            work.cleanup.failure = Some(error.body.clone());
                             first_failure.get_or_insert(error);
                         }
                     }
@@ -44,7 +44,7 @@ impl LaunchCoordinator {
                     }
                 }
                 Err(error) => {
-                    work.cleanup_failure = Some(error.body.clone());
+                    work.cleanup.failure = Some(error.body.clone());
                     first_failure.get_or_insert(error);
                 }
             }

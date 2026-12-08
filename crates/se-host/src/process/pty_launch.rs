@@ -242,9 +242,9 @@ impl LaunchCoordinator {
             .pty_bridge
             .as_ref()
             .is_some_and(|bridge| bridge.viewer_disconnected())
-            || !work.active
-            || work.session_retired
-            || work.stop_key.is_some()
+            || !work.session.active
+            || work.retirement.session_retired
+            || work.custody.key.is_some()
         {
             return super::monitor::StopOutcome::NotNeeded;
         }

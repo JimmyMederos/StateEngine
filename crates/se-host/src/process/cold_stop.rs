@@ -37,7 +37,7 @@ impl LaunchCoordinator {
         let mut work = self
             .assemble_recovered_work(&row, admission, released, deadline)
             .await?;
-        if work.released {
+        if work.custody.released {
             let job = self.retain_recovered(work)?;
             job.settled.store(true, Ordering::Release);
             self.activity
@@ -46,14 +46,14 @@ impl LaunchCoordinator {
         }
         self.restore_capture_status(&mut work, deadline).await?;
         if work.meta.provider == se_store::Provider::SeCode
-            && !(work.session_retired && work.capture_flushed)
+            && !(work.retirement.session_retired && work.capture.flushed)
         {
             self.restore_secode_work(&mut work, deadline).await?;
         }
         let outcome = self.observe_recovery(checkpoint, &row, deadline).await?;
         self.apply_recovery_outcome(&mut work, outcome, deadline)
             .await;
-        let complete = work.released;
+        let complete = work.custody.released;
         let job = self.retain_recovered(work)?;
         if complete {
             job.settled.store(true, Ordering::Release);
@@ -103,12 +103,12 @@ impl LaunchCoordinator {
             .recovery_metadata(row, admission.clone(), deadline)
             .await?;
         let mut work = Work::recovered(meta, admission);
-        work.active = active;
-        work.activated = activated;
-        work.session_retired = retired;
+        work.session.active = active;
+        work.session.activated = activated;
+        work.retirement.session_retired = retired;
         if let Some(release) = released {
-            work.ownership_release = Some(release);
-            work.released = true;
+            work.custody.ownership_release = Some(release);
+            work.custody.released = true;
         }
         Ok(work)
     }
@@ -120,12 +120,12 @@ impl LaunchCoordinator {
     ) {
         match outcome {
             se_proc::RecoveryOutcome::Exited(witness) => {
-                work.native_already_reconciled = true;
-                work.last_witness = Some((*witness).clone());
-                work.stop_method =
+                work.custody.reconciled = true;
+                work.custody.witness = Some((*witness).clone());
+                work.custody.method =
                     Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
                 if let Err(error) = self.finish(work, *witness, deadline).await {
-                    work.cleanup_failure = Some(error.body);
+                    work.cleanup.failure = Some(error.body);
                 }
             }
             se_proc::RecoveryOutcome::Recovered { process, record } => {
@@ -133,13 +133,13 @@ impl LaunchCoordinator {
                 // Keep native custody for outside diagnosis, never signal it.
                 work.process = Some(Arc::new(process));
                 work.record = Some(*record);
-                work.cleanup_failure = Some(error("cold exit contradiction", "the exact original process is live despite its recorded exit; owner diagnosis is required").body);
+                work.cleanup.failure = Some(error("cold exit contradiction", "the exact original process is live despite its recorded exit; owner diagnosis is required").body);
             }
             se_proc::RecoveryOutcome::Unproved { error: reason, .. } => {
-                work.cleanup_failure = Some(error("cold exit proof", format!("{reason:?}")).body)
+                work.cleanup.failure = Some(error("cold exit proof", format!("{reason:?}")).body)
             }
             _ => {
-                work.cleanup_failure =
+                work.cleanup.failure =
                     Some(error("cold exit proof", "no current outside exit witness").body)
             }
         }

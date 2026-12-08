@@ -77,9 +77,9 @@ impl LaunchCoordinator {
                 ),
             );
             let mut state = job.state.lock().await;
-            state.cleanup_failure = Some(failure.body.clone());
+            state.cleanup.failure = Some(failure.body.clone());
             if let Err(error) = self.report_capture_failure(&state, &failure).await {
-                state.cleanup_failure = Some(error.body);
+                state.cleanup.failure = Some(error.body);
             }
             drop(state);
             if !restart || job.settled.load(Ordering::Acquire) {

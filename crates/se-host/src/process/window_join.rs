@@ -17,6 +17,7 @@ impl LaunchCoordinator {
     ) -> Result<BindingWitness> {
         let cx = call(self.store.generation, deadline)?;
         let timing = work
+            .launch
             .startup_timing
             .get_or_insert_with(|| Timing::new(&request.resume));
         let outcome = self

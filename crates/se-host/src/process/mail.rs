@@ -92,7 +92,7 @@ impl LaunchCoordinator {
         work: &mut owned::Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.secode.is_none() || work.mail.flight.is_none() || !work.capture_flushed {
+        if work.secode.is_none() || work.mail.flight.is_none() || !work.capture.flushed {
             return Ok(());
         }
         let target = self.mail_target(work)?;
@@ -105,10 +105,10 @@ impl LaunchCoordinator {
         reoffer: bool,
         deadline: &Deadline,
     ) -> Result<()> {
-        if !work.active
-            || !work.activated
-            || work.session_retired
-            || work.stop_key.is_some()
+        if !work.session.active
+            || !work.session.activated
+            || work.retirement.session_retired
+            || work.custody.key.is_some()
             || work.binding.is_none()
             || work.meta.ephemeral_one_shot
         {
@@ -210,9 +210,10 @@ impl LaunchCoordinator {
             session: work.meta.session.clone(),
             epoch: self.options.epoch.clone(),
             generation: self.store.generation.get(),
-            fingerprint: work
-                .pin_hash
-                .ok_or_else(|| error("mail target", "verified launch pin is unavailable"))?,
+            fingerprint: {
+                let pin = work.cleanup.pin_hash;
+                pin.ok_or_else(|| error("mail target", "verified launch pin is unavailable"))?
+            },
         })
     }
     /// Reserve the coalesced notice. Re-offer state changes only once the

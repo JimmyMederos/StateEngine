@@ -47,13 +47,13 @@ impl LaunchCoordinator {
     pub(super) async fn flush_capture(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
         // A closed protocol stream cannot be reopened as a vendor transcript.
         // Keep its durable incomplete outcome rather than replacing it on retry.
-        if work.released
+        if work.custody.released
             && work.meta.provider == se_store::Provider::Acp
-            && let Some(failure) = &work.capture_failure
+            && let Some(failure) = &work.capture.failure
         {
             return Err(failure.clone().into());
         }
-        if work.capture_flushed || !work.meta.capture || !work.activated {
+        if work.capture.flushed || !work.meta.capture || !work.session.activated {
             return self.retire_capture(work, deadline).await;
         }
         self.capture_progress(work, deadline).await?;
@@ -63,23 +63,23 @@ impl LaunchCoordinator {
             .await
         {
             self.report_capture_failure(work, &error).await?;
-            work.capture_failure = Some(error.body.clone());
+            work.capture.failure = Some(error.body.clone());
             return Err(error);
         }
-        work.capture_flushed = true;
+        work.capture.flushed = true;
         self.retire_capture(work, deadline).await
     }
     pub(super) async fn retire_capture(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        if !work.session_retired {
+        if !work.retirement.session_retired {
             return Ok(());
         }
         // Metadata is not a native pin. An incomplete terminal source can be
         // reopened on an explicit stop retry without retaining file handles.
-        work.transcript = None;
+        work.capture.transcript = None;
         self.capture
             .retire(
                 work.session_identity(),
-                work.capture_flushed || !work.activated || !work.meta.capture,
+                work.capture.flushed || !work.session.activated || !work.meta.capture,
                 deadline,
             )
             .await
@@ -98,12 +98,12 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
-        work.capture_failure = None;
+        work.capture.failure = None;
         self.report_codex_capture_overflow(work).await?;
         let result = self.capture_progress_inner(work, deadline, capture).await;
         if let Err(error) = &result {
             self.report_capture_failure(work, error).await?;
-            work.capture_failure = Some(error.body.clone());
+            work.capture.failure = Some(error.body.clone());
         }
         result
     }
@@ -112,7 +112,7 @@ impl LaunchCoordinator {
         work: &Work,
         failure: &se_types::SeError,
     ) -> Result<()> {
-        if !work.meta.capture || !work.activated {
+        if !work.meta.capture || !work.session.activated {
             return Ok(());
         }
         // The supervisor retains the failed capture after its caller's bound.
@@ -121,7 +121,8 @@ impl LaunchCoordinator {
         let session = work.meta.session.clone();
         let admission = self.session_admission(work);
         let body = failure.body.clone();
-        let owner = work.session_retired.then(|| work.meta.owner.clone());
+        let retired = work.retirement.session_retired;
+        let owner = retired.then(|| work.meta.owner.clone());
         self.store
             .commit(admission, &diagnostic, None, move |kernel, cx| {
                 match owner {
@@ -139,11 +140,11 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<crate::TranscriptPin> {
-        if let Some(transcript) = work.transcript.clone() {
+        if let Some(transcript) = work.capture.transcript.clone() {
             return Ok(transcript);
         }
         let identity = work.session_identity();
-        let restored = if work.native_already_reconciled || work.session_retired {
+        let restored = if work.custody.reconciled || work.retirement.session_retired {
             capture.recover_binding(identity, deadline).await?
         } else {
             capture.binding(identity)?
@@ -160,7 +161,7 @@ impl LaunchCoordinator {
                 "restored binding differs from the original saved conversation",
             ));
         }
-        work.transcript = Some(transcript.clone());
+        work.capture.transcript = Some(transcript.clone());
         Ok(transcript)
     }
     async fn commit_capture_verified(
@@ -187,11 +188,11 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
-        if work.meta.provider == se_store::Provider::SeCode && work.active && !work.process_retired
-        {
+        let secode_live = work.session.active && !work.retirement.process_retired;
+        if work.meta.provider == se_store::Provider::SeCode && secode_live {
             self.deny_secode_approvals(work, deadline).await?;
         }
-        if work.capture_flushed || !work.meta.capture || !work.activated {
+        if work.capture.flushed || !work.meta.capture || !work.session.activated {
             return Ok(());
         }
         if work.meta.provider == se_store::Provider::SeCode {
@@ -204,8 +205,8 @@ impl LaunchCoordinator {
             .ensure_transcript_binding(work, deadline, capture)
             .await?;
         let admission = self.session_admission(work);
-        let result = if (work.process_retired || work.native_already_reconciled)
-            && work.last_witness.is_some()
+        let result = if (work.retirement.process_retired || work.custody.reconciled)
+            && work.custody.witness.is_some()
         {
             capture
                 .catch_up_final(
@@ -236,7 +237,7 @@ impl LaunchCoordinator {
             return Err(failure.into());
         }
         match output.value.captured {
-            Read::Present { value } => work.last_capture = Some(value),
+            Read::Present { value } => work.capture.last_event = Some(value),
             Read::Absent { .. } => {}
             Read::Unreadable { reason, .. } | Read::Unknown { what: reason } => {
                 return Err(error("final transcript capture", reason));
@@ -248,8 +249,8 @@ impl LaunchCoordinator {
         // An accepted final write can outlive its hook and precede the failure
         // diagnostic. Replaying that write leaves the cursor unchanged, so
         // acknowledge only a fresh pinned EOF observation of that failure.
-        if !work.session_retired
-            && !work.native_already_reconciled
+        if !work.retirement.session_retired
+            && !work.custody.reconciled
             && let Some(observed) = capture
                 .unresolved_at_eof(admission.clone(), deadline)
                 .await?
