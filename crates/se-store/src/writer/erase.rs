@@ -45,15 +45,7 @@ impl SqliteClient {
         }
         self.sender
             .try_send(Command::Erase(Box::new(request)))
-            .map_err(|e| {
-                fail(
-                    match e {
-                        TrySendError::Full(_) => StoreErrorCode::Backpressure,
-                        TrySendError::Disconnected(_) => StoreErrorCode::WriterClosed,
-                    },
-                    "writer did not accept the erasure; nothing was erased",
-                )
-            })?;
+            .map_err(|e| refused(e, "writer did not accept the erasure; nothing was erased"))?;
         admission.requests += 1;
         Ok(())
     }
@@ -66,7 +58,9 @@ pub(super) fn execute(
 ) -> StoreResult<()> {
     let result = match request {
         EraseRequest::Plan(events, reply) => {
-            let planned = crate::erasure::options(host)
+            let planned = host
+                .reader
+                .options()
                 .and_then(|options| crate::erasure::plan_events(&options, events, lease));
             shared.completed(0)?;
             reply.send(planned);

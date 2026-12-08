@@ -180,17 +180,7 @@ impl SqliteSnapshot {
             ));
         }
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-        let a = key(
-            &self.db,
-            principal.kind(),
-            principal.wire(),
-            if principal.kind() == "human" {
-                &[0]
-            } else {
-                &scope
-            },
-            false,
-        )?;
+        let a = crate::apply::actor_key(&self.db, &principal, &scope, false)?;
         let p = self.project_bytes()?;
         let row:Option<ResumeRow>=self.db.query_row("SELECT last_turn_seq,last_working_state_seq,last_cursor_seq,last_session_seq,unread_count,pending_effect_count,last_seq FROM resume_heads WHERE project_id=? AND principal_id=?",crate::sql_value::sql_params![p,a],|r|Ok((crate::sql_value::value(r,0)?,crate::sql_value::value(r,1)?,crate::sql_value::value(r,2)?,crate::sql_value::value(r,3)?,crate::sql_value::value(r,4)?,crate::sql_value::value(r,5)?,crate::sql_value::value(r,6)?))).optional().map_err(|error| self.read_sql(error))?;
         let pos = |s| StorePosition::new_internal(self.info.id.clone(), self.info.incarnation, s);

@@ -21,7 +21,7 @@ pub(crate) fn upgrade(
     if from >= connection::SCHEMA {
         return Ok(());
     }
-    crate::backup::run(options, lease, context, BACKUP_BOUND).map_err(|e| {
+    crate::backup::run(options, lease, context, BACKUP_BOUND, None).map_err(|e| {
         fail(
             StoreErrorCode::MigrationFailed,
             format!(

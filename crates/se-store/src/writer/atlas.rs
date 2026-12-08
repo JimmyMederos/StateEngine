@@ -40,15 +40,7 @@ impl SqliteClient {
                 reply,
                 bytes,
             }))
-            .map_err(|e| {
-                fail(
-                    match e {
-                        TrySendError::Full(_) => StoreErrorCode::Backpressure,
-                        TrySendError::Disconnected(_) => StoreErrorCode::WriterClosed,
-                    },
-                    "writer did not accept Atlas cursor work",
-                )
-            })?;
+            .map_err(|e| refused(e, "writer did not accept Atlas cursor work"))?;
         admission.bytes = next;
         admission.requests += 1;
         Ok(wait)

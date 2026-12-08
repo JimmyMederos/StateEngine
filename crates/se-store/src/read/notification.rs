@@ -53,17 +53,7 @@ impl SqliteSnapshot {
         quiet: bool,
         scope: &[u8],
     ) -> StoreResult<NotificationRecord> {
-        let id = key(
-            &self.db,
-            recipient.kind(),
-            recipient.wire(),
-            if recipient.kind() == "human" {
-                &[0]
-            } else {
-                scope
-            },
-            false,
-        )?;
+        let id = crate::apply::actor_key(&self.db, &recipient, scope, false)?;
         let row: (bool, String, Option<i64>, Option<String>) = self
             .db
             .query_row(

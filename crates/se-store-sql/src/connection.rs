@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 pub const APP: u32 = 0x53454e47;
-pub const SCHEMA: u32 = 20;
+pub const SCHEMA: u32 = 21;
 /// Oldest schema still served: 002 only adds indexes, so the same SQL reads
 /// schema 1 correctly while its host migrates it.
 pub const MIN_SCHEMA: u32 = 1;

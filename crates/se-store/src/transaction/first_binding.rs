@@ -138,17 +138,7 @@ fn existing_operations(
             .as_ref()
             .ok_or_else(|| invalid("first binding key missing"))?;
         let scope = scope_key(c, &batch.admission.scope, false)?;
-        let actor = key(
-            c,
-            batch.admission.actor.kind(),
-            batch.admission.actor.wire(),
-            if batch.admission.actor.kind() == "human" {
-                &[0]
-            } else {
-                &scope
-            },
-            false,
-        )?;
+        let actor = crate::apply::actor_key(c, &batch.admission.actor, &scope, false)?;
         let op: Option<Vec<u8>> = c.query_row("SELECT operation_id FROM operations WHERE scope_key=? AND actor_id=? AND request_key=?",rusqlite::params![scope,actor,request.key.as_str()],|row| row.get(0)).optional().map_err(sql)?;
         existing.push(op);
     }

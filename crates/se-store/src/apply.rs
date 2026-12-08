@@ -155,7 +155,12 @@ impl<'a> Ctx<'a> {
     }
 }
 /// A principal's key in its identity scope; humans are registry-wide.
-fn actor_key(c: &Connection, a: &Actor, scope: &[u8], create: bool) -> StoreResult<Vec<u8>> {
+pub(crate) fn actor_key(
+    c: &Connection,
+    a: &Actor,
+    scope: &[u8],
+    create: bool,
+) -> StoreResult<Vec<u8>> {
     key(
         c,
         a.kind(),

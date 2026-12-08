@@ -9,6 +9,9 @@ use fixture::*;
 #[path = "../../se-store/tests/support/capture_fixture.rs"]
 #[allow(dead_code, reason = "only native session setup helpers are used")]
 mod capture;
+#[path = "../../se-store/tests/support/host_fixture.rs"]
+#[allow(dead_code, reason = "only the host start and wait helpers are used")]
+mod native_host;
 
 type R<T> = Result<T, Box<dyn std::error::Error>>;
 const SOURCE_HOST: [u8; 32] = [28; 32];
@@ -330,5 +333,63 @@ fn revoked_source_gets_no_queued_reply_and_cannot_send() -> Check {
     let other = source(&w.f.a.clone(), &w.f.project.clone())?;
     remote_send(&mut w, &g1, &other, &target, &sa, "other-source")?;
     w.d.close()?;
+    Ok(())
+}
+
+/// Bug: forgetting a queued reply must not wedge the replies queued after it.
+#[test]
+fn a_forgotten_reply_does_not_wedge_the_replies_after_it() -> Check {
+    let (mut w, targets) = world()?;
+    let target = targets[0].clone();
+    let g = grant(&w.f, 60, targets)?;
+    connect(&mut w, &g, "connect")?;
+    let x = source(&w.f.b.clone(), &w.f.project.clone())?;
+    let s0 = w.session_a.clone();
+    let original = remote_send(&mut w, &g, &x, &target, &s0, "first")?;
+    let (a, sa) = (w.f.a.clone(), w.session_a.clone());
+    let forgotten = agent_message(&mut w, &a, &sa, &g.principal, Some(&original), "reply-1")?;
+    agent_message(&mut w, &a, &sa, &g.principal, Some(&original), "reply-2")?;
+    assert_eq!(queued(&w, &g, &x, &target)?, 2);
+    let World { f, d, l, .. } = w;
+    d.close()?;
+    drop(l);
+    let (mut host, lease) = native_host::host_from_existing(&f)?;
+    let plan = SqliteFactory::erasure_plan(
+        &f.options,
+        vec![EraseTarget {
+            event: forgotten.primary_event,
+            expected: rev(1)?,
+        }],
+        &*lease,
+    )?;
+    let approval = ErasureApproval {
+        erasure: plan.id,
+        owner: f.owner.clone(),
+        expected_incarnation: 1,
+        buffer_witnesses: vec![],
+        accept_named_residuals: true,
+    };
+    let report = host.erase(plan, approval, &*lease)?;
+    assert!(report.cleanup_complete, "cleanup completed: {report:?}");
+    drop(host);
+    drop(lease);
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let phase = reader.read_phase()?;
+    let page = phase.remote_replies(ReplyQuery {
+        grant_id: &g.grant,
+        revision: g.authority_revision,
+        source: &x,
+        target: &target,
+        after: None,
+        limit: 20,
+        now: now()?,
+    });
+    phase.close()?;
+    let page = page?;
+    assert_eq!(
+        page.messages.len(),
+        1,
+        "the reply after the forgotten one is delivered"
+    );
     Ok(())
 }

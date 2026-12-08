@@ -205,19 +205,19 @@ impl SqliteClient {
                 bytes,
                 materialized,
             }))
-            .map_err(|e| {
-                fail(
-                    match e {
-                        TrySendError::Full(_) => StoreErrorCode::Backpressure,
-                        TrySendError::Disconnected(_) => StoreErrorCode::WriterClosed,
-                    },
-                    "writer did not accept the operation",
-                )
-            })?;
+            .map_err(|e| refused(e, "writer did not accept the operation"))?;
         s.bytes = next;
         s.requests += 1;
         Ok(wait)
     }
+}
+/// The writer queue's refusal: a full queue is backpressure, a gone one is closed.
+fn refused<T>(error: TrySendError<T>, cause: &str) -> Box<StoreError> {
+    let code = match error {
+        TrySendError::Full(_) => StoreErrorCode::Backpressure,
+        TrySendError::Disconnected(_) => StoreErrorCode::WriterClosed,
+    };
+    fail(code, cause)
 }
 pub(crate) fn start(
     mut host: SqliteHost,

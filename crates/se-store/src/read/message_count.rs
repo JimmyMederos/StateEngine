@@ -4,19 +4,7 @@ impl SqliteSnapshot {
         self.mail_source()?;
         let project = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-        let actor_key = |actor: &Actor| {
-            key(
-                &self.db,
-                actor.kind(),
-                actor.wire(),
-                if actor.kind() == "human" {
-                    &[0]
-                } else {
-                    &scope
-                },
-                false,
-            )
-        };
+        let actor_key = |actor: &Actor| crate::apply::actor_key(&self.db, actor, &scope, false);
         let to = query.recipient.as_ref().map(actor_key).transpose()?;
         let from = query.sender.as_ref().map(actor_key).transpose()?;
         let own = self

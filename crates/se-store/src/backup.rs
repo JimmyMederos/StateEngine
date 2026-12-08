@@ -511,6 +511,7 @@ pub(crate) fn run(
     lease: &dyn RuntimeLease,
     context: BackupContext,
     duration: Duration,
+    held: Option<&crate::backup_context::Fence>,
 ) -> StoreResult<BackupReport> {
     let deadline = Instant::now()
         .checked_add(duration)
@@ -542,7 +543,7 @@ pub(crate) fn run(
     let source = reader.connect()?;
     let pre = connection::info_at(&source, &reader.path)?;
     let identity = crate::open::validate_lease(&pre, lease, LeaseMode::Host)?;
-    let pin = context.pin(&pre, &identity, &reader.path)?;
+    let pin = context.pin(&pre, &identity, &reader.path, held)?;
     let mut allocated_stage = None;
     let result = (|| {
         files.prepare_directory(root)?;
@@ -575,7 +576,8 @@ pub(crate) fn run(
         )
     })();
     if let Err(mut error) = result {
-        let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+        // Removing a store-sized staging copy gets this backup's own bound again.
+        let cleanup_deadline = Instant::now().checked_add(duration).unwrap_or(deadline);
         let cleanup_result = cleanup(files, staging, cleanup_deadline).and_then(|()| {
             allocated_stage.as_deref().map_or(Ok(()), |path| {
                 remove_if_present(files, path, cleanup_deadline)

@@ -4,10 +4,11 @@ use super::{MAX_RESIDUALS, event_key};
 use crate::{error::*, *};
 use rusqlite::{Connection, OptionalExtension};
 
-/// An interrupted erasure is planned again from its own committed manifest, so
-/// a retry resumes its cleanup instead of failing on bodies it already removed.
+/// An interrupted or completed erasure is planned again from its own committed
+/// manifest, so a retry resumes its cleanup, or reports its completion, instead
+/// of failing on bodies it already removed.
 /// Also returns the backup generations the manifest pinned, when it records them.
-pub(super) fn unfinished(
+pub(super) fn replanned(
     c: &Connection,
     targets: &[EraseTarget],
 ) -> StoreResult<Option<(ErasurePlan, Option<Vec<RecordId>>)>> {
@@ -57,7 +58,7 @@ pub(super) fn unfinished(
     {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
-            "these events belong to an unfinished erasure with a different event list; retry it with exactly its events",
+            "these events belong to an earlier erasure with a different event list; retry it with exactly its events",
         ));
     }
     let mut residuals = Vec::new();
@@ -84,15 +85,15 @@ pub(super) fn unfinished(
     };
     Ok(Some((plan, pinned_generations(&value)?)))
 }
-/// The committed manifest of an erasure that has not completed: its exact bytes,
-/// which the completion digest covers, and their parsed form.
+/// The committed manifest of an erasure: its exact bytes, which the completion
+/// digest covers, and their parsed form.
 pub(super) fn open_manifest(
     c: &Connection,
     erasure: &[u8],
 ) -> StoreResult<Option<(Vec<u8>, serde_json::Value)>> {
     let manifest: Option<Vec<u8>> = c
         .query_row(
-            "SELECT p.content FROM erasures x JOIN payloads p ON p.payload_id=x.manifest_payload WHERE x.erasure_id=? AND x.completed_seq IS NULL",
+            "SELECT p.content FROM erasures x JOIN payloads p ON p.payload_id=x.manifest_payload WHERE x.erasure_id=?",
             [erasure],
             |r| r.get(0),
         )
@@ -155,6 +156,6 @@ pub(super) fn committed_generations(
         &options.state_directory,
         info,
         requested,
-        super::deadline(options.busy_timeout)?,
+        super::deadline(super::backup_bound(options))?,
     )
 }

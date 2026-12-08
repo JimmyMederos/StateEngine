@@ -414,13 +414,7 @@ impl Engine {
         Ok(descriptors)
     }
     fn actor_key(&self, actor: &Actor, scope: &[u8]) -> StoreResult<Vec<u8>> {
-        key(
-            &self.db,
-            actor.kind(),
-            actor.wire(),
-            if actor.kind() == "human" { &[0] } else { scope },
-            true,
-        )
+        crate::apply::actor_key(&self.db, actor, scope, true)
     }
     fn optional_key(
         &self,

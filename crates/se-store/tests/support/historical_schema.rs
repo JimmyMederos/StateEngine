@@ -18,7 +18,8 @@ pub fn through(version: u32) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-/// Remove later objects without maintaining a list of future migrations.
+/// Remove later objects, and restore the historical definition of any index or
+/// trigger a later migration redefined, without listing future migrations.
 /// A retained object can deliberately obstruct a migration under test.
 pub fn remove_later_objects(
     db: &Connection,
@@ -51,6 +52,35 @@ pub fn remove_later_objects(
                     "table" | "index" | "trigger" | "view"
                 ));
                 db.execute_batch(&format!("DROP {kind} \"{}\"", name.replace('"', "\"\"")))?;
+            }
+        }
+        // A later migration may redefine an index or trigger under its old name.
+        let redefined = historical
+            .prepare(
+                "SELECT type,name,sql FROM sqlite_schema
+                 WHERE type IN ('index','trigger') AND sql IS NOT NULL",
+            )?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (kind, name, sql) in redefined {
+            let current: Option<String> = db
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
+                    [&kind, &name],
+                    |row| row.get(0),
+                )
+                .ok();
+            if current.is_some_and(|current| current != sql) && !retained.contains(&name.as_str()) {
+                db.execute_batch(&format!(
+                    "DROP {kind} \"{}\"; {sql}",
+                    name.replace('"', "\"\"")
+                ))?;
             }
         }
         Ok(())

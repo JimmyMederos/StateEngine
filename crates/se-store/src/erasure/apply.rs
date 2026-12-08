@@ -126,30 +126,7 @@ pub(crate) fn body(
             ));
         }
     };
-    let lookup = match column {
-        Some(column) => format!(
-            "SELECT p.payload_id,length(p.content) FROM {table} d JOIN payloads p ON p.payload_id=d.{column} WHERE d.event_seq=?"
-        ),
-        None => {
-            "SELECT payload_id,length(content) FROM payloads WHERE event_seq=? AND field='body'"
-                .into()
-        }
-    };
-    let found: Option<(i64, u64)> = c
-        .query_row(&lookup, [seq], |r| {
-            Ok((
-                crate::sql_value::value(r, 0)?,
-                crate::sql_value::value(r, 1)?,
-            ))
-        })
-        .optional()
-        .map_err(sql)?;
-    let Some((payload_id, bytes)) = found else {
-        return Err(fail(
-            StoreErrorCode::ContentErased,
-            "erasure target has no present body",
-        ));
-    };
+    let (payload_id, bytes) = present_body(c, table, column, seq)?;
     if bytes != original_bytes {
         return Err(fail(
             StoreErrorCode::SourceChanged,
@@ -179,7 +156,72 @@ pub(crate) fn body(
         crate::sql_value::sql_params![seq, bytes, erasure_id],
     )
     .map_err(sql)?;
+    if stored_kind == "session.turn" {
+        replays(c, seq)?;
+    }
     drop_fingerprint(c, operation)
+}
+/// The body payload still stored for an erasure target, and its size.
+fn present_body(
+    c: &Connection,
+    table: &str,
+    column: Option<&str>,
+    seq: i64,
+) -> StoreResult<(i64, u64)> {
+    let lookup = match column {
+        Some(column) => format!(
+            "SELECT p.payload_id,length(p.content) FROM {table} d JOIN payloads p ON p.payload_id=d.{column} WHERE d.event_seq=?"
+        ),
+        None => {
+            "SELECT payload_id,length(content) FROM payloads WHERE event_seq=? AND field='body'"
+                .into()
+        }
+    };
+    let found: Option<(i64, u64)> = c
+        .query_row(&lookup, [seq], |r| {
+            Ok((
+                crate::sql_value::value(r, 0)?,
+                crate::sql_value::value(r, 1)?,
+            ))
+        })
+        .optional()
+        .map_err(sql)?;
+    found.ok_or_else(|| {
+        fail(
+            StoreErrorCode::ContentErased,
+            "erasure target has no present body",
+        )
+    })
+}
+/// A capture that replayed this turn from another session recorded its source
+/// digest in the progress facts and digested the turn into its own request.
+fn replays(c: &Connection, seq: i64) -> StoreResult<()> {
+    let (turn, project): (Vec<u8>, Vec<u8>) = c
+        .query_row(
+            "SELECT d.turn_id,e.project_id FROM turn_data d JOIN events e ON e.seq=d.event_seq WHERE d.event_seq=?",
+            [seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(sql)?;
+    let turn = crate::codec::encode(&crate::codec::capture::record(turn)?)?;
+    let project = crate::identity::project_from_key(c, &project)?;
+    let progress: Vec<(i64, Vec<u8>)> = c
+        .prepare("SELECT a.event_seq,e.operation_id FROM aux_data a INDEXED BY capture_progress_natural JOIN events e ON e.seq=a.event_seq WHERE json_extract(a.facts,'$.capture_kind')='progress' AND json_extract(a.facts,'$.project')=? AND json_extract(a.facts,'$.last_turn')=?")
+        .map_err(sql)?
+        .query_map(rusqlite::params![project.as_str(), turn], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    for (event, operation) in progress {
+        let allowed = permit::body(event, "replay_evidence");
+        c.execute("UPDATE aux_data SET facts=json_set(facts,'$.replay_evidence.sha256',json('null')) WHERE event_seq=? AND json_extract(facts,'$.replay_evidence.sha256') IS NOT NULL", [event])
+            .map_err(sql)?;
+        drop(allowed);
+        drop_fingerprint(c, operation)?;
+    }
+    Ok(())
 }
 /// The request fingerprint digests the body; keep the operation, drop the digest.
 fn drop_fingerprint(c: &Connection, operation: Vec<u8>) -> StoreResult<()> {

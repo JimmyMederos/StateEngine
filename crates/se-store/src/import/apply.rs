@@ -214,17 +214,7 @@ fn alias_imported(
     }
     let s = scope_key(c, &h.scope, false)?;
     let p = project_id(c, &h.scope, false)?;
-    let id = key(
-        c,
-        principal.kind(),
-        principal.wire(),
-        if principal.kind() == "human" {
-            &[0]
-        } else {
-            &s
-        },
-        false,
-    )?;
+    let id = crate::apply::actor_key(c, &principal, &s, false)?;
     let event = key(c, "event", source.as_str(), &s, false)?;
     let exists: bool = c
         .query_row(

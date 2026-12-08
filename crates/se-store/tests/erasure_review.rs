@@ -167,12 +167,13 @@ fn forget_erases_one_body_from_database_log_and_backups() -> Check {
         Vec::<String>::new(),
         "while the writer still runs, no owned file keeps the forgotten text"
     );
-    let again = wait_until(client.erase(plan.clone(), approval(1))?, deadline())?;
-    assert!(again.is_err(), "a completed erasure does not run twice");
-    let replan = wait_until(
-        client.erasure_plan(vec![forgotten.primary_event.clone()])?,
-        deadline(),
-    )?;
+    // The forgotten event alone replans the same erasure, which reports its completion.
+    let alone = vec![forgotten.primary_event.clone()];
+    let alone = wait_until(client.erasure_plan(alone)?, deadline())??;
+    let again = wait_until(client.erase(alone, approval(1))?, deadline())??;
+    assert_eq!(again.completed_event, report.completed_event);
+    let both = vec![forgotten.primary_event.clone(), kept.primary_event.clone()];
+    let replan = wait_until(client.erasure_plan(both)?, deadline())?;
     assert!(replan.is_err(), "a forgotten body cannot be planned again");
 
     drop(wait_until(writer.drain(BUDGET), deadline())??);

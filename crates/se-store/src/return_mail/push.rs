@@ -25,7 +25,7 @@ impl ReadPhase {
             project: source.project.clone(),
             agent: source.agent.clone(),
         };
-        let mut q=self.db.prepare("SELECT o.event_seq,o.original_message_id FROM remote_reply_outbox o WHERE source_address=? AND sender_target=? AND direction='push' AND NOT EXISTS(SELECT 1 FROM remote_reply_push_delivery d WHERE d.event_seq=o.event_seq) ORDER BY o.event_seq LIMIT ?").map_err(sql)?;
+        let mut q=self.db.prepare("SELECT o.event_seq,o.original_message_id FROM remote_reply_outbox o WHERE source_address=? AND sender_target=? AND direction='push' AND NOT EXISTS(SELECT 1 FROM remote_reply_push_delivery d WHERE d.event_seq=o.event_seq) AND NOT EXISTS(SELECT 1 FROM erased_fields f WHERE f.event_seq=o.event_seq) ORDER BY o.event_seq LIMIT ?").map_err(sql)?;
         let rows = q
             .query_map(
                 rusqlite::params![encode(peer)?, encode(&sender)?, i64::from(limit)],
@@ -38,7 +38,7 @@ impl ReadPhase {
             let event=crate::read::load_event(&self.db,seq,&self.info)?;
             if event.header.scope != Scope::Project(source.project.clone()) || event.header.actor != Actor::Agent(source.agent.clone()) { return Err(denied()); }
             let EventBody::MessageSent { message,body:StoredText::Present(body),kind,quiet,.. }=event.body else {
-                return Err(fail(StoreErrorCode::Unreadable,"an outgoing remote reply body is erased or unreadable; its delivery remains unresolved"));
+                return Err(fail(StoreErrorCode::Unreadable,"an outgoing remote reply body is unreadable; its delivery remains unresolved"));
             };
             Ok(OutgoingReply { message,original:se_types::MessageId::from_bytes(original.try_into().map_err(|_|invalid("outgoing remote reply UUID"))?).map_err(invalid)?,body:body.try_into().map_err(invalid)?,kind,quiet })
         }).collect()

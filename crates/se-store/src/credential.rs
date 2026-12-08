@@ -1,17 +1,22 @@
 use crate::{error::*, identity, *};
 use se_types::Read;
 
-pub(crate) fn read_at(
-    c: &rusqlite::Connection,
-    info: &StoreInfo,
-    hash: [u8; 32],
-) -> StoreResult<Read<CredentialRecord>> {
+/// Credential lookups read only a store outside maintenance.
+fn ready(info: &StoreInfo) -> StoreResult<()> {
     if info.state != StoreState::Ready {
         return Err(fail(
             StoreErrorCode::NotReady,
             "credential lookup store is in maintenance",
         ));
     }
+    Ok(())
+}
+pub(crate) fn read_at(
+    c: &rusqlite::Connection,
+    info: &StoreInfo,
+    hash: [u8; 32],
+) -> StoreResult<Read<CredentialRecord>> {
+    ready(info)?;
     let mut q=c.prepare("SELECT c.credential_id,c.project_id,c.session_id,c.purpose,c.expires_at_us,c.activation_deadline_us,c.state,c.revision,s.agent_id,coalesce(s.state='active',0) FROM credentials c LEFT JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id WHERE c.secret_sha256=?").map_err(sql)?;
     let mut rows = q.query([hash.as_slice()]).map_err(sql)?;
     let value = if let Some(row) = rows.next().map_err(sql)? {
@@ -78,12 +83,7 @@ pub(crate) fn superseded_at(
     info: &StoreInfo,
     hash: [u8; 32],
 ) -> StoreResult<bool> {
-    if info.state != StoreState::Ready {
-        return Err(fail(
-            StoreErrorCode::NotReady,
-            "credential lookup store is in maintenance",
-        ));
-    }
+    ready(info)?;
     c.query_row("SELECT EXISTS(SELECT 1 FROM credentials c JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id JOIN sessions later ON later.project_id=s.project_id AND later.agent_id=s.agent_id AND later.first_seq>s.first_seq WHERE c.secret_sha256=?)",[hash.as_slice()],|r|r.get(0)).map_err(sql)
 }
 
@@ -95,11 +95,6 @@ pub(crate) fn stop_unproved_at(
     info: &StoreInfo,
     hash: [u8; 32],
 ) -> StoreResult<bool> {
-    if info.state != StoreState::Ready {
-        return Err(fail(
-            StoreErrorCode::NotReady,
-            "credential lookup store is in maintenance",
-        ));
-    }
+    ready(info)?;
     c.query_row("SELECT EXISTS(SELECT 1 FROM credentials c JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id JOIN processes p INDEXED BY processes_live ON p.project_id=c.project_id AND p.state='stop-unproved' AND p.ownership_released=0 AND p.state NOT IN ('exited','historical') JOIN process_data d ON d.event_seq=p.last_seq AND d.principal_id=s.agent_id WHERE c.secret_sha256=?)",[hash.as_slice()],|r|r.get(0)).map_err(sql)
 }

@@ -46,7 +46,7 @@ impl ReadPhase {
             return Err(denied());
         }
         super::admit_source(&self.db, Some(source))?;
-        let mut q = self.db.prepare("SELECT event_seq,original_message_id FROM remote_reply_outbox WHERE source_address=? AND sender_target=? AND direction='pull' AND event_seq>? ORDER BY event_seq LIMIT ?").map_err(sql)?;
+        let mut q = self.db.prepare("SELECT event_seq,original_message_id FROM remote_reply_outbox o WHERE source_address=? AND sender_target=? AND direction='pull' AND event_seq>? AND NOT EXISTS(SELECT 1 FROM erased_fields f WHERE f.event_seq=o.event_seq) ORDER BY event_seq LIMIT ?").map_err(sql)?;
         let rows = q
             .query_map(
                 rusqlite::params![
@@ -74,7 +74,7 @@ impl ReadPhase {
             else {
                 return Err(fail(
                     StoreErrorCode::Unreadable,
-                    "a queued remote reply body is erased or unreadable; restore retained mail before advancing its cursor",
+                    "a queued remote reply body is unreadable; restore retained mail before advancing its cursor",
                 ));
             };
             if event.header.scope != Scope::Project(target.project.clone())

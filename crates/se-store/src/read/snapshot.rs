@@ -289,17 +289,7 @@ impl Snapshot for SqliteSnapshot {
     fn grant(&mut self, principal: Actor, grant: GrantKey) -> StoreResult<Read<ProjectionRecord>> {
         self.require_local_port()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-        let a = key(
-            &self.db,
-            principal.kind(),
-            principal.wire(),
-            if principal.kind() == "human" {
-                &[0]
-            } else {
-                &scope
-            },
-            false,
-        )?;
+        let a = crate::apply::actor_key(&self.db, &principal, &scope, false)?;
         self.head_with(
             "grants",
             "scope_key=? AND principal_id=? AND grant_key=?",
@@ -412,17 +402,7 @@ impl Snapshot for SqliteSnapshot {
             ));
         }
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
-        let a = key(
-            &self.db,
-            actor.kind(),
-            actor.wire(),
-            if actor.kind() == "human" {
-                &[0]
-            } else {
-                &scope
-            },
-            false,
-        )?;
+        let a = crate::apply::actor_key(&self.db, &actor, &scope, false)?;
         let op:Option<Vec<u8>>=self.db.query_row("SELECT operation_id FROM operations WHERE scope_key=? AND actor_id=? AND request_key=? AND erased=0",crate::sql_value::sql_params![scope,a,request.as_str()],|r|crate::sql_value::value(r,0)).optional().map_err(|error| self.read_sql(error))?;
         match op {
             Some(op) => Ok(Read::Present {

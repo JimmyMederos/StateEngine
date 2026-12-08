@@ -8,7 +8,7 @@ mod residuals;
 mod resume;
 use crate::{connection, error::*, open::SqliteHost, *};
 use residuals::{atlas, inventory, recipient_transcripts, residual, same_inventory};
-use resume::{committed_generations, open_manifest, pinned_generations, unfinished};
+use resume::{committed_generations, open_manifest, pinned_generations, replanned};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::{EventId, HumanId};
 use sha2::{Digest, Sha256};
@@ -204,12 +204,26 @@ fn observe(
         }
     }
     let project = project.ok_or_else(|| invalid("forget needs at least one event"))?;
-    let id = crate::identity::wire(c, "project", &project, &[0])?;
     Ok(Observed {
-        scope: Scope::Project(id.parse().map_err(invalid)?),
+        scope: Scope::Project(crate::identity::project_from_key(c, &project)?),
         bodies,
         residuals,
     })
+}
+/// A read-only connection bound to this store, for planning.
+fn planning_reader(options: &StoreOptions) -> StoreResult<(crate::open::SqliteReader, Connection)> {
+    let slots = std::num::NonZeroU32::new(2).ok_or_else(|| invalid("reader capacity"))?;
+    let mut reader =
+        crate::open::SqliteReader::with_slots(options, crate::read_slots::ReadSlots::new(slots)?)?;
+    reader.bind_identity()?;
+    let c = reader.connect()?;
+    Ok((reader, c))
+}
+/// How long one backup step may take: a call bound plus the time a copy, a
+/// validation or a digest of a store this size needs.
+fn backup_bound(options: &StoreOptions) -> Duration {
+    let size = crate::backup_allowance::backup_allowance(&options.state_directory);
+    options.busy_timeout.max(BACKUP_WAIT).saturating_add(size)
 }
 fn deadline(timeout: Duration) -> StoreResult<Instant> {
     Instant::now()
@@ -221,14 +235,7 @@ pub(crate) fn plan(
     targets: Vec<EraseTarget>,
     lease: &dyn RuntimeLease,
 ) -> StoreResult<ErasurePlan> {
-    let mut reader = crate::open::SqliteReader::with_slots(
-        options,
-        crate::read_slots::ReadSlots::new(
-            std::num::NonZeroU32::new(2).ok_or_else(|| invalid("reader capacity"))?,
-        )?,
-    )?;
-    reader.bind_identity()?;
-    let c = reader.connect()?;
+    let (reader, c) = planning_reader(options)?;
     let info = connection::info_at(&c, &reader.path)?;
     crate::open::validate_lease(&info, lease, LeaseMode::Host)?;
     let se_types::Read::Present { value: database } =
@@ -244,7 +251,7 @@ pub(crate) fn plan(
     let required =
         |generations: &[RecordId]| database.len().saturating_mul(1 + generations.len() as u64);
     // A committed erasure is planned from its own record before any live inventory.
-    if let Some((resumed, pinned)) = unfinished(&c, &targets)? {
+    if let Some((resumed, pinned)) = replanned(&c, &targets)? {
         let owned_generations =
             committed_generations(&c, &resumed.id, pinned, lease, options, &info)?;
         return Ok(ErasurePlan {
@@ -273,14 +280,7 @@ pub(crate) fn plan_events(
     events: Vec<EventId>,
     lease: &dyn RuntimeLease,
 ) -> StoreResult<ErasurePlan> {
-    let mut reader = crate::open::SqliteReader::with_slots(
-        options,
-        crate::read_slots::ReadSlots::new(
-            std::num::NonZeroU32::new(2).ok_or_else(|| invalid("reader capacity"))?,
-        )?,
-    )?;
-    reader.bind_identity()?;
-    let c = reader.connect()?;
+    let (_reader, c) = planning_reader(options)?;
     let mut targets = Vec::with_capacity(events.len());
     for event in events {
         let revision: Option<u64> = c
@@ -363,47 +363,54 @@ fn commit(host: &mut SqliteHost, batch: AtomicBatch) -> StoreResult<CommitReceip
         .pop()
         .ok_or_else(|| invalid("erasure commit returned no receipt"))?
 }
-fn requested(host: &SqliteHost, erasure: &RecordId) -> StoreResult<Option<bool>> {
-    let key = erasure.as_bytes();
-    host.engine
-        .db
+/// Whether the erasure's request committed, and its completion event once it
+/// completed. Completion events are derived, so their IDs are canonical.
+fn recorded(host: &SqliteHost, erasure: &RecordId) -> StoreResult<Option<Option<EventId>>> {
+    let db = &host.engine.db;
+    let row: Option<Option<Vec<u8>>> = db
         .query_row(
-            "SELECT completed_seq IS NOT NULL FROM erasures WHERE erasure_id=?",
-            [key.to_vec()],
-            |r| crate::sql_value::value(r, 0),
+            "SELECT e.event_id FROM erasures x LEFT JOIN events e ON e.seq=x.completed_seq WHERE x.erasure_id=?",
+            [erasure.as_bytes().to_vec()],
+            |r| r.get(0),
         )
         .optional()
-        .map_err(sql)
+        .map_err(sql)?;
+    let event = |id: Vec<u8>| -> StoreResult<EventId> {
+        let wire = crate::identity::wire(db, "event", &id, &[0])?;
+        wire.parse().map_err(invalid)
+    };
+    row.map(|id| id.map(event).transpose()).transpose()
 }
 /// Rewrites the database without free pages, then empties the write-ahead log.
-fn rewrite(host: &mut SqliteHost, lease: &dyn RuntimeLease) -> StoreResult<bool> {
-    host.engine.db.execute_batch("VACUUM").map_err(|error| {
+/// The rewrite copies only live rows, with the erased bodies already gone, and
+/// its temporary copy is as large as the store, so it goes to a file, not memory.
+fn rewrite(host: &mut SqliteHost, lease: &dyn RuntimeLease) -> StoreResult<()> {
+    let (db, path) = (&host.engine.db, &host.reader.path);
+    connection::set_temp_store(db, path, false)?;
+    host.engine.temp_store_memory = false;
+    let vacuumed = db.execute_batch("VACUUM");
+    let restored = connection::set_temp_store(db, path, true);
+    host.engine.temp_store_memory = restored.is_ok();
+    vacuumed.map_err(|error| {
         let mut error = sql(error);
         error.code = StoreErrorCode::ErasurePhysicalGuaranteeUnavailable;
         error
     })?;
+    restored?;
     let until = Instant::now() + host.engine.timeout;
     loop {
         let report = host.checkpoint(CheckpointMode::Truncate, lease)?;
         if !report.busy && report.checkpointed_frames >= report.wal_frames {
-            return Ok(true);
+            return Ok(());
         }
         if Instant::now() >= until {
-            return Ok(false);
+            return Err(fail(
+                StoreErrorCode::Busy,
+                "a reader kept the write-ahead log from emptying after the database rewrite",
+            ));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-pub(crate) fn options(host: &SqliteHost) -> StoreResult<StoreOptions> {
-    Ok(StoreOptions {
-        state_directory: host
-            .reader
-            .path
-            .parent()
-            .ok_or_else(|| invalid("state path parent"))?
-            .to_path_buf(),
-        busy_timeout: host.reader.timeout,
-    })
 }
 /// Commits the request and every body removal as one transaction, with freed
 /// pages zeroed as they are released.
@@ -462,15 +469,17 @@ fn request(
 }
 /// How long erasure waits for one backup copy to finish.
 const BACKUP_WAIT: Duration = Duration::from_secs(60);
-/// Each new backup retires the oldest of at most two, so two fresh copies
-/// replace every generation taken before the erasure. `retired` counts the
-/// pinned generations witnessed gone, removed by these backups or absent on
-/// disk, as each is confirmed, so a later failure keeps the count so far.
+/// Each new backup retires the oldest of at most two, so two fresh copies, each
+/// taken under the erasure's own fence, replace every generation taken before
+/// the erasure. `retired` counts the pinned generations witnessed gone, removed
+/// by these backups or absent on disk, as each is confirmed, so a later failure
+/// keeps the count so far.
 fn replace_backups(
     host: &SqliteHost,
     lease: &dyn RuntimeLease,
     options: &StoreOptions,
     owned: &[RecordId],
+    fence: &crate::backup_context::Fence,
     retired: &mut usize,
 ) -> StoreResult<()> {
     let mut witnessed: Vec<RecordId> = Vec::new();
@@ -495,8 +504,8 @@ fn replace_backups(
         if *retired == owned.len() {
             break;
         }
-        let timeout = options.busy_timeout.max(BACKUP_WAIT);
-        let report = crate::backup::run(options, lease, host.context.clone(), timeout)?;
+        let (context, bound) = (host.context.clone(), backup_bound(options));
+        let report = crate::backup::run(options, lease, context, bound, Some(fence))?;
         witness(&report.removed, retired)?;
     }
     Ok(())
@@ -509,18 +518,10 @@ pub(crate) fn erase(
 ) -> StoreResult<ErasureReport> {
     host.engine
         .reopen(&host.reader.path, host.reader.timeout, lease)?;
-    host.engine.temp_store_memory = false;
-    connection::set_temp_store(&host.engine.db, &host.reader.path, false)?;
-    let result = erase_with_file_temp_store(host, plan, approval, lease);
-    host.engine.ensure_memory_temp_store();
-    result
-}
-fn erase_with_file_temp_store(
-    host: &mut SqliteHost,
-    plan: ErasurePlan,
-    approval: ErasureApproval,
-    lease: &dyn RuntimeLease,
-) -> StoreResult<ErasureReport> {
+    // While bodies are removed, temporary tables and indices stay in memory, read
+    // back as such, so no page holding an erased body spills to a file.
+    connection::set_temp_store(&host.engine.db, &host.reader.path, true)?;
+    host.engine.temp_store_memory = true;
     let info = connection::info(&host.engine.db)?;
     crate::open::validate_lease(&info, lease, LeaseMode::Host)?;
     if approval.erasure != plan.id || approval.expected_incarnation != info.incarnation {
@@ -535,13 +536,8 @@ fn erase_with_file_temp_store(
             "copies outside StateEngine's custody remain; review them and confirm to forget anyway",
         ));
     }
-    let options = options(host)?;
-    if requested(host, &plan.id)? == Some(true) {
-        return Err(fail(
-            StoreErrorCode::InvalidTransition,
-            "this erasure already completed",
-        ));
-    }
+    let options = host.reader.options()?;
+    let recorded = recorded(host, &plan.id)?;
     let mut report = ErasureReport {
         erasure: plan.id,
         completed_event: None,
@@ -552,14 +548,20 @@ fn erase_with_file_temp_store(
         backups_replaced: 0,
         cleanup_failure: None,
     };
-    // No backup copies or publishes while this is held: one already running finishes
-    // first, and none starts until the bodies are gone. The final residual check and
-    // the generations to replace are both read under it, before anything commits. A
-    // committed erasure that cannot take it yet still reports its bodies as gone.
-    let committed = requested(host, &plan.id)?.is_some();
-    let fence = match deadline(options.busy_timeout.max(BACKUP_WAIT))
-        .and_then(|until| host.context.fence(until))
-    {
+    // A replayed request reports its completed erasure again; nothing runs twice.
+    if let Some(Some(event)) = recorded {
+        report.cleanup_complete = true;
+        report.completed_event = Some(event);
+        report.backups_replaced = plan.owned_generations.len();
+        return Ok(report);
+    }
+    // No other backup copies or publishes while this is held: one already running
+    // finishes first, and none starts until the rewrite and the replacement copies,
+    // which borrow it, are done. The final residual check and the generations to
+    // replace are both read under it, before anything commits. A committed erasure
+    // that cannot take it yet still reports its bodies as gone.
+    let committed = recorded.is_some();
+    let fence = match deadline(backup_bound(&options)).and_then(|until| host.context.fence(until)) {
         Ok(fence) => fence,
         Err(error) if committed => {
             report.cleanup_failure = Some(error.cause);
@@ -592,7 +594,6 @@ fn erase_with_file_temp_store(
         // its request pinned; nothing is re-planned.
         resumed_generations(host, lease, &options, &info, &plan.id)
     };
-    drop(fence);
     // The bodies are gone from here on: a later failure leaves cleanup incomplete and
     // says why, rather than reading as if nothing happened.
     let outcome = owned.and_then(|owned| {
@@ -603,9 +604,11 @@ fn erase_with_file_temp_store(
             plan: &plan,
             approval: &approval,
             owned: &owned,
+            fence: &fence,
         }
         .run(host, &mut report)
     });
+    drop(fence);
     if let Err(error) = outcome {
         report.cleanup_complete = false;
         report.completed_event = None;
@@ -623,7 +626,7 @@ fn generations(
         lease.files(),
         &options.state_directory,
         &info.id,
-        deadline(options.busy_timeout)?,
+        deadline(backup_bound(options))?,
     )
 }
 /// The generations a committed request replaces, read under the backup fence.
@@ -648,6 +651,7 @@ struct Cleanup<'a> {
     plan: &'a ErasurePlan,
     approval: &'a ErasureApproval,
     owned: &'a [RecordId],
+    fence: &'a crate::backup_context::Fence,
 }
 impl Cleanup<'_> {
     fn run(&self, host: &mut SqliteHost, report: &mut ErasureReport) -> StoreResult<()> {
@@ -658,13 +662,20 @@ impl Cleanup<'_> {
             plan,
             approval,
             owned,
+            fence,
         } = *self;
-        if !rewrite(host, lease)? {
-            return Ok(());
-        }
-        replace_backups(host, lease, options, owned, &mut report.backups_replaced)?;
+        rewrite(host, lease)?;
+        let replaced = &mut report.backups_replaced;
+        replace_backups(host, lease, options, owned, fence, replaced)?;
         if report.backups_replaced != owned.len() {
-            return Ok(());
+            return Err(fail(
+                StoreErrorCode::BackupFailed,
+                format!(
+                    "{} of {} backup copies taken before the erasure were replaced",
+                    report.backups_replaced,
+                    owned.len()
+                ),
+            ));
         }
         // The digest covers the manifest exactly as its request committed it.
         let (manifest, _) = open_manifest(&host.engine.db, plan.id.as_bytes())?
@@ -707,6 +718,6 @@ fn event_scope(host: &SqliteHost, plan: &ErasurePlan) -> StoreResult<Scope> {
             |r| crate::sql_value::value(r, 0),
         )
         .map_err(sql)?;
-    let id = crate::identity::wire(&host.engine.db, "project", &project, &[0])?;
-    Ok(Scope::Project(id.parse().map_err(invalid)?))
+    let id = crate::identity::project_from_key(&host.engine.db, &project)?;
+    Ok(Scope::Project(id))
 }

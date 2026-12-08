@@ -18,9 +18,10 @@ pub(crate) struct State {
     pub pinned: AtomicBool,
     pub abort: AtomicBool,
 }
-pub(crate) struct Pin(BackupContext);
+/// A backup's reservation; it owns the pending slot unless a held fence lent it.
+pub(crate) struct Pin(BackupContext, bool);
 /// The pending-backup reservation held without a copy: while it lives, no backup is
-/// copying or publishing a generation.
+/// copying or publishing a generation except one its holder lends the slot to.
 pub(crate) struct Fence(BackupContext);
 impl Drop for Fence {
     fn drop(&mut self) {
@@ -31,7 +32,9 @@ impl Drop for Pin {
     fn drop(&mut self) {
         self.0.state.abort.store(false, Ordering::Release);
         self.0.state.pinned.store(false, Ordering::Release);
-        self.0.state.pending.store(false, Ordering::Release);
+        if self.1 {
+            self.0.state.pending.store(false, Ordering::Release);
+        }
     }
 }
 impl BackupContext {
@@ -59,6 +62,7 @@ impl BackupContext {
         info: &StoreInfo,
         lease: &LeaseIdentity,
         path: &std::path::Path,
+        held: Option<&Fence>,
     ) -> StoreResult<Pin> {
         if info.id != self.state.store
             || info.incarnation != self.state.incarnation
@@ -71,18 +75,32 @@ impl BackupContext {
                 "backup context/store/path/generation differs",
             ));
         }
-        self.state
-            .pending
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| {
-                fail(
-                    StoreErrorCode::Backpressure,
-                    "one backup generation is already pending",
-                )
-            })?;
+        // A caller holding this context's fence lends its slot, so no other
+        // backup can start between the caller's work and this copy.
+        let owned = match held {
+            Some(fence) if Arc::ptr_eq(&fence.0.state, &self.state) => false,
+            Some(_) => {
+                return Err(fail(
+                    StoreErrorCode::GenerationChanged,
+                    "the held backup fence belongs to another store context",
+                ));
+            }
+            None => {
+                self.state
+                    .pending
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .map_err(|_| {
+                        fail(
+                            StoreErrorCode::Backpressure,
+                            "one backup generation is already pending",
+                        )
+                    })?;
+                true
+            }
+        };
         self.state.abort.store(false, Ordering::Release);
         self.state.pinned.store(true, Ordering::Release);
-        Ok(Pin(self.clone()))
+        Ok(Pin(self.clone(), owned))
     }
     /// Waits until `deadline` for a running backup to finish publishing, then holds its slot.
     pub(crate) fn fence(&self, deadline: std::time::Instant) -> StoreResult<Fence> {

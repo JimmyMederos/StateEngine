@@ -12,17 +12,7 @@ pub(crate) fn lookup(
     info: &StoreInfo,
 ) -> StoreResult<Option<CommitReceipt>> {
     let scope = scope_key(c, &batch.admission.scope, false)?;
-    let actor = key(
-        c,
-        batch.admission.actor.kind(),
-        batch.admission.actor.wire(),
-        if batch.admission.actor.kind() == "human" {
-            &[0]
-        } else {
-            &scope
-        },
-        false,
-    )?;
+    let actor = crate::apply::actor_key(c, &batch.admission.actor, &scope, false)?;
     if let Some(request) = &batch.request {
         let found:Option<StoredRequest>=c.query_row("SELECT operation_id,fingerprint,fingerprint_codec,erased FROM operations WHERE scope_key=? AND actor_id=?
                     AND request_key=?",crate::sql_value::sql_params![scope,actor,request.key.as_str()],|r|Ok(StoredRequest { op:crate::sql_value::value(r,0)?,digest:crate::sql_value::value(r,1)?,version:crate::sql_value::value(r,2)?,erased:crate::sql_value::value(r,3)? })).optional().map_err(sql)?;

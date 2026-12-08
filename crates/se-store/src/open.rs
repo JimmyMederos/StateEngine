@@ -58,6 +58,14 @@ impl SqliteReader {
             slots,
         })
     }
+    /// The options this reader was opened with.
+    pub(crate) fn options(&self) -> StoreResult<StoreOptions> {
+        let parent = self.path.parent();
+        Ok(StoreOptions {
+            state_directory: parent.ok_or_else(|| invalid("state path parent"))?.into(),
+            busy_timeout: self.timeout,
+        })
+    }
     pub(crate) fn connect(&self) -> StoreResult<Connection> {
         match se_proc::NativeFileIdentity::observe(&self.path) {
             Ok(named) => self.require_identity(named)?,
@@ -290,7 +298,7 @@ impl StoreFactory for SqliteFactory {
         context: BackupContext,
         deadline: Duration,
     ) -> StoreResult<BackupReport> {
-        crate::backup::run(options, &*lease, context, deadline)
+        crate::backup::run(options, &*lease, context, deadline, None)
     }
     fn erasure_plan(
         options: &StoreOptions,
@@ -358,17 +366,7 @@ impl ReadStore for SqliteReader {
         phase.finish(result)
     }
     fn inspect_backups(&self, b: ReadBudget) -> StoreResult<Page<Read<BackupGeneration>>> {
-        SqliteFactory::inspect_backups(
-            &StoreOptions {
-                state_directory: self
-                    .path
-                    .parent()
-                    .ok_or_else(|| invalid("state path parent"))?
-                    .to_path_buf(),
-                busy_timeout: self.timeout,
-            },
-            b,
-        )
+        SqliteFactory::inspect_backups(&self.options()?, b)
     }
 }
 macro_rules! delegate_reads {
@@ -571,20 +569,8 @@ impl HostStore for SqliteHost {
                 "clean-close deadline is zero",
             ));
         }
-        let report = crate::backup::run(
-            &StoreOptions {
-                state_directory: self
-                    .reader
-                    .path
-                    .parent()
-                    .ok_or_else(|| invalid("state path parent"))?
-                    .to_path_buf(),
-                busy_timeout: self.reader.timeout,
-            },
-            lease,
-            self.context.clone(),
-            deadline,
-        )?;
+        let options = self.reader.options()?;
+        let report = crate::backup::run(&options, lease, self.context.clone(), deadline, None)?;
         if start.elapsed() >= deadline {
             return Err(fail(
                 StoreErrorCode::BackupFailed,
