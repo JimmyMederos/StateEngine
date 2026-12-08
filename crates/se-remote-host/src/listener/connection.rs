@@ -40,7 +40,7 @@ pub(super) async fn serve(
             .set_nodelay(true)
             .map_err(|_| unavailable("client TCP setup failed"))?;
         let io = BudgetIo::new(socket, controls.clone());
-        let io = io::CloseObserved::new(FramedIo::new(io, controls.clone()), output.clone());
+        let io = io::CloseObserved::new(FramedIo::new(io), output.clone());
         let config = WebSocketConfig::default()
             .read_buffer_size(8192)
             .write_buffer_size(0)
@@ -56,7 +56,6 @@ pub(super) async fn serve(
         let socket = tokio_tungstenite::accept_hdr_async_with_config(io, callback, Some(config))
             .await
             .map_err(|_| unavailable("client HTTP Upgrade refused"))?;
-        controls.framing();
         Ok::<_, SeError>(socket)
     })
     .await

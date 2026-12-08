@@ -80,9 +80,12 @@ impl Client {
         }
         if let Some(old) = current.as_ref() {
             old.close().await?;
-            old.check_retry()?;
+            // Report a terminal failure once, then forget it: keeping the
+            // closed connection would refuse every later call with it forever.
+            let terminal = old.check_retry();
+            *current = None;
+            terminal?;
         }
-        *current = None;
         let socket = self
             .peer
             .open(self.route.clone(), &self.device, self.signer.clone())

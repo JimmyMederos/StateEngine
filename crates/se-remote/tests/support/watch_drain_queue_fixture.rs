@@ -55,6 +55,10 @@ impl Queue {
         let bytes = wire::encode(&frame, Phase::Authenticated)?.len();
         self.connection.shared.deliver(frame, bytes)
     }
+    /// End the connection with a terminal (non-listener) failure.
+    pub fn fail(&self, error: SeError) {
+        self.connection.shared.close_error(error);
+    }
     pub fn available_bytes(&self) -> usize {
         self.connection.shared.inbound_bytes.available_permits()
     }

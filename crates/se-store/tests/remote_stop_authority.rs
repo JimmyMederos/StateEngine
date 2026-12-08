@@ -332,3 +332,32 @@ fn writer_refuses_a_stop_that_waited_past_machine_grant_expiry() -> Check {
     drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
     Ok(())
 }
+
+#[test]
+fn a_source_agent_that_only_launched_is_listed_for_its_owner_to_revoke() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(8)?, lease)?;
+    let client = writer.client();
+    let (grant, owner, source) = pairing(&f, GRANT_INACTIVITY_US)?;
+    connect(&f, &client, grant)?;
+    let origin = RemoteAttribution {
+        source: Some(source.clone()),
+        ..owner
+    };
+    let target = RemoteTarget {
+        project: f.project.clone(),
+        agent: f.b.clone(),
+    };
+    // This source agent never sent mail; its launch alone must list it.
+    launch(&f, &client, &origin, target, 12)?;
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let (contacts, more) = reader.read_phase()?.remote_source_contacts(None, 10)?;
+    assert!(!more);
+    assert!(
+        contacts.iter().any(|c| c.address == source.address()),
+        "a launching source agent is absent from the permissions listing"
+    );
+    Ok(())
+}

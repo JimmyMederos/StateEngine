@@ -29,14 +29,21 @@ use diagnostics::read_errors;
 pub use transfer::upload;
 
 /// Require an already trusted host key on every StateEngine SSH channel.
-pub const TRUSTED_HOST_OPTIONS: [&str; 6] = [
+pub const TRUSTED_HOST_OPTIONS: [&str; 10] = [
     "-o",
     "BatchMode=yes",
     "-o",
     "StrictHostKeyChecking=yes",
-    // A pre-existing SSH master may have connected under weaker policy.
+    // A pre-existing SSH master may have connected under weaker policy, and a
+    // `ControlMaster auto` in the user's config must not leave this channel
+    // (or its `-L` forward) running as a background master after it ends.
     "-o",
     "ControlPath=none",
+    "-o",
+    "ControlMaster=no",
+    // The remote host never gets the user's agent, whatever their config says.
+    "-o",
+    "ForwardAgent=no",
 ];
 
 pub fn client(program: impl AsRef<std::ffi::OsStr>) -> Command {

@@ -87,21 +87,21 @@ impl Forward {
                 "cannot start SSH; install the system SSH client and check the saved destination",
             )
         })?;
-        self.diagnostics = child.stderr.take().map(Diagnostics::start);
-        self.child = Some(child);
-        if self.diagnostics.is_none() {
+        let Some(mut diagnostics) = child.stderr.take().map(Diagnostics::start) else {
+            self.child = Some(child);
             self.close().await?;
             return Err(unavailable("the owned SSH diagnostic pipe is absent"));
-        }
+        };
         // Readiness carries no application credential. The short-lived SSH
         // authorization below must still confirm the actual native channel;
         // a foreign listener cannot turn this TCP probe into authenticated data.
+        // The child stays local until it is ready: a cancelled wait drops (and
+        // kills) it rather than leaving an unverified forward to be reused.
         let ready = timeout(Duration::from_secs(15), async {
             loop {
-                let running = self.child.as_mut().ok_or_else(|| unavailable("owned SSH process is absent"))?
-                    .try_wait().map_err(|_| unavailable("cannot inspect SSH readiness"))?.is_none();
+                let running = child.try_wait().map_err(|_| unavailable("cannot inspect SSH readiness"))?.is_none();
                 if !running {
-                    if let Some(error) = self.forwarding_refusal().await {
+                    if let Some(error) = diagnostics.forwarding_refusal(self.config.remote_port).await {
                         return Err(error);
                     }
                     return Err(unavailable("SSH forwarding failed; check authentication, host-key trust and forwarding permission"));
@@ -113,6 +113,7 @@ impl Forward {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }).await;
+        (self.child, self.diagnostics) = (Some(child), Some(diagnostics));
         match ready {
             Ok(Ok(())) => Ok(()),
             result => {

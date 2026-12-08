@@ -42,6 +42,15 @@ pub(super) async fn execute(
         deadline,
     )
     .await?;
+    if matches!(operation, se_core::ops::AnyOp::RemoteLaunch(_)) {
+        super::store::Store::for_execution(context)
+            .read(
+                call.admission.clone(),
+                deadline,
+                se_core::remote::admit_source_launch,
+            )
+            .await?;
+    }
     if let se_core::ops::AnyOp::RemoteDelegate(input) = &mut operation {
         admit_delegate(
             context,

@@ -77,6 +77,7 @@ async fn exchange(
         let mut challenge = [0u8; 32];
         se_proc::fill_entropy(&mut challenge).map_err(|_| failed())?;
         let request = challenge_request(proof, &challenge, &authority)?;
+        sender.ready().await.map_err(|_| failed())?;
         let response = sender.send_request(request).await.map_err(|_| failed())?;
         if !response.status().is_success() {
             return Err(failed());
@@ -114,6 +115,9 @@ async fn exchange(
             .header(header::CONTENT_TYPE, "application/json")
             .body(Full::new(Bytes::from(payload)))
             .map_err(|_| failed())?;
+        // The connection returns to idle only after the driver task has
+        // processed the first response; sending before then fails.
+        sender.ready().await.map_err(|_| failed())?;
         let response = sender.send_request(request).await.map_err(|_| failed())?;
         let status = response.status();
         let limit = if status.is_success() {

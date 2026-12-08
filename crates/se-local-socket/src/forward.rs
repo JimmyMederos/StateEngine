@@ -8,8 +8,9 @@
 //! socket, and the client's own protocol runs end to end. The stock server keeps
 //! a running turn when a client connection closes, so a host that dies or
 //! restarts loses only its connection; the next host connects again and resumes
-//! the thread. The forwarder ends only when the server ends a connection first,
-//! because that means the server is gone. The socket is AF_UNIX on Windows too.
+//! the thread. A server that closes one connection (a clean WebSocket close)
+//! still serves; the forwarder ends only once the control socket refuses a
+//! fresh connection, as the server is then gone. AF_UNIX on Windows too.
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
@@ -34,31 +35,23 @@ struct ExpectedPeer {
 }
 
 fn parse_expected_peer(flags: &[OsString]) -> io::Result<Option<ExpectedPeer>> {
-    let mut pid: Option<u32> = None;
-    let mut birth: Option<u64> = None;
+    fn set<T: std::str::FromStr>(slot: &mut Option<T>, raw: &str, name: &str) -> io::Result<()> {
+        if slot.is_some() {
+            return Err(io::Error::other(format!("duplicate --{name} argument")));
+        }
+        let parsed = raw.parse().ok();
+        *slot = Some(parsed.ok_or_else(|| io::Error::other(format!("invalid --{name} argument")))?);
+        Ok(())
+    }
+    let (mut pid, mut birth) = (None::<u32>, None::<u64>);
     for flag in flags {
         let text = flag
             .to_str()
             .ok_or_else(|| io::Error::other("non-UTF-8 forwarder argument"))?;
         if let Some(raw) = text.strip_prefix("--expected-peer-pid=") {
-            if pid.is_some() {
-                return Err(io::Error::other("duplicate --expected-peer-pid argument"));
-            }
-            let parsed = raw
-                .parse::<u32>()
-                .ok()
-                .filter(|&v| v != 0)
-                .ok_or_else(|| io::Error::other("invalid --expected-peer-pid argument"))?;
-            pid = Some(parsed);
+            set(&mut pid, raw, "expected-peer-pid")?;
         } else if let Some(raw) = text.strip_prefix("--expected-peer-birth=") {
-            if birth.is_some() {
-                return Err(io::Error::other("duplicate --expected-peer-birth argument"));
-            }
-            let parsed = raw
-                .parse::<u64>()
-                .ok()
-                .ok_or_else(|| io::Error::other("invalid --expected-peer-birth argument"))?;
-            birth = Some(parsed);
+            set(&mut birth, raw, "expected-peer-birth")?;
         } else {
             return Err(io::Error::other(
                 "the forwarder takes a downstream socket, a control socket, and optional expected peer flags",
@@ -67,6 +60,7 @@ fn parse_expected_peer(flags: &[OsString]) -> io::Result<Option<ExpectedPeer>> {
     }
     match (pid, birth) {
         (None, None) => Ok(None),
+        (Some(0), _) => Err(io::Error::other("invalid --expected-peer-pid argument")),
         (Some(pid), birth) => Ok(Some(ExpectedPeer { pid, birth })),
         (None, Some(_)) => Err(io::Error::other(
             "--expected-peer-birth requires --expected-peer-pid",
@@ -155,7 +149,13 @@ fn pump(from: &mut impl Read, to: &mut impl Write) -> End {
     }
 }
 
-/// Serve the private socket until the server closes a connection first.
+/// Only an absent or refusing control socket means the login's server is gone.
+fn server_absent(e: &io::Error) -> bool {
+    let refused = [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused].contains(&e.kind());
+    refused || (cfg!(windows) && e.raw_os_error() == Some(10050))
+}
+
+/// Serve the private socket until the server stops accepting connections.
 fn pipe_socket(
     path: &Path,
     control: PathBuf,
@@ -187,14 +187,8 @@ fn pipe_socket(
                     .spawn(move || {
                         let mut server = match Upstream::connect(&control) {
                             Ok(server) => server,
-                            // Only an absent or refusing socket means the server is gone;
-                            // any other failure ends this one connection.
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                                ) || (cfg!(windows) && e.raw_os_error() == Some(10050)) =>
-                            {
+                            // Any other failure ends only this one connection.
+                            Err(e) if server_absent(&e) => {
                                 let _ = ended.send(io::Error::other(
                                     "the login's app-server no longer accepts connections",
                                 ));
@@ -232,10 +226,18 @@ fn pipe_socket(
                         let client_finished = client_left.load(Ordering::Acquire);
                         let _ = client.shutdown(Shutdown::Both);
                         let _ = server.shutdown(Shutdown::Both);
-                        let _ = to_server.join();
-                        if !client_finished && let Some(reason) = upstream_end {
-                            let _ = ended.send(reason);
+                        // Probe whether the server still accepts; report before the
+                        // join, which a blocked upstream write can delay.
+                        if !client_finished && let Some(end) = upstream_end {
+                            let gone = match Upstream::connect(&control) {
+                                Ok(probe) => verify_upstream_peer(&probe, expected_peer).err(),
+                                Err(e) => server_absent(&e).then_some(end),
+                            };
+                            if let Some(reason) = gone {
+                                let _ = ended.send(reason);
+                            }
                         }
+                        let _ = to_server.join();
                     });
             }
         })?;

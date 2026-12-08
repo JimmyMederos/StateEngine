@@ -22,18 +22,16 @@ pub(super) enum Envelope {
 pub(super) struct Frames(Vec<u8>);
 impl Frames {
     // Preserve completed frames even when the same read ends with invalid output.
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Result<Envelope>> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Result<(Envelope, usize)>> {
         let mut result = Vec::new();
         for byte in bytes {
             if *byte == b'\n' {
-                if self.0.last() == Some(&b'\r') {
-                    self.0.pop();
+                // A blank line carries no frame; agents may separate frames with one.
+                if self.0.iter().all(u8::is_ascii_whitespace) {
+                    self.0.clear();
+                    continue;
                 }
-                if self.0.is_empty() {
-                    result.push(Err(failure("ACP frame", "empty protocol frame")));
-                    break;
-                }
-                let decoded = decode(&self.0);
+                let decoded = decode(&self.0).map(|envelope| (envelope, self.0.len()));
                 self.0.clear();
                 let failed = decoded.is_err();
                 result.push(decoded);
@@ -54,7 +52,7 @@ impl Frames {
         result
     }
     pub fn eof(&self) -> Result<()> {
-        if self.0.is_empty() {
+        if self.0.iter().all(u8::is_ascii_whitespace) {
             Ok(())
         } else {
             Err(failure("ACP stream", "EOF inside a protocol frame"))
@@ -88,12 +86,14 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
     if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(failure("ACP envelope", "JSON-RPC version differs"));
     }
+    // `"error": null` is an absent error, as some agents send it on success.
+    let error = object.get("error").filter(|error| !error.is_null());
     if let Some(method) = object.get("method") {
         let method = method
             .as_str()
             .filter(|v| !v.is_empty() && v.len() <= 256)
             .ok_or_else(|| failure("ACP method", "bounded method name required"))?;
-        if object.contains_key("result") || object.contains_key("error") {
+        if object.contains_key("result") || error.is_some() {
             return Err(failure(
                 "ACP envelope",
                 "request and response fields overlap",
@@ -126,7 +126,7 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
         .get("id")
         .and_then(Value::as_u64)
         .ok_or_else(|| failure("ACP response", "original numeric request identity required"))?;
-    let outcome = match (object.get("result"), object.get("error")) {
+    let outcome = match (object.get("result"), error) {
         (Some(result), None) => Ok(result.clone()),
         (None, Some(error)) => {
             let code = error

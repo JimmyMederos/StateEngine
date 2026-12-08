@@ -227,7 +227,8 @@ impl State {
             .and_then(Value::as_str)
         {
             Some("active") if active.is_some() => (),
-            Some("idle") if active.is_none() => (),
+            // A thread whose last turn failed (`systemError`) is settled too.
+            Some("idle" | "systemError") if active.is_none() => (),
             _ => return Err(invalid()),
         }
         if active.is_some() {
@@ -447,9 +448,12 @@ mod tests {
         assert_eq!(state.active_turn.as_deref(), Some("next-turn"));
         assert!(state.canonical.is_empty());
         state.restoring = true;
+        state.restore(&json!({"thread":{"id":"main-thread","status":{"type":"systemError"},"turns":[{"id":"failed-turn","status":"failed"}]}}))?;
+        state.restoring = true;
         for response in [
             json!({"thread":{"id":"another-thread","status":{"type":"idle"},"turns":[]}}),
             json!({"thread":{"id":"main-thread","status":{"type":"active"},"turns":[]}}),
+            json!({"thread":{"id":"main-thread","status":{"type":"systemError"},"turns":[{"id":"a","status":"inProgress"}]}}),
             json!({"thread":{"id":"main-thread","status":{"type":"active"},"turns":[{"id":"a","status":"inProgress"},{"id":"b","status":"inProgress"}]}}),
         ] {
             assert!(state.restore(&response).is_err());

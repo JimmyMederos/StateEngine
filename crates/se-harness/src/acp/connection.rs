@@ -24,6 +24,8 @@ use tokio::{
 
 pub struct Incoming {
     pub sequence: u64,
+    /// Raw length of the stdout frame this message was decoded from.
+    pub bytes: usize,
     pub message: Message,
 }
 pub enum Message {
@@ -446,7 +448,8 @@ impl Connection {
                 }
             } else {
                 for frame in frames.feed(&bytes) {
-                    self.receive(frame?).await?;
+                    let (frame, length) = frame?;
+                    self.receive(frame, length).await?;
                 }
                 if let Some(terminal) = terminal {
                     frames.eof()?;
@@ -473,7 +476,7 @@ impl Connection {
             }
         }
     }
-    async fn receive(&self, frame: Envelope) -> Result<()> {
+    async fn receive(&self, frame: Envelope, bytes: usize) -> Result<()> {
         let mut reply = None;
         let event = match frame {
             Envelope::Response { id, outcome } => {
@@ -510,6 +513,7 @@ impl Connection {
         self.events
             .send(Incoming {
                 sequence,
+                bytes,
                 message: event,
             })
             .await

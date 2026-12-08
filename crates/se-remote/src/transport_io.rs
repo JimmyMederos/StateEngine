@@ -20,15 +20,11 @@ use tokio::{
 #[derive(Default)]
 pub struct Controls {
     authenticated: AtomicBool,
-    framing: AtomicBool,
     handshake_bytes: AtomicUsize,
 }
 impl Controls {
     pub fn authenticated(&self) {
         self.authenticated.store(true, Ordering::Release);
-    }
-    pub fn framing(&self) {
-        self.framing.store(true, Ordering::Release);
     }
     fn remaining(&self) -> usize {
         if self.authenticated.load(Ordering::Acquire) {
@@ -108,16 +104,45 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for BudgetIo<S> {
     }
 }
 
+/// Where the HTTP Upgrade head stands. Frames begin right after its blank
+/// line, which can arrive in the same read as the first frame's bytes.
+#[derive(Clone, Copy, Default)]
+enum Head {
+    #[default]
+    Line,
+    Newline,
+    NewlineReturn,
+    Done,
+}
+impl Head {
+    /// Advance over `bytes`; once the head ends, the offset of the first byte
+    /// after it. `httparse` also accepts bare LF line ends.
+    fn scan(&mut self, bytes: &[u8]) -> Option<usize> {
+        for (index, byte) in bytes.iter().enumerate() {
+            *self = match (*self, byte) {
+                (Self::Newline | Self::NewlineReturn, b'\n') => return self.done(index + 1),
+                (_, b'\n') => Self::Newline,
+                (Self::Newline, b'\r') => Self::NewlineReturn,
+                _ => Self::Line,
+            };
+        }
+        None
+    }
+    fn done(&mut self, offset: usize) -> Option<usize> {
+        *self = Self::Done;
+        Some(offset)
+    }
+}
 pub struct FramedIo<S> {
     inner: S,
-    controls: Arc<Controls>,
+    head: Head,
     observer: Observer,
 }
 impl<S> FramedIo<S> {
-    pub fn new(inner: S, controls: Arc<Controls>) -> Self {
+    pub fn new(inner: S) -> Self {
         Self {
             inner,
-            controls,
+            head: Head::default(),
             observer: Observer::default(),
         }
     }
@@ -129,8 +154,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for FramedIo<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let framing = this.controls.framing.load(Ordering::Acquire);
-        if framing && this.observer.expired(cx) {
+        if matches!(this.head, Head::Done) && this.observer.expired(cx) {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "remote partial-frame deadline",
@@ -139,8 +163,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for FramedIo<S> {
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                if framing {
-                    this.observer.observe(&buf.filled()[before..])?;
+                let mut fresh = &buf.filled()[before..];
+                if !matches!(this.head, Head::Done) {
+                    fresh = this.head.scan(fresh).map_or(&[], |end| &fresh[end..]);
+                }
+                if matches!(this.head, Head::Done) {
+                    this.observer.observe(fresh)?;
                     this.observer.arm(cx);
                 }
                 Poll::Ready(Ok(()))

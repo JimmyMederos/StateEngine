@@ -66,13 +66,15 @@ pub(crate) fn pending(
         .transpose()
 }
 
+/// List a source agent that reached this destination (by mail, launch or
+/// delegation), so its Owner can inspect and revoke it with se remote permissions.
 pub(crate) fn remember_source(
     c: &Connection,
-    record: &MessageAttribution,
+    attribution: &se_types::remote::RemoteAttribution,
     seq: i64,
 ) -> StoreResult<()> {
     if crate::connection::info(c)?.schema_version >= 12
-        && let Some(source) = &record.attribution.source
+        && let Some(source) = &attribution.source
     {
         c.execute(
             "INSERT OR IGNORE INTO remote_source_contacts(address,first_seq) VALUES(?,?)",

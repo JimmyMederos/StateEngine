@@ -281,6 +281,10 @@ mod tests {
                 "StrictHostKeyChecking=yes",
                 "-o",
                 "ControlPath=none",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ForwardAgent=no",
                 "localhost",
                 "se remote __authorize --json",
             ]

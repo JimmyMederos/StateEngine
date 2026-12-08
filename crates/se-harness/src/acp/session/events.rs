@@ -2,39 +2,87 @@
 use super::*;
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
+        // Frames read while a reply to the agent is being written. Taking them
+        // keeps stdout draining, so an agent blocked writing stdout can read the
+        // reply from stdin; past either bound, the channel's backpressure resumes.
+        // Raw frame bytes are budgeted, so held JSON stays near four MiB.
+        const BACKLOG: usize = 1024;
+        const BACKLOG_BYTES: usize = 4 * crate::acp::wire::MAX_FRAME;
+        let mut backlog = std::collections::VecDeque::<Incoming>::new();
+        let mut backlog_bytes = 0usize;
+        let mut open = true;
         let mut changed = self.subscribe();
         let mut transport = self.connection.subscribe();
         loop {
-            tokio::select! {
-                value = receiver.recv() => {
-                    let Some(value)=value else { break; };
-                    let notify = !matches!(&value.message, Message::Update(_));
-                    let handled = match value.message {
-                        // A workspace file call never holds up this pump; it changes no conversation
-                        // state, so it counts as processed once admitted. It is admitted here, in order, only for the
-                        // established conversation; calls beyond the bound are refused.
-                        Message::Request { id, method, params } if self.client.handles(&method) => {
-                            match self.admit(&params) {
-                                Ok(permit) => {
-                                    tokio::spawn(self.clone().client_call(permit, method, id, params));
-                                    Ok(())
-                                }
-                                Err(refusal) => self.connection.answer(id, Err((refusal.code, refusal.message)), CallContext::new(self.connection.generation(), std::time::Duration::from_secs(10))).await,
-                            }
-                        }
-                        message => self.event(message).await,
-                    };
-                    if let Err(error) = handled { let _=self.fail(error.body); }
-                    if let Ok(mut state)=self.lock() { state.processed=value.sequence; }
-                    self.signal();
-                    if notify { self.notify_owner(); }
+            let value = match backlog.pop_front() {
+                Some(value) => {
+                    backlog_bytes = backlog_bytes.saturating_sub(value.bytes);
+                    value
                 }
-                _ = changed.changed() => { if self.closing.load(Ordering::Acquire) { break; } }
-                _ = transport.changed() => {
-                    self.signal();
-                    if self.connection.diagnostics().is_ok_and(|v| v.failure.is_some() || v.stdout_terminal) { self.notify_owner(); }
+                None => tokio::select! {
+                    value = receiver.recv() => { let Some(value)=value else { break; }; value }
+                    _ = changed.changed() => { if self.closing.load(Ordering::Acquire) { break; } continue; }
+                    _ = transport.changed() => {
+                        self.signal();
+                        if self.connection.diagnostics().is_ok_and(|v| v.failure.is_some() || v.stdout_terminal) { self.notify_owner(); }
+                        continue;
+                    },
                 },
+            };
+            let notify = !matches!(&value.message, Message::Update(_));
+            let handling = self.handle(value.message);
+            tokio::pin!(handling);
+            let handled = loop {
+                tokio::select! {
+                    biased;
+                    handled = &mut handling => break handled,
+                    next = receiver.recv(), if open && backlog.len() < BACKLOG && backlog_bytes < BACKLOG_BYTES => match next {
+                        Some(next) => {
+                            backlog_bytes = backlog_bytes.saturating_add(next.bytes);
+                            backlog.push_back(next);
+                        }
+                        None => open = false,
+                    },
+                }
+            };
+            if let Err(error) = handled {
+                let _ = self.fail(error.body);
             }
+            if let Ok(mut state) = self.lock() {
+                state.processed = value.sequence;
+            }
+            self.signal();
+            if notify {
+                self.notify_owner();
+            }
+        }
+    }
+    async fn handle(self: &Arc<Self>, message: Message) -> Result<()> {
+        match message {
+            // A workspace file call never holds up this pump; it changes no conversation
+            // state, so it counts as processed once admitted. It is admitted here, in order, only for the
+            // established conversation; calls beyond the bound are refused.
+            Message::Request { id, method, params } if self.client.handles(&method) => {
+                match self.admit(&params) {
+                    Ok(permit) => {
+                        tokio::spawn(self.clone().client_call(permit, method, id, params));
+                        Ok(())
+                    }
+                    Err(refusal) => {
+                        self.connection
+                            .answer(
+                                id,
+                                Err((refusal.code, refusal.message)),
+                                CallContext::new(
+                                    self.connection.generation(),
+                                    std::time::Duration::from_secs(10),
+                                ),
+                            )
+                            .await
+                    }
+                }
+            }
+            message => self.event(message).await,
         }
     }
     /// Admits a client call that names the established conversation exactly.
@@ -261,7 +309,10 @@ fn update_history(state: &mut State, update: &Value) -> Result<()> {
         } else {
             "user"
         };
-        let text = text(update.get("content"))?;
+        // A non-text block carries no comparable history text.
+        let Some(text) = text(update.get("content"))? else {
+            return Ok(());
+        };
         let overhead = if text.is_empty()
             || state
                 .replay

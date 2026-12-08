@@ -26,8 +26,16 @@ pub(super) async fn end_work(
 ) -> Result<()> {
     let now = tokio::time::Instant::now();
     let interrupts = now + until.saturating_duration_since(now) / 2;
-    let turns = json!({"threadId": thread, "limit": 4});
-    if let Ok(page) = ask(binding, "thread/turns/list", turns, interrupts, generation).await {
+    // Newest first: only the latest turns can still be running. Codex 0.174.0's
+    // `ThreadTurnsListParams` takes an optional `sortDirection` ("asc"/"desc",
+    // default descending); a server that refuses it is asked without it.
+    let sorted = json!({"threadId": thread, "limit": 4, "sortDirection": "desc"});
+    let mut page = ask(binding, "thread/turns/list", sorted, interrupts, generation).await;
+    if page.is_err() {
+        let turns = json!({"threadId": thread, "limit": 4});
+        page = ask(binding, "thread/turns/list", turns, interrupts, generation).await;
+    }
+    if let Ok(page) = page {
         for turn in in_progress(&page) {
             let params = json!({"threadId": thread, "turnId": turn});
             let _ = ask(binding, "turn/interrupt", params, interrupts, generation).await;

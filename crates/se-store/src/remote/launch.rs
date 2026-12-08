@@ -127,7 +127,7 @@ pub(crate) fn apply(
     }
     c.execute("INSERT INTO remote_launch_attribution(project_id,agent_id,session_id,lifecycle_id,grant_id,facts,event_seq) VALUES(?,?,?,?,?,?,?)",
         rusqlite::params![p,a,session,key(record.lifecycle.as_str())?,key(record.attribution.grant.as_str())?,encode(&record)?,seq]).map_err(sql)?;
-    Ok(())
+    super::remember_source(c, &record.attribution, seq)
 }
 
 pub(crate) fn target_owned(

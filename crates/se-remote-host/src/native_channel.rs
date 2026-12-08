@@ -167,7 +167,7 @@ pub(super) async fn transport(
         let tcp = TcpStream::connect(route.address).await.map_err(|_| unavailable("the configured loopback forward is unreachable"))?;
         tcp.set_nodelay(true).map_err(|_| unavailable("TCP latency configuration failed"))?;
         let io = BudgetIo::new(tcp, controls.clone());
-        let io = FramedIo::new(io, controls.clone());
+        let io = FramedIo::new(io);
         let ws_config = WebSocketConfig::default().read_buffer_size(8192).write_buffer_size(0)
             .max_write_buffer_size(REMOTE_FRAME_BYTES + 1024)
             .max_frame_size(Some(REMOTE_FRAME_BYTES)).max_message_size(Some(REMOTE_FRAME_BYTES));
@@ -182,7 +182,6 @@ pub(super) async fn transport(
                 | tokio_tungstenite::tungstenite::Error::Protocol(tokio_tungstenite::tungstenite::error::ProtocolError::HandshakeIncomplete) => unavailable("native client WebSocket Upgrade interrupted"),
                 _ => auth::refused("native client WebSocket Upgrade or protocol refused; correct the explicit route before retrying"),
             })?;
-        controls.framing();
         Ok::<_, SeError>(socket)
     }).await.map_err(|_| unavailable("TCP/HTTP header deadline exceeded (10seconds)"))??;
     Ok(socket)

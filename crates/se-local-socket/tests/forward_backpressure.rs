@@ -1,5 +1,7 @@
-//! Author sanity checks: a forwarded connection ends, and reports the server
-//! gone, only when the server ends it, even while its upstream write is blocked.
+//! Author sanity checks: a forwarded connection reports the server gone only
+//! when the server ends it and then refuses new connections, even while its
+//! upstream write is blocked; a server that closes one connection (as a clean
+//! WebSocket close does) leaves the forwarder serving.
 #![cfg(unix)]
 use se_local_socket::forward::{ENTRY, private_entry};
 use std::{
@@ -72,8 +74,10 @@ fn server_close_ends_the_forwarder_while_its_upstream_write_is_blocked() -> Chec
     });
     let (upstream, _) = server.accept()?;
     // The server never reads, so the forwarder's upstream write fills the
-    // socket buffers and blocks; then the server ends its side.
+    // socket buffers and blocks; then the server stops listening and ends its
+    // side. Its socket path remains, so a fresh connect is refused.
     std::thread::sleep(Duration::from_millis(500));
+    drop(server);
     upstream.shutdown(Shutdown::Write)?;
     let reason = ended.recv_timeout(Duration::from_secs(10))?;
     assert_eq!(reason.to_string(), "app-server closed");
@@ -88,5 +92,32 @@ fn client_disconnect_does_not_end_the_forwarder() -> Check {
     let (_upstream, _) = server.accept()?;
     drop(client);
     assert!(ended.recv_timeout(Duration::from_secs(1)).is_err());
+    Ok(())
+}
+
+#[test]
+fn server_closing_one_connection_while_listening_keeps_the_forwarder() -> Check {
+    let scratch = Scratch::new()?;
+    let (downstream, server, ended) = forward(&scratch.0)?;
+    // Accept the forwarder's liveness probe while the server is still up.
+    let probe = std::thread::spawn(move || -> io::Result<UnixListener> {
+        let (first, _) = server.accept()?;
+        // The server closes this connection first, as after a clean WebSocket
+        // close, while the client is still connected.
+        drop(first);
+        drop(server.accept()?);
+        Ok(server)
+    });
+    let client = UnixStream::connect(&downstream)?;
+    assert!(ended.recv_timeout(Duration::from_secs(1)).is_err());
+    let server = probe.join().map_err(|_| "probe thread panicked")??;
+    drop(client);
+    // The forwarder still serves a fresh connection.
+    let mut again = UnixStream::connect(&downstream)?;
+    let (mut upstream, _) = server.accept()?;
+    again.write_all(b"ping")?;
+    let mut buffer = [0_u8; 4];
+    io::Read::read_exact(&mut upstream, &mut buffer)?;
+    assert_eq!(&buffer, b"ping");
     Ok(())
 }

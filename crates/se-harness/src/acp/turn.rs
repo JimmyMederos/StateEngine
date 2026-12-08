@@ -120,10 +120,9 @@ impl Turn {
             .ok_or_else(|| failure("ACP update", "variant is absent"))?;
         match kind {
             "agent_message_chunk" | "user_message_chunk" => self.message_chunk(kind, update)?,
-            "agent_thought_chunk" => {
-                // Reasoning is not a completed assistant message or a tool result.
-                text(update.get("content"))?;
-            }
+            // Reasoning is not a completed assistant message or a tool result;
+            // it is discarded whatever its content block holds.
+            "agent_thought_chunk" => {}
             "tool_call" | "tool_call_update" => self.tool_call(kind, update)?,
             "plan"
             | "available_commands_update"
@@ -138,7 +137,10 @@ impl Turn {
         Ok(())
     }
     fn message_chunk(&mut self, kind: &str, update: &Value) -> Result<()> {
-        let text = text(update.get("content"))?;
+        // An image, audio or resource block is kept raw rather than dropped.
+        let Some(text) = text(update.get("content"))? else {
+            return self.unrecognized(update);
+        };
         if text.is_empty() {
             return Ok(());
         }
@@ -267,12 +269,22 @@ impl Turn {
                 )
             })
             .ok_or_else(|| failure("ACP completion", "valid terminal stop reason required"))?;
-        if self
+        let unsettled = self
             .statuses
-            .values()
-            .any(|s| !matches!(s.as_str(), "completed" | "failed" | "cancelled"))
-        {
-            return Err(failure("ACP completion", "a tool call remains unsettled"));
+            .iter()
+            .filter(|(_, s)| !matches!(s.as_str(), "completed" | "failed" | "cancelled"));
+        let (mut tools, mut order) = (self.tools.clone(), self.order.clone());
+        for (id, _) in unsettled {
+            // A cancelled prompt ends its tool calls even when the agent never
+            // sent their final update; record that settlement explicitly.
+            if reason != "cancelled" {
+                return Err(failure("ACP completion", "a tool call remains unsettled"));
+            }
+            order.push(TurnItem::Tool { index: tools.len() });
+            tools.push(
+                serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":id,
+                "status":"cancelled","_meta":{"stateengine.dev/settled_by":"cancellation"}}),
+            );
         }
         if !self.echo.is_empty() && self.echo != self.input {
             return Err(failure(
@@ -285,9 +297,9 @@ impl Turn {
             input_key: self.input_key.clone(),
             input: self.input.clone(),
             messages: self.messages.clone(),
-            tools: self.tools.clone(),
+            tools,
             unrecognized: self.unrecognized.clone(),
-            order: self.order.clone(),
+            order,
             stop_reason: reason.into(),
         })
     }
@@ -308,16 +320,17 @@ impl Turn {
         })
     }
 }
-pub(super) fn text(content: Option<&Value>) -> Result<&str> {
+/// The text of a content block, or `None` for another named block type
+/// (image, audio, resource, resource link, or a later one).
+pub(super) fn text(content: Option<&Value>) -> Result<Option<&str>> {
     let content = content.ok_or_else(|| failure("ACP text", "content is absent"))?;
-    if content.get("type").and_then(Value::as_str) != Some("text") {
-        return Err(failure(
-            "ACP capture",
-            "non-text content is unsupported; no complete prefix accepted",
-        ));
+    match content.get("type").and_then(Value::as_str) {
+        Some("text") => content
+            .get("text")
+            .and_then(Value::as_str)
+            .map(Some)
+            .ok_or_else(|| failure("ACP text", "text value is absent")),
+        Some(_) => Ok(None),
+        None => Err(failure("ACP text", "content block type is absent")),
     }
-    content
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| failure("ACP text", "text value is absent"))
 }

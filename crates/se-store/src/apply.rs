@@ -302,7 +302,7 @@ fn recorded(
             crate::remote::apply(c, header, transition, seq, revision)?
         }
         RemoteMessageAttributed { record } => {
-            crate::remote::remember_source(c, &record, seq)?;
+            crate::remote::remember_source(c, &record.attribution, seq)?;
             let p = project_id(c, &header.scope, false)?;
             let message = key(c, "message", record.message.as_str(), s, false)?;
             let grant = key(c, "remote-grant", record.grant.as_str(), &[0], false)?;

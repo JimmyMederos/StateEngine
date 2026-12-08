@@ -31,6 +31,7 @@ impl CodexHarness {
         timing: &mut Timing,
     ) -> Result<LaunchOutcome> {
         let until = std::time::Instant::now() + cx.timeout;
+        let left = || until.saturating_duration_since(std::time::Instant::now());
         timing.advance(Phase::Transport);
         let provider = self
             .probed
@@ -61,18 +62,18 @@ impl CodexHarness {
                 .directory(&request.identity.session)?
                 .join("codex-runtime.json");
             let session = request.identity.session.clone();
-            let deadline = crate::Deadline::idle()?
-                .stage(until.saturating_duration_since(std::time::Instant::now()))?;
-            self.pool
-                .run_owned(&deadline, move || {
-                    Self::validate_socket(&socket, &record, &session)
-                })
-                .await?;
+            let deadline = crate::Deadline::idle()?.stage(left())?;
+            let validated = self.pool.run_owned(&deadline, move || {
+                Self::validate_socket(&socket, &record, &session)
+            });
+            // A refused endpoint must not leave the connection's readers behind,
+            // and closing them spends only what remains of the attach deadline.
+            if let Err(error) = validated.await {
+                let _ = close(&binding, &context(cx.generation, left())).await;
+                return Err(error);
+            }
         }
-        let cx = context(
-            cx.generation,
-            until.saturating_duration_since(std::time::Instant::now()),
-        );
+        let cx = context(cx.generation, left());
         timing.advance(Phase::Initialize);
         let handshake = tokio::time::timeout(cx.timeout, async {
             binding

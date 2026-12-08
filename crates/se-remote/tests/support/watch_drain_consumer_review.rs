@@ -265,3 +265,24 @@ async fn a_fenced_source_or_closed_connection_releases_no_queued_private_records
     assert_eq!(queue.available_bytes(), REMOTE_CLIENT_QUEUE_BYTES);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_terminal_failure_is_reported_once_then_the_client_reconnects() -> Check {
+    let (watch, queue, _) = open(65536)?;
+    let client = watch.client.clone();
+    queue.fail(SeError::invalid("fixture", "a terminal refusal"));
+    let first = client
+        .connection()
+        .await
+        .err()
+        .ok_or("closed connection reused")?;
+    assert!(first.to_string().contains("terminal refusal"), "{first}");
+    // The next call opens a fresh connection instead of repeating the refusal.
+    let second = client
+        .connection()
+        .await
+        .err()
+        .ok_or("fixture peer opened")?;
+    assert!(second.to_string().contains("no reconnect"), "{second}");
+    Ok(())
+}

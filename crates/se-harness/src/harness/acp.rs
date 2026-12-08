@@ -445,7 +445,15 @@ impl Harness for AcpHarness {
         Box::pin(async move {
             let session = &bound(binding)?.session;
             let until = tokio::time::Instant::now() + cx.timeout;
-            let drained = session.drain_stream(&cx).await;
+            // A stream that never ends may use at most half the bound, so the
+            // close (and its child teardown) always keeps the other half.
+            let drained = session
+                .drain_stream(&CallContext {
+                    generation: cx.generation,
+                    timeout: cx.timeout / 2,
+                    cancellation: cx.cancellation.clone(),
+                })
+                .await;
             session
                 .close(CallContext {
                     timeout: until.saturating_duration_since(tokio::time::Instant::now()),
