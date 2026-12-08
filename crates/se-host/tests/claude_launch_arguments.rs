@@ -74,6 +74,7 @@ fn window_task_cannot_supply_claude_options_on_new_or_resumed_launches()
         mcp_bearer: Secret::new(vec![2; 32])?,
         key: IdempotencyKey::new("leading-dash-task")?,
         sign_in: None,
+        project_instructions: None,
     };
     for named_profile in ["default", "workspace-write"] {
         request.profile.named_profile = named_profile.into();

@@ -1,0 +1,126 @@
+//! The Owner's private project instructions reach a seat through MCP
+//! `initialize`: appended as one delimited section when configured, absent
+//! without changing a byte otherwise, named when unloadable, and never past
+//! the transport's reply budget.
+use se_core::ops::AnyOp;
+use se_mcp::{McpBackend, McpReply, dispatch, prompt};
+use se_types::{Result, SeError, Secret};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+struct Backend {
+    instructions: fn() -> Result<Option<String>>,
+    limit: usize,
+}
+
+impl McpBackend for Backend {
+    async fn check_session(&mut self, _capability: Arc<Secret>) -> Result<()> {
+        Ok(())
+    }
+    async fn call(&mut self, _capability: Arc<Secret>, _operation: AnyOp) -> Result<Value> {
+        Ok(json!({}))
+    }
+    fn response_limit(&self) -> usize {
+        self.limit
+    }
+    async fn initialize_project_instructions(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        (self.instructions)()
+    }
+}
+
+async fn initialize(
+    backend: &mut Backend,
+) -> std::result::Result<Value, Box<dyn std::error::Error>> {
+    let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+    let capability = Arc::new(Secret::new(vec![7; 32])?);
+    match dispatch(request, Some(capability), backend).await {
+        McpReply::Json(reply) => Ok(reply),
+        McpReply::Accepted => Err("initialize was not answered".into()),
+    }
+}
+
+fn instructions(reply: &Value) -> Option<&str> {
+    reply
+        .pointer("/result/instructions")
+        .and_then(Value::as_str)
+}
+
+#[tokio::test]
+async fn configured_instructions_are_one_delimited_section_and_absence_changes_nothing() -> Check {
+    let mut absent = Backend {
+        instructions: || Ok(None),
+        limit: 65_536,
+    };
+    let reply = initialize(&mut absent).await?;
+    assert_eq!(
+        instructions(&reply),
+        Some(prompt::seat_operating_prompt(false).as_str())
+    );
+
+    let mut blank = Backend {
+        instructions: || Ok(Some(" \n\t\n".into())),
+        limit: 65_536,
+    };
+    let reply = initialize(&mut blank).await?;
+    assert_eq!(
+        instructions(&reply),
+        Some(prompt::seat_operating_prompt(false).as_str())
+    );
+
+    let mut configured = Backend {
+        instructions: || Ok(Some("\nRun the full gate before review.\n\n".into())),
+        limit: 65_536,
+    };
+    let reply = initialize(&mut configured).await?;
+    let expected = format!(
+        "{}\n\n## Project operator instructions\n\nRun the full gate before review.",
+        prompt::seat_operating_prompt(false)
+    );
+    assert_eq!(instructions(&reply), Some(expected.as_str()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unloadable_file_is_named_to_the_seat_instead_of_dropped() -> Check {
+    let mut backend = Backend {
+        instructions: || {
+            Err(SeError::invalid(
+                "project instructions file",
+                "a readable file",
+            ))
+        },
+        limit: 65_536,
+    };
+    let reply = initialize(&mut backend).await?;
+    let text = instructions(&reply).ok_or("initialize carried no instructions")?;
+    let section = text
+        .split_once("## Project operator instructions\n\n")
+        .map(|(_, section)| section)
+        .ok_or("no project instructions section")?;
+    assert!(section.starts_with("This project's instructions could not be loaded: "));
+    assert!(section.contains("project instructions file"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn instructions_past_the_reply_budget_refuse_initialize_rather_than_truncate() -> Check {
+    let mut backend = Backend {
+        instructions: || Ok(Some("x".repeat(64 * 1024))),
+        limit: 16 * 1024,
+    };
+    let reply = initialize(&mut backend).await?;
+    assert_eq!(instructions(&reply), None);
+    assert_eq!(
+        reply.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32603)
+    );
+    backend.limit = 256 * 1024;
+    let reply = initialize(&mut backend).await?;
+    assert!(instructions(&reply).is_some_and(|text| text.ends_with(&"x".repeat(64 * 1024))));
+    Ok(())
+}

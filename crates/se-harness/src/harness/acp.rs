@@ -335,6 +335,7 @@ impl Harness for AcpHarness {
                     request.key.as_str().into(),
                     crate::harness::with_seat_prompt(
                         self.configuration.atlas.enabled,
+                        request.project_instructions.as_deref(),
                         request.initial_input.as_str(),
                     ),
                 ))),

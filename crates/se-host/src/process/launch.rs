@@ -502,7 +502,6 @@ impl LaunchCoordinator {
             session: Sha256::digest(pin.expose()).into(),
             http: Sha256::digest(bearer.expose()).into(),
         };
-        let startup_header = self.startup_header(&plan, work, deadline).await;
         let request = HarnessRequest {
             identity: SessionIdentity {
                 project: plan.project.id.clone(),
@@ -519,14 +518,18 @@ impl LaunchCoordinator {
             replay: self
                 .canonical_replay(&plan, &work.admission, deadline)
                 .await?,
-            initial_input: se_mcp::prompt::initial_input_with_header(
-                &startup_header,
-                plan.input.task.as_deref(),
-            )?,
+            initial_input: self.initial_input(&plan, work, deadline).await?,
             launch_credential: pin,
             mcp_bearer: bearer,
             key: plan.input.idempotency_key.clone(),
             sign_in: crate::launch_sign_in::current(),
+            project_instructions: crate::project_instructions::for_launch(
+                &self.store.pool,
+                deadline,
+                &self.options.configuration,
+                &plan,
+            )
+            .await?,
         };
         let (configuration, invocation) = self
             .prepare_invocation(

@@ -182,6 +182,29 @@ recipient goes to the project's current captain (`se captain set`, shown by
 acknowledging do, while dismissal does not. A committed message is not evidence of
 delivery, reading or task completion.
 
+## Private project instructions
+
+To give every agent in a project the same standing instructions without committing
+them to the repository, name a private file in the data home's `config.toml`, keyed
+by the project's name or ID (the ID wins when both are present):
+
+```toml
+[projects.my-project]
+instructions_file = "/absolute/path/to/instructions.md"
+```
+
+The file must be an absolute path to a UTF-8 regular file of at most 64 KiB. Agents
+receive it after the StateEngine operating prompt: Claude Code and external seats
+in MCP `initialize`, Codex as its thread's developer instructions (after any
+`developer_instructions` in your own Codex configuration), and ACP agents in their
+first prompt. MCP `initialize` refuses, rather than truncates, instructions past the
+negotiated reply limit. A launch refuses, naming the file and the cause, when the
+configured file is missing, unreadable, too large or not UTF-8. The Chief of Staff's
+coordination home is not a repository project and never receives one. Run `se down`
+and `se up` after changing the entry; edits to the file itself apply to the next
+launch. Removing the entry applies to new Codex threads; a resumed Codex thread may
+keep its earlier instructions until you start it fresh.
+
 ## MCP tool arguments
 
 Managed Claude and Codex sessions discover the same compact MCP tool catalogue. It

@@ -555,6 +555,20 @@ impl McpBackend for ExternalBackend {
         )))
     }
 
+    /// Read from local configuration and store before approval, like the
+    /// seat identity; the Chief of Staff's coordination home has none.
+    async fn initialize_project_instructions(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        let (home, project) = (&self.spec.state_home, &self.spec.project_id);
+        let configuration = super::backend::configuration(Some(home.clone()))?;
+        se_host::project_instructions::for_project(&configuration, || {
+            let row = crate::route::select::project_row(home, project)?;
+            Ok(Some((project.clone(), row)))
+        })
+    }
+
     async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {
         let status = self.call_sync(
             &capability,

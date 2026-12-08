@@ -83,14 +83,13 @@ pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
     super::execute::finish_read(result, read.close().map_err(|e| store_error(&e)))
 }
 
-/// Whether a launched seat's pin is bound to the Chief of Staff's coordination
-/// home, read locally for MCP `initialize`. It never connects to, renews or
-/// starts a host and grants no authority; a prepared pin counts, since
-/// discovery precedes activation.
-pub fn seat_in_coordination_home(
+/// The project and row a launched seat's pin is bound to, read locally for MCP
+/// `initialize`. It never connects to, renews or starts a host and grants no
+/// authority; a prepared pin counts, since discovery precedes activation.
+pub fn seat_project(
     home: &std::path::Path,
     secret: &se_types::Secret,
-) -> Result<bool> {
+) -> Result<(se_types::ProjectId, se_core::project_row::ProjectRow)> {
     use se_store::Snapshot;
     let super::setup::Setup::Present((_files, (_reader, phase))) =
         super::setup::inspect_phase(home, None)?
@@ -132,21 +131,8 @@ pub fn seat_in_coordination_home(
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
-    let bound = read
-        .project(record.project)
-        .map_err(|e| store_error(&e))
-        .and_then(|row| {
-            scope::require_present(row, "seat scope project", "Launch the agent again.")
-        })
-        .and_then(|row| {
-            se_core::project_row::read(&row).map_err(|why| scope::unreadable("seat scope", why))
-        })
-        .map(|row| {
-            matches!(
-                row,
-                se_core::project_row::ProjectRow::CoordinationHome { .. }
-            )
-        });
+    let bound = se_core::project_row::current(&mut read, record.project.clone(), "seat scope")
+        .map(|row| (record.project, row));
     super::execute::finish_read(bound, read.close().map_err(|e| store_error(&e)))
 }
 

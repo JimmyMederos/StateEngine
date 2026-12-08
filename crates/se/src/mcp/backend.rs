@@ -1,7 +1,9 @@
 //! Session-only native forwarding for the shared MCP consumer. No store is
 //! opened directly and no machine credential or owner fallback exists here.
+use se_config::config_policy::ConfigFile;
 use se_core::{
     ops::{AnyOp, IdentityWhoami, ProjectStatus},
+    project_row::ProjectRow,
     scope,
     store_error::store_error,
 };
@@ -394,12 +396,23 @@ impl se_host::McpBackend for Backend {
         if std::env::var_os("SE_SESSION").is_none() {
             return configured;
         }
-        let in_home = crate::bootstrap::state_home(self.home.clone()).and_then(|home| {
-            let secret = crate::bootstrap::session_input(&home)?
-                .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
-            crate::route::admit::seat_in_coordination_home(&home, &secret)
-        });
-        configured && matches!(in_home, Ok(false))
+        configured
+            && seat_project(self.home.clone())
+                .is_ok_and(|(_, row)| !matches!(row, ProjectRow::CoordinationHome { .. }))
+    }
+    /// A launched seat's project instructions, read locally like its Atlas
+    /// guidance; a guest without a session has no project.
+    async fn initialize_project_instructions(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        if std::env::var_os("SE_SESSION").is_none() {
+            return Ok(None);
+        }
+        let home = self.home.clone();
+        se_host::project_instructions::for_project(&configuration(home.clone())?, || {
+            seat_project(home).map(Some)
+        })
     }
     async fn check_session(&mut self, capability: Arc<Secret>) -> Result<()> {
         Backend::check_session(self, &capability)
@@ -424,12 +437,24 @@ impl se_host::McpBackend for Backend {
     }
 }
 
+/// The selected configuration, read without a running host.
+pub(super) fn configuration(home: Option<PathBuf>) -> Result<ConfigFile> {
+    let op = AnyOp::ProjectStatus(ProjectStatus::default());
+    crate::bootstrap::Bootstrap::resolve(home, None, false, true, &op).map(|cx| cx.config.value)
+}
+
 /// The configured Atlas setting, read without a running host, for discovery
 /// before a session is authenticated.
-pub(super) fn configured_atlas(home: Option<std::path::PathBuf>) -> Result<bool> {
-    let op = AnyOp::ProjectStatus(ProjectStatus::default());
-    crate::bootstrap::Bootstrap::resolve(home, None, false, true, &op)
-        .map(|cx| cx.config.value.atlas.enabled)
+pub(super) fn configured_atlas(home: Option<PathBuf>) -> Result<bool> {
+    configuration(home).map(|configuration| configuration.atlas.enabled)
+}
+
+/// The launched seat's bound project, read locally without a host.
+fn seat_project(home: Option<PathBuf>) -> Result<(ProjectId, ProjectRow)> {
+    let home = crate::bootstrap::state_home(home)?;
+    let secret = crate::bootstrap::session_input(&home)?
+        .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
+    crate::route::admit::seat_project(&home, &secret)
 }
 
 /// Whether authenticated status reports an Atlas controller tools can use. A

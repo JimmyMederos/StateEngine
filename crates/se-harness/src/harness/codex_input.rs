@@ -199,6 +199,12 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     if let Some(provider) = &settings.model_provider {
         params["modelProvider"] = json!(provider);
     }
+    // Developer instructions persist across the thread's turns and are
+    // restated on every start, resume and fork, so they never duplicate.
+    let project = launch.request.project_instructions.as_deref();
+    if let Some(section) = se_mcp::prompt::project_instructions_section(project) {
+        params["developerInstructions"] = json!(section);
+    }
     match &launch.request.resume {
         Read::Absent { .. } => Ok(("thread/start", params)),
         Read::Present { value } => {
@@ -213,6 +219,30 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
         }
         Read::Unknown { what } => Err(se_core::scope::unreadable("saved Codex thread", what)),
     }
+}
+/// Keep the user's own Codex `developer_instructions` ahead of the project
+/// section a thread request carries, since the request's
+/// `developerInstructions` replaces the configured value. `effective` is
+/// `None` when this Codex cannot report its configuration; a request without
+/// a project section is never touched.
+pub fn developer_instructions(effective: Option<&Value>, params: &mut Value) -> Result<()> {
+    let Some(section) = params.get("developerInstructions").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let user = match effective.and_then(|value| value.pointer("/config/developer_instructions")) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(user)) => user.trim_end(),
+        Some(_) => {
+            return Err(SeError::invalid(
+                "Codex effective configuration",
+                "developer_instructions as a string",
+            ));
+        }
+    };
+    if !user.trim_start().is_empty() {
+        params["developerInstructions"] = Value::String(format!("{user}\n\n{section}"));
+    }
+    Ok(())
 }
 
 /// Provider readiness includes the actual thread a start, resume or fork

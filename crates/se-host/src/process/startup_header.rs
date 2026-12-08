@@ -28,51 +28,43 @@ const ASSIGNMENT_MAX_BYTES: NonZeroU32 = match NonZeroU32::new(192 * 1024) {
 };
 
 impl super::LaunchCoordinator {
-    pub(super) async fn startup_header(
+    /// The launch's first input: the live startup header, then its task.
+    pub(super) async fn initial_input(
         &self,
         plan: &LaunchPlan,
         work: &Work,
         deadline: &Deadline,
-    ) -> ManagedStartupHeader {
-        let timeout = match deadline.remaining() {
-            Ok(remaining) => remaining.min(Duration::from_secs(2)),
-            Err(err) => return fault_header(plan, classify_se_error(&err)),
-        };
+    ) -> se_types::Result<se_types::Body> {
         let agent_id = plan.agent.id.clone();
-        // Always read under the target seat's own authorized session admission
-        // so the header matches what the seat itself can read via MCP.
-        let seat_admission = self.session_admission(work);
-        match self
-            .store
-            .read(seat_admission, deadline, move |cx| {
-                Ok(read_live_counts(cx.read, &agent_id, timeout))
-            })
-            .await
-        {
-            Ok((unread_mail, assignments)) => ManagedStartupHeader {
-                seat_name: plan.agent.name.clone(),
-                agent_id: plan.agent.id.clone(),
-                project_name: plan.project.name.clone(),
-                project_id: plan.project.id.clone(),
-                unread_mail,
-                assignments,
-                chief: plan.workspace
-                    == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
-            },
-            Err(err) => fault_header(plan, classify_se_error(&err)),
-        }
-    }
-}
-
-fn fault_header(plan: &LaunchPlan, fault: StartupReadFault) -> ManagedStartupHeader {
-    ManagedStartupHeader {
-        seat_name: plan.agent.name.clone(),
-        agent_id: plan.agent.id.clone(),
-        project_name: plan.project.name.clone(),
-        project_id: plan.project.id.clone(),
-        unread_mail: StartupCount::Fault(fault),
-        assignments: StartupAssignments::Fault(fault),
-        chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
+        let counts = match deadline.remaining() {
+            Ok(remaining) => {
+                let timeout = remaining.min(Duration::from_secs(2));
+                // Always read under the target seat's own authorized session
+                // admission so the header matches what the seat itself can
+                // read via MCP.
+                let seat_admission = self.session_admission(work);
+                self.store
+                    .read(seat_admission, deadline, move |cx| {
+                        Ok(read_live_counts(cx.read, &agent_id, timeout))
+                    })
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        let (unread_mail, assignments) = counts.unwrap_or_else(|err| {
+            let fault = classify_se_error(&err);
+            (StartupCount::Fault(fault), StartupAssignments::Fault(fault))
+        });
+        let header = ManagedStartupHeader {
+            seat_name: plan.agent.name.clone(),
+            agent_id: plan.agent.id.clone(),
+            project_name: plan.project.name.clone(),
+            project_id: plan.project.id.clone(),
+            unread_mail,
+            assignments,
+            chief: plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome,
+        };
+        se_mcp::prompt::initial_input_with_header(&header, plan.input.task.as_deref())
     }
 }
 

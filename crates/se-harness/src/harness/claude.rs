@@ -547,6 +547,7 @@ mod transcript_location_tests {
             mcp_bearer: Secret::new(vec![2; 32])?,
             key: se_types::IdempotencyKey::new("transcript-location-unit")?,
             sign_in: None,
+            project_instructions: None,
         })
     }
 

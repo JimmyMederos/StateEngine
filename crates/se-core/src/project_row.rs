@@ -29,6 +29,23 @@ impl ProjectRow {
     }
 }
 
+/// One project's current row from an open snapshot; absent or contradictory
+/// rows are named refusals, never a guess.
+pub fn current<S: se_store::Snapshot>(
+    snapshot: &mut S,
+    project: se_types::ProjectId,
+    subject: &str,
+) -> se_types::Result<ProjectRow> {
+    let record = crate::scope::require_present(
+        snapshot
+            .project(project)
+            .map_err(|e| crate::store_error::store_error(&e))?,
+        subject,
+        "Relaunch the agent in a registered project.",
+    )?;
+    read(&record).map_err(|why| crate::scope::unreadable(subject, why))
+}
+
 /// Fold a project row from its original and current events. The error names
 /// why the row is not a project row at all, never a fallback guess.
 pub fn read(record: &ProjectionRecord) -> Result<ProjectRow, &'static str> {

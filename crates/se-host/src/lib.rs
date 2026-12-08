@@ -62,6 +62,7 @@ pub(crate) use se_store::read_budget;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod process;
+pub mod project_instructions;
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)

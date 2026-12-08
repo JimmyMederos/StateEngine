@@ -2,6 +2,7 @@
 //! bearer from the provider's protected per-launch config, rechecked by this
 //! host on every call and executed through the shared router.
 use crate::{HostedRouter, McpBackend, client::lease::Deadline};
+use se_core::project_row::ProjectRow;
 use se_types::{Result, Secret};
 use std::{sync::Arc, time::Duration};
 
@@ -21,15 +22,18 @@ impl HttpBackend<'_> {
             return Ok(false);
         }
         let context = self.router.context.clone();
-        let home = self
+        let bound = self
             .router
             .execution
             .blocking
             .run_owned(self.deadline, move || {
-                context.mcp_coordination_home(&capability)
+                context.mcp_bound_project(&capability)
             })
             .await?;
-        Ok(!home)
+        Ok(!matches!(
+            bound,
+            Some((_, ProjectRow::CoordinationHome { .. }))
+        ))
     }
     async fn active_principal(
         &mut self,
@@ -131,6 +135,21 @@ impl McpBackend for HttpBackend<'_> {
             Some(capability) => self.scoped_atlas(capability).await.unwrap_or(false),
             None => self.router.execution.atlas.is_available(),
         }
+    }
+    async fn initialize_project_instructions(
+        &mut self,
+        capability: Option<Arc<Secret>>,
+    ) -> Result<Option<String>> {
+        let Some(capability) = capability else {
+            return Ok(None);
+        };
+        let context = self.router.context.clone();
+        let read = move || context.mcp_project_instructions(&capability);
+        self.router
+            .execution
+            .blocking
+            .run_owned(self.deadline, read)
+            .await
     }
     async fn bound_principal(
         &mut self,

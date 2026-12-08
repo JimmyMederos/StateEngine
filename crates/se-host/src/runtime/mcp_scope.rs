@@ -1,15 +1,18 @@
-//! Which MCP tools apply to a bearer's admitted scope. The Chief of Staff's
-//! coordination home has no repository, so Atlas never applies to it.
+//! Which MCP tools and instructions apply to a bearer's admitted scope. The
+//! Chief of Staff's coordination home has no repository, so neither Atlas nor
+//! project instructions apply to it.
 use super::{AdmissionContext, admission::Pending};
-use se_core::store_error::store_error;
+use se_core::{project_row::ProjectRow, store_error::store_error};
 use se_store::{Scope, Snapshot};
-use se_types::Result;
+use se_types::{ProjectId, Result};
 
 impl AdmissionContext {
-    /// Whether the bearer's bound project is the Chief of Staff's coordination
-    /// home, which never has Atlas. Discovery may run before activation, as in
-    /// `check_session`.
-    pub fn mcp_coordination_home(&self, secret: &se_types::Secret) -> Result<bool> {
+    /// The bearer's bound project and its row; `None` outside a project.
+    /// Discovery may run before activation, as in `check_session`.
+    pub fn mcp_bound_project(
+        &self,
+        secret: &se_types::Secret,
+    ) -> Result<Option<(ProjectId, ProjectRow)>> {
         let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
         let admitted = self.check_generation(&phase).and_then(|()| {
             self.credential_in(&phase, secret, crate::MCP_BEARER_PURPOSE, Pending::Discover)
@@ -17,33 +20,26 @@ impl AdmissionContext {
         let (admission, project) = match admitted {
             Ok(admission) => match admission.scope.clone() {
                 Scope::Project(project) => (admission, project),
-                _ => return super::executor::close_read(Ok(false), phase.close()),
+                _ => return super::executor::close_read(Ok(None), phase.close()),
             },
             Err(error) => return super::executor::close_read(Err(error), phase.close()),
         };
         let mut read = phase
             .into_snapshot(se_core::admission::read_scope(&admission))
             .map_err(|e| store_error(&e))?;
-        let home = read
-            .project(project)
-            .map_err(|e| store_error(&e))
-            .and_then(|record| {
-                se_core::scope::require_present(
-                    record,
-                    "MCP bound project",
-                    "Relaunch the agent in a registered project.",
-                )
-            })
-            .and_then(|record| {
-                se_core::project_row::read(&record)
-                    .map_err(|why| se_core::scope::unreadable("MCP bound project", why))
-            })
-            .map(|row| {
-                matches!(
-                    row,
-                    se_core::project_row::ProjectRow::CoordinationHome { .. }
-                )
-            });
-        super::executor::close_read(home, read.close())
+        let bound = se_core::project_row::current(&mut read, project.clone(), "MCP bound project")
+            .map(|row| Some((project, row)));
+        super::executor::close_read(bound, read.close())
+    }
+
+    /// The Owner's private instructions for the bearer's repository project;
+    /// none for the coordination home or without a loaded configuration.
+    pub fn mcp_project_instructions(&self, secret: &se_types::Secret) -> Result<Option<String>> {
+        match &self.configuration {
+            Some(configuration) => crate::project_instructions::for_project(configuration, || {
+                self.mcp_bound_project(secret)
+            }),
+            None => Ok(None),
+        }
     }
 }

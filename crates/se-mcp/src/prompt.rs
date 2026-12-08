@@ -251,6 +251,22 @@ pub fn seat_operating_prompt_with_identity(
     }
 }
 
+/// The Owner's private per-project instructions as one delimited section, or
+/// `None` when absent or blank.
+pub fn project_instructions_section(instructions: Option<&str>) -> Option<String> {
+    let text = instructions?.trim();
+    (!text.is_empty()).then(|| format!("## Project operator instructions\n\n{text}"))
+}
+
+/// Append the project instructions section to a rendered prompt; without
+/// instructions the prompt is returned unchanged.
+pub fn with_project_instructions(prompt: String, instructions: Option<&str>) -> String {
+    match project_instructions_section(instructions) {
+        Some(section) => format!("{prompt}\n\n{section}"),
+        None => prompt,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

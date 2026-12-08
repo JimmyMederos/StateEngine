@@ -128,6 +128,15 @@ pub trait McpBackend {
             .unwrap_or(false);
         async move { atlas }
     }
+    /// The Owner's private instructions for the presented seat's repository
+    /// project, appended to MCP `initialize` `instructions`; never for the
+    /// coordination home. Must stay host-less, like `initialize_atlas`.
+    fn initialize_project_instructions(
+        &mut self,
+        _capability: Option<Arc<Secret>>,
+    ) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
     /// Optional bound seat identity prepended to MCP `initialize` `instructions`.
     /// Must stay strictly host-less (in-process state only; never start or
     /// attach a host).
@@ -191,11 +200,13 @@ pub async fn dispatch(
     match method {
         "initialize" => {
             let presented = capability.clone();
-            return McpReply::Json(match backend.witness_initialization(capability).await {
+            let limit = backend.response_limit();
+            let reply = match backend.witness_initialization(capability).await {
                 Ok(()) => {
-                    let atlas = backend.initialize_atlas(presented).await;
+                    let atlas = backend.initialize_atlas(presented.clone()).await;
+                    let project = backend.initialize_project_instructions(presented).await;
                     let identity = backend.initialize_seat_identity();
-                    success(id, initialize(&params, atlas, identity.as_ref()))
+                    success(id, initialize(&params, atlas, identity.as_ref(), project))
                 }
                 Err(error) => rpc_error(
                     id,
@@ -204,7 +215,9 @@ pub async fn dispatch(
                         "{error}. Use the paired headers from one current StateEngine launch; stop and relaunch the affected agent in the same project if its configuration is stale."
                     ),
                 ),
-            });
+            };
+            // Configured project instructions make this reply variable-sized.
+            return McpReply::Json(budgeted(reply, limit));
         }
         "ping" => return McpReply::Json(success(id, json!({}))),
         "tools/list" | "tools/call" => (),
@@ -259,17 +272,28 @@ fn initialize(
     params: &Value,
     atlas_enabled: bool,
     identity: Option<&crate::prompt::SeatIdentityHeader>,
+    project: Result<Option<String>>,
 ) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = PROTOCOLS
         .iter()
         .find(|known| Some(**known) == requested)
         .unwrap_or(&PROTOCOLS[0]);
+    // Instructions that cannot be loaded are named to the seat with their
+    // cause (the file itself, or the configuration or project read), never dropped.
+    let project = project.unwrap_or_else(|error| {
+        Some(format!(
+            "This project's instructions could not be loaded: {error}. Tell the Owner."
+        ))
+    });
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "stateengine", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
+        "instructions": crate::prompt::with_project_instructions(
+            crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
+            project.as_deref(),
+        ),
     })
 }
 

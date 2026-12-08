@@ -177,12 +177,17 @@ impl CodexHarness {
         // The thread's StateEngine server must not meet the user's own servers:
         // the login's registration is switched off, and the host's takes a free name.
         let read = json!({"cwd": params["cwd"].clone()});
-        match binding.request_classified("config/read", read, cx).await {
-            Ok(effective) => se_mcp::client::codex_fit(&effective, &mut params["config"])?,
+        let effective = match binding.request_classified("config/read", read, cx).await {
+            Ok(effective) => {
+                se_mcp::client::codex_fit(&effective, &mut params["config"])?;
+                Some(effective)
+            }
             // Older Codex cannot report its configuration; keep the default name.
-            Err(failure) if failure.code == Some(-32601) => {}
+            Err(failure) if failure.code == Some(-32601) => None,
             Err(failure) => return Err(failure.error),
-        }
+        };
+        // Project instructions join, never replace, the user's own.
+        input::developer_instructions(effective.as_ref(), &mut params)?;
         // A saved thread its shared app-server cannot resume with this
         // launch's configuration continues as a fork under a new thread ID.
         // Settling and the thread request share what is left of the launch.
@@ -231,8 +236,10 @@ impl CodexHarness {
             *binding.rollout.lock().map_err(|_| poisoned())? =
                 Some(NativePath::from_local(PathBuf::from(path))?);
         }
+        // Project instructions persist as the thread's developer instructions.
         let text = crate::harness::with_seat_prompt(
             self.configuration.atlas.enabled,
+            None,
             request.initial_input.as_str(),
         );
         let mut initial = input::turn(&plan, &conversation, &se_types::Body::new(text)?)?;

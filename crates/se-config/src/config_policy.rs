@@ -163,6 +163,16 @@ impl Default for CaptureConfig {
         Self { enabled: true }
     }
 }
+/// Private, operator-owned settings for one project, keyed in `[projects.<project>]`
+/// by the project's ID or name. Never part of any repository.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    /// Absolute path of a private UTF-8 instructions file every seat in the
+    /// project receives with its operating prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<String>,
+}
 fn default_profiles() -> BTreeMap<String, Profile> {
     BTreeMap::from([("default".into(), Profile::default())])
 }
@@ -191,6 +201,8 @@ pub struct ConfigFile {
     pub capture: CaptureConfig,
     #[serde(default, skip_serializing_if = "DelegationConfig::is_default")]
     pub delegation: DelegationConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectConfig>,
 }
 impl Default for ConfigFile {
     fn default() -> Self {
@@ -206,6 +218,7 @@ impl Default for ConfigFile {
             atlas: AtlasConfig::default(),
             capture: CaptureConfig::default(),
             delegation: DelegationConfig::default(),
+            projects: BTreeMap::new(),
         }
     }
 }
@@ -251,6 +264,36 @@ impl ConfigFile {
         }
         Ok(())
     }
+    fn validate_projects(&self) -> Result<()> {
+        for (key, project) in &self.projects {
+            if key.is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+                return Err(invalid(
+                    "projects",
+                    "project keys are a project ID or name of 1..512 bytes without control characters",
+                ));
+            }
+            if project.instructions_file.as_ref().is_some_and(|file| {
+                file.is_empty()
+                    || file.len() > 4096
+                    || file.chars().any(char::is_control)
+                    || !std::path::Path::new(file).is_absolute()
+            }) {
+                return Err(invalid(
+                    &format!("projects.{key}.instructions_file"),
+                    "expected an absolute path of at most 4096 bytes without control characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+    /// The private instructions file configured for a project, looked up by
+    /// its ID before its name.
+    pub fn project_instructions_file(&self, project_id: &str, name: Option<&str>) -> Option<&str> {
+        [Some(project_id), name]
+            .into_iter()
+            .flatten()
+            .find_map(|key| self.projects.get(key)?.instructions_file.as_deref())
+    }
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
             return Err(invalid("version", "expected version = 1"));
@@ -288,6 +331,7 @@ impl ConfigFile {
             ));
         }
         self.validate_profiles()?;
+        self.validate_projects()?;
         self.acp.validate()?;
         self.delegation.validate(&self.profiles)?;
         harness::validate_registry(&self.harnesses)?;
@@ -561,5 +605,66 @@ mod runtime_budget_tests {
             assert!(config.runtime.resolve_blocking_jobs(Some(cores)).is_err());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    /// A path absolute on the target platform.
+    fn abs(name: &str) -> String {
+        if cfg!(windows) {
+            format!("C:\\private\\{name}")
+        } else {
+            format!("/srv/private/{name}")
+        }
+    }
+
+    fn parse(projects: serde_json::Value) -> Result<ConfigFile> {
+        let config: ConfigFile =
+            serde_json::from_value(serde_json::json!({"version": 1, "projects": projects}))
+                .map_err(|e| invalid("test config", &e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn project_instructions_resolve_by_id_before_name() -> Result<()> {
+        let config = parse(serde_json::json!({
+            "prj_fixture": {"instructions_file": abs("by-id.md")},
+            "my-project": {"instructions_file": abs("by-name.md")},
+            "bare": {},
+        }))?;
+        let lookup = |id, name| config.project_instructions_file(id, name);
+        assert_eq!(
+            lookup("prj_fixture", Some("my-project")),
+            Some(abs("by-id.md").as_str())
+        );
+        assert_eq!(
+            lookup("prj_other", Some("my-project")),
+            Some(abs("by-name.md").as_str())
+        );
+        assert_eq!(lookup("prj_other", None), None);
+        assert_eq!(lookup("prj_other", Some("bare")), None);
+        assert!(ConfigFile::default().projects.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_project_entries_are_refused() {
+        for projects in [
+            serde_json::json!({"p": {"instructions_file": "relative/notes.md"}}),
+            serde_json::json!({"p": {"instructions_file": ""}}),
+            serde_json::json!({"p": {"instructions_file": abs("a\u{0}b.md")}}),
+            serde_json::json!({"p": {"instructions_file": abs("a\nb.md")}}),
+            serde_json::json!({"p": {"instructions_file": abs(&"a".repeat(4096))}}),
+            serde_json::json!({"p": {"instructions": abs("notes.md")}}),
+            serde_json::json!({"": {"instructions_file": abs("notes.md")}}),
+            serde_json::json!({"a\tb": {}}),
+            serde_json::json!({"x".repeat(513): {}}),
+        ] {
+            assert!(parse(projects.clone()).is_err(), "accepted {projects}");
+        }
     }
 }

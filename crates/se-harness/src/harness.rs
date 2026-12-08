@@ -140,16 +140,20 @@ pub struct HarnessRequest {
     /// The launching owner terminal's provider sign-in, laid over the host's own
     /// for this launch only; `None` when no terminal launched it (restore, MCP).
     pub sign_in: Option<crate::sign_in::SignIn>,
+    /// The Owner's private instructions for this repository project, loaded
+    /// from configuration before spawn; `None` when none are configured.
+    pub project_instructions: Option<String>,
 }
 /// Credential purpose the loopback HTTP route accepts, and only it.
 pub const MCP_BEARER_PURPOSE: &str = "http";
 /// Prepend the seat operating prompt to the first input of a launch for a
 /// harness that does not inject MCP `initialize` `instructions` (sent once at
-/// startup, not every turn).
-pub fn with_seat_prompt(atlas_enabled: bool, input: &str) -> String {
+/// startup, not every turn), with the project's operator instructions.
+pub fn with_seat_prompt(atlas_enabled: bool, project: Option<&str>, input: &str) -> String {
+    let prompt = se_mcp::prompt::seat_operating_prompt(atlas_enabled);
     format!(
         "{}\n\n{input}",
-        se_mcp::prompt::seat_operating_prompt(atlas_enabled)
+        se_mcp::prompt::with_project_instructions(prompt, project)
     )
 }
 /// The host's retained ends of one provider's streams. Only the platform that
