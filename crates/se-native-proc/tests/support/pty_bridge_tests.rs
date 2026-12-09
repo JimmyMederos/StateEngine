@@ -232,6 +232,8 @@ fn assert_idle_hangup_ends(close_before_start: bool) -> io::Result<()> {
     // SAFETY: freshly created owned pipe ends.
     let out_write = unsafe { File::from_raw_fd(out_pipe[1]) };
     let (mut client, mut server) = UnixStream::pair()?;
+    // Set before spawning: macOS returns EINVAL on SO_RCVTIMEO after peer close.
+    server.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let _turn = signal_test_turn();
     let signals = SignalPipe::install()?;
     let (done, finished) = std::sync::mpsc::channel();
@@ -252,7 +254,6 @@ fn assert_idle_hangup_ends(close_before_start: bool) -> io::Result<()> {
         .recv_timeout(std::time::Duration::from_secs(5))
         .map_err(|_| io::Error::other("attach loop kept polling a hung-up viewer"))?;
     outcome?;
-    server.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut eof = [0u8; 5];
     server.read_exact(&mut eof)?;
     assert_eq!(
