@@ -161,6 +161,7 @@ impl<B: Budget> RemoteBroker<B> {
         &self,
         admission: &Admission,
         credential: se_store::RecordId,
+        parent: Option<se_types::AgentId>,
     ) -> Result<VerifiedSourceSession> {
         self.check_open()?;
         let (Scope::Project(project), Actor::Agent(agent), Some(session)) =
@@ -176,6 +177,7 @@ impl<B: Budget> RemoteBroker<B> {
             agent: agent.clone(),
             session: session.clone(),
             generation: se_types::Generation::new(admission.generation)?,
+            parent,
         };
         let mut sources = self.sources.lock().map_err(|_| poisoned())?;
         sources.entries.retain(|_, s| s.fence.strong_count() > 0);

@@ -50,6 +50,15 @@ pub(crate) fn validate_batch(
         return Err(denied());
     }
     if batch.events.len() == 1 {
+        if matches!(
+            &batch.events[0].body,
+            EventBody::RemoteSecurity { transition: SecurityTransition::SourceObserved { attribution } }
+                if &attribution.principal == principal
+        ) {
+            // The projection rechecks destination policy and grant identity
+            // inside this same write transaction.
+            return Ok(None);
+        }
         if let EventBody::RemoteSecurity {
             transition:
                 SecurityTransition::Renew {

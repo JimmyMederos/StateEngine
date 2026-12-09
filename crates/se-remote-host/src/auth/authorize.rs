@@ -122,11 +122,7 @@ impl Security {
                 "watch cursor or visible target is outside the machine session's scope",
             ));
         }
-        let source_fence = attribution
-            .source
-            .as_ref()
-            .map(|source| self.source_fence(&source.address()))
-            .transpose()?;
+        let source_fences = self.source_fences(attribution.source.as_ref())?;
         // A revoke between the fresh read and this lock still refuses.
         drop(device.fence.output()?);
         Ok(AuthorizedRemoteRequest {
@@ -134,7 +130,7 @@ impl Security {
             request: invocation.request,
             attribution,
             fence: device.fence.clone(),
-            source_fence,
+            source_fences,
         })
     }
     pub fn output_fence<'a>(

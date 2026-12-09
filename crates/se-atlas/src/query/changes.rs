@@ -95,6 +95,7 @@ pub enum ChangesAnswer {
 pub struct Changes {
     pub entries: Vec<ChangeEntry>,
     pub next_cursor: Option<String>,
+    pub deadline_reached: bool,
     /// The newest generation these pages cover.
     pub through_generation: i64,
     pub retention_floor: Option<RetentionFloor>,
@@ -105,6 +106,18 @@ pub struct Changes {
 
 /// Read one page of changes.
 pub fn changes(reader: &Reader, request: &ChangesRequest) -> Result<ChangesAnswer> {
+    scoped_changes(reader, request, MAX_LIMIT, |_| true, || false)
+}
+
+/// Scan a bounded raw page and admit matching entries before applying the
+/// result limit. A continuation advances over excluded rows as well.
+pub fn scoped_changes(
+    reader: &Reader,
+    request: &ChangesRequest,
+    scan_limit: usize,
+    admits: impl Fn(&ChangeEntry) -> bool,
+    expired: impl Fn() -> bool,
+) -> Result<ChangesAnswer> {
     let digest = request_digest(&request.since);
     let snapshot = reader.snapshot()?;
     let conn = snapshot.connection();
@@ -138,22 +151,38 @@ pub fn changes(reader: &Reader, request: &ChangesRequest) -> Result<ChangesAnswe
          WHERE (c.generation, c.ordinal) > (?1, ?2) AND c.generation <= ?3
          ORDER BY c.generation, c.ordinal LIMIT ?4",
     )?;
+    let scan_limit = scan_limit.clamp(1, MAX_LIMIT);
     let rows = select.query_map(
-        params![after.0, after.1, through, limit as i64 + 1],
+        params![after.0, after.1, through, scan_limit as i64 + 1],
         entry_row,
     )?;
-    let mut entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-    let next_cursor = if entries.len() > limit {
-        entries.truncate(limit);
-        entries
-            .last()
-            .map(|last| cursor(through, last.generation, last.ordinal, &digest))
-    } else {
-        None
-    };
+    let mut entries = Vec::new();
+    let mut last = None;
+    let mut next_cursor = None;
+    let mut deadline_reached = false;
+    for (index, row) in rows.enumerate() {
+        let row = row?;
+        deadline_reached = index > 0 && index < scan_limit && expired();
+        if index == scan_limit || deadline_reached {
+            next_cursor = last;
+            break;
+        }
+        let admitted = admits(&row);
+        if admitted && entries.len() == limit {
+            next_cursor = last;
+            break;
+        }
+        last = Some((row.generation, row.ordinal));
+        if admitted {
+            entries.push(row);
+        }
+    }
+    let next_cursor =
+        next_cursor.map(|(generation, ordinal)| cursor(through, generation, ordinal, &digest));
     Ok(ChangesAnswer::Found(Changes {
         entries,
         next_cursor,
+        deadline_reached,
         through_generation: through,
         retention_floor: floor,
         pruned,
@@ -366,6 +395,44 @@ mod tests {
             ChangesAnswer::Found(found) => Ok(found),
             ChangesAnswer::CommitNotObserved { .. } => Err(IndexError::Invalid("unobserved")),
         }
+    }
+
+    #[test]
+    fn scoped_changes_advance_over_excluded_rows_without_losing_later_matches() -> TestResult {
+        let mut repo = Repo::build(&[("src/a.js", "export const a = 1;\n")])?;
+        repo.edit("src/a.js", "export const a = 2;\n")?;
+        repo.edit("src/b.js", "export const b = 1;\n")?;
+        let reader = repo.reader()?;
+        let mut request = ChangesRequest::new(Since::ObservedUnixMillis(0));
+        request.limit = 1;
+        let admit = |entry: &ChangeEntry| entry.path.as_deref() == Some("src/b.js");
+        let ChangesAnswer::Found(first) = scoped_changes(&reader, &request, 2, admit, || false)?
+        else {
+            return Err("missing change history".into());
+        };
+        assert!(first.entries.is_empty());
+        request.cursor = Some(
+            first
+                .next_cursor
+                .ok_or("filtered scan lost its continuation")?,
+        );
+        let mut collected = Vec::new();
+        while request.cursor.is_some() {
+            let ChangesAnswer::Found(page) = scoped_changes(&reader, &request, 2, admit, || false)?
+            else {
+                return Err("missing continued change history".into());
+            };
+            assert!(page.entries.len() <= 1);
+            collected.extend(page.entries);
+            request.cursor = page.next_cursor;
+        }
+        assert!(!collected.is_empty());
+        assert!(
+            collected
+                .iter()
+                .all(|entry| entry.path.as_deref() == Some("src/b.js"))
+        );
+        Ok(())
     }
 
     #[test]

@@ -28,7 +28,9 @@ pub(crate) fn admit_source(
     source: Option<&se_types::remote::RemoteSourceSession>,
 ) -> StoreResult<()> {
     if let Some(source) = source {
-        admit_address(c, &source.address())?;
+        for address in source.policy_addresses() {
+            admit_address(c, &address)?;
+        }
     }
     Ok(())
 }
@@ -66,6 +68,34 @@ pub(crate) fn pending(
         .transpose()
 }
 
+/// Record an admitted list/watch source using current destination policy.
+pub(super) fn observe(
+    c: &Connection,
+    header: &EventHeader,
+    info: &StoreInfo,
+    attribution: &se_types::remote::RemoteAttribution,
+    seq: i64,
+    recorded: i64,
+) -> StoreResult<()> {
+    use se_types::remote::RemoteVerb;
+    let grant = super::read::grant_for_source(c, info, recorded, attribution)?;
+    if info.schema_version < 12
+        || header.scope != Scope::Registry
+        || header.session.is_some()
+        || header.actor != Actor::Remote(grant.principal)
+        || attribution.source.is_none()
+        || !grant
+            .scope
+            .verbs
+            .iter()
+            .any(|verb| matches!(verb, RemoteVerb::List | RemoteVerb::Watch))
+    {
+        return Err(denied());
+    }
+    admit_source(c, attribution.source.as_ref())?;
+    remember_source(c, attribution, seq)
+}
+
 /// List a source agent that reached this destination (by mail, launch or
 /// delegation), so its Owner can inspect and revoke it with se remote permissions.
 pub(crate) fn remember_source(
@@ -76,11 +106,13 @@ pub(crate) fn remember_source(
     if crate::connection::info(c)?.schema_version >= 12
         && let Some(source) = &attribution.source
     {
-        c.execute(
-            "INSERT OR IGNORE INTO remote_source_contacts(address,first_seq) VALUES(?,?)",
-            rusqlite::params![encode(&source.address())?, seq],
-        )
-        .map_err(sql)?;
+        for address in source.policy_addresses() {
+            c.execute(
+                "INSERT OR IGNORE INTO remote_source_contacts(address,first_seq) VALUES(?,?)",
+                rusqlite::params![encode(&address)?, seq],
+            )
+            .map_err(sql)?;
+        }
     }
     Ok(())
 }

@@ -346,6 +346,7 @@ mod identity_tests {
                 agent: se_types::AgentId::from_parts(1700000000000, [6; 10])?,
                 session: se_types::SessionId::from_parts(1700000000000, [7; 10])?,
                 generation: se_types::Generation::new(1)?,
+                parent: None,
             }),
         };
         let key = se_types::IdempotencyKey::new("same-public-request-key")?;

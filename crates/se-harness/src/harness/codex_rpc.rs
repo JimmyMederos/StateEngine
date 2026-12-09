@@ -542,7 +542,7 @@ impl Harness for CodexHarness {
                 settle::end_work(binding, conversation.as_str(), asks, cx.generation).await
             {
                 unconfirmed.push(format!(
-                    "did not confirm it cleaned this thread's background terminals ({failure})"
+                    "did not confirm it settled this thread's work and cleaned its background terminals ({failure})"
                 ));
             }
             let unconfirmed_cleanup = (!unconfirmed.is_empty()).then(|| {

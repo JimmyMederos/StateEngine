@@ -710,14 +710,20 @@ fn transcript_capture(
             incarnation: pin.file_identity.as_bytes().to_vec(),
         }
     });
-    if plan.profile.provider == se_store::Provider::Codex && capture.is_none() {
+    if plan.profile.provider == se_store::Provider::Codex
+        && !plan.capture
+        && capture.is_none()
+        && let Some(incarnation) = se_core::ops::session_reference::codex_suppressed_incarnation(
+            &plan.conversation,
+            conversation,
+        )
+    {
         return Ok(Some(process_commit::CaptureActivation {
             source: process_commit::credential_id(plan, "capture-source")?,
             native_ref: conversation.as_str().to_owned(),
             // With capture suppressed this is a logical vendor source,
             // never a file-incarnation claim or authority to read bytes.
-            incarnation: <sha2::Sha256 as sha2::Digest>::digest(conversation.as_str().as_bytes())
-                .to_vec(),
+            incarnation: incarnation.to_vec(),
         }));
     }
     Ok(capture)

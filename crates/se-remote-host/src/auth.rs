@@ -47,11 +47,11 @@ pub struct AuthorizedRemoteRequest {
     pub request: RemoteRequest,
     pub attribution: RemoteAttribution,
     pub fence: Arc<fence::GrantFence>,
-    source_fence: Option<Arc<fence::GrantFence>>,
+    source_fences: Vec<Arc<fence::GrantFence>>,
 }
 impl AuthorizedRemoteRequest {
     pub fn register_source_output(&self, output: &Arc<dyn OutputInvalidation>) -> Result<()> {
-        if let Some(fence) = &self.source_fence {
+        for fence in &self.source_fences {
             fence.register(output)?;
         }
         Ok(())
@@ -90,7 +90,7 @@ impl AuthorizedRemoteRequest {
             AdmissionPermit {
                 principal,
                 fence: self.fence,
-                source_fence: self.source_fence,
+                source_fences: self.source_fences,
                 stop,
             },
         )
@@ -101,7 +101,7 @@ pub struct AdmissionPermit {
     principal: RemotePrincipalId,
     stop: Option<Arc<se_store::remote::RemoteStopAuthority>>,
     fence: Arc<fence::GrantFence>,
-    source_fence: Option<Arc<fence::GrantFence>>,
+    source_fences: Vec<Arc<fence::GrantFence>>,
 }
 impl AdmissionPermit {
     /// A delegated worker's creation and its start are two writes of one
@@ -111,7 +111,7 @@ impl AdmissionPermit {
             principal: self.principal.clone(),
             stop: self.stop.clone(),
             fence: self.fence.clone(),
-            source_fence: self.source_fence.clone(),
+            source_fences: self.source_fences.clone(),
         }
     }
     pub fn submit(
@@ -141,11 +141,11 @@ impl AdmissionPermit {
             return Err(refused("remote admission principal differs"));
         }
         let _guard = self.fence.output()?;
-        let _source_guard = self
-            .source_fence
-            .as_ref()
+        let _source_guards = self
+            .source_fences
+            .iter()
             .map(|fence| fence.output())
-            .transpose()?;
+            .collect::<Result<Vec<_>>>()?;
         writer
             .submit_with_stop_context(batch, self.stop.clone())
             .map_err(|error| map_error(&error))

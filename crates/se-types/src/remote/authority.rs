@@ -77,6 +77,9 @@ pub struct RemoteSourceSession {
     pub agent: AgentId,
     pub session: SessionId,
     pub generation: Generation,
+    /// The saved agent that created this ephemeral source, attested by the broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<AgentId>,
 }
 impl RemoteSubject {
     pub fn admits_source(&self, source: Option<&RemoteSourceSession>) -> bool {
@@ -129,6 +132,19 @@ impl RemoteAgentAddress {
     }
 }
 impl RemoteSourceSession {
+    pub fn policy_addresses(&self) -> impl Iterator<Item = RemoteAgentAddress> {
+        let address = self.address();
+        let parent = self
+            .parent
+            .as_ref()
+            .filter(|parent| *parent != &self.agent)
+            .map(|parent| RemoteAgentAddress {
+                agent: parent.clone(),
+                ..address.clone()
+            });
+        [parent, Some(address)].into_iter().flatten()
+    }
+
     pub fn address(&self) -> RemoteAgentAddress {
         RemoteAgentAddress {
             host: self.host,

@@ -99,7 +99,7 @@ pub(crate) fn changes(
         budget: query.budget,
         after: query.next.as_ref(),
         next,
-        examined: Examined::All,
+        examined: Examined::of(false, found.deadline_reached),
         bytes,
     };
     // Sized with the widest cursor, so a page that gains one still fits.
@@ -112,13 +112,6 @@ pub(crate) fn changes(
     let mut cut = None;
     let mut last = None;
     for entry in &found.entries {
-        if entry
-            .path
-            .as_deref()
-            .is_some_and(|path| !admits(&query.scope, path))
-        {
-            continue;
-        }
         let Some(change) = change(entry, at)? else {
             continue;
         };
@@ -166,7 +159,15 @@ fn read_changes(
             .map(|next| cursor::unwrap('c', next))
             .transpose()?,
     };
-    let found = se_atlas::query::changes::changes(reader, &request).map_err(|e| index_error(&e))?;
+    let started = std::time::Instant::now();
+    let found = se_atlas::query::changes::scoped_changes(
+        reader,
+        &request,
+        se_atlas::query::changes::MAX_LIMIT,
+        |e| e.path.as_deref().is_none_or(|p| admits(&query.scope, p)),
+        || started.elapsed() >= query.budget.work,
+    )
+    .map_err(|e| index_error(&e))?;
     Ok((request.since, found))
 }
 
@@ -405,7 +406,7 @@ fn scan_resume(
         .filter(|(_, fence)| fence.is_none())
         .and_then(|(value, _)| i64::try_from(value).ok());
     let (lower, gap) = match saved {
-        Some(saved) if saved + 1 >= floor && saved <= published => (saved, false),
+        Some(saved) if saved.saturating_add(1) >= floor && saved <= published => (saved, false),
         _ => (floor.saturating_sub(1).max(0), true),
     };
     let mut select = conn

@@ -466,7 +466,7 @@ impl BlockingConnection {
         let deadline = Deadline::from_options(options)?;
         self.exchange_with_deadline(call, options, deadline, progress)
     }
-    /// Bounded long-poll exchange for `ExternalRequest::ClaimWait` and `MailWait` only.
+    /// Bounded exchange for external wait requests and watch pages.
     /// Ordinary RPCs must continue using `exchange` (30s `CALL_TIMEOUT` cap).
     pub fn exchange_long_poll(
         &mut self,
@@ -481,21 +481,28 @@ impl BlockingConnection {
         options: &ClientOptions,
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
-        if !matches!(
-            &call.request,
+        let deadline = match &call.request {
+            crate::IpcRequest::Operation(op)
+                if matches!(op.name.as_str(), "client.watch" | "remote.watch") =>
+            {
+                Deadline::from_long_poll_options(options)?.stage(CALL_TIMEOUT + WRITE_TIMEOUT)?
+            }
             crate::IpcRequest::External(req)
                 if matches!(
                     req.as_ref(),
                     crate::external::ExternalRequest::ClaimWait { .. }
                         | crate::external::ExternalRequest::MailWait { .. }
-                )
-        ) {
-            return Err(SeError::invalid(
-                "IPC long-poll call",
-                "a ClaimWait or MailWait external request",
-            ));
-        }
-        let deadline = Deadline::from_long_poll_options(options)?;
+                ) =>
+            {
+                Deadline::from_long_poll_options(options)?
+            }
+            _ => {
+                return Err(SeError::invalid(
+                    "IPC long-poll call",
+                    "an external wait or watch request",
+                ));
+            }
+        };
         self.exchange_with_deadline(call, options, deadline, progress)
     }
     fn exchange_with_deadline(

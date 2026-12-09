@@ -2,6 +2,66 @@
 use super::*;
 
 impl Security {
+    /// Make read-only sources visible before releasing their first successful reply.
+    pub(crate) async fn remember_read_source(&self, attribution: RemoteAttribution) -> Result<()> {
+        use se_store::remote::SecurityTransition;
+        let Some(source) = attribution.source.clone() else {
+            return Ok(());
+        };
+        let store = self.store.clone();
+        let lookup = source.clone();
+        let known = crate::run_foreground(
+            self.blocking.as_ref(),
+            crate::SESSION_BLOCKING_TIMEOUT,
+            move || store.read(|phase| phase.remote_source_observed(&lookup)),
+        )
+        .await?;
+        if known {
+            return Ok(());
+        }
+        let intent =
+            observation_intent(&source, &attribution.grant, attribution.authority_revision);
+        let digest = Sha256::digest(intent.to_string().as_bytes());
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{byte:02x}"));
+        }
+        let key = se_types::IdempotencyKey::new(format!("remote-source-observed-{hex}"))?;
+        self.store
+            .commit(
+                se_store::Actor::Remote(attribution.principal.clone()),
+                key,
+                SecurityTransition::SourceObserved {
+                    attribution: Box::new(attribution),
+                },
+                intent,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(super) fn source_fences(
+        &self,
+        source: Option<&RemoteSourceSession>,
+    ) -> Result<Vec<Arc<GrantFence>>> {
+        let mut source_fences = source
+            .into_iter()
+            .flat_map(RemoteSourceSession::policy_addresses)
+            .map(|address| self.source_fence(&address))
+            .collect::<Result<Vec<_>>>()?;
+        // Admit the parent first to avoid allocating child fences for a
+        // revoked parent. Writer enqueue always locks in stable address order.
+        if source.is_some_and(|source| {
+            source
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent > &source.agent)
+        }) {
+            source_fences.reverse();
+        }
+        Ok(source_fences)
+    }
+
     pub fn source_fence(&self, address: &RemoteAgentAddress) -> Result<Arc<GrantFence>> {
         let (policy, pending) = self.store.read(|phase| {
             Ok((
@@ -111,4 +171,42 @@ fn source_denied() -> se_types::SeError {
             next_step: "Ask the destination Owner to allow this address with se remote permissions --local in a terminal on the destination; reconnecting the machine does not restore agent access.".into(),
         },
     ))
+}
+
+fn observation_intent(
+    source: &RemoteSourceSession,
+    grant: &RemoteGrantId,
+    revision: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "addresses": source.policy_addresses().collect::<Vec<_>>(),
+        "grant": grant,
+        "revision": revision,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use se_types::{AgentId, Generation, ProjectId, SessionId, Sha256};
+
+    #[test]
+    fn watch_source_record_stays_keyed_to_addresses_across_session_changes() -> Result<()> {
+        let grant = RemoteGrantId::from_parts(1, [1; 10])?;
+        let mut source = RemoteSourceSession {
+            host: RemoteHostId(Sha256::from_bytes([2; 32])),
+            project: ProjectId::from_parts(1, [3; 10])?,
+            agent: AgentId::from_parts(1, [4; 10])?,
+            parent: Some(AgentId::from_parts(1, [5; 10])?),
+            session: SessionId::from_parts(1, [6; 10])?,
+            generation: Generation::new(1)?,
+        };
+        let first = observation_intent(&source, &grant, 1);
+        source.session = SessionId::from_parts(2, [6; 10])?;
+        source.generation = Generation::new(2)?;
+        assert_eq!(observation_intent(&source, &grant, 1), first);
+        source.parent = None;
+        assert_ne!(observation_intent(&source, &grant, 1), first);
+        Ok(())
+    }
 }

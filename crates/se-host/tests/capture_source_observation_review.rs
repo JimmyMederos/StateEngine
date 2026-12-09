@@ -220,3 +220,120 @@ fn a_failed_capture_keeps_its_own_diagnostic() -> Check {
     );
     Ok(())
 }
+
+fn suppressed_prepared(
+    session: &se_types::SessionId,
+    agent: &se_types::AgentId,
+    native_ref: &se_types::ProviderSessionId,
+) -> EventBody<InputText> {
+    EventBody::SessionPrepared {
+        session: session.clone(),
+        agent: agent.clone(),
+        provider: Provider::Codex,
+        surface: None,
+        native_ref: native_ref.to_string(),
+        consent: Consent::Suppressed,
+        generation: 1,
+        expected: Expected::Absent,
+    }
+}
+
+fn suppressed_capture_source(
+    session: &se_types::SessionId,
+    native_ref: &se_types::ProviderSessionId,
+    incarnation: [u8; 32],
+) -> std::result::Result<EventBody<InputText>, Box<dyn std::error::Error>> {
+    Ok(EventBody::CaptureSource {
+        source: process_commit::session_credential_id(session, "capture-source")?,
+        session: session.clone(),
+        consent: Consent::Suppressed,
+        native_ref: native_ref.to_string(),
+        incarnation: incarnation.to_vec(),
+        expected: Expected::Absent,
+    })
+}
+
+#[test]
+fn suppressed_codex_resumes_leave_only_the_fork_binding_for_later_capture() -> Check {
+    use se_core::ops::session_reference::{codex_suppressed_incarnation, fork_parent};
+    use se_types::{ProviderSessionId, Read};
+
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    let id = session::session()?;
+    let parent = ProviderSessionId::new("test-parent")?;
+    let child = ProviderSessionId::new("test-fork")?;
+    let incarnation = codex_suppressed_incarnation(
+        &Read::Present {
+            value: parent.clone(),
+        },
+        &child,
+    )
+    .ok_or("a suppressed fork requires a binding")?;
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("suppressed-fork")?),
+            vec![
+                profile(&f, Provider::Codex)?,
+                suppressed_prepared(&id, &f.a, &parent),
+                session::activated(&id)?,
+                suppressed_capture_source(&id, &child, incarnation)?,
+            ],
+        )?,
+        &*lease,
+    )?;
+    let mut incumbent = id;
+    let mut resumed_sources = Vec::new();
+    for (attempt, legacy) in [true, false, false, false].into_iter().enumerate() {
+        let id = session::session()?;
+        let source = process_commit::session_credential_id(&id, "capture-source")?;
+        let mut bodies = vec![
+            EventBody::SessionEnded {
+                session: incumbent,
+                expected: revision(2)?,
+                reason: InputText::Inline("stopped".into()),
+                final_turn: None,
+                final_cursor: None,
+            },
+            suppressed_prepared(&id, &f.a, &child),
+            session::activated(&id)?,
+        ];
+        let planned = Read::Present {
+            value: child.clone(),
+        };
+        let binding = if legacy {
+            Some(incarnation)
+        } else {
+            codex_suppressed_incarnation(&planned, &child)
+        };
+        if let Some(binding) = binding {
+            bodies.push(suppressed_capture_source(&id, &child, binding)?);
+        }
+        direct.append(
+            f.batch(
+                f.owner_project(),
+                Some(request(&format!("suppressed-resume-{attempt}"))?),
+                bodies,
+            )?,
+            &*lease,
+        )?;
+        if !legacy {
+            resumed_sources.push(source);
+        }
+        incumbent = id;
+    }
+    direct.close()?;
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+    let mut read = reader.snapshot(f.scoped(Visibility::Owner))?;
+    for source in resumed_sources {
+        assert!(matches!(read.capture_source(source)?, Read::Absent { .. }));
+    }
+    let candidates = read.fork_source_candidates(&f.a, child.as_str(), &incarnation)?;
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(
+        fork_parent(&mut read, &f.a, &child, &[7; 32])?,
+        Some(parent)
+    );
+    Ok(())
+}

@@ -50,6 +50,24 @@ pub(super) fn grant_for(
     stamp: &RemoteAttribution,
     project: &ProjectId,
 ) -> StoreResult<GrantRecord> {
+    let grant = grant_for_source(c, info, now, stamp)?;
+    if batch.admission.actor != Actor::Remote(grant.principal.clone())
+        || batch.admission.session.is_some()
+        || batch.admission.scope != Scope::Project(project.clone())
+    {
+        return Err(denied());
+    }
+    super::admit_source(c, stamp.source.as_ref())?;
+    Ok(grant)
+}
+
+/// Check the current machine and its asserted source host under the SQLite pin.
+pub(super) fn grant_for_source(
+    c: &Connection,
+    info: &StoreInfo,
+    now: i64,
+    stamp: &RemoteAttribution,
+) -> StoreResult<GrantRecord> {
     let grant = grant(c, &stamp.grant)?.ok_or_else(denied)?;
     if grant.state != GrantState::Active
         || grant.expires_at_us <= now
@@ -60,12 +78,8 @@ pub(super) fn grant_for(
         || stamp.device != grant.device
         || stamp.authority_revision != grant.authority_revision.value.get()
         || !grant.subject.admits_source(stamp.source.as_ref())
-        || batch.admission.actor != Actor::Remote(grant.principal.clone())
-        || batch.admission.session.is_some()
-        || batch.admission.scope != Scope::Project(project.clone())
     {
         return Err(denied());
     }
-    super::admit_source(c, stamp.source.as_ref())?;
     Ok(grant)
 }

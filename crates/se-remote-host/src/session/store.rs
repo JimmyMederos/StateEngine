@@ -131,6 +131,7 @@ impl SecurityStore {
             SecurityTransition::RevokeAll => "remote.grants.revoke-all",
             SecurityTransition::LaunchPermission { .. } => "remote.launch.permission",
             SecurityTransition::SourcePermission { .. } => "remote.source.permission",
+            SecurityTransition::SourceObserved { .. } => "remote.source.observed",
             SecurityTransition::SourceRevokeIntent { .. } => "remote.source.revoke-intent",
         };
         let original_key = key.clone();

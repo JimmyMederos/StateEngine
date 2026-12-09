@@ -50,7 +50,7 @@ fn grant(f: &Fixture, n: u8, machine: u8) -> R<se_store::remote::GrantRecord> {
                 project: f.project.clone(),
                 agent: f.a.clone(),
             }],
-            verbs: vec![RemoteVerb::List],
+            verbs: vec![RemoteVerb::List, RemoteVerb::Watch, RemoteVerb::Send],
         },
         issued_at_us: at,
         last_use_at_us: at,
@@ -75,6 +75,7 @@ fn invocation(
             agent: agent.clone(),
             session: se_types::SessionId::from_parts(1_700_000_000_000 + n, [7; 10])?,
             generation: se_types::Generation::new(1)?,
+            parent: None,
         }),
         request: RemoteRequest::List(RemoteList {
             targets: vec![RemoteTarget {
@@ -189,8 +190,112 @@ fn check_budgets(security: &Security, devices: &[auth::AuthenticatedDevice], f: 
     Ok(())
 }
 
-#[test]
-fn one_machine_cannot_exhaust_another_machines_source_budget() -> Check {
+#[derive(Default)]
+struct WatchOutput(std::sync::atomic::AtomicBool);
+
+impl auth::OutputInvalidation for WatchOutput {
+    fn invalidate(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn closed(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+async fn read_only_sources_remain_visible_and_child_requests_follow_parent_policy(
+    security: &Security,
+    device: &auth::AuthenticatedDevice,
+    f: &Fixture,
+) -> Check {
+    use se_store::remote::SecurityTransition;
+
+    let parent = agent(BUDGET + 1)?;
+    let mut list = invocation(f, 29, 1, &agent(BUDGET + 2)?, &f.a)?;
+    let source = list.source.as_mut().ok_or("expected child source")?;
+    source.parent = Some(parent);
+    let addresses: Vec<_> = source.policy_addresses().collect();
+    let parent = addresses
+        .iter()
+        .find(|address| address.agent != source.agent)
+        .ok_or("expected parent address")?
+        .clone();
+    let target = RemoteTarget {
+        project: f.project.clone(),
+        agent: f.a.clone(),
+    };
+    let watch = RemoteInvocation {
+        source: list.source.clone(),
+        request: RemoteRequest::Watch(RemoteWatch {
+            targets: vec![target.clone()],
+            cursors: vec![],
+            visible: None,
+            budget: 32768,
+            measure: false,
+        }),
+    };
+    let send = RemoteInvocation {
+        source: list.source.clone(),
+        request: RemoteRequest::Send(RemoteSend {
+            target,
+            session: se_types::SessionId::from_parts(1_700_000_000_000, [7; 10])?,
+            body: se_types::Body::new("message")?,
+            idempotency_key: se_types::IdempotencyKey::new("source-send")?,
+        }),
+    };
+    let attribution = security
+        .authorize_invocation(device, list.clone())?
+        .attribution()
+        .clone();
+    let output = Arc::new(WatchOutput::default());
+    let registered: Arc<dyn auth::OutputInvalidation> = output.clone();
+    security
+        .authorize_invocation(device, watch.clone())?
+        .register_source_output(&registered)?;
+    security.authorize_invocation(device, send.clone())?;
+    security
+        .store
+        .commit(
+            Actor::Remote(attribution.principal.clone()),
+            se_types::IdempotencyKey::new("source-observed")?,
+            SecurityTransition::SourceObserved {
+                attribution: Box::new(attribution),
+            },
+            serde_json::json!({"addresses": addresses}),
+        )
+        .await?;
+    let (contacts, _) = security
+        .store
+        .read(|phase| phase.remote_source_contacts(None, 10))?;
+    assert!(
+        addresses
+            .iter()
+            .all(|address| contacts.iter().any(|entry| &entry.address == address))
+    );
+
+    security
+        .store
+        .commit(
+            Actor::Human(f.owner.clone()),
+            se_types::IdempotencyKey::new("revoke-parent")?,
+            SecurityTransition::SourcePermission {
+                address: parent.clone(),
+                allowed: false,
+                expected: None,
+            },
+            serde_json::json!({"address": parent, "allow": false}),
+        )
+        .await?;
+    for invocation in [list, watch, send] {
+        assert!(security.authorize_invocation(device, invocation).is_err());
+    }
+    assert!(auth::OutputInvalidation::closed(output.as_ref()));
+    Ok(())
+}
+
+fn with_security(
+    exercise: impl AsyncFnOnce(&Security, &[auth::AuthenticatedDevice], &Fixture) -> Check,
+) -> Check {
     let initialized = initialize_host_process()?;
     let f = Fixture::new()?;
     seed(&f)?;
@@ -220,7 +325,7 @@ fn one_machine_cannot_exhaust_another_machines_source_budget() -> Check {
             )),
         )?;
         let devices = machine_sessions(&security, &f).await?;
-        let result = check_budgets(&security, &devices, &f);
+        let result = exercise(&security, &devices, &f).await;
         runtime.local_stop().request();
         let exit = runtime.serve(listener).await;
         let report = exit.finish(&bound()?).await;
@@ -229,5 +334,22 @@ fn one_machine_cannot_exhaust_another_machines_source_budget() -> Check {
             "runtime did not retire",
         )?;
         result
+    })
+}
+
+#[test]
+fn one_machine_cannot_exhaust_another_machines_source_budget() -> Check {
+    with_security(async |security, devices, fixture| check_budgets(security, devices, fixture))
+}
+
+#[test]
+fn parent_revocation_blocks_list_watch_and_send() -> Check {
+    with_security(async |security, devices, fixture| {
+        read_only_sources_remain_visible_and_child_requests_follow_parent_policy(
+            security,
+            &devices[1],
+            fixture,
+        )
+        .await
     })
 }

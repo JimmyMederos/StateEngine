@@ -125,6 +125,7 @@ fn source(agent: &se_types::AgentId, project: &se_types::ProjectId) -> R<RemoteS
         agent: agent.clone(),
         session: capture::session()?,
         generation: se_types::Generation::new(1)?,
+        parent: None,
     })
 }
 /// The authenticated source sends one message to `target` through grant `g`.
@@ -331,6 +332,11 @@ fn revoked_source_gets_no_queued_reply_and_cannot_send() -> Check {
     );
     // A different source on the same machine grant keeps its legacy access.
     let other = source(&w.f.a.clone(), &w.f.project.clone())?;
+    let child = RemoteSourceSession {
+        parent: Some(x.agent.clone()),
+        ..other.clone()
+    };
+    assert!(remote_send(&mut w, &g1, &child, &target, &sa, "child-of-revoked-source").is_err());
     remote_send(&mut w, &g1, &other, &target, &sa, "other-source")?;
     w.d.close()?;
     Ok(())

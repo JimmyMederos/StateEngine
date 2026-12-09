@@ -40,6 +40,28 @@ impl ReadPhase {
         })
     }
 
+    /// Has every address behind this source reached the destination before?
+    pub fn remote_source_observed(
+        &self,
+        source: &se_types::remote::RemoteSourceSession,
+    ) -> StoreResult<bool> {
+        ready(&self.info)?;
+        for address in source.policy_addresses() {
+            let known: bool = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM remote_source_contacts WHERE address=?)",
+                    [encode(&address)?],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if !known {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Owner-only caller supplies a finite page; no unbounded source census.
     pub fn remote_source_contacts(
         &self,

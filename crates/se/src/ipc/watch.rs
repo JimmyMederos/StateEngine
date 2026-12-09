@@ -72,7 +72,7 @@ impl WatchConnection {
             endpoint.generation,
             call,
             options,
-            ExchangeBudget::Call,
+            ExchangeBudget::Watch,
             started,
             None,
         )?;

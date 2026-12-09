@@ -22,18 +22,7 @@ pub(super) async fn run(
         Ok(request) if matches!(request.request(), RemoteRequest::Watch(_)) => {
             watch(&endpoint, &output, &device, id, request).await
         }
-        Ok(request) => match endpoint.service.execute(request).await {
-            Ok(result) => {
-                enqueue(
-                    &endpoint,
-                    &output,
-                    &device,
-                    ServerFrame::Response { id, result },
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        },
+        Ok(request) => execute(&endpoint, &output, &device, id, request).await,
         Err(error) => Err(error),
     };
     match result {
@@ -54,6 +43,28 @@ pub(super) async fn run(
         }
     }
 }
+async fn execute(
+    endpoint: &ClientEndpoint,
+    output: &Arc<Output>,
+    device: &Device,
+    id: wire::RequestId,
+    request: auth::AuthorizedRemoteRequest,
+) -> Result<()> {
+    let read_source =
+        matches!(request.request(), RemoteRequest::List(_)).then(|| request.attribution().clone());
+    let result = endpoint.service.execute(request).await?;
+    if let Some(source) = read_source {
+        endpoint.security.remember_read_source(source).await?;
+    }
+    enqueue(
+        endpoint,
+        output,
+        device,
+        ServerFrame::Response { id, result },
+    )
+    .await
+}
+
 async fn watch(
     endpoint: &ClientEndpoint,
     output: &Arc<Output>,
@@ -61,21 +72,22 @@ async fn watch(
     id: wire::RequestId,
     request: auth::AuthorizedRemoteRequest,
 ) -> Result<()> {
+    let mut source = Some(request.attribution().clone());
     let mut stream = endpoint.service.watch(request).await?;
-    let mut first = true;
     loop {
         if output.invalid.load(Ordering::Acquire) {
             return Err(unavailable("watch output invalidated"));
         }
         let batch = stream
-            .next(if first {
+            .next(if source.is_some() {
                 Duration::ZERO
             } else {
                 Duration::from_secs(30)
             })
             .await?;
         let used = !batch.records.is_empty();
-        if first {
+        if let Some(source) = source.take() {
+            endpoint.security.remember_read_source(source).await?;
             enqueue(
                 endpoint,
                 output,
@@ -86,7 +98,6 @@ async fn watch(
                 },
             )
             .await?;
-            first = false;
         } else if used || batch.reset_required {
             enqueue(
                 endpoint,

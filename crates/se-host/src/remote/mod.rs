@@ -61,6 +61,15 @@ pub(crate) use se_remote_host::view_request;
 pub struct RemoteBlockingRunner(pub crate::runtime::BlockingPool);
 
 #[cfg(feature = "remote")]
+fn deadline_for(timeout: std::time::Duration) -> Result<crate::client::lease::Deadline> {
+    crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
+        expected_generation: None,
+        timeout,
+        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    })
+}
+
+#[cfg(feature = "remote")]
 impl se_remote_host::BlockingRunner for RemoteBlockingRunner {
     fn run_foreground(
         &self,
@@ -68,12 +77,7 @@ impl se_remote_host::BlockingRunner for RemoteBlockingRunner {
         work: Box<dyn FnOnce() -> Result<Box<dyn std::any::Any + Send>> + Send>,
     ) -> RemoteFuture<'_, Box<dyn std::any::Any + Send>> {
         Box::pin(async move {
-            let deadline =
-                crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-                    expected_generation: None,
-                    timeout,
-                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                })?;
+            let deadline = deadline_for(timeout)?;
             self.0
                 .run(crate::runtime::BlockingClass::Foreground, &deadline, work)
                 .await
@@ -85,12 +89,7 @@ impl se_remote_host::BlockingRunner for RemoteBlockingRunner {
         work: Box<dyn FnOnce() -> Result<Box<dyn std::any::Any + Send>> + Send>,
     ) -> RemoteFuture<'_, Box<dyn std::any::Any + Send>> {
         Box::pin(async move {
-            let deadline =
-                crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-                    expected_generation: None,
-                    timeout,
-                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                })?;
+            let deadline = deadline_for(timeout)?;
             self.0.run_owned(&deadline, work).await
         })
     }
@@ -98,11 +97,7 @@ impl se_remote_host::BlockingRunner for RemoteBlockingRunner {
 
 #[cfg(feature = "remote")]
 pub(crate) fn remote_deadline() -> Result<crate::client::lease::Deadline> {
-    crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-        expected_generation: None,
-        timeout: std::time::Duration::from_secs(30),
-        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    })
+    deadline_for(std::time::Duration::from_secs(30))
 }
 
 #[cfg(feature = "remote")]
@@ -110,4 +105,45 @@ impl se_remote_host::WriterFaultObserver for crate::runtime::tasks::OwnershipFau
     fn observe_writer(&self, error: &se_store::StoreError) {
         crate::runtime::tasks::OwnershipFault::observe_writer(self, error);
     }
+}
+
+/// Read the immutable creator of an ephemeral source under its local admission.
+#[cfg(feature = "listener")]
+pub(crate) async fn source_parent(
+    context: &crate::runtime::ExecutionContext,
+    admission: &se_store::Admission,
+    deadline: &crate::client::lease::Deadline,
+) -> se_types::Result<Option<se_types::AgentId>> {
+    use se_store::{Actor, EventBody, Snapshot};
+    let actor = admission.actor.clone();
+    crate::runtime::store::Store::for_execution(context)
+        .read(admission.clone(), deadline, move |cx| {
+            let record = se_core::scope::require_present(
+                cx.read
+                    .principal(actor)
+                    .map_err(|e| se_core::store_error::store_error(&e))?,
+                "remote source principal",
+                "Restore the current source agent's registration.",
+            )?;
+            let EventBody::PrincipalRegistered {
+                ephemeral,
+                created_by,
+                ..
+            } = &record.original.as_deref().unwrap_or(&record.current).body
+            else {
+                return Err(se_types::SeError::invalid(
+                    "remote source principal",
+                    "its original registration",
+                ));
+            };
+            let Some(_) = ephemeral else {
+                return Ok(None);
+            };
+            Ok(match created_by {
+                Some(Actor::Agent(parent)) => Some(parent.clone()),
+                Some(Actor::Human(_) | Actor::Remote(_) | Actor::Chief(_) | Actor::Guest)
+                | None => None,
+            })
+        })
+        .await
 }

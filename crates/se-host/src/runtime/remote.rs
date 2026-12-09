@@ -132,24 +132,20 @@ pub(super) async fn resume_mail(
         .mail_waits
         .remote()
         .ok_or_else(|| SeError::invalid("return mail", "the original saved source binding"))?;
-    let (credential, hash) = call.remote_credential.ok_or_else(|| {
+    let source = admit_source(
+        context,
+        broker,
+        &call.admission,
+        call.remote_credential,
+        deadline,
+    )
+    .await?
+    .ok_or_else(|| {
         SeError::invalid(
             "return mail",
             "a current native-admitted source agent session",
         )
     })?;
-    let source = broker.verified_source(&call.admission, credential)?;
-    let reads = context.reads.clone();
-    let generation = context.generation;
-    let admission = call.admission.clone();
-    context
-        .blocking
-        .run_owned(deadline, move || {
-            let phase = super::executor::checked_pooled_phase(&reads, generation)?;
-            let result = validate_source(&phase, &admission, credential, hash);
-            super::executor::close_read(result, phase.close())
-        })
-        .await?;
     broker
         .start_mail(context, source)
         .await?
@@ -253,7 +249,8 @@ async fn admit_source(
                 "the exact native-admitted session; no human fallback",
             )
         })?;
-        let source = broker.verified_source(admission, credential)?;
+        let parent = crate::remote::source_parent(context, admission, deadline).await?;
+        let source = broker.verified_source(admission, credential, parent)?;
         let expected = admission.clone();
         let reads = context.reads.clone();
         let generation = context.generation;

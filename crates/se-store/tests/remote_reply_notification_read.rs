@@ -88,6 +88,7 @@ fn inbound(
                 agent: f.b.clone(),
                 session: session.clone(),
                 generation: se_types::Generation::new(1)?,
+                parent: None,
             }),
         },
     };

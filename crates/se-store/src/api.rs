@@ -487,12 +487,13 @@ pub trait Snapshot {
     /// snapshot then reads that agent's capture facts and captured turns, and
     /// nothing else of its private history, to verify the resume source.
     fn admit_resume(&mut self, target: AgentId) -> StoreResult<()>;
-    /// The lineage of `agent`'s sessions whose capture is bound to the native
-    /// file `incarnation`. Readers of other agents are refused without
-    /// learning whether any exist.
-    fn sources_bound_to(
+    /// Candidate fork attestations bound to `incarnation` for `agent`.
+    /// Sessions prepared with the current `conversation` cannot attest its fork.
+    /// Readers of other agents are refused without learning whether any exist.
+    fn fork_source_candidates(
         &mut self,
         agent: &AgentId,
+        conversation: &str,
         incarnation: &[u8],
     ) -> StoreResult<Vec<BoundSource>>;
     /// One exact saved session under the same target-control authority. This

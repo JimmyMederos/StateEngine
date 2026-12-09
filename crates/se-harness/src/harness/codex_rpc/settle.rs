@@ -1,113 +1,79 @@
-//! Bring a saved thread to a state that takes this launch's configuration.
-//!
-//! A login's app-server is shared and outlives each agent, so a stopped
-//! agent's thread can stay loaded with a turn that never ended, or failed
-//! (`systemError`). Codex applies a resume's configuration, including this
-//! launch's MCP credentials, only to an idle thread, so its first
-//! authenticated requests would never arrive. Running work is ended first; a
-//! thread that still cannot take the configuration continues as a fork, which
-//! carries its history under a new thread ID.
+//! A login's shared app-server outlives its agents. Codex applies new MCP
+//! credentials only to idle threads, so a thread that stays active or fails
+//! must continue as a fork to carry both its history and the new credentials.
 use super::*;
+use tokio::time::{Instant, sleep_until};
 
-/// The longest a resume may spend settling a thread before it forks instead.
+/// Cap the time spent settling before a resume falls back to a fork.
 const SETTLE_BOUND: Duration = Duration::from_secs(5);
 
-/// Ask Codex to interrupt every in-progress turn of `thread`, then clean its
-/// background terminals, all before `until`. Interrupts are only asks: a turn
-/// may end on its own first, and the thread reading idle, or native exit after
-/// a stop, witnesses the outcome. They get half the time, so the clean always
-/// keeps the rest. Its result is returned because nothing else witnesses it:
-/// terminals belong to the shared server, which outlives this agent.
+/// Interrupt running turns, reserving half the deadline to clean terminals
+/// owned by the shared server. Native process exit cannot witness that cleanup.
 pub(super) async fn end_work(
     binding: &Binding,
     thread: &str,
-    until: tokio::time::Instant,
+    until: Instant,
     generation: se_types::Generation,
 ) -> Result<()> {
-    let now = tokio::time::Instant::now();
-    let interrupts = now + until.saturating_duration_since(now) / 2;
-    // Newest first: only the latest turns can still be running. Codex 0.174.0's
-    // `ThreadTurnsListParams` takes an optional `sortDirection` ("asc"/"desc",
-    // default descending); a server that refuses it is asked without it.
-    let sorted = json!({"threadId": thread, "limit": 4, "sortDirection": "desc"});
-    let mut page = ask(binding, "thread/turns/list", sorted, interrupts, generation).await;
-    if page.is_err() {
-        let turns = json!({"threadId": thread, "limit": 4});
-        page = ask(binding, "thread/turns/list", turns, interrupts, generation).await;
-    }
-    if let Ok(page) = page {
-        for turn in in_progress(&page) {
-            let params = json!({"threadId": thread, "turnId": turn});
-            let _ = ask(binding, "turn/interrupt", params, interrupts, generation).await;
-        }
-    }
-    let params = json!({"threadId": thread});
+    let interrupts = until - until.saturating_duration_since(Instant::now()) / 2;
+    let interrupted = crate::codex_endpoint::turns::interrupt_turns(thread, |method, params| {
+        ask(binding, method, params, interrupts, generation)
+    })
+    .await;
+    let interrupted_late = Instant::now() >= interrupts;
     ask(
         binding,
         "thread/backgroundTerminals/clean",
-        params,
+        json!({"threadId": thread}),
         until,
         generation,
     )
     .await
-    .map(|_| ())
+    .and(interrupted)?;
+    if interrupted_late {
+        return Err(SeError::invalid("Codex settle deadline", "time remaining"));
+    }
+    Ok(())
 }
 
-/// How a saved thread can take this launch's configuration.
 pub(super) enum Resumable {
-    /// Idle or not loaded: `thread/resume` applies the configuration.
     Thread,
-    /// Loaded and failed (`systemError`), or still running once its work was
-    /// asked to end. A resume would keep its old configuration and MCP
-    /// credentials, so the conversation continues as a fork instead.
     Fork,
 }
 
-/// Before resuming `thread`, end any work still running in it and wait for it
-/// to settle, then say whether it can be resumed or must be forked. Settling
-/// spends at most a third of the launch's `remaining` readiness time, and
-/// never more than [`SETTLE_BOUND`], so a fork, both credential proofs and
-/// publication keep the rest.
+/// Reserve at least two thirds of readiness for attach and activation.
 pub(super) async fn settle(
     binding: &Binding,
     thread: &str,
     generation: se_types::Generation,
     remaining: Duration,
 ) -> Resumable {
-    let until = tokio::time::Instant::now() + SETTLE_BOUND.min(remaining / 3);
+    let until = Instant::now() + SETTLE_BOUND.min(remaining / 3);
     let read = json!({"threadId": thread});
-    // A thread Codex cannot read here is left to the resume, which reports
-    // its own refusal; only a readable, loaded thread needs settling.
-    match ask(binding, "thread/read", read.clone(), until, generation).await {
-        Ok(status) => match state(&status).as_deref() {
-            Some("systemError") => return Resumable::Fork,
-            Some("active") => {}
-            _ => return Resumable::Thread,
-        },
-        Err(_) => return Resumable::Thread,
-    }
-    // Terminals left running do not stop a resume from applying this
-    // launch's configuration; only the thread's state is waited for.
-    let _ = end_work(binding, thread, until, generation).await;
+    let mut first = true;
     loop {
-        // A status that cannot be read in time is not idleness: only a fork,
-        // which carries this launch's configuration, can still proceed.
-        match ask(binding, "thread/read", read.clone(), until, generation).await {
-            Ok(status) => match state(&status).as_deref() {
-                Some("active") => {}
-                Some("systemError") => return Resumable::Fork,
-                _ => return Resumable::Thread,
-            },
-            Err(_) => return Resumable::Fork,
+        let reply = ask(binding, "thread/read", read.clone(), until, generation).await;
+        let status = reply
+            .as_ref()
+            .ok()
+            .and_then(|r| r.pointer("/thread/status/type"));
+        match status.and_then(Value::as_str) {
+            None if first && reply.is_err() => return Resumable::Thread, // Resume reports the refusal.
+            Some("active") if first => {
+                // Terminal cleanup failure does not prevent the thread settling.
+                drop(end_work(binding, thread, until, generation).await);
+                first = false;
+            }
+            Some("active") => {
+                sleep_until(until.min(Instant::now() + Duration::from_millis(50))).await
+            }
+            Some("idle" | "notLoaded") => return Resumable::Thread,
+            // Once known active, an unreadable status cannot witness idleness.
+            _ => return Resumable::Fork,
         }
-        if tokio::time::Instant::now() >= until {
-            return Resumable::Fork;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// The refusal when a saved thread can be neither resumed nor forked.
 pub(super) fn fork_refused(reason: &str) -> SeError {
     SeError::new(se_types::Detail::StateConflict(
         se_types::details::StateConflict {
@@ -120,35 +86,18 @@ pub(super) fn fork_refused(reason: &str) -> SeError {
     ))
 }
 
-/// One request bounded by the phase's shared deadline.
 async fn ask(
     binding: &Binding,
     method: &str,
     params: Value,
-    until: tokio::time::Instant,
+    until: Instant,
     generation: se_types::Generation,
 ) -> Result<Value> {
-    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    let left = until.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(SeError::invalid("Codex settle deadline", "time remaining"));
     }
     binding
         .request(method, params, &context(generation, left))
         .await
-}
-
-fn state(read: &Value) -> Option<String> {
-    read.pointer("/thread/status/type")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-fn in_progress(page: &Value) -> Vec<String> {
-    page["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|turn| turn["status"] == "inProgress")
-        .filter_map(|turn| turn["id"].as_str().map(str::to_owned))
-        .collect()
 }

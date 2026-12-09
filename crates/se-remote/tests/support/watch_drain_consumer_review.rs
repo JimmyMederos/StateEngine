@@ -51,6 +51,7 @@ fn open(
             agent: target.agent.clone(),
             session: se_types::SessionId::from_parts(1_700_000_000_000, [4; 10])?,
             generation: se_types::Generation::new(1)?,
+            parent: None,
         },
         fenced.clone(),
     ));

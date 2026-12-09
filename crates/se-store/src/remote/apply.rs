@@ -31,7 +31,8 @@ pub(crate) fn revision(c: &Connection, event: &NewEvent) -> StoreResult<u64> {
             launch_permission::revision(c, &change.grant, &change.target)
         }
         SecurityTransition::RevokeAll => Ok(1),
-        SecurityTransition::SourceRevokeIntent { .. } => Ok(1),
+        SecurityTransition::SourceRevokeIntent { .. }
+        | SecurityTransition::SourceObserved { .. } => Ok(1),
         SecurityTransition::SourcePermission { address, .. } => source::permission(c, address)?
             .map_or(Ok(1), |p| {
                 p.revision
@@ -122,7 +123,10 @@ pub(crate) fn apply(
             |r| r.get(0),
         )
         .map_err(sql)?;
-    if !matches!(&transition, SecurityTransition::Renew { .. }) {
+    if !matches!(
+        &transition,
+        SecurityTransition::Renew { .. } | SecurityTransition::SourceObserved { .. }
+    ) {
         owner(c, h)?;
     }
     match transition {
@@ -165,6 +169,9 @@ pub(crate) fn apply(
         }
         SecurityTransition::RevokeAll => {
             c.execute("UPDATE remote_grants SET state='revoked',authority_revision=authority_revision+1,revision=revision+1,last_seq=? WHERE state='active'",[seq]).map_err(sql)?;
+        }
+        SecurityTransition::SourceObserved { attribution } => {
+            source::observe(c, h, &info, &attribution, seq, recorded)?;
         }
         SecurityTransition::SourceRevokeIntent {
             address,

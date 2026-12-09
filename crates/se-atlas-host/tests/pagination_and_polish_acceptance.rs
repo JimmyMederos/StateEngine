@@ -436,12 +436,48 @@ fn changes_byte_budget_paging_no_duplicates_or_drops() -> TestResult {
         }
     }
 
+    assert_later_scoped_change(live.root()?, &viewer, full_page.items(), since)?;
+
     // Single row over-budget returns AtlasResourceBudget.
     if let Ok(q) = changes_query_with_bytes(ChangeBaseline::ObservedUnixMillis(0), 200, 64, None) {
         assert_over_budget(live.root()?.changes(&q, &viewer), "tiny changes budget")?;
     }
 
     live.stop(STOP_TIMEOUT)
+}
+
+fn assert_later_scoped_change(
+    root: &se_atlas_host::service::Root,
+    viewer: &se_types::code::AtlasPrincipal,
+    changes: &[CodeChange],
+    since: ChangeBaseline,
+) -> TestResult {
+    // Pick a real edit whose path is absent from the first two raw rows.
+    // The scoped page should fill from newer eligible rows.
+    let early_paths: BTreeSet<_> = changes
+        .iter()
+        .take(2)
+        .filter_map(|item| match item {
+            CodeChange::Edit(edit) => Some(edit.pointer.path.as_str()),
+            CodeChange::Bulk(_) => None,
+        })
+        .collect();
+    let later_path = changes
+        .iter()
+        .skip(2)
+        .find_map(|item| match item {
+            CodeChange::Edit(edit) if !early_paths.contains(edit.pointer.path.as_str()) => {
+                Some(edit.pointer.path.as_str())
+            }
+            CodeChange::Edit(_) | CodeChange::Bulk(_) => None,
+        })
+        .ok_or("fixture requires a later edit outside the first two raw rows")?;
+    let scoped = scoped_changes_query(since, 2, 65_536, later_path, None)?;
+    let page = present(root.changes(&scoped, viewer)?.data)?;
+    assert!(page.items().iter().any(|item| matches!(item,
+        CodeChange::Edit(edit) if edit.pointer.path.as_str() == later_path
+    )));
+    Ok(())
 }
 
 // ── Test 4: outline byte-budget trimming ──

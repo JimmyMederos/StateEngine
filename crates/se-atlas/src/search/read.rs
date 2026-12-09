@@ -79,8 +79,8 @@ pub(crate) fn choose(
         // whatever their scope.
         let full = chosen.len() == MAX_CONFIRM_FILES;
         let expired = budget.expired();
-        if full && (!scope.filters() || tallied == MAX_SCOPE_TALLY || expired) {
-            outcome.deadline_reached |= scope.filters() && expired;
+        if expired || (full && (!scope.filters() || tallied == MAX_SCOPE_TALLY)) {
+            outcome.deadline_reached |= expired && (!full || scope.filters());
             unread += ranked.len() - index;
             break;
         }
@@ -187,4 +187,33 @@ pub(crate) fn tf_points(tf: u32) -> u32 {
     ((1.0 + f64::from(tf)).ln() * 20.0)
         .round()
         .clamp(0.0, MAX_TF_POINTS) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn expired_scoped_selection_does_not_walk_unread_candidates() -> Result<()> {
+        // Deliberately omit the files table. The expired selection must not
+        // look up even its first ranked candidate.
+        let conn = Connection::open_in_memory()?;
+        let mut request = SearchRequest::new("needle");
+        request.in_paths = vec!["src".into()];
+        let scope = Scope::new(&request);
+        let mut rows = FileRows::new(&conn);
+        let mut outcome = SearchOutcome::default();
+        let chosen = choose(
+            &[1, 2],
+            &scope,
+            &mut rows,
+            &Budget::start(Duration::ZERO),
+            &mut outcome,
+        )?;
+        assert!(chosen.is_empty());
+        assert_eq!(outcome.files_unread, 2);
+        assert!(outcome.deadline_reached);
+        Ok(())
+    }
 }

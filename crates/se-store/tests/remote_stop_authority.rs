@@ -74,6 +74,7 @@ fn pairing(
         agent: f.a.clone(),
         session: SessionId::from_parts(1, [4; 10])?,
         generation: Generation::new(1)?,
+        parent: None,
     };
     Ok((grant, caller, source))
 }

@@ -64,6 +64,9 @@ pub enum SecurityTransition {
         allowed: bool,
         expected: Option<Revision>,
     },
+    SourceObserved {
+        attribution: Box<se_types::remote::RemoteAttribution>,
+    },
     SourceRevokeIntent {
         address: RemoteAgentAddress,
         expected: Option<Revision>,

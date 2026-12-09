@@ -44,12 +44,13 @@ pub fn forward_owned(
     presence: Option<OwnerPresence>,
     options: &ClientOptions,
 ) -> Result<AnyOutput> {
+    let budget = ExchangeBudget::for_operation(&op);
     let expected = op.meta().family.schema();
     let mut call = operation(op, selections, endpoint.generation)?;
     if matches!(&credential, ClientCredential::Machine(_)) {
         call.presence = presence;
     }
-    exchange(endpoint, credential, call, &expected, options)
+    exchange(endpoint, credential, call, &expected, options, budget)
 }
 
 /// Hooks use their closed native request branch with no CLI scope metadata and
@@ -74,6 +75,7 @@ pub fn forward_hook(
         },
         &se_core::ops::HookClaude::META.family.schema(),
         options,
+        ExchangeBudget::Call,
     )
 }
 fn exchange(
@@ -82,18 +84,56 @@ fn exchange(
     call: IpcEnvelope,
     expected: &str,
     options: &ClientOptions,
+    budget: ExchangeBudget,
 ) -> Result<AnyOutput> {
     let keyed = match &call.request {
         IpcRequest::Operation(op) => op.key.as_ref().map(|k| (op.name.clone(), k.clone())),
         _ => None,
     };
-    let output = exchange_output(endpoint, credential, call, options)?;
+    let output = exchange_output_bounded(endpoint, credential, call, options, budget)?;
     decode(output, expected).map_err(|error| uncertain(keyed.as_ref(), error))
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ExchangeBudget {
     Call,
     LongPoll,
+    Watch,
+}
+
+impl ExchangeBudget {
+    fn for_operation(op: &AnyOp) -> Self {
+        if matches!(op, AnyOp::ClientWatch(_) | AnyOp::RemoteWatch(_)) {
+            Self::Watch
+        } else {
+            Self::Call
+        }
+    }
+
+    fn timeout(self, requested: std::time::Duration) -> std::time::Duration {
+        use se_host::client::lease::{CALL_TIMEOUT, LONG_POLL_TIMEOUT, WRITE_TIMEOUT};
+        match self {
+            Self::Call => requested.min(CALL_TIMEOUT),
+            Self::LongPoll => requested.min(LONG_POLL_TIMEOUT),
+            // The host reserves reply time in its call deadline. Allow the
+            // client extra time for authentication and transport.
+            Self::Watch => requested.min(CALL_TIMEOUT) + WRITE_TIMEOUT,
+        }
+    }
+
+    fn exchange(
+        self,
+        connection: &mut se_host::client::BlockingConnection,
+        call: IpcEnvelope,
+        options: &ClientOptions,
+        progress: &mut ExchangeProgress,
+    ) -> Result<OperationOutput> {
+        match self {
+            Self::LongPoll | Self::Watch => {
+                connection.exchange_long_poll_with_progress(call, options, progress)
+            }
+            Self::Call => connection.exchange_with_progress(call, options, progress),
+        }
+    }
 }
 
 pub(crate) fn exchange_output(
@@ -164,13 +204,8 @@ fn exchange_connected(
 ) -> Result<OperationOutput> {
     // Authentication and exchange consume one caller budget after any separate
     // runtime bootstrap. A new connection never renews that request budget.
-    let cap = match budget {
-        ExchangeBudget::LongPoll => se_host::client::lease::LONG_POLL_TIMEOUT,
-        ExchangeBudget::Call => se_host::client::lease::CALL_TIMEOUT,
-    };
-    let remaining = options
-        .timeout
-        .min(cap)
+    let remaining = budget
+        .timeout(options.timeout)
         .checked_sub(started.elapsed())
         .filter(|remaining| !remaining.is_zero())
         .ok_or_else(|| {
@@ -185,14 +220,7 @@ fn exchange_connected(
         cancelled: options.cancelled.clone(),
     };
     let mut progress = ExchangeProgress::NotSent;
-    let reply = match budget {
-        ExchangeBudget::LongPoll => {
-            connection.exchange_long_poll_with_progress(call, &exchange_options, &mut progress)
-        }
-        ExchangeBudget::Call => {
-            connection.exchange_with_progress(call, &exchange_options, &mut progress)
-        }
-    };
+    let reply = budget.exchange(connection, call, &exchange_options, &mut progress);
     let output = reply.map_err(|error| {
         if progress == ExchangeProgress::SendAttempted {
             uncertain(keyed, error)
@@ -368,6 +396,7 @@ impl SessionForwarder {
             .request_id
             .checked_add(1)
             .ok_or_else(|| invalid("an unexhausted request sequence"))?;
+        let budget = ExchangeBudget::for_operation(&op);
         let expected = op.meta().family.schema();
         let keyed = op
             .idempotency_key()
@@ -397,17 +426,46 @@ impl SessionForwarder {
                 )?)
             },
         );
-        let mut progress = ExchangeProgress::NotSent;
-        let output = self
-            .connection
-            .exchange_with_progress(call, options, &mut progress)
-            .map_err(|error| {
-                if progress == ExchangeProgress::SendAttempted {
-                    uncertain(keyed.as_ref(), error)
-                } else {
-                    error
-                }
-            })?;
+        if options
+            .expected_generation
+            .is_some_and(|expected| expected != call.generation)
+        {
+            return Err(invalid("the expected session transport generation"));
+        }
+        let output = exchange_connected(
+            &mut self.connection,
+            call.generation,
+            call,
+            options,
+            budget,
+            Instant::now(),
+            keyed.as_ref(),
+        )?;
         decode(output, &expected).map_err(|error| uncertain(keyed.as_ref(), error))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn full_wait_watch_operations_have_transport_headroom()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use se_core::ops::{ClientWatchCall, RemoteWatchCall, Validate};
+    use serde_json::json;
+
+    let local: ClientWatchCall = serde_json::from_value(json!({
+        "request": {}, "wait_ms": 30_000
+    }))?;
+    let remote: RemoteWatchCall = serde_json::from_value(json!({
+        "host": "peer", "request": {}, "wait_ms": 30_000
+    }))?;
+    local.validate()?;
+    remote.validate()?;
+    for op in [AnyOp::ClientWatch(local), AnyOp::RemoteWatch(remote)] {
+        let budget = ExchangeBudget::for_operation(&op);
+        assert!(
+            budget.timeout(std::time::Duration::from_secs(30))
+                > se_host::client::lease::CALL_TIMEOUT
+        );
+    }
+    Ok(())
 }

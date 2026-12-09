@@ -173,10 +173,13 @@ impl SqliteSnapshot {
     /// files exist. The preparation is read here and reduced to its lineage
     /// fields, rather than through the general readers, so an admitted
     /// resume still never receives a private preparation event. More
-    /// bindings than [`BOUND_SOURCES`] are refused, never truncated.
-    pub(super) fn read_sources_bound_to(
+    /// candidate bindings than [`BOUND_SOURCES`] are refused, never truncated.
+    /// Prior versions recorded logical bindings even on unchanged resumes.
+    /// Exclude those before the limit so old stores can still recover lineage.
+    pub(super) fn read_fork_source_candidates(
         &self,
         agent: &AgentId,
+        conversation: &str,
         incarnation: &[u8],
     ) -> StoreResult<Vec<BoundSource>> {
         if !self.reads_agent(agent)? {
@@ -195,12 +198,23 @@ impl SqliteSnapshot {
                 // CROSS JOIN fixes the order: one pass over this project's
                 // sources by file, then each session by its primary key.
                 "SELECT s.first_seq,c.source_id FROM capture_sources c CROSS JOIN sessions s ON s.project_id=c.project_id AND s.session_id=c.session_id
-                 WHERE c.project_id=? AND c.source_incarnation=? AND s.agent_id=? ORDER BY s.first_seq LIMIT ?",
+                 WHERE c.project_id=? AND c.source_incarnation=? AND s.agent_id=?
+                 AND NOT EXISTS (
+                     SELECT 1 FROM session_data d JOIN symbols n ON n.id=d.native_ref
+                     WHERE d.event_seq=s.first_seq AND d.provider='codex' AND n.value=?
+                 )
+                 ORDER BY s.first_seq LIMIT ?",
             )
             .map_err(|error| self.read_sql(error))?;
         let rows = statement
             .query_map(
-                rusqlite::params![p, incarnation, a, BOUND_SOURCES as i64 + 1],
+                rusqlite::params![
+                    p,
+                    incarnation,
+                    a,
+                    conversation.as_bytes(),
+                    BOUND_SOURCES as i64 + 1
+                ],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
             )
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
