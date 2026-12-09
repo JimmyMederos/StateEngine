@@ -159,7 +159,7 @@ pub(crate) fn body(
     if stored_kind == "session.turn" {
         replays(c, seq)?;
     }
-    drop_fingerprint(c, operation)
+    drop_fingerprints(c, seq, operation)
 }
 /// The body payload still stored for an erasure target, and its size.
 fn present_body(
@@ -219,10 +219,52 @@ fn replays(c: &Connection, seq: i64) -> StoreResult<()> {
         c.execute("UPDATE aux_data SET facts=json_set(facts,'$.replay_evidence.sha256',json('null')) WHERE event_seq=? AND json_extract(facts,'$.replay_evidence.sha256') IS NOT NULL", [event])
             .map_err(sql)?;
         drop(allowed);
+        drop_fingerprints(c, event, operation)?;
+    }
+    Ok(())
+}
+/// The operation that appended an event, and every keyed request that later
+/// replayed it as a natural member, each digested its body into a fingerprint.
+fn drop_fingerprints(c: &Connection, seq: i64, operation: Vec<u8>) -> StoreResult<()> {
+    let replayed: Vec<Vec<u8>> = c
+        .prepare("SELECT operation_id FROM operation_events WHERE event_seq=? AND newly_appended=0")
+        .map_err(sql)?
+        .query_map([seq], |r| r.get(0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    drop_fingerprint(c, operation)?;
+    for operation in replayed {
         drop_fingerprint(c, operation)?;
     }
     Ok(())
 }
+/// Reconcile any natural-replay fingerprints left behind by an earlier writer
+/// that committed body erasure before upgrading.
+pub(crate) fn scrub_erased_replays(c: &Connection) -> StoreResult<()> {
+    let stale: Vec<Vec<u8>> = c
+        .prepare(
+            "SELECT DISTINCT m.operation_id
+             FROM erased_fields ef
+             JOIN operation_events m ON m.event_seq=ef.event_seq
+             JOIN operations o ON o.operation_id=m.operation_id
+             WHERE m.newly_appended=0 AND o.erased=0",
+        )
+        .map_err(sql)?
+        .query_map([], |r| r.get(0))
+        .map_err(sql)?
+        .collect::<Result<_, _>>()
+        .map_err(sql)?;
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction().map_err(sql)?;
+    for operation in stale {
+        drop_fingerprint(&tx, operation)?;
+    }
+    tx.commit().map_err(sql)
+}
+
 /// The request fingerprint digests the body; keep the operation, drop the digest.
 fn drop_fingerprint(c: &Connection, operation: Vec<u8>) -> StoreResult<()> {
     let erased: bool = c

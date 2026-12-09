@@ -53,6 +53,22 @@ pub fn forward_owned(
     exchange(endpoint, credential, call, &expected, options, budget)
 }
 
+fn one_shot_envelope(
+    generation: se_types::Generation,
+    presence: Option<OwnerPresence>,
+    request: IpcRequest,
+) -> IpcEnvelope {
+    IpcEnvelope {
+        version: se_types::API_VERSION,
+        request_id: 1,
+        generation,
+        authority: None,
+        presence,
+        cli_selections: None,
+        request,
+    }
+}
+
 /// Hooks use their closed native request branch with no CLI scope metadata and
 /// no direct-write fallback. The caller retains its source's natural identity.
 pub fn forward_hook(
@@ -64,15 +80,7 @@ pub fn forward_hook(
     exchange(
         endpoint,
         credential,
-        IpcEnvelope {
-            version: se_types::API_VERSION,
-            request_id: 1,
-            generation: endpoint.generation,
-            authority: None,
-            presence: None,
-            cli_selections: None,
-            request: IpcRequest::Hook(hook),
-        },
+        one_shot_envelope(endpoint.generation, None, IpcRequest::Hook(hook)),
         &se_core::ops::HookClaude::META.family.schema(),
         options,
         ExchangeBudget::Call,
@@ -86,37 +94,58 @@ fn exchange(
     options: &ClientOptions,
     budget: ExchangeBudget,
 ) -> Result<AnyOutput> {
-    let keyed = match &call.request {
-        IpcRequest::Operation(op) => op.key.as_ref().map(|k| (op.name.clone(), k.clone())),
-        _ => None,
-    };
+    let keyed = request_key(&call.request);
     let output = exchange_output_bounded(endpoint, credential, call, options, budget)?;
     decode(output, expected).map_err(|error| uncertain(keyed.as_ref(), error))
+}
+
+fn request_key(request: &IpcRequest) -> Option<(String, se_types::IdempotencyKey)> {
+    match request {
+        IpcRequest::Operation(op) => op.key.as_ref().map(|k| (op.name.clone(), k.clone())),
+        #[cfg(feature = "remote")]
+        IpcRequest::RemoteOwner(input) => input
+            .key()
+            .map(|k| ("remote authority control".into(), k.clone())),
+        IpcRequest::Hook(_)
+        | IpcRequest::Adopt(_)
+        | IpcRequest::External(_)
+        | IpcRequest::Subscribe(_) => None,
+    }
+}
+
+fn clone_secret(secret: &se_types::Secret) -> Result<se_types::Secret> {
+    se_types::Secret::new(secret.expose().to_vec())
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ExchangeBudget {
     Call,
     LongPoll,
     Watch,
+    Erasure,
 }
 
 impl ExchangeBudget {
     fn for_operation(op: &AnyOp) -> Self {
         if matches!(op, AnyOp::ClientWatch(_) | AnyOp::RemoteWatch(_)) {
             Self::Watch
+        } else if matches!(op, AnyOp::StoreForget(_)) {
+            Self::Erasure
         } else {
             Self::Call
         }
     }
 
     fn timeout(self, requested: std::time::Duration) -> std::time::Duration {
-        use se_host::client::lease::{CALL_TIMEOUT, LONG_POLL_TIMEOUT, WRITE_TIMEOUT};
+        use se_host::client::lease::{
+            CALL_TIMEOUT, LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT, WRITE_TIMEOUT,
+        };
         match self {
             Self::Call => requested.min(CALL_TIMEOUT),
             Self::LongPoll => requested.min(LONG_POLL_TIMEOUT),
             // The host reserves reply time in its call deadline. Allow the
             // client extra time for authentication and transport.
             Self::Watch => requested.min(CALL_TIMEOUT) + WRITE_TIMEOUT,
+            Self::Erasure => requested.min(LIFECYCLE_TIMEOUT),
         }
     }
 
@@ -132,6 +161,7 @@ impl ExchangeBudget {
                 connection.exchange_long_poll_with_progress(call, options, progress)
             }
             Self::Call => connection.exchange_with_progress(call, options, progress),
+            Self::Erasure => connection.exchange_erasure_with_progress(call, options, progress),
         }
     }
 }
@@ -142,7 +172,13 @@ pub(crate) fn exchange_output(
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
-    exchange_output_bounded(endpoint, credential, call, options, ExchangeBudget::Call)
+    // A forget call carries the erasure bound its caller sized for the store.
+    let budget = if se_host::client::lease::is_erasure(&call.request) {
+        ExchangeBudget::Erasure
+    } else {
+        ExchangeBudget::Call
+    };
+    exchange_output_bounded(endpoint, credential, call, options, budget)
 }
 pub(crate) fn exchange_long_poll_output(
     endpoint: &EndpointRecord,
@@ -150,13 +186,8 @@ pub(crate) fn exchange_long_poll_output(
     call: IpcEnvelope,
     options: &ClientOptions,
 ) -> Result<OperationOutput> {
-    exchange_output_bounded(
-        endpoint,
-        credential,
-        call,
-        options,
-        ExchangeBudget::LongPoll,
-    )
+    let budget = ExchangeBudget::LongPoll;
+    exchange_output_bounded(endpoint, credential, call, options, budget)
 }
 fn exchange_output_bounded(
     endpoint: &EndpointRecord,
@@ -165,24 +196,12 @@ fn exchange_output_bounded(
     options: &ClientOptions,
     budget: ExchangeBudget,
 ) -> Result<OperationOutput> {
-    let keyed = match &call.request {
-        IpcRequest::Operation(op) => op.key.as_ref().map(|k| (op.name.clone(), k.clone())),
-        IpcRequest::Hook(_)
-        | IpcRequest::Adopt(_)
-        | IpcRequest::External(_)
-        | IpcRequest::Subscribe(_) => None,
-        #[cfg(feature = "remote")]
-        IpcRequest::RemoteOwner(input) => input
-            .key()
-            .map(|key| ("remote authority control".into(), key.clone())),
-    };
+    let keyed = request_key(&call.request);
     let started = Instant::now();
-    let mut connection = BlockingIpcClient::connect_authenticated(
-        endpoint,
-        credential,
-        NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?,
-        options,
-    )?;
+    let limit =
+        NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
+    let mut connection =
+        BlockingIpcClient::connect_authenticated(endpoint, credential, limit, options)?;
     exchange_connected(
         &mut connection,
         endpoint.generation,
@@ -253,15 +272,11 @@ pub(crate) fn forward_owner(
     let output = exchange_output(
         endpoint,
         credential,
-        IpcEnvelope {
-            version: se_types::API_VERSION,
-            request_id: 1,
-            generation: endpoint.generation,
-            authority: None,
-            presence: Some(OwnerPresence::from_observation(observation)),
-            cli_selections: None,
-            request: IpcRequest::RemoteOwner(Box::new(input)),
-        },
+        one_shot_envelope(
+            endpoint.generation,
+            Some(OwnerPresence::from_observation(observation)),
+            IpcRequest::RemoteOwner(Box::new(input)),
+        ),
         options,
     )?;
     if output.schema != "stateengine.remote-control/v1" {
@@ -348,8 +363,7 @@ impl SessionForwarder {
         options: &ClientOptions,
         cold: bool,
     ) -> Result<Self> {
-        let cred =
-            ClientCredential::SessionBootstrap(se_types::Secret::new(secret.expose().to_vec())?);
+        let cred = ClientCredential::SessionBootstrap(clone_secret(secret)?);
         let mut client = Self::open(endpoint, cred, options, cold)?;
         let ticket = client
             .connection
@@ -375,16 +389,24 @@ impl SessionForwarder {
         secret: &se_types::Secret,
         options: &ClientOptions,
     ) -> Result<Self> {
-        let cred = ClientCredential::Session(se_types::Secret::new(secret.expose().to_vec())?);
-        Self::open(endpoint, cred, options, false)
+        Self::open(
+            endpoint,
+            ClientCredential::Session(clone_secret(secret)?),
+            options,
+            false,
+        )
     }
     pub fn connect_cold(
         endpoint: &EndpointRecord,
         secret: &se_types::Secret,
         options: &ClientOptions,
     ) -> Result<Self> {
-        let cred = ClientCredential::Session(se_types::Secret::new(secret.expose().to_vec())?);
-        Self::open(endpoint, cred, options, true)
+        Self::open(
+            endpoint,
+            ClientCredential::Session(clone_secret(secret)?),
+            options,
+            true,
+        )
     }
     pub fn forward(
         &mut self,
@@ -417,13 +439,9 @@ impl SessionForwarder {
                 } else if secret.expose() != ticket.secret.expose() {
                     return Err(invalid("the original guest ticket"));
                 }
-                se_host::PresentedAuthority::Lease(se_types::Secret::new(
-                    ticket.secret.expose().to_vec(),
-                )?)
+                se_host::PresentedAuthority::Lease(clone_secret(&ticket.secret)?)
             } else {
-                se_host::PresentedAuthority::Session(se_types::Secret::new(
-                    secret.expose().to_vec(),
-                )?)
+                se_host::PresentedAuthority::Session(clone_secret(secret)?)
             },
         );
         if options

@@ -318,12 +318,32 @@ fn derived_event(erasure: &RecordId, part: &str, at_us: i64) -> StoreResult<Even
     random.copy_from_slice(&digest[..10]);
     EventId::from_parts(u64::try_from(at_us / 1000).map_err(invalid)?, random).map_err(invalid)
 }
+/// The request each erasure commit records: its key is derived from the
+/// erasure and the step, and its intent digests the step's manifest, so a
+/// retried commit replays its retained receipt instead of committing twice.
+fn step_request(erasure: &RecordId, step: &str, manifest: &[u8]) -> StoreResult<RequestIdentity> {
+    let id = uuid::Uuid::from_bytes(*erasure.as_bytes());
+    Ok(RequestIdentity {
+        key: se_types::IdempotencyKey::new(format!("erasure-{id}-{step}")).map_err(invalid)?,
+        intent: IntentDigest {
+            operation: "store.erasure",
+            codec_version: 1,
+            sha256: Sha256::new()
+                .chain_update(step)
+                .chain_update([0])
+                .chain_update(manifest)
+                .finalize()
+                .into(),
+        },
+    })
+}
 fn batch(
     host: &SqliteHost,
     info: &StoreInfo,
     scope: &Scope,
     owner: &HumanId,
     bodies: Vec<(EventId, EventBody<InputText>)>,
+    request: RequestIdentity,
 ) -> StoreResult<AtomicBatch> {
     let at = connection::now()?;
     let actor = Actor::Human(owner.clone());
@@ -335,7 +355,7 @@ fn batch(
             session: None,
             generation: host.engine.identity.generation,
         },
-        request: None,
+        request: Some(request),
         events: bodies
             .into_iter()
             .map(|(event, body)| NewEvent {
@@ -397,19 +417,29 @@ fn rewrite(host: &mut SqliteHost, lease: &dyn RuntimeLease) -> StoreResult<()> {
         error
     })?;
     restored?;
-    let until = Instant::now() + host.engine.timeout;
+    // The rewrite went through the log, so emptying it copies the whole store
+    // back: allow the busy timeout plus the time a copy of this size needs.
+    let size = crate::backup_allowance::backup_allowance(&host.reader.options()?.state_directory);
+    let wait = host.engine.timeout.saturating_add(size);
+    let until = deadline(wait)?;
+    let mut pause = Duration::from_millis(20);
     loop {
         let report = host.checkpoint(CheckpointMode::Truncate, lease)?;
         if !report.busy && report.checkpointed_frames >= report.wal_frames {
             return Ok(());
         }
-        if Instant::now() >= until {
+        let now = Instant::now();
+        if now >= until {
             return Err(fail(
                 StoreErrorCode::Busy,
-                "a reader kept the write-ahead log from emptying after the database rewrite",
+                format!(
+                    "a reader kept the write-ahead log from emptying for {} ms after the database rewrite; the erased bodies are gone from the live tables, and running the same forget again finishes emptying the write-ahead log",
+                    wait.as_millis()
+                ),
             ));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(pause.min(until - now));
+        pause = pause.saturating_mul(2).min(Duration::from_millis(500));
     }
 }
 /// Commits the request and every body removal as one transaction, with freed
@@ -452,7 +482,9 @@ fn request(
         };
         events.push((event, erased));
     }
-    let batch = batch(host, info, &observed.scope, owner, events)?;
+    let manifest = apply::manifest(&plan.id, &plan.targets, &plan.residuals, Some(generations));
+    let request = step_request(&plan.id, "requested", manifest.as_bytes())?;
+    let batch = batch(host, info, &observed.scope, owner, events, request)?;
     host.engine
         .db
         .execute_batch("PRAGMA secure_delete=ON")
@@ -667,6 +699,7 @@ impl Cleanup<'_> {
             owned,
             ..
         } = *self;
+        apply::scrub_erased_replays(&host.engine.db)?;
         rewrite(host, lease)?;
         let replaced = &mut report.backups_replaced;
         replace_backups(host, self, replaced)?;
@@ -691,18 +724,13 @@ impl Cleanup<'_> {
             incarnation: info.incarnation,
             witnesses: approval.buffer_witnesses.clone(),
         };
-        commit(
-            host,
-            batch(
-                host,
-                info,
-                &scope,
-                &approval.owner,
-                vec![(event.clone(), body)],
-            )?,
-        )?;
+        let request = step_request(&plan.id, "completed", &manifest)?;
+        let bodies = vec![(event, body)];
+        let batch = batch(host, info, &scope, &approval.owner, bodies, request)?;
+        // A replayed commit names the completion event it first recorded.
+        let receipt = commit(host, batch)?;
         report.cleanup_complete = true;
-        report.completed_event = Some(event);
+        report.completed_event = Some(receipt.primary_event);
         Ok(())
     }
 }

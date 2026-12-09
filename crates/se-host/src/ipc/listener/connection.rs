@@ -127,6 +127,14 @@ impl IpcConnection {
                 "the negotiated API and generation",
             ));
         }
+        // Forgetting rewrites the store and replaces its backups; its caller sizes
+        // a bound for that up to the lifecycle ceiling, which admission, execution
+        // and the reply share here, so a finished erasure is never left unreported.
+        let deadline = if crate::client::lease::is_erasure(&call.request) {
+            crate::lifecycle_bound::deadline(crate::client::lease::LIFECYCLE_TIMEOUT)?
+        } else {
+            deadline
+        };
         self.awaiting = Some(call.request_id);
         self.stream = Some(stream);
         Ok(Some((call, deadline)))

@@ -423,6 +423,39 @@ fn withheld_line_never_exports_a_credential_continuation() -> Check {
     Ok(())
 }
 
+/// Protects: a label that ends its line still withholds the value the next
+/// line carries, and a stray quote never pairs with an ordinary quoted name
+/// lines later, so the benign lines between them stay readable.
+#[test]
+fn a_label_ending_its_line_withholds_the_next_and_a_stray_quote_stays_on_its_line() -> Check {
+    let fixture = Fixture::new()?;
+    let secret = "my_secret_123";
+    let wrapped = format!("{{\"note\":\"unterminated\", \"password\":\n\"{secret}\"\nlater line\n");
+    let wrapped_name = fixture.log(17, wrapped.as_bytes(), 1)?;
+    let stray = "benign first marker \"stray opener\nbenign middle marker\n\
+                 loading \"config.toml\" for startup\nbenign last marker\n";
+    let stray_name = fixture.log(18, stray.as_bytes(), 2)?;
+    let bundle = fixture.collect(true)?;
+    assert_no_leaks(&bundle, &[secret.to_owned()])?;
+    assert!(entry(&bundle.document, &wrapped_name)?["content"].is_string());
+    let content = entry(&bundle.document, &stray_name)?["content"]
+        .as_str()
+        .ok_or("observed log content missing")?;
+    for kept in [
+        "benign middle marker",
+        "config.toml",
+        "for startup",
+        "benign last marker",
+    ] {
+        assert!(content.contains(kept), "{kept} was removed: {content}");
+    }
+    assert!(
+        !content.contains("stray opener"),
+        "the undecodable line was exported"
+    );
+    Ok(())
+}
+
 /// Protects: a balanced container that is not JSON, such as a Ruby or Perl
 /// hash dump, is withheld through its close, so a `=>` assigned value inside
 /// it is never rescanned as prose and exported.
@@ -430,11 +463,13 @@ fn withheld_line_never_exports_a_credential_continuation() -> Check {
 fn balanced_non_json_container_is_withheld_through_its_close() -> Check {
     let fixture = Fixture::new()?;
     let tail = "rb7tail-synthetic value";
-    let text =
-        format!("benign before marker\n{{\n  \"token\" => \"{tail}\",\n}}\nbenign after marker\n");
+    let multiline = "rb7tail-multiline";
+    let text = format!(
+        "benign before marker\n{{\n  \"token\" => \"{tail}\",\n}}\n{{\n  \"token\" => \"first\n{multiline}\nlast\",\n}}\nbenign after marker\n"
+    );
     let name = fixture.log(16, text.as_bytes(), 1)?;
     let bundle = fixture.collect(true)?;
-    assert_no_leaks(&bundle, &[tail.to_owned()])?;
+    assert_no_leaks(&bundle, &[tail.to_owned(), multiline.to_owned()])?;
     let content = entry(&bundle.document, &name)?["content"]
         .as_str()
         .ok_or("observed log content missing")?;

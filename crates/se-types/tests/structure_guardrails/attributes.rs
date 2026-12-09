@@ -67,7 +67,14 @@ fn items(tokens: TokenStream) -> Vec<Meta> {
     let mut flush = |chunk: &mut TokenStream| {
         let taken = std::mem::take(chunk);
         if !taken.is_empty() {
-            out.push(syn::parse2::<syn::Meta>(taken).map_or(Meta::Other, |meta| convert(&meta)));
+            let item = syn::parse2::<syn::Meta>(taken.clone())
+                .map(|meta| convert(&meta))
+                .or_else(|_| {
+                    syn::parse2::<syn::LitBool>(taken)
+                        .map(|lit| Meta::Word(if lit.value { "true" } else { "false" }.into()))
+                })
+                .unwrap_or(Meta::Other);
+            out.push(item);
         }
     };
     for token in tokens {

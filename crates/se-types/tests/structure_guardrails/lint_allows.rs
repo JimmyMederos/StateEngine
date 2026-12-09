@@ -1,30 +1,98 @@
-//! Silencing `clippy::too_many_arguments` or `dead_code` hides exactly the
-//! structure debt the guardrails exist to surface: use a parameter struct, or
-//! delete the dead code. The allows under `src/` today are counted per file in
-//! `allow-ratchet.json` and every count may only shrink: one more allow is
-//! refused (with or without a `reason`), and a count above today's is stale.
-//! `expect` silences like `allow`, `cfg_attr` wrappers are opened, and the lint
-//! groups that contain each lint (`unused`, `clippy::complexity`,
-//! `clippy::all`, `warnings`) count as that lint.
+//! Silencing a structure or panic lint hides exactly the debt the guardrails
+//! exist to surface: use a parameter struct, split the function or the flag
+//! bag, delete the dead code, or return the error. The allows under `src/`
+//! today are counted per file in `allow-ratchet.json` and every count may only
+//! shrink: one more allow is refused (with or without a `reason`), and a count
+//! above today's is stale. The panic lints (`unwrap_used`, `expect_used`,
+//! `unreachable`) are counted in production files only, not in a `tests.rs` or
+//! `*_tests.rs` unit-test file. `expect` silences like `allow`, `cfg_attr`
+//! wrappers are opened, and the lint groups that contain each lint (`unused`,
+//! `clippy::complexity`, `clippy::pedantic`, `clippy::nursery`,
+//! `clippy::restriction`, `clippy::all`, `warnings`) count as that lint.
 use super::attributes::{Meta, attributes};
 use super::*;
 
 const RATCHET: &str = include_str!("../allow-ratchet.json");
 const RATCHET_PATH: &str = "crates/se-types/tests/allow-ratchet.json";
 
-/// Each tracked lint and every name whose allow silences it.
-const TRACKED: [(&str, &[&str]); 2] = [
-    ("dead_code", &["dead_code", "unused", "warnings"]),
-    (
-        "too_many_arguments",
-        &[
+/// One tracked lint: every name whose allow silences it, whether unit-test
+/// files count, and the fix a refusal names.
+struct Tracked {
+    lint: &'static str,
+    aliases: &'static [&'static str],
+    in_tests: bool,
+    remedy: &'static str,
+}
+const PANIC: &str = "return the error instead of panicking";
+const TRACKED: [Tracked; 8] = [
+    Tracked {
+        lint: "dead_code",
+        aliases: &["dead_code", "unused", "warnings"],
+        in_tests: true,
+        remedy: "delete the dead code or gate it with the cfg that uses it",
+    },
+    Tracked {
+        lint: "too_many_arguments",
+        aliases: &[
             "clippy::too_many_arguments",
             "clippy::complexity",
             "clippy::all",
             "warnings",
         ],
-    ),
+        in_tests: true,
+        remedy: "pass a parameter struct instead",
+    },
+    Tracked {
+        lint: "too_many_lines",
+        aliases: &["clippy::too_many_lines", "clippy::pedantic", "warnings"],
+        in_tests: true,
+        remedy: "extract a distinct responsibility into its own function",
+    },
+    Tracked {
+        lint: "cognitive_complexity",
+        aliases: &[
+            "clippy::cognitive_complexity",
+            "clippy::nursery",
+            "warnings",
+        ],
+        in_tests: true,
+        remedy: "split the decision into smaller named steps",
+    },
+    Tracked {
+        lint: "struct_excessive_bools",
+        aliases: &[
+            "clippy::struct_excessive_bools",
+            "clippy::pedantic",
+            "warnings",
+        ],
+        in_tests: true,
+        remedy: "model the states as a typed enum instead of flags",
+    },
+    Tracked {
+        lint: "unwrap_used",
+        aliases: &["clippy::unwrap_used", "clippy::restriction", "warnings"],
+        in_tests: false,
+        remedy: PANIC,
+    },
+    Tracked {
+        lint: "expect_used",
+        aliases: &["clippy::expect_used", "clippy::restriction", "warnings"],
+        in_tests: false,
+        remedy: PANIC,
+    },
+    Tracked {
+        lint: "unreachable",
+        aliases: &["clippy::unreachable", "clippy::restriction", "warnings"],
+        in_tests: false,
+        remedy: PANIC,
+    },
 ];
+
+/// A unit-test file under `src/`: `tests.rs` or `*_tests.rs`.
+fn unit_test_file(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    name == "tests.rs" || name.ends_with("_tests.rs")
+}
 
 type Counts = BTreeMap<String, BTreeMap<String, usize>>;
 
@@ -35,7 +103,7 @@ fn listed(source: &str) -> Result<Counts, String> {
     for (file, lints) in required_object(&document["files"], "files")? {
         let mut counts = BTreeMap::new();
         for (lint, count) in required_object(lints, file)? {
-            if !TRACKED.iter().any(|(tracked, _)| tracked == lint) {
+            if !TRACKED.iter().any(|tracked| tracked.lint == lint) {
                 return Err(format!(
                     "{RATCHET_PATH}: {file} names untracked lint {lint}"
                 ));
@@ -53,7 +121,7 @@ fn listed(source: &str) -> Result<Counts, String> {
 
 /// The tracked lints one `allow(...)`/`expect(...)` attribute silences; one
 /// attribute naming a lint twice still counts once for it.
-fn silenced(meta: &Meta) -> BTreeSet<&'static str> {
+fn silenced(meta: &Meta, in_test_file: bool) -> BTreeSet<&'static str> {
     let Meta::List(kind, items) = meta else {
         return BTreeSet::new();
     };
@@ -69,16 +137,18 @@ fn silenced(meta: &Meta) -> BTreeSet<&'static str> {
         .collect();
     TRACKED
         .iter()
-        .filter(|(_, aliases)| names.iter().any(|name| aliases.contains(name)))
-        .map(|(lint, _)| *lint)
+        .filter(|tracked| tracked.in_tests || !in_test_file)
+        .filter(|tracked| names.iter().any(|name| tracked.aliases.contains(name)))
+        .map(|tracked| tracked.lint)
         .collect()
 }
 
 fn found(inventory: &BTreeMap<String, Vec<u8>>) -> Result<Counts, String> {
     let mut out: Counts = BTreeMap::new();
     for (file, bytes) in inventory.iter().filter(|(file, _)| in_src(file)) {
+        let in_test_file = unit_test_file(file);
         for meta in attributes(bytes).map_err(|error| format!("{file}: {error}"))? {
-            for lint in silenced(&meta) {
+            for lint in silenced(&meta, in_test_file) {
                 *out.entry(file.clone())
                     .or_default()
                     .entry(lint.to_owned())
@@ -93,23 +163,18 @@ fn compare(found: &Counts, allowed: &Counts) -> Vec<String> {
     let mut problems = Vec::new();
     let files: BTreeSet<&String> = found.keys().chain(allowed.keys()).collect();
     for file in files {
-        for (lint, _) in TRACKED {
+        for Tracked { lint, remedy, .. } in &TRACKED {
             let now = found
                 .get(file)
-                .and_then(|c| c.get(lint))
+                .and_then(|c| c.get(*lint))
                 .copied()
                 .unwrap_or(0);
             let limit = allowed
                 .get(file)
-                .and_then(|c| c.get(lint))
+                .and_then(|c| c.get(*lint))
                 .copied()
                 .unwrap_or(0);
             if now > limit {
-                let remedy = if lint == "dead_code" {
-                    "delete the dead code or gate it with the cfg that uses it"
-                } else {
-                    "pass a parameter struct instead"
-                };
                 problems.push(format!(
                     "{file}: {now} allows of {lint}, over its ratcheted {limit}; {remedy}"
                 ));
@@ -174,40 +239,90 @@ const S: &str = "#[allow(dead_code)]";
         ("crates/demo/tests/suite.rs".to_owned(), source.to_vec()),
     ]);
     let now = found(&inventory)?;
-    let lib = BTreeMap::from([
-        ("dead_code".to_owned(), 5),
-        ("too_many_arguments".to_owned(), 3),
-    ]);
-    assert_eq!(
-        now,
-        BTreeMap::from([("crates/demo/src/lib.rs".to_owned(), lib)])
-    );
+    // `#![allow(warnings)]` silences every tracked lint once.
+    let counts = |dead: usize, arguments: usize| -> BTreeMap<String, usize> {
+        BTreeMap::from_iter(
+            [
+                ("dead_code", dead),
+                ("too_many_arguments", arguments),
+                ("too_many_lines", 2),
+                ("cognitive_complexity", 1),
+                ("struct_excessive_bools", 1),
+                ("unwrap_used", 1),
+                ("expect_used", 1),
+                ("unreachable", 1),
+            ]
+            .map(|(lint, count)| (lint.to_owned(), count)),
+        )
+    };
+    let lib = "crates/demo/src/lib.rs".to_owned();
+    assert_eq!(now, BTreeMap::from([(lib.clone(), counts(5, 3))]));
     assert!(compare(&now, &now).is_empty());
 
-    let lower = BTreeMap::from([(
-        "crates/demo/src/lib.rs".to_owned(),
-        BTreeMap::from([
-            ("dead_code".to_owned(), 5),
-            ("too_many_arguments".to_owned(), 1),
-        ]),
-    )]);
-    let grown = compare(&now, &lower);
+    let grown = compare(&now, &BTreeMap::from([(lib.clone(), counts(5, 1))]));
     assert_eq!(grown.len(), 1);
     assert!(grown[0].contains("over its ratcheted 1; pass a parameter struct"));
 
     let refused = compare(&now, &BTreeMap::new());
-    assert_eq!(refused.len(), 2);
+    assert_eq!(refused.len(), TRACKED.len());
 
-    let higher = BTreeMap::from([(
-        "crates/demo/src/lib.rs".to_owned(),
-        BTreeMap::from([
-            ("dead_code".to_owned(), 6),
-            ("too_many_arguments".to_owned(), 3),
-        ]),
-    )]);
+    let higher = BTreeMap::from([(lib, counts(6, 3))]);
     let stale = compare(&now, &higher);
     assert_eq!(stale.len(), 1);
     assert!(stale[0].contains("below its recorded 6"));
+    Ok(())
+}
+
+/// The structure lints count everywhere under `src/`; the panic lints count
+/// in production files and not in a unit-test file.
+#[test]
+fn structure_and_panic_allows_are_counted_where_they_apply() -> Result<(), Box<dyn Error>> {
+    let source = br##"
+#[allow(clippy::cognitive_complexity)]
+fn a() {}
+#[allow(clippy::struct_excessive_bools, reason = "still a flag bag")]
+struct B;
+#[cfg_attr(test, allow(clippy::pedantic))]
+fn c() {}
+#[expect(clippy::unwrap_used)]
+fn d() {}
+#[allow(clippy::expect_used, clippy::r#unreachable)]
+fn e() {}
+#[allow(clippy::restriction)]
+fn f() {}
+#[allow(unreachable_code)]
+fn g() {}
+"##;
+    let inventory = BTreeMap::from([
+        ("crates/demo/src/lib.rs".to_owned(), source.to_vec()),
+        ("crates/demo/src/x/tests.rs".to_owned(), source.to_vec()),
+        ("crates/demo/src/y_tests.rs".to_owned(), source.to_vec()),
+    ]);
+    let structure = [
+        ("cognitive_complexity".to_owned(), 1),
+        ("struct_excessive_bools".to_owned(), 2),
+        ("too_many_lines".to_owned(), 1),
+    ];
+    let lib = BTreeMap::from_iter(structure.iter().cloned().chain([
+        ("expect_used".to_owned(), 2),
+        ("unreachable".to_owned(), 2),
+        ("unwrap_used".to_owned(), 2),
+    ]));
+    let unit = BTreeMap::from(structure.clone());
+    assert_eq!(
+        found(&inventory)?,
+        BTreeMap::from([
+            ("crates/demo/src/lib.rs".to_owned(), lib),
+            ("crates/demo/src/x/tests.rs".to_owned(), unit.clone()),
+            ("crates/demo/src/y_tests.rs".to_owned(), unit),
+        ])
+    );
+    let refused = compare(&found(&inventory)?, &BTreeMap::new());
+    assert!(
+        refused
+            .iter()
+            .any(|p| p.contains("unwrap_used") && p.contains(PANIC))
+    );
     Ok(())
 }
 

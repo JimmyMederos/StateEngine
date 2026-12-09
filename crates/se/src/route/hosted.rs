@@ -42,19 +42,15 @@ fn forward_once<R: se_store::ReadStore>(
             )));
         }
     } else {
-        match execute::endpoint(files)? {
-            Read::Present { value } => value,
-            Read::Absent { .. } => return Err(stopped(operation.meta().name)),
-            Read::Unreadable { source, reason, .. } => {
-                return Err(scope::unreadable(&source, &reason));
-            }
-            Read::Unknown { what } => return Err(scope::unreadable("runtime endpoint", &what)),
-        }
+        running_endpoint(files, operation.meta().name)?
     };
     // Bootstrap has its own se-up budget before any operation is submitted.
     // The ensuing call still gets the ordinary bounded IPC budget; a slow
     // but successful bootstrap must not leave just milliseconds for custody.
-    let bound = if automatic {
+    // Forgetting rewrites the store and replaces its backups, which grows with its size.
+    let bound = if matches!(operation, AnyOp::StoreForget(_)) {
+        se_host::lifecycle_bound::erasure_deadline(&cx.home)?
+    } else if automatic {
         Deadline::from_options(&options)?
     } else {
         bound
@@ -65,51 +61,56 @@ fn forward_once<R: se_store::ReadStore>(
         cx.session.is_none().then_some(&target.epoch.owner),
         &bound.native_bound(),
     )
-    .map_err(|error| {
-        scope::unreadable("protected executable cache", &error.to_string()).with_cause(error)
-    })?;
+    .map_err(cache_error)?;
     let remove_all = matches!(&operation, AnyOp::ProjectRemove(input) if input.all);
     let credential = execute::credential(cx, files)?;
     let observation = caller
         .owner
         .as_ref()
         .map(|owner| owner.native_observation());
-    let options = ClientOptions {
-        expected_generation: Some(target.generation),
-        timeout: bound.remaining()?,
-        cancelled: Arc::clone(&bound.native_bound().cancelled),
-    };
+    let options = bound_options(target.generation, &bound)?;
     let output = match operation {
-        AnyOp::ClientWatch(input) if input.follow => cx.watch.forward(
-            &target,
-            credential,
-            input,
-            selections,
-            observation,
-            &options,
-        ),
-        operation => crate::ipc::forward(
-            &target,
-            credential,
-            operation,
-            selections,
-            observation,
-            &options,
-        ),
+        AnyOp::ClientWatch(i) if i.follow => {
+            cx.watch
+                .forward(&target, credential, i, selections, observation, &options)
+        }
+        op => crate::ipc::forward(&target, credential, op, selections, observation, &options),
     }?;
     if remove_all {
         // Stopping the host waits for its clean-close backup, which grows with the store.
         let shutdown = se_host::lifecycle_bound::shutdown_timeout(&cx.home);
+        let dl = se_host::lifecycle_bound::deadline(shutdown)?;
         Ok(super::remove::complete(
             files,
             reader,
             &caller.admission,
             &target,
             output,
-            &se_host::lifecycle_bound::deadline(shutdown)?,
+            &dl,
         ))
     } else {
         Ok(output)
+    }
+}
+
+fn bound_options(generation: se_types::Generation, bound: &Deadline) -> Result<ClientOptions> {
+    Ok(ClientOptions {
+        expected_generation: Some(generation),
+        timeout: bound.remaining()?,
+        cancelled: Arc::clone(&bound.native_bound().cancelled),
+    })
+}
+
+fn cache_error(error: impl std::error::Error + Send + Sync + 'static) -> SeError {
+    scope::unreadable("protected executable cache", &error.to_string()).with_cause(error)
+}
+
+fn running_endpoint(files: &Files, op: &str) -> Result<se_host::EndpointRecord> {
+    match execute::endpoint(files)? {
+        Read::Present { value } => Ok(value),
+        Read::Absent { .. } => Err(stopped(op)),
+        Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
+        Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
     }
 }
 
@@ -154,20 +155,8 @@ impl StatusRequest {
         caller: &Caller,
         selections: &CliSelections,
     ) -> Result<Self> {
-        let endpoint = match execute::endpoint(files)? {
-            Read::Present { value } => value,
-            Read::Absent { .. } => {
-                return Err(stopped(
-                    AnyOp::ProjectStatus(se_core::ops::ProjectStatus::default())
-                        .meta()
-                        .name,
-                ));
-            }
-            Read::Unreadable { source, reason, .. } => {
-                return Err(scope::unreadable(&source, &reason));
-            }
-            Read::Unknown { what } => return Err(scope::unreadable("runtime endpoint", &what)),
-        };
+        let op = AnyOp::ProjectStatus(se_core::ops::ProjectStatus::default());
+        let endpoint = running_endpoint(files, op.meta().name)?;
         let credential = execute::credential(cx, files)?;
         let presence = caller.owner.as_ref().map(|owner| {
             se_host::client::presence::OwnerPresence::from_observation(owner.native_observation())
@@ -186,30 +175,27 @@ impl StatusRequest {
     /// so the worker holds no shared state the local path needs.
     pub(super) fn run(self) -> Result<AnyOutput> {
         let bound = Deadline::from_options(&self.options)?;
+        let owner = matches!(&self.credential, ClientCredential::Machine(_))
+            .then_some(&self.endpoint.epoch.owner);
         se_proc::native_ipc::restore_image_hint_at(
             &self.home,
             self.endpoint.image_sha256,
-            matches!(&self.credential, ClientCredential::Machine(_))
-                .then_some(&self.endpoint.epoch.owner),
+            owner,
             &bound.native_bound(),
         )
-        .map_err(|error| {
-            scope::unreadable("protected executable cache", &error.to_string()).with_cause(error)
-        })?;
+        .map_err(cache_error)?;
+        let status = AnyOp::ProjectStatus(se_core::ops::ProjectStatus {
+            watch_only: cfg!(any(windows, target_os = "macos")),
+            ..Default::default()
+        });
+        let options = bound_options(self.endpoint.generation, &bound)?;
         crate::ipc::forward_owned(
             &self.endpoint,
             self.credential,
-            AnyOp::ProjectStatus(se_core::ops::ProjectStatus {
-                watch_only: cfg!(any(windows, target_os = "macos")),
-                ..Default::default()
-            }),
+            status,
             &self.selections,
             self.presence,
-            &ClientOptions {
-                expected_generation: Some(self.endpoint.generation),
-                timeout: bound.remaining()?,
-                cancelled: Arc::clone(&bound.native_bound().cancelled),
-            },
+            &options,
         )
     }
 }
@@ -247,36 +233,28 @@ pub fn forward<R: se_store::ReadStore>(
     {
         return result;
     }
-    diagnostic(&failure.body.message())
-        .map_err(|error| scope::unreadable("launch inventory output", &error.to_string()))?;
+    let io_err = |subject| move |e: std::io::Error| scope::unreadable(subject, &e.to_string());
+    diagnostic(&failure.body.message()).map_err(io_err("launch inventory output"))?;
     diagnostic("Stop these sessions and all their managed jobs, then relaunch? [y/N]")
-        .map_err(|error| scope::unreadable("launch confirmation output", &error.to_string()))?;
+        .map_err(io_err("launch confirmation output"))?;
     use std::io::{BufRead, Read};
     let mut answer = String::new();
     std::io::stdin()
         .lock()
         .take(32)
         .read_line(&mut answer)
-        .map_err(|error| scope::unreadable("launch confirmation input", &error.to_string()))?;
+        .map_err(io_err("launch confirmation input"))?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        return Err(se_types::SeError::new(se_types::Detail::Cancelled(
-            se_types::details::Cancelled {
-                op: "launch confirmation".into(),
-            },
-        )));
+        let detail = se_types::details::Cancelled {
+            op: "launch confirmation".into(),
+        };
+        return Err(se_types::SeError::new(se_types::Detail::Cancelled(detail)));
     }
     input.override_live = true;
     input.force_selection = Some(se_core::ops::agent_launch::ForceSelection {
         lifecycles: inventory.lifecycles.clone(),
         sessions: inventory.sessions.clone(),
     });
-    forward_once(
-        cx,
-        files,
-        reader,
-        caller,
-        AnyOp::AgentLaunch(input),
-        selections,
-        diagnostic,
-    )
+    let op = AnyOp::AgentLaunch(input);
+    forward_once(cx, files, reader, caller, op, selections, diagnostic)
 }

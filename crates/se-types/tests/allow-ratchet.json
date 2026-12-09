@@ -1,5 +1,5 @@
 {
- "comment": "Shrink-only per-file counts of allow/expect attributes under crates/*/src that silence dead_code (or unused/warnings) or clippy::too_many_arguments (or clippy::complexity/clippy::all/warnings), cfg_attr wrappers included. A higher count is refused, with or without a reason; a lower count must be recorded here in the same change. Use a parameter struct, or delete the dead code or gate it with the cfg that uses it.",
+ "comment": "Shrink-only per-file counts of allow/expect attributes under crates/*/src, cfg_attr wrappers included, that silence dead_code (or unused/warnings), clippy::too_many_arguments (or clippy::complexity/clippy::all/warnings), clippy::too_many_lines or clippy::struct_excessive_bools (or clippy::pedantic/warnings), clippy::cognitive_complexity (or clippy::nursery/warnings), and, outside tests.rs and *_tests.rs unit-test files, clippy::unwrap_used, clippy::expect_used or clippy::unreachable (or clippy::restriction/warnings). A higher count is refused, with or without a reason; a lower count must be recorded here in the same change. Use a parameter struct, split the function, model flags as a typed enum, return the error, or delete the dead code or gate it with the cfg that uses it.",
  "files": {
   "crates/se-adoption/src/settings.rs": {
    "dead_code": 2
@@ -7,11 +7,45 @@
   "crates/se-atlas-host/src/service/watch.rs": {
    "dead_code": 3
   },
+  "crates/se-core/src/ops/cli_selections.rs": {
+   "struct_excessive_bools": 1
+  },
+  "crates/se-core/src/ops/config_listing.rs": {
+   "expect_used": 1
+  },
+  "crates/se-core/src/ops/doctor/plan.rs": {
+   "struct_excessive_bools": 1
+  },
   "crates/se-harness/src/harness/codex_rpc/windows_sandbox.rs": {
    "dead_code": 7
   },
+  "crates/se-harness/src/harness/grapt/fixture.rs": {
+   "unwrap_used": 1
+  },
+  "crates/se-host/src/client/presence.rs": {
+   "struct_excessive_bools": 1
+  },
   "crates/se-host/src/process/window.rs": {
    "dead_code": 2
+  },
+  "crates/se-native-proc/src/owner_probe/mod.rs": {
+   "struct_excessive_bools": 1
+  },
+  "crates/se-native-proc/src/platform/windows/stdio/state.rs": {
+   "struct_excessive_bools": 1
+  },
+  "crates/se-remote-host/src/native_image/prepare.rs": {
+   "expect_used": 1
+  },
+  "crates/se-remote-host/src/native_image/staging.rs": {
+   "expect_used": 1
+  },
+  "crates/se-remote-host/src/ssh_transport/mod.rs": {
+   "unwrap_used": 1
+  },
+  "crates/se-remote-host/src/ssh_transport/windows_stdout_eof.rs": {
+   "unwrap_used": 1,
+   "expect_used": 1
   },
   "crates/se-windows-ipc-client/src/error.rs": {
    "dead_code": 3

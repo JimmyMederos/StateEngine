@@ -5,3 +5,5 @@ __pycache__/
 .codex/
 .agents/
 .aws/
+.qwen/
+CLAUDE.local.md

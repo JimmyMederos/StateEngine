@@ -121,7 +121,7 @@ impl Redactor {
                 remaining = &fragment[tag_end..];
                 continue;
             }
-            let end = structured_end(fragment, &mut scan);
+            let end = structured_end(fragment, &mut scan, true);
             match end.map(|end| (end, serde_json::from_str::<Value>(&fragment[..end]))) {
                 Some((end, Ok(mut value))) => {
                     self.value_at(&mut value, depth + 1);
@@ -182,10 +182,10 @@ impl Redactor {
     /// is not JSON (a Ruby or Perl hash dump) is withheld through its close.
     /// An unclosed one ends at its first line end, so the next lines are
     /// scanned again on their own and one stray quote or brace cannot erase
-    /// the rest. A private key begun on that line is withheld
-    /// through its end line, and a labelled value there through its own end;
-    /// either one that never ends takes the whole suffix, so no continuation
-    /// line of a credential is exported.
+    /// the rest. A private key begun on that line is withheld through its end
+    /// line, and a labelled value there through its own end, on the next line
+    /// when the label ends this one; either one that never ends takes the
+    /// whole suffix, so no continuation line of a credential is exported.
     fn withheld_end(&self, fragment: &str, end: Option<usize>, scan: &mut usize) -> usize {
         let line = fragment.find('\n').unwrap_or(fragment.len());
         let first = &fragment[..line];
@@ -194,7 +194,11 @@ impl Redactor {
             let key = self.key_end.find_at(fragment, begin.end());
             until = until.max(key.map_or(fragment.len(), |key| key.end()));
         }
-        for prefix in self.sensitive_prefix.find_iter(first) {
+        // A separator ending the line spans into the next one, so look one line on.
+        let next = fragment[line..].get(1..).and_then(|rest| rest.find('\n'));
+        let window = &fragment[..next.map_or(fragment.len(), |at| line + 1 + at)];
+        let labels = self.sensitive_prefix.find_iter(window);
+        for prefix in labels.take_while(|prefix| prefix.start() < line) {
             let value = prefix.end();
             until = until.max(value + assigned_end(&fragment[value..], scan));
         }
@@ -255,7 +259,10 @@ fn benign_bracket_tag_end(text: &str) -> Option<usize> {
 // A single linear scan isolates each candidate, including quoted scalar strings.
 // Do not repeatedly parse overlapping suffixes of malformed text. The JSON
 // parser validates delimiter types and has its own finite parsing depth bound.
-fn structured_end(text: &str, scan: &mut usize) -> Option<usize> {
+// With `line_quotes` a quote open at a raw line end was stray, since a JSON
+// string never holds one: the candidate ends there instead of pairing with an
+// unrelated quote lines later. A labelled value spans lines to its close.
+fn structured_end(text: &str, scan: &mut usize, line_quotes: bool) -> Option<usize> {
     let mut depth = 0usize;
     let quote = if text.starts_with('\'') { '\'' } else { '"' };
     let mut quoted = false;
@@ -263,7 +270,9 @@ fn structured_end(text: &str, scan: &mut usize) -> Option<usize> {
     for (index, ch) in text.char_indices() {
         *scan = scan.checked_sub(1)?;
         if quoted {
-            if escaped {
+            if line_quotes && depth == 0 && ch == '\n' {
+                return None;
+            } else if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
@@ -301,7 +310,7 @@ fn assigned_end(text: &str, scan: &mut usize) -> usize {
             break;
         }
         if matches!(ch, '{' | '[' | '"' | '\'') {
-            let Some(end) = structured_end(remaining, scan) else {
+            let Some(end) = structured_end(remaining, scan, false) else {
                 return text.len();
             };
             remaining = &remaining[end..];

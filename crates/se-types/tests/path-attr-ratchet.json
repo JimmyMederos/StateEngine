@@ -1,5 +1,5 @@
 {
- "comment": "Shrink-only list of #[path] attributes under crates/*/src that leave their own directory (any .. component or an absolute path), per declaring file. A new escaping #[path] is refused and a listed one that no longer exists must be deleted here. Declare the module where it lives instead; a shared test helper belongs in a crate or module of its own.",
+ "comment": "Shrink-only list of #[path] attributes under crates/*/src that leave their own directory (any .. component or an absolute path), per declaring file. A new escaping #[path] is refused and a listed one that no longer exists must be deleted here. Declare the module where it lives instead; a shared test helper belongs in a crate or module of its own. forward_sites lists, the same way, forward #[path] targets under crates/*/src that jump into a folder the declaring module does not own (foo/ for foo.rs; for mod.rs, lib.rs or main.rs its own folder, or bar/ for a child bar).",
  "sites": {
   "crates/se-core/src/ops/mail.rs": [
    "../rebind/mail.rs"
@@ -105,6 +105,21 @@
   ],
   "crates/se/src/route/status/projects/tests.rs": [
    "../../../../../se-store/tests/support/store_fixture.rs"
+  ]
+ },
+ "forward_sites": {
+  "crates/se-host/src/grapt_port.rs": [
+   "rebind/mail.rs",
+   "rebind/service.rs"
+  ],
+  "crates/se-state-files/src/state_files/unix.rs": [
+   "effects/unix.rs"
+  ],
+  "crates/se-state-files/src/state_files/windows.rs": [
+   "effects/windows.rs"
+  ],
+  "crates/se-store/src/read.rs": [
+   "rebind/credential_head.rs"
   ]
  }
 }

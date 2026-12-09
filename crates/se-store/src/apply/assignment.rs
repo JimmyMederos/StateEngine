@@ -122,9 +122,8 @@ fn read_assignment(
 ) -> StoreResult<(Vec<u8>, Assignment)> {
     let key = key(c, "event", id.as_str(), scope, false)?;
     let (assignee, prior, last_seq): (Vec<u8>, String, i64) = c.query_row("SELECT assignee_id,state,last_seq FROM assignments WHERE project_id=? AND assignment_id=?", crate::sql_value::sql_params![project,key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).map_err(sql)?;
-    let agent = wire(c, "agent", &assignee, scope)?
-        .try_into()
-        .map_err(invalid)?;
+    // An imported agent may keep a spelling only its import registered.
+    let agent = crate::identity::decode_agent(c, wire(c, "agent", &assignee, scope)?, scope)?;
     let record = Assignment {
         id: id.clone(),
         project: project_id.clone(),
@@ -304,3 +303,6 @@ fn write_projection(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

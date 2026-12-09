@@ -22,12 +22,19 @@
 //!   list (`include-ratchet.json`);
 //! * reaching three levels up with `super::super::super` is refused except for
 //!   the shrink-only list (`deep-super-ratchet.json`);
-//! * a `#[path]` under `src/` that leaves its directory is refused except for
-//!   the shrink-only list (`path-attr-ratchet.json`);
-//! * allows of `dead_code` and `clippy::too_many_arguments` under `src/` are
-//!   counted per file in the shrink-only `allow-ratchet.json`;
+//! * a `#[path]` under `src/` that leaves its directory, or jumps forward into
+//!   a folder its module does not own, is refused except for the shrink-only
+//!   lists (`path-attr-ratchet.json`);
+//! * allows of `dead_code`, `clippy::too_many_arguments`, `too_many_lines`,
+//!   `cognitive_complexity` and `struct_excessive_bools` under `src/`, and of
+//!   `unwrap_used`, `expect_used` and `unreachable` in its production files,
+//!   are counted per file in the shrink-only `allow-ratchet.json`;
 //! * every `.rs` file under `src/` must be loaded by the module graph rustc
-//!   walks from the crate's Cargo targets.
+//!   walks from the crate's Cargo targets, and no `cfg` that never holds may
+//!   keep uncompiled code in the tree;
+//! * only the eight quarantined FFI crates may allow `unsafe_code`, each
+//!   denying undocumented unsafe blocks; every other member inherits the
+//!   workspace `forbid`.
 //!
 //! Limits are warning signs, not goals: when one trips, extract a distinct
 //! responsibility. A forced split that scatters one idea is as bad as a grab
@@ -710,3 +717,6 @@ mod module_graph;
 
 #[path = "structure_guardrails/orphans.rs"]
 mod orphans;
+
+#[path = "structure_guardrails/unsafe_manifest.rs"]
+mod unsafe_manifest;

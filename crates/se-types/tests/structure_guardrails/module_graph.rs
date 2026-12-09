@@ -14,9 +14,13 @@
 //! One file can be loaded under two directory contexts (a library's `mod x;`
 //! and a binary's `#[path]`), and each context resolves its own children.
 //! Ratcheted `include!` fragments are read as part of their carrier.
+//!
+//! A `cfg` that can never hold (`any()`, `not(all())` and their compositions)
+//! keeps code in the tree that rustc never compiles, so the graph would count
+//! a dead module as loaded; such an attribute is refused anywhere in `crates/`.
 use syn::visit::Visit;
 
-use super::attributes::{Meta, convert, expand, plain};
+use super::attributes::{Meta, attributes, convert, expand, plain};
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,7 +46,7 @@ impl ModDir {
     }
 }
 
-fn parent(file: &str) -> &str {
+pub(crate) fn parent(file: &str) -> &str {
     file.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
@@ -63,7 +67,7 @@ pub(crate) fn join(base: &str, target: &str) -> String {
 }
 
 /// `#[path]` values on one item, and whether one applies unconditionally.
-fn path_attributes(attrs: &[syn::Attribute]) -> (Vec<String>, bool) {
+pub(crate) fn path_attributes(attrs: &[syn::Attribute]) -> (Vec<String>, bool) {
     let raw: Vec<Meta> = attrs.iter().map(|attr| convert(&attr.meta)).collect();
     let unconditional = raw
         .iter()
@@ -198,6 +202,90 @@ pub(crate) fn reachable(
         }
     }
     Ok(found)
+}
+
+/// A configuration predicate that is false under every configuration.
+fn never(predicate: &Meta) -> bool {
+    match predicate {
+        Meta::Word(name) if name == "false" => true,
+        Meta::List(name, items) if name == "any" => items.iter().all(never),
+        Meta::List(name, items) if name == "all" => items.iter().any(never),
+        Meta::List(name, items) if name == "not" => {
+            matches!(items.as_slice(), [item] if always(item))
+        }
+        _ => false,
+    }
+}
+
+/// A configuration predicate that is true under every configuration.
+fn always(predicate: &Meta) -> bool {
+    match predicate {
+        Meta::Word(name) if name == "true" => true,
+        Meta::List(name, items) if name == "all" => items.iter().all(always),
+        Meta::List(name, items) if name == "any" => items.iter().any(always),
+        Meta::List(name, items) if name == "not" => {
+            matches!(items.as_slice(), [item] if never(item))
+        }
+        _ => false,
+    }
+}
+
+/// Every file with a `cfg` (including one inside `cfg_attr`) that never holds.
+fn never_compiled(inventory: &BTreeMap<String, Vec<u8>>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (file, bytes) in inventory {
+        let dead = attributes(bytes)
+            .map_err(|error| format!("{file}: {error}"))?
+            .iter()
+            .any(|meta| matches!(meta, Meta::List(name, items) if name == "cfg" && items.iter().any(never)));
+        if dead {
+            out.push(file.clone());
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn no_code_hides_behind_a_cfg_that_never_holds() -> Result<(), Box<dyn Error>> {
+    let found = never_compiled(&rust_source_inventory(&workspace_root())?)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "a cfg that never holds keeps uncompiled code in the tree; delete the code instead: {}",
+        found.join(", ")
+    )
+    .into())
+}
+
+#[test]
+fn always_false_cfg_spellings_are_refused() -> Result<(), Box<dyn Error>> {
+    let refused = [
+        "#[cfg(any())] fn a() {}",
+        "#[cfg(false)] fn a_false() {}",
+        "#[cfg(not(true))] fn a_not_true() {}",
+        "#[cfg(not(all()))] mod b;",
+        "#[cfg(all(unix, any()))] fn c() {}",
+        "#[cfg_attr(unix, cfg(any(any(), not(all(not(any()))))))] fn d() {}",
+        "mod e {\n    #![cfg(any())]\n}",
+    ];
+    let kept = [
+        "#[cfg(any(unix, windows))] fn a() {}",
+        "#[cfg(not(any()))] fn b() {}",
+        "#[cfg(all())] fn c() {}",
+        "#[cfg(test)] mod d;",
+        "const S: &str = \"#[cfg(any())]\";",
+    ];
+    let inventory = |sources: &[&str]| -> BTreeMap<String, Vec<u8>> {
+        sources
+            .iter()
+            .enumerate()
+            .map(|(n, text)| (format!("crates/demo/src/f{n}.rs"), text.as_bytes().to_vec()))
+            .collect()
+    };
+    assert_eq!(never_compiled(&inventory(&refused))?.len(), refused.len());
+    assert!(never_compiled(&inventory(&kept))?.is_empty());
+    Ok(())
 }
 
 fn unreached(files: &[(&str, &str)], roots: &[&str]) -> Result<Vec<String>, String> {

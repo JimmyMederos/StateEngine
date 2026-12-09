@@ -12,7 +12,8 @@ pub const COLD_HELLO_BUDGET: Duration = Duration::from_secs(15);
 const COLD_HELLO_ATTEMPTS: usize = 3;
 const COLD_HELLO_PAUSE: Duration = Duration::from_millis(50);
 pub use se_harness::{
-    CALL_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, LONG_POLL_TIMEOUT, WRITE_TIMEOUT,
+    CALL_TIMEOUT, Deadline, HELLO_TIMEOUT, IDLE_TIMEOUT, LIFECYCLE_TIMEOUT, LONG_POLL_TIMEOUT,
+    WRITE_TIMEOUT,
 };
 
 #[cfg(unix)]
@@ -505,6 +506,23 @@ impl BlockingConnection {
         };
         self.exchange_with_deadline(call, options, deadline, progress)
     }
+    /// Bounded exchange for forgetting only, which rewrites the store and
+    /// replaces its backups: capped at `LIFECYCLE_TIMEOUT`, not `CALL_TIMEOUT`.
+    pub fn exchange_erasure_with_progress(
+        &mut self,
+        call: crate::IpcEnvelope,
+        options: &ClientOptions,
+        progress: &mut ExchangeProgress,
+    ) -> Result<crate::OperationOutput> {
+        if !is_erasure(&call.request) {
+            return Err(SeError::invalid(
+                "IPC erasure call",
+                "a store.forget operation",
+            ));
+        }
+        let deadline = Deadline::from_lifecycle_options(options)?;
+        self.exchange_with_deadline(call, options, deadline, progress)
+    }
     fn exchange_with_deadline(
         &mut self,
         mut call: crate::IpcEnvelope,
@@ -618,4 +636,10 @@ impl BlockingConnection {
             crate::IpcResult::Error(error) => Err(error.body().clone().into()),
         }
     }
+}
+
+/// A forget call, the one operation that gets the longer erasure bound.
+pub fn is_erasure(request: &crate::IpcRequest) -> bool {
+    matches!(request, crate::IpcRequest::Operation(op)
+        if op.name == se_core::ops::StoreForget::META.name)
 }

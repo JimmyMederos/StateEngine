@@ -335,6 +335,84 @@ fn a_cleanup_that_cannot_empty_the_log_says_so_and_keeps_the_fence() -> Check {
     stop(running)
 }
 
+/// A keyed request that later replayed a message as a natural member (its
+/// `operation_events` row says the event was not newly appended) digested the
+/// same body into its own fingerprint; forgetting drops that digest too. The
+/// erasure's own commits keep request keys derived from the erasure, so a
+/// retried commit replays its receipt.
+#[test]
+fn forgetting_drops_replay_fingerprints_and_keys_its_own_commits() -> Check {
+    let f = Fixture::new()?;
+    let (mut d, lease) = f.direct()?;
+    let (owner, agent) = (Actor::Human(f.owner.clone()), Actor::Agent(f.a.clone()));
+    let sent = d.append(
+        f.send(owner, agent, message()?, "replayed-body", "first-send")?,
+        &*lease,
+    )?;
+    d.close()?;
+    drop(lease);
+    // Stands in for the replaying request the writer records for an import
+    // or retry whose events all already existed.
+    let replay = vec![0x5a_u8; 16];
+    {
+        let db = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
+        let seq: i64 = db.query_row(
+            "SELECT seq FROM events WHERE kind='message.sent'",
+            [],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO operations(operation_id,scope_key,actor_id,request_key,fingerprint_codec,fingerprint,recorded_incarnation,writer_mode,host_generation,durability)
+             SELECT ?1,o.scope_key,o.actor_id,'replayed-send',1,?2,o.recorded_incarnation,o.writer_mode,o.host_generation,o.durability
+             FROM events e JOIN operations o ON o.operation_id=e.operation_id WHERE e.seq=?3",
+            rusqlite::params![replay, vec![7_u8; 32], seq],
+        )?;
+        db.execute(
+            "INSERT INTO operation_events(operation_id,ordinal,event_seq,newly_appended) VALUES(?,0,?,0)",
+            rusqlite::params![replay, seq],
+        )?;
+    }
+    let fingerprint = |f: &Fixture| -> R<(bool, bool)> {
+        Ok(database(f)?.query_row(
+            "SELECT fingerprint IS NOT NULL,erased FROM operations WHERE operation_id=?",
+            [&replay],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    assert_eq!(fingerprint(&f)?, (true, false), "positive control");
+    let running = serve(&f)?;
+    let planned = plan(&running, vec![sent.primary_event])??;
+    let report = erase(&f, &running, &planned)??;
+    assert!(report.cleanup_complete, "cleanup completed: {report:?}");
+    stop(running)?;
+    assert_eq!(
+        fingerprint(&f)?,
+        (false, true),
+        "the replaying request still digests the erased body"
+    );
+    let id = uuid::Uuid::from_bytes(*planned.id.as_bytes());
+    let keys: Vec<(String, String, bool)> = database(&f)?
+        .prepare("SELECT e.kind,o.request_key,o.fingerprint IS NOT NULL FROM events e JOIN operations o ON o.operation_id=e.operation_id WHERE e.kind IN ('erasure.requested','erasure.completed') ORDER BY e.seq")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        keys,
+        [
+            (
+                "erasure.requested".into(),
+                format!("erasure-{id}-requested"),
+                true
+            ),
+            (
+                "erasure.completed".into(),
+                format!("erasure-{id}-completed"),
+                true
+            ),
+        ]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_legacy_project_can_forget_its_mail() -> Check {
     const HISTORICAL: &str = "alpha..beta";
