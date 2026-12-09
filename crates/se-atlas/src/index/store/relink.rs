@@ -1,0 +1,130 @@
+//! Cross-file links an incremental batch leaves behind. One update resolves
+//! its own imports against the files indexed so far, so a batch that creates
+//! `b.rs` after `a.rs` (alphabetical order), or an atomic save that deletes
+//! and recreates a file, leaves `imp.target_file` unresolved; a helper edit
+//! leaves the covering edges of the tests that import it stale. Updates note
+//! that work here and [`Store::relink`] settles it once the batch is written.
+use super::{
+    Store,
+    incremental::{file_id, refresh_covers},
+};
+use crate::index::{
+    IndexError, Result,
+    extract::{ImportKind, ImportSpec, covers::name_candidates, flags, imports::Resolver},
+};
+use rusqlite::{Connection, Transaction, params};
+use std::collections::BTreeSet;
+
+/// Link work noted by updates since the last [`Store::relink`].
+#[derive(Debug, Default)]
+pub(super) struct Relink {
+    /// Paths created since the last relink: unresolved imports and
+    /// name-convention tests may now name them.
+    pub created: BTreeSet<String>,
+    /// A file was removed: imports that named it may resolve elsewhere.
+    pub removed: bool,
+    /// Files whose import edges changed: tests importing them (as a shared
+    /// helper) recompute their covering edges, as do they themselves.
+    pub changed: BTreeSet<i64>,
+}
+
+impl Relink {
+    fn is_empty(&self) -> bool {
+        self.created.is_empty() && !self.removed && self.changed.is_empty()
+    }
+}
+
+impl Store {
+    /// Re-resolve imports and recompute covering edges that depend on files
+    /// written since the last call, against the full indexed set in
+    /// `resolver`. Idle when no update noted any work; on an error the work
+    /// stays noted, so the next call retries it. It commits in its own
+    /// transaction after the batch's writes and does not bump `generation`.
+    pub fn relink(&mut self, resolver: &Resolver) -> Result<()> {
+        if self.relink.is_empty() {
+            return Ok(());
+        }
+        let work = std::mem::take(&mut self.relink);
+        let settled = settle(self.connection_mut(), resolver, &work);
+        if settled.is_err() {
+            self.relink = work;
+        }
+        settled
+    }
+}
+
+fn settle(conn: &mut Connection, resolver: &Resolver, work: &Relink) -> Result<()> {
+    let tx = conn.transaction()?;
+    let mut changed = work.changed.clone();
+    if !work.created.is_empty() || work.removed {
+        changed.extend(reresolve(&tx, resolver)?);
+    }
+    let test_flag = i64::from(flags::TEST);
+    let mut tests = changed.clone();
+    let mut helped = tx.prepare_cached(
+        "SELECT DISTINCT i.file FROM imp i JOIN files f ON f.id = i.file
+         WHERE i.target_file=?1 AND f.flags & ?2 != 0",
+    )?;
+    for file in &changed {
+        for test in helped.query_map(params![file, test_flag], |row| row.get(0))? {
+            tests.insert(test?);
+        }
+    }
+    drop(helped);
+    if !work.created.is_empty() {
+        let mut select = tx.prepare_cached("SELECT id, path FROM files WHERE flags & ?1 != 0")?;
+        let rows = select.query_map([test_flag], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (test, path) = row?;
+            if name_candidates(&path)
+                .iter()
+                .any(|candidate| work.created.contains(candidate))
+            {
+                tests.insert(test);
+            }
+        }
+    }
+    for test in tests {
+        refresh_covers(&tx, test)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Resolve every import again against the full set; returns the importing
+/// files whose targets moved.
+fn reresolve(tx: &Transaction<'_>, resolver: &Resolver) -> Result<BTreeSet<i64>> {
+    let mut select = tx.prepare_cached(
+        "SELECT i.file, f.path, i.spelling, i.kind, i.reexport, i.target_file
+         FROM imp i JOIN files f ON f.id = i.file",
+    )?;
+    let rows = select
+        .query_map([], |row| {
+            let import = (row.get(2)?, row.get(3)?, row.get(4)?);
+            Ok((row.get(0)?, row.get(1)?, import, row.get(5)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(i64, String, (String, i64, bool), Option<i64>)>>>()?;
+    let mut update =
+        tx.prepare_cached("UPDATE imp SET target_file=?3 WHERE file=?1 AND spelling=?2")?;
+    let mut moved = BTreeSet::new();
+    for (file, path, (spelling, kind, reexport), before) in rows {
+        let kind = ImportKind::from_code(kind)
+            .ok_or(IndexError::Corrupt("imp.kind is not an import kind"))?;
+        let spec = ImportSpec {
+            spelling,
+            kind,
+            reexport,
+        };
+        let after = match resolver.resolve(&path, &spec) {
+            Some(target) => file_id(tx, &target)?,
+            None => None,
+        };
+        if after != before {
+            update.execute(params![file, spec.spelling, after])?;
+            moved.insert(file);
+        }
+    }
+    Ok(moved)
+}

@@ -11,19 +11,20 @@ listener = ["dep:tokio", "tokio/macros", "tokio/net", "tokio/sync", "tokio/time"
 
 [dependencies]
 se-atlas = { path = "../se-atlas" }
-se-atlas-service = { path = "../se-atlas-service" }
 se-core = { path = "../se-core" }
-se-atlas-records = { path = "../se-atlas-records" }
 se-mcp = { path = "../se-mcp" }
+se-proc = { path = "../se-proc" }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+# Content checks of recently written files and resume offer digests.
+blake3 = { version = "=1.8.7", default-features = false, features = ["std"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+# Discovery's ignore rules, applied to paths the watcher reports.
+ignore = "=0.4.33"
 tokio = { workspace = true, optional = true }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-rusqlite = { version = "0.41", features = ["bundled"] }
-se-proc = { path = "../se-proc" }

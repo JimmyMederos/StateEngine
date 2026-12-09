@@ -58,7 +58,7 @@ name = "codex_server_owner_ancestry"
 harness = false
 
 [dev-dependencies]
-se-atlas-index = { path = "../se-atlas-index" }
+se-atlas = { path = "../se-atlas" }
 rusqlite = { version = "0.41", features = ["bundled"] }
 
 [target.'cfg(windows)'.dev-dependencies]

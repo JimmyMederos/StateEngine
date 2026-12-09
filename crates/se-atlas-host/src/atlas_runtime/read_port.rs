@@ -33,7 +33,7 @@ pub trait AtlasReadPort: Send + Sync {
         &self,
         _project: &ProjectId,
         _root: Option<&RootId>,
-    ) -> Result<Arc<se_atlas_service::Root>> {
+    ) -> Result<Arc<crate::service::Root>> {
         Err(se_core::scope::unreadable(
             "Atlas engine",
             "this controller has no v5 engine; restart the host",
@@ -105,7 +105,7 @@ impl AtlasOwnerPort {
         &self,
         project: &ProjectId,
         root: Option<&RootId>,
-    ) -> Result<Arc<se_atlas_service::Root>> {
+    ) -> Result<Arc<crate::service::Root>> {
         self.reader
             .get()
             .ok_or_else(no_controller)?

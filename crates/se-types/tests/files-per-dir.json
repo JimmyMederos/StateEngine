@@ -9,8 +9,9 @@
   "crates/se-harness/src/harness": 58,
   "crates/se/src/route": 58,
   "crates/se-state-files/src/state_files": 41,
-  "crates/se-atlas-index/src/extract": 15,
-  "crates/se-atlas-index/src/store": 11,
+  "crates/se-atlas/src/index": 30,
+  "crates/se-atlas/src/index/extract": 15,
+  "crates/se-atlas/src/index/store": 11,
   "crates/se-store/src/read": 31,
   "crates/se-native-proc/src/platform": 29,
   "crates/se-host/src/runtime/embedded": 27,
@@ -130,7 +131,7 @@
   "crates/se-core/src": 19,
   "crates/se-history-import/src": 18,
   "crates/se-types/src": 18,
-  "crates/se-atlas-service/src": 17,
+  "crates/se-atlas-host/src/service": 23,
   "crates/se-harness/src": 17,
   "crates/se-remote-host/src": 16
  }

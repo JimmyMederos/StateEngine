@@ -55,7 +55,7 @@ impl<'a, R: Snapshot> CheckedRecords<'a, R> {
 }
 
 #[cfg(feature = "listener")]
-impl<R: Snapshot> se_atlas_service::RecordCheck for CheckedRecords<'_, R> {
+impl<R: Snapshot> crate::service::RecordCheck for CheckedRecords<'_, R> {
     fn hit(
         &self,
         pointer: &RecordPointer,
@@ -131,9 +131,9 @@ pub fn owner_read<R: Snapshot>(
 
 #[cfg(feature = "listener")]
 fn execute_v5(
-    engine: &se_atlas_service::Root,
+    engine: &crate::service::Root,
     request: &se_core::ops::AtlasRead,
-    records: &dyn se_atlas_service::RecordCheck,
+    records: &dyn crate::service::RecordCheck,
     viewer: &AtlasPrincipal,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     use se_core::ops::{
@@ -169,9 +169,9 @@ fn execute_v5(
 /// file that defines it; without exactly one, they say why instead.
 #[cfg(feature = "listener")]
 fn inspect(
-    engine: &se_atlas_service::Root,
+    engine: &crate::service::Root,
     input: &se_core::ops::AtlasInspect,
-    records: &dyn se_atlas_service::RecordCheck,
+    records: &dyn crate::service::RecordCheck,
     viewer: &AtlasPrincipal,
 ) -> AtlasResult<se_core::ops::AtlasInspectOutput> {
     use se_atlas::render::{self, INSPECT_HEADING};
@@ -350,7 +350,7 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
                     IndexState::Draining | IndexState::Closed => {
                         "The registered Atlas index has closed reader admission"
                     }
-                    _ => se_atlas_service::STARTING,
+                    _ => crate::service::STARTING,
                 }
                 .into(),
             },

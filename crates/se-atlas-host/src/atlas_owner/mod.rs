@@ -7,7 +7,7 @@ mod read;
 pub mod records;
 mod roots;
 use crate::host::AtlasHost;
-use se_atlas_service::{Root, RootSpec};
+use crate::service::{Root, RootSpec};
 use se_core::store_error::store_error;
 use se_store::{Actor, Admission, Scope, Snapshot};
 use se_types::{HumanId, ProjectId, Result, SeError, code::RootId};

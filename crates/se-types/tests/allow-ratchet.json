@@ -4,7 +4,7 @@
   "crates/se-adoption/src/settings.rs": {
    "dead_code": 2
   },
-  "crates/se-atlas-service/src/watch.rs": {
+  "crates/se-atlas-host/src/service/watch.rs": {
    "dead_code": 3
   },
   "crates/se-harness/src/harness/codex_rpc/windows_sandbox.rs": {

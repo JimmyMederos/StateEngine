@@ -119,7 +119,7 @@ fn fit(output: &mut ResumeCode, viewer: &se_types::AgentId) -> Result<()> {
         output.omitted = output.omitted.map(|n| n + 1);
         output.complete = false;
         if output.omitted_since.is_none() {
-            output.omitted_since = se_atlas_service::resume_retrieval(output, viewer)?;
+            output.omitted_since = crate::service::resume_retrieval(output, viewer)?;
         }
     }
 }

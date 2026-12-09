@@ -1,10 +1,10 @@
 //! Best-effort, index-only context on the provider's critical path. No text
 //! search, source body or HitBody API is used; permission decisions are untouched.
+use crate::service::{HookRead, Root};
 use crate::{
     atlas_queries::{principal, readable, request_project},
     atlas_runtime::{read_port::AtlasOwnerPort, record_fence::RecordFeedTicket},
 };
-use se_atlas_service::{HookRead, Root};
 use se_core::ops::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 use se_store::{Admission, Scope, Snapshot};
 use se_types::{Result, code::*};

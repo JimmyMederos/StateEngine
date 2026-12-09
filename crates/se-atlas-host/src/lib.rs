@@ -1,4 +1,5 @@
-//! Host-side Atlas query, continuity, hook, and owner-driver adapters.
+//! The host-run Atlas service, authoritative record rendering, and the
+//! host-side Atlas query, continuity, hook, and owner-driver adapters.
 #[cfg(feature = "listener")]
 pub mod atlas_continuity;
 pub mod atlas_hooks;
@@ -15,3 +16,5 @@ pub mod atlas_runtime;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 pub mod host;
+pub mod records;
+pub mod service;

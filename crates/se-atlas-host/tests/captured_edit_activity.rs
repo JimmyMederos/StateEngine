@@ -21,9 +21,9 @@ mod capture_fixture;
 #[path = "../../se-store/tests/support/host_fixture.rs"]
 #[allow(dead_code, reason = "only the host writer helper is used")]
 mod host_fixture;
-#[path = "../../se-atlas-service/tests/support/mod.rs"]
 mod support;
 
+use se_atlas_host::service::{RecordCheck, Root, RootSpec};
 use se_atlas_host::{
     atlas_owner::{
         Service,
@@ -36,7 +36,6 @@ use se_atlas_host::{
     },
     host::{AtlasHost, BoxedWork, HostFuture},
 };
-use se_atlas_service::{RecordCheck, Root, RootSpec};
 use se_core::{
     admission::read_scope,
     ops::transcript::{

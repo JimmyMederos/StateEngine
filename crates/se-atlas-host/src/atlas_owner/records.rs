@@ -52,12 +52,10 @@ pub fn chunk(host: &dyn AtlasHost, owner: &HumanId, root: &Root) -> Result<Fed> 
         .map_err(|e| store_error(&e))?;
     let result = (|| {
         let after = root.feed_cursor()?;
-        let feed = se_atlas_records::feed::next_with_paths(
-            &mut snapshot,
-            &admitted,
-            after,
-            &mut |path| tool_path(root, path),
-        )?;
+        let feed =
+            crate::records::feed::next_with_paths(&mut snapshot, &admitted, after, &mut |path| {
+                tool_path(root, path)
+            })?;
         match feed {
             Some(feed) => {
                 let exhausted = feed.complete;
@@ -113,7 +111,7 @@ fn tool_path(root: &Root, path: &ObservedPath) -> Result<Option<RelativePath>> {
         return Ok(None);
     };
     let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
-    if se_atlas_service::classify(&relative) != se_atlas_service::Reported::Source
+    if crate::service::classify(&relative) != crate::service::Reported::Source
         || !root.has_file(&relative)?
     {
         return Ok(None);

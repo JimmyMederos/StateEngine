@@ -1559,7 +1559,7 @@ dependencies = [
  "clap",
  "regex",
  "rusqlite",
- "se-atlas-index",
+ "se-atlas",
  "se-cli-spec",
  "se-config",
  "se-core",
@@ -1622,6 +1622,15 @@ dependencies = [
 name = "se-atlas"
 version = "0.1.4"
 dependencies = [
+ "blake3",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "libc",
+ "regex-syntax",
+ "rusqlite",
+ "se-proc",
+ "se-trusted-path",
  "se-types",
  "serde_json",
 ]
@@ -1630,80 +1639,19 @@ dependencies = [
 name = "se-atlas-host"
 version = "0.1.4"
 dependencies = [
+ "blake3",
+ "ignore",
  "rusqlite",
  "se-atlas",
- "se-atlas-records",
- "se-atlas-service",
  "se-core",
  "se-mcp",
  "se-proc",
  "se-store",
  "se-types",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
-]
-
-[[package]]
-name = "se-atlas-index"
-version = "0.1.4"
-dependencies = [
- "blake3",
- "ignore",
- "libc",
- "rusqlite",
- "se-proc",
- "se-trusted-path",
- "serde_json",
-]
-
-[[package]]
-name = "se-atlas-query"
-version = "0.1.4"
-dependencies = [
- "blake3",
- "rusqlite",
- "se-atlas-index",
- "se-atlas-search",
- "serde_json",
-]
-
-[[package]]
-name = "se-atlas-records"
-version = "0.1.4"
-dependencies = [
- "se-core",
- "se-store",
- "se-types",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "se-atlas-search"
-version = "0.1.4"
-dependencies = [
- "grep-regex",
- "grep-searcher",
- "regex-syntax",
- "rusqlite",
- "se-atlas-index",
-]
-
-[[package]]
-name = "se-atlas-service"
-version = "0.1.4"
-dependencies = [
- "blake3",
- "ignore",
- "rusqlite",
- "se-atlas-index",
- "se-atlas-query",
- "se-atlas-search",
- "se-proc",
- "se-types",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -1851,7 +1799,6 @@ dependencies = [
  "se-adoption",
  "se-agent-observation",
  "se-atlas-host",
- "se-atlas-records",
  "se-cli-spec",
  "se-config",
  "se-core",

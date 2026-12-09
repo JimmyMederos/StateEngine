@@ -353,7 +353,7 @@ async fn caught_up(
                 assert!(paths.iter().any(|p| p == "good.js"));
                 for path in &paths {
                     assert!(
-                        !se_atlas_index::policy::file_denied(path),
+                        !se_atlas::index::policy::file_denied(path),
                         "private file entered the v5 store: {path}"
                     );
                 }
