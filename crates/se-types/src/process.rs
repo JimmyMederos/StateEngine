@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "encoding", content = "units", rename_all = "snake_case")]
 pub enum PathEncoding {
     UnixBytes(Vec<u8>),
@@ -73,7 +73,7 @@ fn windows_absolute(units: &[u16]) -> bool {
             && complete_unc(tail, false))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "PathEncoding", into = "PathEncoding")]
 pub struct NativePath(PathEncoding);
 impl NativePath {

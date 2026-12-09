@@ -423,7 +423,26 @@ pub(super) fn apply(
             return Err(revision_conflict("process head changed"));
         }
     } else {
+        bound_processes(c, &p, &principal)?;
         c.execute("INSERT INTO processes(project_id,process_id,first_seq,revision,last_seq,state) VALUES(?,?,?,?,?,?)",crate::sql_value::sql_params![p,id,seq,rev,seq,name(to)]).map_err(sql)?;
+    }
+    Ok(())
+}
+
+fn bound_processes(c: &Connection, p: &[u8], principal: &[u8]) -> StoreResult<()> {
+    let reached_limit: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM processes h JOIN process_data d ON d.event_seq=h.last_seq
+                WHERE h.project_id=? AND d.principal_id=? AND h.ownership_released=0
+                AND h.state NOT IN ('exited','historical') LIMIT 1 OFFSET ?)",
+            crate::sql_value::sql_params![p, principal, super::LIVE_CONTROL_LIMIT - 1],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if reached_limit {
+        return Err(invalid_transition(
+            "agent has too many unreleased processes; stop or release an existing process before starting another",
+        ));
     }
     Ok(())
 }

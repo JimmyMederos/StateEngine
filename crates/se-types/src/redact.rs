@@ -59,6 +59,16 @@ pub fn credential_rules() -> Vec<(String, &'static str)> {
 
 /// `text` with every shared credential rule applied; borrowed when unchanged.
 pub fn redact_credentials(text: &str) -> Result<Cow<'_, str>> {
+    redact(text, false)
+}
+
+/// Preserve a provider's explicit credential placeholder while applying every
+/// redaction rule to actual values elsewhere in a captured command.
+pub fn redact_command_credentials(text: &str) -> Result<Cow<'_, str>> {
+    redact(text, true)
+}
+
+fn redact(text: &str, preserve_placeholder: bool) -> Result<Cow<'_, str>> {
     static RULES: OnceLock<Option<Vec<(Regex, &'static str)>>> = OnceLock::new();
     let rules = RULES
         .get_or_init(|| {
@@ -71,11 +81,37 @@ pub fn redact_credentials(text: &str) -> Result<Cow<'_, str>> {
         .ok_or_else(|| SeError::invalid("credential redaction", "valid built-in patterns"))?;
     let mut text = Cow::Borrowed(text);
     for (pattern, replacement) in rules {
-        if let Cow::Owned(changed) = pattern.replace_all(&text, *replacement) {
+        let changed = if preserve_placeholder && text.contains("[REDACTED_SECRET]") {
+            pattern.replace_all(&text, |captures: &regex::Captures<'_>| {
+                let mut out = String::new();
+                if let Some(matched) = captures.get(0)
+                    && let Some(prefix) = captures.get(1)
+                    && let Some(value) = matched.as_str().strip_prefix(prefix.as_str())
+                    && is_placeholder(value, text.get(matched.end()..).unwrap_or_default())
+                {
+                    out.push_str(matched.as_str());
+                } else {
+                    captures.expand(replacement, &mut out);
+                }
+                out
+            })
+        } else {
+            pattern.replace_all(&text, *replacement)
+        };
+        if let Cow::Owned(changed) = changed {
             text = Cow::Owned(changed);
         }
     }
     Ok(text)
+}
+
+fn is_placeholder(value: &str, tail: &str) -> bool {
+    matches!(value, "[REDACTED_SECRET]" | "'[REDACTED_SECRET]'" | "\"[REDACTED_SECRET]\"")
+        // The unquoted assignment pattern stops at the closing bracket.
+        || value == "[REDACTED_SECRET"
+            && tail.strip_prefix(']').is_some_and(|rest| {
+                rest.chars().next().is_none_or(|ch| ch.is_whitespace() || matches!(ch, ',' | ';' | '}'))
+            })
 }
 
 /// Whether a long opaque `token`, after the text `before` it, keeps its value

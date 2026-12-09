@@ -2,6 +2,11 @@
 //! Removal follows the outside stop/revocation/integration effects, so live
 //! authority or unsettled work left in the project refuses by name.
 use super::*;
+
+pub(crate) const MOVE_HISTORY_LIMIT: i64 = 256;
+pub(crate) const MOVE_HISTORY_SQL: &str =
+    "SELECT seq FROM events WHERE project_id=?1 AND kind='project.moved' ORDER BY seq DESC";
+
 pub(super) fn revision(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
     let (project, want) = match &e.body {
         EventBody::ProjectRemoved {
@@ -19,7 +24,7 @@ pub(super) fn revision(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
     expected(c, "projects", "project_id=?", &[&p], want)
 }
 /// The project's registered owner, from its immutable registration facts.
-pub(super) fn owner(c: &Connection, p: &[u8]) -> StoreResult<Option<String>> {
+pub(crate) fn owner(c: &Connection, p: &[u8]) -> StoreResult<Option<String>> {
     Ok(c
         .query_row(
             "SELECT json_extract(a.facts,'$.owner') FROM projects p JOIN aux_data a ON a.event_seq=p.first_seq WHERE p.project_id=?",
@@ -207,6 +212,21 @@ pub(super) fn move_root(
         .is_some_and(|value| value.is_empty() || value.len() > 256)
     {
         return Err(invalid("project move git identity bounds"));
+    }
+    // The new event row is already visible to its projection. Bound the
+    // history atomically so launch can keep probing every prior root.
+    let overflow = c
+        .query_row(
+            &format!("{MOVE_HISTORY_SQL} LIMIT 1 OFFSET ?2"),
+            rusqlite::params![p, MOVE_HISTORY_LIMIT],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if overflow.is_some() {
+        return Err(invalid_transition(
+            "project move history is full; keep this registration or register the new root separately",
+        ));
     }
     let changed = c
         .execute(

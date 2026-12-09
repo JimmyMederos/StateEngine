@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -111,7 +111,7 @@ impl StateFiles for Files {
             .map_err(native_error)
     }
 }
-struct BackupFiles(Files);
+struct BackupFiles(Files, AtomicBool);
 impl StateFiles for BackupFiles {
     fn inspect_metadata(&self, path: &Path) -> StoreResult<se_types::Read<std::fs::Metadata>> {
         self.0.inspect_metadata(path)
@@ -179,6 +179,14 @@ impl StateFiles for BackupFiles {
         Ok(())
     }
     fn remove_owned(&self, path: &Path, expected: [u8; 32]) -> StoreResult<()> {
+        if path.file_name().is_some_and(|name| name == "state.db-wal")
+            && self.1.swap(false, Ordering::AcqRel)
+        {
+            return Err(file_refusal(
+                StoreErrorCode::RecoveryIncomplete,
+                "injected interruption before retiring a sidecar",
+            ));
+        }
         self.0.0.readback(path).map_err(native_error)?;
         if let Some(file) = se_proc::OwnedFile::open(path).map_err(native_error)? {
             file.remove(expected).map_err(native_error)?;
@@ -238,6 +246,15 @@ impl RuntimeLease for Lease {
     }
 }
 impl Lease {
+    pub fn interrupt_restore_sidecar_retirement(&self) -> Check {
+        let ports = self
+            .backup_files
+            .as_ref()
+            .ok_or("missing backup test ports")?;
+        ports.1.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub fn acquire(
         root: &Path,
         mode: LeaseMode,
@@ -253,7 +270,10 @@ impl Lease {
     ) -> Result<Arc<Self>, Box<dyn Error>> {
         let files = Files(NativeStateFiles::open(root)?);
         let backup_files = if backup_ports {
-            Some(BackupFiles(Files(NativeStateFiles::open(root)?)))
+            Some(BackupFiles(
+                Files(NativeStateFiles::open(root)?),
+                AtomicBool::new(false),
+            ))
         } else {
             None
         };

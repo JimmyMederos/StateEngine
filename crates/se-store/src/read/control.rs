@@ -2,10 +2,6 @@
 //! control. Only the target's principal, profile, live sessions and unreleased
 //! processes; never its continuity, mail, turns or other private history.
 use super::*;
-/// More live sessions or processes than this refuses instead of truncating.
-const LIVE_LIMIT: usize = 16;
-/// More recorded moves than this refuses instead of truncating.
-const MOVED_LIMIT: usize = 64;
 pub(super) enum MoveHistory {
     Include,
     Skip,
@@ -233,10 +229,6 @@ impl SqliteSnapshot {
         let p = self.project_bytes()?;
         let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let a = key(&self.db, "agent", target.as_str(), &scope, false)?;
-        let moved_from_roots = match move_history {
-            MoveHistory::Include => self.moved_from_roots(&p)?,
-            MoveHistory::Skip => Vec::new(),
-        };
         let load = |seq| self.control_event(seq, &target);
         let principal = match self.head_with(
             "principals",
@@ -262,6 +254,10 @@ impl SqliteSnapshot {
                 crate::creator::require(&self.db, &p, &scope, creator, &a, Control::Lifecycle)?
             }
         }
+        let moved_from_roots = match move_history {
+            MoveHistory::Include => self.moved_from_roots(&p)?,
+            MoveHistory::Skip => Vec::new(),
+        };
         let profile = self.head_with(
             "profiles",
             "project_id=? AND agent_id=?",
@@ -270,17 +266,15 @@ impl SqliteSnapshot {
             &load,
         )?;
         let sessions = self.control_heads(
-            "SELECT revision,last_seq,first_seq FROM sessions WHERE project_id=? AND agent_id=? AND state IN ('prepared','active') ORDER BY first_seq LIMIT ?",
+            "SELECT revision,last_seq,first_seq FROM sessions WHERE project_id=? AND agent_id=? AND state IN ('prepared','active') ORDER BY first_seq",
             &p,
             &a,
-            "live sessions",
             &load,
         )?;
         let processes = self.control_heads(
-            "SELECT h.revision,h.last_seq,h.first_seq FROM processes h INDEXED BY processes_live JOIN process_data d ON d.event_seq=h.last_seq WHERE h.project_id=? AND d.principal_id=? AND h.ownership_released=0 AND h.state NOT IN ('exited','historical') ORDER BY h.first_seq LIMIT ?",
+            "SELECT h.revision,h.last_seq,h.first_seq FROM processes h INDEXED BY processes_live JOIN process_data d ON d.event_seq=h.last_seq WHERE h.project_id=? AND d.principal_id=? AND h.ownership_released=0 AND h.state NOT IN ('exited','historical') ORDER BY h.first_seq",
             &p,
             &a,
-            "unreleased processes",
             &load,
         )?;
         // The newest session and process in any state, so stop/status/resume
@@ -342,28 +336,29 @@ impl SqliteSnapshot {
     /// Every registered root this project moved away from, newest move
     /// first. A resumed provider transcript stays under the slug of the
     /// root where it was written, so the launch plan probes these roots
-    /// before the current location; more than the bound refuses instead of
-    /// truncating.
+    /// before the current location.
     fn moved_from_roots(&self, p: &[u8]) -> StoreResult<Vec<se_types::NativePath>> {
+        use crate::apply::project::{MOVE_HISTORY_LIMIT, MOVE_HISTORY_SQL};
         let mut statement = self
             .db
-            .prepare("SELECT seq FROM events WHERE project_id=? AND kind='project.moved' ORDER BY seq DESC LIMIT ?")
+            .prepare(&format!("{MOVE_HISTORY_SQL} LIMIT ?2"))
             .map_err(|e| self.read_sql(e))?;
-        let seqs = statement
-            .query_map(rusqlite::params![p, (MOVED_LIMIT + 1) as i64], |r| r.get(0))
-            .map_err(|e| self.read_sql(e))?
-            .collect::<Result<Vec<_>, _>>()
+        let mut rows = statement
+            .query(rusqlite::params![p, MOVE_HISTORY_LIMIT + 1])
             .map_err(|e| self.read_sql(e))?;
-        if seqs.len() > MOVED_LIMIT {
-            return Err(fail(
-                StoreErrorCode::ReadIncomplete,
-                format!(
-                    "control target project has more than {MOVED_LIMIT} moves; use owner inventory"
-                ),
-            ));
-        }
         let mut roots = Vec::new();
-        for seq in seqs {
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..=MOVE_HISTORY_LIMIT {
+            let Some(row) = rows.next().map_err(|e| self.read_sql(e))? else {
+                break;
+            };
+            if index == MOVE_HISTORY_LIMIT {
+                return Err(fail(
+                    StoreErrorCode::ReadBudgetTooSmall,
+                    "legacy project move history exceeds the launch root budget; launch from a separate registration",
+                ));
+            }
+            let seq = row.get(0).map_err(|e| self.read_sql(e))?;
             let event = load_event(&self.db, seq, &self.info)
                 .map_err(|error| context(error, &self.path, StoreIoStage::ReadSnapshot))?;
             if event.header.scope != self.scope.admission.scope {
@@ -379,7 +374,7 @@ impl SqliteSnapshot {
                 ));
             };
             for root in from {
-                if !roots.iter().any(|seen| seen == &root.path) {
+                if seen.insert(root.path.clone()) {
                     roots.push(root.path.clone());
                 }
             }
@@ -391,38 +386,29 @@ impl SqliteSnapshot {
         sql: &str,
         p: &[u8],
         a: &[u8],
-        what: &str,
         load: &dyn Fn(i64) -> StoreResult<StoredEvent>,
     ) -> StoreResult<Vec<ProjectionRecord>> {
         let mut statement = self.db.prepare(sql).map_err(|e| self.read_sql(e))?;
         let rows = statement
-            .query_map(rusqlite::params![p, a, LIVE_LIMIT as i64 + 1], |r| {
+            .query_map(rusqlite::params![p, a], |r| {
                 Ok((
                     crate::sql_value::value::<u64>(r, 0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
                 ))
             })
-            .map_err(|e| self.read_sql(e))?
-            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| self.read_sql(e))?;
-        if rows.len() > LIVE_LIMIT {
-            return Err(fail(
-                StoreErrorCode::ReadIncomplete,
-                format!("control target has more than {LIVE_LIMIT} {what}; use owner inventory"),
-            ));
-        }
-        rows.into_iter()
-            .map(|(revision, seq, first)| {
-                Ok(ProjectionRecord {
-                    revision: codec::revision(revision)?,
-                    current: load(seq)?,
-                    original: (first != seq)
-                        .then(|| load(first).map(Box::new))
-                        .transpose()?,
-                })
+        rows.map(|row| {
+            let (revision, seq, first) = row.map_err(|e| self.read_sql(e))?;
+            Ok(ProjectionRecord {
+                revision: codec::revision(revision)?,
+                current: load(seq)?,
+                original: (first != seq)
+                    .then(|| load(first).map(Box::new))
+                    .transpose()?,
             })
-            .collect()
+        })
+        .collect()
     }
     /// Only the target's own metadata, session and process facts load here;
     /// every other kind, including runtime ownership facts, refuses.

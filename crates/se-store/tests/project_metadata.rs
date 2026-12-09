@@ -159,6 +159,33 @@ fn metadata_access_does_not_open_event_or_private_body_visibility() -> Check {
     Ok(())
 }
 
+fn register_other_owner(
+    fixture: &Fixture,
+    direct: &mut SqliteDirect,
+    lease: &Lease,
+) -> Result<Admission, Box<dyn std::error::Error>> {
+    let other = se_types::HumanId::from_parts(1_700_000_000_000 + serial(), [42; 10])?;
+    let other_admission = fixture.admission(Scope::Registry, Actor::Human(other.clone()));
+    direct.append(
+        fixture.batch(
+            other_admission.clone(),
+            Some(request("register-other-owner")?),
+            vec![EventBody::PrincipalRegistered {
+                principal: Actor::Human(other.clone()),
+                kind: PrincipalKind::Human,
+                owner: other,
+                created_by: None,
+                name: "Other owner".into(),
+                role: "owner".into(),
+                ephemeral: None,
+                expected: Expected::Absent,
+            }],
+        )?,
+        lease,
+    )?;
+    Ok(other_admission)
+}
+
 #[test]
 fn historical_project_facts_decode_through_the_retained_registry() -> Check {
     const HISTORICAL: &str = "alpha..beta";
@@ -182,18 +209,30 @@ fn historical_project_facts_decode_through_the_retained_registry() -> Check {
     let (old, new) = (root("original")?, root("moved")?);
     let (mut direct, lease) = fixture.direct()?;
     let registry = fixture.admission(Scope::Registry, Actor::Human(fixture.owner.clone()));
-    let mut update = fixture.batch(
-        registry.clone(),
-        Some(request("legacy-project-update")?),
-        vec![EventBody::ProjectUpdated {
-            project: fixture.project.clone(),
-            name: "Project".into(),
-            roots: vec![old.clone()],
-            expected: revision(1)?,
-        }],
-    )?;
-    update.events[0].header.door = Door::Import;
-    let revision_event = direct.append(update, &*lease)?.primary_event;
+    let update = |admission| -> Result<AtomicBatch, Box<dyn std::error::Error>> {
+        let mut batch = fixture.batch(
+            admission,
+            Some(request("legacy-project-update")?),
+            vec![EventBody::ProjectUpdated {
+                project: fixture.project.clone(),
+                name: "Project".into(),
+                roots: vec![old.clone()],
+                expected: revision(1)?,
+            }],
+        )?;
+        batch.events[0].header.door = Door::Import;
+        batch.events[0].header.actor = registry.actor.clone();
+        Ok(batch)
+    };
+    let other_admission = register_other_owner(&fixture, &mut direct, &lease)?;
+    let refusal = direct
+        .append(update(other_admission)?, &*lease)
+        .err()
+        .ok_or("an unrelated admitted owner updated a project through its historical actor")?;
+    assert_eq!(refusal.code, StoreErrorCode::ScopeMismatch);
+    let revision_event = direct
+        .append(update(registry.clone())?, &*lease)?
+        .primary_event;
     direct.append(
         fixture.batch(
             fixture.owner_project(),

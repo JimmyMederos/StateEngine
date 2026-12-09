@@ -147,7 +147,7 @@ impl SqliteFactory {
     /// header (`application_id` and schema range) BEFORE `configure` runs any
     /// write pragmas (`PRAGMA journal_mode=WAL`), so refusals never mutate a
     /// foreign or too-new file.
-    fn open_verified_writer(
+    pub(crate) fn open_verified_writer(
         reader: &SqliteReader,
         timeout: Duration,
     ) -> StoreResult<(Connection, StoreInfo)> {

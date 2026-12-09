@@ -18,12 +18,12 @@ pub(crate) fn validate(
     batch: &AtomicBatch,
     info: &StoreInfo,
     recorded: i64,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let Actor::Agent(actor) = &batch.admission.actor else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(change) = change(batch)? else {
-        return Ok(());
+        return Ok(false);
     };
     let policy = batch
         .delegated
@@ -52,7 +52,8 @@ pub(crate) fn validate(
             ));
         }
         check_creation(batch, policy)?;
-        return enforce_cap(c, &project, &parent, None, policy.max_active_children);
+        enforce_cap(c, &project, &parent, None, policy.max_active_children)?;
+        return Ok(true);
     };
 
     let target = key(c, "agent", agent.as_str(), &scope, false)?;
@@ -120,7 +121,7 @@ pub(crate) fn validate(
     }
     // Session preparation separately checks the current creator/captain
     // control (or exact self authority) before committing any credentials.
-    Ok(())
+    Ok(false)
 }
 
 /// The project's Owner registered `agent` (at `seq`) as a permanent seat and

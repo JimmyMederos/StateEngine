@@ -29,6 +29,13 @@ fn work(
     )
 }
 
+fn assert_same_absent<T>(left: se_types::Read<T>, right: se_types::Read<T>) {
+    assert!(matches!(
+        (left, right),
+        (se_types::Read::Absent { checked: a }, se_types::Read::Absent { checked: b }) if a == b
+    ));
+}
+
 #[test]
 fn one_work_message_has_independent_recipient_dispositions_and_natural_replays() -> Check {
     let f = Fixture::new()?;
@@ -80,6 +87,9 @@ fn one_work_message_has_independent_recipient_dispositions_and_natural_replays()
         1
     );
     assert!(present(b.message(id.clone())?)?.read.is_none());
+    let foreign = b.mail_disposition(first.primary_event.clone(), f.b.clone())?;
+    let missing = b.mail_disposition(event()?, f.b.clone())?;
+    assert_same_absent(foreign, missing);
     b.close()?;
     let mut owner = store.snapshot(f.scoped(Visibility::Owner))?;
     let unread = owner.messages(query(None, true), budget(10, 65536, None)?)?;

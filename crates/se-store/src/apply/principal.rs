@@ -1,6 +1,6 @@
 //! Name uniqueness, terminal retirement, and retired-target guards inside the writer transaction.
-use super::{Control, invalid_transition, reference_missing};
-use crate::{connection, error::*, identity, *};
+use super::{ApplyAuthority, Control, Ctx, invalid_transition, reference_missing, scope_mismatch};
+use crate::{codec, connection, error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension};
 
 pub(crate) const RETIRED_REFUSAL: &str = "This temporary agent is retired; export its history with se handoff export --from <agent> and create a new agent with se agent add.";
@@ -334,6 +334,94 @@ pub(super) fn retire(
     if changed != 1 {
         return Err(invalid_transition("agent is already retired"));
     }
+    Ok(())
+}
+
+pub(super) fn rename(x: &Ctx<'_>, principal: &Actor, name: &str) -> StoreResult<()> {
+    if x.header.door != Door::Import && !x.owner()? {
+        return Err(scope_mismatch("only the owner may rename a principal"));
+    }
+    name_available(x.c, &x.header.scope, principal, name)?;
+    let actor = x.actor(principal)?;
+    x.c.execute(
+        "UPDATE principals SET display_name=?,revision=?,last_seq=? WHERE project_id=? AND principal_id=?",
+        crate::sql_value::sql_params![name, x.revision, x.seq, x.project()?, actor],
+    ).map_err(sql)?;
+    Ok(())
+}
+
+pub(super) fn save_profile(
+    x: &Ctx<'_>,
+    agent: &se_types::AgentId,
+    profile: &Profile,
+    authority: &ApplyAuthority<'_>,
+) -> StoreResult<()> {
+    profile
+        .provider_settings
+        .validate(profile.provider.into())
+        .map_err(|_| invalid("invalid saved provider settings"))?;
+    if matches!(profile.permission, PermissionProfile::NamedFullBypass)
+        && profile.named_profile.is_empty()
+    {
+        return Err(invalid("bypass needs an explicit named profile"));
+    }
+    let a = identity::key(x.c, "agent", agent.as_str(), x.s, true)?;
+    if x.header.door != Door::Import && !x.owner()? {
+        let creator = match &x.header.actor {
+            Actor::Agent(_) => authority.local_creation,
+            Actor::Remote(_) => authority
+                .remote_launch
+                .is_some_and(crate::remote::LaunchAuthority::delegates),
+            Actor::Human(_) | Actor::Guest | Actor::Chief(_) => false,
+        };
+        let created_here: bool =
+            x.c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM principals p
+                JOIN events registration ON registration.seq=p.first_seq
+                JOIN events saving ON saving.seq=?
+                WHERE p.project_id=? AND p.principal_id=?
+                AND registration.operation_id=saving.operation_id)",
+                rusqlite::params![x.seq, x.project()?, &a],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        if !creator
+            || !created_here
+            || profile.external
+            || profile.permission == PermissionProfile::NamedFullBypass
+        {
+            return Err(scope_mismatch(
+                "only the owner may change a saved profile; creators may set a contained profile during registration",
+            ));
+        }
+    }
+    x.c.execute(
+        "INSERT INTO profiles(project_id,agent_id,revision,last_seq) VALUES(?,?,?,?) ON CONFLICT(project_id,agent_id)
+                DO UPDATE SET revision=excluded.revision,last_seq=excluded.last_seq WHERE profiles.revision=excluded.revision-1",
+        crate::sql_value::sql_params![x.project()?, a, x.revision, x.seq],
+    )
+    .map_err(sql)?;
+    Ok(())
+}
+pub(super) fn record_grant(
+    x: &Ctx<'_>,
+    principal: &Actor,
+    grant: &GrantKey,
+    active: bool,
+) -> StoreResult<()> {
+    if !x.owner()? {
+        return Err(fail(
+            StoreErrorCode::CreatorControlRefused,
+            "only owner may change grants",
+        ));
+    }
+    x.c.execute(
+        "INSERT INTO grants(scope_key,principal_id,grant_key,revision,last_seq,active) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(scope_key,principal_id,grant_key) DO UPDATE SET revision=excluded.revision,last_seq=excluded.last_seq,active=excluded.active
+                WHERE grants.revision=excluded.revision-1",
+        crate::sql_value::sql_params![x.s, x.actor(principal)?, codec::encode(grant)?, x.revision, x.seq, active],
+    )
+    .map_err(sql)?;
     Ok(())
 }
 

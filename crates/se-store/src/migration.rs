@@ -30,6 +30,16 @@ pub(crate) fn upgrade(
             ),
         )
     })?;
+    upgrade_verified_copy(db)
+}
+
+/// Apply the migration steps after the caller has verified the retained
+/// backup. Restore calls this only on its private copy of that backup.
+pub(crate) fn upgrade_verified_copy(db: &Connection) -> StoreResult<()> {
+    let from = connection::info(db)?.schema_version;
+    if from >= connection::SCHEMA {
+        return Ok(());
+    }
     for step in STEPS.iter().filter(|step| step.version > from) {
         apply_step(db, step)?;
     }

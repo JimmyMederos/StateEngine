@@ -164,10 +164,23 @@ fn restore_replay_refuses_a_different_intent_under_the_same_key() -> Check {
     let backup = SqliteFactory::backup(&f.options, lease.clone(), writer.backup_context(), BUDGET)?;
     drop(wait_until(writer.drain(BUDGET), Instant::now() + BUDGET)??);
     let admission = f.admission(Scope::Registry, Actor::Human(f.owner.clone()));
+    let bootstrap_key = request("owner")?;
+    let refused = SqliteFactory::restore_backup(
+        &f.options,
+        backup.published.clone(),
+        &bootstrap_key,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )
+    .err()
+    .ok_or("a registry operation key was accepted for restore")?;
+    assert_eq!(refused.code, StoreErrorCode::IdempotencyKeyReused);
+    assert!(!f.options.state_directory.join("preserved").exists());
     let original = request("restore-intent")?;
     let restored = SqliteFactory::restore_backup(
         &f.options,
-        backup.published,
+        backup.published.clone(),
         &original,
         f.store.clone(),
         &admission,
@@ -182,6 +195,187 @@ fn restore_replay_refuses_a_different_intent_under_the_same_key() -> Check {
         .err()
         .ok_or("a different intent replayed the restore receipt")?;
     assert_eq!(refused.code, StoreErrorCode::IdempotencyKeyReused);
+    let refused = SqliteFactory::restore_backup(
+        &f.options,
+        backup.published.clone(),
+        &other,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )
+    .err()
+    .ok_or("restore changed the live store before checking the key")?;
+    assert_eq!(refused.code, StoreErrorCode::IdempotencyKeyReused);
+    let retried = SqliteFactory::restore_backup(
+        &f.options,
+        backup.published,
+        &original,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )?;
+    assert_eq!(
+        retried.receipt.original_receipt,
+        restored.receipt.original_receipt
+    );
+    assert_eq!(retried.receipt.event, restored.receipt.event);
+
+    Ok(())
+}
+
+#[test]
+fn failed_recovery_record_leaves_the_live_store_intact() -> Check {
+    use sha2::{Digest, Sha256};
+    let home = Home::new()?;
+    let mut backup = home.backup()?.published;
+    let Home { f, lease, host } = home;
+    drop(host);
+
+    // The backup still opens and passes integrity_check, but its copy will
+    // refuse a recovery event after the identity update.
+    let db = rusqlite::Connection::open(&backup.path)?;
+    db.execute_batch(
+        "CREATE TRIGGER refuse_recovery BEFORE INSERT ON events
+         WHEN NEW.kind='recovery.recorded'
+         BEGIN SELECT RAISE(ABORT, 'injected recovery failure'); END;",
+    )?;
+    drop(db);
+    let bytes = std::fs::read(&backup.path)?;
+    backup.bytes = bytes.len().try_into()?;
+    backup.sha256 = Sha256::digest(bytes).into();
+
+    let live = f.options.state_directory.join("state.db");
+    let read_header = || -> rusqlite::Result<(i64, i64)> {
+        rusqlite::Connection::open(&live)?.query_row(
+            "SELECT incarnation,(SELECT MAX(seq) FROM events) FROM store_info",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+    let before = read_header()?;
+    let admission = f.admission(Scope::Registry, Actor::Human(f.owner.clone()));
+    let request = request("refused-recovery")?;
+    let error = SqliteFactory::restore_backup(
+        &f.options,
+        backup,
+        &request,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )
+    .err()
+    .ok_or("recovery unexpectedly committed")?;
+    assert!(
+        error.cause.contains("injected recovery failure"),
+        "{}",
+        error.cause
+    );
+    assert_eq!(read_header()?, before);
+    assert!(matches!(
+        SqliteFactory::recovery_receipt(&f.options, &request, &admission)?,
+        se_types::Read::Absent { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn damaged_live_database_is_replaced_with_a_recorded_recovery() -> Check {
+    let home = Home::new()?;
+    let backup = home.backup()?.published;
+    let Home { f, lease, host } = home;
+    drop(host);
+
+    let damaged = b"truncated database";
+    std::fs::write(f.options.state_directory.join("state.db"), damaged)?;
+    let wal = f.options.state_directory.join("state.db-wal");
+    let mut sidecar = lease.files().create_staging(&f.options.state_directory)?;
+    sidecar.file.write_all(b"damaged sidecar")?;
+    drop(sidecar.file);
+    lease.files().publish_no_replace(&sidecar.path, &wal)?;
+    let admission = f.admission(Scope::Registry, Actor::Human(f.owner.clone()));
+    let request = request("damaged-restore")?;
+    lease.interrupt_restore_sidecar_retirement()?;
+    let interrupted = SqliteFactory::restore_backup(
+        &f.options,
+        backup.clone(),
+        &request,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )
+    .err()
+    .ok_or("restore sidecar retirement was not interrupted")?;
+    assert!(interrupted.cause.contains("injected interruption"));
+    assert!(matches!(
+        lease
+            .files()
+            .inspect_metadata(&f.options.state_directory.join("state.db"))?,
+        se_types::Read::Absent { .. }
+    ));
+    assert_eq!(std::fs::read(&wal)?, b"damaged sidecar");
+    let different = SqliteFactory::restore_backup(
+        &f.options,
+        backup.clone(),
+        &fixture::request("another-restore")?,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )
+    .err()
+    .ok_or("another request took over the interrupted restore")?;
+    assert_eq!(different.code, StoreErrorCode::RecoveryIncomplete);
+    let restored = SqliteFactory::restore_backup(
+        &f.options,
+        backup,
+        &request,
+        f.store.clone(),
+        &admission,
+        &*lease,
+    )?;
+    let event = restored.receipt.event;
+    drop(restored.host);
+
+    let receipt = present(SqliteFactory::recovery_receipt(
+        &f.options, &request, &admission,
+    )?)?;
+    assert_eq!(receipt.event, event);
+    let payload: serde_json::Value = serde_json::from_str(&receipt.original_receipt)?;
+    let preserved = payload["preserved"]
+        .as_str()
+        .ok_or("damaged source was not preserved")?;
+    assert_eq!(std::fs::read(preserved)?, damaged);
+    assert_eq!(
+        std::fs::read(format!("{preserved}-wal"))?,
+        b"damaged sidecar"
+    );
+    Ok(())
+}
+
+#[test]
+fn foreign_or_newer_sqlite_header_is_preserved_and_replaced() -> Check {
+    for pragma in ["PRAGMA application_id=42", "PRAGMA user_version=2147483647"] {
+        let home = Home::new()?;
+        let backup = home.backup()?.published;
+        let Home { f, lease, host } = home;
+        drop(host);
+        let path = f.options.state_directory.join("state.db");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(pragma)?;
+        db.close().map_err(|(_, error)| error)?;
+        let damaged = std::fs::read(&path)?;
+        let restored = SqliteFactory::restore_backup(
+            &f.options,
+            backup,
+            &request("restore-incompatible-header")?,
+            f.store.clone(),
+            &f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
+            &*lease,
+        )?;
+        let receipt: serde_json::Value = serde_json::from_str(&restored.receipt.original_receipt)?;
+        let preserved = receipt["preserved"].as_str().ok_or("no preserved source")?;
+        assert_eq!(std::fs::read(preserved)?, damaged);
+        assert!(restored.receipt.source.is_none());
+    }
     Ok(())
 }
 

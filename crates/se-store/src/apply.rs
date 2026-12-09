@@ -21,6 +21,10 @@ use crate::{codec, connection::*, error::*, identity::*, *};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::ProjectId;
 use serde_json::Value;
+// Keep newly admitted control state small while leaving legacy heads readable
+// so they can be stopped or revoked.
+const LIVE_CONTROL_LIMIT: usize = 16;
+
 fn invalid_transition(msg: impl Into<String>) -> Box<StoreError> {
     fail(StoreErrorCode::InvalidTransition, msg)
 }
@@ -40,6 +44,7 @@ fn revision_conflict(msg: impl Into<String>) -> Box<StoreError> {
 pub(crate) struct ApplyAuthority<'a> {
     pub lease: &'a LeaseIdentity,
     pub remote_launch: Option<&'a crate::remote::LaunchAuthority>,
+    pub local_creation: bool,
 }
 pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> {
     let scope = scope_key(c, &e.header.scope, false)?;
@@ -323,11 +328,7 @@ fn recorded(
         b @ PrincipalRegistered { .. } => principal::register(&x, b, authority)?,
         PrincipalRenamed {
             principal, name, ..
-        } => {
-            principal::name_available(c, &header.scope, &principal, &name)?;
-            let a = x.actor(&principal)?;
-            c.execute("UPDATE principals SET display_name=?,revision=?,last_seq=? WHERE project_id=? AND principal_id=?",crate::sql_value::sql_params![name,revision,seq,x.project()?,a]).map_err(sql)?;
-        }
+        } => principal::rename(&x, &principal, &name)?,
         AgentRetired {
             agent,
             final_session,
@@ -341,13 +342,15 @@ fn recorded(
             final_session.as_ref(),
             seq,
         )?,
-        ProfileSaved { agent, profile, .. } => save_profile(&x, &agent, &profile)?,
+        ProfileSaved { agent, profile, .. } => {
+            principal::save_profile(&x, &agent, &profile, authority)?
+        }
         GrantRecorded {
             principal,
             key: grant,
             active,
             ..
-        } => record_grant(&x, &principal, &grant, active)?,
+        } => principal::record_grant(&x, &principal, &grant, active)?,
         b @ RuntimeOwnerEstablished { .. } => runtime_owner(x, b, authority.lease)?,
         DecisionProposed { .. }
         | DecisionRatified { .. }
@@ -384,52 +387,60 @@ fn recorded(
             original_bytes,
             ..
         } => crate::erasure::apply::body(c, s, &target, &erasure, original_bytes, "message")?,
-        RecoveryRecorded { receipt, .. } => {
-            let text = receipt.as_materialized()?;
-            if text.len() > 1024 * 1024 {
-                return Err(invalid("restore receipt exceeds 1 MiB"));
-            }
-            payload(c, seq, "restore-receipt", text)?;
-        }
+        RecoveryRecorded {
+            receipt,
+            target,
+            target_incarnation,
+            ..
+        } => record_recovery(&x, authority.lease, &target, target_incarnation, &receipt)?,
         ErasureCompleted { erasure, .. } => crate::erasure::apply::completed(c, seq, &erasure)?,
         _ => return later("projection"),
     }
     Ok(())
 }
-fn save_profile(x: &Ctx<'_>, agent: &se_types::AgentId, profile: &Profile) -> StoreResult<()> {
-    profile
-        .provider_settings
-        .validate(profile.provider.into())
-        .map_err(|_| invalid("invalid saved provider settings"))?;
-    if matches!(profile.permission, PermissionProfile::NamedFullBypass)
-        && profile.named_profile.is_empty()
+fn record_recovery(
+    x: &Ctx<'_>,
+    lease: &LeaseIdentity,
+    target: &StoreId,
+    target_incarnation: u64,
+    receipt: &InputText,
+) -> StoreResult<()> {
+    let info = connection::info(x.c)?;
+    if x.pk.is_some()
+        || !x.owner()?
+        || lease.mode != LeaseMode::Host
+        || target != &info.id
+        || target_incarnation != info.incarnation
     {
-        return Err(invalid("bypass needs an explicit named profile"));
-    }
-    let a = key(x.c, "agent", agent.as_str(), x.s, true)?;
-    x.c.execute(
-        "INSERT INTO profiles(project_id,agent_id,revision,last_seq) VALUES(?,?,?,?) ON CONFLICT(project_id,agent_id)
-                DO UPDATE SET revision=excluded.revision,last_seq=excluded.last_seq WHERE profiles.revision=excluded.revision-1",
-        crate::sql_value::sql_params![x.project()?, a, x.revision, x.seq],
-    )
-    .map_err(sql)?;
-    Ok(())
-}
-fn record_grant(x: &Ctx<'_>, principal: &Actor, grant: &GrantKey, active: bool) -> StoreResult<()> {
-    if !matches!(x.header.actor, Actor::Human(_)) {
-        return Err(fail(
-            StoreErrorCode::CreatorControlRefused,
-            "only owner may change grants",
+        return Err(scope_mismatch(
+            "recovery requires the registered owner and the restored store identity",
         ));
     }
-    x.c.execute(
-        "INSERT INTO grants(scope_key,principal_id,grant_key,revision,last_seq,active) VALUES(?,?,?,?,?,?)
-                ON CONFLICT(scope_key,principal_id,grant_key) DO UPDATE SET revision=excluded.revision,last_seq=excluded.last_seq,active=excluded.active
-                WHERE grants.revision=excluded.revision-1",
-        crate::sql_value::sql_params![x.s, x.actor(principal)?, codec::encode(grant)?, x.revision, x.seq, active],
-    )
-    .map_err(sql)?;
+    let text = receipt.as_materialized()?;
+    if text.len() > 1024 * 1024 {
+        return Err(invalid("restore receipt exceeds 1 MiB"));
+    }
+    payload(x.c, x.seq, "restore-receipt", text)?;
     Ok(())
+}
+
+impl Ctx<'_> {
+    fn owner(&self) -> StoreResult<bool> {
+        let Actor::Human(human) = &self.header.actor else {
+            return Ok(false);
+        };
+        if let Some(project) = self.pk {
+            return project::is_owner(self.c, self.header, project);
+        }
+        let actor = key(self.c, "human", human.as_str(), &[0], false)?;
+        self.c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM owners WHERE human_id=?)",
+                [actor],
+                |row| row.get(0),
+            )
+            .map_err(sql)
+    }
 }
 fn change_captain(x: Ctx<'_>, target: &ProjectId, captain: Option<Actor>) -> StoreResult<()> {
     let (c, header, seq, revision) = (x.c, x.header, x.seq, x.revision);
@@ -677,6 +688,14 @@ fn set_working_state(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> 
     else {
         return later("projection");
     };
+    if x.header.door != Door::Import
+        && !matches!(&x.header.actor, Actor::Agent(actor) if actor == &agent)
+        && !x.owner()?
+    {
+        return Err(scope_mismatch(
+            "only the agent or project owner may write its working state",
+        ));
+    }
     let a = key(c, "agent", agent.as_str(), s, true)?;
     let p = payload(
         c,

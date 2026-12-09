@@ -93,18 +93,49 @@ fn counts(value: &ImportCounts) -> StoreResult<()> {
 }
 /// Only the owner-admitted adapter can carry historical actors and ended
 /// sessions. The closed allowlist excludes every live capability/custody fact.
-pub(crate) fn validate_batch(batch: &AtomicBatch) -> StoreResult<bool> {
+pub(crate) fn validate_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult<bool> {
     if !batch.events.iter().any(|e| e.header.door == Door::Import) {
         return Ok(false);
     }
-    if !matches!(batch.admission.actor, Actor::Human(_)) || batch.admission.session.is_some() {
+    let Actor::Human(owner) = &batch.admission.actor else {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
             "user-history import requires owner admission",
         ));
+    };
+    let owner_key = key(c, "human", owner.as_str(), &[0], false)?;
+    let registered: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM owners WHERE human_id=?)",
+            [owner_key],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    let owns_scope = match &batch.admission.scope {
+        Scope::Registry => true,
+        Scope::Project(_) => {
+            let p = project_id(c, &batch.admission.scope, false)?;
+            crate::apply::project::owner(c, &p)?.as_deref() == Some(owner.as_str())
+        }
+    };
+    if batch.admission.session.is_some() || !registered || !owns_scope {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "user-history import requires owner admission in the imported scope",
+        ));
     }
     use EventBody::*;
     for event in &batch.events {
+        if matches!(
+            event.body,
+            ProjectRegistered { .. } | ProjectUpdated { .. } | ProjectRemoved { .. }
+        ) && event.header.actor != batch.admission.actor
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "native project mutations require the admitted owner as their actor",
+            ));
+        }
         if event.header.door != Door::Import
             || !matches!(
                 event.body,

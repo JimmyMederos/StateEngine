@@ -11,7 +11,7 @@ use se_store::{
 };
 use se_types::{HumanId, Read, Result, SeError};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 struct Live {
     reader: SqliteReader,
@@ -46,26 +46,30 @@ fn refused(input: &StoreRestore, reason: &str) -> RestoreResult {
     }
 }
 fn observe_live(
-    cx: &Bootstrap,
+    home: &Path,
     files: &Files,
     diagnostic: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<Option<Live>> {
     let generated_at = receipt::timestamp(execute::now_us()?)?;
-    match setup::inspect(&cx.home, generated_at) {
-        Ok(setup::Setup::Present(reader)) => Ok(Some(Live {
-            inventory: owner::inventory(&reader, files)?,
-            head: reader.info().map_err(|e| store_error(&e))?.head,
-            reader,
-        })),
-        Ok(setup::Setup::Absent(_)) => Ok(None),
-        Err(error) => {
-            diagnostic(&format!(
-                "The live store cannot be read ({error}); it will be preserved as it is.\n"
-            ))
-            .map_err(|e| scope::unreadable("restore diagnostic", &e.to_string()))?;
-            Ok(None)
+    let reason = match setup::inspect(home, generated_at) {
+        Ok(setup::Setup::Present(reader)) => {
+            if let Some(info) = reader.restore_source_info().map_err(|e| store_error(&e))? {
+                return Ok(Some(Live {
+                    inventory: owner::inventory(&reader, files)?,
+                    head: info.head,
+                    reader,
+                }));
+            }
+            "the store header or registry is damaged".into()
         }
-    }
+        Ok(setup::Setup::Absent(_)) => return Ok(None),
+        Err(error) => error.to_string(),
+    };
+    diagnostic(&format!(
+        "The live store cannot be read ({reason}); it will be preserved as it is.\n"
+    ))
+    .map_err(|e| scope::unreadable("restore diagnostic", &e.to_string()))?;
+    Ok(None)
 }
 fn request(input: &StoreRestore) -> Result<RequestIdentity> {
     let intent = serde_json::json!({"operation":"store.restore","codec_version":1,"arguments":{}});
@@ -149,7 +153,7 @@ fn run(
         state_directory: cx.home.clone(),
         busy_timeout: Duration::from_secs(5),
     };
-    let live = observe_live(cx, &files, diagnostic)?;
+    let live = observe_live(&cx.home, &files, diagnostic)?;
     let observed = match &live {
         Some(live) => owner::from_inventory(&live.inventory)?,
         // Without a readable store, the provider custody kept beside it is
@@ -311,6 +315,8 @@ fn stop_host(
         )),
     }
 }
+const UNCHECKED_SESSIONS: &str = "The live store could not be read, so live agent sessions could not be checked; no StateEngine host held this home.";
+
 fn restore(
     files: &Files,
     options: &StoreOptions,
@@ -333,7 +339,12 @@ fn restore(
     let generated_at = receipt::timestamp(execute::now_us()?)?;
     let mut unchecked = None;
     match setup::inspect(&options.state_directory, generated_at) {
-        Ok(setup::Setup::Present(reader)) => {
+        Ok(setup::Setup::Present(reader))
+            if reader
+                .restore_source_info()
+                .map_err(|e| store_error(&e))?
+                .is_some() =>
+        {
             let blocking = agents(&reader, &owner::inventory(&reader, files)?, owner);
             if !blocking.is_empty() {
                 return Ok(RestoreResult {
@@ -346,10 +357,8 @@ fn restore(
                 });
             }
         }
+        Ok(setup::Setup::Present(_)) | Err(_) => unchecked = Some(UNCHECKED_SESSIONS.into()),
         Ok(setup::Setup::Absent(_)) => (),
-        Err(_) => {
-            unchecked = Some("The live store could not be read, so live agent sessions could not be checked; no StateEngine host held this home.".to_string());
-        }
     }
     let outcome =
         SqliteFactory::restore_backup(options, backup, request, target, &admission(owner), &lease)

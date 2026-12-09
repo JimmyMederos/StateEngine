@@ -778,54 +778,49 @@ fn control_inventory_is_complete_or_refuses() -> Check {
     let writer = host.start_writer(options(256)?, lease)?;
     let client = writer.client();
     let child = agent()?;
-    wait(client.submit(f.batch(
-        f.owner_project(),
-        Some(request(&format!(
-            "fixture-wave2_control_independent-281-{}",
-            serial()
-        ))?),
+    let submit = |tag: &str, bodies: Vec<EventBody<InputText>>| {
+        let key = format!("fixture-wave2_control_independent-{tag}-{}", serial());
+        wait(client.submit(f.batch(f.owner_project(), Some(request(&key)?), bodies)?)?)
+    };
+    submit(
+        "281",
         vec![
             grant(&f.a, true, Expected::Absent),
             helper(&f, &child, Some(&f.a)),
         ],
-    )?)?)??;
-    let mut sessions: Vec<SessionId> = Vec::new();
-    for _ in 0..17 {
-        sessions.push(capture::session()?);
-    }
+    )??;
+    let sessions: Vec<SessionId> = (0..16)
+        .map(|_| capture::session())
+        .collect::<Result<_, _>>()?;
     let bodies = sessions.iter().map(|id| launched(&f, id, &child)).collect();
-    wait(client.submit(f.batch(
-        f.owner_project(),
-        Some(request(&format!(
-            "fixture-wave2_control_independent-297-{}",
-            serial()
-        ))?),
-        bodies,
-    )?)?)??;
+    submit("297", bodies)??;
+    // The 17th prepared session is refused at write time so bounded reads never overflow.
+    let overflow = capture::session()?;
+    let refused = submit("overflow", vec![launched(&f, &overflow, &child)])?
+        .err()
+        .ok_or("writer accepted a 17th prepared session past the control ceiling")?;
+    assert_eq!(refused.code, StoreErrorCode::InvalidTransition);
     let reader = present(SqliteFactory::open_reader(&f.options)?)?;
     assert_eq!(
-        reader
-            .snapshot(f.self_scope(&f.a))?
-            .control_target(child.clone())
-            .err()
-            .ok_or("oversized live session inventory truncated")?
-            .code,
-        StoreErrorCode::ReadIncomplete
+        present(
+            reader
+                .snapshot(f.self_scope(&f.a))?
+                .control_target(child.clone())?
+        )?
+        .sessions
+        .len(),
+        16
     );
-    wait(client.submit(f.batch(
-        f.owner_project(),
-        Some(request(&format!(
-            "fixture-wave2_control_independent-308-{}",
-            serial()
-        ))?),
+    submit(
+        "308",
         vec![EventBody::SessionRevoked {
             session: sessions[0].clone(),
             expected: revision(1)?,
             reason: InputText::Inline("failed preparation revoked by independent fixture".into()),
         }],
-    )?)?)??;
+    )??;
     let control = present(reader.snapshot(f.self_scope(&f.a))?.control_target(child)?)?;
-    assert_eq!(control.sessions.len(), 16);
+    assert_eq!(control.sessions.len(), 15);
     assert!(control.sessions.iter().all(|entry| matches!(&entry.current.body, EventBody::SessionPrepared { session, .. } if session != &sessions[0])));
     drop(reader);
     drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
@@ -975,49 +970,45 @@ fn control_target_retains_every_moved_from_root_newest_first() -> Check {
     let a = root("moved-root-a")?;
     let b = root("moved-root-b")?;
     let c = root("moved-root-c")?;
-    direct.append(
-        f.batch(
-            f.owner_project(),
-            Some(request(&format!("move1-{}", serial()))?),
-            vec![moved(&f, a.clone(), b.clone(), 1)?],
-        )?,
-        &*lease,
-    )?;
-    assert_eq!(read_roots(&f)?, vec![a.path.clone()]);
-    direct.append(
-        f.batch(
-            f.owner_project(),
-            Some(request(&format!("move2-{}", serial()))?),
-            vec![moved(&f, b.clone(), c.clone(), 2)?],
-        )?,
-        &*lease,
-    )?;
-    assert_eq!(read_roots(&f)?, vec![b.path.clone(), a.path.clone()]);
-    direct.append(
-        f.batch(
-            f.owner_project(),
-            Some(request(&format!("move3-{}", serial()))?),
-            vec![moved(&f, c.clone(), a.clone(), 3)?],
-        )?,
-        &*lease,
-    )?;
-    assert_eq!(
-        read_roots(&f)?,
-        vec![c.path.clone(), b.path.clone(), a.path.clone()]
-    );
-    // Moving back to a root the project left before, then out again, leaves
-    // that root in two `from` vectors: de-duplication keeps one entry,
-    // newest position first.
     let d = root("moved-root-d")?;
-    direct.append(
-        f.batch(
-            f.owner_project(),
-            Some(request(&format!("move4-{}", serial()))?),
-            vec![moved(&f, a.clone(), d, 4)?],
-        )?,
-        &*lease,
-    )?;
-    assert_eq!(read_roots(&f)?, vec![a.path, c.path, b.path]);
+    // Reusing a former root puts it back first exactly once.
+    for (index, (from, to, expected)) in [
+        (&a, &b, vec![a.path.clone()]),
+        (&b, &c, vec![b.path.clone(), a.path.clone()]),
+        (&c, &a, vec![c.path.clone(), b.path.clone(), a.path.clone()]),
+        (&a, &d, vec![a.path.clone(), c.path.clone(), b.path.clone()]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rev = u64::try_from(index)? + 1;
+        direct.append(
+            f.batch(
+                f.owner_project(),
+                Some(request(&format!("move-{rev}-{}", serial()))?),
+                vec![moved(&f, from.clone(), to.clone(), rev)?],
+            )?,
+            &*lease,
+        )?;
+        assert_eq!(read_roots(&f)?, expected);
+    }
+
+    let mut from = d;
+    let mut expected = vec![a.path, c.path, b.path];
+    for rev in 5..=65 {
+        let next = root(&format!("moved-root-{rev}"))?;
+        expected.insert(0, from.path.clone());
+        direct.append(
+            f.batch(
+                f.owner_project(),
+                Some(request(&format!("move-{rev}-{}", serial()))?),
+                vec![moved(&f, from, next.clone(), rev)?],
+            )?,
+            &*lease,
+        )?;
+        from = next;
+    }
+    assert_eq!(read_roots(&f)?, expected);
     drop(direct);
     Ok(())
 }

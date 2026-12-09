@@ -68,7 +68,7 @@ pub(super) fn command(value: Option<&Value>) -> Target {
         Target::Unknown(UnknownReason::OverBudget)
     } else if valid(&text) {
         // A kept command never retains a credential-shaped argument.
-        se_types::redact::redact_credentials(&text)
+        se_types::redact::redact_command_credentials(&text)
             .map_or(Target::Unknown(UnknownReason::UnsupportedShape), |text| {
                 Target::Command(text.into_owned())
             })

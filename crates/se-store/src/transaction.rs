@@ -42,6 +42,25 @@ type PreparedBatch = (StoreResult<AtomicBatch>, StopAuthority);
 type GroupResult = StoreResult<(Vec<StoreResult<CommitReceipt>>, Phases)>;
 
 impl Engine {
+    pub(crate) fn new(
+        db: Connection,
+        path: PathBuf,
+        timeout: Duration,
+        identity: LeaseIdentity,
+    ) -> Self {
+        Self {
+            db,
+            path,
+            timeout,
+            identity,
+            poisoned: false,
+            pending: Vec::new(),
+            maintenance: None,
+            backup: None,
+            checkpoints: Default::default(),
+            temp_store_memory: false,
+        }
+    }
     pub(crate) fn ensure_memory_temp_store(&mut self) {
         if !self.temp_store_memory && connection::set_temp_store(&self.db, &self.path, true).is_ok()
         {
@@ -336,7 +355,7 @@ impl Engine {
         recorded: i64,
         maintenance: bool,
     ) -> StoreResult<(Option<crate::remote::LaunchAuthority>, Vec<u8>, Vec<u8>)> {
-        let importing = crate::import::validate_batch(batch)?;
+        let importing = crate::import::validate_batch(&self.db, batch)?;
         if batch.request.is_none()
             && !maintenance
             && !importing
@@ -400,6 +419,7 @@ impl Engine {
                 e.body,
                 EventBody::RuntimeOwnerEstablished { .. }
                     | EventBody::RuntimeHandoverRecorded { .. }
+                    | EventBody::RecoveryRecorded { .. }
             );
             if runtime && !maintenance {
                 return Err(fail(
@@ -470,7 +490,7 @@ impl Engine {
         op: &[u8],
         full: bool,
         recorded: i64,
-        remote_launch: Option<&crate::remote::LaunchAuthority>,
+        authority: &apply::ApplyAuthority<'_>,
     ) -> StoreResult<i64> {
         let scope = scope_key(&self.db, &e.header.scope, true)?;
         let revision = apply::revision_for(&self.db, &e)?;
@@ -528,18 +548,7 @@ impl Engine {
                 ],
             ).map_err(sql)?;
         let seq = self.db.last_insert_rowid();
-        apply::apply(
-            &self.db,
-            &e.header,
-            e.body,
-            seq,
-            revision,
-            facts,
-            &apply::ApplyAuthority {
-                lease: &self.identity,
-                remote_launch,
-            },
-        )?;
+        apply::apply(&self.db, &e.header, e.body, seq, revision, facts, authority)?;
         Ok(seq)
     }
     fn append(
@@ -559,7 +568,12 @@ impl Engine {
             return Ok(retained);
         }
         self.validate_post_admission(&mut batch, info)?;
-        crate::delegation::validate(&self.db, &batch, info, recorded)?;
+        let local_creation = crate::delegation::validate(&self.db, &batch, info, recorded)?;
+        let authority = apply::ApplyAuthority {
+            lease: &self.identity,
+            remote_launch: remote_launch.as_ref(),
+            local_creation,
+        };
         let descriptors = self.describe_batch(&batch, maintenance)?;
         if batch.request.is_none() {
             let prior = batch
@@ -596,7 +610,7 @@ impl Engine {
                 self.compare_natural(&e, &description, seq, info)?;
                 seq
             } else {
-                self.insert_new_event(e, info, &op, full, recorded, remote_launch.as_ref())?
+                self.insert_new_event(e, info, &op, full, recorded, &authority)?
             };
             self.db.execute("INSERT INTO operation_events(operation_id,ordinal,event_seq,newly_appended) VALUES(?,?,?,?)",crate::sql_value::sql_params![op,ordinal,seq,prior.is_none()]).map_err(sql)?;
         }

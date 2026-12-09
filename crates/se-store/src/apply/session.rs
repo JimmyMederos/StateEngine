@@ -443,14 +443,22 @@ pub(crate) fn verify_exclusivity(
         let a = key(c, "agent", agent.as_str(), &s, false)?;
         let mut stmt = c
             .prepare(
-                "SELECT session_id FROM sessions WHERE project_id=? AND agent_id=? AND state IN ('prepared','active')",
+                "SELECT session_id FROM sessions WHERE project_id=? AND agent_id=? AND state IN ('prepared','active') LIMIT ?",
             )
             .map_err(sql)?;
         let live_ids: Vec<Vec<u8>> = stmt
-            .query_map(rusqlite::params![p, a], |r| r.get(0))
+            .query_map(
+                crate::sql_value::sql_params![p, a, super::LIVE_CONTROL_LIMIT + 1],
+                |r| r.get(0),
+            )
             .map_err(sql)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(sql)?;
+        if live_ids.len() > super::LIVE_CONTROL_LIMIT {
+            return Err(invalid_transition(
+                "agent has too many prepared or active sessions; stop or revoke an existing session before preparing another",
+            ));
+        }
         let mut live_count = 0usize;
         let mut has_live_external = false;
         for session_id in &live_ids {

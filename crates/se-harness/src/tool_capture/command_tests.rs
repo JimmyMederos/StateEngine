@@ -84,14 +84,26 @@ fn codex_native_argv_and_rpc_command_agree_without_inferred_paths() -> Check {
             .matches(record.captured_tool.as_ref().ok_or("command metadata")?)?
     );
     let mut redacted = rpc.clone();
-    redacted["params"]["item"]["command"] = json!("printf [REDACTED_SECRET]");
+    redacted["params"]["item"]["command"] =
+        json!(command.replace("native command", "[REDACTED_SECRET]"));
     let redacted =
         codex::notification(&redacted, &conversation)?.ok_or("redacted command skipped")?;
     assert!(matches!(
-        redacted.target,
-        Target::Unknown(UnknownReason::UnsupportedShape)
+        &redacted.target,
+        Target::Command(command) if command.contains("[REDACTED_SECRET]")
     ));
-    assert!(redacted.matches(record.captured_tool.as_ref().ok_or("command metadata")?)?);
+    let observation = record.captured_tool.as_ref().ok_or("command metadata")?;
+    assert!(redacted.matches(observation)?);
+    let mut conflicting_masked = rpc.clone();
+    conflicting_masked["params"]["item"]["command"] = json!("other-cmd [REDACTED_SECRET]");
+    let conflicting_masked = codex::notification(&conflicting_masked, &conversation)?
+        .ok_or("conflicting masked command skipped")?;
+    assert!(!conflicting_masked.matches(observation)?);
+    let mut locally_masked = observation.clone();
+    locally_masked.target = Target::Command(command.replace("native command", "[redacted]"));
+    assert!(redacted.matches(&locally_masked)?);
+    locally_masked.outcome = Outcome::Failed;
+    assert!(!redacted.matches(&locally_masked)?);
     let mut failed = rpc;
     failed["params"]["item"]["exitCode"] = json!(2);
     assert!(matches!(

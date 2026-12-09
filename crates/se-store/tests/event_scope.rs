@@ -116,9 +116,9 @@ fn visible_and_unknown_ids_remain_distinct() -> Check {
     Ok(())
 }
 
-/// Protects: a retained foreign event is a scope refusal for canonical and scoped legacy IDs, before its damaged body is loaded; exact lookups never widen history.
+/// Canonical and legacy foreign IDs have the same answer as missing IDs, even if the foreign body is damaged.
 #[test]
-fn foreign_ids_refuse_before_payload_and_preserve_history_scope() -> Check {
+fn foreign_ids_match_missing_ids_and_preserve_history_scope() -> Check {
     for old in [false, true] {
         let f = Fixture::new()?;
         let (mut store, lease) = f.direct()?;
@@ -150,32 +150,47 @@ fn foreign_ids_refuse_before_payload_and_preserve_history_scope() -> Check {
         };
         let mut snapshot = store.snapshot(f.scoped(Visibility::Owner))?;
         let before = history(&mut snapshot)?;
-        let error = snapshot
-            .event(lookup.clone())
-            .err()
-            .ok_or("known foreign event became absence")?;
-        assert_eq!(error.code, StoreErrorCode::ScopeMismatch);
+        let missing = if old { legacy(serial())? } else { event()? };
+        assert_same_absence(
+            snapshot.event(lookup.clone())?,
+            snapshot.event(missing.clone())?,
+        )?;
         assert_eq!(history(&mut snapshot)?, before);
         assert!(!before.contains(&id));
         snapshot.close()?;
+        let mut registry = store.snapshot(ReadScope {
+            admission: f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
+            visibility: Visibility::Owner,
+        })?;
+        assert_same_absence(
+            registry.event(lookup.clone())?,
+            registry.event(missing.clone())?,
+        )?;
+        registry.close()?;
         store.close()?;
         drop(lease);
-        // Foreign payload damage must not replace the earlier scope refusal.
+        // A foreign payload is never loaded.
         let db = rusqlite::Connection::open(f.options.state_directory.join("state.db"))?;
         db.execute_batch("DROP TABLE aux_data")?;
         drop(db);
         let reader = present(SqliteFactory::open_reader(&f.options)?)?;
         let mut snapshot = reader.snapshot(f.scoped(Visibility::Owner))?;
-        assert_eq!(
-            snapshot
-                .event(lookup)
-                .err()
-                .ok_or("foreign damaged event became absence")?
-                .code,
-            StoreErrorCode::ScopeMismatch
-        );
+        assert_same_absence(snapshot.event(lookup)?, snapshot.event(missing)?)?;
         snapshot.close()?;
     }
+    Ok(())
+}
+
+fn assert_same_absence(
+    left: se_types::Read<StoredEvent>,
+    right: se_types::Read<StoredEvent>,
+) -> Check {
+    let (se_types::Read::Absent { checked: left }, se_types::Read::Absent { checked: right }) =
+        (left, right)
+    else {
+        return Err("foreign and missing event IDs must both be absent".into());
+    };
+    assert_eq!(left, right);
     Ok(())
 }
 
@@ -212,31 +227,52 @@ fn same_project_private_event_refuses_self_visibility() -> Check {
     Ok(())
 }
 
-/// Protects: actual retained runtime-owner facts refuse exact public event access from both project and registry snapshots; their existence is never reported as not-found.
+/// A runtime-owner fact stays private to registry internals and looks absent in project scope.
 #[test]
 fn runtime_private_ids_refuse_project_and_registry_readers() -> Check {
     let f = Fixture::new()?;
     let (host, lease) = host_fixture::host(&f)?;
     let runtime = present(host.runtime_owner()?)?;
-    for scope in [
-        f.scoped(Visibility::Owner),
-        ReadScope {
-            admission: f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
-            visibility: Visibility::Owner,
-        },
-    ] {
-        let mut snapshot = host.snapshot(scope)?;
-        assert_eq!(
-            snapshot
-                .event(runtime.event.clone())
-                .err()
-                .ok_or("runtime-private event became absence or public data")?
-                .code,
-            StoreErrorCode::ScopeMismatch
-        );
-        snapshot.close()?;
-    }
+    let mut project = host.snapshot(f.scoped(Visibility::Owner))?;
+    assert_same_absence(
+        project.event(runtime.event.clone())?,
+        project.event(event()?)?,
+    )?;
+    project.close()?;
+    let mut registry = host.snapshot(ReadScope {
+        admission: f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
+        visibility: Visibility::Owner,
+    })?;
+    assert_eq!(
+        registry
+            .event(runtime.event)
+            .err()
+            .ok_or("runtime-private event became public")?
+            .code,
+        StoreErrorCode::ScopeMismatch,
+    );
+    registry.close()?;
     drop(host);
     drop(lease);
+    Ok(())
+}
+
+#[test]
+fn agents_cannot_write_another_agents_working_state() -> Check {
+    let f = Fixture::new()?;
+    let (mut store, lease) = f.direct()?;
+    let head = store.info()?.head;
+    let mut batch = f.working("unrelated working state", Expected::Absent, "foreign-note")?;
+    let EventBody::WorkingStateSet { agent, .. } = &mut batch.events[0].body else {
+        return Err("fixture did not create a working state event".into());
+    };
+    *agent = f.b.clone();
+    let refused = store
+        .append(batch, &*lease)
+        .err()
+        .ok_or("foreign working state was written")?;
+    assert_eq!(refused.code, StoreErrorCode::ScopeMismatch);
+    assert_eq!(store.info()?.head, head);
+    store.close()?;
     Ok(())
 }

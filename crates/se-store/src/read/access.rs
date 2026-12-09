@@ -17,49 +17,20 @@ impl SqliteSnapshot {
         let key = key(&self.db, "event", id.as_str(), &s, false)?;
         let p = match self.scope.admission.scope {
             Scope::Registry => None,
-            _ => Some(connection::project_id(
+            Scope::Project(_) => Some(connection::project_id(
                 &self.db,
                 &self.scope.admission.scope,
                 false,
             )?),
         };
-        let row: Option<(i64, Option<Vec<u8>>)> = self
-            .db
+        self.db
             .query_row(
-                "SELECT seq,project_id FROM events WHERE event_id=?",
-                [key],
-                |r| {
-                    Ok((
-                        crate::sql_value::value(r, 0)?,
-                        crate::sql_value::value(r, 1)?,
-                    ))
-                },
+                "SELECT seq FROM events WHERE event_id=? AND project_id IS ?",
+                rusqlite::params![key, p],
+                |r| crate::sql_value::value(r, 0),
             )
             .optional()
-            .map_err(|error| self.read_sql(error))?;
-        match row {
-            Some((_, project)) if project != p => Err(fail(
-                StoreErrorCode::ScopeMismatch,
-                "event is outside admitted scope",
-            )),
-            Some((seq, _)) => Ok(Some(seq)),
-            None => {
-                // Legacy wire IDs use scope-specific storage keys. An alias in another
-                // scope proves exclusion only when it names a retained event.
-                let excluded = canonical(id.as_str()).is_none() && self.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM identities i JOIN events e ON e.event_id=i.storage_key WHERE i.kind='event' AND i.wire_id=?)",
-                    [id.as_str()],
-                    |r| crate::sql_value::value::<bool>(r, 0),
-                ).map_err(|error| self.read_sql(error))?;
-                if excluded {
-                    return Err(fail(
-                        StoreErrorCode::ScopeMismatch,
-                        "event is outside admitted scope",
-                    ));
-                }
-                Ok(None)
-            }
-        }
+            .map_err(|error| self.read_sql(error))
     }
 
     pub(super) fn visible(&self, e: &StoredEvent) -> StoreResult<bool> {

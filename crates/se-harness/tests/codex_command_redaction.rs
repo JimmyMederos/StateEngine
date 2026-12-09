@@ -37,6 +37,9 @@ fn rollout_command_is_redacted_and_still_matches_both_rpc_views() -> Check {
         let rpc = json!({"method":"item/completed","params":{"threadId":"secret-thread",
             "turnId":"turn","item":item(shown)}});
         let notified = codex::notification(&rpc, &conversation)?.ok_or("RPC command skipped")?;
+        if shown.contains("[REDACTED_SECRET]") {
+            assert!(matches!(&notified.target, Target::Command(text) if text == shown));
+        }
         assert!(notified.matches(observed)?, "{shown} no longer matches");
     }
     Ok(())

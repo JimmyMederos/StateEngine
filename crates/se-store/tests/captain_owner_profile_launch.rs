@@ -128,12 +128,24 @@ fn only_the_current_captain_launches_owner_authored_permanent_bypass_seats() -> 
             captain(&f, Some(&f.a), Expected::Absent),
         ],
     )?)?)??;
-    // A profile an agent saved is not the Owner's, even on an Owner seat.
-    wait(client.submit(f.batch(
+    let denied_save = f.batch(
         f.admission(Scope::Project(f.project.clone()), Actor::Agent(f.b.clone())),
         Some(request("captain-owner-launch-agent-profile")?),
         vec![bypass(&agent_saved, false)],
-    )?)?)??;
+    )?;
+    let error = wait(client.submit(denied_save)?)?
+        .err()
+        .ok_or("the agent saved a bypass profile on an Owner seat")?;
+    assert_eq!(error.code, StoreErrorCode::ScopeMismatch);
+
+    let mut history = f.batch(
+        f.owner_project(),
+        Some(request("captain-owner-launch-imported-profile")?),
+        vec![bypass(&agent_saved, false)],
+    )?;
+    history.events[0].header.door = Door::Import;
+    history.events[0].header.actor = Actor::Agent(f.b.clone());
+    wait(client.submit(history)?)??;
 
     let mut denied = Vec::new();
     for (caller, target, opt_in, what) in [

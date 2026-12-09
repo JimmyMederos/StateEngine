@@ -30,18 +30,50 @@ pub fn notification(value: &Value, conversation: &ProviderSessionId) -> Result<O
             "the bound Codex conversation",
         ));
     }
-    let mut fact = item(&params["item"], params.get("turnId"))?;
-    if let Some(fact) = &mut fact
-        && matches!(&fact.tool, ToolName::Known(name) if name == "CommandExecution")
-        && matches!(&fact.target, Target::Command(text) if text.contains("[REDACTED_SECRET]"))
-    {
-        // Codex's RPC presentation can redact native command arguments, so it
-        // cannot attest to those bytes. The pinned rollout stays authoritative;
-        // its command already passed the same credential redaction as this one.
-        fact.target = Target::Unknown(UnknownReason::UnsupportedShape);
-    }
-    Ok(fact)
+    item(&params["item"], params.get("turnId"))
 }
+/// A provider mask can cover a span the local credential filter did not
+/// recognize. Reconcile only when every visible span matches in order, so a
+/// provider-only mask never wedges acknowledgement while conflicting visible
+/// commands still refuse.
+pub(super) fn reconcile_command(expected: &mut Target, recorded: &Target) {
+    let (Target::Command(a), Target::Command(b)) = (&*expected, recorded) else {
+        return;
+    };
+    const MASK: &str = "[REDACTED_SECRET]";
+    if !a.contains(MASK) && !b.contains(MASK) {
+        return;
+    }
+    if a.replace(MASK, "[redacted]") == b.replace(MASK, "[redacted]")
+        || (a.contains(MASK) && visible_spans_match(a, b, MASK))
+        || (b.contains(MASK) && visible_spans_match(b, a, MASK))
+    {
+        *expected = recorded.clone();
+    }
+}
+
+fn visible_spans_match(masked: &str, other: &str, mask: &str) -> bool {
+    let mut parts = masked.split(mask);
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(mut rest) = other.strip_prefix(first) else {
+        return false;
+    };
+    let tail: Vec<&str> = parts.collect();
+    if let Some((last, middle)) = tail.split_last() {
+        for part in middle {
+            let Some((_, after)) = rest.split_once(part) else {
+                return false;
+            };
+            rest = after;
+        }
+        rest.ends_with(last)
+    } else {
+        rest.is_empty()
+    }
+}
+
 fn item(value: &Value, turn: Option<&Value>) -> Result<Option<Fact>> {
     let kind = value.get("type").and_then(Value::as_str);
     if !matches!(
@@ -169,4 +201,34 @@ fn changed_paths(value: &Value) -> Target {
         paths.sort_by(|a, b| a.spelling.cmp(&b.spelling));
     }
     target
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_preserves_redacted_command() -> Result<()> {
+        let conversation: ProviderSessionId = "test-thread".parse()?;
+        let command = "deploy --token [REDACTED_SECRET] --password synthetic-password";
+        let value = serde_json::json!({
+            "method": "item/completed",
+            "params": {
+                "threadId": conversation.as_str(),
+                "turnId": "turn",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "command",
+                    "command": command,
+                    "status": "completed"
+                }
+            }
+        });
+        assert!(matches!(
+            notification(&value, &conversation)?,
+            Some(Fact { target: Target::Command(text), .. })
+                if text == "deploy --token [REDACTED_SECRET] --password [redacted]"
+        ));
+        Ok(())
+    }
 }

@@ -169,11 +169,25 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
                 "mail disposition requires this verified recipient's project read scope",
             ));
         }
-        let Some(seq) = self.event_seq(&event)? else {
+        let project = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let event_key = key(&self.db, "event", event.as_str(), &scope, false)?;
+        let recipient_key = key(&self.db, "agent", recipient.as_str(), &scope, false)?;
+        let marks = if self.info.schema_version >= 3 {
+            "(EXISTS(SELECT 1 FROM mark_data WHERE event_seq=e.seq AND recipient_id=?3)
+              OR EXISTS(SELECT 1 FROM work_mark_data WHERE event_seq=e.seq AND recipient_id=?3))"
+        } else {
+            "EXISTS(SELECT 1 FROM mark_data WHERE event_seq=e.seq AND recipient_id=?3)"
+        };
+        let seq = self.db.query_row(
+            &format!("SELECT e.seq FROM events e WHERE e.event_id=?1 AND e.project_id=?2
+                      AND e.actor_id=?3 AND e.kind IN ('message.read','message.dismissed') AND {marks}"),
+            rusqlite::params![event_key, project, recipient_key],
+            |row| row.get(0),
+        ).optional().map_err(|error| self.read_sql(error))?;
+        let Some(seq) = seq else {
             return Ok(self.absent("mail disposition event ID"));
         };
-        // Decode this exact committed fact only after project exclusion. Ordinary
-        // event/history readers continue through their existing visibility checks.
         let fact = load_event(&self.db, seq, &self.info)
             .map_err(|error| context(error, &self.path, StoreIoStage::ReadSnapshot))?;
         let who = Actor::Agent(recipient);
@@ -191,8 +205,6 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
                 ));
             }
         };
-        let project = self.project_bytes()?;
-        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
         let message_key = key(&self.db, "message", message.as_str(), &scope, false)?;
         let original: Option<i64> = self
             .db
@@ -284,37 +296,38 @@ impl crate::mail::MailSnapshot for SqliteSnapshot {
                 "settled mail cursor requires the verified recipient",
             ));
         }
-        let unread = self.mail_unread(
-            recipient.clone(),
-            ReadBudget {
-                page: se_types::PageRequest {
-                    after: None,
-                    limit: std::num::NonZeroU32::MIN,
-                    max_bytes: std::num::NonZeroU32::MIN.saturating_add(262143),
-                },
-                deadline: std::time::Duration::from_secs(1),
-            },
-        )?;
-        if unread.items().is_empty() && !unread.window().complete() {
-            return Err(fail(
-                StoreErrorCode::ReadIncomplete,
-                "the oldest unresolved recipient mail could not be proved",
-            ));
-        }
-        let limit = unread
-            .items()
-            .first()
-            .map_or(i64::MAX, |message| message.sent.sequence() as i64);
         let project = self.project_bytes()?;
         let agent = self.agent_bytes(&recipient)?;
+        let incarnation = i64::try_from(self.info.incarnation).map_err(invalid)?;
+        let oldest_unread = if self.info.schema_version >= 3 {
+            "SELECT sent_seq FROM message_deliveries WHERE project_id=?1 AND recipient_id=?2 AND read_seq IS NULL AND dismissed_seq IS NULL AND superseded_by IS NULL ORDER BY sent_seq LIMIT 1"
+        } else {
+            "SELECT d.sent_seq FROM marks m JOIN messages d ON d.sent_seq=m.message_seq WHERE m.project_id=?1 AND m.recipient_id=?2 AND m.read_seq IS NULL AND m.dismissed_seq IS NULL AND d.superseded_by IS NULL ORDER BY m.message_seq LIMIT 1"
+        };
         let until = Instant::now() + std::time::Duration::from_secs(1);
         self.db
             .progress_handler(1000, Some(move || Instant::now() >= until))
             .map_err(|error| self.read_sql(error))?;
-        let row: StoreResult<Option<(i64, i64)>> = self.db.query_row(
-            "SELECT e.requested_seq,e.last_seq FROM effects e JOIN aux_data a ON a.event_seq=e.requested_seq WHERE e.project_id=? AND e.principal_id=? AND e.state='witnessed' AND json_type(a.facts,'$.intent.mail_notice')='object' AND json_extract(a.facts,'$.intent.mail_notice.through.sequence')<? ORDER BY CAST(json_extract(a.facts,'$.intent.mail_notice.through.sequence') AS INTEGER) DESC LIMIT 1",
-            rusqlite::params![project, agent, limit], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional().map_err(|error| self.read_sql(error));
+        let query = format!(
+            "SELECT e.requested_seq,e.last_seq FROM effects e
+             JOIN aux_data a ON a.event_seq=e.requested_seq
+             WHERE e.project_id=?1 AND e.principal_id=?2 AND e.state='witnessed' AND e.kind='bell'
+               AND json_extract(a.facts,'$.intent.mail_notice.through.store')=?3
+               AND json_extract(a.facts,'$.intent.mail_notice.through.incarnation')=?4
+               AND json_extract(a.facts,'$.intent.mail_notice.through.sequence')<
+                   COALESCE(({oldest_unread}),9223372036854775807)
+             ORDER BY CAST(json_extract(a.facts,'$.intent.mail_notice.through.sequence') AS INTEGER) DESC,
+                      e.requested_seq DESC LIMIT 1"
+        );
+        let row: StoreResult<Option<(i64, i64)>> = self
+            .db
+            .query_row(
+                &query,
+                rusqlite::params![project, agent, self.info.id.as_str(), incarnation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| self.read_sql(error));
         self.db
             .progress_handler(0, None::<fn() -> bool>)
             .map_err(|error| self.read_sql(error))?;

@@ -7,6 +7,12 @@ impl SqliteSnapshot {
         session: Option<SessionId>,
         budget: ReadBudget,
     ) -> StoreResult<TranscriptRecords> {
+        if budget.page.after.is_some() {
+            return Err(fail(
+                StoreErrorCode::CursorInvalid,
+                "transcript metadata returns a bounded newest window without a continuation cursor",
+            ));
+        }
         let until = query::deadline(&budget)?;
         let p = self.project_bytes()?;
         let a = self.agent_bytes(&agent)?;
@@ -48,10 +54,14 @@ impl SqliteSnapshot {
             let event = self.record(seq)?;
             bytes += query::event_size(&event)?;
             if bytes > u64::from(budget.page.max_bytes.get()) {
-                return Err(fail(
-                    StoreErrorCode::ReadBudgetTooSmall,
-                    "transcript metadata exceeds its byte bound",
-                ));
+                if events.is_empty() {
+                    return Err(query::budget_failure(
+                        &budget,
+                        bytes,
+                        "the newest transcript event exceeds the read byte budget",
+                    ));
+                }
+                break;
             }
             events.push(event);
         }

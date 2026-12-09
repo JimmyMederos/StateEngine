@@ -2,8 +2,11 @@
 //! preserved name and verified before anything is removed; it is never repaired
 //! or salvaged. A verified copy of the backup then takes its place under the
 //! target identity and a new incarnation, with a keyed recovery fact.
-use crate::{connection, error::*, identity, open::SqliteHost, *};
-use rusqlite::OptionalExtension;
+use crate::{connection, error::*, identity, open::SqliteHost, transaction::Engine, *};
+mod cutover;
+mod receipt;
+pub(crate) use receipt::receipt;
+use receipt::receipt_on;
 use se_types::EventId;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SIDECARS: [&str; 3] = ["", "-wal", "-shm"];
+const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 fn restore_failed(cause: impl Into<String>) -> Box<StoreError> {
     fail(StoreErrorCode::RecoveryIncomplete, cause)
@@ -53,6 +56,16 @@ fn copy(
     to: &Path,
     deadline: Instant,
 ) -> StoreResult<()> {
+    let staged = stage_copy(files, from, staging, deadline)?;
+    files.publish_no_replace(&staged, to)
+}
+
+fn stage_copy(
+    files: &dyn StateFiles,
+    from: std::fs::File,
+    staging: &Path,
+    deadline: Instant,
+) -> StoreResult<PathBuf> {
     let mut staged = files.create_staging(staging)?;
     let mut source = from;
     let mut buffer = vec![0u8; 65536];
@@ -66,7 +79,7 @@ fn copy(
     }
     // Publication flushes the staged data before moving its name.
     drop(staged.file);
-    files.publish_no_replace(&staged.path, to)
+    Ok(staged.path)
 }
 /// The backup copy must still match its record and open as a sound store.
 /// Returns the owners it registers.
@@ -93,7 +106,12 @@ fn verify_backup(
         Some(head) => head == &backup.through,
         None => backup.through.sequence() == 0,
     };
-    if &info.id != store || info.incarnation != incarnation || !same_head || integrity != "ok" {
+    if &info.id != store
+        || info.incarnation != incarnation
+        || info.schema_version != backup.schema_version
+        || !same_head
+        || integrity != "ok"
+    {
         return Err(restore_failed(
             "the backup generation does not open as the store it records",
         ));
@@ -138,6 +156,7 @@ pub(crate) fn owners(
 struct Preserved {
     info: Option<StoreInfo>,
     evidence: SourceEvidence,
+    originals: [Option<[u8; 32]>; SIDECARS.len()],
 }
 /// Copy the live database and its sidecars to a preserved name and verify each
 /// copy before the originals are removed. A missing live store is preserved as
@@ -146,12 +165,9 @@ fn preserve(
     files: &dyn StateFiles,
     home: &Path,
     recovery: &RecordId,
+    info: Option<StoreInfo>,
     deadline: Instant,
 ) -> StoreResult<Preserved> {
-    let live = home.join("state.db");
-    let info = connection::connect(&live, false, Duration::ZERO)
-        .and_then(|c| connection::info_at(&c, &live))
-        .ok();
     let folder = home.join("preserved");
     files.prepare_directory(&folder)?;
     let name = format!("state-{}.db", uuid::Uuid::from_bytes(*recovery.as_bytes()));
@@ -162,8 +178,8 @@ fn preserve(
         length: 0,
         sha256: None,
     };
-    let mut originals = Vec::new();
-    for sidecar in SIDECARS {
+    let mut originals = [None; SIDECARS.len()];
+    for (original, sidecar) in originals.iter_mut().zip(SIDECARS) {
         let from = home.join(format!("state.db{sidecar}"));
         let Some(file) = present(files, &from)? else {
             continue;
@@ -172,7 +188,7 @@ fn preserve(
         let to = folder.join(format!("{name}{sidecar}"));
         let file = present(files, &from)?
             .ok_or_else(|| restore_failed("the live store disappeared while being preserved"))?;
-        copy(files, file, &home.join("staging"), &to, deadline)?;
+        copy(files, file, &folder, &to, deadline)?;
         let copied =
             present(files, &to)?.ok_or_else(|| restore_failed("the preserved copy is absent"))?;
         if digest(copied, deadline)? != (bytes, hash) {
@@ -193,18 +209,18 @@ fn preserve(
                 sha256: Some(hash),
             };
         }
-        originals.push((from, hash));
+        *original = Some(hash);
     }
-    // Every copy is verified before any original is removed.
-    for (from, hash) in originals {
-        files.remove_owned(&from, hash)?;
-    }
-    Ok(Preserved { info, evidence })
+    Ok(Preserved {
+        info,
+        evidence,
+        originals,
+    })
 }
+
 /// Bind the restored copy to its target identity and a new incarnation, so no
 /// writer of the replaced store can append to it.
-fn rebind(path: &Path, target: &StoreId, incarnation: u64) -> StoreResult<()> {
-    let c = connection::connect(path, true, Duration::from_secs(5))?;
+fn rebind(c: &rusqlite::Connection, target: &StoreId, incarnation: u64) -> StoreResult<()> {
     let bytes = crate::identity::canonical(target.as_str())
         .ok_or_else(|| invalid("canonical target store ID required"))?;
     let changed = c
@@ -216,8 +232,6 @@ fn rebind(path: &Path, target: &StoreId, incarnation: u64) -> StoreResult<()> {
     if changed != 1 {
         return Err(restore_failed("the restored copy has no store header"));
     }
-    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
-        .map_err(sql)?;
     Ok(())
 }
 /// The facts one restore records, in its receipt and in its recovery event.
@@ -271,7 +285,12 @@ pub(crate) fn restore(
     admission: &Admission,
     lease: &dyn RuntimeLease,
 ) -> StoreResult<RestoreOutcome<SqliteHost>> {
-    if lease.identity()?.mode != LeaseMode::Host || !matches!(admission.actor, Actor::Human(_)) {
+    let identity = lease.identity()?;
+    connection::validate_lease_state(&target, StoreState::Ready, &identity, LeaseMode::Host)?;
+    if admission.session.is_some()
+        || admission.scope != Scope::Registry
+        || !matches!(admission.actor, Actor::Human(_))
+    {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
             "restore needs the owner under the exclusive runtime lease",
@@ -279,7 +298,29 @@ pub(crate) fn restore(
     }
     let deadline = Instant::now() + options.busy_timeout.max(Duration::from_secs(300));
     let (files, home) = (lease.files(), &options.state_directory);
-    files.prepare_directory(&home.join("staging"))?;
+    if let Some(receipt) = cutover::resume(
+        options, files, &backup, &target, request, admission, deadline,
+    )? {
+        return Ok(RestoreOutcome {
+            receipt,
+            host: open_host(options, lease)?,
+        });
+    }
+    let mut reader = SqliteReader::with_slots(options, Default::default())?;
+    let (live, prior) = read_live(files, &mut reader, request, admission)?;
+    if let Some(receipt) = prior {
+        require_target(&receipt, &backup, &target)?;
+        return Ok(RestoreOutcome {
+            receipt,
+            host: open_host(options, lease)?,
+        });
+    }
+    if live.as_ref().is_some_and(|info| info.id != target) {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "live store identity differs from the held restore target",
+        ));
+    }
     let owners = verify_backup(files, &backup, deadline)?;
     if !matches!(&admission.actor, Actor::Human(owner) if owners.contains(owner)) {
         return Err(fail(
@@ -293,31 +334,10 @@ pub(crate) fn restore(
         u64::try_from(connection::now()? / 1000).map_err(invalid)?,
         random,
     )?;
-    let preserved = preserve(files, home, &id, deadline)?;
-    let restored: PathBuf = home.join("state.db");
-    let copy_source = present(files, &backup.path)?
-        .ok_or_else(|| restore_failed("the backup generation is absent"))?;
-    copy(
-        files,
-        copy_source,
-        &home.join("staging"),
-        &restored,
-        deadline,
-    )?;
-    let (_, backup_incarnation, _) = backup.through.storage_parts();
-    // An unreadable source cannot say its incarnation. The current time in
-    // seconds then stands in: it exceeds any incarnation an earlier restore
-    // assigned, so a second restore from the same backup never reuses one.
-    let source_incarnation = match &preserved.info {
-        Some(info) => info.incarnation,
-        None => u64::try_from(connection::now()? / 1_000_000).map_err(invalid)?,
-    };
-    let target_incarnation = backup_incarnation.max(source_incarnation) + 1;
-    rebind(&restored, &target, target_incarnation)?;
-    let mut host = match SqliteFactory::open_host(options, lease)? {
-        se_types::Read::Present { value } => value,
-        _ => return Err(restore_failed("the restored store did not open")),
-    };
+    let readable = live.is_some();
+    let preserved = preserve(files, home, &id, live, deadline)?;
+    let candidate = copy_backup(files, home, &backup, deadline)?;
+    let target_incarnation = next_incarnation(&backup, preserved.info.as_ref())?;
     let restored_through = StorePosition::new_internal(
         target.clone(),
         target_incarnation,
@@ -327,6 +347,7 @@ pub(crate) fn restore(
         after: restored_through.clone(),
         prior_head: preserved.info.as_ref().and_then(|i| i.head.clone()),
     };
+    let originals = preserved.originals;
     let recovery = Recovery {
         id,
         random,
@@ -337,12 +358,245 @@ pub(crate) fn restore(
         restored_through,
         loss,
     };
-    let receipt = record(&mut host, recovery, request, admission)?;
-    Ok(RestoreOutcome { receipt, host })
+    let receipt = prepare_recovery(
+        &candidate,
+        options.busy_timeout,
+        identity,
+        recovery,
+        request,
+        admission,
+    )?;
+    if readable {
+        install_in_sqlite(files, &candidate, &reader, deadline)?;
+    } else {
+        cutover::install(files, home, &candidate, id, originals, &receipt, deadline)?;
+    }
+    Ok(RestoreOutcome {
+        receipt,
+        host: open_host(options, lease)?,
+    })
+}
+
+fn require_target(
+    receipt: &RestoreReceipt,
+    backup: &BackupGeneration,
+    target: &StoreId,
+) -> StoreResult<()> {
+    if receipt.backup != backup.id || &receipt.target != target {
+        return Err(fail(
+            StoreErrorCode::IdempotencyKeyReused,
+            "the key already identifies a different backup or target; use a new key",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_backup(
+    files: &dyn StateFiles,
+    home: &Path,
+    backup: &BackupGeneration,
+    deadline: Instant,
+) -> StoreResult<PathBuf> {
+    // Keep any interrupted candidate under the same custody inventory as
+    // preserved copies. A forget can then account for its residual data.
+    let copy_source = present(files, &backup.path)?
+        .ok_or_else(|| restore_failed("the backup generation is absent"))?;
+    let candidate = stage_copy(files, copy_source, &home.join("preserved"), deadline)?;
+    let staged_bytes = present(files, &candidate)?
+        .ok_or_else(|| restore_failed("the prepared restore is absent"))?;
+    if digest(staged_bytes, deadline)? != (backup.bytes, backup.sha256) {
+        return Err(restore_failed(
+            "the staged backup differs from its recorded digest",
+        ));
+    }
+    Ok(candidate)
+}
+
+fn next_incarnation(backup: &BackupGeneration, live: Option<&StoreInfo>) -> StoreResult<u64> {
+    let (_, backup_incarnation, _) = backup.through.storage_parts();
+    // A damaged source cannot disclose its incarnation. A time-based floor
+    // keeps it above historical store counters when no readable header remains.
+    let source_incarnation = match live {
+        Some(info) => info.incarnation,
+        None => u64::try_from(connection::now()?).map_err(invalid)?,
+    };
+    backup_incarnation
+        .max(source_incarnation)
+        .checked_add(1)
+        .ok_or_else(|| restore_failed("store incarnation is exhausted"))
+}
+
+fn read_live(
+    files: &dyn StateFiles,
+    reader: &mut SqliteReader,
+    request: &RequestIdentity,
+    admission: &Admission,
+) -> StoreResult<(Option<StoreInfo>, Option<RestoreReceipt>)> {
+    let bytes = match files.inspect_metadata(&reader.path)? {
+        se_types::Read::Present { value } => value.len(),
+        se_types::Read::Absent { .. } => return Ok((None, None)),
+        se_types::Read::Unreadable { reason, .. } => return Err(restore_failed(reason)),
+        se_types::Read::Unknown { what } => return Err(restore_failed(what)),
+    };
+    if bytes < 100 {
+        return Ok((None, None));
+    }
+    reader.bind_identity()?;
+    let Some((c, info)) = live_snapshot(reader)? else {
+        return Ok((None, None));
+    };
+    // Once the header and registry are readable, a bad operation or receipt
+    // refuses restore; corrupt registry schema/rows still count as damaged.
+    let receipt = match receipt_on(&c, &info, request, admission) {
+        Ok(receipt) => receipt,
+        Err(error) if damaged_header(&error) => return Ok((None, None)),
+        Err(error) => return Err(error),
+    };
+    Ok((Some(info), receipt))
+}
+
+impl SqliteReader {
+    /// Restore's preflight distinguishes a damaged registry from a later
+    /// receipt lookup failure so the CLI keeps its live session checks.
+    #[doc(hidden)]
+    pub fn restore_source_info(&self) -> StoreResult<Option<StoreInfo>> {
+        Ok(live_snapshot(self)?.map(|(_, info)| info))
+    }
+}
+
+fn live_snapshot(reader: &SqliteReader) -> StoreResult<Option<(rusqlite::Connection, StoreInfo)>> {
+    match (|| -> StoreResult<_> {
+        let c = reader.connect()?;
+        connection::begin_snapshot(&c, &reader.path)?;
+        let info = connection::info_at(&c, &reader.path)?;
+        let registry: bool = c
+            .query_row(
+                "SELECT count(*)=4 FROM sqlite_schema WHERE type='table'
+             AND name IN ('owners','identities','operations','operation_events')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
+        Ok(registry.then_some((c, info)))
+    })() {
+        Err(error) if damaged_header(&error) => Ok(None),
+        result => result,
+    }
+}
+
+fn damaged_header(error: &StoreError) -> bool {
+    matches!(
+        error.code,
+        StoreErrorCode::ApplicationMismatch
+            | StoreErrorCode::TooNew
+            | StoreErrorCode::VersionUnsupported
+            | StoreErrorCode::EventInvalid
+            | StoreErrorCode::Corrupt
+    ) || (error.code == StoreErrorCode::Unreadable
+        && matches!(
+            error.detail,
+            StoreDetail::Io {
+                stage: StoreIoStage::HeaderReadback,
+                sqlite_extended_code: None | Some(1),
+                ..
+            } | StoreDetail::Sqlite {
+                extended_code: 1,
+                ..
+            }
+        ))
+}
+
+/// Finish rebind and record privately. Only the complete, checkpointed database
+/// can be published as the live store.
+fn prepare_recovery(
+    candidate: &Path,
+    timeout: Duration,
+    identity: LeaseIdentity,
+    recovery: Recovery,
+    request: &RequestIdentity,
+    admission: &Admission,
+) -> StoreResult<RestoreReceipt> {
+    let db = connection::connect(candidate, true, timeout)?;
+    crate::erasure::permit::install(&db)?;
+    crate::migration::upgrade_verified_copy(&db)?;
+    rebind(&db, &recovery.target, recovery.target_incarnation)?;
+    let mut engine = Engine::new(db, candidate.to_owned(), timeout, identity);
+    if receipt_on(
+        &engine.db,
+        &connection::info(&engine.db)?,
+        request,
+        admission,
+    )?
+    .is_some()
+    {
+        return Err(fail(
+            StoreErrorCode::IdempotencyKeyReused,
+            "the backup already recorded this restore key; use a new key",
+        ));
+    }
+    let receipt = record(&mut engine, recovery, request, admission)?;
+    let mode: String = engine
+        .db
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(sql)?;
+    if mode != "delete" {
+        return Err(restore_failed(
+            "the staged recovery receipt could not be checkpointed; retry the same request",
+        ));
+    }
+    engine.db.close().map_err(|(_, error)| sql(error))?;
+    Ok(receipt)
+}
+
+fn open_host(options: &StoreOptions, lease: &dyn RuntimeLease) -> StoreResult<SqliteHost> {
+    match SqliteFactory::open_host(options, lease)? {
+        se_types::Read::Present { value } => Ok(value),
+        se_types::Read::Absent { checked } => Err(restore_failed(checked)),
+        se_types::Read::Unreadable { reason, .. } => Err(restore_failed(reason)),
+        se_types::Read::Unknown { what } => Err(restore_failed(what)),
+    }
+}
+
+/// Replace a readable database in a SQLite transaction so its current WAL and
+/// main file remain a consistent pair through crashes and failed writes.
+fn install_in_sqlite(
+    files: &dyn StateFiles,
+    candidate: &Path,
+    reader: &SqliteReader,
+    deadline: Instant,
+) -> StoreResult<()> {
+    let file = present(files, candidate)?
+        .ok_or_else(|| restore_failed("the completed restore candidate is absent"))?;
+    let hash = digest(file, deadline)?.1;
+    replace_sqlite(candidate, reader, deadline)?;
+    files.remove_owned(candidate, hash)
+}
+
+fn replace_sqlite(candidate: &Path, reader: &SqliteReader, deadline: Instant) -> StoreResult<()> {
+    use rusqlite::backup::{Backup, StepResult};
+    let source = connection::connect(candidate, false, reader.timeout)?;
+    let (mut destination, _) = SqliteFactory::open_verified_writer(reader, reader.timeout)?;
+    destination
+        .execute_batch("PRAGMA synchronous=FULL")
+        .map_err(sql)?;
+    let backup = Backup::new(&source, &mut destination).map_err(sql)?;
+    loop {
+        check(deadline)?;
+        match backup.step(64).map_err(sql)? {
+            StepResult::Done => return Ok(()),
+            StepResult::More => std::thread::yield_now(),
+            StepResult::Busy | StepResult::Locked => {
+                return Err(restore_failed(
+                    "the live database is busy; retry the same restore request",
+                ));
+            }
+            _ => return Err(restore_failed("unknown SQLite restore step result")),
+        }
+    }
 }
 /// Commit the keyed recovery fact that carries the receipt verbatim.
 fn record(
-    host: &mut SqliteHost,
+    engine: &mut Engine,
     recovery: Recovery,
     request: &RequestIdentity,
     admission: &Admission,
@@ -354,13 +608,13 @@ fn record(
         recovery.random,
     )
     .map_err(invalid)?;
-    let info = connection::info(&host.engine.db)?;
+    let info = connection::info(&engine.db)?;
     let batch = AtomicBatch {
         expected_incarnation: info.incarnation,
         admission: Admission {
             scope: Scope::Registry,
             session: None,
-            generation: host.engine.identity.generation,
+            generation: engine.identity.generation,
             ..admission.clone()
         },
         request: Some(request.clone()),
@@ -395,7 +649,7 @@ fn record(
         import_checkpoint: None,
         delegated: None,
     };
-    let (mut results, _) = host.engine.group(vec![(batch, None)], true)?;
+    let (mut results, _) = engine.group(vec![(batch, None)], true)?;
     let committed = results
         .pop()
         .ok_or_else(|| invalid("recovery commit returned no receipt"))??;
@@ -411,105 +665,5 @@ fn record(
         restored_through: recovery.restored_through,
         loss: recovery.loss,
         writer: committed.writer,
-    })
-}
-/// The receipt a key already published, verbatim; absent before any restore.
-pub(crate) fn receipt(
-    options: &StoreOptions,
-    request: &RequestIdentity,
-    admission: &Admission,
-) -> StoreResult<se_types::Read<RestoreReceipt>> {
-    let path = options.state_directory.join("state.db");
-    let c = connection::connect(&path, false, options.busy_timeout)?;
-    let info = connection::info_at(&c, &path)?;
-    let actor = crate::identity::key(
-        &c,
-        admission.actor.kind(),
-        admission.actor.wire(),
-        &[0],
-        false,
-    )?;
-    let scope = crate::identity::scope_key(&c, &Scope::Registry, false)?;
-    let found: Option<(i64, Option<Vec<u8>>, u16, bool)> = c
-        .query_row(
-            "SELECT e.seq,o.fingerprint,o.fingerprint_codec,o.erased FROM operations o JOIN events e ON e.operation_id=o.operation_id WHERE o.scope_key=? AND o.actor_id=? AND o.request_key=? AND e.kind='recovery.recorded'",
-            crate::sql_value::sql_params![scope, actor, request.key.as_str()],
-            |r| {
-                Ok((
-                    crate::sql_value::value(r, 0)?,
-                    crate::sql_value::value(r, 1)?,
-                    crate::sql_value::value(r, 2)?,
-                    crate::sql_value::value(r, 3)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(sql)?;
-    let Some((seq, fingerprint, codec, erased)) = found else {
-        return Ok(se_types::Read::Absent {
-            checked: format!(
-                "no restore was published for this request key in {}",
-                path.display()
-            ),
-        });
-    };
-    let event = crate::read::load_event(&c, seq, &info)?;
-    // A replay answers only the intent that key recorded, as every keyed write does.
-    if erased {
-        return Err(fail(
-            StoreErrorCode::ContentErased,
-            "this restore request key's recorded intent was erased; use a new key",
-        ));
-    }
-    let expected = crate::transaction::idempotency::fingerprint(
-        &scope,
-        &actor,
-        admission.actor.kind(),
-        &request.intent,
-    )?;
-    if codec != request.intent.codec_version || fingerprint.as_deref() != Some(&expected) {
-        let mut error = fail(
-            StoreErrorCode::IdempotencyKeyReused,
-            "this restore request key already recorded a different intent; use a new key",
-        );
-        error.detail = StoreDetail::Request {
-            scope: Scope::Registry,
-            actor: admission.actor.clone(),
-            key: request.key.clone(),
-            original_event: Some(event.header.event),
-        };
-        return Err(error);
-    }
-    let EventBody::RecoveryRecorded {
-        request_key,
-        source,
-        source_incarnation,
-        target,
-        target_incarnation,
-        backup,
-        restored_through,
-        loss,
-        receipt: StoredText::Present(text),
-        ..
-    } = event.body
-    else {
-        return Err(restore_failed(
-            "the published recovery fact has no complete receipt",
-        ));
-    };
-    Ok(se_types::Read::Present {
-        value: RestoreReceipt {
-            original_receipt: text,
-            request_key,
-            event: event.header.event,
-            backup,
-            source,
-            source_incarnation,
-            target,
-            target_incarnation,
-            restored_through,
-            loss,
-            writer: event.writer,
-        },
     })
 }

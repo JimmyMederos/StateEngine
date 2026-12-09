@@ -177,8 +177,7 @@ pub struct CursorAck {
 }
 /// A control target's principal, profile, live (prepared/active) sessions and
 /// unreleased processes, oldest first. A prepared session counts until it is
-/// revoked, so launch failure must revoke its preparation; more than the
-/// bound refuses ReadIncomplete instead of omitting one.
+/// revoked, so launch failure must revoke its preparation.
 /// Never continuity, mail or turns.
 #[derive(Clone)]
 pub struct ControlTarget {
