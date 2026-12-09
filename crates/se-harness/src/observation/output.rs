@@ -60,7 +60,7 @@ pub fn observe(
                 *page = enrich_page(page, &mut observations)?;
             }
             se_core::ops::status::pending_mail(&mut value.value);
-            se_harness::harness::claude::bell::pending_status(home, &mut value.value);
+            crate::harness::claude::bell::pending_status(home, &mut value.value);
             value.value.pending.extend(pending);
         }
         AnyOutput::AgentList(value) => {

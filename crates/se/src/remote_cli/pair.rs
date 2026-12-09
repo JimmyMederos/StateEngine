@@ -1,5 +1,5 @@
 //! Native image staging has its own clock between two short Owner admissions.
-use crate::{Input, OwnerCommands};
+use super::{Input, OwnerCommands};
 use se_host::{
     client::lease::{CALL_TIMEOUT, Deadline},
     remote::{OwnerInput, ssh::ImageProgress},

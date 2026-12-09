@@ -74,11 +74,14 @@ fn installed_root(package: &NodePackage, executable: &Path) -> Result<PathBuf> {
         .unwrap_or(executable)
         .parent()
         .ok_or_else(|| unreadable("the installed command has no directory"))?;
-    let searched = se_provider_image::package_roots::global_package_roots(directory, &package.name)
-        .map_err(unreadable)?;
+    let searched =
+        se_harness::provider_image::package_roots::global_package_roots(directory, &package.name)
+            .map_err(unreadable)?;
     let mut holding = Vec::new();
     for root in &searched {
-        if se_provider_image::package_roots::holds_package_manifest(root).map_err(unreadable)? {
+        if se_harness::provider_image::package_roots::holds_package_manifest(root)
+            .map_err(unreadable)?
+        {
             let canonical = se_proc::canonicalize_path(root).map_err(unreadable)?;
             if !holding.contains(&canonical) {
                 holding.push(canonical);

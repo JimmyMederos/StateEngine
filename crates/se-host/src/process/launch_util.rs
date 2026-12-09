@@ -3,7 +3,7 @@ use crate::client::lease::Deadline;
 use se_core::ops::agent_launch::LaunchPlan;
 use se_types::{Result, Secret};
 
-pub(super) use se_provider_image::ProviderExecutable;
+pub(super) use se_harness::provider_image::ProviderExecutable;
 pub(super) fn resolve_provider_launch(
     configuration: &se_config::config_policy::ConfigFile,
     provider: se_types::Provider,
@@ -19,7 +19,7 @@ pub(super) fn resolve_provider_launch(
         provider,
         selected_file,
         harness,
-        |path| se_provider_image::package_launch(path, provider),
+        |path| se_harness::provider_image::package_launch(path, provider),
     )
 }
 
@@ -245,7 +245,7 @@ pub(super) fn route_temporary_files(
 #[cfg(unix)]
 pub(super) fn resolve_command(command: &str) -> Result<PathBuf> {
     let found = find_command(command, |path| {
-        se_provider_image::native_executable(path, None)
+        se_harness::provider_image::native_executable(path, None)
     })?
     .ok_or_else(|| {
         se_core::scope::unreadable(
@@ -263,7 +263,7 @@ pub(super) fn resolve_provider_command(
     harness: Option<&str>,
 ) -> Result<PathBuf> {
     provider_command_with(command, provider, configuration_file, harness, |path| {
-        se_provider_image::native_executable(path, Some(provider))
+        se_harness::provider_image::native_executable(path, Some(provider))
     })
 }
 

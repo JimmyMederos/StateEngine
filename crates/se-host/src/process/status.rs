@@ -23,8 +23,11 @@ impl LaunchCoordinator {
             .store
             .read(admission, deadline, move |cx| {
                 let output = crate::runtime::status::prepare(input, &home, cx)?;
-                let plans =
-                    se_agent_observation::output::prepare(&cx.admission.scope, &output, cx.read)?;
+                let plans = se_harness::observation::output::prepare(
+                    &cx.admission.scope,
+                    &output,
+                    cx.read,
+                )?;
                 Ok((output, plans))
             })
             .await?;
@@ -35,7 +38,7 @@ impl LaunchCoordinator {
             .pool
             .run(BlockingClass::Foreground, deadline, move || {
                 bound.remaining()?;
-                se_agent_observation::output::observe(
+                se_harness::observation::output::observe(
                     &mut output,
                     plans,
                     bound.at(),

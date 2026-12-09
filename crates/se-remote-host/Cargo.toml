@@ -7,12 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-se-agent-observation = { path = "../se-agent-observation" }
 se-core = { path = "../se-core" }
-se-harness = { path = "../se-harness", default-features = false, features = ["remote"] }
+se-harness = { path = "../se-harness", default-features = false, features = ["listener", "remote"] }
 se-proc = { path = "../se-proc" }
-se-remote = { path = "../se-remote", features = ["remote"] }
-se-ssh-transport = { path = "../se-ssh-transport" }
+se-remote = { path = "../se-remote", features = ["listener", "remote"] }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }
 base64 = "0.23.1"

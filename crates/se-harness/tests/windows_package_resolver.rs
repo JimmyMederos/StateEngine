@@ -2,10 +2,10 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "../../test-support/directory.rs"]
 mod directory;
-#[path = "../src/windows_executable.rs"]
+#[path = "../src/provider_image/windows_executable.rs"]
 mod windows_executable;
 
-use se_provider_image::package_roots;
+use se_harness::provider_image::package_roots;
 use se_types::Provider;
 use std::{fs, io, path::Path};
 

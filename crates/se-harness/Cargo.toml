@@ -24,8 +24,7 @@ listener = [
     "dep:http-body-util",
     "dep:se-remote",
     "se-remote/listener",
-    "dep:se-grapt-image",
-    "dep:se-tool-capture",
+    "dep:shlex",
 ]
 grapt = ["listener", "dep:secode-stateengine-api"]
 remote = []
@@ -40,11 +39,10 @@ se-remote = { path = "../se-remote", optional = true }
 se-repository = { path = "../se-repository" }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }
-se-tool-capture = { path = "../se-tool-capture", optional = true }
-se-grapt-image = { path = "../se-grapt-image", optional = true }
 secode-stateengine-api = { version = "=2.0.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
+shlex = { version = "2.0.1", optional = true }
 toml = "0.9.11"
 toml_edit = { version = "0.25.13", features = ["serde"] }
 hmac = "0.12.1"

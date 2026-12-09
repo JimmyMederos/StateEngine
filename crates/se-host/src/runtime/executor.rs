@@ -204,7 +204,7 @@ async fn finish_complete(
             .blocking
             .run(BlockingClass::Foreground, &deadline, move || {
                 observe_deadline.remaining()?;
-                se_agent_observation::output::observe(
+                se_harness::observation::output::observe(
                     &mut output,
                     observations,
                     observe_deadline.at(),
@@ -487,7 +487,7 @@ pub(super) fn plan(
     let result = result.and_then(|step| {
         let observations = match &step {
             OpStep::Complete(output) => {
-                se_agent_observation::output::prepare(&admission.scope, output, &mut read)?
+                se_harness::observation::output::prepare(&admission.scope, output, &mut read)?
             }
             _ => Vec::new(),
         };

@@ -32,11 +32,11 @@ pub mod remote;
 #[cfg(test)]
 #[path = "../../test-support/directory.rs"]
 mod test_directory;
+pub(crate) use se_harness::harness;
 #[cfg(feature = "runtime")]
-pub use se_agent_observation::{
+pub use se_harness::{
     AgentObservation, AgentObservationPlan, observe_agent, prepare_agent_observation,
 };
-pub(crate) use se_harness::harness;
 pub mod harness_setup;
 mod owner_inventory;
 pub use owner_inventory::{

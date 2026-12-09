@@ -144,7 +144,7 @@ pub fn hooks(executable: &Path, home: &Path, atlas: bool) -> Result<Vec<(String,
 /// checks.
 #[cfg(target_os = "linux")]
 pub fn native_executable(command: &Path) -> Result<std::path::PathBuf> {
-    match se_provider_image::native_executable(command, Some(se_types::Provider::Codex))
+    match se_harness::provider_image::native_executable(command, Some(se_types::Provider::Codex))
         .map_err(io)?
     {
         Some(executable) => Ok(executable),

@@ -1,5 +1,5 @@
 //! Native execution and common CLI presentation remain owned by the caller.
-use crate::Input;
+use super::Input;
 use clap::Command;
 use se_core::ops::AnyOutput;
 use se_host::client::lease::Deadline;

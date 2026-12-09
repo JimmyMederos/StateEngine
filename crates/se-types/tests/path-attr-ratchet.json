@@ -76,9 +76,6 @@
   "crates/se-remote/src/client/watch.rs": [
    "../../tests/support/watch_drain_consumer_review.rs"
   ],
-  "crates/se-grapt-image/src/lib.rs": [
-   "../../test-support/directory.rs"
-  ],
   "crates/se-source-watch/src/source_root/mod.rs": [
    "../source_watch/macos.rs",
    "../source_watch/windows.rs"

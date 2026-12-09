@@ -94,7 +94,7 @@ pub(crate) fn resolve_package(
     let Some(prefix) = path.parent() else {
         return Ok(None);
     };
-    let Some(package) = crate::package_roots::unique_installed_root(prefix, package_name)? else {
+    let Some(package) = super::package_roots::unique_installed_root(prefix, package_name)? else {
         return Ok(None);
     };
     let manifest = package.join("package.json");

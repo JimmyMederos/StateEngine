@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 default = []
 rebind-fixture = []
-remote = ["se-host/remote", "se-remote-cli/remote"]
+remote = ["se-host/remote"]
 import = ["se-host/import", "se-core/import", "se-cli-spec/import", "se-render/import"]
 grapt = ["se-cli-spec/grapt", "se-core/grapt", "se-host/grapt"]
 # Legacy feature name kept for callers that still pass `--features secode`.
@@ -17,7 +17,6 @@ secode = ["grapt"]
 
 [dependencies]
 se-config = { path = "../se-config" }
-se-remote-cli = { path = "../se-remote-cli" }
 se-host = { path = "../se-host", default-features = false, features = ["runtime", "listener"] }
 se-store = { path = "../se-store" }
 se-core = { path = "../se-core" }

@@ -296,9 +296,9 @@ fn observe(
     let mut session = session_view(&facts.session, &facts.target.agent)?;
     let recorded_exit = match &facts.process {
         Read::Present { value } => {
-            se_agent_observation::RecordedExit::from_event(&value.current.body)
+            se_harness::observation::RecordedExit::from_event(&value.current.body)
         }
-        _ => se_agent_observation::RecordedExit::Other,
+        _ => se_harness::observation::RecordedExit::Other,
     };
     let process = process_state(
         facts.process,
@@ -359,7 +359,7 @@ fn observe(
         Read::Present { value } => Some(value),
         _ => None,
     };
-    let plan = se_agent_observation::AgentObservationPlan::remote(
+    let plan = se_harness::observation::AgentObservationPlan::remote(
         facts.target.project.clone(),
         row.clone(),
         process,
@@ -371,7 +371,7 @@ fn observe(
     } else {
         plan
     };
-    se_agent_observation::observe_agent(plan, deadline)?.apply(&mut row)?;
+    se_harness::observation::observe_agent(plan, deadline)?.apply(&mut row)?;
     let status = status_of(recovering, &row, lifecycle);
     Ok(RemoteAgentView {
         target: facts.target,

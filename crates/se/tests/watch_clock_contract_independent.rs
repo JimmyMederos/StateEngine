@@ -1,6 +1,7 @@
 //! Terminal timing remains explicitly unqualified when clocks cannot bound drift.
 use se_core::ops::RemoteWatchOutput;
-use se_remote_cli::client::measure;
+#[path = "../src/remote_cli/client/measure.rs"]
+mod measure;
 use serde_json::{Value, json};
 use std::{error::Error, time::Instant};
 type Check<T = ()> = Result<T, Box<dyn Error>>;

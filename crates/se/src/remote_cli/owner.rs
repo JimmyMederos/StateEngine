@@ -1,5 +1,5 @@
 //! Native human controls use a separate IPC branch, never a core/MCP data verb.
-use crate::{OwnerCommands, Presentation, grammar, init, pair, permissions, progress};
+use super::{OwnerCommands, Presentation, grammar, init, pair, permissions, progress};
 use clap::ArgMatches;
 use se_core::ops::{AnyOp, AnyOutput, HelpOutput, Validate};
 use se_host::remote::OwnerInput;

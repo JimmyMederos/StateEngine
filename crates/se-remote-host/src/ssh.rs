@@ -2,8 +2,8 @@
 //! Dropping a forward closes only SSH; it never stops a remote host or agent.
 use super::RemoteReady;
 use super::channel::unavailable;
+use crate::ssh_transport::Diagnostics;
 use se_harness::child_io::Child;
-use se_ssh_transport::Diagnostics;
 mod authorization;
 mod bootstrap;
 pub(super) mod command;
@@ -59,9 +59,9 @@ impl Forward {
         // Forwarding refusals are functional input, so ambient quiet logging
         // must not suppress the diagnostic read by this owned process.
         let mut child = se_harness::child_io::spawn(
-            se_ssh_transport::client("ssh")
+            crate::ssh_transport::client("ssh")
                 .args(["-N", "-T", "-o", "LogLevel=INFO"])
-                .args(se_ssh_transport::TRUSTED_HOST_OPTIONS)
+                .args(crate::ssh_transport::TRUSTED_HOST_OPTIONS)
                 .args([
                     "-o",
                     "ExitOnForwardFailure=yes",

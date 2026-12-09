@@ -1,4 +1,4 @@
-//! Thin adapter bridging `se`'s presentation and dispatch to `se_remote_cli::client`.
+//! Thin adapter bridging `se`'s presentation and dispatch to `crate::remote_cli::client`.
 use crate::bootstrap::Bootstrap;
 use se_core::ops::{AnyOp, AnyOutput};
 use se_types::{ErrorEnvelope, RenderCx, Result, SeError};
@@ -6,7 +6,7 @@ use std::io::{self, Write};
 
 struct Host;
 
-impl se_remote_cli::client::ClientPresentation for Host {
+impl crate::remote_cli::client::ClientPresentation for Host {
     fn escape_far_text(&self, envelope: ErrorEnvelope) -> ErrorEnvelope {
         crate::render::error::escape_far_text(envelope)
     }
@@ -88,7 +88,7 @@ fn pending_native(
     json: bool,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    se_remote_cli::client::pending_native(cx.project.as_deref(), input, json, out)
+    crate::remote_cli::client::pending_native(cx.project.as_deref(), input, json, out)
 }
 
 pub(crate) fn parse_refusal(
@@ -97,7 +97,7 @@ pub(crate) fn parse_refusal(
     key: Option<&se_types::IdempotencyKey>,
     stderr: &mut impl Write,
 ) -> io::Result<u8> {
-    se_remote_cli::client::parse_refusal(&Host, error, json, key, stderr)
+    crate::remote_cli::client::parse_refusal(&Host, error, json, key, stderr)
 }
 
 pub(crate) fn refusal(
@@ -106,7 +106,7 @@ pub(crate) fn refusal(
     json: bool,
     stderr: &mut impl Write,
 ) -> io::Result<u8> {
-    se_remote_cli::client::refusal(&Host, error, operation, json, stderr)
+    crate::remote_cli::client::refusal(&Host, error, operation, json, stderr)
 }
 
 type Dispatch<'a> =
@@ -124,5 +124,5 @@ pub(crate) fn run(
     let mut call = |op: AnyOp, diagnostic: &mut dyn FnMut(&str) -> io::Result<()>| {
         dispatch(cx, op, diagnostic)
     };
-    se_remote_cli::client::run(&Host, operation, json, quiet, stdout, stderr, &mut call)
+    crate::remote_cli::client::run(&Host, operation, json, quiet, stdout, stderr, &mut call)
 }

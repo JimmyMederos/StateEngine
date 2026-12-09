@@ -176,10 +176,10 @@ pub(super) async fn run(
         .map_err(|error| error.with_far_origin().into())
 }
 fn command(config: &super::ForwardConfig) -> tokio::process::Command {
-    let mut command = se_ssh_transport::client("ssh");
+    let mut command = crate::ssh_transport::client("ssh");
     command
         .arg("-T")
-        .args(se_ssh_transport::TRUSTED_HOST_OPTIONS)
+        .args(crate::ssh_transport::TRUSTED_HOST_OPTIONS)
         .arg(&config.destination)
         .arg(&config.command);
     command

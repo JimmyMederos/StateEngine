@@ -1567,7 +1567,6 @@ dependencies = [
  "se-local-socket",
  "se-mcp",
  "se-proc",
- "se-remote-cli",
  "se-render",
  "se-repository",
  "se-store",
@@ -1591,7 +1590,6 @@ dependencies = [
  "se-harness",
  "se-mcp",
  "se-proc",
- "se-provider-image",
  "se-repository",
  "se-store",
  "se-types",
@@ -1602,20 +1600,6 @@ dependencies = [
  "tokio",
  "toml_edit",
  "uuid",
-]
-
-[[package]]
-name = "se-agent-observation"
-version = "0.1.4"
-dependencies = [
- "se-config",
- "se-core",
- "se-harness",
- "se-proc",
- "se-store",
- "se-types",
- "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -1705,17 +1689,6 @@ name = "se-fsevents"
 version = "0.1.4"
 
 [[package]]
-name = "se-grapt-image"
-version = "0.1.4"
-dependencies = [
- "se-core",
- "se-proc",
- "se-types",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "se-grapt-service"
 version = "0.1.4"
 dependencies = [
@@ -1747,19 +1720,18 @@ dependencies = [
  "reqwest",
  "se-config",
  "se-core",
- "se-grapt-image",
  "se-local-socket",
  "se-mcp",
  "se-proc",
  "se-remote",
  "se-repository",
  "se-store",
- "se-tool-capture",
  "se-types",
  "secode-stateengine-api",
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "tokio",
  "tokio-tungstenite",
  "toml",
@@ -1797,18 +1769,15 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "se-adoption",
- "se-agent-observation",
  "se-atlas-host",
  "se-cli-spec",
  "se-config",
  "se-core",
- "se-grapt-image",
  "se-grapt-service",
  "se-harness",
  "se-history-import",
  "se-mcp",
  "se-proc",
- "se-provider-image",
  "se-remote",
  "se-remote-host",
  "se-repository",
@@ -1916,15 +1885,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "se-provider-image"
-version = "0.1.4"
-dependencies = [
- "se-proc",
- "se-types",
- "serde_json",
-]
-
-[[package]]
 name = "se-remote"
 version = "0.1.4"
 dependencies = [
@@ -1940,36 +1900,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "se-remote-cli"
-version = "0.1.4"
-dependencies = [
- "clap",
- "se-cli-spec",
- "se-core",
- "se-host",
- "se-proc",
- "se-store",
- "se-types",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
 name = "se-remote-host"
 version = "0.1.4"
 dependencies = [
  "base64",
  "chacha20poly1305",
  "futures-util",
- "se-agent-observation",
  "se-core",
  "se-harness",
  "se-proc",
  "se-remote",
- "se-ssh-transport",
  "se-store",
  "se-types",
  "serde",
@@ -2018,17 +1958,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "se-ssh-transport"
-version = "0.1.4"
-dependencies = [
- "se-harness",
- "se-proc",
- "se-remote",
- "se-types",
- "tokio",
-]
-
-[[package]]
 name = "se-state-files"
 version = "0.1.4"
 dependencies = [
@@ -2054,18 +1983,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "uuid",
-]
-
-[[package]]
-name = "se-tool-capture"
-version = "0.1.4"
-dependencies = [
- "se-core",
- "se-store",
- "se-types",
- "serde_json",
- "sha2",
- "shlex",
 ]
 
 [[package]]

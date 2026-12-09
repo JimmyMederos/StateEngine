@@ -1,8 +1,8 @@
-//! Native Owner execution and shared CLI formatting adapt the remote command crate.
+//! Native Owner execution and shared CLI formatting adapt the remote command module.
+pub(crate) use crate::remote_cli::Input;
 use clap::Command;
 use se_core::ops::{AnyOp, AnyOutput};
 use se_host::client::lease::{CALL_TIMEOUT, Deadline};
-pub(crate) use se_remote_cli::Input;
 use se_types::{RenderCx, Result, SeError};
 use std::{
     ffi::OsString,
@@ -11,7 +11,7 @@ use std::{
 };
 struct Host;
 
-impl se_remote_cli::OwnerCommands for Host {
+impl crate::remote_cli::OwnerCommands for Host {
     type Context = crate::bootstrap::Bootstrap;
     fn resolve_owner(
         &self,
@@ -46,7 +46,7 @@ impl se_remote_cli::OwnerCommands for Host {
         crate::route::remote_owner::execute_bounded(&context, input, &bound)
     }
 }
-impl se_remote_cli::Presentation for Host {
+impl crate::remote_cli::Presentation for Host {
     fn help_grammar(&self, command: Command) -> Command {
         crate::grammar::help_grammar(command)
     }
@@ -80,8 +80,8 @@ impl se_remote_cli::Presentation for Host {
     }
 }
 pub(crate) fn entry(args: &[OsString]) -> Option<io::Result<u8>> {
-    se_remote_cli::entry(args, &Host)
+    crate::remote_cli::entry(args, &Host)
 }
 pub(crate) fn help(operation: &AnyOp) -> Option<AnyOutput> {
-    se_remote_cli::help(operation)
+    crate::remote_cli::help(operation)
 }

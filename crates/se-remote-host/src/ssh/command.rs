@@ -1,7 +1,7 @@
 //! Remote image verification refusals adapt the shared native SSH transport.
 use super::unavailable;
-pub(super) use se_ssh_transport::close;
-pub(crate) use se_ssh_transport::command as ssh;
+pub(super) use crate::ssh_transport::close;
+pub(crate) use crate::ssh_transport::command as ssh;
 use se_types::SeError;
 
 pub(crate) fn verification_error(bytes: &[u8]) -> SeError {

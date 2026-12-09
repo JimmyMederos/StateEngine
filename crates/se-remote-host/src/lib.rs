@@ -14,6 +14,7 @@ pub mod read;
 pub mod return_mail;
 pub mod session;
 pub mod ssh;
+pub mod ssh_transport;
 pub mod view_request;
 
 pub use ports::{

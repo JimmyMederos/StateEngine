@@ -17,6 +17,7 @@ mod mcp;
 mod mcp_stdio;
 mod private_entry;
 mod remote;
+mod remote_cli;
 #[cfg(feature = "remote")]
 mod remote_owner;
 use se_render as render;

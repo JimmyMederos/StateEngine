@@ -3,7 +3,7 @@
 //! Composes existing verified SSH image staging, machine pairing, remote
 //! `se init --repo`, optional agent registration, and opt-in `--allow-launch`
 //! consent with honest partial-failure reporting across every phase.
-use crate::{OwnerCommands, Presentation, invalid, pair, progress, required, text};
+use super::{OwnerCommands, Presentation, invalid, pair, progress, required, text};
 use clap::ArgMatches;
 use se_core::ops::{IdentityOutcome, InitOutcome};
 use se_host::{

@@ -30,8 +30,6 @@ mod progress;
 mod source_permissions;
 
 #[cfg(feature = "remote")]
-pub use init::{derive_alias, parse_remote_spec, validate_agent_name, validate_remote_path};
-#[cfg(feature = "remote")]
 pub use owner::{Input, entry, help};
 #[cfg(feature = "remote")]
 use owner::{invalid, required, text};

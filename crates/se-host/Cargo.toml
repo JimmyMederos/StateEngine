@@ -9,8 +9,8 @@ publish.workspace = true
 [features]
 default = ["runtime", "listener"]
 import = ["se-core/import", "dep:se-history-import", "se-history-import/import"]
-runtime = ["se-harness/runtime", "dep:tokio", "dep:se-agent-observation"]
-listener = ["runtime", "se-adoption/listener", "se-harness/listener", "se-remote/listener", "se-atlas-host/listener", "dep:reqwest", "tokio/macros", "tokio/net", "tokio/io-util", "tokio/time", "tokio/sync", "tokio/process", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:se-grapt-image", "dep:se-grapt-service"]
+runtime = ["se-harness/runtime", "dep:tokio"]
+listener = ["runtime", "se-adoption/listener", "se-harness/listener", "se-remote/listener", "se-atlas-host/listener", "dep:reqwest", "tokio/macros", "tokio/net", "tokio/io-util", "tokio/time", "tokio/sync", "tokio/process", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-tungstenite", "dep:futures-util", "dep:base64", "dep:se-grapt-service"]
 grapt = ["runtime", "listener", "se-harness/grapt", "dep:secode-stateengine-api"]
 # Legacy feature name kept for callers that still pass `--features secode`.
 secode = ["grapt"]
@@ -18,11 +18,9 @@ remote = ["se-harness/remote", "dep:se-remote-host", "se-remote/remote", "dep:ba
 
 [dependencies]
 se-adoption = { path = "../se-adoption" }
-se-agent-observation = { path = "../se-agent-observation", optional = true }
 se-config = { path = "../se-config" }
 se-harness = { path = "../se-harness" }
 se-remote-host = { path = "../se-remote-host", optional = true }
-se-provider-image = { path = "../se-provider-image" }
 secode-stateengine-api = { version = "=2.0.0", optional = true }
 se-types = { path = "../se-types" }
 se-remote = { path = "../se-remote" }
@@ -33,7 +31,6 @@ se-store = { path = "../se-store" }
 se-history-import = { path = "../se-history-import", optional = true }
 se-proc = { path = "../se-proc" }
 se-repository = { path = "../se-repository" }
-se-grapt-image = { path = "../se-grapt-image", optional = true }
 se-grapt-service = { path = "../se-grapt-service", optional = true }
 se-atlas-host = { path = "../se-atlas-host" }
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls", "json"], optional = true }

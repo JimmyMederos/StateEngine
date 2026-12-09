@@ -1,6 +1,6 @@
 //! External Grapt service control. Native lifecycle effects remain with the
 //! launch coordinator; these readers never start a service or replay input.
-//! Image and bundle qualification live in the `se-grapt-image` crate (`grapt_image`).
+//! Image and bundle qualification live in the crate's `grapt_image` module.
 mod contract;
 mod control;
 #[path = "../../rebind/control_proof.rs"]

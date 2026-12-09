@@ -28,7 +28,7 @@ impl Package {
             "secode-server"
         });
         for path in [&cli, &server] {
-            fs::write(path, crate::image_fixture::image_bytes())?;
+            fs::write(path, crate::grapt_image::image_fixture::image_bytes())?;
         }
         Ok(Self {
             root,

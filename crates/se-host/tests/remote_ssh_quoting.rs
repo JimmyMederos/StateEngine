@@ -1,66 +1,6 @@
 #![cfg(feature = "remote")]
 
 use se_host::remote::ssh::{build_remote_se_command, posix_single_quote, powershell_single_quote};
-use se_remote_cli::{derive_alias, parse_remote_spec, validate_agent_name};
-
-#[test]
-fn parse_remote_spec_accepts_unix_ipv6_and_windows_paths() {
-    assert_eq!(
-        parse_remote_spec("user@build-box:/srv/repo").ok(),
-        Some(("user@build-box".into(), "/srv/repo".into()))
-    );
-    assert_eq!(
-        parse_remote_spec("[::1]:/srv/repo").ok(),
-        Some(("[::1]".into(), "/srv/repo".into()))
-    );
-    assert_eq!(
-        parse_remote_spec("winhost:C:\\work\\repo").ok(),
-        Some(("winhost".into(), "C:\\work\\repo".into()))
-    );
-}
-
-#[test]
-fn parse_remote_spec_refuses_injection_and_malformed_inputs() {
-    for bad in [
-        "missing-colon",
-        ":/only-path",
-        "host:",
-        "-oProxyCommand=evil:/tmp",
-        "host;id:/tmp",
-        "host:/tmp/\0bad",
-        "host:/tmp/\nnewline",
-        "host:C:\\work\\has\"quote",
-        "host:C:\\work\\trailing\\",
-        "host:C:\\work\\space\\ dir",
-    ] {
-        assert!(parse_remote_spec(bad).is_err(), "must refuse {bad:?}");
-    }
-}
-
-#[test]
-fn derive_alias_sanitizes_user_and_host() {
-    assert_eq!(
-        derive_alias("dev@build-01.example.com").ok().as_deref(),
-        Some("build-01-example-com")
-    );
-    assert_eq!(derive_alias("gpu-box").ok().as_deref(), Some("gpu-box"));
-}
-
-#[test]
-fn validate_agent_name_rejects_shell_metacharacters() {
-    assert!(validate_agent_name("worker_1-a").is_ok());
-    for bad in [
-        "",
-        "-leading",
-        "--flag",
-        "a;rm -rf /",
-        "$(whoami)",
-        "has space",
-        "a/b",
-    ] {
-        assert!(validate_agent_name(bad).is_err(), "must refuse {bad:?}");
-    }
-}
 
 #[test]
 fn quoting_neutralizes_shell_metacharacters() -> Result<(), Box<dyn std::error::Error>> {

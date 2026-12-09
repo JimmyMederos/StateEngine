@@ -1,7 +1,8 @@
 //! A captured Codex command keeps no credential, whichever view is read first.
+#![cfg(feature = "listener")]
 use se_core::ops::transcript::{Position, tool::Target};
+use se_harness::tool_capture::codex;
 use se_store::{Provider, RecordId, RecordIdentity};
-use se_tool_capture::codex;
 use se_types::{AgentId, SessionId};
 use serde_json::{Value, json};
 

@@ -61,7 +61,7 @@ pub async fn prepare_image(
         se_types::hex_lower(&crate::session::entropy::<16>()?)
     );
     let result = async {
-        se_ssh_transport::upload(
+        crate::ssh_transport::upload(
             destination,
             &image.path,
             &upload,

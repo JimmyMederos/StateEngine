@@ -1,7 +1,7 @@
 //! Two-phase status observation shared by CLI and hosted consumers. SQL facts
 //! are copied first; native reads run only after the caller closes its snapshot.
+use crate::model::SessionIdentity;
 use se_core::ops::{AgentRow, ConversationView, ResumeCommand, SessionView};
-use se_harness::model::SessionIdentity;
 use se_store::{ProcessIdentityRecord, SourceEvidence};
 use se_types::{ProjectId, Read, Result, SeError};
 use std::time::Instant;
