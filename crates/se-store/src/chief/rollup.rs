@@ -2,10 +2,10 @@
 //! the coordination facts of one attached project, and which Chief of Staff
 //! a project's own readers escalate to. Each project is read
 //! through its own Chief of Staff snapshot, which re-checks the attachment.
+use crate::contract::assignment::AssignmentState;
+use crate::contract::chief::{ChiefTargets, ProjectRollup, RollupAssignment, RollupCaptain};
 use crate::{error::*, identity, *};
 use rusqlite::{Connection, OptionalExtension};
-use se_store_contract::assignment::AssignmentState;
-use se_store_contract::chief::{ChiefTargets, ProjectRollup, RollupAssignment, RollupCaptain};
 use se_types::Read;
 
 /// Attached projects read in one pass; more is reported, never truncated.

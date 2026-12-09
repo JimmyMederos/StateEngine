@@ -1,8 +1,8 @@
 //! User-history accounting on the common atomic append path. Native source
 //! custody and owner admission belong to the caller, never to imported bytes.
+pub use crate::contract::imports::LegacyTarget;
 use crate::{apply::expected, codec, connection::project_id, error::*, identity::*, *};
 use rusqlite::{Connection, OptionalExtension};
-pub use se_store_contract::imports::LegacyTarget;
 use serde_json::Value;
 mod apply;
 mod wire;

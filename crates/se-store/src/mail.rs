@@ -1,6 +1,6 @@
 //! Store batch validation and finite mail read ports.
+pub use crate::contract::mail::*;
 use crate::{error::*, *};
-pub use se_store_contract::mail::*;
 use se_types::{AgentId, Page, SessionId};
 pub(crate) fn validate_offer_batch(batch: &AtomicBatch) -> StoreResult<()> {
     for event in &batch.events {

@@ -97,7 +97,7 @@ fn validate_assignment(batch: &AtomicBatch, index: usize, event: &NewEvent) -> S
             action,
             ..
         } => {
-            use se_store_contract::assignment::AssignmentTransition;
+            use crate::contract::assignment::AssignmentTransition;
             let (work, kind) = match action {
                 AssignmentTransition::Accept => (se_types::WorkAction::Notify, "note"),
                 AssignmentTransition::Done => (se_types::WorkAction::Notify, "done"),
@@ -186,7 +186,7 @@ fn validate_human_report(
         Some(Actor::Human(owner)),
     ) = (&event.body, captain)
     {
-        use se_store_contract::assignment::AssignmentTransition;
+        use crate::contract::assignment::AssignmentTransition;
         if matches!(
             action,
             AssignmentTransition::Done

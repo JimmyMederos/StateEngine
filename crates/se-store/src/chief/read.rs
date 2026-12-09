@@ -1,10 +1,10 @@
 //! Coordination reads: the Owner's view of the home and attachments, and the
 //! attachment check every Chief of Staff snapshot passes before it opens.
-use crate::{error::*, identity, *};
-use rusqlite::{Connection, OptionalExtension};
-use se_store_contract::chief::{
+use crate::contract::chief::{
     Attachment, AttachmentState, ChiefAgent, Coordination, CoordinationHome,
 };
+use crate::{error::*, identity, *};
+use rusqlite::{Connection, OptionalExtension};
 use se_types::Read;
 
 /// Attachments read in one pass; more is reported, never truncated.

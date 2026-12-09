@@ -1,8 +1,6 @@
 //! Assignment projections, checked against current project authority.
 use super::*;
-use se_store_contract::assignment::{
-    Assignment, AssignmentState, AssignmentTransition, transition,
-};
+use crate::contract::assignment::{Assignment, AssignmentState, AssignmentTransition, transition};
 
 pub(super) fn require_closed(c: &Connection, project: &[u8]) -> StoreResult<()> {
     let open: bool = c.query_row(

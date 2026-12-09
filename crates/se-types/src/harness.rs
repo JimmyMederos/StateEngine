@@ -18,6 +18,43 @@ pub struct HarnessRegistration {
     pub detached_no_approval: bool,
 }
 
+/// Apply a consumer macro to the canonical harness rows, in registry order.
+///
+/// Each row is `Variant field [default attr] [config skip attr] [legacy id and
+/// variant] { declarative defaults }`. `harness/registry.json` carries the same
+/// rows for scripts, and the `harness_registry` test holds the two equal.
+#[macro_export]
+macro_rules! with_harness_registry {
+    ($consumer:ident) => {
+        $consumer! {
+            Claude claude [#[default]] [] [] {
+                id: "claude", title: "Claude Code", selection_title: "Claude Code",
+                driver: "claude-stream-json", command: "claude",
+                selectable: true, seed_profile: false,
+                detached_no_approval: false
+            };
+            Codex codex [] [] [] {
+                id: "codex", title: "Codex", selection_title: "Codex",
+                driver: "codex-app-server", command: "codex",
+                selectable: true, seed_profile: false,
+                detached_no_approval: true
+            };
+            Grapt grapt [] [] ["secode" "SeCode"] {
+                id: "grapt", title: "Grapt", selection_title: "Grapt",
+                driver: "grapt-native", command: "grapt",
+                selectable: true, seed_profile: true,
+                detached_no_approval: true
+            };
+            Acp acp [] [#[serde(skip_serializing_if = "is_default_provider")]] [] {
+                id: "acp", title: "ACP harness", selection_title: "Configured protocol agent",
+                driver: "acp-stdio", command: "",
+                selectable: false, seed_profile: false,
+                detached_no_approval: false
+            };
+        }
+    };
+}
+
 macro_rules! legacy_id {
     () => {
         None

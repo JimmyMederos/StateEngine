@@ -1,3 +1,3 @@
-pub use se_store_contract::remote::{
+pub use crate::contract::remote::{
     MailContact, MailRoute, MailboxChange, PendingContact, ReturnAttribution,
 };

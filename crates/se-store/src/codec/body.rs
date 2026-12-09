@@ -29,7 +29,7 @@ pub(crate) fn body(
         },
         "runtime.owner" | "runtime.handover" | "backup.recorded" | "turn.erased"
         | "message.erased" | "erasure.requested" | "erasure.completed" | "recovery.recorded" => {
-            se_store_codec::maintenance::decode(kind, &facts(c, seq)?, &mut |field| {
+            crate::codec::facts::maintenance::decode(kind, &facts(c, seq)?, &mut |field| {
                 stored_text(c, seq, field)
             })?
         }
@@ -279,7 +279,7 @@ fn other_body(
         "effect.offered" => effect_offered(c, v, scope)?,
         "effect.settled" => effect_settled(v)?,
         "integration.recorded" => integration_recorded(v)?,
-        _ => se_store_codec::chief::decode(kind, &v, |id| decode_project(c, id))?.ok_or_else(
+        _ => crate::codec::facts::chief::decode(kind, &v, |id| decode_project(c, id))?.ok_or_else(
             || {
                 fail(
                     StoreErrorCode::Unreadable,
@@ -451,7 +451,7 @@ fn credential_revoked(
 fn cursor_recorded(v: serde_json::Value) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
     Ok(CursorRecorded {
-        cursor: Box::new(se_store_codec::cursor::decode(
+        cursor: Box::new(crate::codec::facts::cursor::decode(
             v.get("cursor")
                 .ok_or_else(|| invalid("stored cursor record missing"))?,
         )?),

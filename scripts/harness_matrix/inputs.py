@@ -9,7 +9,7 @@ import tomllib
 
 from .io import digest, require
 
-REGISTRY = Path(__file__).resolve().parents[2] / 'crates/se-harness-registry/src/registry.json'
+REGISTRY = Path(__file__).resolve().parents[2] / 'crates/se-types/src/harness/registry.json'
 ROWS = json.loads(REGISTRY.read_text(encoding='utf-8'))
 DRIVERS = {row['driver']: row['id'] for row in ROWS}
 # Inputs written before the Grapt rename still name its legacy driver and config table.

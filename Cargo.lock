@@ -1821,14 +1821,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "se-harness-registry"
-version = "0.1.4"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "se-history-import"
 version = "0.1.4"
 dependencies = [
@@ -2109,49 +2101,9 @@ version = "0.1.4"
 dependencies = [
  "rusqlite",
  "se-proc",
- "se-store-codec",
- "se-store-contract",
- "se-store-sql",
  "se-trusted-path",
  "se-types",
  "serde",
- "serde_json",
- "sha2",
- "uuid",
-]
-
-[[package]]
-name = "se-store-codec"
-version = "0.1.4"
-dependencies = [
- "se-store-contract",
- "se-types",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "se-store-contract"
-version = "0.1.4"
-dependencies = [
- "rusqlite",
- "se-types",
- "serde",
- "serde_json",
- "sha2",
- "uuid",
-]
-
-[[package]]
-name = "se-store-sql"
-version = "0.1.4"
-dependencies = [
- "rusqlite",
- "se-proc",
- "se-store-contract",
- "se-trusted-path",
- "se-types",
  "serde_json",
  "sha2",
  "uuid",
@@ -2186,7 +2138,6 @@ dependencies = [
  "proc-macro2",
  "regex",
  "schemars",
- "se-harness-registry",
  "serde",
  "serde_json",
  "sha2",

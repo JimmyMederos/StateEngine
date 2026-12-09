@@ -1,7 +1,6 @@
 //! Shared product values. No I/O, ambient identity, runtime, clock or random source.
 //! Prefer explicit imports for Read, Cursor and Result to avoid std name collisions.
 //! Public host-facing contracts are owned by Grapt, not this crate.
-pub use se_harness_registry::with_harness_registry;
 mod harness;
 pub use harness::{HARNESS_REGISTRY, HarnessRegistration, Provider};
 pub mod code;

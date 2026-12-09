@@ -1,8 +1,7 @@
 //! A runtime lease over the native file port that records the last staging
 //! file it created, shared by the staging regressions in and outside `src/`.
 use super::fixture::{Fixture, Lease};
-use se_store::*;
-use se_store_contract::error::fail;
+use se_store::{contract_error::fail, *};
 use std::{
     fs,
     path::Path,

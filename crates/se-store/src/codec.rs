@@ -1,7 +1,8 @@
 mod body;
+pub(crate) mod facts;
 mod retired_decision;
+pub(crate) use crate::codec::facts::{encode, field, metadata};
 pub(crate) use body::body;
-pub(crate) use se_store_codec::{encode, field, metadata};
 pub(crate) mod capture;
 pub(crate) mod event;
 #[cfg(test)]
