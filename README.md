@@ -101,34 +101,43 @@ se --version
 
 ### 2. Initialize your repo and launch your first agent
 
-`se init` registers your repository, saves an agent named `main`, and wires StateEngine's MCP server into your provider. It writes **nothing** into your working tree and leaves Git history untouched.
+Open a terminal in your Git repository. If you are starting with a project folder
+without a repository, run `git init` in that folder first. The commands below work
+in Linux and macOS shells and in Windows PowerShell. If you signed in to Claude
+Code, replace `codex` with `claude` on the first line.
 
 ```sh
-cd /path/to/your/repo
-se init --provider claude      # or: se init --provider codex (or --harness <acp-name>)
-se launch main                 # opens interactively on desktop
+se init --provider codex
+se launch main --task "Use Atlas to find the entry point of this repository. Cite the file and line." --detach
+se status
+se history --agent main
 ```
 
-<details>
-<summary>Running headless or over SSH?</summary>
+Init registers the repository, saves an agent named `main`, and wires in
+StateEngine's MCP server. It leaves your working tree and Git history untouched.
+The detached launch runs in the background (omit `--detach` to launch in an
+interactive terminal). Repeat `se history --agent main` until you see the
+assistant's reply. StateEngine builds the Atlas index in the background.
 
-Pass `--task` and `--detach` to run without a desktop window, then follow progress from any shell:
+### 3. Stop, resume, and check your setup
+
+After the reply appears, run these commands from the same repository.
 
 ```sh
-se launch main --task "Inspect the repo and summarize its architecture." --detach
-se status                      # runtime, agents, live context-window fill, unread mail
-se history --agent main        # read saved turns as they commit
+se stop main
+se resume --preview main
+se launch main --resume --detach
 ```
 
-</details>
+`se stop main` stops the agent and prints its resume command (including `--home`
+when you use a custom state home). `se resume --preview main` inspects saved
+context without restarting the agent, and `se launch main --resume --detach`
+reopens the saved provider conversation in the background. Use `se doctor` to
+check your installation and provider setup.
 
-### 3. Hand your agent its first prompt
-
-Paste this into your launched agent:
-
-> *Use StateEngine's Atlas tools to inspect an important function in this repo. Show me where it's defined, who calls it, what tests cover it, and cite the file and line references. Then save a short StateEngine working note with one follow-up question.*
-
-Atlas builds its local index automatically in the background. When you come back later, reopen the same provider conversation (`se launch main --resume`) or start a fresh session and ask your agent to read its saved working state and pick up that question.
+```sh
+se doctor
+```
 
 ---
 

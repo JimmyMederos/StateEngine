@@ -143,3 +143,6 @@ impl<H: HostPort> Coordinator<'_, H> {
         Ok(Registration(status))
     }
 }
+
+#[cfg(test)]
+mod tests;

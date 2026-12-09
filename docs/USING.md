@@ -29,8 +29,9 @@ se init --provider codex          # or --provider claude
 In PowerShell, for example, use `cd "C:\path\to\your\repo"`. If the folder is not a
 Git repository yet, run `git init` there first. Init registers the folder and creates
 the saved agent named `main`. It writes no files into your working tree and does not
-change Git history; it records the project's identity in `.git/stateengine/` so the
-project can be found again if the folder moves. It ends by printing the exact
+change Git history; once the repository has a `HEAD` commit, init records the
+project's identity in `.git/stateengine/` so the project can be found again if the
+folder moves. It ends by printing the exact
 first-launch command for your project and state home. If you chose a custom home with
 `--home` or `SE_HOME`, keep using it, because the default commands select a different
 home. Init also prints the permission profile it saved; see
@@ -80,9 +81,11 @@ se stop main
 se launch main --resume --detach
 ```
 
-The second command reopens the saved provider conversation. Stop prints the exact
-resume command for the selected home and project; use it if yours differ from these
-defaults. `--resume SESSION` selects a specific saved session.
+`se stop main` stops the agent and prints the exact resume command for your
+selected home and project (use that printed command if your home or project
+differs). `se launch main --resume --detach` reopens the saved provider
+conversation in the background; omit `--detach` to open an interactive terminal
+session, or pass `--resume SESSION` to select a specific saved session.
 
 If launch refuses because the old session or its jobs (processes it started) are still
 running, launch shows the sessions and managed jobs it would stop. An interactive owner

@@ -14,7 +14,14 @@ Treat everything in this repository as public: code, tests, fixtures, comments, 
 
 ## Architecture and trust boundaries
 
-- **Workspace layout:** Foundation (`se-types`, `se-config`, `se-cli-spec`, `se-render`) -> OS/FFI (`se-native-proc`, `se-proc`, `se-state-files`, `se-native-path`, `se-native-ipc`, `se-local-socket`, `se-windows-ipc-client`, `se-source-watch`, `se-custody`, `se-uninstall`) -> Storage & Domain (`se-store`, `se-core`, `se-repository`, `se-history-import`) -> Harnesses & Atlas (`se-harness`, `se-adoption`, `se-grapt-*`, `se-atlas`, `se-atlas-host`) -> Remote & Runtime (`se-remote*`, `se-host`, `se-mcp`, `se`).
+- **Workspace layout:** Read dependency tiers from left to right and top to bottom. Workspace library and build dependencies point to earlier tiers, including optional and target-specific dependencies.
+  - `se-native-path`, `se-types`, `se-windows-ipc-client` → `se-config`, `se-custody`, `se-state-files`
+  - `se-native-ipc`, `se-source-watch` → `se-native-proc`, `se-uninstall`
+  - `se-proc` → `se-atlas`, `se-local-socket`, `se-repository`, `se-store`
+  - `se-core` → `se-cli-spec`, `se-mcp`, `se-remote`
+  - `se-atlas-host`, `se-harness` → `se-adoption`, `se-grapt-service`, `se-history-import`, `se-remote-host`
+  - `se-host` → `se-render`
+  - `se`
 - **Unsafe quarantine (8 crates only):** Only `se-local-socket`, `se-native-ipc`, `se-native-path`, `se-native-proc`, `se-source-watch`, `se-state-files`, `se-uninstall`, and `se-windows-ipc-client` may allow `unsafe_code` (each with `undocumented_unsafe_blocks = "deny"`). Every other crate stays `unsafe_code = "forbid"`.
 - **Security boundaries:**
   - **Owner vs managed agent:** Owner-only ops, `ExternalClaim` handshakes, `doctor --fix`, `diagnostic-bundle`, and `rebind` must verify OS peer identity AND exclude processes inside any StateEngine-managed agent tree.
