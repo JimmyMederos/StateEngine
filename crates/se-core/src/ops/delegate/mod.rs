@@ -6,7 +6,9 @@ mod start;
 
 pub use cancel::plan_cancel;
 pub use completion::{CaptureOutcome, CompletionNoticeInput, completion_notice_batch};
-pub(crate) use start::{RemoteRequest, Requester, plan_worker, require_delegate_authority};
+pub(crate) use start::{
+    RemoteRequest, Requester, plan_worker, principal_is_ephemeral, require_delegate_authority,
+};
 pub use start::{committed_worker, create_ephemeral_batch, enforce_active_child_cap, plan_start};
 
 use crate::{

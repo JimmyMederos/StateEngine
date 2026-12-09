@@ -405,35 +405,44 @@ fn over_cap(active: u32, cap: u32, actor: &Actor) -> SeError {
     }))
 }
 
+/// `Some(true)` if ephemeral, `Some(false)` if saved, `None` if absent/unreadable.
+pub(crate) fn principal_is_ephemeral<R: Snapshot>(
+    cx: &mut Cx<'_, R>,
+    agent: &AgentId,
+) -> Result<Option<bool>> {
+    match cx
+        .read
+        .principal(Actor::Agent(agent.clone()))
+        .map_err(|e| store_error(&e))?
+    {
+        Read::Present { value } => {
+            let original = value.original.as_deref().unwrap_or(&value.current);
+            Ok(Some(matches!(
+                original.body,
+                EventBody::PrincipalRegistered {
+                    ephemeral: Some(_),
+                    ..
+                }
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// An agent caller is not itself temporary (depth 1) and holds its create grant.
 pub(crate) fn require_delegate_authority<R: Snapshot>(op: &str, cx: &mut Cx<'_, R>) -> Result<()> {
     let Actor::Agent(creator) = &cx.admission.actor else {
         return Ok(());
     };
-    if let Read::Present { value } = cx
-        .read
-        .principal(Actor::Agent(creator.clone()))
-        .map_err(|error| store_error(&error))?
-    {
-        let original = value.original.as_deref().unwrap_or(&value.current);
-        if matches!(
-            original.body,
-            EventBody::PrincipalRegistered {
-                ephemeral: Some(_),
-                ..
-            }
-        ) {
-            return Err(SeError::new(Detail::StateConflict(
-                details::StateConflict {
-                    subject: op.into(),
-                    reason: "temporary agents cannot delegate grandchildren (depth limit is 1)"
-                        .into(),
-                    next_step:
-                        "Return your result to the parent agent instead of delegating further."
-                            .into(),
-                },
-            )));
-        }
+    if principal_is_ephemeral(cx, creator)? == Some(true) {
+        return Err(SeError::new(Detail::StateConflict(
+            details::StateConflict {
+                subject: op.into(),
+                reason: "temporary agents cannot delegate grandchildren (depth limit is 1)".into(),
+                next_step: "Return your result to the parent agent instead of delegating further."
+                    .into(),
+            },
+        )));
     }
     let grant = cx
         .read

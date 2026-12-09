@@ -29,23 +29,12 @@ pub fn launch_key(
 /// reach it again under a worker's fresh address. Unreadable callers refuse.
 pub fn admit_source_launch<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<()> {
     let caller = match &cx.admission.actor {
-        Actor::Agent(caller) => caller,
+        Actor::Agent(caller) => caller.clone(),
         // Not a worker this machine launched; the destination's pairing
         // consent and the native admission govern these callers.
         Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => return Ok(()),
     };
-    let record = cx.read.principal(Actor::Agent(caller.clone()));
-    let temporary = match record.map_err(|e| crate::store_error::store_error(&e))? {
-        se_types::Read::Present { value } => matches!(
-            value.original.as_deref().unwrap_or(&value.current).body,
-            EventBody::PrincipalRegistered {
-                ephemeral: Some(_),
-                ..
-            }
-        ),
-        _ => true,
-    };
-    if temporary {
+    if crate::ops::delegate::principal_is_ephemeral(cx, &caller)? != Some(false) {
         return Err(se_types::SeError::new(se_types::Detail::StateConflict(se_types::details::StateConflict {
             subject: "remote launch".into(),
             reason: "a temporary agent, or one whose registration is unreadable, cannot launch remote agents".into(),

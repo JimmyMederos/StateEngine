@@ -5,6 +5,7 @@ extern crate self as se_host;
 /// Best-effort operator diagnostic on stderr. Unlike `eprintln!`, a closed or
 /// broken stderr (a detached host, an exited reader) never panics: the line has
 /// no other destination, so dropping it is the only outcome left.
+#[cfg(feature = "listener")]
 macro_rules! diagnostic {
     ($($arg:tt)*) => {{
         use ::std::io::Write as _;
