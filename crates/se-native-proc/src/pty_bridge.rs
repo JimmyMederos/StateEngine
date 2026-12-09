@@ -6,7 +6,7 @@
 use std::{
     ffi::{CStr, CString, OsStr},
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::{ffi::OsStrExt, fs::OpenOptionsExt, net::UnixStream},
@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 
+mod macos_hangup;
 mod signal_pipe;
 pub use signal_pipe::SignalPipe;
 
@@ -205,12 +206,16 @@ pub fn require_tty_winsize(fd: RawFd) -> io::Result<(u16, u16)> {
     Ok((cols, rows))
 }
 
-pub fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<bool> {
-    let mut pfd = libc::pollfd {
+fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
+    libc::pollfd {
         fd,
         events,
         revents: 0,
-    };
+    }
+}
+
+pub fn poll_fd(fd: RawFd, events: i16, timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = pollfd(fd, events);
     // SAFETY: valid single pollfd and bounded timeout.
     let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
     if rc < 0 {
@@ -244,16 +249,8 @@ pub fn poll_two_events(
 ) -> io::Result<(bool, bool, bool, bool)> {
     let ev = |r, w| (if r { libc::POLLIN } else { 0 }) | (if w { libc::POLLOUT } else { 0 });
     let mut fds = [
-        libc::pollfd {
-            fd: fd0,
-            events: ev(fd0_want_in, fd0_want_out),
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: fd1,
-            events: ev(fd1_want_in, fd1_want_out),
-            revents: 0,
-        },
+        pollfd(fd0, ev(fd0_want_in, fd0_want_out)),
+        pollfd(fd1, ev(fd1_want_in, fd1_want_out)),
     ];
     // SAFETY: fds holds two initialized pollfd entries for the call.
     let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
@@ -451,6 +448,13 @@ pub fn run_tty_attach_loop(stream: &mut UnixStream, signals: &SignalPipe) -> io:
     run_tty_attach_loop_fds(libc::STDIN_FILENO, libc::STDOUT_FILENO, stream, signals)
 }
 
+fn is_retryable(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
 fn flush_nonblocking_fd(fd: RawFd, buf: &mut Vec<u8>) -> bool {
     // SAFETY: nonblocking write from initialized `buf` slice.
     let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
@@ -458,32 +462,15 @@ fn flush_nonblocking_fd(fd: RawFd, buf: &mut Vec<u8>) -> bool {
         buf.drain(..n as usize);
         true
     } else if n < 0 {
-        matches!(
-            io::Error::last_os_error().kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        )
+        is_retryable(&io::Error::last_os_error())
     } else {
         false
     }
 }
 
-fn flush_nonblocking_sock(stream: &mut UnixStream, buf: &mut Vec<u8>) -> bool {
-    match stream.write(buf) {
-        Ok(0) => false,
-        Ok(n) => {
-            buf.drain(..n);
-            true
-        }
-        Err(e) => matches!(
-            e.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        ),
-    }
-}
-
 fn queue_and_flush_eof(stream: &mut UnixStream, sock_out: &mut Vec<u8>) {
     push_frame(sock_out, PTY_BRIDGE_TAG_EOF, &[]);
-    let _ = flush_nonblocking_sock(stream, sock_out);
+    let _ = flush_nonblocking_fd(stream.as_raw_fd(), sock_out);
 }
 
 fn build_attach_pollfds(
@@ -496,11 +483,6 @@ fn build_attach_pollfds(
     tty_out_len: usize,
 ) -> [libc::pollfd; 4] {
     const HIGH_WATER: usize = 64 * 1024;
-    let p = |fd, events| libc::pollfd {
-        fd,
-        events,
-        revents: 0,
-    };
     let mut sock_ev = if !remote_eof && tty_out_len < HIGH_WATER {
         libc::POLLIN
     } else {
@@ -512,7 +494,7 @@ fn build_attach_pollfds(
     [
         // Disable the descriptor entirely under backpressure: poll reports HUP
         // even with zero interest. Resume reading once queued input drains.
-        p(
+        pollfd(
             if sock_out_len < HIGH_WATER {
                 stdin_fd
             } else {
@@ -520,9 +502,9 @@ fn build_attach_pollfds(
             },
             libc::POLLIN,
         ),
-        p(if sock_ev != 0 { sock_fd } else { -1 }, sock_ev),
-        p(stdout_fd, if tty_out_len > 0 { libc::POLLOUT } else { 0 }),
-        p(sig_fd, libc::POLLIN),
+        pollfd(if sock_ev != 0 { sock_fd } else { -1 }, sock_ev),
+        pollfd(stdout_fd, if tty_out_len > 0 { libc::POLLOUT } else { 0 }),
+        pollfd(sig_fd, libc::POLLIN),
     ]
 }
 
@@ -545,16 +527,37 @@ fn read_attach_socket(
             })
             .map_err(|_| ())
         }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            Ok(false)
-        }
+        Err(e) if is_retryable(&e) => Ok(false),
         Err(_) => Err(()),
     }
+}
+
+fn handle_attach_signals(
+    signals: &SignalPipe,
+    stdin_fd: RawFd,
+    stdin_eof: bool,
+    sock_write_closed: bool,
+    stream: &mut UnixStream,
+    sock_out: &mut Vec<u8>,
+) -> bool {
+    let (resize, terminate) = signals.drain();
+    if terminate {
+        if !sock_write_closed {
+            queue_and_flush_eof(stream, sock_out);
+        }
+        return true;
+    }
+    if resize
+        && !stdin_eof
+        && !sock_write_closed
+        && let Ok((cols, rows)) = require_tty_winsize(stdin_fd)
+    {
+        let mut payload = [0u8; 4];
+        payload[0..2].copy_from_slice(&cols.to_be_bytes());
+        payload[2..4].copy_from_slice(&rows.to_be_bytes());
+        push_frame(sock_out, PTY_BRIDGE_TAG_RESIZE, &payload);
+    }
+    false
 }
 
 fn run_tty_attach_loop_fds(
@@ -578,6 +581,11 @@ fn run_tty_attach_loop_fds(
     // poll reports these even for unrequested events; leaving one unhandled
     // makes every later poll return at once, a 100% CPU spin.
     const GONE: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    let idle_hangup = macos_hangup::IdleOutputHangup::open(stdout_fd);
+    if idle_hangup.is_gone() {
+        queue_and_flush_eof(stream, &mut sock_out);
+        return Ok(());
+    }
 
     while !(remote_eof && tty_out.is_empty()) {
         let mut fds = build_attach_pollfds(
@@ -593,6 +601,7 @@ fn run_tty_attach_loop_fds(
             sock_out.len(),
             tty_out.len(),
         );
+        idle_hangup.arm_idle(tty_out.is_empty(), &mut fds[2]);
         // SAFETY: four live FDs; -1 blocks until any I/O readiness or signal pipe wakeup.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), 4, -1) };
         if rc < 0 {
@@ -604,31 +613,23 @@ fn run_tty_attach_loop_fds(
         // The signal pipe or viewer output is gone: nothing can be shown or
         // interrupted any more, so end the attach.
         let idle = tty_out.is_empty();
-        let output_gone = fds[2].revents & if idle { GONE } else { libc::POLLNVAL } != 0;
-        if fds[3].revents & GONE != 0 || output_gone {
+        if fds[3].revents & GONE != 0 || idle_hangup.output_gone(idle, fds[2].revents, GONE) {
             if !sock_write_closed {
                 queue_and_flush_eof(stream, &mut sock_out);
             }
             break;
         }
-        if fds[3].revents & libc::POLLIN != 0 {
-            let (resize, terminate) = signals.drain();
-            if terminate {
-                if !sock_write_closed {
-                    queue_and_flush_eof(stream, &mut sock_out);
-                }
-                break;
-            }
-            if resize
-                && !stdin_eof
-                && !sock_write_closed
-                && let Ok((cols, rows)) = require_tty_winsize(stdin_fd)
-            {
-                let mut payload = [0u8; 4];
-                payload[0..2].copy_from_slice(&cols.to_be_bytes());
-                payload[2..4].copy_from_slice(&rows.to_be_bytes());
-                push_frame(&mut sock_out, PTY_BRIDGE_TAG_RESIZE, &payload);
-            }
+        if fds[3].revents & libc::POLLIN != 0
+            && handle_attach_signals(
+                signals,
+                stdin_fd,
+                stdin_eof,
+                sock_write_closed,
+                stream,
+                &mut sock_out,
+            )
+        {
+            break;
         }
         if !tty_out.is_empty()
             && fds[2].revents & (libc::POLLOUT | GONE) != 0
@@ -639,7 +640,7 @@ fn run_tty_attach_loop_fds(
         // An input-paused socket hang-up lands here: write progress or EPIPE.
         if !sock_out.is_empty()
             && fds[1].revents & (libc::POLLOUT | GONE) != 0
-            && !flush_nonblocking_sock(stream, &mut sock_out)
+            && !flush_nonblocking_fd(sock_fd, &mut sock_out)
         {
             sock_write_closed = true;
             sock_out.clear();
@@ -649,12 +650,7 @@ fn run_tty_attach_loop_fds(
             let n = unsafe { libc::read(stdin_fd, in_buf.as_mut_ptr().cast(), in_buf.len()) };
             if n > 0 {
                 push_frame(&mut sock_out, PTY_BRIDGE_TAG_DATA, &in_buf[..n as usize]);
-            } else if n == 0
-                || !matches!(
-                    io::Error::last_os_error().kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                )
-            {
+            } else if n == 0 || !is_retryable(&io::Error::last_os_error()) {
                 stdin_eof = true;
                 push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
             }

@@ -1,4 +1,5 @@
 use super::*;
+use std::io::Write;
 
 #[test]
 fn raw_terminal_and_sigterm_pipe_restore_original_termios() -> io::Result<()> {
@@ -210,10 +211,9 @@ fn attach_loop_drains_tail_when_outbound_write_fails_after_host_close() -> io::R
     Ok(())
 }
 
-/// A hung-up viewer output with nothing queued for it reports POLLHUP/POLLERR
-/// on every poll. The loop must end, not spin on that readiness forever.
-#[test]
-fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
+/// A hung-up viewer output with nothing queued for it must end the attach loop
+/// (whether already closed at entry or closed while sleeping idle), not spin.
+fn assert_idle_hangup_ends(close_before_start: bool) -> io::Result<()> {
     let mut in_pipe = [-1i32; 2];
     let mut out_pipe = [-1i32; 2];
     // SAFETY: pipe creates fresh descriptors for stdin and stdout.
@@ -225,7 +225,10 @@ fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
     // SAFETY: freshly created owned pipe ends; the writer stays open and silent.
     let in_write = unsafe { File::from_raw_fd(in_pipe[1]) };
     // SAFETY: freshly created owned pipe ends; closing the reader hangs up stdout.
-    drop(unsafe { File::from_raw_fd(out_pipe[0]) });
+    let mut out_read = Some(unsafe { File::from_raw_fd(out_pipe[0]) });
+    if close_before_start {
+        drop(out_read.take());
+    }
     // SAFETY: freshly created owned pipe ends.
     let out_write = unsafe { File::from_raw_fd(out_pipe[1]) };
     let (mut client, mut server) = UnixStream::pair()?;
@@ -241,6 +244,10 @@ fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
         );
         let _ = done.send(outcome.map(|()| (in_read, out_write)));
     });
+    if !close_before_start {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(out_read.take());
+    }
     let outcome = finished
         .recv_timeout(std::time::Duration::from_secs(5))
         .map_err(|_| io::Error::other("attach loop kept polling a hung-up viewer"))?;
@@ -254,6 +261,16 @@ fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
     );
     drop(in_write);
     Ok(())
+}
+
+#[test]
+fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
+    assert_idle_hangup_ends(true)
+}
+
+#[test]
+fn attach_loop_ends_when_sleeping_viewer_output_hangs_up() -> io::Result<()> {
+    assert_idle_hangup_ends(false)
 }
 
 #[test]
