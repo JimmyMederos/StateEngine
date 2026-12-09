@@ -78,6 +78,7 @@ pub struct NativeRootFile<'a> {
     path: String,
     file: File,
     opened: NativeFileRevision,
+    links: u64,
 }
 /// Scoped directory-prefix handle cache for one bounded multi-file scan.
 /// Reuses verified no-follow directory handles across sibling files in path
@@ -135,13 +136,9 @@ impl<'a> NativeSourceScan<'a> {
             }
             Err(e) => return Err(e),
         };
-        let opened = os::opened_revision(&file, &facts, false)?;
-        Ok(Some(NativeRootFile {
-            root: self.root,
-            path: path.into(),
-            file,
-            opened,
-        }))
+        Ok(Some(NativeRootFile::from_open(
+            self.root, path, file, &facts,
+        )?))
     }
     fn verify_cached(&self) -> io::Result<()> {
         if self.dirs.is_empty() {
@@ -216,7 +213,7 @@ impl NativeSourceRoot {
         if path.is_empty() {
             os::open_root(&self.path).map(|f| (f, None))
         } else {
-            os::open_directory(&self.directory, path).map(|(f, facts)| (f, Some(facts)))
+            open_components(&self.directory, path, true).map(|(f, facts)| (f, Some(facts)))
         }
     }
     pub fn check(&self) -> io::Result<()> {
@@ -239,7 +236,7 @@ impl NativeSourceRoot {
     }
     pub fn open_relative(&self, path: &str) -> io::Result<Option<NativeRootFile<'_>>> {
         validate(path)?;
-        let opened = os::open_relative(&self.directory, path);
+        let opened = open_components(&self.directory, path, false);
         // Root replacement is not file absence, even if the lookup saw ENOENT.
         self.check()?;
         let (file, facts) = match opened {
@@ -247,13 +244,7 @@ impl NativeSourceRoot {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let opened = os::opened_revision(&file, &facts, false)?;
-        Ok(Some(NativeRootFile {
-            root: self,
-            path: path.into(),
-            file,
-            opened,
-        }))
+        Ok(Some(NativeRootFile::from_open(self, path, file, &facts)?))
     }
     /// Empty denotes this registered root. Every other component is no-follow.
     /// The cursor streams entries and retains its directory identity; it never
@@ -345,7 +336,21 @@ impl NativeRootDirectory<'_> {
         Ok(entry)
     }
 }
-impl NativeRootFile<'_> {
+impl<'a> NativeRootFile<'a> {
+    fn from_open(
+        root: &'a NativeSourceRoot,
+        path: &str,
+        file: File,
+        facts: &os::Facts,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            root,
+            path: path.into(),
+            opened: os::opened_revision(&file, facts, false)?,
+            links: os::link_count(facts),
+            file,
+        })
+    }
     /// Fresh native revision of the retained file.
     pub fn revision(&self) -> io::Result<NativeFileRevision> {
         os::revision(&self.file, false)
@@ -355,9 +360,13 @@ impl NativeRootFile<'_> {
     pub fn opened_revision(&self) -> NativeFileRevision {
         self.opened
     }
+    /// Hard-link count observed on the retained handle at open time.
+    pub fn link_count(&self) -> u64 {
+        self.links
+    }
     /// A retained handle keeps its object for life, so only the name is reread.
     pub fn validate_name(&self) -> io::Result<bool> {
-        let (named, facts) = match os::open_relative(&self.root.directory, &self.path) {
+        let (named, facts) = match open_components(&self.root.directory, &self.path, false) {
             Ok(opened) => opened,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.root.check()?;
@@ -369,6 +378,16 @@ impl NativeRootFile<'_> {
         self.root.check()?;
         Ok(same)
     }
+}
+fn open_components(root: &File, path: &str, last_directory: bool) -> io::Result<(File, os::Facts)> {
+    let mut held: Option<(File, os::Facts)> = None;
+    let mut components = path.split('/').peekable();
+    while let Some(part) = components.next() {
+        let is_directory = components.peek().is_some() || last_directory;
+        let parent = held.as_ref().map_or(root, |(file, _)| file);
+        held = Some(os::open_component(parent, part, is_directory)?);
+    }
+    held.ok_or_else(|| invalid("bounded slash-separated root-relative source path required"))
 }
 impl Read for NativeRootFile<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {

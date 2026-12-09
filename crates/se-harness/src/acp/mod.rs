@@ -8,6 +8,7 @@ mod session;
 mod turn;
 mod wire;
 
+pub(crate) use connection::until;
 pub use connection::{Connection, Diagnostics, Incoming, Message};
 pub use offer::OfferFailure;
 pub use permission::{

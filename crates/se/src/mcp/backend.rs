@@ -13,6 +13,7 @@ use se_host::{
 };
 use se_types::{AgentId, ProjectId, Result, Secret};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 
 pub struct Backend {
@@ -391,11 +392,11 @@ impl se_host::McpBackend for Backend {
             return configured;
         }
         configured
-            && seat_project(self.home.clone())
+            && launched(self.home.clone(), crate::route::admit::seat_project)
                 .is_ok_and(|(_, row)| !matches!(row, ProjectRow::CoordinationHome { .. }))
     }
     /// A launched seat's project instructions, read locally like its Atlas
-    /// guidance; a guest without a session has no project.
+    /// guidance; a guest without a session, or a remote peer's seat, has none.
     async fn initialize_project_instructions(
         &mut self,
         _capability: Option<Arc<Secret>>,
@@ -403,10 +404,11 @@ impl se_host::McpBackend for Backend {
         if std::env::var_os("SE_SESSION").is_none() {
             return Ok(None);
         }
-        let home = self.home.clone();
-        se_host::project_instructions::for_project(&configuration(home.clone())?, || {
-            seat_project(home).map(Some)
-        })
+        let configuration = configuration(self.home.clone())?;
+        let source = |home: &Path, secret: &Secret| {
+            crate::route::admit::seat_instructions(home, secret, &configuration)
+        };
+        launched(self.home.clone(), source)?.map_or(Ok(None), |source| source.read())
     }
     async fn check_session(&mut self, capability: Arc<Secret>) -> Result<()> {
         Backend::check_session(self, &capability)
@@ -443,12 +445,12 @@ pub(super) fn configured_atlas(home: Option<PathBuf>) -> Result<bool> {
     configuration(home).map(|configuration| configuration.atlas.enabled)
 }
 
-/// The launched seat's bound project, read locally without a host.
-fn seat_project(home: Option<PathBuf>) -> Result<(ProjectId, ProjectRow)> {
+/// One local read of the launched seat's pin, without a host.
+fn launched<T>(home: Option<PathBuf>, read: impl FnOnce(&Path, &Secret) -> Result<T>) -> Result<T> {
     let home = crate::bootstrap::state_home(home)?;
     let secret = crate::bootstrap::session_input(&home)?
         .ok_or_else(|| invalid_capability("the launched session handle disappeared"))?;
-    crate::route::admit::seat_project(&home, &secret)
+    read(&home, &secret)
 }
 
 /// Whether authenticated status reports an Atlas controller tools can use. A

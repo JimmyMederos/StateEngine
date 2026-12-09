@@ -369,17 +369,7 @@ pub fn active_project<T>(body: &EventBody<T>) -> Option<(&ProjectId, &str, &[Roo
 }
 
 fn setup_read_budget(after: Option<se_types::Cursor>) -> Result<se_store::ReadBudget> {
-    use std::{num::NonZeroU32, time::Duration};
-    Ok(se_store::ReadBudget {
-        page: se_types::PageRequest {
-            after,
-            limit: NonZeroU32::new(100)
-                .ok_or_else(|| SeError::invalid("setup page", "positive limit"))?,
-            max_bytes: NonZeroU32::new(1024 * 1024)
-                .ok_or_else(|| SeError::invalid("setup page", "positive byte budget"))?,
-        },
-        deadline: Duration::from_secs(1),
-    })
+    super::stop_plan::page_budget(after, "setup page", std::time::Duration::from_secs(1))
 }
 
 /// The existing registration of `root` in the registry, if any.
@@ -389,59 +379,28 @@ pub fn find_registered_project<R: Snapshot>(
     project_name: &str,
     root: &NativePath,
 ) -> Result<Option<ProjectId>> {
-    let mut after = None;
     let mut found = None;
-    let mut complete = false;
-    for _ in 0..64 {
-        let page = snap
-            .projects(setup_read_budget(after)?)
-            .map_err(|e| crate::store_error::store_error(&e))?;
-        for record in page.items() {
-            let Some((id, registered, roots)) = active_project(&record.current.body) else {
-                continue;
-            };
-            if roots.iter().any(|candidate| candidate.path == *root) {
-                if found.is_some() {
-                    return Err(scope::unreadable(
-                        "setup project",
-                        "repository has more than one registration",
-                    ));
-                }
-                if input.name.is_some() && registered != project_name {
-                    return Err(SeError::invalid(
-                        "project name",
-                        "the existing registered name for this repository",
-                    ));
-                }
-                found = Some(id.clone());
-            }
-        }
-        match page.next() {
-            Some(next) => after = Some(next.clone()),
-            None if page.window().complete() => {
-                complete = true;
-                break;
-            }
-            None => {
+    crate::project_row::each_project(snap, "setup project", setup_read_budget, |record| {
+        let Some((id, registered, roots)) = active_project(&record.current.body) else {
+            return Ok(());
+        };
+        if roots.iter().any(|candidate| candidate.path == *root) {
+            if found.is_some() {
                 return Err(scope::unreadable(
                     "setup project",
-                    "project inventory is incomplete",
+                    "repository has more than one registration",
                 ));
             }
+            if input.name.is_some() && registered != project_name {
+                return Err(SeError::invalid(
+                    "project name",
+                    "the existing registered name for this repository",
+                ));
+            }
+            found = Some(id.clone());
         }
-        if after.is_some() && page.items().is_empty() {
-            return Err(scope::unreadable(
-                "setup project",
-                "nonprogressing project inventory",
-            ));
-        }
-    }
-    if !complete {
-        return Err(scope::unreadable(
-            "setup project",
-            "project inventory exceeded its finite bound",
-        ));
-    }
+        Ok(())
+    })?;
     Ok(found)
 }
 
@@ -450,9 +409,9 @@ pub fn find_saved_agent<R: Snapshot>(
     snap: &mut R,
     agent_name: &str,
 ) -> Result<Option<se_types::AgentId>> {
+    let refuse = |why| scope::unreadable("initial agent", why);
     let mut after = None;
     let mut found = None;
-    let mut complete = false;
     for _ in 0..64 {
         let page = snap
             .principals(setup_read_budget(after)?)
@@ -471,39 +430,19 @@ pub fn find_saved_agent<R: Snapshot>(
                 && name == agent_name
                 && found.replace(agent.clone()).is_some()
             {
-                return Err(scope::unreadable(
-                    "initial agent",
-                    "saved name is ambiguous",
-                ));
+                return Err(refuse("saved name is ambiguous"));
             }
         }
         match page.next() {
+            Some(_) if page.items().is_empty() => {
+                return Err(refuse("nonprogressing principal inventory"));
+            }
             Some(next) => after = Some(next.clone()),
-            None if page.window().complete() => {
-                complete = true;
-                break;
-            }
-            None => {
-                return Err(scope::unreadable(
-                    "initial agent",
-                    "principal inventory is incomplete",
-                ));
-            }
-        }
-        if after.is_some() && page.items().is_empty() {
-            return Err(scope::unreadable(
-                "initial agent",
-                "nonprogressing principal inventory",
-            ));
+            None if page.window().complete() => return Ok(found),
+            None => return Err(refuse("principal inventory is incomplete")),
         }
     }
-    if !complete {
-        return Err(scope::unreadable(
-            "initial agent",
-            "principal inventory exceeded its finite bound",
-        ));
-    }
-    Ok(found)
+    Err(refuse("principal inventory exceeded its finite bound"))
 }
 
 /// Verify an existing saved agent matches the requested provider and harness.

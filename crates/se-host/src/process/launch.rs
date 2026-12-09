@@ -523,7 +523,7 @@ impl LaunchCoordinator {
             key: plan.input.idempotency_key.clone(),
             sign_in: crate::launch_sign_in::current(),
             project_instructions: crate::project_instructions::for_launch(
-                &self.store.pool,
+                &self.store,
                 deadline,
                 &self.options.configuration,
                 &plan,

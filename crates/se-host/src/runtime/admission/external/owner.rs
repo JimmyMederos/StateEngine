@@ -2,18 +2,32 @@
 //! (approve, revoke, list) and naming a seat with `--as <agent>`.
 use super::*;
 
+/// One admission's read pin: every caller check borrows it, and resolving an
+/// Owner's `--as <agent>` consumes it into that read's scoped snapshot, so an
+/// admission never checks out a second, nested pin.
+pub(super) type AdmissionPin = Option<se_store::ReadPhase>;
+
+/// The admission's pin, unless resolution already consumed it.
+pub(super) fn pinned(pin: &mut AdmissionPin) -> Result<&mut se_store::ReadPhase> {
+    pin.as_mut().ok_or_else(consumed)
+}
+
+fn consumed() -> SeError {
+    se_core::scope::unreadable("external admission pin", "already consumed")
+}
+
 impl AdmissionContext {
     /// The active external lease an Owner names with `--as <agent>`.
     pub(super) fn owner_external_lease(
         &self,
-        phase: &mut se_store::ReadPhase,
+        pin: &mut AdmissionPin,
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         op: &str,
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<crate::external::ActiveLease> {
         let (project, agent) = self.owner_seat(
-            phase,
+            pin,
             (peer, connection, override_authority, grant, presence),
             op,
             project,
@@ -29,14 +43,14 @@ impl AdmissionContext {
     /// check as seat approval, and the agent must be external-eligible.
     pub(super) fn owner_seat(
         &self,
-        phase: &mut se_store::ReadPhase,
+        pin: &mut AdmissionPin,
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         op: &str,
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<(ProjectId, AgentId)> {
         let (admission, _) = self.caller(
-            phase,
+            pinned(pin)?,
             CallerProof {
                 peer,
                 connection,
@@ -63,9 +77,8 @@ impl AdmissionContext {
                 "`--as <agent>` naming the active external seat",
             )
         })?;
-        let resolve_phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
         let (agent_id, _, _) = resolve_external_agent(
-            resolve_phase,
+            pin.take().ok_or_else(consumed)?,
             &project,
             &self.owner,
             self.generation.get(),
@@ -76,15 +89,16 @@ impl AdmissionContext {
     }
 
     /// The coordination home: its Chief of Staff seat is never addressed with
-    /// a project, so no project scope may hide it from the Owner.
-    pub(super) fn coordination_home(&self) -> Result<Option<ProjectId>> {
+    /// a project, so no project scope may hide it from the Owner. This
+    /// consumes the admission's pin.
+    pub(super) fn coordination_home(&self, pin: &mut AdmissionPin) -> Result<Option<ProjectId>> {
         let admission = se_store::Admission {
             scope: se_store::Scope::Registry,
             actor: Actor::Human(self.owner.clone()),
             session: None,
             generation: self.generation.get(),
         };
-        let mut snap = (self.reads.read_phase().map_err(|e| store_error(&e))?)
+        let mut snap = (pin.take().ok_or_else(consumed)?)
             .into_snapshot(se_core::admission::read_scope(&admission))
             .map_err(|e| store_error(&e))?;
         let read = snap.coordination().map_err(|e| store_error(&e));

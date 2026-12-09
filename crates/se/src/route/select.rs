@@ -130,16 +130,16 @@ pub(crate) fn cwd_project<S: Snapshot>(
     )
 }
 
-/// One project's current row, read locally under the protected owner for a
+/// One read of `home` under the protected Owner's registry admission, for a
 /// host-less MCP `initialize`.
-pub(crate) fn project_row(
+pub(crate) fn owner_read<T>(
     home: &std::path::Path,
-    project: &ProjectId,
-) -> Result<se_core::project_row::ProjectRow> {
+    read: impl FnOnce(&mut se_store::SqliteSnapshot) -> Result<T>,
+) -> Result<T> {
     let (reader, admission) = owner_registry(home)?;
     let mut snap = open_snapshot(&reader, &admission)?;
-    let row = se_core::project_row::current(&mut snap, project.clone(), "seat project");
-    super::execute::finish_read(row, snap.close().map_err(|e| store_error(&e)))
+    let result = read(&mut snap);
+    super::execute::finish_read(result, snap.close().map_err(|e| store_error(&e)))
 }
 
 /// A reader of `home` and the protected Owner's registry admission.

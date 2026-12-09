@@ -352,7 +352,7 @@ impl Harness for AcpHarness {
             });
             let wrap = || HarnessBinding::new(binding.clone());
             *retained = Some(wrap());
-            let until = tokio::time::Instant::now() + cx.timeout;
+            let until = crate::acp::until(&cx)?;
             let remaining = || CallContext {
                 generation: cx.generation,
                 timeout: until.saturating_duration_since(tokio::time::Instant::now()),
@@ -412,14 +412,8 @@ impl Harness for AcpHarness {
                     .conversation
                     .ok_or_else(|| error("conversation identity is unavailable"))?,
             )?;
-            let until = tokio::time::Instant::now() + cx.timeout;
-            session
-                .cancel(CallContext {
-                    generation: cx.generation,
-                    timeout: cx.timeout,
-                    cancellation: cx.cancellation.clone(),
-                })
-                .await?;
+            let until = crate::acp::until(&cx)?;
+            session.cancel(cx.clone()).await?;
             session
                 .finish_input(CallContext {
                     timeout: until.saturating_duration_since(tokio::time::Instant::now()),
@@ -444,7 +438,7 @@ impl Harness for AcpHarness {
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
             let session = &bound(binding)?.session;
-            let until = tokio::time::Instant::now() + cx.timeout;
+            let until = crate::acp::until(&cx)?;
             // A stream that never ends may use at most half the bound, so the
             // close (and its child teardown) always keeps the other half.
             let drained = session

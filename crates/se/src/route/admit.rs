@@ -5,15 +5,15 @@ use super::{files::Files, owner};
 use crate::bootstrap::Bootstrap;
 use se_core::{admission::HumanTerminal, scope, store_error::store_error};
 use se_host::client::lease::Deadline;
-use se_store::{Actor, Admission, CredentialState, ReadPhase, Scope};
-use se_types::{Read, Result, SeError};
+use se_store::{Actor, Admission, CredentialState, ReadPhase, Scope, Snapshot};
+use se_types::{Result, SeError};
 use sha2::{Digest, Sha256};
 
 /// A hook may reach C3 with a prepared credential, but a retired or superseded
 /// session must not start a host. This read grants no operation authority: the
 /// host still authenticates and admits the request on its own current pin.
 pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
-    use se_store::{EventBody, Snapshot};
+    use se_store::EventBody;
     let secret = cx.session.as_ref().ok_or_else(|| {
         SeError::new(se_types::Detail::SessionRequired(
             se_types::details::SessionRequired {
@@ -21,19 +21,12 @@ pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
             },
         ))
     })?;
+    let states = [CredentialState::Prepared, CredentialState::Active];
+    let (admission, record) =
+        session_admission(&phase, secret, "hook session credential", &states)?;
     let hash = Sha256::digest(secret.expose()).into();
-    let record = scope::require_present(
-        phase.credential(hash).map_err(|e| store_error(&e))?,
-        "hook session credential",
-        "Launch a new authenticated session; retired credentials cannot start a host.",
-    )?;
-    let now = super::execute::now_us()?;
-    if !matches!(
-        record.state,
-        CredentialState::Prepared | CredentialState::Active
-    ) || record.purpose != "session"
-        || record.expires_at_us <= now
-        || (record.state == CredentialState::Prepared && record.activation_deadline_us <= now)
+    if (record.state == CredentialState::Prepared
+        && record.activation_deadline_us <= super::execute::now_us()?)
         || phase
             .credential_superseded(hash)
             .map_err(|e| store_error(&e))?
@@ -46,17 +39,6 @@ pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
             "a current prepared or active unexpired session-purpose credential with no unresolved stop",
         ));
     }
-    let owner = scope::require_present(
-        phase.runtime_owner().map_err(|e| store_error(&e))?,
-        "hook runtime generation",
-        "Restore the protected runtime owner before starting capture.",
-    )?;
-    let admission = Admission {
-        actor: Actor::Agent(record.agent),
-        scope: Scope::Project(record.project),
-        session: Some(record.session.clone()),
-        generation: owner.generation.get(),
-    };
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
@@ -90,7 +72,39 @@ pub fn seat_project(
     home: &std::path::Path,
     secret: &se_types::Secret,
 ) -> Result<(se_types::ProjectId, se_core::project_row::ProjectRow)> {
-    use se_store::Snapshot;
+    seat_read(home, secret, |phase, seat, project| {
+        let mut read = phase
+            .into_snapshot(se_core::admission::read_scope(&seat))
+            .map_err(|e| store_error(&e))?;
+        let bound = se_core::project_row::current(&mut read, project.clone(), "seat scope")
+            .map(|row| (project, row));
+        super::execute::finish_read(bound, read.close().map_err(|e| store_error(&e)))
+    })
+}
+
+/// A launched seat's instructions source, resolved like [`seat_project`] on
+/// the seat's own pin, with the protected Owner's registry visibility.
+pub fn seat_instructions(
+    home: &std::path::Path,
+    secret: &se_types::Secret,
+    configuration: &se_config::config_policy::ConfigFile,
+) -> Result<Option<se_host::project_instructions::Source>> {
+    if configuration.projects.is_empty() {
+        return Ok(None);
+    }
+    let (_, owner) = super::select::owner_registry(home)?;
+    seat_read(home, secret, |phase, seat, _| {
+        se_host::project_instructions::on_pin(configuration, phase, &seat, owner.actor)
+    })
+}
+
+/// Check a launched seat's current session pin, then hand `read` that pin,
+/// the seat's admission and its project.
+fn seat_read<T>(
+    home: &std::path::Path,
+    secret: &se_types::Secret,
+    read: impl FnOnce(ReadPhase, Admission, se_types::ProjectId) -> Result<T>,
+) -> Result<T> {
     let super::setup::Setup::Present((_files, (_reader, phase))) =
         super::setup::inspect_phase(home, None)?
     else {
@@ -99,41 +113,49 @@ pub fn seat_project(
             "this data home has no store",
         ));
     };
+    let states = [CredentialState::Prepared, CredentialState::Active];
+    let (seat, _) = session_admission(&phase, secret, "seat scope credential", &states)?;
+    let project = scope::project(&seat)?;
+    read(phase, seat, project)
+}
+
+/// A session credential's own admission and record: present, session-purpose,
+/// unexpired and in one of `states`, under the protected runtime generation.
+/// It never falls back to Owner authority.
+fn session_admission(
+    phase: &ReadPhase,
+    secret: &se_types::Secret,
+    subject: &str,
+    states: &[CredentialState],
+) -> Result<(Admission, se_store::CredentialRecord)> {
     let record = scope::require_present(
         phase
             .credential(Sha256::digest(secret.expose()).into())
             .map_err(|e| store_error(&e))?,
-        "seat scope credential",
-        "Launch the agent again; its session pin is not recorded.",
+        subject,
+        "Use the session credential issued for this agent, or launch the agent again; do not fall back to owner authority.",
     )?;
-    if !matches!(
-        record.state,
-        CredentialState::Prepared | CredentialState::Active
-    ) || record.purpose != "session"
+    if !states.contains(&record.state)
+        || record.purpose != "session"
         || record.expires_at_us <= super::execute::now_us()?
     {
         return Err(SeError::invalid(
-            "seat scope credential",
-            "a current prepared or active session-purpose credential",
+            subject,
+            "an unexpired session-purpose credential in an admitted state; no owner fallback",
         ));
     }
     let owner = scope::require_present(
         phase.runtime_owner().map_err(|e| store_error(&e))?,
-        "seat scope generation",
+        "session runtime generation",
         "Restore the protected runtime owner.",
     )?;
     let admission = Admission {
-        actor: Actor::Agent(record.agent),
+        actor: Actor::Agent(record.agent.clone()),
         scope: Scope::Project(record.project.clone()),
-        session: Some(record.session),
+        session: Some(record.session.clone()),
         generation: owner.generation.get(),
     };
-    let mut read = phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))?;
-    let bound = se_core::project_row::current(&mut read, record.project.clone(), "seat scope")
-        .map(|row| (record.project, row));
-    super::execute::finish_read(bound, read.close().map_err(|e| store_error(&e)))
+    Ok((admission, record))
 }
 
 pub struct Caller {
@@ -152,38 +174,9 @@ pub fn observe_with_mode(
     bound: Option<&Deadline>,
 ) -> Result<Caller> {
     if let Some(secret) = &cx.session {
-        let record = scope::require_present(
-            phase
-                .credential(Sha256::digest(secret.expose()).into())
-                .map_err(|e| store_error(&e))?,
-            "session credential",
-            "Use the active session credential issued for this agent, or launch a new authenticated session; do not fall back to owner authority.",
-        )?;
-        if record.state != CredentialState::Active
-            || record.purpose != "session"
-            || record.expires_at_us <= super::execute::now_us()?
-        {
-            return Err(SeError::invalid(
-                "session credential",
-                "an active unexpired session-purpose credential; no owner fallback",
-            ));
-        }
-        let generation = match phase.runtime_owner().map_err(|e| store_error(&e))? {
-            Read::Present { value } => value.generation.get(),
-            _ => {
-                return Err(scope::unreadable(
-                    "session runtime generation",
-                    "the protected runtime owner is unavailable",
-                ));
-            }
-        };
+        let states = [CredentialState::Active];
         return Ok(Caller {
-            admission: Admission {
-                actor: Actor::Agent(record.agent),
-                scope: Scope::Project(record.project),
-                session: Some(record.session),
-                generation,
-            },
+            admission: session_admission(phase, secret, "session credential", &states)?.0,
             terminal: HumanTerminal::Refused {
                 reason: "session authority cannot become an owner terminal".into(),
             },

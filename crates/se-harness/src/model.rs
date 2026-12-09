@@ -38,6 +38,7 @@ pub struct HostLimits {
 pub struct CancellationState {
     pub _private: (),
 }
+#[derive(Clone)]
 pub struct CallContext {
     pub generation: Generation,
     pub timeout: Duration,

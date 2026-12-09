@@ -71,23 +71,16 @@ impl LaunchCoordinator {
             } else {
                 None
             };
-            let service = match original
-                .original
-                .as_deref()
-                .unwrap_or(&original.current)
-                .body
-            {
-                EventBody::SessionPrepared {
-                    surface: Some(se_store::SessionSurface::Observed),
-                    ..
-                } => format!(
+            let service = if observed_provider {
+                format!(
                     "the user-owned provider for conversation {}",
                     conversation.escape_debug()
-                ),
-                _ => format!(
+                )
+            } else {
+                format!(
                     "the externally owned Grapt service for conversation {}",
                     conversation.escape_debug()
-                ),
+                )
             };
             let reason = format!("Engine binding retired; jobs in {service} were not stopped.");
             let observed = self
@@ -131,6 +124,10 @@ impl LaunchCoordinator {
                     "the original binding is not terminal",
                 ));
             }
+            if observed_provider {
+                self.retire_observed_capture(agent, &session, admission, deadline)
+                    .await?;
+            }
             retired.push(EmbeddedRetirement {
                 session,
                 service,
@@ -139,6 +136,24 @@ impl LaunchCoordinator {
             });
         }
         Ok(retired)
+    }
+    /// A terminal adopted binding is its session's final capture, so its pin
+    /// metadata leaves with it on every stop path; a retained file per session
+    /// would fill the protected inventory. Any file stranded by a crash or
+    /// delete failure is retried by a repeat stop or swept on host restart.
+    async fn retire_observed_capture(
+        &self,
+        agent: &AgentId,
+        session: &SessionId,
+        admission: &Admission,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let identity = crate::SessionIdentity {
+            project: se_core::scope::project(admission)?,
+            agent: agent.clone(),
+            session: session.clone(),
+        };
+        self.capture.retire(identity, true, deadline).await
     }
     /// Read under target control, so a creator or captain can retire it.
     async fn embedded_binding(
@@ -202,16 +217,6 @@ impl LaunchCoordinator {
                         "Observed session {} retirement is unconfirmed: {error}",
                         identity.session
                     ));
-                } else {
-                    // Retirement is committed and its catch-up settled, and
-                    // this session leaves the binding registry, so its pin
-                    // metadata is unreachable and must not accumulate.
-                    let session = identity.session.clone();
-                    if let Err(error) = self.capture.retire(identity, true, deadline).await {
-                        pending.push(format!(
-                            "Observed session {session} capture retirement is unconfirmed: {error}"
-                        ));
-                    }
                 }
             }
         }

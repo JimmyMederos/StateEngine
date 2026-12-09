@@ -34,12 +34,6 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
     // SAFETY: CreateFileW returned a newly opened handle owned by this process.
     unsafe { owned(raw) }
 }
-pub(super) fn open_relative(root: &File, path: &str) -> io::Result<(File, Facts)> {
-    open_components(root, path, false)
-}
-pub(super) fn open_directory(root: &File, path: &str) -> io::Result<(File, Facts)> {
-    open_components(root, path, true)
-}
 pub(super) fn open_component(
     parent: &File,
     part: &str,
@@ -103,16 +97,6 @@ pub(super) fn open_component(
     let facts = verify_handle(&child, is_directory)?;
     Ok((child, facts))
 }
-fn open_components(root: &File, path: &str, last_directory: bool) -> io::Result<(File, Facts)> {
-    let mut held: Option<(File, Facts)> = None;
-    let mut components = path.split('/').peekable();
-    while let Some(part) = components.next() {
-        let is_directory = components.peek().is_some() || last_directory;
-        let parent = held.as_ref().map_or(root, |(file, _)| file);
-        held = Some(open_component(parent, part, is_directory)?);
-    }
-    held.ok_or_else(|| invalid("bounded slash-separated root-relative source path required"))
-}
 /// # Safety
 /// `raw` must be null, `INVALID_HANDLE_VALUE`, or a newly created/opened handle
 /// whose sole ownership is transferred to this call; the sentinel values are
@@ -152,4 +136,7 @@ pub(super) fn opened_revision(
 }
 pub(super) fn revision(file: &File, directory: bool) -> io::Result<NativeFileRevision> {
     se_state_files::observe_file_revision_for(file, directory)
+}
+pub(super) fn link_count(facts: &Facts) -> u64 {
+    u64::from(facts.nNumberOfLinks)
 }

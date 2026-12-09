@@ -555,18 +555,21 @@ impl McpBackend for ExternalBackend {
         )))
     }
 
-    /// Read from local configuration and store before approval, like the
-    /// seat identity; the Chief of Staff's coordination home has none.
+    /// Read locally, like the seat identity, and only once the Owner approved
+    /// this seat: an external seat is started locally, never by a remote peer.
     async fn initialize_project_instructions(
         &mut self,
         _capability: Option<Arc<Secret>>,
     ) -> Result<Option<String>> {
+        use se_host::project_instructions::{SeatOrigin, resolve};
+        if !self.external_seat_approved() {
+            return Ok(None);
+        }
         let (home, project) = (&self.spec.state_home, &self.spec.project_id);
         let configuration = super::backend::configuration(Some(home.clone()))?;
-        se_host::project_instructions::for_project(&configuration, || {
-            let row = crate::route::select::project_row(home, project)?;
-            Ok(Some((project.clone(), row)))
-        })
+        let local = SeatOrigin::Local;
+        crate::route::select::owner_read(home, |s| resolve(&configuration, s, project, local))?
+            .map_or(Ok(None), |source| source.read())
     }
 
     async fn atlas_available(&mut self, capability: Arc<Secret>) -> Result<bool> {

@@ -83,6 +83,17 @@ pub fn plan_launch<R: Snapshot>(
             next_step:"Use its current session from remote list, or ask the destination Owner to finish its existing lifecycle before starting it through pairing consent.".into(),
         })));
     }
+    // A saved conversation may hold the Owner's private instructions, which a
+    // remote peer's agent never receives.
+    let (id, name) = (plan.project.id.as_str(), plan.project.name.as_str());
+    let resumed = matches!(plan.conversation, se_types::Read::Present { .. });
+    if !plan.replayed && resumed && configuration.may_have_project_instructions(id, name) {
+        return Err(se_types::SeError::new(se_types::Detail::CapabilityInvalid(se_types::details::CapabilityInvalid {
+            subject: "remote resume".into(),
+            reason: "this project gives its local agents the Owner's private instructions, which its saved conversations may hold and a remote peer's agent never receives".into(),
+            next_step: "Launch the agent without resume for a fresh conversation, or ask the destination Owner to resume it locally.".into(),
+        })));
+    }
     plan.remote = Some(attribution);
     Ok(plan)
 }

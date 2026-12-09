@@ -173,6 +173,16 @@ pub struct ProjectConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions_file: Option<String>,
 }
+/// Which `[projects.<key>]` entry governs one project.
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectEntry<'a> {
+    /// Keyed by the project's ID: used as written.
+    Id(&'a ProjectConfig),
+    /// Keyed by the project's name, which other registered projects may share.
+    Name(&'a str, &'a ProjectConfig),
+    /// No entry names this project.
+    Unconfigured,
+}
 fn default_profiles() -> BTreeMap<String, Profile> {
     BTreeMap::from([("default".into(), Profile::default())])
 }
@@ -286,13 +296,33 @@ impl ConfigFile {
         }
         Ok(())
     }
-    /// The private instructions file configured for a project, looked up by
-    /// its ID before its name.
-    pub fn project_instructions_file(&self, project_id: &str, name: Option<&str>) -> Option<&str> {
-        [Some(project_id), name]
-            .into_iter()
-            .flatten()
-            .find_map(|key| self.projects.get(key)?.instructions_file.as_deref())
+    /// The `[projects.<key>]` entry that governs a project. An entry keyed by
+    /// the project's ID is authoritative, even without an instructions file,
+    /// which opts that project out; only without one does an entry keyed by
+    /// its name apply, and the caller must confirm that the bound project is
+    /// the only registered project with that name before using it. A key
+    /// spelled like a project ID names only that ID, never a project whose
+    /// display name happens to match it.
+    pub fn project_entry(&self, project_id: &str, name: Option<&str>) -> ProjectEntry<'_> {
+        if let Some(entry) = self.projects.get(project_id) {
+            return ProjectEntry::Id(entry);
+        }
+        let name = name.filter(|name| !name.starts_with(se_types::ProjectId::PREFIX));
+        match name.and_then(|name| self.projects.get_key_value(name)) {
+            Some((name, entry)) => ProjectEntry::Name(name, entry),
+            None => ProjectEntry::Unconfigured,
+        }
+    }
+    /// Whether an entry that could govern a project names an instructions
+    /// file. A caller withholding something rather than delivering the file
+    /// needs no namesake check.
+    pub fn may_have_project_instructions(&self, project_id: &str, name: &str) -> bool {
+        match self.project_entry(project_id, Some(name)) {
+            ProjectEntry::Id(entry) | ProjectEntry::Name(_, entry) => {
+                entry.instructions_file.is_some()
+            }
+            ProjectEntry::Unconfigured => false,
+        }
     }
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 {
@@ -629,6 +659,15 @@ mod project_tests {
         Ok(config)
     }
 
+    fn file<'a>(config: &'a ConfigFile, id: &str, name: Option<&str>) -> Option<&'a str> {
+        match config.project_entry(id, name) {
+            ProjectEntry::Id(entry) | ProjectEntry::Name(_, entry) => {
+                entry.instructions_file.as_deref()
+            }
+            ProjectEntry::Unconfigured => None,
+        }
+    }
+
     #[test]
     fn project_instructions_resolve_by_id_before_name() -> Result<()> {
         let config = parse(serde_json::json!({
@@ -636,18 +675,60 @@ mod project_tests {
             "my-project": {"instructions_file": abs("by-name.md")},
             "bare": {},
         }))?;
-        let lookup = |id, name| config.project_instructions_file(id, name);
         assert_eq!(
-            lookup("prj_fixture", Some("my-project")),
+            file(&config, "prj_fixture", Some("my-project")),
             Some(abs("by-id.md").as_str())
         );
         assert_eq!(
-            lookup("prj_other", Some("my-project")),
+            file(&config, "prj_other", Some("my-project")),
             Some(abs("by-name.md").as_str())
         );
-        assert_eq!(lookup("prj_other", None), None);
-        assert_eq!(lookup("prj_other", Some("bare")), None);
+        assert!(matches!(
+            config.project_entry("prj_other", Some("my-project")),
+            ProjectEntry::Name("my-project", _)
+        ));
+        assert!(matches!(
+            config.project_entry("prj_other", None),
+            ProjectEntry::Unconfigured
+        ));
+        assert_eq!(file(&config, "prj_other", Some("bare")), None);
         assert!(ConfigFile::default().projects.is_empty());
+        Ok(())
+    }
+
+    /// An ID entry without a file opts that project out; it never falls
+    /// through to an entry keyed by the project's name.
+    #[test]
+    fn an_id_entry_without_a_file_opts_out_of_the_name_entry() -> Result<()> {
+        let config = parse(serde_json::json!({
+            "prj_quiet": {},
+            "shared-name": {"instructions_file": abs("by-name.md")},
+        }))?;
+        assert!(matches!(
+            config.project_entry("prj_quiet", Some("shared-name")),
+            ProjectEntry::Id(ProjectConfig {
+                instructions_file: None
+            })
+        ));
+        assert_eq!(file(&config, "prj_quiet", Some("shared-name")), None);
+        Ok(())
+    }
+
+    /// A display name spelled like another project's ID never reaches that
+    /// project's ID-keyed entry.
+    #[test]
+    fn a_name_spelled_like_a_project_id_is_never_a_name_key() -> Result<()> {
+        let config = parse(serde_json::json!({
+            "prj_secret": {"instructions_file": abs("secret.md")},
+        }))?;
+        assert!(matches!(
+            config.project_entry("prj_other", Some("prj_secret")),
+            ProjectEntry::Unconfigured
+        ));
+        assert_eq!(
+            file(&config, "prj_secret", Some("anything")),
+            Some(abs("secret.md").as_str())
+        );
         Ok(())
     }
 

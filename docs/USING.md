@@ -189,24 +189,33 @@ delivery, reading or task completion.
 
 To give every agent in a project the same standing instructions without committing
 them to the repository, name a private file in the data home's `config.toml`, keyed
-by the project's name or ID (the ID wins when both are present):
+by the project's name or ID. An ID entry always wins, and an ID entry without
+`instructions_file` opts that project out. A key spelled like a project ID (`prj_...`)
+only ever names that ID, never a project whose name matches it. A name entry applies
+only while exactly one registered project has that name; when two share it, launches
+refuse until you key the entry by project ID:
 
 ```toml
 [projects.my-project]
 instructions_file = "/absolute/path/to/instructions.md"
 ```
 
-The file must be an absolute path to a UTF-8 regular file of at most 64 KiB. Agents
-receive it after the StateEngine operating prompt: Claude Code and external seats
-in MCP `initialize`, Codex as its thread's developer instructions (after any
+The file must be an absolute path to a UTF-8 regular file of at most 64 KiB, named
+by its real path with no symbolic link anywhere along it, with no second hard link,
+and outside every root of the project's repository, which its agents can change.
+Agents receive it after the StateEngine operating prompt: Claude Code and external
+seats in MCP `initialize`, Codex as its thread's developer instructions (after any
 `developer_instructions` in your own Codex configuration), and ACP agents in their
 first prompt. MCP `initialize` refuses, rather than truncates, instructions past the
 negotiated reply limit. A launch refuses, naming the file and the cause, when the
 configured file is missing, unreadable, too large or not UTF-8. The Chief of Staff's
-coordination home is not a repository project and never receives one. Run `se down`
-and `se up` after changing the entry; edits to the file itself apply to the next
-launch. Removing the entry applies to new Codex threads; a resumed Codex thread may
-keep its earlier instructions until you start it fresh.
+coordination home is not a repository project and never receives one, nor does an
+agent launched or delegated by a remote peer, or an external seat before you approve
+it. A remote peer cannot resume a saved conversation in such a project, since that
+conversation may already hold the file; it can still launch a fresh one. Run
+`se down` and `se up` after changing the entry; edits to the file itself apply to
+the next launch. Removing the entry applies to new Codex threads; a resumed Codex
+thread may keep its earlier instructions until you start it fresh.
 
 ## MCP tool arguments
 

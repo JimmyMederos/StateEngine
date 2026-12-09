@@ -108,17 +108,24 @@ pub struct StopPlan {
     pub projects: Vec<Named<ProjectId>>,
     pub targets: Vec<ControlAgent>,
 }
-pub(crate) fn budget(after: Option<se_types::Cursor>) -> Result<ReadBudget> {
+pub(crate) fn page_budget(
+    after: Option<se_types::Cursor>,
+    subject: &str,
+    deadline: Duration,
+) -> Result<ReadBudget> {
     Ok(ReadBudget {
         page: PageRequest {
             after,
             limit: NonZeroU32::new(100)
-                .ok_or_else(|| SeError::invalid("control page", "positive limit"))?,
+                .ok_or_else(|| SeError::invalid(subject, "positive limit"))?,
             max_bytes: NonZeroU32::new(1024 * 1024)
-                .ok_or_else(|| SeError::invalid("control page", "positive bytes"))?,
+                .ok_or_else(|| SeError::invalid(subject, "positive bytes"))?,
         },
-        deadline: Duration::from_millis(250),
+        deadline,
     })
+}
+pub(crate) fn budget(after: Option<se_types::Cursor>) -> Result<ReadBudget> {
+    page_budget(after, "control page", Duration::from_millis(250))
 }
 pub fn projects<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<Vec<Named<ProjectId>>> {
     if let Scope::Project(id) = &cx.admission.scope {
@@ -139,34 +146,11 @@ pub fn projects<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<Vec<Named<ProjectId>>
         ));
     }
     let mut result = Vec::new();
-    let mut after = None;
-    for _ in 0..64 {
-        let page = cx
-            .read
-            .projects(budget(after)?)
-            .map_err(|e| store_error(&e))?;
-        result.extend(
-            page.items()
-                .iter()
-                .map(|record| project_name(&record.current.body))
-                .collect::<Result<Vec<_>>>()?,
-        );
-        if let Some(next) = page.next() {
-            after = Some(next.clone());
-            continue;
-        }
-        if !page.window().complete() {
-            return Err(scope::unreadable(
-                "project control inventory",
-                "finite window is incomplete",
-            ));
-        }
-        return Ok(result);
-    }
-    Err(scope::unreadable(
-        "project control inventory",
-        "more than 6400 projects; select one project explicitly",
-    ))
+    crate::project_row::each_project(cx.read, "project control inventory", budget, |record| {
+        result.push(project_name(&record.current.body)?);
+        Ok(())
+    })?;
+    Ok(result)
 }
 fn project_name(body: &EventBody<se_store::StoredText>) -> Result<Named<ProjectId>> {
     match body {

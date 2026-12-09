@@ -99,10 +99,10 @@ def move_project(f):
 class Bridge:
     """The Owner's `se mcp --stdio --as SEAT` external bridge."""
 
-    def __init__(self, f, seat):
+    def __init__(self, f, seat, *extra):
         self.log = (f.log_root / f"bridge-{seat}.stderr").open("wb")
         self.process = subprocess.Popen(
-            [str(f.se), "--home", str(f.home), "mcp", "--stdio", "--as", seat],
+            [str(f.se), "--home", str(f.home), "mcp", "--stdio", "--as", seat, *extra],
             cwd=f.repo, env=f.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         self.buffer, self.next = b"", 0
 

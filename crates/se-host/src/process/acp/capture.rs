@@ -30,9 +30,9 @@ impl LaunchCoordinator {
             )
         })?)?
         .clone();
-        let progress = &work.retirement;
-        let final_capture =
-            progress.process_retired || work.custody.reconciled || progress.session_retired;
+        let final_capture = work.retirement.process_retired
+            || work.custody.reconciled
+            || work.retirement.session_retired;
         if final_capture {
             self.drain_final_acp(work, &binding, deadline).await?;
         }
@@ -48,60 +48,62 @@ impl LaunchCoordinator {
             .ok_or_else(|| error("ACP capture", "original source absent"))?;
         let incarnation = binding.source()?;
         let admission = self.session_admission(work);
-        let mut groups = observation
-            .completed
-            .iter()
-            .map(|request| Ok((Some(*request), binding.items(*request)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let interrupted = if final_capture {
-            binding.interrupted_items()?
-        } else {
-            None
-        };
-        let incomplete = interrupted.is_some();
-        if let Some(items) = interrupted {
-            groups.push((None, items));
-        }
-        for (request, items) in groups {
-            let mut offset = binding.offset();
-            for item in items {
-                let length = item.bytes.len() as u64;
-                let end = offset
-                    .checked_add(length)
-                    .ok_or_else(|| error("ACP capture", "source range overflow"))?;
-                let position = Position { offset, length };
-                let capture = ItemCapture {
-                    text: item.body(position.clone())?,
-                    digest: Sha256::digest(&item.bytes).into(),
-                    session: work.meta.session.clone(),
-                    native_identity: binding.identity.clone(),
-                    conversation: conversation.clone(),
-                    incarnation: incarnation.clone(),
-                    recovery_owner: final_capture.then(|| work.meta.owner.clone()),
-                    source,
-                    position,
-                    end,
-                    vendor: item.vendor,
-                    role: item.role,
-                    facts: item.facts,
-                };
-                let result = super::super::mail::commit::step(
-                    &self.store,
-                    admission.clone(),
-                    deadline,
-                    move |_, cx| capture.plan(cx),
-                    read_captured,
-                )
-                .await?;
-                if let Some(event) = result {
-                    work.capture.last_event = Some(event);
+        let mut incomplete = false;
+        // Phase 0 commits completed turns before phase 1 reads the interrupted prefix.
+        for phase in 0..=usize::from(final_capture) {
+            let groups = if phase == 0 {
+                observation
+                    .completed
+                    .iter()
+                    .map(|request| Ok((Some(*request), binding.items(*request)?)))
+                    .collect::<Result<Vec<_>>>()?
+            } else if let Some(items) = binding.interrupted_items()? {
+                incomplete = true;
+                vec![(None, items)]
+            } else {
+                Vec::new()
+            };
+            for (request, items) in groups {
+                let mut offset = binding.offset();
+                for item in items {
+                    let length = item.bytes.len() as u64;
+                    let end = offset
+                        .checked_add(length)
+                        .ok_or_else(|| error("ACP capture", "source range overflow"))?;
+                    let position = Position { offset, length };
+                    let capture = ItemCapture {
+                        text: item.body(position.clone())?,
+                        digest: Sha256::digest(&item.bytes).into(),
+                        session: work.meta.session.clone(),
+                        native_identity: binding.identity.clone(),
+                        conversation: conversation.clone(),
+                        incarnation: incarnation.clone(),
+                        recovery_owner: final_capture.then(|| work.meta.owner.clone()),
+                        source,
+                        position,
+                        end,
+                        vendor: item.vendor,
+                        role: item.role,
+                        facts: item.facts,
+                    };
+                    let result = super::super::mail::commit::step(
+                        &self.store,
+                        admission.clone(),
+                        deadline,
+                        move |_, cx| capture.plan(cx),
+                        read_captured,
+                    )
+                    .await?;
+                    if let Some(event) = result {
+                        work.capture.last_event = Some(event);
+                    }
+                    offset = end;
                 }
-                offset = end;
-            }
-            // The canonical writer continuation has read back every exact item.
-            match request {
-                Some(request) => binding.acknowledge(request, offset)?,
-                None => binding.acknowledge_interrupted(offset),
+                // The canonical writer continuation has read back every exact item.
+                match request {
+                    Some(request) => binding.acknowledge(request, offset)?,
+                    None => binding.acknowledge_interrupted(offset),
+                }
             }
         }
         if let Some(failure) = observation.failure {

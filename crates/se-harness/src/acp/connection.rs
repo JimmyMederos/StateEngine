@@ -583,7 +583,7 @@ async fn join(jobs: &tokio::sync::Mutex<JoinSet<()>>, until: Instant) -> Result<
     }
     Ok(())
 }
-pub(super) fn until(cx: &CallContext) -> Result<Instant> {
+pub(crate) fn until(cx: &CallContext) -> Result<Instant> {
     Instant::now()
         .checked_add(cx.timeout)
         .ok_or_else(|| failure("ACP deadline", "invalid call bound"))

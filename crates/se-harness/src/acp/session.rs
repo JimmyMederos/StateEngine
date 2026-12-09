@@ -540,8 +540,10 @@ impl Session {
         }
         Ok(())
     }
-    /// Native stream custody can finish even when protocol completion failed.
-    /// The coordinator must separately retain and publish that capture outcome.
+    /// Native stream custody can finish even when protocol completion failed:
+    /// an incomplete protocol EOF becomes this session's recorded failure, so
+    /// capture saves every observed turn before reporting it and teardown is
+    /// never wedged on a stream that can no longer complete.
     pub async fn drain_stream(&self, cx: &CallContext) -> Result<()> {
         let until = super::connection::until(cx)?;
         let mut changed = self.connection.subscribe();
@@ -550,10 +552,8 @@ impl Session {
             if observation.stdout_terminal {
                 self.synchronize(until).await?;
                 if !observation.stdout_complete {
-                    return Err(failure(
-                        "ACP capture",
-                        "stdout did not reach a complete protocol EOF",
-                    ));
+                    let incomplete = "stdout did not reach a complete protocol EOF";
+                    return self.fail(failure("ACP capture", incomplete).body);
                 }
                 return Ok(());
             }
@@ -568,10 +568,8 @@ impl Session {
     pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
         let transport = self.connection.diagnostics()?;
         let state = self.lock()?;
-        if !transport.stdout_terminal
-            || !transport.stdout_complete
-            || state.processed < transport.events_queued
-        {
+        let eof_settled = transport.stdout_complete || state.failure.is_some();
+        if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
             return Err(failure(
                 "ACP interrupted capture",
                 "complete stream drain is unproved",

@@ -369,3 +369,46 @@ async fn an_agent_that_stops_reading_cannot_grow_the_backlog_past_its_byte_budge
     assert_eq!(f.io.reads.load(Ordering::Acquire) - before, FRAMES + 3);
     f.stop().await
 }
+
+/// A stdout that failed before its protocol EOF must not wedge teardown: the
+/// drain settles, keeping the incomplete stream as the session's recorded
+/// failure for capture to report, `interrupted_prefix` captures any active
+/// partial prompt with that failure embedded, and the owner's close completes.
+#[tokio::test]
+async fn an_incomplete_stdout_eof_still_lets_the_owner_close_complete() -> Check {
+    let f = Fixture::ready().await?;
+    let first = f.prompt().await?;
+    let _ = f.finish(first, "end_turn").await?;
+    let _in_flight = f
+        .session
+        .prompt("key-2".into(), "in-flight prompt".into(), cx()?)
+        .await?;
+    f.io.output
+        .send(StreamRead::Failed {
+            bytes: Vec::new(),
+            error: fault("the agent's stdout broke mid-stream").body,
+        })
+        .map_err(|_| "stdout closed")?;
+    f.io.error
+        .send(StreamRead::Eof)
+        .map_err(|_| "stderr closed")?;
+    f.session.drain_stream(&cx()?).await?;
+    assert!(f.session.drain(&cx()?).await.is_err());
+    assert_eq!(f.session.observe()?.completed, vec![first]);
+    let (_, prefix) = f
+        .session
+        .interrupted_prefix()?
+        .ok_or("active prompt was not returned as an interrupted prefix")?;
+    assert!(
+        !prefix["failure"].is_null(),
+        "interrupted prefix must embed the recorded incomplete-EOF failure"
+    );
+    f.session.close(cx()?).await?;
+    let failure = f
+        .session
+        .observe()?
+        .failure
+        .ok_or("the incomplete EOF was not recorded")?;
+    assert!(!failure.message().is_empty());
+    Ok(())
+}

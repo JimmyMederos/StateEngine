@@ -188,6 +188,30 @@ pub(crate) fn validate_stop_write(
 }
 
 impl ReadPhase {
+    /// Whether this exact session was started for a remote peer, as a remote
+    /// launch or a remote delegated worker. A store that predates recorded
+    /// remote launches has started none.
+    pub fn session_launched_remotely(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        session: &se_types::SessionId,
+    ) -> StoreResult<bool> {
+        if self.info.schema_version < 11 {
+            return Ok(false);
+        }
+        let Some(session) = crate::identity::canonical(session.as_str()) else {
+            return Ok(false);
+        };
+        let (project, agent) = super::delegate::principal_key(&self.db, project, agent)?;
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_launch_attribution WHERE project_id=? AND agent_id=? AND session_id=?)",
+                rusqlite::params![project, agent, session],
+                |r| r.get(0),
+            )
+            .map_err(sql)
+    }
     /// Find a launch of this exact session that the current caller may stop.
     pub fn remote_launched_session(
         &self,

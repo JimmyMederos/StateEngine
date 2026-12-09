@@ -46,6 +46,67 @@ pub fn current<S: se_store::Snapshot>(
     read(&record).map_err(|why| crate::scope::unreadable(subject, why))
 }
 
+/// Visit every active project record in an Owner-visibility snapshot's
+/// complete paged inventory, read under `budget`. An incomplete, stalled or
+/// over-long inventory is a named refusal, never a partial answer.
+pub fn each_project<S: se_store::Snapshot>(
+    snapshot: &mut S,
+    subject: &str,
+    budget: fn(Option<se_types::Cursor>) -> se_types::Result<se_store::ReadBudget>,
+    mut visit: impl FnMut(&ProjectionRecord) -> se_types::Result<()>,
+) -> se_types::Result<()> {
+    let refuse = |why| crate::scope::unreadable(subject, why);
+    let mut after = None;
+    for _ in 0..64 {
+        let page = snapshot
+            .projects(budget(after)?)
+            .map_err(|e| crate::store_error::store_error(&e))?;
+        page.items().iter().try_for_each(&mut visit)?;
+        match page.next() {
+            Some(_) if page.items().is_empty() => return Err(refuse("nonprogressing inventory")),
+            Some(next) => after = Some(next.clone()),
+            None if page.window().complete() => return Ok(()),
+            None => return Err(refuse("finite window is incomplete")),
+        }
+    }
+    Err(refuse(
+        "more than 6400 projects; select one project explicitly",
+    ))
+}
+
+/// The IDs of every active repository project named `name`, so a caller can
+/// prove its bound project is the only one rather than guess between two
+/// folders that share a name.
+pub fn repositories_named<S: se_store::Snapshot>(
+    snapshot: &mut S,
+    name: &str,
+) -> se_types::Result<Vec<se_types::ProjectId>> {
+    let mut named = Vec::new();
+    let budget = crate::ops::stop_plan::budget;
+    each_project(snapshot, "registered project names", budget, |record| {
+        match read(record)
+            .map_err(|why| crate::scope::unreadable("registered project names", why))?
+        {
+            ProjectRow::Repository { name: found, .. } if found == name => {
+                match &record.current.header.scope {
+                    se_store::Scope::Project(project) => named.push(project.clone()),
+                    se_store::Scope::Registry => {
+                        return Err(crate::scope::unreadable(
+                            "registered project names",
+                            "a repository row is scoped to the registry",
+                        ));
+                    }
+                }
+            }
+            ProjectRow::Repository { .. }
+            | ProjectRow::CoordinationHome { .. }
+            | ProjectRow::Removed { .. } => {}
+        }
+        Ok(())
+    })?;
+    Ok(named)
+}
+
 /// Fold a project row from its original and current events. The error names
 /// why the row is not a project row at all, never a fallback guess.
 pub fn read(record: &ProjectionRecord) -> Result<ProjectRow, &'static str> {

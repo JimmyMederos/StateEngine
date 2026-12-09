@@ -16,7 +16,79 @@ pub fn with_readable_regular_file<T>(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("installed file name is not UTF-8"))?;
-    let root = NativeSourceRoot::open(parent)?;
+    read_retained(&NativeSourceRoot::open(parent)?, name, read)
+}
+
+/// Like [`with_readable_regular_file`], for a file another principal may be
+/// able to replace: every component below the filesystem root is opened
+/// without following links, so a symbolic link (or reparse point) anywhere
+/// on the path is refused rather than resolved to a file it was never named.
+/// A file with a second hard link is refused too, since that link may sit in
+/// a folder the other principal can write and name any file it can see.
+pub fn with_readable_regular_file_without_links<T>(
+    path: &Path,
+    read: impl FnOnce(&mut NativeRootFile<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    use std::path::Component;
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
+    let mut root = std::path::PathBuf::new();
+    let mut relative = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir if relative.is_empty() => {
+                root.push(component.as_os_str());
+            }
+            Component::Normal(name) => relative.push(
+                name.to_str()
+                    .ok_or_else(|| invalid("file path is not UTF-8"))?,
+            ),
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                return Err(invalid("a normalized absolute file path is required"));
+            }
+        }
+    }
+    if !root.is_absolute() || relative.is_empty() {
+        return Err(invalid("a normalized absolute file path is required"));
+    }
+    let root = NativeSourceRoot::open(&root)?;
+    read_retained(&root, &relative.join("/"), |file| {
+        if file.link_count() != 1 {
+            return Err(invalid("a file with exactly one hard link is required"));
+        }
+        read(file)
+    })
+}
+
+/// Whether the directory `root` is an ancestor of `path`, compared by
+/// filesystem identity (volume and file ID) so a short-name, verbatim or UNC
+/// spelling of the same folder still matches. A missing root contains nothing.
+pub fn directory_contains(root: &Path, path: &Path) -> io::Result<bool> {
+    let identity = |directory: &Path| NativeSourceRoot::open(directory)?.physical_identity();
+    let root = match crate::canonicalize_path(root).and_then(|root| identity(&root)) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for ancestor in path.ancestors().skip(1).filter(|a| a.is_absolute()) {
+        match identity(ancestor) {
+            Ok(found) if found == root => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// Read one no-follow open below `root`, refusing a file replaced meanwhile.
+fn read_retained<T>(
+    root: &NativeSourceRoot,
+    name: &str,
+    read: impl FnOnce(&mut NativeRootFile<'_>) -> io::Result<T>,
+) -> io::Result<T> {
     let mut file = root
         .open_relative(name)?
         .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;

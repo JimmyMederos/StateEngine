@@ -22,12 +22,6 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
     };
     owned(fd)
 }
-pub(super) fn open_relative(root: &File, path: &str) -> io::Result<(File, Facts)> {
-    open_components(root, path, false)
-}
-pub(super) fn open_directory(root: &File, path: &str) -> io::Result<(File, Facts)> {
-    open_components(root, if path.is_empty() { "." } else { path }, true)
-}
 pub(super) fn open_component(
     parent: &File,
     part: &str,
@@ -54,16 +48,6 @@ pub(super) fn open_component(
     }
     Ok((child, m))
 }
-fn open_components(root: &File, path: &str, last_directory: bool) -> io::Result<(File, Facts)> {
-    let mut held: Option<(File, Facts)> = None;
-    let mut components = path.split('/').peekable();
-    while let Some(part) = components.next() {
-        let is_directory = components.peek().is_some() || last_directory;
-        let parent = held.as_ref().map_or(root, |(file, _)| file);
-        held = Some(open_component(parent, part, is_directory)?);
-    }
-    held.ok_or_else(|| invalid("bounded slash-separated root-relative source path required"))
-}
 fn owned(fd: libc::c_int) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -83,4 +67,8 @@ pub(super) fn opened_revision(
 }
 pub(super) fn revision(file: &File, directory: bool) -> io::Result<NativeFileRevision> {
     se_state_files::observe_file_revision_for(file, directory)
+}
+pub(super) fn link_count(facts: &Facts) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    facts.nlink()
 }

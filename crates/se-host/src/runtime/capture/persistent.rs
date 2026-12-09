@@ -1,8 +1,11 @@
 //! Owner-protected recovery metadata for a previously trusted bind. A hook
 //! never creates this file or replaces its native path/incarnation.
 use super::*;
-use se_core::store_error::store_error;
-use se_store::{RuntimeLease, Snapshot};
+use se_core::{
+    scope::{require_present, unreadable},
+    store_error::store_error,
+};
+use se_store::{Actor, Admission, EventBody, RuntimeLease, Scope, SessionSurface, Snapshot};
 use std::{
     io::{Read as _, Write as _},
     path::Path,
@@ -31,6 +34,13 @@ struct Record {
     forked_from: Option<se_types::ProviderSessionId>,
 }
 impl Record {
+    fn identity(&self) -> crate::SessionIdentity {
+        crate::SessionIdentity {
+            project: self.project.clone(),
+            agent: self.agent.clone(),
+            session: self.session.clone(),
+        }
+    }
     fn from_source(source: &BoundTranscript) -> Self {
         let binding = &source.binding;
         Self {
@@ -47,22 +57,25 @@ impl Record {
     }
     fn open(self) -> Result<BoundTranscript> {
         let path = self.path.to_local()?;
-        let pin=se_proc::NativeSourcePin::open(&path).map_err(native_error)?
-            .ok_or_else(||se_core::scope::unreadable("trusted capture binding","the previously adopted native file is absent; preserve its old committed cursor"))?;
+        let pin = se_proc::NativeSourcePin::open(&path)
+            .map_err(native_error)?
+            .ok_or_else(|| {
+                unreadable(
+                    "trusted capture binding",
+                    "the previously adopted native file is absent; preserve its old committed cursor",
+                )
+            })?;
         if se_types::Sha256::from_bytes(pin.identity()) != self.file_identity {
-            return Err(se_core::scope::unreadable(
+            return Err(unreadable(
                 "trusted capture binding",
                 "the previously adopted file incarnation changed; an explicit trusted rebind is required",
             ));
         }
+        let identity = self.identity();
         Ok(BoundTranscript {
             binding: crate::TranscriptPin {
                 forked_from: self.forked_from,
-                identity: crate::SessionIdentity {
-                    project: self.project,
-                    agent: self.agent,
-                    session: self.session,
-                },
+                identity,
                 conversation: self.conversation,
                 path: self.path,
                 file_identity: self.file_identity,
@@ -74,49 +87,31 @@ impl Record {
         })
     }
 }
+fn se(error: Box<se_store::StoreError>) -> SeError {
+    store_error(&error)
+}
 fn directory(lease: &HostLease) -> Result<std::path::PathBuf> {
     let path = lease.files.0.root().join(DIRECTORY);
-    lease
-        .files()
-        .prepare_directory(&path)
-        .map_err(|error| store_error(&error))?;
+    lease.files().prepare_directory(&path).map_err(se)?;
     Ok(path)
 }
 fn read(lease: &HostLease, path: &Path) -> Result<Option<Vec<u8>>> {
-    let file = match lease
-        .files()
-        .readback(path)
-        .map_err(|error| store_error(&error))?
-    {
+    let file = match lease.files().readback(path).map_err(se)? {
         Read::Present { value } => value,
         Read::Absent { .. } => return Ok(None),
         other => {
-            return se_core::scope::require_present(other, "protected transcript binding", "Restore access to the original protected transcript binding in this data home; preserve the trusted file identity and committed capture cursor.")
+            return require_present(other, "protected transcript binding", "Restore access to the original protected transcript binding in this data home; preserve the trusted file identity and committed capture cursor.")
                 .map(|_: std::fs::File| None);
         }
     };
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| {
-            se_core::scope::unreadable("protected transcript binding", &error.to_string())
-                .with_cause(error)
-        })?;
-    if bytes.len() > MAX_BYTES {
-        return Err(SeError::too_large(
-            "protected transcript binding",
-            MAX_BYTES,
-            bytes.len(),
-        ));
-    }
+        .map_err(|e| unreadable("protected transcript binding", &e.to_string()).with_cause(e))?;
+    check_size(&bytes)?;
     Ok(Some(bytes))
 }
-pub(super) fn publish(lease: &HostLease, source: &BoundTranscript) -> Result<()> {
-    let directory = directory(lease)?;
-    let path = directory.join(format!("{}.json", source.binding.identity.session));
-    let bytes = serde_json::to_vec(&Record::from_source(source)).map_err(|error| {
-        se_core::scope::unreadable("transcript binding codec", &error.to_string())
-    })?;
+fn check_size(bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_BYTES {
         return Err(SeError::too_large(
             "protected transcript binding",
@@ -124,59 +119,65 @@ pub(super) fn publish(lease: &HostLease, source: &BoundTranscript) -> Result<()>
             bytes.len(),
         ));
     }
+    Ok(())
+}
+fn read_required(lease: &HostLease, path: &Path, subject: &str, why: &str) -> Result<Vec<u8>> {
+    read(lease, path)?.ok_or_else(|| unreadable(subject, why))
+}
+pub(super) fn publish(lease: &HostLease, source: &BoundTranscript) -> Result<()> {
+    let dir = directory(lease)?;
+    let path = dir.join(format!("{}.json", source.binding.identity.session));
+    let bytes = serde_json::to_vec(&Record::from_source(source))
+        .map_err(|e| unreadable("transcript binding codec", &e.to_string()))?;
+    check_size(&bytes)?;
     if let Some(prior) = read(lease, &path)? {
         return same(&prior, &bytes);
     }
-    let staging = lease
-        .files()
-        .create_staging(&directory)
-        .map_err(|error| store_error(&error))?;
+    let staging = lease.files().create_staging(&dir).map_err(se)?;
     let mut file = staging.file;
     // Publication flushes the staged data before moving its name.
-    file.write_all(&bytes).map_err(|error| {
-        se_core::scope::unreadable("publish transcript binding", &error.to_string())
-            .with_cause(error)
-    })?;
+    file.write_all(&bytes)
+        .map_err(|e| unreadable("publish transcript binding", &e.to_string()).with_cause(e))?;
     drop(file);
     match lease.files().publish_no_replace(&staging.path, &path) {
         Ok(()) => (),
         Err(error) if error.code == se_store::StoreErrorCode::AlreadyExists => {
-            let winner = read(lease, &path)?.ok_or_else(|| {
-                se_core::scope::unreadable(
-                    "transcript binding race",
-                    "published winner disappeared",
-                )
-            })?;
+            let winner = read_required(
+                lease,
+                &path,
+                "transcript binding race",
+                "published winner disappeared",
+            )?;
             let match_result = same(&winner, &bytes);
             let expected = sha2::Sha256::digest(&bytes).into();
             lease
                 .files()
                 .remove_owned(&staging.path, expected)
-                .map_err(|error| store_error(&error))?;
+                .map_err(se)?;
             match_result?;
         }
-        Err(error) => return Err(store_error(&error)),
+        Err(error) => return Err(se(error)),
     }
-    let observed = read(lease, &path)?.ok_or_else(|| {
-        se_core::scope::unreadable(
+    same(
+        &read_required(
+            lease,
+            &path,
             "transcript binding publication",
             "protected readback is absent",
-        )
-    })?;
-    same(&observed, &bytes)
+        )?,
+        &bytes,
+    )
+}
+fn decode_record(bytes: &[u8]) -> Result<Record> {
+    serde_json::from_slice(bytes)
+        .map_err(|error| unreadable("protected transcript binding", &error.to_string()))
 }
 pub(super) fn retire(lease: &HostLease, identity: &crate::SessionIdentity) -> Result<()> {
     let path = directory(lease)?.join(format!("{}.json", identity.session));
     let Some(bytes) = read(lease, &path)? else {
         return Ok(());
     };
-    let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
-        se_core::scope::unreadable("protected transcript binding", &error.to_string())
-    })?;
-    if record.session != identity.session
-        || record.project != identity.project
-        || record.agent != identity.agent
-    {
+    if decode_record(&bytes)?.identity() != *identity {
         return Err(SeError::invalid(
             "capture retirement",
             "the exact protected project, agent and session",
@@ -185,11 +186,11 @@ pub(super) fn retire(lease: &HostLease, identity: &crate::SessionIdentity) -> Re
     lease
         .files()
         .remove_owned(&path, sha2::Sha256::digest(&bytes).into())
-        .map_err(|error| store_error(&error))
+        .map_err(se)
 }
 fn same(a: &[u8], b: &[u8]) -> Result<()> {
     if a != b {
-        return Err(se_core::scope::unreadable(
+        return Err(unreadable(
             "trusted transcript rebind",
             "the exact original protected binding must remain unchanged; a hook cannot rotate it",
         ));
@@ -203,20 +204,23 @@ pub(super) fn restore(
     deadline: &Deadline,
 ) -> Result<CaptureRestoreReport> {
     let mut report = CaptureRestoreReport::default();
-    let paths = directory(lease).and_then(|directory| {
+    let mut quarantine = |session: Option<SessionId>, error: SeError| -> Result<()> {
+        bindings.quarantine(session.clone(), error.body.clone())?;
+        report.unavailable.push(CaptureUnavailable {
+            session,
+            error: error.body,
+        });
+        Ok(())
+    };
+    let paths = match directory(lease).and_then(|directory| {
         lease
             .files()
             .list_owned(&directory, bindings.maximum)
-            .map_err(|error| store_error(&error))
-    });
-    let paths = match paths {
+            .map_err(se)
+    }) {
         Ok(paths) => paths,
         Err(error) => {
-            bindings.quarantine(None, error.body.clone())?;
-            report.unavailable.push(CaptureUnavailable {
-                session: None,
-                error: error.body,
-            });
+            quarantine(None, error)?;
             return Ok(report);
         }
     };
@@ -235,24 +239,24 @@ pub(super) fn restore(
                 )
             })?;
             let record = read_record(lease, session)?;
-            // Ended sessions are reopened only by an explicit final-capture
-            // recovery. Startup must not pin every historical transcript.
-            if !active(context, &record)? {
-                return Ok(false);
+            match session_state(context, &record)? {
+                SessionState::Active => {
+                    restore_record(context, bindings, record, deadline)?;
+                    Ok(true)
+                }
+                SessionState::TerminalObserved => {
+                    // Terminal observed bindings completed catch-up before retiring;
+                    // sweep stranded files so they cannot exhaust bindings.maximum.
+                    retire(lease, &record.identity())?;
+                    Ok(false)
+                }
+                SessionState::TerminalManaged => Ok(false),
             }
-            restore_record(context, bindings, record, deadline)?;
-            Ok(true)
         })();
         match result {
             Ok(true) => report.restored += 1,
             Ok(false) => (),
-            Err(error) => {
-                bindings.quarantine(session.clone(), error.body.clone())?;
-                report.unavailable.push(CaptureUnavailable {
-                    session,
-                    error: error.body,
-                });
-            }
+            Err(error) => quarantine(session, error)?,
         }
     }
     Ok(report)
@@ -270,15 +274,8 @@ pub(super) fn restore_session(
 }
 fn read_record(lease: &HostLease, session: &SessionId) -> Result<Record> {
     let path = directory(lease)?.join(format!("{session}.json"));
-    let bytes = read(lease, &path)?.ok_or_else(|| {
-        se_core::scope::unreadable(
-            "capture restoration",
-            "the original protected binding is absent",
-        )
-    })?;
-    let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
-        se_core::scope::unreadable("protected transcript binding", &error.to_string())
-    })?;
+    let why = "the original protected binding is absent";
+    let record = decode_record(&read_required(lease, &path, "capture restoration", why)?)?;
     if &record.session != session {
         return Err(SeError::invalid(
             "transcript binding filename",
@@ -297,28 +294,44 @@ fn restore_record(
     source::validate(context, &mut source, deadline)?;
     bindings.insert(source, None)
 }
-fn active(context: &ExecutionContext, record: &Record) -> Result<bool> {
-    let admission = se_store::Admission {
-        scope: se_store::Scope::Project(record.project.clone()),
-        actor: se_store::Actor::Agent(record.agent.clone()),
+enum SessionState {
+    Active,
+    TerminalObserved,
+    TerminalManaged,
+}
+
+fn session_state(context: &ExecutionContext, record: &Record) -> Result<SessionState> {
+    let admission = Admission {
+        scope: Scope::Project(record.project.clone()),
+        actor: Actor::Agent(record.agent.clone()),
         session: Some(record.session.clone()),
         generation: context.generation.get(),
     };
     let mut read =
         super::super::executor::checked_pooled_phase(&context.reads, context.generation)?
             .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|error| store_error(&error))?;
+            .map_err(se)?;
     let result = (|| {
-        let session = se_core::scope::require_present(
-            read.session(record.session.clone())
-                .map_err(|error| store_error(&error))?,
+        let session = require_present(
+            read.session(record.session.clone()).map_err(se)?,
             "capture recovery session",
             "Restore the exact protected session before reopening its transcript.",
         )?;
+        let origin = &session.original.as_deref().unwrap_or(&session.current).body;
+        let observed = matches!(
+            origin,
+            EventBody::SessionPrepared {
+                surface: Some(SessionSurface::Observed),
+                ..
+            }
+        );
         match session.current.body {
-            se_store::EventBody::SessionActivated { .. } => Ok(true),
-            se_store::EventBody::SessionEnded { .. }
-            | se_store::EventBody::SessionRevoked { .. } => Ok(false),
+            EventBody::SessionActivated { .. } => Ok(SessionState::Active),
+            EventBody::SessionEnded { .. } | EventBody::SessionRevoked { .. } => Ok(if observed {
+                SessionState::TerminalObserved
+            } else {
+                SessionState::TerminalManaged
+            }),
             _ => Err(SeError::invalid(
                 "capture recovery session",
                 "an activated or terminal session",

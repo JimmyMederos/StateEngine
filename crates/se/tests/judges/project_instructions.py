@@ -66,12 +66,17 @@ def run(f):
     print("ok 2 - a launched seat's stdio and HTTP initialize carry the section once", flush=True)
     f.ok("--project", f.project, "agent", "add", "Ext", "--external", "--provider", "claude",
          "--model", "claude-sonnet-5-5")
+    pending = Bridge(f, "Ext", "--require-approval")
+    assert_section(pending.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                                  "clientInfo": {"name": "judge", "version": "1"}}),
+                   "unapproved external seat", False)
+    pending.close()
     bridge = Bridge(f, "Ext")
     assert_section(bridge.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                                  "clientInfo": {"name": "judge", "version": "1"}}),
                    "external seat", True)
     bridge.close()
-    print("ok 3 - an external seat's bridge initialize carries the section", flush=True)
+    print("ok 3 - an external seat receives instructions only after approval", flush=True)
     f.ok("--key", str(uuid.uuid4()), "chief", "init", "--provider", "claude")
     launched = f.ok("chief", "launch", "--detach", "--task", "Chief judge")
     assert launched["state"] == "running", launched

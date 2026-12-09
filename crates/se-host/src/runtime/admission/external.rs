@@ -308,9 +308,13 @@ impl AdmissionContext {
         request: ExternalRequest,
     ) -> Result<ExternalCall> {
         request.validate()?;
-        let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
+        let mut pin = Some(self.reads.read_phase().map_err(|e| store_error(&e))?);
         let res = (|| {
-            self.check_generation(&phase)?;
+            self.check_generation(owner::pinned(&mut pin)?)?;
+            let caller = (peer, connection, override_authority, grant, presence);
+            let mut require_owner = |op: &str| -> Result<()> {
+                self.require_external_owner(owner::pinned(&mut pin)?, caller, op)
+            };
             match request {
                 ExternalRequest::ClaimOpen => {
                     self.admit_claim_open(peer, connection, override_authority, grant)
@@ -319,13 +323,9 @@ impl AdmissionContext {
                     self.admit_claim_wait(peer, connection, override_authority, grant, claim_id)
                 }
                 ExternalRequest::List { project } => {
-                    self.require_external_owner(
-                        &mut phase,
-                        (peer, connection, override_authority, grant, presence),
-                        "external.list",
-                    )?;
+                    require_owner("external.list")?;
                     let chief_home = match project {
-                        Some(_) => self.coordination_home()?,
+                        Some(_) => self.coordination_home(&mut pin)?,
                         None => None,
                     };
                     Ok(ExternalCall::List {
@@ -334,27 +334,15 @@ impl AdmissionContext {
                     })
                 }
                 ExternalRequest::Approve { claim_id } => {
-                    self.require_external_owner(
-                        &mut phase,
-                        (peer, connection, override_authority, grant, presence),
-                        "external.approve",
-                    )?;
+                    require_owner("external.approve")?;
                     Ok(ExternalCall::Approve { claim_id })
                 }
                 ExternalRequest::ApproveTarget { project, target } => {
-                    self.require_external_owner(
-                        &mut phase,
-                        (peer, connection, override_authority, grant, presence),
-                        "external.approve",
-                    )?;
+                    require_owner("external.approve")?;
                     Ok(ExternalCall::ApproveTarget { project, target })
                 }
                 ExternalRequest::Revoke { project, agent } => {
-                    self.require_external_owner(
-                        &mut phase,
-                        (peer, connection, override_authority, grant, presence),
-                        "external.revoke",
-                    )?;
+                    require_owner("external.revoke")?;
                     let project = project.ok_or_else(|| {
                         SeError::new(se_types::Detail::ProjectRequired(
                             se_types::details::ProjectRequired { choices: vec![] },
@@ -367,29 +355,17 @@ impl AdmissionContext {
                     agent,
                     after,
                     timeout_ms,
-                } => self.admit_mail_wait(
-                    &mut phase,
-                    (peer, connection, override_authority, grant, presence),
-                    project,
-                    agent,
-                    after,
-                    timeout_ms,
-                ),
+                } => self.admit_mail_wait(&mut pin, caller, project, agent, after, timeout_ms),
                 ExternalRequest::SessionActivity {
                     project,
                     agent,
                     state,
                 } => self
-                    .admit_session_activity(
-                        &mut phase,
-                        (peer, connection, override_authority, grant, presence),
-                        project,
-                        agent,
-                    )
+                    .admit_session_activity(&mut pin, caller, project, agent)
                     .map(|lease| ExternalCall::SessionActivity { lease, state }),
             }
         })();
-        crate::runtime::executor::close_read(res, phase.close())
+        crate::runtime::executor::close_read(res, pin.map_or(Ok(()), se_store::ReadPhase::close))
     }
 
     fn admit_claim_open(
@@ -465,7 +441,7 @@ impl AdmissionContext {
 
     fn admit_mail_wait(
         &self,
-        phase: &mut se_store::ReadPhase,
+        pin: &mut owner::AdmissionPin,
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         project: Option<ProjectId>,
         agent: Option<String>,
@@ -498,7 +474,7 @@ impl AdmissionContext {
         match effective {
             PresentedAuthority::ExternalSession(secret) => {
                 let secret = Arc::new(se_types::Secret::new(secret.expose().to_vec())?);
-                let admission = self.external_session(phase, peer, &secret)?;
+                let admission = self.external_session(owner::pinned(pin)?, peer, &secret)?;
                 check_bound_project(&admission, project.as_ref())?;
                 Ok(ExternalCall::MailWait {
                     principal: WaitPrincipal::Credential {
@@ -512,7 +488,7 @@ impl AdmissionContext {
             }
             PresentedAuthority::Session(secret) => {
                 let secret = Arc::new(se_types::Secret::new(secret.expose().to_vec())?);
-                let admission = self.session(phase, &secret)?;
+                let admission = self.session(owner::pinned(pin)?, &secret)?;
                 check_bound_project(&admission, project.as_ref())?;
                 Ok(ExternalCall::MailWait {
                     principal: WaitPrincipal::Credential {
@@ -526,7 +502,7 @@ impl AdmissionContext {
             }
             PresentedAuthority::OwnerProof { .. } => {
                 let (project, agent) = self.owner_seat(
-                    phase,
+                    pin,
                     (peer, connection, override_authority, grant, presence),
                     "msg.wait",
                     project,
@@ -597,7 +573,7 @@ impl AdmissionContext {
     /// may report its turns. Managed seats' turns are observed by the host.
     fn admit_session_activity(
         &self,
-        phase: &mut se_store::ReadPhase,
+        pin: &mut owner::AdmissionPin,
         (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
         project: Option<ProjectId>,
         agent: Option<String>,
@@ -618,7 +594,7 @@ impl AdmissionContext {
                         "no `--as`: an external seat reports only its own turns",
                     ));
                 }
-                let admission = self.external_session(phase, peer, secret)?;
+                let admission = self.external_session(owner::pinned(pin)?, peer, secret)?;
                 check_bound_project(&admission, project.as_ref())?;
                 let (Scope::Project(project), Actor::Agent(agent), Some(session)) =
                     (&admission.scope, &admission.actor, &admission.session)
@@ -641,7 +617,7 @@ impl AdmissionContext {
                 ))
             }
             _ => self.owner_external_lease(
-                phase,
+                pin,
                 (peer, connection, override_authority, grant, presence),
                 "session.activity",
                 project,
