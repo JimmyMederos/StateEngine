@@ -79,10 +79,6 @@ impl DirtySet {
         self.entries.is_empty() && self.dropped == 0
     }
 
-    pub fn change(&self, path: &str) -> Option<Change> {
-        self.entries.get(path).map(|(change, _)| *change)
-    }
-
     /// Every listed path, sorted, for one writer batch or one query.
     pub fn snapshot(&self) -> Vec<DirtyPath> {
         self.entries
@@ -132,8 +128,8 @@ mod tests {
         let read = set.snapshot();
         assert!(set.mark("src/a.rs", Change::Removed));
         set.settle("src/a.rs", read[0].serial);
-        assert_eq!(set.change("src/a.rs"), Some(Change::Removed));
         let again = set.snapshot();
+        assert_eq!(again[0].change, Change::Removed);
         set.settle("src/a.rs", again[0].serial);
         assert!(set.is_empty());
     }

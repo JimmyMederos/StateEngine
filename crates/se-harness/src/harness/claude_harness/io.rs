@@ -1,7 +1,7 @@
 //! Provider framing, output drains and bounded executable probes.
 use super::{Binding, READ_CHUNK, claude};
 use crate::{CallContext, ProviderStream, StreamRead};
-use se_types::{Body, Result, SeError};
+use se_types::{Body, Detail, ErrorBody, Result, Retry, SeError, details::DeadlineExceeded};
 use std::{ffi::OsString, path::Path, process::Output, sync::Arc, time::Duration};
 
 pub(super) async fn write_frame(binding: &Binding, body: &Body, cx: &CallContext) -> Result<()> {
@@ -189,6 +189,7 @@ async fn probe_output(
     if let Some(environment) = environment {
         process.env_clear().envs(environment.iter().cloned());
     }
+    let unreadable = |e: std::io::Error| se_core::scope::unreadable(subject, &e.to_string());
     let mut child = crate::child_io::spawn(
         process
             .args(arguments)
@@ -202,7 +203,7 @@ async fn probe_output(
         },
     )
     .await
-    .map_err(|e| se_core::scope::unreadable(subject, &e.to_string()))?;
+    .map_err(unreadable)?;
     let mut stdout = child
         .stdout
         .take()
@@ -210,43 +211,40 @@ async fn probe_output(
         .take(65537);
     let mut bytes = Vec::new();
     let result = tokio::time::timeout_at(run_until, async {
-        stdout
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|e| se_core::scope::unreadable(subject, &e.to_string()))?;
+        stdout.read_to_end(&mut bytes).await.map_err(unreadable)?;
         if bytes.len() > 65536 {
             return Err(SeError::invalid(subject, "output within 64 KiB"));
         }
-        child
-            .wait()
-            .await
-            .map_err(|e| se_core::scope::unreadable(subject, &e.to_string()))
+        child.wait().await.map_err(unreadable)
     })
     .await;
-    let status = match result {
-        Ok(Ok(status)) => status,
-        failed => {
-            let _ = child.start_kill();
-            if !matches!(
-                tokio::time::timeout_at(until, child.wait()).await,
-                Ok(Ok(_))
-            ) {
-                return Err(SeError::invalid(
-                    subject,
-                    "the exact probe child's witnessed exit before retrying",
-                ));
-            }
-            return Err(match failed {
-                Ok(Err(error)) => error,
-                _ => SeError::invalid(subject, "an answer within the probe timeout"),
+    let failure = match result {
+        Ok(Ok(status)) => {
+            return Ok(Output {
+                status,
+                stdout: bytes,
+                stderr: Vec::new(),
             });
         }
+        Ok(Err(error)) => error,
+        // A busy machine can outlast a probe: retryable, never a usage error.
+        Err(_) => probe_deadline(subject, timeout),
     };
-    Ok(Output {
-        status,
-        stdout: bytes,
-        stderr: Vec::new(),
-    })
+    let _ = child.start_kill();
+    match tokio::time::timeout_at(until, child.wait()).await {
+        Ok(Ok(_)) => Err(failure),
+        _ => Err(probe_deadline(subject, timeout)),
+    }
+}
+
+fn probe_deadline(subject: &str, timeout: Duration) -> SeError {
+    let deadline_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    ErrorBody::new(Detail::DeadlineExceeded(DeadlineExceeded {
+        op: subject.into(),
+        deadline_ms,
+    }))
+    .with_retry(Retry::After(Duration::from_secs(1)))
+    .into()
 }
 
 pub(super) fn poisoned() -> SeError {

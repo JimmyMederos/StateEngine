@@ -109,17 +109,7 @@ pub fn owner_read<R: Snapshot>(
         return Ok(unavailable(request, summary));
     }
     let engine = owner.engine(project, root)?;
-    let feed_current = match &summary.epoch {
-        Some(epoch) => owner.records.is_current(
-            &crate::atlas_runtime::record_fence::RecordFeedScope {
-                project: project.clone(),
-                root: summary.root.clone(),
-                epoch: epoch.clone(),
-            },
-            ticket,
-        )?,
-        None => false,
-    };
+    let feed_current = owner.records.is_root_current(project, &summary, ticket)?;
     let viewer = principal(admission)?;
     let records = CheckedRecords::new(read, admission, project.clone())?;
     let mut output = execute_v5(&engine, request, &records, &viewer)?;
@@ -237,18 +227,8 @@ fn inspect(
                 )
             }
         };
-        fn unknown<T>(index: &IndexSummary, what: String) -> Answer<Read<T>> {
-            Answer {
-                index: index.clone(),
-                snapshot_advanced: false,
-                epoch_retired: false,
-                data: Read::Unknown { what },
-            }
-        }
-        (
-            unknown(&refs.index, what.clone()),
-            unknown(&refs.index, what),
-        )
+        use crate::service::wire::unknown;
+        (unknown(&refs.index, &what), unknown(&refs.index, &what))
     };
     Ok(se_core::ops::AtlasInspectOutput {
         outline,
@@ -355,12 +335,7 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
                 .into(),
             },
         };
-        Answer {
-            index,
-            snapshot_advanced: false,
-            epoch_retired: false,
-            data,
-        }
+        crate::service::wire::answer(&index, data)
     }
     match request {
         AtlasRead::Find(_) => AtlasFindOutput {

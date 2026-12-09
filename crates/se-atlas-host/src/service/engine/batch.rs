@@ -1,5 +1,5 @@
 //! Applying dirty paths, reconciling lost changes, and scheduling recovery.
-use super::{DEBOUNCE, Engine, IDLE_TICK, set_phase, settle_phase};
+use super::{DEBOUNCE, Engine, IDLE_TICK, UNWATCHED_RECONCILE, set_phase, settle_phase};
 use crate::service::{
     dirty::{Change, DirtyPath},
     ignores, reconcile,
@@ -8,7 +8,7 @@ use crate::service::{
 use se_atlas::index::{IndexError, extract::imports::Resolver};
 use std::time::{Duration, Instant};
 
-/// After these retries, a failed reconcile waits for new dirty work.
+/// After these retries, a failed reconcile waits for new dirty work or the unwatched cadence.
 pub(super) const RECONCILE_RETRIES: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -27,7 +27,6 @@ impl Engine<'_> {
         if self.shared.stopping() {
             return Ok(());
         }
-        self.last_reconcile = Instant::now();
         let discovery = self.discover_watched(rules_changed)?;
         let delta = reconcile::changed(&self.store, &self.source, &discovery.files)?;
         if delta.changed.len() + delta.gone.len() > 2_000.max(discovery.files.len() / 2) {
@@ -56,10 +55,13 @@ impl Engine<'_> {
     }
 
     pub(super) fn wait_duration(&self, pending: bool) -> Option<Duration> {
-        let wait = match &self.reconcile_failure {
-            Some(failure) => failure
-                .next
-                .map(|(at, _)| at.saturating_duration_since(Instant::now())),
+        let wait = match self.reconcile_failure.as_ref().map(|failure| failure.next) {
+            Some(Some((at, _))) => Some(at.saturating_duration_since(Instant::now())),
+            // Without a watch no dirty work can arrive: retry on the unwatched cadence.
+            Some(None) if self.needs_watch() => {
+                Some(UNWATCHED_RECONCILE.saturating_sub(self.last_reconcile.elapsed()))
+            }
+            Some(None) => None,
             None if pending => Some(DEBOUNCE),
             None => Some(IDLE_TICK),
         };
@@ -158,6 +160,8 @@ impl Engine<'_> {
 
     pub(super) fn reconcile_batch(&mut self, revision: u64, rules_changed: bool) -> bool {
         set_phase(self.shared, Phase::Reconciling);
+        // A failed rebuild also counts, so the unwatched cadence never spins.
+        self.last_reconcile = Instant::now();
         let result = if self.rebuild {
             self.cold(None)
         } else {

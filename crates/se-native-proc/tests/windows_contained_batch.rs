@@ -46,6 +46,16 @@ fn batch_targets_are_refused_before_cmd_exe_can_parse_arguments() -> Judged {
 }
 
 #[test]
+fn a_nul_cannot_hide_a_batch_target_from_the_refusal() -> Judged {
+    let refused = ContainedChild::spawn(spec("evil.bat\0.exe", &["\"&whoami"]))
+        .err()
+        .ok_or("a NUL-truncated batch target launched")?;
+    assert_eq!(refused.kind(), ErrorKind::InvalidInput);
+    assert!(refused.to_string().contains("NUL"), "{refused}");
+    Ok(())
+}
+
+#[test]
 fn an_ordinary_image_still_launches() -> Judged {
     let system = std::env::var_os("SystemRoot").ok_or("SystemRoot is unset")?;
     let cmd = PathBuf::from(system).join("System32").join("cmd.exe");

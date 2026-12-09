@@ -243,10 +243,7 @@ fn position(next: &AtlasCursor) -> Result<(usize, usize)> {
     let (file, lines) = text.split_once('.').unwrap_or((text.as_str(), "0"));
     match (file.parse(), lines.parse()) {
         (Ok(file), Ok(lines)) => Ok((file, lines)),
-        _ => Err(SeError::invalid(
-            "Atlas cursor",
-            "a cursor this query returned; repeat the query without it",
-        )),
+        _ => Err(cursor::bad()),
     }
 }
 

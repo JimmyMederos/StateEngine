@@ -5,6 +5,7 @@ use crate::atlas_runtime::{
     read_slot::Bounded,
     record_fence::RecordFeedTicket,
 };
+use crate::service::wire::records::exceeded;
 use se_store::{Actor, Admission, Scope, SqliteSnapshot};
 use se_types::{Read, Result, SeError, code::*};
 use std::time::{Duration, Instant};
@@ -82,13 +83,7 @@ pub(crate) fn source(
     }
     fit(&mut output, viewer)?;
     if started.elapsed() > Duration::from_millis(20) {
-        return Err(se_types::SeError::new(
-            se_types::Detail::AtlasResourceBudget(se_types::details::AtlasResourceBudget {
-                resource: "Atlas resume wall deadline".into(),
-                requested: 1,
-                available: 0,
-            }),
-        ));
+        return Err(exceeded("Atlas resume wall deadline", 1, 0));
     }
     Ok(output)
 }
@@ -104,16 +99,8 @@ fn fit(output: &mut ResumeCode, viewer: &se_types::AgentId) -> Result<()> {
             output.state = ResumeCodeState::BudgetExceeded;
             output.omitted_since = None;
             output.advance = None;
-            output.diagnostic = Some(
-                SeError::new(se_types::Detail::AtlasResourceBudget(
-                    se_types::details::AtlasResourceBudget {
-                        resource: "Atlas resume context including retrieval".into(),
-                        requested: 601,
-                        available: 600,
-                    },
-                ))
-                .body,
-            );
+            let refused = exceeded("Atlas resume context including retrieval", 601, 600);
+            output.diagnostic = Some(refused.body);
             return Ok(());
         }
         output.omitted = output.omitted.map(|n| n + 1);

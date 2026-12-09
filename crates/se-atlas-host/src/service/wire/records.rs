@@ -228,21 +228,25 @@ fn key(next: &se_types::code::AtlasCursor) -> Result<(i64, i64)> {
     cursor::unwrap('m', next)?
         .split_once('.')
         .and_then(|(at, id)| Some((at.parse().ok()?, id.parse().ok()?)))
-        .ok_or_else(|| {
-            SeError::invalid(
-                "Atlas cursor",
-                "a cursor this query returned; repeat the query without it",
-            )
-        })
+        .ok_or_else(cursor::bad)
 }
 
 /// One visible record is larger than the whole byte budget: refuse rather
 /// than return a page that cannot progress.
 pub(crate) fn over_budget(requested: usize, available: u32) -> SeError {
+    exceeded(
+        "Atlas response bytes",
+        requested as u64,
+        u64::from(available),
+    )
+}
+
+/// A bounded Atlas resource refused rather than silently cut short.
+pub(crate) fn exceeded(resource: &str, requested: u64, available: u64) -> SeError {
     SeError::new(Detail::AtlasResourceBudget(details::AtlasResourceBudget {
-        resource: "Atlas response bytes".into(),
-        requested: requested as u64,
-        available: u64::from(available),
+        resource: resource.into(),
+        requested,
+        available,
     }))
 }
 

@@ -15,6 +15,11 @@ impl<'a, R: Snapshot> AtlasRecordReader<'a, R> {
             access: RefCell::new(RecordAccess::new(read, admission)),
         }
     }
+    fn access(&self) -> AtlasResult<std::cell::RefMut<'_, RecordAccess<'a, R>>> {
+        self.access.try_borrow_mut().map_err(|_| {
+            SeError::invalid("Atlas record snapshot", "one synchronous read at a time")
+        })
+    }
     pub fn read(
         &self,
         project: &ProjectId,
@@ -22,12 +27,7 @@ impl<'a, R: Snapshot> AtlasRecordReader<'a, R> {
         pointer: &RecordPointer,
         query: Option<&QueryText>,
     ) -> AtlasResult<Read<RecordHit>> {
-        self.access
-            .try_borrow_mut()
-            .map_err(|_| {
-                SeError::invalid("Atlas record snapshot", "one synchronous read at a time")
-            })?
-            .hit(project, viewer, pointer, query)
+        self.access()?.hit(project, viewer, pointer, query)
     }
     pub fn body(
         &self,
@@ -36,11 +36,6 @@ impl<'a, R: Snapshot> AtlasRecordReader<'a, R> {
         pointer: &RecordPointer,
         query: Option<&QueryText>,
     ) -> AtlasResult<Read<HitBody>> {
-        self.access
-            .try_borrow_mut()
-            .map_err(|_| {
-                SeError::invalid("Atlas record snapshot", "one synchronous read at a time")
-            })?
-            .body(project, viewer, pointer, query)
+        self.access()?.body(project, viewer, pointer, query)
     }
 }

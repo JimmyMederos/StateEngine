@@ -90,6 +90,50 @@ fn build_sanitized_env(overrides: &[(OsString, OsString)]) -> Vec<(OsString, OsS
     entries
 }
 
+/// Win32 strings and the environment block end at the first NUL, so one would
+/// hide `evil.bat\0.exe` from `refuse_batch_script` or cut the block short.
+fn refuse_embedded_nul(spec: &ContainedChildSpec) -> io::Result<()> {
+    let fields = [
+        ("command", spec.command.as_os_str()),
+        ("working directory", spec.cwd.as_os_str()),
+    ]
+    .into_iter()
+    .chain(spec.args.iter().map(|arg| ("argument", arg.as_os_str())))
+    .chain(spec.env.iter().flat_map(|(name, value)| {
+        [
+            ("environment name", name.as_os_str()),
+            ("environment value", value.as_os_str()),
+        ]
+    }));
+    for (field, text) in fields {
+        if text.as_encoded_bytes().contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the {field} contains a NUL character; remove it and launch again"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `CreateProcessW` runs `.bat`/`.cmd` through `cmd.exe`, which ignores argv
+/// quoting (CVE-2024-24576); trailing dots/spaces, `C:` and `::$DATA` hide it.
+#[cfg(any(windows, test))]
+fn refuse_batch_script(command: &OsStr) -> io::Result<()> {
+    let text = command.to_string_lossy().to_ascii_lowercase();
+    let leaf = text.rsplit(['\\', '/']).next().unwrap_or_default();
+    let mut parts = leaf
+        .split(':')
+        .map(|part| part.trim_end_matches([' ', '.']));
+    if parts.any(|part| part.ends_with(".bat") || part.ends_with(".cmd")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "batch scripts cannot receive safely quoted arguments; run `cmd.exe /d /s /c` with an explicitly quoted command line instead",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -128,6 +172,7 @@ impl ContainedChild {
     /// Spawn a contained child process with sanitized baseline environment,
     /// piped stdout/stderr, and null stdin.
     pub fn spawn(spec: ContainedChildSpec) -> io::Result<(Self, File, File)> {
+        refuse_embedded_nul(&spec)?;
         let (inner, stdout, stderr) = imp::Inner::spawn(spec)?;
         Ok((Self(inner), stdout, stderr))
     }
@@ -166,5 +211,60 @@ impl ContainedChild {
     /// its budget and must not restart a fresh drain.
     pub fn disarm_drop_drain(&mut self) {
         self.0.disarm_drop_drain();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(command: &str) -> ContainedChildSpec {
+        ContainedChildSpec {
+            command: command.into(),
+            args: vec!["--version".into()],
+            cwd: std::env::temp_dir(),
+            env: vec![("SE_TEST".into(), "1".into())],
+        }
+    }
+
+    #[test]
+    fn an_embedded_nul_is_refused_in_every_field_before_launch() -> io::Result<()> {
+        let mut cases = vec![spec("evil.bat\0.exe"), spec("tool"), spec("tool")];
+        cases[1].args.push("a\0b".into());
+        cases[2].cwd = PathBuf::from("dir\0name");
+        for (name, value) in [("A\0B", "1"), ("SE_TEST", "a\0b")] {
+            let mut case = spec("tool");
+            case.env.push((name.into(), value.into()));
+            cases.push(case);
+        }
+        for case in cases {
+            let refused = ContainedChild::spawn(case.clone())
+                .err()
+                .ok_or_else(|| io::Error::other(format!("{case:?} launched")))?;
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{case:?}");
+            assert!(refused.to_string().contains("NUL"), "{case:?}: {refused}");
+        }
+        refuse_embedded_nul(&spec("tool"))
+    }
+
+    #[test]
+    fn batch_targets_are_refused_and_ordinary_images_are_not() {
+        for command in [
+            "run.bat",
+            r"C:\tools\RUN.CMD",
+            "x.Bat. . ",
+            "run.bat::$DATA",
+        ] {
+            assert!(
+                refuse_batch_script(OsStr::new(command)).is_err(),
+                "{command:?}"
+            );
+        }
+        for command in ["tool.exe", "batch", r"C:\tools.bat\tool.exe"] {
+            assert!(
+                refuse_batch_script(OsStr::new(command)).is_ok(),
+                "{command:?}"
+            );
+        }
     }
 }

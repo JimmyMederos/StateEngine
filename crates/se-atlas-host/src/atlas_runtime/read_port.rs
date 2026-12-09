@@ -16,9 +16,7 @@ use std::time::Instant;
 /// queries. No cache connection is lent across this boundary.
 pub trait AtlasReadPort: Send + Sync {
     /// A retained disabled controller still serves explicit availability errors.
-    fn is_enabled(&self) -> bool {
-        true
-    }
+    fn is_enabled(&self) -> bool;
     /// Current project roots from the caller's authoritative read snapshot.
     fn observe_project(&self, _project: &ProjectId, _roots: &[se_store::Root]) -> Result<()> {
         Ok(())

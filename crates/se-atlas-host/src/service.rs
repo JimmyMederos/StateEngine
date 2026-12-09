@@ -21,13 +21,9 @@ mod records;
 mod root;
 mod settle;
 mod watch;
-mod wire;
+pub(crate) mod wire;
 
-pub use dirty::{Change, DirtySet, MAX_DIRTY};
-pub use engine::{DEBOUNCE, MAX_DEBOUNCE};
 pub use filter::{Reported, classify};
-pub use overlay::{MAX_OVERLAY_BYTES, MAX_STAT_FILES};
-pub use read::{HookOutline, HookRead, HookSymbol, RecordCheck, STARTING};
+pub use read::{HookRead, RecordCheck, STARTING};
 pub use root::{FeedReceipt, Root, RootSpec};
-pub use settle::{Phase, Progress, Watch};
 pub use wire::history::retrieval as resume_retrieval;

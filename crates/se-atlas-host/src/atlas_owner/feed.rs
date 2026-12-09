@@ -20,9 +20,11 @@ pub(super) fn retry_delay(attempt: usize) -> Option<Duration> {
 #[derive(Default)]
 pub(super) struct Queue(Vec<Pending>);
 
+type Retry = (Instant, usize, usize);
+
 struct Pending {
     root: Arc<Root>,
-    retry: Option<(Instant, usize)>,
+    retry: Option<Retry>,
 }
 
 impl Queue {
@@ -58,7 +60,7 @@ impl Pending {
         until: Instant,
         pass: &mut Pass,
     ) -> bool {
-        if let Some((at, _)) = self.retry
+        if let Some((at, _, _)) = self.retry
             && Instant::now() < at
         {
             pass.schedule(at);
@@ -81,17 +83,45 @@ impl Pending {
                         return true;
                     }
                 }
+                Ok(records::Fed::Indexing) => return self.back_off(pass, true),
                 Err(error) => {
                     super::report("Code index record feed paused", &error);
-                    let attempt = self.retry.map_or(0, |(_, attempt)| attempt + 1);
-                    self.retry =
-                        retry_delay(attempt).map(|delay| (Instant::now() + delay, attempt));
-                    if let Some((at, _)) = self.retry {
-                        pass.schedule(at);
-                    }
-                    return self.retry.is_some();
+                    // A rebuild that began after the summary was read holds the writer too.
+                    return self.back_off(pass, records::rebuilding(&self.root));
                 }
             }
         }
+    }
+
+    fn back_off(&mut self, pass: &mut Pass, rebuilding: bool) -> bool {
+        self.retry = next_retry(self.retry, rebuilding);
+        if let Some((at, _, _)) = self.retry {
+            pass.schedule(at);
+        }
+        self.retry.is_some()
+    }
+}
+
+/// The next attempt; rebuild polling backs off without spending failure retries.
+fn next_retry(retry: Option<Retry>, rebuilding: bool) -> Option<Retry> {
+    let (failures, rebuilds) = retry.map_or((0, 0), |(_, f, r)| (f, r));
+    if rebuilding {
+        let delay = RETRIES[rebuilds.min(RETRIES.len() - 1)];
+        return Some((Instant::now() + delay, failures, rebuilds.saturating_add(1)));
+    }
+    retry_delay(failures).map(|delay| (Instant::now() + delay, failures + 1, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rebuilding_writer_keeps_its_feed_queued_while_failures_run_out() {
+        let exhaust = |start| RETRIES.iter().fold(start, |r, _| next_retry(r, false));
+        assert!(exhaust(None).is_some_and(|r| next_retry(Some(r), false).is_none()));
+        let rebuilding = (0..12).fold(None, |r, _| next_retry(r, true));
+        assert!(rebuilding.is_some_and(|(at, f, _)| f == 0 && at <= Instant::now() + RETRIES[3]));
+        assert!(exhaust(rebuilding).is_some_and(|r| next_retry(Some(r), false).is_none()));
     }
 }

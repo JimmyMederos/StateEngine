@@ -472,13 +472,15 @@ impl<'a> Engine<'a> {
         if self.head_waiting.is_some() {
             self.record_head();
         }
-        if self.reconcile_failure.is_some() {
+        let unwatched_due =
+            self.needs_watch() && self.last_reconcile.elapsed() >= UNWATCHED_RECONCILE;
+        if self.reconcile_failure.is_some() && !unwatched_due {
             self.flush();
             return;
         }
         let retry = (!self.failed.is_empty() || self.unnamed_failed > 0)
             && self.last_retry.elapsed() >= RETRY_FAILED;
-        if self.needs_watch() && self.last_reconcile.elapsed() >= UNWATCHED_RECONCILE {
+        if unwatched_due {
             self.lose();
             self.flush();
         } else if retry {
@@ -707,6 +709,29 @@ mod tests {
         assert_eq!(shared.progress()?.phase, Phase::Ready);
         assert!(engine.reconcile_failure.is_none());
         assert!(shared.dirty()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_parked_reconcile_without_a_watch_recovers_on_the_unwatched_cadence() -> TestResult {
+        let (shared, _scratch) = fresh_root("reconcile-unwatched")?;
+        let mut engine = Engine::open(&shared)?;
+        shared.progress()?.watch = Watch::Failed("the watch stopped".into());
+        engine.watch_backoff = Some((Instant::now() + RELINK_RETRY_MAX, 1));
+        for _ in 0..=RECONCILE_RETRIES.len() {
+            engine.pause_reconcile(0, IndexError::Corrupt("unreadable ignore rules"));
+        }
+        let parked = engine.reconcile_failure.as_ref().ok_or("not failed")?;
+        assert!(parked.next.is_none());
+        // No watch can report new dirty work: wait a bounded time, never spin.
+        let wait = engine.wait_duration(false).ok_or("parked forever")?;
+        assert!(wait > Duration::ZERO && wait <= UNWATCHED_RECONCILE);
+        engine.last_reconcile = Instant::now()
+            .checked_sub(UNWATCHED_RECONCILE)
+            .ok_or("cannot set the reconcile deadline")?;
+        engine.idle(false);
+        assert!(engine.reconcile_failure.is_none());
+        assert_eq!(shared.progress()?.phase, Phase::Ready);
         Ok(())
     }
 

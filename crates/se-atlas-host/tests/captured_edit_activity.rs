@@ -538,7 +538,7 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
         "record feed current",
         || match chunk(&feed_host, &f.owner, &root) {
             Ok(Fed::Current) => Ok(Some(())),
-            Ok(Fed::More | Fed::Waiting | Fed::Opening) => Ok(None),
+            Ok(Fed::More | Fed::Waiting | Fed::Opening | Fed::Indexing) => Ok(None),
             Ok(Fed::Degraded | Fed::Unavailable) => Err("unexpected incomplete feed".into()),
             Err(error) => Err(format!("record chunk: {error}").into()),
         },

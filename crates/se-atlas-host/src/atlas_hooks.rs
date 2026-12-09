@@ -54,17 +54,7 @@ fn augment_v5<R: Snapshot>(
         return Ok(None);
     }
     // A mention count from a feed that lags core would be a guess.
-    let counted = match &summary.epoch {
-        Some(epoch) => owner.records.is_current(
-            &crate::atlas_runtime::record_fence::RecordFeedScope {
-                project: project.clone(),
-                root: summary.root.clone(),
-                epoch: epoch.clone(),
-            },
-            ticket,
-        )?,
-        None => false,
-    };
+    let counted = owner.records.is_root_current(project, &summary, ticket)?;
     let engine = owner.engine(project, root)?;
     let hook = HookRead::new(&principal(admission)?, end)?;
     match &input.target {

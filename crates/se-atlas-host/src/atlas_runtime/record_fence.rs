@@ -19,24 +19,16 @@ struct State {
         feature = "listener",
         any(target_os = "linux", target_os = "macos", windows)
     ))]
-    activity: Vec<se_types::ProjectId>,
-    #[cfg(all(
-        feature = "listener",
-        any(target_os = "linux", target_os = "macos", windows)
-    ))]
-    activity_overflow: bool,
-    #[cfg(all(
-        feature = "listener",
-        any(target_os = "linux", target_os = "macos", windows)
-    ))]
-    registry_dirty: bool,
+    activity: Activity,
 }
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
+#[derive(Default)]
 pub(crate) struct Activity {
     pub projects: Vec<se_types::ProjectId>,
+    /// Lost or registry-wide activity: every project may be behind.
     pub overflow: bool,
     pub registry_changed: bool,
 }
@@ -83,24 +75,25 @@ impl RecordFeedFence {
         self: &Arc<Self>,
         scope: &se_store::Scope,
     ) -> Result<RecordFeedWrite> {
-        let guard = self.before_write()?;
-        if let se_store::Scope::Project(project) = scope {
+        let project = match scope {
+            se_store::Scope::Project(project) => Some(project),
+            se_store::Scope::Registry => None,
+        };
+        let guard = self.before_write(project)?;
+        if let Some(project) = project {
             self.interest(project)?;
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            {
-                let mut state = self.lock()?;
-                if !state.activity.contains(project) {
-                    if state.activity.len() < 64 {
-                        state.activity.push(project.clone());
-                    } else {
-                        state.activity_overflow = true;
-                    }
-                }
-            }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if matches!(scope, se_store::Scope::Registry) {
-            self.lock()?.registry_dirty = true;
+        {
+            let activity = &mut self.lock()?.activity;
+            match project {
+                Some(project) if activity.projects.contains(project) => {}
+                Some(project) if activity.projects.len() < 64 => {
+                    activity.projects.push(project.clone());
+                }
+                Some(_) | None => activity.overflow = true,
+            }
+            activity.registry_changed |= project.is_none();
         }
         Ok(guard)
     }
@@ -116,11 +109,7 @@ impl RecordFeedFence {
         if state.pending != 0 {
             return Ok(None);
         }
-        Ok(Some(Activity {
-            projects: std::mem::take(&mut state.activity),
-            overflow: std::mem::take(&mut state.activity_overflow),
-            registry_changed: std::mem::take(&mut state.registry_dirty),
-        }))
+        Ok(Some(std::mem::take(&mut state.activity)))
     }
     /// Bounded owner interest is not an authoritative write or freshness fence.
     /// Repeated reads of the most recent project do not restart maintenance.
@@ -178,19 +167,43 @@ impl RecordFeedFence {
         ticket: Option<RecordFeedTicket>,
     ) -> Result<bool> {
         let state = self.lock()?;
+        // A write to this scope's project drops its claim, so a claim no newer
+        // than the ticket's snapshot is still current for that snapshot.
         Ok(ticket.is_some_and(|ticket| {
             state.pending == 0
-                && state.serial == ticket.0
                 && state
                     .current
                     .iter()
-                    .any(|(root, serial)| root == scope && *serial == ticket.0)
+                    .any(|(root, serial)| root == scope && *serial <= ticket.0)
         }))
     }
+    /// Whether this root's feed, at its summary's store epoch, is current for `ticket`.
+    pub fn is_root_current(
+        &self,
+        project: &se_types::ProjectId,
+        summary: &se_types::code::IndexSummary,
+        ticket: Option<RecordFeedTicket>,
+    ) -> Result<bool> {
+        let Some(epoch) = &summary.epoch else {
+            return Ok(false);
+        };
+        let scope = RecordFeedScope {
+            project: project.clone(),
+            root: summary.root.clone(),
+            epoch: epoch.clone(),
+        };
+        self.is_current(&scope, ticket)
+    }
+    /// Withdraw the written project's claims, or every claim for a registry write.
     #[cfg(any(feature = "listener", test))]
-    pub fn before_write(self: &Arc<Self>) -> Result<RecordFeedWrite> {
+    pub fn before_write(
+        self: &Arc<Self>,
+        project: Option<&se_types::ProjectId>,
+    ) -> Result<RecordFeedWrite> {
         let mut state = self.lock()?;
-        state.current.clear();
+        state
+            .current
+            .retain(|(scope, _)| project.is_some_and(|project| scope.project != *project));
         let serial = state.serial.checked_add(1).ok_or_else(|| {
             SeError::invalid(
                 "Atlas record feed serial",
@@ -248,7 +261,7 @@ mod tests {
         let mut replacement = scope.clone();
         replacement.epoch = se_types::code::CacheEpoch::from_parts(1, [5; 10])?;
         assert!(!fence.is_current(&replacement, Some(initial))?);
-        let write = fence.before_write()?;
+        let write = fence.before_write(None)?;
         assert!(!fence.is_current(&scope, Some(initial))?);
         assert!(!fence.is_current(&second, Some(initial))?);
         assert!(fence.ticket()?.is_none());
@@ -261,7 +274,7 @@ mod tests {
         assert!(!fence.is_current(&scope, Some(fresh))?);
         assert!(fence.mark_current(scope.clone(), fresh)?);
         assert!(fence.is_current(&scope, Some(fresh))?);
-        fence.before_write()?.uncertain();
+        fence.before_write(None)?.uncertain();
         assert!(fence.ticket()?.is_none());
         assert!(!fence.mark_current(scope, fresh)?);
         Ok(())

@@ -149,21 +149,19 @@ pub(crate) mod cursor {
             .as_str()
             .strip_prefix(tag)
             .map(|payload| payload.trim_end_matches('-').replace('_', "."))
-            .ok_or_else(|| {
-                SeError::invalid(
-                    "Atlas cursor",
-                    "a cursor this query returned; repeat the query without it",
-                )
-            })
+            .ok_or_else(bad)
     }
 
     pub fn number(tag: char, cursor: &AtlasCursor) -> Result<u64> {
-        unwrap(tag, cursor)?.parse().map_err(|_| {
-            SeError::invalid(
-                "Atlas cursor",
-                "a cursor this query returned; repeat the query without it",
-            )
-        })
+        unwrap(tag, cursor)?.parse().map_err(|_| bad())
+    }
+
+    /// A cursor this query never returned, or one from another query.
+    pub fn bad() -> SeError {
+        SeError::invalid(
+            "Atlas cursor",
+            "a cursor this query returned; repeat the query without it",
+        )
     }
 }
 
@@ -266,13 +264,7 @@ pub(crate) fn envelope<T: serde::Serialize>(facts: PageFacts<'_>) -> Result<usiz
 pub(crate) fn checked<T: serde::Serialize>(value: T, budget: QueryBudget) -> Result<T> {
     let bytes = size(&value);
     if bytes > budget.max_bytes as usize {
-        return Err(SeError::new(se_types::Detail::AtlasResourceBudget(
-            se_types::details::AtlasResourceBudget {
-                resource: "Atlas response bytes".into(),
-                requested: bytes as u64,
-                available: u64::from(budget.max_bytes),
-            },
-        )));
+        return Err(records::over_budget(bytes, budget.max_bytes));
     }
     Ok(value)
 }
