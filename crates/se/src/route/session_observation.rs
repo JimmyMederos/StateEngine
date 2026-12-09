@@ -70,8 +70,8 @@ pub(super) fn has_runtime_observation(output: &AnyOutput) -> bool {
             !matches!(&row.provider_activity, Some(Read::Absent { .. }))
         }
         se_types::Provider::Acp => !matches!(&row.acp_runtime, Some(Read::Absent { .. })),
-        se_types::Provider::SeCode => {
-            matches!(&row.secode_binding, Some(Read::Present { .. }))
+        se_types::Provider::Grapt => {
+            matches!(&row.grapt_binding, Some(Read::Present { .. }))
         }
     })
 }
@@ -92,10 +92,10 @@ fn rows(output: &AnyOutput) -> Vec<&AgentRow> {
     }
 }
 /// Join the owning runtime's token usage for this exact session, or why it is
-/// missing. SE Code sessions report none, so their rows keep what they had;
+/// missing. Grapt sessions report none, so their rows keep what they had;
 /// usage a harness published stays until the runtime has its own reading.
 fn join_context(row: &mut AgentRow, observed: &std::result::Result<Vec<&AgentRow>, &SeError>) {
-    if row.provider == se_types::Provider::SeCode {
+    if row.provider == se_types::Provider::Grapt {
         return;
     }
     let live = match observed {
@@ -169,28 +169,28 @@ pub(super) fn merge_runtime_observation(
             row.background = se_core::ops::agent_state::host_background(row, &observed);
             return Ok(());
         }
-        if !matches!(&row.secode_binding, Some(Read::Present { .. })) {
+        if !matches!(&row.grapt_binding, Some(Read::Present { .. })) {
             return Ok(());
         }
-        row.secode_runtime = Some(match &observed {
+        row.grapt_runtime = Some(match &observed {
             Ok(rows) => rows
                 .iter()
                 .find(|other| {
                     other.id == row.id && other.session.session_id == row.session.session_id
                 })
-                .and_then(|other| other.secode_runtime.clone())
+                .and_then(|other| other.grapt_runtime.clone())
                 .unwrap_or_else(|| Read::Unknown {
                     what:
                         "The owning host did not return service facts for this exact saved session."
                             .into(),
                 }),
             Err(error) => Read::Unreadable {
-                source: "SE Code runtime observation".into(),
+                source: "Grapt runtime observation".into(),
                 reason: error.to_string(),
                 error: Some(Box::new(error.body.clone())),
             },
         });
-        if matches!(row.secode_runtime, Some(Read::Present { .. }))
+        if matches!(row.grapt_runtime, Some(Read::Present { .. }))
             && row.session.state == "stopped"
             && matches!(
                 row.session.recorded_state.as_deref(),

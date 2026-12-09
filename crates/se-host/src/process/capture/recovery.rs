@@ -15,7 +15,7 @@ impl LaunchCoordinator {
             se_core::ops::process_commit::session_credential_id(&session, "capture-source")?;
         let requires_verification = matches!(
             work.meta.provider,
-            se_store::Provider::SeCode | se_store::Provider::Acp
+            se_store::Provider::Grapt | se_store::Provider::Acp
         );
         let failure = self
             .store

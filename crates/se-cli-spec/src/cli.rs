@@ -127,29 +127,32 @@ fn positional(id: &'static str, index: usize, required: bool) -> Arg {
     Arg::new(id).index(index).required(required)
 }
 /// Provider set phrasing for help text and invalid-value errors. The
-/// `--provider` value parsers keep secode accepted in every build because the
-/// public headless launch fixture pins secode admission in standard builds.
+/// `--provider` value parsers keep grapt accepted in every build because the
+/// public headless launch fixture pins grapt admission in standard builds.
 fn provider_list() -> &'static str {
-    if cfg!(feature = "secode") {
-        "claude, codex, secode or acp"
+    if cfg!(feature = "grapt") {
+        "claude, codex, grapt or acp"
     } else {
         "claude, codex or acp"
     }
 }
-/// Clap value parser for `--provider` that hides `secode` from `--help`
-/// possible values in standard builds while preserving hidden decode compatibility.
+/// Clap value parser for `--provider` that hides `grapt` from `--help`
+/// possible values in standard builds while preserving hidden decode
+/// compatibility; the legacy `secode` name stays a hidden alias.
 fn provider_value_parser() -> clap::builder::PossibleValuesParser {
     clap::builder::PossibleValuesParser::new([
         clap::builder::PossibleValue::new("claude"),
         clap::builder::PossibleValue::new("codex"),
-        clap::builder::PossibleValue::new("secode").hide(!cfg!(feature = "secode")),
+        clap::builder::PossibleValue::new("grapt")
+            .alias("secode")
+            .hide(!cfg!(feature = "grapt")),
         clap::builder::PossibleValue::new("acp"),
     ])
 }
 /// Harness choice phrasing for help text; named protocol harnesses stay.
 fn harness_list() -> &'static str {
-    if cfg!(feature = "secode") {
-        "claude, codex, secode"
+    if cfg!(feature = "grapt") {
+        "claude, codex, grapt"
     } else {
         "claude, codex"
     }

@@ -7,6 +7,8 @@ use serde::Deserialize;
 struct Entry {
     variant: String,
     id: String,
+    /// The `(id, variant)` a renamed harness carried; persisted state still reads them.
+    legacy: Option<(String, String)>,
     title: String,
     selection_title: Option<String>,
     driver: String,
@@ -65,13 +67,15 @@ fn expand(consumer: TokenStream) -> Result<TokenStream, String> {
         } else {
             ""
         };
+        let legacy = row.legacy.map(|(id, name)| format!("{id:?} {name:?}"));
         source.push_str(&format!(
-            "{} {} [{}] [{}] {{ id: {:?}, title: {:?}, selection_title: {:?}, driver: {:?}, command: {:?}, \
+            "{} {} [{}] [{}] [{}] {{ id: {:?}, title: {:?}, selection_title: {:?}, driver: {:?}, command: {:?}, \
              selectable: {}, seed_profile: {}, detached_no_approval: {} }};\n",
             row.variant,
             row.id,
             default,
             skip,
+            legacy.unwrap_or_default(),
             row.id,
             row.title,
             row.selection_title.as_deref().unwrap_or(&row.title),

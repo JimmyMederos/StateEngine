@@ -27,7 +27,7 @@ pub(super) fn previous(
     let original = record.original.as_deref().unwrap_or(&record.current);
     if let (
         EventBody::SessionPrepared {
-            provider: Provider::SeCode,
+            provider: Provider::Grapt,
             generation,
             ..
         },
@@ -45,12 +45,20 @@ pub(super) fn previous(
         // child process to terminate or an external bearer to take over.
         let facts = crate::runtime::start::allocate_facts()?;
         return Ok(Some((
-            store::event(read, admission, facts.event, facts.occurred_at_us,
+            store::event(
+                read,
+                admission,
+                facts.event,
+                facts.occurred_at_us,
                 EventBody::SessionRevoked {
                     session: session.clone(),
                     expected: Expected::Revision(record.revision),
-                    reason: InputText::Inline("Previous SE Code host generation ended; atomically binding its replacement.".into()),
-                }),
+                    reason: InputText::Inline(
+                        "Previous Grapt host generation ended; atomically binding its replacement."
+                            .into(),
+                    ),
+                },
+            ),
             session.clone(),
             record.revision,
         )));

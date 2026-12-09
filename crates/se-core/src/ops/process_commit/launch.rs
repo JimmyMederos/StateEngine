@@ -240,14 +240,14 @@ pub fn activate<R: Snapshot>(
         capture,
         credentials,
     } = activation;
-    if ((plan.capture || plan.profile.provider == se_store::Provider::SeCode) && capture.is_none())
+    if ((plan.capture || plan.profile.provider == se_store::Provider::Grapt) && capture.is_none())
         || (!plan.capture
             && capture.is_some()
             && plan.profile.provider == se_store::Provider::Claude)
     {
         return Err(se_types::SeError::invalid(
             "capture activation",
-            "a trusted conversation binding for SE Code, or a native transcript pin when capture was consented",
+            "a trusted conversation binding for Grapt, or a native transcript pin when capture was consented",
         ));
     }
     let containment = identity.containment.clone();

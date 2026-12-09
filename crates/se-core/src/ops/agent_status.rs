@@ -206,8 +206,8 @@ fn from_principal<R: Snapshot>(
     let provider = se_types::Provider::from(profile.provider);
     let (session, conversation, mut resume) = super::agent_session::read(&agent, cx)?;
     let never_launched = session.state == "never-launched" && session.session_id.is_none();
-    let (secode_binding, secode_runtime) = if provider == se_types::Provider::SeCode {
-        secode_views(&session, &mut resume, cx)?
+    let (grapt_binding, grapt_runtime) = if provider == se_types::Provider::Grapt {
+        grapt_views(&session, &mut resume, cx)?
     } else {
         (None, None)
     };
@@ -237,7 +237,7 @@ fn from_principal<R: Snapshot>(
                 harness: profile.harness.clone(),
                 // The owning runtime replaces this with its live reading;
                 // published usage stands in until it has one.
-                context: published.or_else(|| (provider != se_types::Provider::SeCode).then(|| if never_launched {
+                context: published.or_else(|| (provider != se_types::Provider::Grapt).then(|| if never_launched {
                     Read::Absent { checked: "This agent has no launched provider session".into() }
                 } else {
                     Read::Unknown { what: "Token usage is read by the owning runtime from a live session".into() }
@@ -257,8 +257,8 @@ fn from_principal<R: Snapshot>(
                 }),
                 harness_policy_notice: (provider == se_types::Provider::Acp)
                     .then(|| se_types::ACP_NO_SANDBOX_NOTICE.into()),
-                secode_binding,
-                secode_runtime,
+                grapt_binding,
+                grapt_runtime,
                 external_seat,
                 id: agent,
                 name,
@@ -414,32 +414,32 @@ fn profile_saved(saved: ProjectionRecord) -> Result<se_store::Profile> {
     Ok(profile)
 }
 
-type SecodeViews = (
-    Option<Read<super::SecodeBindingView>>,
-    Option<Read<super::SecodeRuntimeView>>,
+type GraptViews = (
+    Option<Read<super::GraptBindingView>>,
+    Option<Read<super::GraptRuntimeView>>,
 );
 
-fn secode_views<R: Snapshot>(
+fn grapt_views<R: Snapshot>(
     session: &super::SessionView,
     resume: &mut super::ResumeCommand,
     cx: &mut Cx<'_, R>,
-) -> Result<SecodeViews> {
+) -> Result<GraptViews> {
     resume.ready = false;
     resume.mode = "compatible-service-required".into();
-    resume.reason = Some(super::AgentCommand::SECODE_RESUME_UNAVAILABLE.into());
+    resume.reason = Some(super::AgentCommand::GRAPT_RESUME_UNAVAILABLE.into());
     resume.command = None;
     resume.argv = None;
-    let secode_binding = Some(retained_secode_binding(session.session_id.as_ref(), cx)?);
-    let secode_runtime = secode_binding
+    let grapt_binding = Some(retained_grapt_binding(session.session_id.as_ref(), cx)?);
+    let grapt_runtime = grapt_binding
         .as_ref()
-        .map(|binding| secode_runtime_view(binding, session));
-    Ok((secode_binding, secode_runtime))
+        .map(|binding| grapt_runtime_view(binding, session));
+    Ok((grapt_binding, grapt_runtime))
 }
 
-fn secode_runtime_view(
-    binding: &Read<super::SecodeBindingView>,
+fn grapt_runtime_view(
+    binding: &Read<super::GraptBindingView>,
     session: &super::SessionView,
-) -> Read<super::SecodeRuntimeView> {
+) -> Read<super::GraptRuntimeView> {
     match binding {
         Read::Absent { checked } if session.session_id.is_none() => Read::Absent {
             checked: checked.clone(),
@@ -469,10 +469,10 @@ fn unread_count<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<u64>
         .map_err(|error| store_error(&error))
 }
 
-fn retained_secode_binding<R: Snapshot>(
+fn retained_grapt_binding<R: Snapshot>(
     session: Option<&se_types::SessionId>,
     cx: &mut Cx<'_, R>,
-) -> Result<Read<super::SecodeBindingView>> {
+) -> Result<Read<super::GraptBindingView>> {
     let Some(session) = session else {
         return Ok(Read::Absent {
             checked: "this agent has no saved session".into(),
@@ -496,13 +496,13 @@ fn retained_secode_binding<R: Snapshot>(
     } = &record.original.as_deref().unwrap_or(&record.current).body
     else {
         return Ok(Read::Unreadable {
-            source: "retained SE Code binding".into(),
+            source: "retained Grapt binding".into(),
             reason: "the source has no original binding".into(),
             error: None,
         });
     };
     Ok(
-        match serde_json::from_slice::<super::SecodeBindingView>(incarnation) {
+        match serde_json::from_slice::<super::GraptBindingView>(incarnation) {
             Ok(binding)
                 if found == session
                     && binding.schema == "se.secode-binding/v1"
@@ -511,7 +511,7 @@ fn retained_secode_binding<R: Snapshot>(
                 Read::Present { value: binding }
             }
             _ => Read::Unreadable {
-                source: "retained SE Code binding".into(),
+                source: "retained Grapt binding".into(),
                 reason: "the original source is not a matching managed service binding".into(),
                 error: None,
             },

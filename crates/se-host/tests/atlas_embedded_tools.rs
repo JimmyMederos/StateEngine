@@ -1,5 +1,5 @@
 //! Native linked catalogue/binding checks; provider search adoption is separate.
-#![cfg(all(feature = "secode", target_os = "linux"))]
+#![cfg(all(feature = "grapt", target_os = "linux"))]
 #[path = "support/shutdown_linked_fixture.rs"]
 mod linked;
 #[path = "support/wave2_host_fixture.rs"]

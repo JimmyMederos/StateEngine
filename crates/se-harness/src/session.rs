@@ -4,7 +4,7 @@ use se_types::{NativePath, ProviderSessionId, Sha256};
 pub enum HarnessKind {
     ClaudeCode,
     CodexAppServer,
-    Secode,
+    Grapt,
     Acp,
 }
 /// Created at trusted bind, never from a hook's claimed transcript_path.

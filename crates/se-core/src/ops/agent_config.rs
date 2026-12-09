@@ -316,7 +316,7 @@ fn profile_body(
         let provider = match profile.provider {
             se_store::Provider::Claude => se_config::config_policy::Provider::Claude,
             se_store::Provider::Codex => se_config::config_policy::Provider::Codex,
-            se_store::Provider::SeCode => se_config::config_policy::Provider::SeCode,
+            se_store::Provider::Grapt => se_config::config_policy::Provider::Grapt,
             se_store::Provider::Acp => se_config::config_policy::Provider::Acp,
         };
         let resolved = configuration.resolve_profile(value, provider, false)?;

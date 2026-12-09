@@ -1,5 +1,5 @@
-//! Public linked generation checks; native SE Code services remain a separate witness.
-#![cfg(all(feature = "secode", target_os = "linux"))]
+//! Public linked generation checks; native Grapt services remain a separate witness.
+#![cfg(all(feature = "grapt", target_os = "linux"))]
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 #[path = "support/shutdown_linked_fixture.rs"]

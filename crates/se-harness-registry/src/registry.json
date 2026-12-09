@@ -22,11 +22,12 @@
     "selection": "builtin"
   },
   {
-    "variant": "SeCode",
-    "id": "secode",
-    "title": "SE Code",
-    "driver": "secode-native",
-    "command": "secode",
+    "variant": "Grapt",
+    "id": "grapt",
+    "legacy": ["secode", "SeCode"],
+    "title": "Grapt",
+    "driver": "grapt-native",
+    "command": "grapt",
     "omit_default_config": false,
     "seed_profile": true,
     "detached_no_approval": true,

@@ -79,17 +79,17 @@ pub fn bind<R: Snapshot>(
     activated: SessionActivation,
     cx: &Cx<'_, R>,
 ) -> Result<AtomicBatch> {
-    if prepared.provider != Provider::SeCode
+    if prepared.provider != Provider::Grapt
         || prepared.session != activated.session
         || prepared.generation != cx.admission.generation
         || activated.process.is_some()
     {
         return Err(se_types::SeError::invalid(
             "embedded session binding",
-            "one SE Code session under the admitted generation, without process or credential issuance",
+            "one Grapt session under the admitted generation, without process or credential issuance",
         ));
     }
-    prepared.surface = Some(se_store::SessionSurface::SeCode);
+    prepared.surface = Some(se_store::SessionSurface::Grapt);
     let intent = serde_json::json!({"agent":prepared.agent,"provider":"secode","session":prepared.session,"native_ref":prepared.native_ref,"consent":prepared.consent,"incumbent":activated.incumbent});
     scope::project(cx.admission)?;
     super::process_commit::batch(

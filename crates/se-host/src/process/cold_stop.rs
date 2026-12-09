@@ -45,10 +45,10 @@ impl LaunchCoordinator {
             return Ok(Some(job));
         }
         self.restore_capture_status(&mut work, deadline).await?;
-        if work.meta.provider == se_store::Provider::SeCode
+        if work.meta.provider == se_store::Provider::Grapt
             && !(work.retirement.session_retired && work.capture.flushed)
         {
-            self.restore_secode_work(&mut work, deadline).await?;
+            self.restore_grapt_work(&mut work, deadline).await?;
         }
         let outcome = self.observe_recovery(checkpoint, &row, deadline).await?;
         self.apply_recovery_outcome(&mut work, outcome, deadline)

@@ -16,6 +16,8 @@ mod ephemeral;
 mod events;
 mod files;
 mod git_workspace;
+#[path = "../grapt_port.rs"]
+mod grapt;
 mod integration;
 mod launch;
 pub(crate) mod launch_util;
@@ -43,8 +45,6 @@ mod remove;
 mod remove_receipt;
 mod requests;
 mod resume_source;
-#[path = "../secode_port.rs"]
-mod secode;
 mod shutdown;
 mod startup_header;
 mod startup_stop;
@@ -125,9 +125,9 @@ pub struct LaunchCoordinator {
     io: Arc<dyn ProviderIoPlatform>,
     harness: Arc<ClaudeHarness>,
     codex: Arc<CodexHarness>,
-    secode: Arc<crate::harness::secode_process::SecodeHarness>,
+    grapt: Arc<crate::harness::grapt_process::GraptHarness>,
     acp: Arc<crate::harness::acp::AcpHarness>,
-    secode_services: secode::Services,
+    grapt_services: grapt::Services,
     codex_server: codex_server::CodexServer,
     options: ProcessConfiguration,
     configuration_file: Option<PathBuf>,
@@ -152,7 +152,7 @@ pub struct LaunchCoordinator {
 struct ProviderHarnesses {
     claude: Arc<ClaudeHarness>,
     codex: Arc<CodexHarness>,
-    secode: Arc<crate::harness::secode_process::SecodeHarness>,
+    grapt: Arc<crate::harness::grapt_process::GraptHarness>,
     acp: Arc<crate::harness::acp::AcpHarness>,
 }
 
@@ -190,7 +190,7 @@ impl LaunchCoordinator {
             coordinator.subscribe_activity(),
         )?;
         let inventory = host_runtime.take_retained_custody();
-        let service_failures = coordinator.recover_secode_services(deadline).await?;
+        let service_failures = coordinator.recover_grapt_services(deadline).await?;
         let mut report = coordinator.reconcile(inventory, deadline).await?;
         report.unproved.extend(service_failures);
         if let Err(failure) = coordinator.adopt_recorded_codex_server(deadline).await {
@@ -266,9 +266,9 @@ impl LaunchCoordinator {
             io,
             harness: providers.claude,
             codex: providers.codex,
-            secode: providers.secode,
+            grapt: providers.grapt,
             acp: providers.acp,
-            secode_services: secode::Services::default(),
+            grapt_services: grapt::Services::default(),
             codex_server: codex_server::CodexServer::default(),
             // Installation precedes readiness; retain admission without opening a router.
             capability_admission: host_runtime.admission_context(),
@@ -464,7 +464,7 @@ impl LaunchCoordinator {
                 crate::atlas_hooks::hook_configuration,
             ),
         );
-        let secode = Arc::new(crate::harness::secode_process::SecodeHarness::new(
+        let grapt = Arc::new(crate::harness::grapt_process::GraptHarness::new(
             io.clone(),
             options.home.clone(),
             maximum,
@@ -479,7 +479,7 @@ impl LaunchCoordinator {
         Ok(ProviderHarnesses {
             claude,
             codex,
-            secode,
+            grapt,
             acp,
         })
     }
@@ -489,7 +489,7 @@ impl LaunchCoordinator {
         match provider {
             se_store::Provider::Claude => Ok(self.harness.as_ref()),
             se_store::Provider::Codex => Ok(self.codex.as_ref()),
-            se_store::Provider::SeCode => Ok(self.secode.as_ref()),
+            se_store::Provider::Grapt => Ok(self.grapt.as_ref()),
             se_store::Provider::Acp => Ok(self.acp.as_ref()),
         }
     }
@@ -515,7 +515,7 @@ fn retryable_conflict(failure: &se_types::SeError) -> bool {
     failure.body.code() == se_types::Code::StateConflict
         && matches!(failure.body.retry(), se_types::Retry::After(_))
 }
-pub(crate) use se_secode_service::prepare_error;
+pub(crate) use se_grapt_service::prepare_error;
 
 fn store_error(error: Box<se_store::StoreError>) -> se_types::SeError {
     se_core::store_error::store_error(&error)

@@ -13,12 +13,12 @@ pub(super) fn execute(
         route::setup::inspect(&cx.home, super::clock())?,
         route::setup::Setup::Absent(_)
     ) {
-        // A shared Codex server or SE Code helper outlives the host and its
+        // A shared Codex server or Grapt helper outlives the host and its
         // store by design; with no store, no host can adopt and stop it.
         let held = se_host::auxiliary_custody_held(&cx.home).map_err(unproved_custody)?;
         if held {
             return Err(absent_store_refusal(
-                "This home has no runtime store, but a shared Codex server or SE Code helper is still recorded beside it and may be running; without a store no host can stop it.".into(),
+                "This home has no runtime store, but a shared Codex server or Grapt helper is still recorded beside it and may be running; without a store no host can stop it.".into(),
                 RECORDED_STEP.into(),
             ));
         }
@@ -66,7 +66,7 @@ pub(super) fn execute(
 }
 
 const RETAINED: &str = "Installation files, its record and PATH were retained.";
-const RECORDED_STEP: &str = "If a backup exists, restore this home's store with se restore, run se down with this same --home and wait for its verified shutdown, then retry se uninstall. Otherwise confirm no StateEngine-started Codex app-server or SE Code helper is still running, move the codex-servers, secode and secode-profiles directories out of this state home to preserve them, and retry se uninstall.";
+const RECORDED_STEP: &str = "If a backup exists, restore this home's store with se restore, run se down with this same --home and wait for its verified shutdown, then retry se uninstall. Otherwise confirm no StateEngine-started Codex app-server or Grapt helper is still running, move the codex-servers, secode and secode-profiles directories out of this state home to preserve them, and retry se uninstall.";
 
 /// Custody that cannot be read or proved stopped keeps the reader's own
 /// targeted step, such as moving one named entry aside. A generic "restore

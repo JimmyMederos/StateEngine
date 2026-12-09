@@ -111,7 +111,7 @@ impl LaunchCoordinator {
         if state.launch.recover_provider {
             return Pass::RetrySoon(state.wake.clone());
         }
-        let capability_retry_at = self.maintain_secode_capability(&state, &deadline).await;
+        let capability_retry_at = self.maintain_grapt_capability(&state, &deadline).await;
         let observation_retry_at = self.maintain_capture(job, &mut state, &mut deadline).await;
         // Capture and mail each have a bounded maintenance window.
         // Release between them so an already queued stop acquires the
@@ -184,7 +184,7 @@ impl LaunchCoordinator {
             }
         }
     }
-    /// A failed start, or an SE Code launch that never activated, is cleaned
+    /// A failed start, or an Grapt launch that never activated, is cleaned
     /// up before any other maintenance; a failed cleanup retries.
     async fn cleanup_unstarted(
         &self,
@@ -195,7 +195,7 @@ impl LaunchCoordinator {
         let failed_start =
             !state.session.setup_expired && matches!(&*job.ready.borrow(), Some(Err(_)));
         if !(failed_start
-            || (state.meta.provider == se_store::Provider::SeCode
+            || (state.meta.provider == se_store::Provider::Grapt
                 && !state.session.active
                 && !state.session.activated))
         {
@@ -378,7 +378,7 @@ impl LaunchCoordinator {
                     state.mail.directed = Some(chief);
                 }
                 let reoffer =
-                    if (state.mail.idle || state.secode.is_some()) && state.mail.flight.is_none() {
+                    if (state.mail.idle || state.grapt.is_some()) && state.mail.flight.is_none() {
                         job.mail_reoffer.swap(false, Ordering::AcqRel)
                     } else {
                         false

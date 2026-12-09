@@ -49,7 +49,7 @@ All fields are closed (`deny_unknown_fields`); `schema` must be `1` and `package
   - `"linux"`: `{ "os": "linux", "start_ticks": u64 }`
   - `"macos"`: `{ "os": "macos", "start_seconds": u64, "start_micros": u32 }`
   - `"windows"`: `{ "os": "windows", "creation_filetime": u64 }`
-- `kind`: `"standalone"` or `"embedded_secode"`.
+- `kind`: `"standalone"` or `"embedded_secode"` (an embedded Grapt host; readers also accept `"embedded_grapt"`).
 - `listener_port`: Loopback HTTP port for managed MCP sessions (`null` if absent; never `0`).
 
 ### Native Server Verification

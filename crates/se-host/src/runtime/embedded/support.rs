@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-/// The epoch of this exact SE Code server process at `generation`, verified
+/// The epoch of this exact Grapt server process at `generation`, verified
 /// against its own executable image like the standalone child's.
 pub(super) fn current_epoch(generation: u64, home: &Path) -> Result<HostEpoch> {
     let files =
@@ -84,7 +84,7 @@ pub(super) fn writer_options() -> Result<se_store::WriterOptions> {
     })
 }
 
-/// The standalone child's limits, with SE Code's negotiated payload and
+/// The standalone child's limits, with Grapt's negotiated payload and
 /// notice bounds applied where the linked API names them.
 pub(super) fn limits(
     linked: &api::Limits,

@@ -47,7 +47,7 @@ impl LaunchCoordinator {
                 Err(reason) => report.pending.push(reason),
             }
         }
-        report.pending.extend(self.shutdown_secode(deadline).await?);
+        report.pending.extend(self.shutdown_grapt(deadline).await?);
         report
             .pending
             .extend(self.shutdown_observed(deadline).await?);

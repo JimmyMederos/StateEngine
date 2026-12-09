@@ -134,13 +134,13 @@ class ExplicitArchiveMode(unittest.TestCase):
                                            env=environment, capture_output=True, text=True, timeout=10)
                     self.assertEqual(reply.returncode, 0, reply.stderr)
                     self.assertIn("binary(=custom)", reply.stdout)
-                    self.assertNotIn("binary(=secode_selectors)", reply.stdout)
+                    self.assertNotIn("binary(=grapt_selectors)", reply.stdout)
                     self.assertFalse(report.exists(), "default archive acquired all-feature judge exclusions")
                     explicit = subprocess.run(
                         [sys.executable, "-B", str(scripts / "custom.py"), "filter", "--all-features"],
                         env=environment, capture_output=True, text=True, timeout=10)
                     self.assertEqual(explicit.returncode, 0, explicit.stderr)
-                    self.assertIn("binary(=secode_selectors)", explicit.stdout)
+                    self.assertIn("binary(=grapt_selectors)", explicit.stdout)
                     data = json.loads(report.read_text())
                     self.assertGreater(len(data["not_run"]), 0)
                     self.assertTrue(all(row["status"] == "not_run" for row in data["not_run"]))

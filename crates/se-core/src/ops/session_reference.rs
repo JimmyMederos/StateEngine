@@ -1,7 +1,7 @@
 //! Providers that allocate a conversation after C1 publish its actual reference
 //! through the committed source binding. A preparation is never a vendor ID.
 use crate::{scope, store_error::store_error};
-pub use se_store::{ACP_PENDING, CODEX_PENDING, SECODE_PENDING};
+pub use se_store::{ACP_PENDING, CODEX_PENDING, GRAPT_PENDING};
 use se_store::{EventBody, ProjectionRecord, Snapshot};
 use se_types::{ProviderSessionId, Read, Result};
 
@@ -27,11 +27,11 @@ pub fn read<R: Snapshot>(
     let pending = match provider {
         se_store::Provider::Codex if native_ref.starts_with(CODEX_PENDING) => Some("Codex"),
         se_store::Provider::Acp if native_ref.starts_with(ACP_PENDING) => Some("ACP"),
-        se_store::Provider::SeCode
+        se_store::Provider::Grapt
             if *surface == Some(se_store::SessionSurface::Headless)
-                && native_ref.starts_with(SECODE_PENDING) =>
+                && native_ref.starts_with(GRAPT_PENDING) =>
         {
-            Some("SE Code")
+            Some("Grapt")
         }
         _ => None,
     };
@@ -114,7 +114,7 @@ fn bound(
             && bound == session
             && captured == consent
             && !actual.starts_with(CODEX_PENDING)
-            && !actual.starts_with(SECODE_PENDING)
+            && !actual.starts_with(GRAPT_PENDING)
             && !actual.starts_with(ACP_PENDING) =>
         {
             Ok(Read::Present {

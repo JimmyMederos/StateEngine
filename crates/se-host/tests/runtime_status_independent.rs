@@ -1,6 +1,6 @@
 //! Protects: CLI status retains authenticated resource samples from the exact
 //! standalone or embedded host, and unavailable observations never become zeros.
-#![cfg(all(feature = "secode", target_os = "linux"))]
+#![cfg(all(feature = "grapt", target_os = "linux"))]
 #[path = "../../test-support/home_reaper.rs"]
 mod home_reaper;
 #[path = "../../test-support/host_guard.rs"]
@@ -317,7 +317,7 @@ fn embedded_direct_and_hosted_status_obey_section_50() -> Check {
     let setup = std::env::var_os("SE_RUNTIME_JUDGE_SETUP_SE")
         .map(PathBuf::from)
         .unwrap_or(binary.clone());
-    let root = root("secode")?;
+    let root = root("grapt")?;
     let home = initialize(&setup, &root)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -398,7 +398,7 @@ fn embedded_direct_and_hosted_status_obey_section_50() -> Check {
             root.join("stopped.json"),
             serde_json::to_vec_pretty(&stopped_status)?,
         )?;
-        let failures = inspect(&direct, &served, "secode", std::process::id());
+        let failures = inspect(&direct, &served, "grapt", std::process::id());
         assert!(
             failures.is_empty(),
             "{}; raw {}",

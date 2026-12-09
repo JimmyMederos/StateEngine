@@ -254,7 +254,7 @@ fn saved_profile(
         ));
     };
     let provider = Provider::from(profile.provider);
-    if matches!(provider, Provider::SeCode | Provider::Acp) && input.override_live {
+    if matches!(provider, Provider::Grapt | Provider::Acp) && input.override_live {
         input.detach = true;
     }
     if control.processes.is_empty() && control.sessions.is_empty() {
@@ -382,7 +382,7 @@ fn private_resume_refusal(
     let detach = input.detach
         || matches!(
             provider,
-            se_store::Provider::SeCode | se_store::Provider::Acp
+            se_store::Provider::Grapt | se_store::Provider::Acp
         );
     let mut command =
         super::AgentCommand::launch(&identity.agent, None, Some(&identity.project), false)

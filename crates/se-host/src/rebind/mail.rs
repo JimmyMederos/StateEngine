@@ -14,16 +14,16 @@ fn reoffer_unread(work: &mut owned::Work) {
 }
 
 impl LaunchCoordinator {
-    pub(in crate::process) async fn reconcile_restart_secode_mail(
+    pub(in crate::process) async fn reconcile_restart_grapt_mail(
         &self,
         work: &mut owned::Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.secode.is_none() {
+        if work.grapt.is_none() {
             return Ok(());
         }
         let Some(slot) = self
-            .secode_services
+            .grapt_services
             .get(&work.meta.project.id, &work.meta.agent.id, deadline)
             .await?
         else {
@@ -35,7 +35,7 @@ impl LaunchCoordinator {
         };
         if !restart.adopted() {
             return Err(error(
-                "SE Code restart",
+                "Grapt restart",
                 "replacement control has not proved possession; unread mail remains retained",
             ));
         }
@@ -74,7 +74,7 @@ impl LaunchCoordinator {
             });
         if flight_effect.is_some() && retained.is_some() && flight_effect != retained {
             return Err(error(
-                "SE Code restart notice",
+                "Grapt restart notice",
                 "the in-memory and durable original notices differ; preserve both for reconciliation",
             ));
         }

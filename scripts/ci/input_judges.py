@@ -8,11 +8,11 @@ import sys
 def requirements():
     # These tests remain compiled. Only their external fixture producers are optional.
     groups = [
-        ("secode_selectors", None, ("SE_SELECTOR_SE",)),
+        ("grapt_selectors", None, ("SE_SELECTOR_SE",)),
         ("w3_lifecycle_independent", None, ("SE_W3_SE_BIN",)),
         ("w3_realhost_independent", None, ("SE_W3_SE_BIN",)),
-        ("w3_realhost_independent", "native_task::native_secode_task_captures_the_judge_nonce_through_public_surfaces",
-         ("SE_W3_NATIVE_DRIVER", "SE_W3_SECODE_SERVER", "SE_W3_PRODUCT_COMMIT")),
+        ("w3_realhost_independent", "native_task::native_grapt_task_captures_the_judge_nonce_through_public_surfaces",
+         ("SE_W3_NATIVE_DRIVER", "SE_W3_GRAPT_SERVER", "SE_W3_PRODUCT_COMMIT")),
     ]
     if sys.platform.startswith("linux"):
         groups += [

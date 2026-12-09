@@ -20,7 +20,7 @@ pub(super) use super::owned::Work;
 /// What a launch would refuse before any native effect, checked by a forced
 /// relaunch before it stops the live agent.
 pub(super) struct Qualified {
-    secode: Option<crate::harness::secode_process::ImagePair>,
+    grapt: Option<crate::harness::grapt_process::ImagePair>,
     pub command: super::launch_util::ProviderExecutable,
     pub window: Option<super::window::SelectedWindow>,
     pub mode: se_proc::LaunchMode,
@@ -35,7 +35,7 @@ struct LaunchHashes {
     http: [u8; 32],
 }
 struct PreparedScope {
-    secode: Option<crate::harness::secode_process::ImagePair>,
+    grapt: Option<crate::harness::grapt_process::ImagePair>,
     owner: Arc<OwnedProcess>,
     prepared: PreparedLaunch,
     argv_sha256: [u8; 32],
@@ -80,8 +80,8 @@ impl LaunchCoordinator {
         } else {
             None
         };
-        let mut invocation = match &qualified.secode {
-            Some(images) => self.secode.launch_invocation(request, images)?,
+        let mut invocation = match &qualified.grapt {
+            Some(images) => self.grapt.launch_invocation(request, images)?,
             None => {
                 harness
                     .invocation(request, call(self.store.generation, deadline)?)
@@ -229,13 +229,13 @@ impl LaunchCoordinator {
     ) -> Result<PreparedScope> {
         // Retain native custody before fallible file/service preparation. The
         // original owner must be able to prove no exec and finish its cleanup.
-        let executable_custody = if let Some(images) = qualified.secode.clone() {
+        let executable_custody = if let Some(images) = qualified.grapt.clone() {
             Some(
                 self.on_pool(deadline, move || {
                     images
                         .pins()
                         .lock()
-                        .map_err(|_| error("SE Code client image", "poisoned custody"))?
+                        .map_err(|_| error("Grapt client image", "poisoned custody"))?
                         .cli_invocation()
                 })
                 .await?,
@@ -290,7 +290,7 @@ impl LaunchCoordinator {
         )
         .await?;
         Ok(PreparedScope {
-            secode: qualified.secode,
+            grapt: qualified.grapt,
             owner,
             prepared: prepared.prepared,
             argv_sha256: prepared.argv_sha256,
@@ -352,13 +352,12 @@ impl LaunchCoordinator {
         harness
             .prepare(&request, call(self.store.generation, deadline)?)
             .await?;
-        if let Some(images) = scope.secode {
+        if let Some(images) = scope.grapt {
             let prepared = self
-                .prepare_secode(work, &request, &images, deadline)
+                .prepare_grapt(work, &request, &images, deadline)
                 .await?;
-            self.secode.register(&plan.session, prepared, &images)?;
-            self.secode_input_intent(&request.identity, deadline)
-                .await?;
+            self.grapt.register(&plan.session, prepared, &images)?;
+            self.grapt_input_intent(&request.identity, deadline).await?;
         }
         let (io, identity, runtime, owner) = (
             self.io.clone(),
@@ -455,7 +454,7 @@ impl LaunchCoordinator {
         &self,
         work: &mut Work,
         launch_guard: &mut Option<tokio::sync::OwnedMutexGuard<()>>,
-        images: Option<crate::harness::secode_process::ImagePair>,
+        images: Option<crate::harness::grapt_process::ImagePair>,
         deadline: &Deadline,
     ) -> Result<LaunchResult> {
         work.launch.startup_timing = (work.meta.provider == se_store::Provider::Codex)
@@ -491,9 +490,9 @@ impl LaunchCoordinator {
             .await?;
         let mut qualified = self.qualify(&plan, images, deadline).await?;
         #[cfg(unix)]
-        // Managed SE Code invokes the qualified native image retained by its
+        // Managed Grapt invokes the qualified native image retained by its
         // capability probe, including when the configured name is a shim.
-        let alias_parent = plan.details().provider != se_types::Provider::SeCode
+        let alias_parent = plan.details().provider != se_types::Provider::Grapt
             && self
                 .alias_parent(harness, &qualified.command.executable, deadline)
                 .await?;
@@ -745,7 +744,7 @@ impl LaunchCoordinator {
     pub(super) async fn qualify(
         &self,
         plan: &LaunchPlan,
-        secode: Option<crate::harness::secode_process::ImagePair>,
+        grapt: Option<crate::harness::grapt_process::ImagePair>,
         deadline: &Deadline,
     ) -> Result<Qualified> {
         let (selected, home) = (plan.clone(), self.options.home.clone());
@@ -758,7 +757,7 @@ impl LaunchCoordinator {
             .await?;
         let mode = if window.is_some() {
             se_proc::LaunchMode::Window
-        } else if plan.profile.provider == se_store::Provider::SeCode {
+        } else if plan.profile.provider == se_store::Provider::Grapt {
             se_proc::LaunchMode::HeadlessConsole
         } else if plan.profile.provider == se_store::Provider::Codex {
             se_proc::LaunchMode::HeadlessPersistent
@@ -767,10 +766,10 @@ impl LaunchCoordinator {
         };
         let harness = self.harness_for(plan.profile.provider)?;
         let provider = plan.details().provider;
-        let command = if provider == se_types::Provider::SeCode {
-            let images = secode.as_ref().ok_or_else(|| {
+        let command = if provider == se_types::Provider::Grapt {
+            let images = grapt.as_ref().ok_or_else(|| {
                 error(
-                    "SE Code launch",
+                    "Grapt launch",
                     "the preflight-qualified image pair is missing",
                 )
             })?;
@@ -780,7 +779,7 @@ impl LaunchCoordinator {
                 .await?
         };
         Ok(Qualified {
-            secode,
+            grapt,
             command,
             window,
             mode,

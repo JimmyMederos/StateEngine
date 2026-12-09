@@ -38,7 +38,8 @@ enum AddressWire {
 #[serde(rename_all = "snake_case")]
 enum KindWire {
     Standalone,
-    EmbeddedSecode,
+    #[serde(rename = "embedded_secode", alias = "embedded_grapt")]
+    EmbeddedGrapt,
 }
 
 fn invalid() -> SeError {
@@ -77,7 +78,7 @@ pub fn encode_endpoint(record: &EndpointRecord) -> Result<super::wire::WireBytes
         generation: record.generation,
         kind: match record.kind {
             HostKind::Standalone => KindWire::Standalone,
-            HostKind::EmbeddedSecode => KindWire::EmbeddedSecode,
+            HostKind::EmbeddedGrapt => KindWire::EmbeddedGrapt,
         },
         listener_port: record.listener_port,
         api: record.api.into(),
@@ -100,7 +101,7 @@ pub fn decode_endpoint(bytes: &[u8]) -> Result<EndpointRecord> {
         generation: wire.generation,
         kind: match wire.kind {
             KindWire::Standalone => HostKind::Standalone,
-            KindWire::EmbeddedSecode => HostKind::EmbeddedSecode,
+            KindWire::EmbeddedGrapt => HostKind::EmbeddedGrapt,
         },
         listener_port: wire.listener_port,
         api: wire.api.into(),

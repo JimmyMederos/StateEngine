@@ -35,7 +35,7 @@ fn verify_stored_binding(
     match &original.body {
         EventBody::SessionPrepared {
             agent,
-            provider: se_store::Provider::SeCode,
+            provider: se_store::Provider::Grapt,
             native_ref,
             generation: previous,
             ..

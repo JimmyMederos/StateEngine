@@ -83,7 +83,7 @@ impl LaunchCoordinator {
             watch_only: true,
             include_temp: false,
         };
-        // The same observation chain every host read gets (SE Code, ACP and
+        // The same observation chain every host read gets (Grapt, ACP and
         // provider), so each peer's state settles from the same facts.
         let observed = match self.status(input, owner, deadline).await {
             Ok(output) => crate::CustodyExecutor::observe_output(self, output, deadline).await,
@@ -152,7 +152,7 @@ impl LaunchCoordinator {
         status.value.runtime.host = Some(
             match self.kind {
                 crate::HostKind::Standalone => "daemon",
-                crate::HostKind::EmbeddedSecode => "secode",
+                crate::HostKind::EmbeddedGrapt => "grapt",
             }
             .into(),
         );

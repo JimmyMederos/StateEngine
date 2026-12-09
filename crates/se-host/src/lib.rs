@@ -119,7 +119,7 @@ pub use model::*;
 pub use runtime::*;
 pub use session::*;
 
-#[cfg(feature = "secode")]
+#[cfg(feature = "grapt")]
 pub use se_harness::linked;
 
 #[cfg(all(test, feature = "listener"))]

@@ -173,17 +173,17 @@ mod list_tests {
         "providers.codex.command",
         "providers.codex.model",
         "providers.codex.profile",
-        #[cfg(feature = "secode")]
-        "providers.secode.command",
-        #[cfg(feature = "secode")]
-        "providers.secode.model",
-        #[cfg(feature = "secode")]
-        "providers.secode.profile",
+        #[cfg(feature = "grapt")]
+        "providers.grapt.command",
+        #[cfg(feature = "grapt")]
+        "providers.grapt.model",
+        #[cfg(feature = "grapt")]
+        "providers.grapt.profile",
         "providers.acp.command",
         "providers.acp.model",
         "providers.acp.profile",
-        #[cfg(feature = "secode")]
-        "providers.secode.seed_profile",
+        #[cfg(feature = "grapt")]
+        "providers.grapt.seed_profile",
         "acp.arguments",
         "acp.environment",
         "acp.mode",
@@ -253,11 +253,11 @@ mod list_tests {
     #[test]
     fn list_shows_set_values_with_wire_strings_and_unset_options_as_absent() -> Result<()> {
         let mut configuration = ConfigFile::default();
-        configuration.launch.provider = Provider::SeCode;
+        configuration.launch.provider = Provider::Grapt;
         configuration.launch.terminal = "conhost".into();
         configuration.runtime.blocking_jobs = Some(4);
         configuration.providers.codex.command = Some("/usr/local/bin/codex".into());
-        configuration.providers.secode.seed_profile = Some("seed".into());
+        configuration.providers.grapt.seed_profile = Some("seed".into());
         let default_profile = configuration
             .profiles
             .get_mut("default")
@@ -277,7 +277,7 @@ mod list_tests {
         assert_eq!(
             value(&page, "launch.provider"),
             &Read::Present {
-                value: json!("secode")
+                value: json!("grapt")
             }
         );
         assert_eq!(
@@ -308,9 +308,9 @@ mod list_tests {
                 checked: "not set in the effective configuration".into()
             }
         );
-        #[cfg(feature = "secode")]
+        #[cfg(feature = "grapt")]
         assert_eq!(
-            value(&page, "providers.secode.seed_profile"),
+            value(&page, "providers.grapt.seed_profile"),
             &Read::Present {
                 value: json!("seed")
             }

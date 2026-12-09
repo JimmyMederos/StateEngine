@@ -210,7 +210,7 @@ fn nullable_enums_keep_null_outside_the_enum_constraint() -> Check {
         (
             "stateengine_agent_create",
             "provider",
-            json!(["claude", "codex", "secode", "acp"]),
+            json!(["claude", "codex", "grapt", "acp"]),
         ),
     ] {
         let tool = tools

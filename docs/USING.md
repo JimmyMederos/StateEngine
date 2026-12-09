@@ -258,7 +258,7 @@ are not shipped.
 - **Forced relaunch.** `--force` closes the selected old scopes before starting one
   replacement and preserves captured history. Repeating the same request key rejoins
   that replacement. `--override-live` remains an alias for `--force`.
-- **SE Code bindings.** Stopping an embedded SE Code binding retires only that engine
+- **Grapt bindings.** Stopping an embedded Grapt binding retires only that engine
   binding and reports that jobs in its externally owned service were not stopped.
 - **Decision ledger.** Decision-ledger commands are retired. Previously stored events
   remain readable through `se history`; retirement does not delete their recorded

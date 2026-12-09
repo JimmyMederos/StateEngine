@@ -105,7 +105,7 @@ pub(super) fn public<R: Snapshot>(
             let source = match (event.header.door, provider, evidence.path.as_ref()) {
                 (se_store::Door::Hook, _, _) => "hook",
                 (se_store::Door::Import, _, _) => "node-import",
-                (se_store::Door::Host, se_store::Provider::SeCode, None) => "app-server",
+                (se_store::Door::Host, se_store::Provider::Grapt, None) => "app-server",
                 _ => return Err(scope::unreadable("turn provenance", "this adapter cannot infer a capture source from an unlabelled legacy door")),
             };
             let record = scope::require_present(read.session(session.clone()).map_err(|e| store_error(&e))?, "turn's original session metadata", "Restore access to the turn's original session metadata, then reread the same event ID; preserve the recorded session identity.")?;
@@ -121,7 +121,7 @@ pub(super) fn public<R: Snapshot>(
                 other => Some(scope::require_present(other, "turn provider reference", "Restore the original actual provider binding.")?),
             };
             let native_ref = reference.as_ref().map(|reference| reference.as_str());
-            let provider = match provider { se_store::Provider::Claude => "claude", se_store::Provider::Codex => "codex", se_store::Provider::SeCode => "secode", se_store::Provider::Acp => "acp" };
+            let provider = provider.id();
             let role = match role {
                 se_store::Role::User => "user", se_store::Role::Assistant => "assistant",
                 _ => return Err(scope::unreadable("turn role", "the public capture family requires an actual user or assistant turn")),

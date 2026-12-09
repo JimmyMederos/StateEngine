@@ -324,7 +324,7 @@ pub fn machine_identity_in(home: &Path) -> se_types::Result<se_types::MachineId>
 }
 
 /// Read-only machine identity for a host that never creates one (the embedded
-/// SE Code path): the same bounded, twice-read, byte-compared rule the CLI's
+/// Grapt path): the same bounded, twice-read, byte-compared rule the CLI's
 /// creating port applies, through this root's retained native custody.
 pub fn machine_identity(files: &Files) -> se_types::Result<se_types::MachineId> {
     use se_core::machine_identity::{

@@ -6,7 +6,7 @@ use se_proc::NativeStateFiles;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-pub(super) use se_secode_service::retain_recovery_artifact;
+pub(super) use se_grapt_service::retain_recovery_artifact;
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {

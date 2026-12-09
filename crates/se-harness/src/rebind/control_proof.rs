@@ -8,7 +8,7 @@ const DOMAIN: &[u8] = b"stateengine.rebind.control/v1";
 
 fn error() -> se_types::SeError {
     unreadable(
-        "SE Code control proof",
+        "Grapt control proof",
         "the service did not prove its current restart capability; retry the original endpoint",
     )
 }

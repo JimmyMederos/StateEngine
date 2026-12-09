@@ -37,11 +37,11 @@ pub fn rebind<R: Snapshot>(
     )?;
     let original = session.original.as_deref().unwrap_or(&session.current);
     if !matches!(&session.current.body, EventBody::SessionActivated { .. })
-        || !matches!(&original.body, EventBody::SessionPrepared { agent, provider: se_store::Provider::SeCode, .. } if agent == &request.agent)
+        || !matches!(&original.body, EventBody::SessionPrepared { agent, provider: se_store::Provider::Grapt, .. } if agent == &request.agent)
     {
         return Err(scope::unreadable(
             "rebind session",
-            "the registered SE Code session is no longer active; restore the original session before retrying",
+            "the registered Grapt session is no longer active; restore the original session before retrying",
         ));
     }
     let mut heads = Vec::new();

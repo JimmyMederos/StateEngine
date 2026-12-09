@@ -261,7 +261,7 @@ fn observe_runtime(
                     output.runtime.host = Some(
                         match endpoint.kind {
                             se_host::HostKind::Standalone => "daemon",
-                            se_host::HostKind::EmbeddedSecode => "secode",
+                            se_host::HostKind::EmbeddedGrapt => "grapt",
                         }
                         .into(),
                     );

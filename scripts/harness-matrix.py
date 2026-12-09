@@ -27,7 +27,7 @@ def execute(args):
     require(sys.platform in PLATFORMS, 'This platform has no native observer')
     baseline_rows = raw_census() if sys.platform == 'win32' else None
     require(re.fullmatch(r'[a-f0-9]{40}', args.source_commit), 'An exact source commit is required')
-    forbidden = [key for key in os.environ if key == 'SE_SESSION' or key.startswith(('STATEENGINE_', 'SECODE_'))]
+    forbidden = [key for key in os.environ if key == 'SE_SESSION' or key.startswith(('STATEENGINE_', 'GRAPT_', 'SECODE_'))]
     require(not forbidden, 'Start from an OS scheduler outside managed agent trees; runtime authority is present')
     source = json.loads(args.manifest.read_text(encoding='utf-8'))
     require(source.get('schema') == 'se.harness-matrix-input/v1', 'Unsupported matrix input schema')

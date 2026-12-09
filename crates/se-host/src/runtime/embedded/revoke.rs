@@ -62,7 +62,7 @@ impl EmbeddedHost {
                     EventBody::SessionRevoked {
                         session: id,
                         expected: Expected::Revision(record.revision),
-                        reason: InputText::Inline(format!("SE Code {:?}", request.reason)),
+                        reason: InputText::Inline(format!("Grapt {:?}", request.reason)),
                     },
                 )],
                 import_checkpoint: None,

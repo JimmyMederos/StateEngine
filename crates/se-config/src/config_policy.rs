@@ -346,8 +346,8 @@ impl ConfigFile {
                     || !std::path::Path::new(seed).is_absolute())
             {
                 return Err(invalid(
-                    "providers.secode.seed_profile",
-                    "an absolute SE Code provider-configuration seed, only for SE Code",
+                    "providers.grapt.seed_profile",
+                    "an absolute Grapt provider-configuration seed, only for Grapt",
                 ));
             }
             if provider.command.as_ref().is_some_and(|command| {
@@ -488,8 +488,8 @@ pub fn key_metadata(key: &str) -> Result<ConfigKeyMeta> {
     let (human_only, agent_record) = match parts.as_slice() {
         ["default_project"] | ["launch", "provider" | "terminal"] | ["atlas", "enabled" | "hooks"] => (false, false),
         ["runtime", "listen_port" | "blocking_jobs" | "mail_wake_interval_seconds" | "captain_nudge_idle_seconds" | "captain_nudge_attempts"] | ["capture", "enabled"] => (true, false),
-        ["providers", "claude" | "codex" | "secode" | "acp", "command" | "model" | "profile"] => (matches!(parts[2], "command" | "profile"), false),
-        ["providers", "secode", "seed_profile"] => (true, false),
+        ["providers", "claude" | "codex" | "grapt" | "secode" | "acp", "command" | "model" | "profile"] => (matches!(parts[2], "command" | "profile"), false),
+        ["providers", "grapt" | "secode", "seed_profile"] => (true, false),
         ["acp", "arguments" | "environment" | "mode"] => (true, false),
         ["profiles", name, "sandbox" | "network" | "approval" | "bypass" | "git_write"] if !name.is_empty() => (true, false),
         _ => return Err(SeError::new(Detail::InputUnknownField(details::InputUnknownField { op: "config".into(), field: key.into(), next_step: "Use se help config for available commands; saved agent fields are model, profile, can-create, model_provider, base_url, wire_api, reasoning_effort and context_window.".into() }))),

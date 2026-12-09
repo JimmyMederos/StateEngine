@@ -1,4 +1,4 @@
-//! The actual SE Code boundary: no judge-constructed CapturedTurn supplies this proof.
+//! The actual Grapt boundary: no judge-constructed CapturedTurn supplies this proof.
 use super::*;
 
 fn required_file(name: &str) -> Result<PathBuf, String> {
@@ -157,9 +157,9 @@ fn verify_public_captures(
 /// real write/read tool effects and both durable public history events. Missing
 /// inputs or any driver/product failure fails, retaining the isolated fixture.
 #[test]
-fn native_secode_task_captures_the_judge_nonce_through_public_surfaces() -> Result<(), String> {
+fn native_grapt_task_captures_the_judge_nonce_through_public_surfaces() -> Result<(), String> {
     let driver = required_file("SE_W3_NATIVE_DRIVER")?;
-    let server = required_file("SE_W3_SECODE_SERVER")?;
+    let server = required_file("SE_W3_GRAPT_SERVER")?;
     let product = std::env::var("SE_W3_PRODUCT_COMMIT").map_err(|e| e.to_string())?;
     if product.len() != 40 || !product.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("SE_W3_PRODUCT_COMMIT must be the exact candidate commit".into());

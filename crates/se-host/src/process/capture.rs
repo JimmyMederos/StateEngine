@@ -188,15 +188,15 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
-        let secode_live = work.session.active && !work.retirement.process_retired;
-        if work.meta.provider == se_store::Provider::SeCode && secode_live {
-            self.deny_secode_approvals(work, deadline).await?;
+        let grapt_live = work.session.active && !work.retirement.process_retired;
+        if work.meta.provider == se_store::Provider::Grapt && grapt_live {
+            self.deny_grapt_approvals(work, deadline).await?;
         }
         if work.capture.flushed || !work.meta.capture || !work.session.activated {
             return Ok(());
         }
-        if work.meta.provider == se_store::Provider::SeCode {
-            return self.capture_secode(work, deadline).await;
+        if work.meta.provider == se_store::Provider::Grapt {
+            return self.capture_grapt(work, deadline).await;
         }
         if work.meta.provider == se_store::Provider::Acp {
             return self.capture_acp(work, deadline).await;

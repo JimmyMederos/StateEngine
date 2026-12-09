@@ -21,7 +21,7 @@ fn endpoint(f: &Fixture) -> Result<EndpointRecord, Box<dyn std::error::Error>> {
         address: IpcEndpoint::WindowsPipe("unused-closure-reader-control".into()),
         epoch: start(f)?.epoch,
         generation: Generation::new(1)?,
-        kind: HostKind::EmbeddedSecode,
+        kind: HostKind::EmbeddedGrapt,
         listener_port: None,
         api: API_VERSION,
         package_version: "0.0.1".into(),

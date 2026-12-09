@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub struct HarnessRegistration {
     pub provider: Provider,
     pub id: &'static str,
+    /// The id this harness carried before a rename; still accepted on read and
+    /// kept as its persisted storage key so existing state needs no migration.
+    pub legacy_id: Option<&'static str>,
     pub title: &'static str,
     pub selection_title: &'static str,
     pub driver: &'static str,
@@ -15,8 +18,17 @@ pub struct HarnessRegistration {
     pub detached_no_approval: bool,
 }
 
+macro_rules! legacy_id {
+    () => {
+        None
+    };
+    ($id:literal) => {
+        Some($id)
+    };
+}
+
 macro_rules! define_registry {
-    ($($variant:ident $field:ident [$($default:tt)*] [$($skip:tt)*] {
+    ($($variant:ident $field:ident [$($default:tt)*] [$($skip:tt)*] [$($legacy_id:literal $legacy_variant:literal)?] {
         id: $id:literal, title: $title:literal, selection_title: $selection_title:literal, driver: $driver:literal, command: $command:literal,
         selectable: $selectable:literal, seed_profile: $seed:literal,
         detached_no_approval: $detached:literal
@@ -24,12 +36,12 @@ macro_rules! define_registry {
         #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
         #[serde(rename_all = "lowercase")]
         pub enum Provider {
-            $($($default)* #[serde(rename = $id)] $variant,)*
+            $($($default)* #[serde(rename = $id $(, alias = $legacy_id)?)] $variant,)*
         }
 
         pub const HARNESS_REGISTRY: &[HarnessRegistration] = &[$(HarnessRegistration {
             provider: Provider::$variant,
-            id: $id, title: $title, selection_title: $selection_title, driver: $driver, default_command: $command,
+            id: $id, legacy_id: legacy_id!($($legacy_id)?), title: $title, selection_title: $selection_title, driver: $driver, default_command: $command,
             selectable: $selectable, seed_profile: $seed, detached_no_approval: $detached,
         },)*];
     };
@@ -46,10 +58,24 @@ impl Provider {
         self.registration().id
     }
 
+    /// Accepts the canonical id and any legacy id a renamed harness carried.
     pub fn from_id(id: &str) -> Option<Self> {
         HARNESS_REGISTRY
             .iter()
-            .find(|row| row.id == id)
+            .find(|row| row.id == id || row.legacy_id == Some(id))
             .map(|row| row.provider)
+    }
+
+    /// The key persisted in store rows; a renamed harness keeps its legacy key
+    /// so existing rows, unique indexes and lookups stay byte-identical.
+    pub fn storage_key(self) -> &'static str {
+        self.registration().legacy_id.unwrap_or(self.id())
+    }
+
+    /// Whether `schema` is `<id>.<name>` under this harness's current or legacy id.
+    pub fn owns_schema(self, schema: Option<&str>, name: &str) -> bool {
+        let under =
+            |id: &str| schema.and_then(|s| s.strip_prefix(id)?.strip_prefix('.')) == Some(name);
+        under(self.id()) || self.registration().legacy_id.is_some_and(under)
     }
 }

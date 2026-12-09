@@ -103,7 +103,7 @@ fn embedded_binding_retirement_is_not_a_native_stop() -> Check {
         agent: h.target.clone(),
         profile: Profile {
             provider_settings: Default::default(),
-            provider: Provider::SeCode,
+            provider: Provider::Grapt,
             model: None,
             permission: PermissionProfile::WorkspaceWrite,
             harness: None,
@@ -122,8 +122,8 @@ fn embedded_binding_retirement_is_not_a_native_stop() -> Check {
         SessionPreparation {
             session: session.clone(),
             agent: h.target.clone(),
-            provider: Provider::SeCode,
-            surface: Some(SessionSurface::SeCode),
+            provider: Provider::Grapt,
+            surface: Some(SessionSurface::Grapt),
             native_ref: "external-conversation".into(),
             consent: Consent::Capture,
             generation: 1,
@@ -189,7 +189,7 @@ fn embedded_binding_retirement_is_not_a_native_stop() -> Check {
 #[test]
 fn busy_protocol_launch_reaches_confirmation_before_detach_validation() -> Check {
     let mut failures = Vec::new();
-    for provider in [Provider::SeCode, Provider::Acp] {
+    for provider in [Provider::Grapt, Provider::Acp] {
         let h = Harness::new()?;
         h.write(vec![EventBody::ProfileSaved {
             agent: h.target.clone(),
@@ -249,7 +249,7 @@ fn busy_protocol_launch_reaches_confirmation_before_detach_validation() -> Check
 /// launch implicit when there is no original session or native work to display.
 #[test]
 fn fresh_protocol_launch_still_requires_an_explicit_headless_mode() -> Check {
-    for provider in [Provider::SeCode, Provider::Acp] {
+    for provider in [Provider::Grapt, Provider::Acp] {
         let h = Harness::new()?;
         h.write(vec![EventBody::ProfileSaved {
             agent: h.target.clone(),

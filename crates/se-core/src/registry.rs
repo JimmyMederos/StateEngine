@@ -54,7 +54,7 @@ pub struct Family {
 impl Family {
     pub fn schema(self) -> String {
         if self.name == "secode.session-context" && self.major == 1 {
-            // Existing SE Code decoders own this frozen contract spelling.
+            // Existing Grapt decoders own this frozen contract spelling.
             "secode.session-context-v1".into()
         } else {
             format!("{}/v{}", self.name, self.major)

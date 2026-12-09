@@ -14,7 +14,7 @@ impl LaunchCoordinator {
             Err(error) => Err(error),
         };
         if let Err(error) = recovered {
-            if work.meta.provider == se_store::Provider::SeCode
+            if work.meta.provider == se_store::Provider::Grapt
                 && self.restart_waiting(work, deadline).await
             {
                 work.launch.recover_provider = true;
@@ -100,8 +100,8 @@ impl LaunchCoordinator {
             ));
         }
         self.verify_retained_session(work, deadline).await?;
-        if work.meta.provider == se_store::Provider::SeCode {
-            self.restore_secode_work(work, deadline).await?;
+        if work.meta.provider == se_store::Provider::Grapt {
+            self.restore_grapt_work(work, deadline).await?;
         }
         if work.meta.capture {
             self.capture_progress(work, deadline).await?;
@@ -176,7 +176,7 @@ impl LaunchCoordinator {
         let home = self.options.home.clone();
         let meta = work.meta.clone();
         let reader = self.store.reader.clone();
-        let restarted = if work.meta.provider == se_store::Provider::SeCode {
+        let restarted = if work.meta.provider == se_store::Provider::Grapt {
             self.restart_session_hash(work, deadline).await?
         } else {
             None

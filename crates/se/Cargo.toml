@@ -11,7 +11,9 @@ default = []
 rebind-fixture = []
 remote = ["se-host/remote", "se-remote-cli/remote"]
 import = ["se-host/import", "se-core/import", "se-cli-spec/import", "se-render/import"]
-secode = ["se-cli-spec/secode", "se-core/secode", "se-host/secode"]
+grapt = ["se-cli-spec/grapt", "se-core/grapt", "se-host/grapt"]
+# Legacy feature name kept for callers that still pass `--features secode`.
+secode = ["grapt"]
 
 [dependencies]
 se-config = { path = "../se-config" }
@@ -63,7 +65,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 uds_windows = "1.2.1"
 
 [[bin]]
-name = "secode-rebind-fixture"
-path = "tests/support/secode_rebind_fixture/main.rs"
+name = "grapt-rebind-fixture"
+path = "tests/support/grapt_rebind_fixture/main.rs"
 test = false
 required-features = ["rebind-fixture"]

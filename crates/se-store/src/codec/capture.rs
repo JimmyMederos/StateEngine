@@ -3,7 +3,7 @@ use super::*;
 use rusqlite::OptionalExtension;
 use se_types::{AgentId, NativePath, SessionId};
 pub(crate) fn provider(value: Provider) -> &'static str {
-    value.id()
+    value.storage_key()
 }
 pub(crate) fn parse_provider(value: &str) -> StoreResult<Provider> {
     Provider::from_id(value).ok_or_else(|| invalid("stored provider"))

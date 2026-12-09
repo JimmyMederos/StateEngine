@@ -56,7 +56,7 @@ impl Harness {
                         agent: f.a.clone(),
                         profile: Profile {
                             provider_settings: Default::default(),
-                            provider: Provider::SeCode,
+                            provider: Provider::Grapt,
                             model: Some("profile-drift-model".into()),
                             permission: PermissionProfile::WorkspaceWrite,
                             harness: None,

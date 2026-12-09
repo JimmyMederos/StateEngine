@@ -475,13 +475,13 @@ fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
         &target.target.project.id,
         false,
     )
-    .filter(|_| target.target.provider != se_types::Provider::SeCode)
+    .filter(|_| target.target.provider != se_types::Provider::Grapt)
     .map(|command| command.with_detach(!window));
     AgentStopResult {
         resume: StopResume {
             state: "unavailable".into(),
-            reason: Some(if target.target.provider == se_types::Provider::SeCode {
-                se_core::ops::AgentCommand::SECODE_RESUME_UNAVAILABLE.into()
+            reason: Some(if target.target.provider == se_types::Provider::Grapt {
+                se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE.into()
             } else if resume.is_none() {
                 se_core::ops::AgentCommand::HOME_UNAVAILABLE.into()
             } else {
@@ -636,7 +636,7 @@ fn capture_incomplete(
 ) {
     row.result = "capture-incomplete".into();
     row.resume.state = "capture-incomplete".into();
-    let remedy = if work.meta.provider == se_store::Provider::SeCode {
+    let remedy = if work.meta.provider == se_store::Provider::Grapt {
         "Restore the original authenticated service and retry stop to capture its pending records."
     } else if work.meta.provider == se_store::Provider::Acp {
         "The closed protocol source cannot supply another terminal reply. Preserve captured history and use se launch <agent> for a separate conversation without replaying the interrupted input."
@@ -667,9 +667,9 @@ fn capture_incomplete(
 }
 fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
     row.resume.model = work.meta.model.clone();
-    if work.meta.provider == se_store::Provider::SeCode {
+    if work.meta.provider == se_store::Provider::Grapt {
         row.resume.state = "compatible-service-required".into();
-        row.resume.reason = Some(se_core::ops::AgentCommand::SECODE_RESUME_UNAVAILABLE.into());
+        row.resume.reason = Some(se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE.into());
         row.resume.conversation_id = match &work.meta.conversation {
             se_types::Read::Present { value } => Some(value.to_string()),
             _ => None,

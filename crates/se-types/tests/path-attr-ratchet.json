@@ -10,7 +10,7 @@
   "crates/se-harness/src/harness/codex_rpc/location/endpoint/tests.rs": [
    "../../../../../../test-support/directory.rs"
   ],
-  "crates/se-harness/src/harness/secode_process/mod.rs": [
+  "crates/se-harness/src/harness/grapt_process/mod.rs": [
    "../../rebind/control.rs",
    "../../rebind/control_proof.rs"
   ],
@@ -37,7 +37,7 @@
   ],
   "crates/se-host/src/process/mod.rs": [
    "../../tests/support/script_launcher_independent.rs",
-   "../secode_port.rs"
+   "../grapt_port.rs"
   ],
   "crates/se-host/src/process/pty_bridge.rs": [
    "../../tests/support/pty_bridge_tests.rs"
@@ -51,8 +51,8 @@
   "crates/se-host/src/runtime.rs": [
    "../tests/support/wave2_host_fixture.rs"
   ],
-  "crates/se-host/src/secode_port.rs": [
-   "../tests/support/secode_registered_rebind.rs"
+  "crates/se-host/src/grapt_port.rs": [
+   "../tests/support/grapt_registered_rebind.rs"
   ],
   "crates/se-native-proc/src/lib.rs": [
    "../../test-support/windows_policy_common.rs",
@@ -76,7 +76,7 @@
   "crates/se-remote/src/client/watch.rs": [
    "../../tests/support/watch_drain_consumer_review.rs"
   ],
-  "crates/se-secode-image/src/lib.rs": [
+  "crates/se-grapt-image/src/lib.rs": [
    "../../test-support/directory.rs"
   ],
   "crates/se-source-watch/src/source_root/mod.rs": [

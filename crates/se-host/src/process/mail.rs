@@ -51,7 +51,7 @@ impl Flight {
 }
 /// A retained-notice offer failure and how it was witnessed.
 enum OfferFailure {
-    /// The retained flight vanished before the SE Code offer crossed the boundary.
+    /// The retained flight vanished before the Grapt offer crossed the boundary.
     Retired(se_types::SeError),
     /// The transport offer failed, witnessed by its completed bytes if known.
     Transport(se_types::SeError, Option<u32>),
@@ -62,7 +62,7 @@ struct NoticeOffer<'a> {
     expected_conversation: &'a se_types::ProviderSessionId,
     descriptor: RecordId,
     bytes: u64,
-    secode: bool,
+    grapt: bool,
     codex: bool,
 }
 fn id() -> Result<RecordId> {
@@ -87,12 +87,12 @@ fn admission(target: &core::MailTarget) -> se_store::Admission {
     }
 }
 impl LaunchCoordinator {
-    pub(super) async fn reconcile_stopped_secode_mail(
+    pub(super) async fn reconcile_stopped_grapt_mail(
         &self,
         work: &mut owned::Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.secode.is_none() || work.mail.flight.is_none() || !work.capture.flushed {
+        if work.grapt.is_none() || work.mail.flight.is_none() || !work.capture.flushed {
             return Ok(());
         }
         let target = self.mail_target(work)?;
@@ -115,8 +115,8 @@ impl LaunchCoordinator {
             return Ok(());
         }
         work.mail.reoffer |= reoffer;
-        self.reconcile_restart_secode_mail(work, deadline).await?;
-        self.reconcile_recovered_secode_notice(work, deadline)
+        self.reconcile_restart_grapt_mail(work, deadline).await?;
+        self.reconcile_recovered_grapt_notice(work, deadline)
             .await?;
         let target = self.mail_target(work)?;
         self.reconcile_mail(work, &target, deadline).await?;
@@ -124,9 +124,9 @@ impl LaunchCoordinator {
             .binding
             .as_ref()
             .is_some_and(|binding| binding.get::<crate::codex_rpc::Binding>().is_some());
-        let secode = work.secode.is_some();
-        if secode {
-            self.require_secode_capability_settled(work, deadline)
+        let grapt = work.grapt.is_some();
+        if grapt {
+            self.require_grapt_capability_settled(work, deadline)
                 .await?;
         }
         if !codex
@@ -139,10 +139,10 @@ impl LaunchCoordinator {
             // Attended mode consumes the same durable unread view.
             return Ok(());
         }
-        if (!secode && !work.mail.idle) || work.mail.flight.is_some() {
+        if (!grapt && !work.mail.idle) || work.mail.flight.is_some() {
             return Ok(());
         }
-        if let Some(managed) = &work.secode
+        if let Some(managed) = &work.grapt
             && !managed.current()?.control.is_idle(deadline).await?
         {
             return Ok(());
@@ -176,9 +176,9 @@ impl LaunchCoordinator {
         let Some(reserved) = reserved else {
             return Ok(());
         };
-        let text = if secode {
+        let text = if grapt {
             let ids: Vec<String> = reserved.ids.iter().map(ToString::to_string).collect();
-            Body::new(crate::harness::secode_process::notice_text(&ids)?)?
+            Body::new(crate::harness::grapt_process::notice_text(&ids)?)?
         } else {
             self.mail_notice_text(&target, &reserved, deadline).await?
         };
@@ -195,7 +195,7 @@ impl LaunchCoordinator {
             expected_conversation: &expected_conversation,
             descriptor,
             bytes,
-            secode,
+            grapt,
             codex,
         };
         self.offer_retained_notice(work, &target, reserved, &offer, deadline)
@@ -387,20 +387,20 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         call: crate::CallContext,
     ) -> std::result::Result<se_store::mail::OfferReport, OfferFailure> {
-        if offer.secode {
+        if offer.grapt {
             let reserved = match work.mail.flight.as_ref() {
                 Some(flight) => flight.reservation.clone(),
                 None => {
                     return Err(OfferFailure::Retired(error(
-                        "SE Code mail offer",
+                        "Grapt mail offer",
                         "original reservation absent",
                     )));
                 }
             };
-            self.offer_secode_notice(work, &reserved, deadline)
+            self.offer_grapt_notice(work, &reserved, deadline)
                 .await
                 .map(|event_id| se_store::mail::OfferReport::VendorReported {
-                    provider: se_store::Provider::SeCode,
+                    provider: se_store::Provider::Grapt,
                     event_id,
                 })
                 .map_err(|error| OfferFailure::Transport(error, None))

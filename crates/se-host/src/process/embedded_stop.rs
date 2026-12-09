@@ -85,7 +85,7 @@ impl LaunchCoordinator {
                     conversation.escape_debug()
                 ),
                 _ => format!(
-                    "the externally owned SE Code service for conversation {}",
+                    "the externally owned Grapt service for conversation {}",
                     conversation.escape_debug()
                 ),
             };

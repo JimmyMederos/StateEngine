@@ -43,10 +43,10 @@ fn validate_and_derive_source(
     }
     se_core::ops::inputs::bounded("vendor turn", &turn.vendor_turn, 512, false)?;
     se_core::ops::inputs::bounded("source CLI", &turn.source_cli, 64, false)?;
-    if turn.source_cli != "secode" || turn.content.text.is_empty() {
+    if !matches!(turn.source_cli.as_str(), "grapt" | "secode") || turn.content.text.is_empty() {
         return Err(SeError::invalid(
             "linked capture source",
-            "nonempty canonical SE Code text",
+            "nonempty canonical Grapt text",
         ));
     }
     let occurred = i64::try_from(turn.occurred_at.0)
@@ -160,7 +160,7 @@ fn build_capture_batch(
                 turn: turn_id,
                 agent: se_types::AgentId::from_linked(binding.identity.agent)?,
                 session: se_types::SessionId::from_linked(binding.identity.session)?,
-                provider: se_store::Provider::SeCode,
+                provider: se_store::Provider::Grapt,
                 vendor_ref: turn.vendor_turn,
                 role: match turn.role {
                     api::TurnRole::User => se_store::Role::User,

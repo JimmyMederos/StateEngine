@@ -301,7 +301,7 @@ fn apply_session_turn(
             "turn requires its active consented provider/agent binding",
         ));
     }
-    if (evidence.path.is_none() && !matches!(backend, Provider::SeCode | Provider::Acp))
+    if (evidence.path.is_none() && !matches!(backend, Provider::Grapt | Provider::Acp))
         || vendor_ref.is_empty()
         || vendor_ref.len() > 4096
         || evidence.incarnation.is_empty()

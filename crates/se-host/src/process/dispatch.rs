@@ -91,7 +91,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
     ) -> HostFuture<'a, AnyOutput> {
         Box::pin(async move {
             self.observe_provider_output(
-                self.observe_acp_output(self.observe_secode_output(output, deadline).await?)?,
+                self.observe_acp_output(self.observe_grapt_output(output, deadline).await?)?,
             )
         })
     }
@@ -179,10 +179,10 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
     fn import_profiles(&self) -> se_types::Result<Vec<se_store::Profile>> {
         use se_config::config_policy::{EffectiveSandbox, Provider};
         let providers = match self.options.configuration.launch.provider {
-            Provider::Claude => [Provider::Claude, Provider::Codex, Provider::SeCode],
-            Provider::Codex => [Provider::Codex, Provider::Claude, Provider::SeCode],
-            Provider::SeCode => [Provider::SeCode, Provider::Claude, Provider::Codex],
-            Provider::Acp => [Provider::Claude, Provider::Codex, Provider::SeCode],
+            Provider::Claude => [Provider::Claude, Provider::Codex, Provider::Grapt],
+            Provider::Codex => [Provider::Codex, Provider::Claude, Provider::Grapt],
+            Provider::Grapt => [Provider::Grapt, Provider::Claude, Provider::Codex],
+            Provider::Acp => [Provider::Claude, Provider::Codex, Provider::Grapt],
         };
         providers
             .map(|provider| {
@@ -191,7 +191,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
                     match provider {
                         Provider::Claude => se_store::Provider::Claude,
                         Provider::Codex => se_store::Provider::Codex,
-                        Provider::SeCode => se_store::Provider::SeCode,
+                        Provider::Grapt => se_store::Provider::Grapt,
                         Provider::Acp => se_store::Provider::Acp,
                     },
                 )
@@ -247,9 +247,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
             match plan {
                 CustodyPlan::ObserveStatus(input) => {
                     let output = self.status(input, admission, deadline).await?;
-                    self.observe_provider_output(
-                        self.observe_secode_output(output, deadline).await?,
-                    )
+                    self.observe_provider_output(self.observe_grapt_output(output, deadline).await?)
                 }
                 CustodyPlan::Launch(plan) => self
                     .launch(*plan, admission, deadline)

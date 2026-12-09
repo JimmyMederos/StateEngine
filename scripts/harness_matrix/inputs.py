@@ -10,7 +10,11 @@ import tomllib
 from .io import digest, require
 
 REGISTRY = Path(__file__).resolve().parents[2] / 'crates/se-harness-registry/src/registry.json'
-DRIVERS = {row['driver']: row['id'] for row in json.loads(REGISTRY.read_text(encoding='utf-8'))}
+ROWS = json.loads(REGISTRY.read_text(encoding='utf-8'))
+DRIVERS = {row['driver']: row['id'] for row in ROWS}
+# Inputs written before the Grapt rename still name its legacy driver and config table.
+DRIVERS['secode-native'] = 'grapt'
+LEGACY_IDS = {row['id']: row['legacy'][0] for row in ROWS if 'legacy' in row}
 RESULTS = ('PASS', 'FAIL', 'ABSENT', 'SKIPPED', 'UNREADABLE', 'NOT RUN')
 
 
@@ -29,7 +33,7 @@ def environment_names(values):
     for value in values:
         require(isinstance(value, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,127}', value),
                 'Invalid environment variable name')
-        require(value.upper() != 'SE_SESSION' and not value.upper().startswith(('STATEENGINE_', 'SECODE_')),
+        require(value.upper() != 'SE_SESSION' and not value.upper().startswith(('STATEENGINE_', 'GRAPT_', 'SECODE_')),
                 'Environment name carries runtime or machine authority')
 
 
@@ -89,7 +93,8 @@ def preflight(entry):
     require(digest(path) == configuration.get('sha256'), 'Selected configuration digest differs')
     value = tomllib.loads(path.read_text(encoding='utf-8'))
     provider = settings['provider']
-    selected = value.get('providers', {}).get(provider, {})
+    providers = value.get('providers', {})
+    selected = providers.get(provider) or providers.get(LEGACY_IDS.get(provider), {})
     if provider == 'acp':
         require(name(settings.get('harness')), 'Saved harness name is invalid')
         descriptor = value.get('harnesses', {}).get(settings['harness'])
@@ -109,14 +114,15 @@ def preflight(entry):
         require(expected['name'] in descriptor.get('permissions', {}),
                 'Descriptor has no native permission mapping')
     seed_files = None
-    if provider == 'secode':
+    if provider == 'grapt':
         seed = settings.get('seed_profile', {})
         root = Path(seed.get('path', ''))
         require(root.is_absolute() and not root.is_symlink() and root.is_dir()
                 and str(root) == selected.get('seed_profile'), 'Selected private seed profile differs')
         seed_files = seed.get('files')
         require(isinstance(seed_files, dict)
-                and set(seed_files) == {'secode.jsonc', 'provider.credential', 'account-models.json'},
+                and set(seed_files) in ({f'{name}.jsonc', 'provider.credential', 'account-models.json'}
+                                        for name in ('grapt', 'secode')),
                 'Exact private seed file identities are required')
         for seed_name, expected_digest in seed_files.items():
             path = plain_file(str(root / seed_name), 'Private seed input')

@@ -1,6 +1,6 @@
-//! Workspace-wide structure guardrails, adopted from SE Code.
+//! Workspace-wide structure guardrails, adopted from Grapt.
 //!
-//! SE Code's structure law rejects god files, stitched source, sideways
+//! Grapt's structure law rejects god files, stitched source, sideways
 //! directory sprawl and deep upward reach. This suite is the mechanical
 //! carrier of that law for this repository. Every size is measured in SLOC
 //! (non-blank lines), so stripping blank lines never beats a limit:

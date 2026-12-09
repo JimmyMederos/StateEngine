@@ -1,8 +1,8 @@
 # Providers, models and harnesses
 
 A **harness** is the coding agent StateEngine launches for a saved agent. Claude Code
-and Codex are built in; SE Code (`secode`) and agents that speak the Agent Client
-Protocol (ACP) are also supported.
+and Codex are built in; Grapt (`grapt`; the legacy name `secode` is still accepted)
+and agents that speak the Agent Client Protocol (ACP) are also supported.
 
 ## Providers and sign-in
 
@@ -157,7 +157,7 @@ disabled, omit `--resume` for a fresh conversation.
 
 ## Named harnesses
 
-`se init --harness NAME` selects `claude`, `codex` or `secode` without a
+`se init --harness NAME` selects `claude`, `codex` or `grapt` without a
 configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
 `opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `cursor`, `grok`,
 `omp` or `deepseek`, init detects the installed

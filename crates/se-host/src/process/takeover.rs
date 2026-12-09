@@ -2,7 +2,7 @@
 //! revocation; explicit takeover reuses native stop, capture and outside witness.
 use super::supervisor::LaunchHandoff;
 use super::*;
-use crate::{client::lease::Deadline, harness::secode_process::ImagePair};
+use crate::{client::lease::Deadline, harness::grapt_process::ImagePair};
 use se_core::ops::{
     AnyOutput, LaunchReply,
     agent_launch::{LaunchPlan, TakeoverJob, TakeoverReport},

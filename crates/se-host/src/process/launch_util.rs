@@ -89,13 +89,13 @@ pub fn resolve_provider(
             Some(harness),
         );
     }
-    if provider == se_types::Provider::SeCode && configuration.provider(provider).command.is_none()
-    {
-        if let Some(bundled) = crate::harness::secode_image::bundle::discover()? {
+    if provider == se_types::Provider::Grapt && configuration.provider(provider).command.is_none() {
+        if let Some(bundled) = crate::harness::grapt_image::bundle::discover()? {
             return Ok(bundled);
         }
-        // A unified install may expose only its `grapt` entry point on PATH.
-        // Absence of both keeps the first lookup's install remedy.
+        // An install from before the product rename may expose only its
+        // legacy `secode` entry point on PATH. Absence of both keeps the first
+        // lookup's install remedy.
         let missing = |found: &Result<PathBuf>| {
             let detail = found.as_ref().err().map(|error| error.body.detail());
             matches!(detail, Some(se_types::Detail::ProviderCliNotFound(_)))
@@ -105,8 +105,8 @@ pub fn resolve_provider(
         if !missing(&first) {
             return first;
         }
-        let unified = resolve_provider_command("grapt", provider, selected_file, None);
-        return if missing(&unified) { first } else { unified };
+        let legacy = resolve_provider_command("secode", provider, selected_file, None);
+        return if missing(&legacy) { first } else { legacy };
     }
     resolve_provider_command(
         configuration.provider_command(provider),
@@ -116,7 +116,7 @@ pub fn resolve_provider(
     )
 }
 
-pub(super) use se_secode_service::{call_context as call, wait_wake as wait};
+pub(super) use se_grapt_service::{call_context as call, wait_wake as wait};
 pub(super) fn token(prefix: &str) -> Result<Secret> {
     let random = se_proc::random_secret().map_err(|e| error("session credential entropy", e))?;
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -286,9 +286,7 @@ fn provider_command_with<T>(
             "ACP harness",
             "the selected harness installation instructions",
         ),
-        se_types::Provider::SeCode => {
-            ("secode", "SE Code", "the SE Code installation instructions")
-        }
+        se_types::Provider::Grapt => ("grapt", "Grapt", "the Grapt installation instructions"),
     };
     let destination = match configuration_file {
         Some(path) => format!("configuration file {}", path.display()),

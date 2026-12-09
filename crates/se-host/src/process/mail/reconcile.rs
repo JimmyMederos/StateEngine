@@ -34,8 +34,8 @@ impl LaunchCoordinator {
             flight.observed = true;
         }
         // Preserve the attempted offer before an authenticated read can fail.
-        if work.secode.is_some() {
-            self.reconcile_secode_notice(work, deadline).await?;
+        if work.grapt.is_some() {
+            self.reconcile_grapt_notice(work, deadline).await?;
         }
         self.reconcile_captured_mail(work, target, deadline).await
     }
@@ -124,10 +124,10 @@ impl LaunchCoordinator {
         }
         self.settle_mail(work, target, deadline).await?;
         if work.mail.flight.is_none()
-            && work.secode.is_some()
+            && work.grapt.is_some()
             && let Some(notice) = captured_notice
         {
-            self.retire_secode_notice(work, &notice, deadline).await?;
+            self.retire_grapt_notice(work, &notice, deadline).await?;
         }
         Ok(())
     }
@@ -277,7 +277,7 @@ impl LaunchCoordinator {
     }
 
     /// Clear `work.mail.flight` directly when its effect is already settled,
-    /// retiring any durable SE Code notice first so neither a retirement error
+    /// retiring any durable Grapt notice first so neither a retirement error
     /// nor a later pending-inventory failure can strand the notice.
     async fn clear_settled_flight(
         &self,
@@ -305,8 +305,8 @@ impl LaunchCoordinator {
             })
             .await?
         {
-            if work.secode.is_some() {
-                self.retire_settled_secode_notice(work, &notice, deadline)
+            if work.grapt.is_some() {
+                self.retire_settled_grapt_notice(work, &notice, deadline)
                     .await?;
             }
             work.mail.flight = None;

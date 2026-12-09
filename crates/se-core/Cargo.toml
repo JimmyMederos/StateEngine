@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 import = []
-secode = []
+grapt = []
 
 [dependencies]
 se-config = { path = "../se-config" }

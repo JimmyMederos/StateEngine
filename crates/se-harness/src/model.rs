@@ -5,7 +5,7 @@ pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = se_types::Result<T>> + 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostKind {
     Standalone,
-    EmbeddedSecode,
+    EmbeddedGrapt,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostPhase {

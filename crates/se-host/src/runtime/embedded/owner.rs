@@ -1,6 +1,6 @@
 //! The owner thread of one embedded generation. HostedRuntime's futures are
 //! not Send, so this thread drives prepare, listen, serve and finish with
-//! block_on on SE Code's runtime handle, exactly as the standalone child
+//! block_on on Grapt's runtime handle, exactly as the standalone child
 //! drives its own; it reports readiness once and its shutdown once.
 use super::support;
 use crate::{HostedRouter, HostedRuntime, LocalStop};
@@ -268,11 +268,11 @@ async fn take_ownership(
     let poisoned = inputs.poisoned;
     let router_fence = inputs.router_fence;
     let current = support::current_epoch(inputs.epoch.generation.0, &inputs.home)?;
-    // The epoch SE Code registered must be this exact process.
+    // The epoch Grapt registered must be this exact process.
     if crate::linked::host_epoch(&current)? != inputs.epoch {
         return Err(core::SeError::invalid(
             "host epoch",
-            "this exact SE Code server process and generation",
+            "this exact Grapt server process and generation",
         ));
     }
     let config = support::load_config(&inputs.home)?;
@@ -281,7 +281,7 @@ async fn take_ownership(
         crate::HostStart {
             state_directory: inputs.home,
             epoch: current,
-            kind: crate::HostKind::EmbeddedSecode,
+            kind: crate::HostKind::EmbeddedGrapt,
             writer: support::writer_options()?,
             limits: support::limits(&inputs.limits, &config)?,
         },

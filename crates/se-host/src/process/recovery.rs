@@ -203,8 +203,8 @@ impl LaunchCoordinator {
         if let Err(error) = self.restore_cleanup(work, deadline).await {
             work.cleanup.failure = Some(error.body);
         }
-        if work.meta.provider == se_store::Provider::SeCode
-            && let Err(error) = self.restore_secode_work(work, deadline).await
+        if work.meta.provider == se_store::Provider::Grapt
+            && let Err(error) = self.restore_grapt_work(work, deadline).await
         {
             work.cleanup.failure = Some(error.body);
         }

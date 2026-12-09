@@ -339,7 +339,7 @@ fn native_capture_metadata(request_key: Option<&str>) -> Check {
     let source_id = record()?;
     let mut prepared = prepared(&f, &id, &f.a);
     if let EventBody::SessionPrepared { provider, .. } = &mut prepared {
-        *provider = Provider::SeCode;
+        *provider = Provider::Grapt;
     }
     d.append(
         f.batch(
@@ -355,7 +355,7 @@ fn native_capture_metadata(request_key: Option<&str>) -> Check {
             provider, evidence, ..
         } = &mut batch.events[0].body
         {
-            *provider = Provider::SeCode;
+            *provider = Provider::Grapt;
             evidence.path = None;
         }
         let source = source(source_id, &id, b"native-turn", Expected::Absent);

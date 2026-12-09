@@ -26,10 +26,10 @@ pub fn choices(configuration: &ConfigFile) -> Result<Vec<Choice>> {
     let mut values: Vec<_> = se_types::HARNESS_REGISTRY
         .iter()
         .filter(|registration| {
-            // secode stays compiled in the registry but only ships with the
-            // `secode` cargo feature, so listings hide it in standard builds.
+            // Grapt stays compiled in the registry but only ships with the
+            // `grapt` cargo feature, so listings hide it in standard builds.
             registration.selectable
-                && (cfg!(feature = "secode") || registration.provider != Provider::SeCode)
+                && (cfg!(feature = "grapt") || registration.provider != Provider::Grapt)
         })
         .map(|registration| Choice {
             selection: Selection::Provider {

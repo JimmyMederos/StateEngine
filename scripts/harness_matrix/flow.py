@@ -147,8 +147,8 @@ class Smoke:
                         and event['payload'].get('provider_session') == conversation
                         and event['payload'].get('session_id') == session
                         and token in self.assistant_text(event['payload'].get('body', {}).get('text', ''))]
-            if matching and self.settings['provider'] == 'secode':
-                native = self.call(['agent', 'show', self.agent], 'completion-status')['agent']['value'].get('secode_runtime', {})
+            if matching and self.settings['provider'] == 'grapt':
+                native = self.call(['agent', 'show', self.agent], 'completion-status')['agent']['value'].get('grapt_runtime', {})
                 require(native.get('state') == 'present' and type(native.get('value', {}).get('active')) is bool,
                         'Native execution completion is unreadable')
                 if native['value']['active']:
@@ -165,7 +165,7 @@ class Smoke:
         raise RuntimeError('Complete canonical assistant capture was not observed')
 
     def assistant_text(self, text):
-        if self.settings['provider'] != 'secode':
+        if self.settings['provider'] != 'grapt':
             return text
         parts = json.loads(text)
         require(isinstance(parts, list) and all(isinstance(part, dict) for part in parts),

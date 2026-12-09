@@ -317,7 +317,7 @@ fn observe(
         provider_settings: profile.provider_settings.clone(),
         harness: None,
         provider_activity: None,
-        context: (provider != se_types::Provider::SeCode).then(|| Read::Unknown {
+        context: (provider != se_types::Provider::Grapt).then(|| Read::Unknown {
             what: "Token usage is not reported for an agent on another machine".into(),
         }),
         id: facts.target.agent.clone(),
@@ -344,8 +344,8 @@ fn observe(
         working_note: None,
         background: None,
         // This view's provider filter admits Claude/Codex, not managed services.
-        secode_binding: None,
-        secode_runtime: None,
+        grapt_binding: None,
+        grapt_runtime: None,
         external_seat: None,
         acp_runtime: None,
         codex_login: None,

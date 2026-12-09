@@ -1,5 +1,5 @@
 //! Provider helpers whose custody is kept beside the store rather than in its
-//! process index: each login's shared Codex app-server, and each SE Code
+//! process index: each login's shared Codex app-server, and each Grapt
 //! agent's bootstrap, service and retirement helpers. Tool commands and other
 //! descendants run inside these trees, so their roots join the owner ancestry
 //! inventory under the same rules as store-indexed custody: unreadable custody
@@ -17,7 +17,7 @@ pub(super) struct Auxiliary {
     pub has_live_pending_custody: bool,
 }
 
-/// Which SE Code inventory a read uses. Owner ancestry passes over service
+/// Which Grapt inventory a read uses. Owner ancestry passes over service
 /// slots and unpublished siblings; proving that no helper can still run reads
 /// the complete recovery inventory, where a slot with no journal refuses.
 #[derive(Clone, Copy)]
@@ -70,7 +70,7 @@ pub fn codex_recovery_required(home: &Path) -> Result<bool> {
 /// Whether provider helpers recorded beside the store under `home` may still
 /// run: a published helper root, or pending custody of a live host. These
 /// records outlive the store, so its absence never proves them stopped. The
-/// complete recovery inventory is read, so unreadable custody and an SE Code
+/// complete recovery inventory is read, so unreadable custody and an Grapt
 /// service slot with no journal refuse.
 pub fn auxiliary_custody_held(home: &Path) -> Result<bool> {
     let auxiliary = read_inventory(home, OwnerInventoryMode::ReadOnly, Inventory::Recovery)?;
@@ -94,10 +94,10 @@ fn checkpoints(home: &Path, inventory: Inventory) -> Result<Vec<se_proc::Checkpo
         crate::client::lease::Deadline::idle()?.stage(std::time::Duration::from_secs(5))?;
     checkpoints.extend(match inventory {
         Inventory::Ancestry => {
-            se_secode_service::owner_checkpoints::<crate::LaunchCoordinator>(home, &deadline)?
+            se_grapt_service::owner_checkpoints::<crate::LaunchCoordinator>(home, &deadline)?
         }
         Inventory::Recovery => {
-            se_secode_service::recovery_checkpoints::<crate::LaunchCoordinator>(home, &deadline)?
+            se_grapt_service::recovery_checkpoints::<crate::LaunchCoordinator>(home, &deadline)?
         }
     });
     Ok(checkpoints)

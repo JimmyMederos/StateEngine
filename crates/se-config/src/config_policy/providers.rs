@@ -36,11 +36,11 @@ fn is_default_provider(value: &ProviderConfig) -> bool {
 }
 
 macro_rules! define_providers {
-    ($($variant:ident $field:ident [$($default:tt)*] [$($skip:tt)*] $metadata:tt;)*) => {
+    ($($variant:ident $field:ident [$($default:tt)*] [$($skip:tt)*] [$($legacy_id:literal $legacy_variant:literal)?] $metadata:tt;)*) => {
         #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
         #[serde(deny_unknown_fields)]
         pub struct Providers {
-            $(#[serde(default)] $($skip)* pub $field: ProviderConfig,)*
+            $(#[serde(default $(, alias = $legacy_id)?)] $($skip)* pub $field: ProviderConfig,)*
         }
 
         impl Providers {

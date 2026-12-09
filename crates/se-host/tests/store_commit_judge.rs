@@ -77,7 +77,7 @@ fn pair(
                     session: session.clone(),
                     agent: f.a.clone(),
                     provider: Provider::Claude,
-                    surface: Some(SessionSurface::SeCode),
+                    surface: Some(SessionSurface::Grapt),
                     native_ref: "original-native-binding".into(),
                     consent: Consent::Capture,
                     generation: 1,

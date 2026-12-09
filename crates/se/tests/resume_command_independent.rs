@@ -124,7 +124,7 @@ fn human_launch_stop_hint_preserves_the_receipt_home_project_and_agent() -> Chec
     let value = LaunchResult {
         mail_notifications: se_types::LaunchDetails::unobserved_mail(),
         harness_policy_notice: None,
-        secode_binding: None,
+        grapt_binding: None,
         takeover: None,
         idempotency_key: request("render-launch")?.key,
         event_id: event()?,

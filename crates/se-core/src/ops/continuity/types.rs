@@ -221,7 +221,7 @@ pub struct ContinuitySummary {
     pub rows: u64,
     pub latest_ts: Option<String>,
 }
-/// Retains the existing SE Code decoder's field names and contract literal.
+/// Retains the existing Grapt decoder's field names and contract literal.
 /// Its complete model input is assembled from the same read set as Resume.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionContextOutput {

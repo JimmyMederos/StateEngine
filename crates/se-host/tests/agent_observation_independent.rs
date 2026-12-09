@@ -64,7 +64,7 @@ fn newer_session(state: &str) -> Check {
         ..
     } = &mut prepared
     {
-        *provider = Provider::SeCode;
+        *provider = Provider::Grapt;
         *native_ref = "newest-process-free-secode-conversation".into();
     }
     let mut events = vec![prepared];

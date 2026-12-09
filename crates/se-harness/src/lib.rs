@@ -11,7 +11,7 @@ mod codex_endpoint;
 pub mod deadline;
 pub mod harness;
 pub mod json_wire;
-#[cfg(feature = "secode")]
+#[cfg(feature = "grapt")]
 pub mod linked;
 pub mod model;
 pub mod network_env;

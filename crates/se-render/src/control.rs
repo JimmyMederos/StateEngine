@@ -145,8 +145,8 @@ fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
     if let se_types::Read::Present { value } = &value.saved_conversation_age {
         writeln!(out, "Saved session started: {}", value.session_started_at)?;
     }
-    if let Some(binding) = &value.secode_binding {
-        super::read::secode::launch(binding, out)?;
+    if let Some(binding) = &value.grapt_binding {
+        super::read::grapt::launch(binding, out)?;
     }
     if let Some(command) = &value.resume.command {
         writeln!(out, "Resume: {command}")?;

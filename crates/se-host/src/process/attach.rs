@@ -8,7 +8,7 @@ use se_types::{Read, Result};
 struct Activated {
     event_id: se_types::EventId,
     containment_cause: Option<String>,
-    secode_binding: Option<se_core::ops::SecodeBindingView>,
+    grapt_binding: Option<se_core::ops::GraptBindingView>,
 }
 impl LaunchCoordinator {
     pub(super) async fn attach(
@@ -373,7 +373,7 @@ impl LaunchCoordinator {
         Ok(pin)
     }
     /// Proves first use, then commits the running lifecycle with its
-    /// credentials, capture source and any SE Code binding.
+    /// credentials, capture source and any Grapt binding.
     async fn activate(
         &self,
         work: &mut Work,
@@ -405,12 +405,12 @@ impl LaunchCoordinator {
         let committed_plan = plan.clone();
         work.wake.require_startup()?;
         let capture = transcript_capture(work, plan, &witness.conversation)?;
-        let secode_binding = self.secode_binding(work, record)?;
+        let grapt_binding = self.grapt_binding(work, record)?;
         let capture = bound_capture(
             work,
             plan,
             &witness.conversation,
-            secode_binding.as_ref(),
+            grapt_binding.as_ref(),
             capture,
         )?;
         let receipt = self
@@ -434,7 +434,7 @@ impl LaunchCoordinator {
         Ok(Activated {
             event_id: receipt.primary_event,
             containment_cause,
-            secode_binding,
+            grapt_binding,
         })
     }
     /// The provider's first verified credential use, observed directly for
@@ -471,15 +471,15 @@ impl LaunchCoordinator {
             http_request,
         })
     }
-    fn secode_binding(
+    fn grapt_binding(
         &self,
         work: &Work,
         record: &se_proc::ProcessRecord,
-    ) -> Result<Option<se_core::ops::SecodeBindingView>> {
-        work.secode
+    ) -> Result<Option<se_core::ops::GraptBindingView>> {
+        work.grapt
             .as_ref()
             .map(|prepared| {
-                Ok::<_, se_types::SeError>(se_core::ops::SecodeBindingView {
+                Ok::<_, se_types::SeError>(se_core::ops::GraptBindingView {
                     schema: "se.secode-binding/v1".into(),
                     service_profile: prepared.profile.clone(),
                     service_process: prepared.process.clone(),
@@ -532,9 +532,7 @@ impl LaunchCoordinator {
                 }
             },
             harness_policy_notice: harness_policy_notice(work, plan)?,
-            secode_binding: activated
-                .secode_binding
-                .map(|value| Read::Present { value }),
+            grapt_binding: activated.grapt_binding.map(|value| Read::Present { value }),
             takeover: work.launch.takeover.clone(),
             idempotency_key: plan.input.idempotency_key.clone(),
             event_id: activated.event_id,
@@ -588,7 +586,7 @@ impl LaunchCoordinator {
             &plan.project.id,
             false,
         )
-        .filter(|_| plan.profile.provider != se_store::Provider::SeCode)
+        .filter(|_| plan.profile.provider != se_store::Provider::Grapt)
         .map(|command| {
             command
                 .with_resume_session(&plan.session)
@@ -598,8 +596,8 @@ impl LaunchCoordinator {
             ready: resume.is_some(),
             mode: "resume".into(),
             reason: resume.is_none().then(|| {
-                if plan.profile.provider == se_store::Provider::SeCode {
-                    se_core::ops::AgentCommand::SECODE_RESUME_UNAVAILABLE
+                if plan.profile.provider == se_store::Provider::Grapt {
+                    se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE
                 } else {
                     se_core::ops::AgentCommand::HOME_UNAVAILABLE
                 }
@@ -724,23 +722,23 @@ fn transcript_capture(
     }
     Ok(capture)
 }
-/// An SE Code or ACP launch captures through its live binding instead of a
+/// An Grapt or ACP launch captures through its live binding instead of a
 /// transcript, and records that source on the lifecycle.
 fn bound_capture(
     work: &mut Work,
     plan: &se_core::ops::agent_launch::LaunchPlan,
     conversation: &se_types::ProviderSessionId,
-    secode_binding: Option<&se_core::ops::SecodeBindingView>,
+    grapt_binding: Option<&se_core::ops::GraptBindingView>,
     capture: Option<process_commit::CaptureActivation>,
 ) -> Result<Option<process_commit::CaptureActivation>> {
-    let capture = if let Some(binding) = secode_binding {
+    let capture = if let Some(binding) = grapt_binding {
         let source = process_commit::credential_id(plan, "capture-source")?;
         work.capture.source = Some(source);
         Some(process_commit::CaptureActivation {
             source,
             native_ref: binding.session_id.clone(),
             incarnation: serde_json::to_vec(binding)
-                .map_err(|e| error("SE Code source binding", e))?,
+                .map_err(|e| error("Grapt source binding", e))?,
         })
     } else {
         capture

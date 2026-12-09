@@ -11,6 +11,7 @@
 #[cfg(test)]
 use crate::test_directory as cleanup_directory;
 use crate::{ConfigPlan, HarnessRequest, OwnedLaunchFile, ProviderInvocation};
+use se_config::config_policy::reserved_environment_name;
 use se_types::{Body, NativePath, ProviderSessionId, Read, Result, SeError, Secret};
 use serde_json::{Value, json};
 use std::{
@@ -153,7 +154,7 @@ pub fn invocation(
     }
     let mut entries: Vec<_> = environment
         .into_iter()
-        .filter(|(name, _)| !is_session_variable(name))
+        .filter(|(name, _)| !reserved_environment_name(&name.to_string_lossy()))
         .collect();
     // Hooks present only the session handle; se resolves the secret from the
     // owner-only launch pin. The token itself never enters the environment.
@@ -177,11 +178,6 @@ fn permission_mode(profile: se_store::PermissionProfile) -> &'static str {
         se_store::PermissionProfile::WorkspaceWrite => "acceptEdits",
         se_store::PermissionProfile::NamedFullBypass => "bypassPermissions",
     }
-}
-
-fn is_session_variable(name: &OsString) -> bool {
-    let name = name.to_string_lossy().to_ascii_uppercase();
-    name == "SE_SESSION" || name.starts_with("STATEENGINE_") || name.starts_with("SECODE_")
 }
 
 /// One stream-json user message, newline-terminated, for stdin.
@@ -372,7 +368,7 @@ const SHARED_ENVIRONMENT: &[&str] = &[
 ];
 
 /// Claude-specific login and cloud-backend (Bedrock / Vertex) names.
-/// Never shared with SE Code or other providers.
+/// Never shared with Grapt or other providers.
 const CLAUDE_ENVIRONMENT: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",

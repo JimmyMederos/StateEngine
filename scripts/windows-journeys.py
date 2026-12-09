@@ -35,7 +35,7 @@ def execute(args):
     require(len({entry['id'] for entry in entries}) == len(entries), 'Harness ids are duplicated')
     selected = [entry for entry in entries if entry['id'] == args.harness]
     require(len(selected) == 1, 'Selected harness id is absent from the shared table')
-    require(not any(key.upper() == 'SE_SESSION' or key.upper().startswith(('STATEENGINE_', 'SECODE_'))
+    require(not any(key.upper() == 'SE_SESSION' or key.upper().startswith(('STATEENGINE_', 'GRAPT_', 'SECODE_'))
                     for key in os.environ), 'Start outside managed agent trees; runtime authority is present')
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     protect(args.out)
@@ -54,7 +54,7 @@ def execute(args):
     runner = None
     try:
         entry = selected[0]
-        if entry.get('driver') == 'secode-native':
+        if entry.get('driver') in ('grapt-native', 'secode-native'):
             raise Prerequisite('NOT READY', 'Native registry credential contract is not available for this row')
         require(entry.get('driver') in ('claude-stream-json', 'codex-app-server'),
                 'This row has no real-provider journey adapter')

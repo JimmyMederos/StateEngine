@@ -25,8 +25,8 @@ members = [
     "crates/se-custody",
     "crates/se-uninstall",
     "crates/se-fsevents",
-    "crates/se-secode-image",
-    "crates/se-secode-service",
+    "crates/se-grapt-image",
+    "crates/se-grapt-service",
     "crates/se-local-socket",
     "crates/se-windows-ipc-client",
     "crates/se-agent-observation",
@@ -75,7 +75,7 @@ unwrap_used = "deny"
 expect_used = "deny"
 unreachable = "deny"
 ignore_without_reason = "deny"
-# Structure guardrails (SE Code parity), ceilings in clippy.toml: warn so CI's
+# Structure guardrails (Grapt parity), ceilings in clippy.toml: warn so CI's
 # -D warnings makes them hard stops. Existing offenders carry a one-line allow
 # with a reason; those lists may only shrink.
 too_many_lines = "warn"

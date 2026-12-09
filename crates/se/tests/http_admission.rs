@@ -27,6 +27,7 @@ fn command(image: &Path, home: &Path, json: bool) -> Command {
         let text = name.to_string_lossy();
         if text.starts_with("SE_")
             || text.starts_with("STATEENGINE_")
+            || text.starts_with("GRAPT_")
             || text.starts_with("SECODE_")
             || matches!(text.as_ref(), "CLAUDECODE" | "CODEX_THREAD_ID" | "CODEX_CI")
         {

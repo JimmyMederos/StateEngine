@@ -26,7 +26,7 @@ pub enum OwnerInventoryMode {
     ReadOnly,
     /// Owner writes and host stop that need no human terminal: as `ReadOnly`,
     /// but a pending `Scope` still refuses. Between scope and root the launch
-    /// can run helper processes, such as the SE Code bootstrap, that no
+    /// can run helper processes, such as the Grapt bootstrap, that no
     /// inventory records. A `Reservation` has no child yet and a `Root` is
     /// returned as a verified record, so both are tolerated.
     Write,

@@ -217,7 +217,7 @@ impl LaunchCoordinator {
                 ) {
                     "user-owned provider"
                 } else {
-                    "externally owned SE Code service"
+                    "externally owned Grapt service"
                 };
                 observed.push(format!("External binding {session}: {service} for conversation {}. --force retires only this engine binding; jobs in that provider are not stopped.", conversation.escape_debug()));
             }
@@ -248,8 +248,8 @@ impl LaunchCoordinator {
         if plan.replayed {
             return Ok(None);
         }
-        let images = if plan.profile.provider == se_store::Provider::SeCode {
-            Some(self.preflight_secode(plan, deadline).await?)
+        let images = if plan.profile.provider == se_store::Provider::Grapt {
+            Some(self.preflight_grapt(plan, deadline).await?)
         } else {
             None
         };

@@ -24,10 +24,10 @@ listener = [
     "dep:http-body-util",
     "dep:se-remote",
     "se-remote/listener",
-    "dep:se-secode-image",
+    "dep:se-grapt-image",
     "dep:se-tool-capture",
 ]
-secode = ["listener", "dep:secode-stateengine-api"]
+grapt = ["listener", "dep:secode-stateengine-api"]
 remote = []
 
 [dependencies]
@@ -41,7 +41,7 @@ se-repository = { path = "../se-repository" }
 se-store = { path = "../se-store" }
 se-types = { path = "../se-types" }
 se-tool-capture = { path = "../se-tool-capture", optional = true }
-se-secode-image = { path = "../se-secode-image", optional = true }
+se-grapt-image = { path = "../se-grapt-image", optional = true }
 secode-stateengine-api = { version = "=2.0.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true

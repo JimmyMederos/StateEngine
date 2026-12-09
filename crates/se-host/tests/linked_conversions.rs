@@ -1,6 +1,6 @@
 //! Protects: W3 linked conversions preserve identity, receipt uncertainty and
 //! source accounting without granting authority or inventing an unsupported view.
-#![cfg(feature = "secode")]
+#![cfg(feature = "grapt")]
 use se_host::linked::{self, FromLinked, ToLinked};
 use se_types as core;
 use secode_stateengine_api as api;

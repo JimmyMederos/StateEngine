@@ -90,7 +90,7 @@ impl Generation {
         };
         notice.dedupe_sha256 =
             crate::linked::native_notice_digest(&notice).map_err(|e| support::api_error(&e))?;
-        let bytes = crate::harness::secode::notice_bytes(&notice)?;
+        let bytes = crate::harness::grapt::notice_bytes(&notice)?;
         if bytes > self.negotiated.limits.payload_bytes.get() as usize {
             return Err(support::refused(
                 "native notice bytes",

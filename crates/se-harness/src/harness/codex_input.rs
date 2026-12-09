@@ -2,7 +2,9 @@
 //! user's CODEX_HOME, login, global settings, or selected sandbox implementation.
 use super::codex_rpc::incompatible;
 use crate::{HarnessRequest, ProviderInvocation};
-use se_config::config_policy::{Approval, EffectiveSandbox, ResolvedProfile};
+use se_config::config_policy::{
+    Approval, EffectiveSandbox, ResolvedProfile, reserved_environment_name,
+};
 use se_proc::{NetworkPolicy, WritePolicy};
 use se_types::{Body, NativePath, ProviderSessionId, Read, Result, SeError};
 use serde_json::{Value, json};
@@ -418,10 +420,7 @@ pub fn invocation_naming(
             None => "stdio://".into(),
         },
     ]);
-    environment.retain(|(name, _)| {
-        let name = name.to_string_lossy().to_ascii_uppercase();
-        name != "SE_SESSION" && !name.starts_with("STATEENGINE_") && !name.starts_with("SECODE_")
-    });
+    environment.retain(|(name, _)| !reserved_environment_name(&name.to_string_lossy()));
     // Match Claude's hook/stdio route: this is the newly issued public handle,
     // never the secret pin or an inherited session's authority. External MCP
     // services resolve it through the same protected native credential store.
@@ -465,11 +464,8 @@ pub fn forwarder_invocation(
         .as_os_str()
         .to_owned();
     environment.retain(|(name, _)| {
-        let name = name.to_string_lossy().to_ascii_uppercase();
-        name != "SE_SESSION"
-            && name != "CODEX_HOME"
-            && !name.starts_with("STATEENGINE_")
-            && !name.starts_with("SECODE_")
+        let name = name.to_string_lossy();
+        !name.eq_ignore_ascii_case("CODEX_HOME") && !reserved_environment_name(&name)
     });
     // The public session handle, as before; the agent's tool shells receive it
     // through their thread, because they run under the shared server.

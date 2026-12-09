@@ -306,7 +306,7 @@ fn unoffered_reason(state: &owned::Work, plan: &WakePlan) -> Option<(String, Str
         .as_ref()
         .and_then(|binding| binding.get::<crate::harness::ClaudeBinding>())
         .is_some_and(|binding| binding.attended);
-    if state.secode.is_some() || attended {
+    if state.grapt.is_some() || attended {
         return None;
     }
     let (agent, project) = (&plan.agent.id, &plan.project.id);
@@ -391,7 +391,7 @@ fn classify_offer(event: &StoredEvent) -> Classified {
             OfferReport::VendorReported { provider, .. } => Classified {
                 positive: Some(WakeOffer {
                     kind: "vendor-reported".into(),
-                    transport: Some(provider_name(provider)),
+                    transport: Some(provider.id().into()),
                     bytes: None,
                     observed_at_us: Some(observed.observed_at_us),
                 }),
@@ -419,14 +419,6 @@ fn transport_name(transport: &MailTransport) -> String {
         MailTransport::CodexAppServer => "codex_app_server".into(),
         MailTransport::LocalHttp => "local_http".into(),
         MailTransport::Stdio => "stdio".into(),
-    }
-}
-fn provider_name(provider: &se_store::Provider) -> String {
-    match provider {
-        se_store::Provider::Claude => "claude".into(),
-        se_store::Provider::Codex => "codex".into(),
-        se_store::Provider::SeCode => "secode".into(),
-        se_store::Provider::Acp => "acp".into(),
     }
 }
 fn pending(

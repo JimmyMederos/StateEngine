@@ -19,7 +19,7 @@ pub fn embedded_session(record: &ProjectionRecord) -> Option<(&SessionId, &str)>
     };
     if !matches!(
         (provider, surface),
-        (se_store::Provider::SeCode, SessionSurface::SeCode)
+        (se_store::Provider::Grapt, SessionSurface::Grapt)
             | (
                 se_store::Provider::Claude | se_store::Provider::Codex,
                 SessionSurface::Observed

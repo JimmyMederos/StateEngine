@@ -1,6 +1,6 @@
 //! Real linked host + external lock observer. Run only with the exact native
 //! CLI supplied through SE_SHUTDOWN_JUDGE_SE, inside the admitted install slot.
-#![cfg(all(feature = "secode", target_os = "linux"))]
+#![cfg(all(feature = "grapt", target_os = "linux"))]
 #[path = "../../test-support/directory.rs"]
 mod cleanup_directory;
 #[path = "../../test-support/provider_home.rs"]

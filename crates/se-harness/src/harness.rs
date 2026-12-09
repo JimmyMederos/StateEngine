@@ -74,14 +74,14 @@ pub mod acp;
 pub mod codex_capture;
 #[cfg(feature = "listener")]
 pub mod context_usage;
+#[cfg(feature = "grapt")]
+pub mod grapt;
 #[cfg(feature = "listener")]
 pub mod progress;
-#[cfg(feature = "secode")]
-pub mod secode;
 #[cfg(feature = "listener")]
-pub use se_secode_image as secode_image;
+pub use se_grapt_image as grapt_image;
 #[cfg(feature = "listener")]
-pub mod secode_process;
+pub mod grapt_process;
 #[cfg(feature = "listener")]
 pub use se_tool_capture as tool_capture;
 

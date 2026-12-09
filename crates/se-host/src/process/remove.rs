@@ -111,7 +111,7 @@ impl LaunchCoordinator {
         let mut partial = projects.iter().any(|p| p.outcome == "partial") || plan.input.all;
         let scope = if plan.input.all { "all" } else { "project" };
         let runtime_note = if plan.input.all {
-            "The outside CLI must stop and witness the standalone host, then remove its machine credential; embedded SE Code stays running."
+            "The outside CLI must stop and witness the standalone host, then remove its machine credential; embedded Grapt stays running."
         } else {
             "The runtime remains available to initialized projects."
         };

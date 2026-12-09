@@ -93,9 +93,9 @@ mod timings;
 #[cfg(feature = "listener")]
 pub use executor::execute;
 
-#[cfg(feature = "secode")]
+#[cfg(feature = "grapt")]
 mod embedded;
-#[cfg(feature = "secode")]
+#[cfg(feature = "grapt")]
 pub use embedded::{EmbeddedFactory, embedded_factory};
 #[cfg(feature = "listener")]
 pub(crate) mod serve;

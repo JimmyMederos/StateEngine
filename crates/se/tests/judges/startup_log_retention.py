@@ -20,7 +20,7 @@ SE = str(Path(sys.argv[1]).resolve(strict=True))
 ROOT = Path(tempfile.mkdtemp(prefix="se-startup-retention-"))
 print("fixture root (retained on failed or interrupted closure):", ROOT, flush=True)
 ENV = {k: v for k, v in os.environ.items()
-       if not k.startswith(("SE_", "STATEENGINE_", "SECODE_", "CLAUDE_", "CODEX_", "GIT_"))
+       if not k.startswith(("SE_", "STATEENGINE_", "GRAPT_", "SECODE_", "CLAUDE_", "CODEX_", "GIT_"))
        and k != "CLAUDECODE"}
 CALLS = []
 

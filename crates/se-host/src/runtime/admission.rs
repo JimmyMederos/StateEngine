@@ -789,5 +789,5 @@ fn remote_credential(
 }
 
 fn policy_error(cause: impl std::fmt::Display) -> SeError {
-    se_core::scope::unreadable("SE Code capability policy", &cause.to_string())
+    se_core::scope::unreadable("Grapt capability policy", &cause.to_string())
 }

@@ -88,9 +88,11 @@ pub struct AgentRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Read<BackgroundView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secode_binding: Option<Read<super::SecodeBindingView>>,
+    #[serde(alias = "secode_binding")]
+    pub grapt_binding: Option<Read<super::GraptBindingView>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secode_runtime: Option<Read<super::SecodeRuntimeView>>,
+    #[serde(alias = "secode_runtime")]
+    pub grapt_runtime: Option<Read<super::GraptRuntimeView>>,
     /// External seat eligibility and live/revoked/expired status for this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_seat: Option<ExternalSeatView>,

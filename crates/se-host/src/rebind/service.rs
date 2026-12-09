@@ -164,7 +164,7 @@ fn require_prior_exit(
     deadline: std::time::Instant,
 ) -> Result<()> {
     let observed = se_proc::read_process_until(machine, pid, deadline).map_err(|error| {
-        se_core::scope::unreadable("previous SE Code service process", &format!("{error:?}"))
+        se_core::scope::unreadable("previous Grapt service process", &format!("{error:?}"))
     })?;
     verify_prior_exit(&observed, start)
 }
@@ -392,14 +392,14 @@ impl LaunchCoordinator {
         capability: &Secret,
         restart_bytes: [u8; 32],
         deadline: &Deadline,
-    ) -> Result<Arc<crate::harness::secode_process::Control>> {
+    ) -> Result<Arc<crate::harness::grapt_process::Control>> {
         let profile = service.journal().profile.to_local()?;
         let endpoint = control_endpoint.to_owned();
         let proof = Secret::new(capability.expose().to_vec())?;
         self.store
             .pool
             .run_owned(deadline, move || {
-                crate::harness::secode_process::Control::for_restart(
+                crate::harness::grapt_process::Control::for_restart(
                     &profile,
                     &endpoint,
                     proof,
@@ -416,7 +416,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<ServiceSlot> {
         if self
-            .secode_services
+            .grapt_services
             .1
             .lock()
             .map_err(|_| refusal("service inventory is unavailable"))?
@@ -424,7 +424,7 @@ impl LaunchCoordinator {
         {
             return Err(refusal("service inventory is incomplete"));
         }
-        self.secode_services
+        self.grapt_services
             .get(selected_project, selected_agent, deadline)
             .await?
             .ok_or_else(|| refusal("the selected seat has no registered service"))
@@ -470,7 +470,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let slot = self
-            .secode_services
+            .grapt_services
             .get(&reply.project, &reply.agent, deadline)
             .await?
             .ok_or_else(|| refusal("service custody disappeared after reply"))?;
@@ -527,7 +527,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> bool {
         let Ok(Some(slot)) = self
-            .secode_services
+            .grapt_services
             .get(&work.meta.project.id, &work.meta.agent.id, deadline)
             .await
         else {
@@ -545,7 +545,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<Option<[u8; 32]>> {
         let Some(slot) = self
-            .secode_services
+            .grapt_services
             .get(&work.meta.project.id, &work.meta.agent.id, deadline)
             .await?
         else {
@@ -627,7 +627,7 @@ impl LaunchCoordinator {
             .store
             .pool
             .run_owned(deadline, move || {
-                crate::harness::secode_process::Control::for_restart(
+                crate::harness::grapt_process::Control::for_restart(
                     &profile,
                     &endpoint,
                     capability,

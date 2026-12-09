@@ -4,10 +4,10 @@
 //! the `se` CLI for trusted setup and public event readback, the public
 //! `secode_stateengine_api` `HostFactory`/`Host` over `se_host::embedded_factory`,
 //! and independent public reads of the Rust store as the bound agent. The native
-//! task consumer additionally invokes the published SE Code driver with a fresh
+//! task consumer additionally invokes the published Grapt driver with a fresh
 //! judge nonce and verifies its real file effects and public durable captures.
 //!
-//! Required inputs: real binaries at `SE_W3_SE_BIN` and `SE_W3_SECODE_SERVER`,
+//! Required inputs: real binaries at `SE_W3_SE_BIN` and `SE_W3_GRAPT_SERVER`,
 //! the published `SE_W3_NATIVE_DRIVER` and its `SE_W3_PRODUCT_COMMIT`. Missing
 //! inputs, setup failures and product errors all fail the test.
 
@@ -122,7 +122,7 @@ fn open_refuses_an_uninitialized_home_by_name() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Protects: one Owner bind commits a fresh SE Code session exactly once; the
+/// Protects: one Owner bind commits a fresh Grapt session exactly once; the
 /// original key and intent replay to the original committed identity with a
 /// single prepared/activated store pair; and a second binding for the same
 /// agent is refused by name until the first is revoked.
@@ -186,8 +186,8 @@ fn bind_store_record(judge: &Judge, generation: api::Generation, identity: &api:
         } => {
             assert_eq!(
                 *provider,
-                se_store::Provider::SeCode,
-                "the session is prepared for SE Code"
+                se_store::Provider::Grapt,
+                "the session is prepared for Grapt"
             );
             assert_eq!(
                 *consent,

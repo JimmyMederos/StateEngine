@@ -148,7 +148,7 @@ pub(super) struct Work {
     pub pending_transport: Option<crate::ProviderTransport>,
     #[cfg(unix)]
     pub pty_bridge: Option<super::pty_bridge::PtyBridgeHandle>,
-    pub secode: Option<super::secode::Prepared>,
+    pub grapt: Option<super::grapt::Prepared>,
     #[cfg(feature = "remote")]
     pub remote_live: Option<crate::remote::publish::LiveSource>,
     pub mail: super::mail::State,
@@ -193,7 +193,7 @@ impl Work {
             pending_transport: None,
             #[cfg(unix)]
             pty_bridge: None,
-            secode: None,
+            grapt: None,
             #[cfg(feature = "remote")]
             remote_live: None,
             mail: super::mail::State::default(),

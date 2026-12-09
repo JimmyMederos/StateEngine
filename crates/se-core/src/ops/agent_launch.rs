@@ -71,7 +71,7 @@ impl AgentLaunch {
     pub fn require_launch_mode(&self, provider: se_store::Provider) -> Result<()> {
         if matches!(
             provider,
-            se_store::Provider::SeCode | se_store::Provider::Acp
+            se_store::Provider::Grapt | se_store::Provider::Acp
         ) && !self.detach
         {
             return Err(se_types::SeError::invalid(
@@ -241,7 +241,8 @@ pub struct LaunchResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_policy_notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secode_binding: Option<Read<super::SecodeBindingView>>,
+    #[serde(alias = "secode_binding")]
+    pub grapt_binding: Option<Read<super::GraptBindingView>>,
     pub idempotency_key: IdempotencyKey,
     pub event_id: EventId,
     pub launch_id: LaunchId,

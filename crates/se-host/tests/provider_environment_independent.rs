@@ -69,7 +69,7 @@ fn environment_probe() {
     for (provider, environment) in [
         ("Claude", se_host::provider_environment()),
         ("Codex", se_host::codex_input::provider_environment()),
-        ("SE Code", se_host::secode_process::provider_environment()),
+        ("Grapt", se_host::grapt_process::provider_environment()),
     ] {
         for marker in MARKERS {
             assert!(

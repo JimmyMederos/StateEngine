@@ -3,7 +3,7 @@
 //! Drives the linked embedded StateEngine host through public surfaces only,
 //! with the shared helpers in `support/w3_realhost.rs`.
 //!
-//! Required inputs: real binaries at `SE_W3_SE_BIN` and `SE_W3_SECODE_SERVER`,
+//! Required inputs: real binaries at `SE_W3_SE_BIN` and `SE_W3_GRAPT_SERVER`,
 //! the published `SE_W3_NATIVE_DRIVER` and its `SE_W3_PRODUCT_COMMIT`. Missing
 //! inputs, setup failures and product errors all fail the test.
 
@@ -114,7 +114,7 @@ fn revoke_is_retryable_and_fences_the_old_grant_by_name() {
 }
 
 /// Protects: after drain and close, a fresh generation binds atomically over
-/// the previous generation's process-free SE Code session — the old session is
+/// the previous generation's process-free Grapt session — the old session is
 /// revoked in the same committed batch and the replacement names it as
 /// incumbent; the old grant is refused by name against the new host; and a
 /// live same-generation session is never auto-replaced.
@@ -162,7 +162,7 @@ fn restart_recovers_only_a_process_free_older_generation_binding() {
         session_record(&judge, second_generation.0, &old_identity.session.0).required();
     let reason = body_text(&old_record.current.body, "recovered session").required();
     assert!(
-        reason.contains("Previous SE Code host generation ended"),
+        reason.contains("Previous Grapt host generation ended"),
         "the atomic replacement revokes the old generation by name: {reason}"
     );
     let new_record =

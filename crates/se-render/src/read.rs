@@ -1,13 +1,13 @@
 #[path = "context.rs"]
 pub(super) mod context;
+#[path = "grapt.rs"]
+pub(super) mod grapt;
 #[path = "named.rs"]
 mod named;
 #[path = "notification.rs"]
 pub(super) mod notification;
 #[path = "provider.rs"]
 pub(super) mod provider;
-#[path = "secode.rs"]
-pub(super) mod secode;
 use se_core::ops::outputs::*;
 use se_types::{OmissionReason, Page, Read, terminal};
 use std::io::{self, Write};
@@ -283,8 +283,8 @@ fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> 
             if let Some(runtime) = &agent.acp_runtime {
                 super::acp::runtime(runtime, "    ", out)?;
             }
-            if let Some(runtime) = &agent.secode_runtime {
-                secode::runtime(runtime, "    ", out)?;
+            if let Some(runtime) = &agent.grapt_runtime {
+                grapt::runtime(runtime, "    ", out)?;
             }
             let mut resume = agent.resume.clone();
             if let (Some(argv), Some(command)) = (&resume.argv, &resume.command) {

@@ -18,7 +18,7 @@ pub(super) struct RestartProof {
 
 fn failed() -> se_types::SeError {
     unreadable(
-        "SE Code control proof",
+        "Grapt control proof",
         "the replacement service did not prove the restart capability; retry its original endpoint",
     )
 }
@@ -132,7 +132,7 @@ async fn exchange(
             .to_bytes();
         if !status.is_success() {
             return Err(unreadable(
-                "SE Code authenticated control",
+                "Grapt authenticated control",
                 format!("HTTP {status}; retain the original operation for readback"),
             ));
         }
@@ -140,7 +140,7 @@ async fn exchange(
             return Ok(Value::Null);
         }
         serde_json::from_slice(&body)
-            .map_err(|_| unreadable("SE Code control JSON", "the response was not valid JSON"))
+            .map_err(|_| unreadable("Grapt control JSON", "the response was not valid JSON"))
     })
     .await
     .map_err(|_| failed())

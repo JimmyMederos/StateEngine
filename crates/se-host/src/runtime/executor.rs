@@ -607,7 +607,7 @@ pub(crate) fn check_generation(
     let phase = checked_phase(reader, expected)?;
     close_read(Ok(()), phase.close())
 }
-#[cfg(any(test, feature = "secode", feature = "listener"))]
+#[cfg(any(test, feature = "grapt", feature = "listener"))]
 pub(super) fn checked_phase(
     reader: &se_store::SqliteReader,
     expected: se_types::Generation,

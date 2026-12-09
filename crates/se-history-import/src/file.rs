@@ -326,12 +326,7 @@ fn increment(want: Expected) -> Result<Expected> {
 }
 fn add_resume(into: &mut Vec<ImportResume>, facts: Vec<node::ResumeFact>) {
     for fact in facts {
-        let provider = match fact.provider {
-            Provider::Claude => "claude",
-            Provider::Codex => "codex",
-            Provider::SeCode => "secode",
-            Provider::Acp => "acp",
-        };
+        let provider = fact.provider.id();
         let state = if fact.unsupported {
             "unsupported"
         } else if fact.native_reference.is_some() {

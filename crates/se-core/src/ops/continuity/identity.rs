@@ -110,13 +110,7 @@ pub(super) fn resolve<R: Snapshot>(
     };
     let (provider, conversation, saved_session) =
         session_binding(&agent, &session, is_preview, &profile, cx)?;
-    let harness = match provider {
-        se_store::Provider::Claude => "claude",
-        se_store::Provider::Codex => "codex",
-        se_store::Provider::SeCode => "secode",
-        se_store::Provider::Acp => "acp",
-    }
-    .into();
+    let harness = provider.id().into();
     Ok(Identity {
         command_home: None,
         principal: ContinuityPrincipal {

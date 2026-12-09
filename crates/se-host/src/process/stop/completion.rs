@@ -132,8 +132,8 @@ impl LaunchCoordinator {
         if !work.retirement.session_retired {
             self.revoke_credentials(work, deadline).await?;
         }
-        if work.meta.provider == se_store::Provider::SeCode {
-            self.settle_secode(work, &witness, deadline).await?;
+        if work.meta.provider == se_store::Provider::Grapt {
+            self.settle_grapt(work, &witness, deadline).await?;
         }
         if work.custody.reconciled
             && !witness.ended_by_reboot()
@@ -166,8 +166,8 @@ impl LaunchCoordinator {
             return Err(error);
         }
         self.retire_files(work, deadline).await?;
-        if work.meta.provider == se_store::Provider::SeCode {
-            self.secode_client_closed(work, &witness, deadline).await?;
+        if work.meta.provider == se_store::Provider::Grapt {
+            self.grapt_client_closed(work, &witness, deadline).await?;
         }
         if !work.custody.reconciled {
             let native = self.native.clone();
@@ -188,8 +188,8 @@ impl LaunchCoordinator {
         {
             work.pty_bridge = None;
         }
-        if work.meta.provider == se_store::Provider::SeCode {
-            self.secode.retire(&work.meta.session)?;
+        if work.meta.provider == se_store::Provider::Grapt {
+            self.grapt.retire(&work.meta.session)?;
         }
         #[cfg(feature = "remote")]
         {

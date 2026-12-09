@@ -1,4 +1,4 @@
-//! SE Code uses the same registered Atlas tools, planner, snapshot and renderer.
+//! Grapt uses the same registered Atlas tools, planner, snapshot and renderer.
 use super::{EmbeddedHost, binding, store};
 use se_core::{
     commit::{Cx, OpStep},

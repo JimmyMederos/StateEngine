@@ -256,7 +256,7 @@ provider login and repository files.
 
 ## Build from source
 
-The Rust workspace provides one `se` binary and libraries linked by the SE Code
+The Rust workspace provides one `se` binary and libraries linked by the Grapt
 application. To build an unsigned archive from a clean, committed source checkout,
 install Git, Python 3.11+, and rustup with the toolchain pinned in
 `rust-toolchain.toml` (currently Rust 1.97.1), plus the `rust-docs` component (added

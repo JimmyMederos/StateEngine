@@ -537,12 +537,12 @@ impl LaunchCoordinator {
         // A stopped resident client cannot emit another wake. Settle only
         // notices proved by the final canonical capture before ending its
         // recipient session; uncertain admissions remain retained and unread.
-        self.reconcile_stopped_secode_mail(work, deadline).await?;
+        self.reconcile_stopped_grapt_mail(work, deadline).await?;
         let reason = match &work.capture.failure {
             Some(_) if work.capture.service_lost => format!(
-                "{reason}; original SE Code service lost; final capture and uncertain input remain unproved; preserve the original history and start a fresh conversation by omitting --resume"
+                "{reason}; original Grapt service lost; final capture and uncertain input remain unproved; preserve the original history and start a fresh conversation by omitting --resume"
             ),
-            Some(error) if work.meta.provider == se_store::Provider::SeCode => format!(
+            Some(error) if work.meta.provider == se_store::Provider::Grapt => format!(
                 "{reason}; capture incomplete ({}); restore the original authenticated service and retry stop to reconcile its retained cursor",
                 error.code().as_str()
             ),

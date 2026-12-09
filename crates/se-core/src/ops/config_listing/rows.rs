@@ -77,7 +77,7 @@ pub(crate) fn provider_rows(
 ) -> Vec<ConfigValueOutput> {
     let mut rows: Vec<ConfigValueOutput> = Vec::new();
     for registration in se_types::HARNESS_REGISTRY {
-        if registration.provider == Provider::SeCode && !cfg!(feature = "secode") {
+        if registration.provider == Provider::Grapt && !cfg!(feature = "grapt") {
             continue;
         }
         let name = registration.id;
@@ -101,12 +101,12 @@ pub(crate) fn provider_rows(
             present(json!(provider.profile)),
         );
     }
-    if cfg!(feature = "secode") {
+    if cfg!(feature = "grapt") {
         push_row(
             &mut rows,
             origin,
-            "providers.secode.seed_profile",
-            option(&configuration.providers.secode.seed_profile),
+            "providers.grapt.seed_profile",
+            option(&configuration.providers.grapt.seed_profile),
         );
     }
     rows

@@ -585,7 +585,7 @@ pub(crate) async fn idle_expiry(activity: &mut watch::Receiver<u32>) {
 }
 impl HostedRuntime {
     /// Before listener publication: true only for a host started on demand
-    /// (a launch, a hook, an SE Code handback), never an explicit `se up`.
+    /// (a launch, a hook, an Grapt handback), never an explicit `se up`.
     pub fn configure_auto_start(&mut self, enabled: bool) -> Result<()> {
         if self.phase != crate::HostPhase::Prepared {
             return Err(SeError::invalid(

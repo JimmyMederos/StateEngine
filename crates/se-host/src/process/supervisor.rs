@@ -34,7 +34,7 @@ pub(super) struct CodexBinding {
 }
 
 pub(super) struct LaunchHandoff {
-    pub images: Option<crate::harness::secode_process::ImagePair>,
+    pub images: Option<crate::harness::grapt_process::ImagePair>,
     pub takeover: Option<(
         se_core::ops::agent_launch::TakeoverReport,
         tokio::sync::OwnedMutexGuard<()>,
@@ -236,7 +236,7 @@ impl LaunchCoordinator {
         job: &Arc<Job>,
         retained_deadline: Deadline,
         launch_guard: tokio::sync::OwnedMutexGuard<()>,
-        images: Option<crate::harness::secode_process::ImagePair>,
+        images: Option<crate::harness::grapt_process::ImagePair>,
     ) -> Result<()> {
         let (coordinator, owned) = (self.clone(), job.clone());
         let sign_in = crate::launch_sign_in::current(); // `None` for a host restore.

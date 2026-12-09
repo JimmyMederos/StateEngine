@@ -1,4 +1,4 @@
-//! A bounded registry and coalesced hints for SE Code's sole native queue.
+//! A bounded registry and coalesced hints for Grapt's sole native queue.
 //! Reservations and offer receipts remain in the shared store/core planner.
 #![allow(
     clippy::result_large_err,

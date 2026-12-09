@@ -36,9 +36,9 @@ def main():
         (ROOT / "crates/se-host/tests/runtime_status_independent.rs").read_bytes()).hexdigest()}
     commands = [
         ("build", ["cargo", "build", "--target", host, "-p", "se",
-                   "--features", "remote,se-host/secode", "--locked"]),
+                   "--features", "remote,se-host/grapt", "--locked"]),
         ("tests", ["cargo", "test", "--target", host, "-p", "se-host",
-                   "--test", "runtime_status_independent", "--features", "remote,secode", "--locked", "--", "--test-threads", "1"]),
+                   "--test", "runtime_status_independent", "--features", "remote,grapt", "--locked", "--", "--test-threads", "1"]),
     ]
     try:
         for name, command in commands:
@@ -56,8 +56,8 @@ def main():
                 with image.open("rb") as binary:
                     report["image_sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
         report["cases"] = {name: len(list(evidence.glob(f"se-rs-{name}-*.status.json")))
-                           for name in ("daemon", "secode", "unavailable")}
-        if report["cases"] != {"daemon": 1, "secode": 1, "unavailable": 1}:
+                           for name in ("daemon", "grapt", "unavailable")}
+        if report["cases"] != {"daemon": 1, "grapt": 1, "unavailable": 1}:
             raise RuntimeError("status judge did not produce every required case observation")
     finally:
         (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")

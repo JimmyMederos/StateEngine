@@ -137,7 +137,7 @@ def main():
     options.se = options.se.resolve(strict=True)
     options.host_fixture = options.host_fixture.resolve(strict=True)
     options.output = options.output.resolve()
-    require(not any(name.startswith(("STATEENGINE_", "SECODE_", "CODEX_")) or name in
+    require(not any(name.startswith(("STATEENGINE_", "GRAPT_", "SECODE_", "CODEX_")) or name in
                     ("SE_SESSION", "SE_CAPABILITY", "CLAUDECODE") for name in os.environ),
             "run outside agent ancestry with a clean environment")
     options.output.mkdir(mode=0o700)

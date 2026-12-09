@@ -151,8 +151,8 @@ pub fn agent_status(value: &AgentStatusOutput, out: &mut impl Write) -> io::Resu
             if let Some(unread) = value.unread {
                 writeln!(out, "Unread messages: {unread}")?;
             }
-            if let Some(runtime) = &value.secode_runtime {
-                super::read::secode::runtime(runtime, "", out)?;
+            if let Some(runtime) = &value.grapt_runtime {
+                super::read::grapt::runtime(runtime, "", out)?;
             }
             super::read::resume_advice(&value.resume, "", out)?;
         }
@@ -186,8 +186,8 @@ pub(super) fn agents(
         if let Some(activity) = &agent.provider_activity {
             super::read::provider::activity(activity, &format!("{indent}  "), out)?;
         }
-        if let Some(runtime) = &agent.secode_runtime {
-            super::read::secode::runtime(runtime, &format!("{indent}  "), out)?;
+        if let Some(runtime) = &agent.grapt_runtime {
+            super::read::grapt::runtime(runtime, &format!("{indent}  "), out)?;
         }
         if let Some(session) = &agent.session.session_id {
             writeln!(out, "{indent}  Session ID: {session}")?;

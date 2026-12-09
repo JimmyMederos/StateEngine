@@ -227,7 +227,7 @@ fn embedded_session_bind_is_atomic_and_credential_free() -> Check {
         agent: h.target.clone(),
         profile: Profile {
             provider_settings: Default::default(),
-            provider: Provider::SeCode,
+            provider: Provider::Grapt,
             model: None,
             permission: PermissionProfile::WorkspaceWrite,
             harness: None,
@@ -241,7 +241,7 @@ fn embedded_session_bind_is_atomic_and_credential_free() -> Check {
     let admission = h.f.owner_project();
     let build = |case: &str| -> Result<(SessionPreparation, SessionActivation), Box<dyn std::error::Error>> {
         Ok((SessionPreparation { session: session.clone(), agent: h.target.clone(),
-            provider: if case == "provider" { Provider::Claude } else { Provider::SeCode },
+            provider: if case == "provider" { Provider::Claude } else { Provider::Grapt },
             surface: None,
             native_ref: "real-embedded-session-fixture".into(), consent: Consent::Capture,
             generation: if case == "generation" { 2 } else { 1 }, expected: Expected::Absent },
@@ -294,7 +294,7 @@ fn embedded_session_bind_is_atomic_and_credential_free() -> Check {
     assert!(matches!(
         batch.events[0].body,
         EventBody::SessionPrepared {
-            provider: Provider::SeCode,
+            provider: Provider::Grapt,
             ..
         }
     ));
@@ -307,7 +307,7 @@ fn embedded_session_bind_is_atomic_and_credential_free() -> Check {
     assert_eq!(committed.events.len(), 2);
     assert!(
         matches!(present(outside.event(committed.events[0].clone())?)?.body,
-        EventBody::SessionPrepared { session: id, provider: Provider::SeCode, .. } if id == session)
+        EventBody::SessionPrepared { session: id, provider: Provider::Grapt, .. } if id == session)
     );
     assert!(matches!(
         present(outside.session(session)?)?.current.body,

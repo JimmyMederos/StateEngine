@@ -172,7 +172,7 @@ fn call_options(generation: api::Generation, timeout: Duration) -> api::CallOpti
     }
 }
 
-/// SE Code's service half of the integration. This judge targets the engine
+/// Grapt's service half of the integration. This judge targets the engine
 /// side of the linked boundary; services are driven by the product consumer
 /// judge, so every method refuses by name instead of inventing an outcome.
 struct SilentServices;
@@ -180,7 +180,7 @@ fn services_refused() -> api::ApiError {
     api::ApiError {
         kind: api::ApiFailure::NotIncluded,
         code: "judge-services".into(),
-        message: "the host-level judge does not exercise SE Code services".into(),
+        message: "the host-level judge does not exercise Grapt services".into(),
         remedy: api::ApiRemedy {
             text: "Drive services through the product consumer judge.".into(),
             command: None,

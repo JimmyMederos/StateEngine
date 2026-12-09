@@ -63,7 +63,7 @@ fn validate(binding: &FirstBinding) -> StoreResult<()> {
             EventBody::SessionPrepared {
                 session,
                 generation: g,
-                surface: Some(SessionSurface::SeCode),
+                surface: Some(SessionSurface::Grapt),
                 native_ref,
                 ..
             } if prepared.is_none()
@@ -195,7 +195,7 @@ fn retained_pairs(
                 EventBody::SessionPrepared {
                     session,
                     generation,
-                    surface: Some(SessionSurface::SeCode),
+                    surface: Some(SessionSurface::Grapt),
                     ..
                 } if index == 1
                     && owner_generation == Some(generation)

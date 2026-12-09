@@ -253,12 +253,7 @@ fn resume_entry(
             "original historical session metadata is absent",
         ));
     };
-    let provider = match provider {
-        Provider::Claude => "claude",
-        Provider::Codex => "codex",
-        Provider::SeCode => "secode",
-        Provider::Acp => "acp",
-    };
+    let provider = provider.id();
     let reference = (!native_ref.is_empty()).then(|| native_ref.clone());
     let unsupported =
         native_ref.is_empty() && reference_unsupported(r, original.header.cause.as_ref())?;

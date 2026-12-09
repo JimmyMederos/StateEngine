@@ -30,9 +30,11 @@ pub enum Door {
     Import,
 }
 macro_rules! define_providers {
-    ($($variant:ident $field:ident [$($default:tt)*] [$($skip:tt)*] $metadata:tt;)*) => {
+    ($($variant:ident $field:ident [$($default:tt)*] [$($skip:tt)*] [$($legacy_id:literal $legacy_variant:literal)?] $metadata:tt;)*) => {
+        /// Event bytes keep a renamed harness's previous variant name, so
+        /// existing logs replay unchanged and new events stay readable by them.
         #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-        pub enum Provider { $($variant,)* }
+        pub enum Provider { $($(#[serde(rename = $legacy_variant)])? $variant,)* }
 
         impl From<se_types::Provider> for Provider {
             fn from(provider: se_types::Provider) -> Self {
@@ -57,6 +59,10 @@ impl Provider {
     pub fn from_id(id: &str) -> Option<Self> {
         se_types::Provider::from_id(id).map(Into::into)
     }
+
+    pub fn storage_key(self) -> &'static str {
+        se_types::Provider::from(self).storage_key()
+    }
 }
 /// The surface chosen by the session's actual launch/bind path, never a liveness fact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -65,8 +71,9 @@ pub enum SessionSurface {
     Observed,
     Headless,
     Window,
-    #[serde(rename = "secode")]
-    SeCode,
+    /// Event bytes keep the pre-rename name; reads also accept the current one.
+    #[serde(rename = "secode", alias = "grapt")]
+    Grapt,
     External,
 }
 impl SessionSurface {
@@ -75,7 +82,7 @@ impl SessionSurface {
             Self::Observed => "observed",
             Self::Headless => "headless",
             Self::Window => "window",
-            Self::SeCode => "secode",
+            Self::Grapt => "grapt",
             Self::External => "external",
         }
     }

@@ -204,7 +204,7 @@ pub(super) fn check(
         Some(EventBody::SessionPrepared {
             agent,
             generation,
-            provider: se_store::Provider::SeCode,
+            provider: se_store::Provider::Grapt,
             ..
         }) if scope.admission.actor == Actor::Agent(agent.clone())
             // Only grant-verified calls or registered native targets reach this check.
@@ -215,7 +215,7 @@ pub(super) fn check(
         }
         _ => Err(SeError::invalid(
             "linked session",
-            "the exact admitted SE Code identity and generation",
+            "the exact admitted Grapt identity and generation",
         )),
     }
 }
@@ -270,8 +270,8 @@ fn build_bind_batch(
         EventBody::SessionPrepared {
             session: session.clone(),
             agent,
-            provider: se_store::Provider::SeCode,
-            surface: Some(se_store::SessionSurface::SeCode),
+            provider: se_store::Provider::Grapt,
+            surface: Some(se_store::SessionSurface::Grapt),
             native_ref: draft.conversation.0,
             consent: if draft.capture_consent {
                 se_store::Consent::Capture
@@ -356,7 +356,7 @@ impl EmbeddedHost {
         {
             return Err(SeError::invalid(
                 "linked bind",
-                "native Owner authority and the SE Code harness",
+                "native Owner authority and the Grapt harness",
             ));
         }
         if request.target.is_some() || request.expected_binding_revision.is_some() {
@@ -448,7 +448,7 @@ pub(super) fn denied(reason: &str) -> SeError {
             subject: "linked in-process session grant".into(),
             reason: reason.into(),
             next_step:
-                "Rebind the native SE Code Session against its current host; no owner fallback."
+                "Rebind the native Grapt Session against its current host; no owner fallback."
                     .into(),
         },
     ))

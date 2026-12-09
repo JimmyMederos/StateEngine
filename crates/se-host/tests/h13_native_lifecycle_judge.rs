@@ -1,5 +1,5 @@
 //! Public activation and lifecycle fencing with an async protocol fixture; no native queue claim.
-#![cfg(all(feature = "secode", target_os = "linux"))]
+#![cfg(all(feature = "grapt", target_os = "linux"))]
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
 #[path = "support/shutdown_linked_fixture.rs"]
@@ -28,7 +28,7 @@ fn services_refused() -> api::ApiError {
         code: "judge-unused-native-method".into(),
         message: "This public wiring consumer exercises native session pages only.".into(),
         remedy: api::ApiRemedy {
-            text: "Use the real SE Code queue for delivery qualification.".into(),
+            text: "Use the real Grapt queue for delivery qualification.".into(),
             command: None,
         },
         retry: api::ApiRetry::Never,

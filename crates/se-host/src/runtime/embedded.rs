@@ -1,10 +1,10 @@
-//! Embedded SE Code host: the linked `HostFactory`/`Host` over the same
+//! Embedded Grapt host: the linked `HostFactory`/`Host` over the same
 //! HostedRuntime the standalone process runs (sections 10 and 40 §2, W3).
 //!
 //! `open` is preparation only: a read-only store and schema readback, with no
 //! lock, writer, listener or callback. `activate` takes ownership exactly as
 //! the standalone child does (prepare, transcript restore, configuration,
-//! listener, serve), inside SE Code's process and on SE Code's runtime.
+//! listener, serve), inside Grapt's process and on Grapt's runtime.
 //! `drain` stops serving through the in-process stop and joins every
 //! obligation; `close` returns that same result. Methods outside the W3 slice
 //! refuse by name instead of inventing an outcome.
@@ -35,7 +35,7 @@ use tokio::{runtime::Handle, sync::oneshot};
 /// returns (se-store connection.rs `APP`), so a successful read implies it.
 const STORE_APPLICATION_ID: u32 = 0x5345_4e47;
 
-/// Configured with SE Code's runtime; creates no runtime of its own.
+/// Configured with Grapt's runtime; creates no runtime of its own.
 pub struct EmbeddedFactory {
     runtime: Handle,
     retained: Mutex<factory::Retained>,
@@ -120,7 +120,7 @@ impl api::HostFactory for EmbeddedFactory {
             {
                 return Err(refused(
                     "embedded host",
-                    "an EmbeddedSecode configuration speaking API major 2",
+                    "an embedded Grapt configuration speaking API major 2",
                 ));
             }
             let home = config.state_home.clone();
@@ -322,7 +322,7 @@ impl api::Host for EmbeddedHost {
                 .map_err(|e| api_error(&e))?;
             match &*lifecycle {
                 Lifecycle::Prepared => {
-                    let services = Arc::new(crate::harness::secode::SecodeAdapter::new(
+                    let services = Arc::new(crate::harness::grapt::GraptAdapter::new(
                         epoch.clone(),
                         self.negotiated.generation,
                         services,

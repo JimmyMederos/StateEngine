@@ -70,7 +70,7 @@ pub fn completion_notice_batch<R: Snapshot>(
         CaptureOutcome::Incomplete => "incomplete",
         CaptureOutcome::Disabled => "not captured (capture disabled)",
     };
-    let provider_label = input.provider.map_or("unknown", stored_provider_label);
+    let provider_label = input.provider.map_or("unknown", se_store::Provider::id);
     let model_label = input.model.as_deref().unwrap_or("default");
     let (headline, reason_key) = match input.reason {
         RetirementReason::Completed => ("finished", "completed"),
@@ -177,13 +177,4 @@ fn clip_utf8(text: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     format!("{}...", &text[..end])
-}
-
-fn stored_provider_label(provider: se_store::Provider) -> &'static str {
-    match provider {
-        se_store::Provider::Claude => "claude",
-        se_store::Provider::Codex => "codex",
-        se_store::Provider::SeCode => "secode",
-        se_store::Provider::Acp => "acp",
-    }
 }

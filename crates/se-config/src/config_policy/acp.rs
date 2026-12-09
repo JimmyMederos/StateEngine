@@ -82,5 +82,8 @@ pub fn valid_environment_name(name: &str) -> bool {
 /// never passed to an agent.
 pub fn reserved_environment_name(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
-    name == "SE_SESSION" || name.starts_with("STATEENGINE_") || name.starts_with("SECODE_")
+    name == "SE_SESSION"
+        || name.starts_with("STATEENGINE_")
+        || name.starts_with("GRAPT_")
+        || name.starts_with("SECODE_")
 }
