@@ -1,10 +1,19 @@
-//! Typed `se-proc` adapter over `se-user-manager`.
+//! Linux systemd user-manager D-Bus FFI for background host lifetime admission,
+//! and the typed `se-proc` adapter over it.
+//!
+//! libsystemd/D-Bus dynamic symbol loading and transient user-scope
+//! verification live in the submodules; this file adapts them to process types.
+mod bus;
+pub mod linux;
+mod peer;
+mod symbols;
+
 use crate::support::input;
 use crate::{ProcResult, ProcessId, RuntimeLaunchSpec, RuntimeLifetime, RuntimeUserScope};
 use std::{fs::File, time::Instant};
 
 pub(crate) fn admit(pin: &File, pid: ProcessId, spec: &RuntimeLaunchSpec) -> RuntimeLifetime {
-    match se_user_manager::admit(pin, pid.0, spec.deadline) {
+    match linux::admit(pin, pid.0, spec.deadline) {
         Ok(scope) => RuntimeLifetime {
             user_scope: Some(RuntimeUserScope {
                 unit: scope.unit,
@@ -27,7 +36,7 @@ pub(crate) fn verify(
     pid: ProcessId,
     deadline: Instant,
 ) -> Result<(), String> {
-    se_user_manager::verify(
+    linux::verify(
         &scope.unit,
         &scope.invocation,
         &scope.cgroup,
@@ -46,12 +55,12 @@ pub fn verify_runtime_user_scope(
 }
 
 pub(crate) fn pin_launcher(pid: i32) -> ProcResult<File> {
-    se_user_manager::pin_launcher(pid).map_err(|reason| input("user scope bootstrap", &reason))
+    linux::pin_launcher(pid).map_err(|reason| input("user scope bootstrap", &reason))
 }
 
 /// Observe only the recorded unit's kernel cgroup after exact host shutdown.
 /// This never signals a unit or obtains authority over any process in it.
 pub fn runtime_user_scope_empty(scope: &RuntimeUserScope) -> ProcResult<bool> {
-    se_user_manager::scope_empty(&scope.unit, &scope.cgroup)
+    linux::scope_empty(&scope.unit, &scope.cgroup)
         .map_err(|reason| input("runtime user scope", &reason))
 }

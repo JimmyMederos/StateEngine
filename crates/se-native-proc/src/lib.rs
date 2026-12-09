@@ -73,7 +73,7 @@ pub use owner_probe::{
 };
 
 #[cfg(target_os = "linux")]
-mod user_manager;
+pub mod user_manager;
 #[cfg(target_os = "linux")]
 pub use user_manager::{runtime_user_scope_empty, verify_runtime_user_scope};
 

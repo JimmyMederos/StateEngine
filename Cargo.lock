@@ -1613,8 +1613,8 @@ dependencies = [
  "libc",
  "regex-syntax",
  "rusqlite",
+ "se-native-path",
  "se-proc",
- "se-trusted-path",
  "se-types",
  "serde_json",
 ]
@@ -1683,10 +1683,6 @@ dependencies = [
  "serde",
  "serde_json",
 ]
-
-[[package]]
-name = "se-fsevents"
-version = "0.1.4"
 
 [[package]]
 name = "se-grapt-service"
@@ -1841,6 +1837,8 @@ name = "se-native-path"
 version = "0.1.4"
 dependencies = [
  "libc",
+ "se-proc",
+ "se-types",
  "windows-sys 0.61.2",
 ]
 
@@ -1857,7 +1855,6 @@ dependencies = [
  "se-source-watch",
  "se-state-files",
  "se-types",
- "se-user-manager",
  "serde",
  "serde_json",
  "sha2",
@@ -1951,7 +1948,6 @@ name = "se-source-watch"
 version = "0.1.4"
 dependencies = [
  "libc",
- "se-fsevents",
  "se-native-path",
  "se-state-files",
  "windows-sys 0.61.2",
@@ -1976,22 +1972,13 @@ name = "se-store"
 version = "0.1.4"
 dependencies = [
  "rusqlite",
+ "se-native-path",
  "se-proc",
- "se-trusted-path",
  "se-types",
  "serde",
  "serde_json",
  "sha2",
  "uuid",
-]
-
-[[package]]
-name = "se-trusted-path"
-version = "0.1.4"
-dependencies = [
- "libc",
- "se-proc",
- "se-types",
 ]
 
 [[package]]
@@ -2025,15 +2012,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "se-user-manager"
-version = "0.1.4"
-dependencies = [
- "libc",
- "se-state-files",
- "se-types",
 ]
 
 [[package]]

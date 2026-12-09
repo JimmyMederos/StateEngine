@@ -6,10 +6,10 @@ use std::{io, sync::Arc, time::Duration};
 mod events;
 pub use events::NativeWatchEvents;
 
-pub struct NativeSourceWatch(se_fsevents::Watcher);
+pub struct NativeSourceWatch(crate::fsevents::Watcher);
 impl NativeSourceWatch {
     pub fn new() -> io::Result<Self> {
-        Ok(Self(se_fsevents::Watcher::new()?))
+        Ok(Self(crate::fsevents::Watcher::new()?))
     }
     pub fn set_signal(&self, signal: Arc<dyn Fn() + Send + Sync>) -> io::Result<()> {
         self.0.set_signal(signal)

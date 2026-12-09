@@ -6,7 +6,7 @@
 //! pointer by atomic rename, so it never replaces a file a reader may hold
 //! open. Superseded epochs are reaped when nothing holds them any more.
 //!
-//! On Unix the directory is resolved through `se_trusted_path` (only owned
+//! On Unix the directory is resolved through `se_native_path::trusted_path` (only owned
 //! symlinked ancestors are admitted) before anything is created or removed,
 //! and SQLite opens the database name with NOFOLLOW. On Windows SQLite needs
 //! a verbatim path, which NOFOLLOW cannot accompany, so the directory and its
@@ -46,7 +46,7 @@ impl StoreFiles {
             .ok_or(IndexError::Invalid("store path needs a UTF-8 file name"))?
             .to_owned();
         #[cfg(not(windows))]
-        let dir = parent_of(&se_trusted_path::resolve(path)?);
+        let dir = parent_of(&se_native_path::trusted_path::resolve(path)?);
         #[cfg(windows)]
         let dir = {
             let dir = parent_of(path);

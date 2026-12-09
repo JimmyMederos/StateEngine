@@ -1,11 +1,11 @@
 //! Bounded native file-event delivery on macOS: the buffer contract, stream
 //! accounting, and one live end-to-end event smoke test.
 //!
-//! This crate is macOS-only; every other platform compiles this file to an
+//! The watcher is macOS-only; every other platform compiles this file to an
 //! empty test binary, because it publishes no symbols there.
 #![cfg(target_os = "macos")]
 
-use se_fsevents::Watcher;
+use se_source_watch::fsevents::Watcher;
 use std::{
     error::Error,
     fs,

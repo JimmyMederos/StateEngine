@@ -3,6 +3,7 @@
 //! pinning, and refusals asserted by their exact cause.
 #![cfg(target_os = "linux")]
 
+use se_native_proc::user_manager::linux as user_manager;
 use std::{
     error::Error,
     fs,
@@ -146,7 +147,7 @@ fn a_malformed_recorded_identity_is_refused_before_any_kernel_read() -> Check {
         format!("/user.slice/user-{uid}.slice/../{valid}"),
     ));
     for (label, rejected_unit, rejected_group) in refused {
-        let error = se_user_manager::scope_empty(&rejected_unit, &rejected_group)
+        let error = user_manager::scope_empty(&rejected_unit, &rejected_group)
             .err()
             .ok_or_else(|| format!("{label} was accepted"))?;
         assert_eq!(
@@ -162,7 +163,7 @@ fn an_absent_recorded_scope_reports_empty_only_with_a_cgroup_mount() -> Check {
     let uid = effective_uid()?;
     let recorded = unit();
     let group = cgroup_for(&recorded, uid);
-    let outcome = se_user_manager::scope_empty(&recorded, &group);
+    let outcome = user_manager::scope_empty(&recorded, &group);
     match (cgroup_mounted(), outcome) {
         // A scope that was never created has no kernel tasks, so it is empty.
         (true, Ok(empty)) => assert!(
@@ -191,7 +192,7 @@ fn admission_refuses_a_pid_whose_proc_entry_is_absent() -> Check {
         .err()
         .map(|error| error.to_string())
         .ok_or("the supposedly unused pid has a readable cgroup file")?;
-    let error = se_user_manager::admit(&pin, absent, Instant::now() + Duration::from_secs(1))
+    let error = user_manager::admit(&pin, absent, Instant::now() + Duration::from_secs(1))
         .err()
         .ok_or("admission accepted a process that does not exist")?;
     assert_eq!(
@@ -204,13 +205,13 @@ fn admission_refuses_a_pid_whose_proc_entry_is_absent() -> Check {
 #[test]
 fn the_launcher_pin_attaches_to_a_live_process_and_refuses_a_dead_one() -> Check {
     let live = i32::try_from(std::process::id())?;
-    let pinned = se_user_manager::pin_launcher(live)?;
+    let pinned = user_manager::pin_launcher(live)?;
     assert!(
         pinned.metadata().is_ok(),
         "the pinned descriptor is not a usable process descriptor"
     );
     let absent = i32::try_from(unused_pid()?)?;
-    let error = se_user_manager::pin_launcher(absent)
+    let error = user_manager::pin_launcher(absent)
         .err()
         .ok_or("pinning a process that does not exist succeeded")?;
     assert!(
@@ -228,7 +229,7 @@ fn verification_refuses_a_scope_the_process_does_not_occupy() -> Check {
     // verify() checks the account's linger marker before the scope, so the
     // exact refusal depends on the host: without lingering the account-level
     // refusal is the only reachable one and the scope check is never hit.
-    let error = se_user_manager::verify(
+    let error = user_manager::verify(
         &recorded,
         nonce(),
         &group,

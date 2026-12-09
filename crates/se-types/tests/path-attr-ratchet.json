@@ -54,6 +54,9 @@
   "crates/se-host/src/grapt_port.rs": [
    "../tests/support/grapt_registered_rebind.rs"
   ],
+  "crates/se-native-path/src/trusted_path/tests.rs": [
+   "../../../test-support/directory.rs"
+  ],
   "crates/se-native-proc/src/lib.rs": [
    "../../test-support/windows_policy_common.rs",
    "../tests/support/windows_policy_fixture.rs"
@@ -83,9 +86,6 @@
   "crates/se-store/src/event_tests.rs": [
    "../tests/support/staging_lease.rs",
    "../tests/support/store_fixture.rs"
-  ],
-  "crates/se-trusted-path/src/tests.rs": [
-   "../../test-support/directory.rs"
   ],
   "crates/se-uninstall/src/lib.rs": [
    "../../test-support/windows_policy_common.rs"

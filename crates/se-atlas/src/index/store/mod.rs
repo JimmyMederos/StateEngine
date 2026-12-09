@@ -172,7 +172,7 @@ fn open_connection_flags(path: &Path, access: OpenFlags) -> Result<Connection> {
     let (target, symlink_guard) = (se_proc::sqlite_path(path), OpenFlags::empty());
     #[cfg(not(windows))]
     let (target, symlink_guard) = (
-        se_trusted_path::resolve(path)?,
+        se_native_path::trusted_path::resolve(path)?,
         OpenFlags::SQLITE_OPEN_NOFOLLOW,
     );
     let flags =

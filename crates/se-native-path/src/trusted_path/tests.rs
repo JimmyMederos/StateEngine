@@ -1,6 +1,6 @@
 use super::*;
 use std::{error::Error, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
-#[path = "../../test-support/directory.rs"]
+#[path = "../../../test-support/directory.rs"]
 mod directory;
 fn case() -> Result<directory::PrivateDirectory, Box<dyn Error>> {
     directory::private_case_directory()

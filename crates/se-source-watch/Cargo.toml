@@ -9,9 +9,6 @@ publish.workspace = true
 [dependencies]
 se-state-files = { path = "../se-state-files" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-se-fsevents = { path = "../se-fsevents" }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

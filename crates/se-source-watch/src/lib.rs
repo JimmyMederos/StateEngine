@@ -3,6 +3,8 @@
 //! Extracted from `se-proc` so directory-handle traversal and OS change
 //! notification live in a focused OS crate without process-supervision coupling.
 
+#[cfg(target_os = "macos")]
+pub mod fsevents;
 mod source_root;
 mod workspace_write;
 
