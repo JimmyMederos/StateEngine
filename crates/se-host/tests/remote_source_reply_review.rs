@@ -359,7 +359,18 @@ fn a_forgotten_reply_does_not_wedge_the_replies_after_it() -> Check {
     let World { f, d, l, .. } = w;
     d.close()?;
     drop(l);
-    let (mut host, lease) = native_host::host_from_existing(&f)?;
+    // Forget sweeps the protected backups folder, so serve the store with the
+    // native backup ports the runtime uses.
+    let (host, lease) = native_host::host_from_existing(&f)?;
+    drop(host);
+    drop(lease);
+    let lease = Lease::acquire_with_backup_ports(
+        &f.options.state_directory,
+        LeaseMode::Host,
+        Some(f.store.clone()),
+        true,
+    )?;
+    let mut host = present(SqliteFactory::open_host(&f.options, &*lease)?)?;
     let plan = SqliteFactory::erasure_plan(
         &f.options,
         vec![EraseTarget {

@@ -261,7 +261,9 @@ impl Mailbox<'_> {
             },
         )?)
     }
-    /// Only the recipient's own scope may read its mail disposition.
+    /// Only the recipient's own scope may read its mail disposition. Another
+    /// recipient's exact lookup reads exactly like a missing ID, so it never
+    /// learns that the disposition exists.
     fn dispositions_are_recipient_scoped(&self, read_event: &EventId) -> Check {
         let f = self.f;
         {
@@ -278,11 +280,14 @@ impl Mailbox<'_> {
             );
         }
         let mut other = self.reader.snapshot(f.self_scope(&f.b))?;
-        assert!(
-            other
-                .mail_disposition(read_event.clone(), f.b.clone())
-                .is_err()
-        );
+        let foreign = other.mail_disposition(read_event.clone(), f.b.clone())?;
+        let missing = other.mail_disposition(event()?, f.b.clone())?;
+        let (Read::Absent { checked: foreign }, Read::Absent { checked: missing }) =
+            (foreign, missing)
+        else {
+            return Err("another recipient's disposition must read like a missing ID".into());
+        };
+        assert_eq!(foreign, missing);
         let mut maintenance = self.reader.snapshot(f.scoped(Visibility::Owner))?;
         assert!(
             maintenance

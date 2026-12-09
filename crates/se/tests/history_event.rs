@@ -80,9 +80,10 @@ fn unknown_event_is_absent_without_effects() -> Check {
     Ok(())
 }
 
-/// Protects: a known foreign exact ID is a typed public scope refusal and remains distinct from the same reader's genuine not-found result.
+/// Protects: a known foreign exact ID reads exactly like a missing ID, so the
+/// public event read never reveals that another project's event exists.
 #[test]
-fn foreign_known_id_is_not_not_found() -> Check {
+fn foreign_known_id_is_indistinguishable_from_missing() -> Check {
     let f = Fixture::new()?;
     let (mut store, lease) = f.direct()?;
     let foreign = se_types::ProjectId::from_parts(1_700_000_000_000 + serial(), [79; 10])?;
@@ -107,17 +108,38 @@ fn foreign_known_id_is_not_not_found() -> Check {
         )?,
         &*lease,
     )?;
-    let (output, value) = history_cli::read(
-        &f.options.state_directory,
-        &f.project,
-        &receipt.primary_event,
-    )?;
+    let head = store.info()?.head;
+    let home = &f.options.state_directory;
+    let (known, mut known_value) = history_cli::read(home, &f.project, &receipt.primary_event)?;
+    let missing_id = event()?;
+    let (missing, mut missing_value) = history_cli::read(home, &f.project, &missing_id)?;
     assert!(
-        !output.status.success(),
-        "known foreign ID became absence: {value}"
+        known.status.success(),
+        "known foreign ID refused: {known_value}"
     );
-    assert_eq!(value["code"], "capability-invalid");
-    assert!(value.get("payload").is_none());
+    assert!(
+        missing.status.success(),
+        "missing ID refused: {missing_value}"
+    );
+    assert_eq!(known_value["state"], "absent");
+    assert!(known_value.get("payload").is_none());
+    for (value, id) in [
+        (&mut known_value, receipt.primary_event.as_str()),
+        (&mut missing_value, missing_id.as_str()),
+    ] {
+        let fields = value
+            .as_object_mut()
+            .ok_or("history output is not an object")?;
+        if let Some(echoed) = fields.remove("event_id") {
+            assert_eq!(echoed, id);
+        }
+        fields.remove("read_at");
+    }
+    assert_eq!(
+        known_value, missing_value,
+        "a known foreign ID answered differently from a missing one"
+    );
+    assert_eq!(store.info()?.head, head);
     store.close()?;
     drop(lease);
     Ok(())
