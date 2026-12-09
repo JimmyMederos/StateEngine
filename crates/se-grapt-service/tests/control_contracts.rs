@@ -112,6 +112,8 @@ fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
+                // BSD/macOS accepted sockets inherit the listener's O_NONBLOCK.
+                stream.set_nonblocking(false)?;
                 stream.set_read_timeout(Some(TIMEOUT))?;
                 stream.set_write_timeout(Some(TIMEOUT))?;
                 return Ok(stream);
