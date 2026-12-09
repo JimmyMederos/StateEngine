@@ -366,6 +366,25 @@ pub(super) struct CommitObserver {
     pub(super) witness: Option<tokio::sync::oneshot::Sender<WriterWitness>>,
 }
 
+type BellRevocation = tokio::task::JoinHandle<Result<()>>;
+
+fn queue_bell_revocations(
+    waits: &crate::http::mail::Waits,
+    changes: &super::mail::Revocations,
+) -> Result<Option<BellRevocation>> {
+    let sessions = waits.wake_revoked(changes)?;
+    Ok((!sessions.is_empty()).then(|| {
+        let bells = Arc::clone(&waits.bells);
+        tokio::task::spawn_blocking(move || {
+            let mut result = Ok(());
+            for session in sessions {
+                result = result.and(bells.revoke(&session));
+            }
+            result
+        })
+    }))
+}
+
 impl CommitObserver {
     pub(super) fn spawn(
         self,
@@ -373,6 +392,11 @@ impl CommitObserver {
     ) -> tokio::task::JoinHandle<(se_store::StoreResult<CommitReceipt>, Result<()>)> {
         runtime.spawn(async move {
             let receipt = self.completion.await;
+            let bell_revocations = if receipt.is_ok() {
+                queue_bell_revocations(&self.mail_waits, &self.revocations)
+            } else {
+                Ok(None)
+            };
             if let Some(tx) = self.witness {
                 let witness = match &receipt {
                     Ok(committed) => WriterWitness::Committed(committed.events.clone()),
@@ -410,7 +434,19 @@ impl CommitObserver {
                 self.mail_waits
                     .remote_fence_committed(&self.revocations)
                     .and_then(|()| self.mail_waits.committed(&self.recipients))
-                    .and_then(|()| self.mail_waits.revoked(&self.revocations))
+                    .and(match bell_revocations {
+                        Ok(Some(job)) => job
+                            .await
+                            .map_err(|error| {
+                                se_core::scope::unreadable(
+                                    "mail revocation observer",
+                                    &error.to_string(),
+                                )
+                            })
+                            .and_then(|result| result),
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    })
                     .and_then(|()| {
                         self.custody
                             .as_ref()
@@ -420,6 +456,64 @@ impl CommitObserver {
                 Ok(())
             };
             (receipt, settled.and(notified))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        http::mail::Waits,
+        runtime::mail::{MailRecipient, Revocations},
+        runtime::test_support::{Check, session},
+    };
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn revocation_cancels_native_subscription_with_blocking_worker_busy() -> Check {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let waits = Waits::new(1);
+            let (project, agent) = (
+                se_types::ProjectId::from_parts(1, [1; 10])?,
+                se_types::AgentId::from_parts(1, [2; 10])?,
+            );
+            let id = session::session()?;
+            let sub = waits.register_subscription(
+                id.clone(),
+                MailRecipient {
+                    project: project.clone(),
+                    agent,
+                },
+                session::record()?,
+            )?;
+            let cancel = sub.signal.subscribe();
+            let (started, running) = oneshot::channel();
+            let (release, blocked) = oneshot::channel::<()>();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(())?;
+                blocked.blocking_recv().map_err(|_| ())
+            });
+            running.await?;
+            let bells = queue_bell_revocations(
+                &waits,
+                &Revocations {
+                    sessions: vec![(project, id)],
+                    credentials: vec![],
+                },
+            )?
+            .ok_or("session bell revocation was not queued")?;
+            let cancelled_before_disk = *cancel.borrow() && !bells.is_finished();
+            release
+                .send(())
+                .map_err(|()| "blocking worker exited early")?;
+            worker.await?.map_err(|()| "test worker lost its channel")?;
+            bells.await??;
+            assert!(cancelled_before_disk);
+            Ok(())
         })
     }
 }

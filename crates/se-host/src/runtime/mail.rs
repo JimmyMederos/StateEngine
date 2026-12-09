@@ -31,6 +31,22 @@ pub(crate) struct Revocations {
     pub sessions: Vec<(ProjectId, se_types::SessionId)>,
     pub credentials: Vec<(ProjectId, se_store::RecordId)>,
 }
+impl Revocations {
+    pub(crate) fn affects(
+        &self,
+        project: &ProjectId,
+        session: &se_types::SessionId,
+        credential: Option<se_store::RecordId>,
+    ) -> bool {
+        self.sessions
+            .iter()
+            .any(|(p, s)| p == project && s == session)
+            || self
+                .credentials
+                .iter()
+                .any(|(p, c)| p == project && Some(*c) == credential)
+    }
+}
 pub(crate) fn revocations(batch: &AtomicBatch) -> Revocations {
     let mut result = Revocations::default();
     for event in &batch.events {

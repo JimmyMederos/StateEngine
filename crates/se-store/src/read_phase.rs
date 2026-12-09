@@ -126,6 +126,82 @@ impl ReadPhase {
         crate::credential::stop_unproved_at(&self.db, &self.info, hash)
     }
 
+    /// Read the original and current events for one named agent's session on
+    /// this pin, before the caller consumes it into a scoped snapshot.
+    pub fn agent_session(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+        session: &se_types::SessionId,
+    ) -> StoreResult<Read<ProjectionRecord>> {
+        if self.info.state != StoreState::Ready {
+            return Err(fail(StoreErrorCode::NotReady, "store is in maintenance"));
+        }
+        let project_scope = Scope::Project(project.clone());
+        let project = connection::project_id(&self.db, &project_scope, false)?;
+        let scope = crate::identity::scope_key(&self.db, &project_scope, false)?;
+        let agent_key = crate::identity::key(&self.db, "agent", agent.as_str(), &scope, false)?;
+        let session_key =
+            crate::identity::key(&self.db, "session", session.as_str(), &scope, false)?;
+        let row: Option<(u64, i64, i64)> = self
+            .db
+            .query_row(
+                "SELECT revision, first_seq, last_seq FROM sessions
+             WHERE project_id=? AND agent_id=? AND session_id=?",
+                rusqlite::params![project, agent_key, session_key],
+                |row| Ok((crate::sql_value::value(row, 0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql)?;
+        let Some((revision, first, last)) = row else {
+            return Ok(Read::Absent {
+                checked: "session in the named project and agent's read phase".into(),
+            });
+        };
+        let load = |seq| {
+            let event = crate::read::load_event(&self.db, seq, &self.info)?;
+            let matches_session = matches!(
+                &event.body,
+                EventBody::SessionPrepared { session: found, agent: owner, .. }
+                    if found == session && owner == agent
+            ) || matches!(
+                &event.body,
+                EventBody::SessionActivated { session: found, .. }
+                    | EventBody::SessionEnded { session: found, .. }
+                    | EventBody::SessionRevoked { session: found, .. }
+                    if found == session
+            );
+            if event.header.scope != project_scope || !matches_session {
+                return Err(fail(
+                    StoreErrorCode::ProjectionInconsistent,
+                    "session head points outside its named session",
+                ));
+            }
+            Ok(event)
+        };
+        Ok(Read::Present {
+            value: ProjectionRecord {
+                revision: crate::codec::revision(revision)?,
+                current: load(last)?,
+                original: (first != last)
+                    .then(|| load(first).map(Box::new))
+                    .transpose()?,
+            },
+        })
+    }
+
+    /// Run a scoped read on this transaction, then return the same pin for
+    /// further admission checks or a snapshot under a narrower scope.
+    pub fn with_snapshot<T>(
+        self,
+        scope: ReadScope,
+        read: impl FnOnce(&mut SqliteSnapshot) -> T,
+    ) -> StoreResult<(Self, T)> {
+        let mut snapshot = self.into_snapshot(scope)?;
+        let result = read(&mut snapshot);
+        Ok((snapshot.into_read_phase(), result))
+    }
+
     /// Transfer this exact pin and its reservation to the admitted snapshot.
     /// This consumes the pre-admission phase; it cannot be reused afterward.
     pub fn into_snapshot(self, scope: ReadScope) -> StoreResult<SqliteSnapshot> {

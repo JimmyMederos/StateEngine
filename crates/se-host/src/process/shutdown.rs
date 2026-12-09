@@ -16,7 +16,13 @@ impl LaunchCoordinator {
     /// storage drain. It never aborts a task that could still own a native child.
     pub async fn shutdown(&self, deadline: &Deadline) -> Result<ProcessDrain> {
         self.stopping.store(true, Ordering::Release);
+        self.ephemeral_ttl.wake_for_shutdown();
         let mut report = ProcessDrain::default();
+        if let Err(failure) = self.ephemeral_ttl.join(deadline).await {
+            report
+                .pending
+                .push(format!("Ephemeral TTL sweep: {}", failure.body));
+        }
         self.join_controls(deadline, &mut report.pending).await?;
         let jobs = self
             .jobs

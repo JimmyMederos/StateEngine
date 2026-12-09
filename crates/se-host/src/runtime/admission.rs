@@ -322,7 +322,7 @@ impl AdmissionContext {
     ) -> Result<T> {
         let (peer, connection) = native;
         let mut phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let result = (|| {
+        let prepared = (|| {
             self.check_generation(&phase)?;
             let operation = ops::decode_operation(&raw.name, raw.arguments, raw.key.as_ref())?;
             let selections: Option<CliSelections> = metadata
@@ -336,7 +336,7 @@ impl AdmissionContext {
                 selection.validate()?;
             }
             let owner_mode = crate::owner_mode_for(&operation, selections.as_ref());
-            let (mut admission, terminal) = self.caller(
+            let (admission, terminal) = self.caller(
                 &mut phase,
                 CallerProof {
                     peer,
@@ -347,12 +347,20 @@ impl AdmissionContext {
                 },
                 owner_mode,
             )?;
-            self.apply_selections(
-                &mut admission,
-                &operation,
-                selections.as_ref(),
-                (peer, metadata.presence.as_ref()),
-            )?;
+            Ok((operation, selections, admission, terminal))
+        })();
+        let (operation, selections, mut admission, terminal) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return super::executor::close_read(Err(error), phase.close()),
+        };
+        let phase = self.apply_selections(
+            phase,
+            &mut admission,
+            operation.meta(),
+            selections.as_ref(),
+            (peer, metadata.presence.as_ref()),
+        )?;
+        let result = (|| {
             // Principal/scope admission precedes execution; Kernel::plan applies
             // presence policy to this verified terminal fact before any effects.
             let is_external_seat = matches!(

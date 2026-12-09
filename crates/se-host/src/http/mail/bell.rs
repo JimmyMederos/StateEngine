@@ -169,15 +169,15 @@ impl Bells {
             .is_some_and(|entry| entry.connected && !entry.expired_setup))
     }
     pub(crate) fn held(&self, session: &SessionId) -> Result<bool> {
-        let entries = self
+        let path = self
             .entries
             .lock()
-            .map_err(|_| invalid("unpoisoned bell bindings"))?;
-        match entries.get(session) {
-            Some(entry) => held(&entry.hold),
-            None => Ok(false),
-        }
+            .map_err(|_| invalid("unpoisoned bell bindings"))?
+            .get(session)
+            .map(|entry| entry.hold.clone());
+        path.as_deref().map_or(Ok(false), held)
     }
+
     pub(crate) fn authenticate(
         &self,
         session: SessionId,

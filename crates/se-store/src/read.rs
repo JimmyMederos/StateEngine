@@ -118,6 +118,16 @@ impl SqliteSnapshot {
             _local: phase.local,
         })
     }
+    pub(crate) fn into_read_phase(self) -> ReadPhase {
+        ReadPhase {
+            db: self.db,
+            info: self.info,
+            path: self.path,
+            slot: self._slot,
+            local: self._local,
+            recycle: self.recycle,
+        }
+    }
     /// Narrow one owner Registry read pin after CLI project selection. This
     /// changes no principal, visibility, generation or snapshot boundary.
     pub fn select_project(&mut self, project: ProjectId) -> StoreResult<()> {

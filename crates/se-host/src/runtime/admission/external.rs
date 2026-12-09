@@ -5,7 +5,7 @@ use crate::external::{
     EXTERNAL_SESSION_CAPABILITY, ExternalClaimBootstrap, ExternalRequest, PendingClaimHandle,
     lifecycle::resolve_external_agent, wait::WaitPrincipal,
 };
-use se_store::{EventBody, SessionSurface, Snapshot};
+use se_store::{EventBody, SessionSurface};
 use se_types::{AgentId, ProjectId, Result, SeError, SessionId};
 use std::sync::Arc;
 
@@ -212,51 +212,51 @@ impl AdmissionContext {
             .session
             .clone()
             .ok_or_else(|| SeError::invalid("external seat", "an active session ID"))?;
-        let verify_phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let mut snap = verify_phase
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|e| store_error(&e))?;
-        let checked = (|| {
-            let rec = se_core::scope::require_present(
-                snap.session(session_id.clone())
-                    .map_err(|e| store_error(&e))?,
+        let (Scope::Project(project_id), Actor::Agent(agent_id)) =
+            (&admission.scope, &admission.actor)
+        else {
+            return Err(SeError::invalid(
+                "external seat",
+                "a project-scoped external agent session",
+            ));
+        };
+        let rec = se_core::scope::require_present(
+            phase
+                .agent_session(project_id, agent_id, &session_id)
+                .map_err(|e| store_error(&e))?,
+            "external seat session",
+            "Reconnect your external bridge and re-approve with `se external approve`.",
+        )?;
+        let orig = rec.original.as_deref().unwrap_or(&rec.current);
+        let EventBody::SessionPrepared {
+            surface: Some(SessionSurface::External),
+            generation,
+            ..
+        } = &orig.body
+        else {
+            return Err(SeError::invalid(
                 "external seat session",
-                "Reconnect your external bridge and re-approve with `se external approve`.",
-            )?;
-            let orig = rec.original.as_deref().unwrap_or(&rec.current);
-            let EventBody::SessionPrepared {
-                surface: Some(SessionSurface::External),
-                generation,
-                ..
-            } = &orig.body
-            else {
-                return Err(SeError::invalid(
-                    "external seat session",
-                    "a session prepared for an external seat",
-                ));
-            };
-            if *generation != self.generation.get() {
-                return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                    se_types::details::CapabilityInvalid {
-                        subject: "external seat".into(),
-                        reason: "host restarted since this external seat was approved".into(),
-                        next_step: "Approve your external bridge's new claim with `se external approve <agent>`, or restart the bridge (`se mcp --stdio --as <agent>`) as the Owner outside every agent tree.".into(),
-                    },
-                )));
-            }
-            if !matches!(rec.current.body, EventBody::SessionActivated { .. }) {
-                return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                    se_types::details::CapabilityInvalid {
-                        subject: "external seat".into(),
-                        reason: "external seat is no longer active".into(),
-                        next_step: "Reconnect your external bridge and approve a fresh claim."
-                            .into(),
-                    },
-                )));
-            }
-            Ok(())
-        })();
-        crate::runtime::executor::close_read(checked, snap.close())?;
+                "a session prepared for an external seat",
+            ));
+        };
+        if *generation != self.generation.get() {
+            return Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                se_types::details::CapabilityInvalid {
+                    subject: "external seat".into(),
+                    reason: "host restarted since this external seat was approved".into(),
+                    next_step: "Approve your external bridge's new claim with `se external approve <agent>`, or restart the bridge (`se mcp --stdio --as <agent>`) as the Owner outside every agent tree.".into(),
+                },
+            )));
+        }
+        if !matches!(rec.current.body, EventBody::SessionActivated { .. }) {
+            return Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                se_types::details::CapabilityInvalid {
+                    subject: "external seat".into(),
+                    reason: "external seat is no longer active".into(),
+                    next_step: "Reconnect your external bridge and approve a fresh claim.".into(),
+                },
+            )));
+        }
         let local = se_proc::native_ipc::observe_ipc_self().map_err(|error| {
             se_core::scope::unreadable("native host identity", &error.to_string())
         })?;
@@ -270,14 +270,6 @@ impl AdmissionContext {
                 },
             )));
         }
-        let (Scope::Project(project_id), Actor::Agent(agent_id)) =
-            (&admission.scope, &admission.actor)
-        else {
-            return Err(SeError::invalid(
-                "external seat",
-                "a project-scoped external agent session",
-            ));
-        };
         let now_us = super::super::start::now_unix_micros()?;
         let lease = self
             .external

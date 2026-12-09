@@ -92,13 +92,11 @@ impl AdmissionContext {
         if let Err(error) = self.check_generation(&phase) {
             return super::super::executor::close_read(Err(error), phase.close());
         }
-        let verify_phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let mut snap = verify_phase
-            .into_snapshot(se_core::admission::read_scope(&admission))
-            .map_err(|e| store_error(&e))?;
         let checked = (|| {
             let rec = se_core::scope::require_present(
-                snap.session(session.clone()).map_err(|e| store_error(&e))?,
+                phase
+                    .agent_session(project, agent, session)
+                    .map_err(|e| store_error(&e))?,
                 "external seat session",
                 "Reconnect your external bridge and re-approve with `se external approve`.",
             )?;
@@ -113,7 +111,7 @@ impl AdmissionContext {
             }
             Ok(())
         })();
-        if let Err(error) = super::super::executor::close_read(checked, snap.close()) {
+        if let Err(error) = checked {
             return super::super::executor::close_read(Err(error), phase.close());
         }
         read_mail_page(phase, admission, credential, after)

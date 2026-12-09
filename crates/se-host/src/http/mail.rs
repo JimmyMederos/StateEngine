@@ -3,7 +3,7 @@
 use crate::{HostedRouter, client::lease::Deadline};
 use se_types::{AgentId, ProjectId, Result, SeError, Secret, SessionId};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -60,7 +60,6 @@ pub(crate) struct Signal {
 /// the producer and any blocked native write observe revocation simultaneously.
 pub(crate) struct SubscriptionSignal {
     cancelled: tokio::sync::watch::Sender<bool>,
-    recipient: crate::runtime::MailRecipient,
     credential: se_store::RecordId,
 }
 impl SubscriptionSignal {
@@ -266,7 +265,6 @@ impl Waits {
         }
         let signal = Arc::new(SubscriptionSignal {
             cancelled: tokio::sync::watch::channel(false).0,
-            recipient: recipient.clone(),
             credential,
         });
         let id = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
@@ -372,46 +370,33 @@ impl Waits {
         }
         Ok(())
     }
-    pub(crate) fn revoked(&self, changes: &crate::runtime::mail::Revocations) -> Result<()> {
+    pub(crate) fn wake_revoked(
+        &self,
+        changes: &crate::runtime::mail::Revocations,
+    ) -> Result<BTreeSet<SessionId>> {
         if changes.sessions.is_empty() && changes.credentials.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
-        for (_, session) in &changes.sessions {
-            self.bells.revoke(session)?;
+        let mut bells: BTreeSet<_> = changes.sessions.iter().map(|(_, id)| id.clone()).collect();
+        for (project, session, signal) in
+            self.subscriptions.lock().map_err(|_| poisoned())?.values()
+        {
+            if changes.affects(project, session, Some(signal.credential)) {
+                bells.insert(session.clone());
+                signal.cancel();
+            }
         }
         for (key, signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
             // A seat wait holds no session or credential; its reads re-check.
             let WaitKey::Session(project, session) = key else {
                 continue;
             };
-            if changes
-                .sessions
-                .iter()
-                .any(|(found_project, found)| found_project == project && found == session)
-                || changes.credentials.iter().any(|(project, found)| {
-                    project == &signal.recipient.project && signal.credential == Some(*found)
-                })
-            {
-                self.bells.revoke(session)?;
+            if changes.affects(project, session, signal.credential) {
+                bells.insert(session.clone());
                 signal.changed.notify_one();
             }
         }
-        for (project, session, signal) in
-            self.subscriptions.lock().map_err(|_| poisoned())?.values()
-        {
-            if changes
-                .sessions
-                .iter()
-                .any(|(found_project, found)| found_project == project && found == session)
-                || changes.credentials.iter().any(|(cred_project, found)| {
-                    cred_project == &signal.recipient.project && *found == signal.credential
-                })
-            {
-                self.bells.revoke(session)?;
-                signal.cancel();
-            }
-        }
-        Ok(())
+        Ok(bells)
     }
 }
 impl Drop for Wait {
@@ -457,14 +442,18 @@ impl HostedRouter {
         let context = self.context.clone();
         self.execution
             .blocking
-            .run_owned(deadline, move || context.mail_page(&secret))
+            .run(crate::BlockingClass::Foreground, deadline, move || {
+                context.mail_page(&secret)
+            })
             .await
     }
     async fn mail_held(&self, session: SessionId, deadline: &Deadline) -> Result<bool> {
         let bells = Arc::clone(&self.execution.mail_waits.bells);
         self.execution
             .blocking
-            .run_owned(deadline, move || bells.held(&session))
+            .run(crate::BlockingClass::Foreground, deadline, move || {
+                bells.held(&session)
+            })
             .await
     }
     pub(crate) async fn next_mail(
@@ -474,6 +463,7 @@ impl HostedRouter {
         active: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
         deadline: &Deadline,
     ) -> Result<Page> {
+        let active = active.lock().map_err(|_| poisoned())?.take();
         let bounded = deadline.stage(Duration::from_secs(25))?;
         let deadline = &bounded;
         let until = tokio::time::Instant::from_std(deadline.at() - Duration::from_secs(1));
@@ -490,8 +480,10 @@ impl HostedRouter {
             self.execution
                 .mail_waits
                 .register(first.session, first.recipient, first.credential)?;
-        active.lock().map_err(|_| poisoned())?.take();
+        drop(active);
         loop {
+            let mut changed = std::pin::pin!(wait.signal.changed.notified());
+            changed.as_mut().enable();
             if wait.signal.cancelled.load(Ordering::Acquire) {
                 return Err(SeError::invalid(
                     "parked mail",
@@ -508,10 +500,7 @@ impl HostedRouter {
             if !page.ids.is_empty() && after.as_deref() != Some(page.cursor.as_str()) {
                 return Ok(page);
             }
-            if tokio::time::timeout_at(until, wait.signal.changed.notified())
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(until, changed).await.is_err() {
                 // Revocation/expiry and final inbox state are rechecked even on
                 // timeout. The GET never marks any message read or delivered.
                 return self.mail_page(secret, deadline).await;
@@ -553,7 +542,8 @@ mod tests {
         let second_session = SessionId::from_parts(1, [5; 10])?;
         let first = registry.register(session.clone(), own.clone(), credential(1)?)?;
         let second = registry.register(second_session.clone(), own.clone(), credential(2)?)?;
-        let other = registry.register(session, foreign, credential(1)?)?;
+        let other = registry.register(session.clone(), foreign, credential(1)?)?;
+        let subscription = registry.register_subscription(session, own.clone(), credential(1)?)?;
         assert!(!first.signal.cancelled.load(Ordering::Acquire));
         let mut context = Context::from_waker(Waker::noop());
         let mut a = Box::pin(first.signal.changed.notified());
@@ -562,16 +552,18 @@ mod tests {
         assert!(a.as_mut().poll(&mut context).is_pending());
         assert!(b.as_mut().poll(&mut context).is_pending());
         assert!(c.as_mut().poll(&mut context).is_pending());
-        registry.revoked(&crate::runtime::mail::Revocations {
+        let bells = registry.wake_revoked(&crate::runtime::mail::Revocations {
             sessions: vec![],
             credentials: vec![(own.project.clone(), credential(1)?)],
         })?;
+        assert_eq!(bells.len(), 1);
+        assert!(subscription.signal.is_cancelled());
         assert!(a.as_mut().poll(&mut context).is_ready());
         assert!(b.as_mut().poll(&mut context).is_pending());
         assert!(c.as_mut().poll(&mut context).is_pending());
         let mut again = Box::pin(first.signal.changed.notified());
         assert!(again.as_mut().poll(&mut context).is_pending());
-        registry.revoked(&crate::runtime::mail::Revocations {
+        registry.wake_revoked(&crate::runtime::mail::Revocations {
             sessions: vec![(own.project, second_session)],
             credentials: vec![],
         })?;
@@ -666,7 +658,7 @@ mod tests {
         let sub_wait = registry.register_subscription(session.clone(), recipient()?, cred)?;
         assert!(!mail_wait.signal.cancelled.load(Ordering::Acquire));
         assert!(!sub_wait.signal.is_cancelled());
-        registry.revoked(&crate::runtime::mail::Revocations {
+        registry.wake_revoked(&crate::runtime::mail::Revocations {
             sessions: vec![(recipient()?.project, session)],
             credentials: Vec::new(),
         })?;

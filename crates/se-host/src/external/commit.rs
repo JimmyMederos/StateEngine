@@ -612,14 +612,6 @@ pub(crate) async fn commit_revocation_on_store(
         crate::runtime::submit::RetainedCommit::OutcomeUnknown(err)
         | crate::runtime::submit::RetainedCommit::ObserverLost(err) => return Err(err),
     };
-    let mut revocations = crate::runtime::mail::Revocations::default();
-    revocations
-        .sessions
-        .push((project.clone(), session_id.clone()));
-    if let Some((cred_id, _)) = cred {
-        revocations.credentials.push((project.clone(), cred_id));
-    }
-    let _ = store.mail_waits.revoked(&revocations);
     Ok(observer_warning)
 }
 

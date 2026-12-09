@@ -11,19 +11,17 @@ use std::{sync::atomic::Ordering, time::Duration};
 pub(super) const SWEEP_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const PAGE_SIZE: u32 = 100;
 
-/// Single deadline-driven timer slot for ephemeral TTL sweeps. When `running`
-/// is false, no background task is active (zero idle wakeups or open read
-/// connections). A monotonic `generation` counter prevents disarming when a
-/// new TTL child registers concurrently during an active sweep.
+/// Single deadline-driven TTL sweep. The generation prevents disarming when
+/// a new TTL child registers during a sweep.
 struct TtlTimerState {
     next_deadline: Option<tokio::time::Instant>,
     generation: u64,
-    running: bool,
+    task: tokio::task::JoinSet<()>,
 }
 
 pub(super) struct TtlTimer {
     state: std::sync::Mutex<TtlTimerState>,
-    wake: tokio::sync::Notify,
+    wake: Arc<tokio::sync::Notify>,
 }
 
 impl TtlTimer {
@@ -32,10 +30,31 @@ impl TtlTimer {
             state: std::sync::Mutex::new(TtlTimerState {
                 next_deadline: None,
                 generation: 0,
-                running: false,
+                task: tokio::task::JoinSet::new(),
             }),
-            wake: tokio::sync::Notify::new(),
+            wake: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+    pub(super) fn wake_for_shutdown(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(super) async fn join(&self, deadline: &Deadline) -> Result<()> {
+        use std::task::{Poll, ready};
+        crate::runtime::pool::within(
+            deadline,
+            std::future::poll_fn(|cx| {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| error("TTL timer", "poisoned"))?;
+                while let Some(joined) = ready!(state.task.poll_join_next(cx)) {
+                    joined.map_err(|failure| error("ephemeral TTL shutdown", failure))?;
+                }
+                Poll::Ready(Ok(()))
+            }),
+        )
+        .await?
     }
 }
 
@@ -45,33 +64,29 @@ impl LaunchCoordinator {
     /// is already sleeping or sweeping, bumps `generation`, records the
     /// earliest deadline, and notifies the waiter.
     pub(super) fn arm_ephemeral_ttl(self: &Arc<Self>, delay: Duration) {
+        let Ok(mut state) = self.ephemeral_ttl.state.lock() else {
+            return;
+        };
         if self.stopping.load(Ordering::Acquire) {
             return;
         }
         let target = tokio::time::Instant::now() + delay;
-        let should_spawn = {
-            let Ok(mut state) = self.ephemeral_ttl.state.lock() else {
-                return;
-            };
-            state.generation = state.generation.wrapping_add(1);
-            state.next_deadline = Some(match state.next_deadline {
-                Some(existing) => existing.min(target),
-                None => target,
-            });
-            if !state.running {
-                state.running = true;
-                true
-            } else {
-                drop(state);
-                self.ephemeral_ttl.wake.notify_one();
-                false
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(existing) = state.next_deadline {
+            state.next_deadline = Some(existing.min(target));
+            self.ephemeral_ttl.wake.notify_one();
+        } else {
+            state.next_deadline = Some(target);
+            let finished: Vec<_> = std::iter::from_fn(|| state.task.try_join_next()).collect();
+            state.task.spawn(run_ephemeral_ttl_loop(
+                Arc::downgrade(self),
+                Arc::clone(&self.ephemeral_ttl.wake),
+            ));
+            drop(state);
+            for failure in finished.into_iter().filter_map(std::result::Result::err) {
+                diagnostic!("Ephemeral TTL task failed: {failure}");
             }
-        };
-        if !should_spawn {
-            return;
         }
-        let coordinator = Arc::downgrade(self);
-        tokio::spawn(run_ephemeral_ttl_loop(coordinator));
     }
 
     /// When a non-owner agent's session ends (outside host shutdown), stop its
@@ -153,10 +168,7 @@ impl LaunchCoordinator {
             deadline.remaining()?;
             match self.sweep_project_expired(&project, now_us, deadline).await {
                 Ok(Some(delay)) => {
-                    next_delay = Some(match next_delay {
-                        Some(current) => current.min(delay),
-                        None => delay,
-                    });
+                    next_delay = Some(next_delay.map_or(delay, |current| current.min(delay)));
                 }
                 Ok(None) => {}
                 Err(failure) => {
@@ -200,58 +212,11 @@ impl LaunchCoordinator {
                 let remaining_us = ttl_us.saturating_sub(elapsed_us);
                 let wait = Duration::from_micros(u64::try_from(remaining_us).unwrap_or(0))
                     .saturating_add(Duration::from_millis(100));
-                next_delay = Some(match next_delay {
-                    Some(current) => current.min(wait),
-                    None => wait,
-                });
+                next_delay = Some(next_delay.map_or(wait, |current: Duration| current.min(wait)));
                 continue;
             }
             deadline.remaining()?;
-            if let Err(failure) = self
-                .stop_ephemeral_jobs(
-                    project,
-                    &child.agent,
-                    None,
-                    owned::OneShotExit::Expired,
-                    deadline,
-                )
-                .await
-            {
-                first_failure.get_or_insert(failure);
-                continue;
-            }
-            match self
-                .has_unresolved_live_work(project, &child.agent, deadline)
-                .await
-            {
-                Ok(true) => {
-                    first_failure.get_or_insert_with(|| {
-                        error(
-                            "ephemeral TTL sweep",
-                            format!(
-                                "expired ephemeral agent {} still has live or unresolved sessions/processes; leaving unretired",
-                                child.agent
-                            ),
-                        )
-                    });
-                    continue;
-                }
-                Err(failure) => {
-                    first_failure.get_or_insert(failure);
-                    continue;
-                }
-                Ok(false) => {}
-            }
-            if let Err(failure) = self
-                .commit_agent_retired(
-                    project,
-                    child.agent,
-                    RetirementReason::Expired,
-                    child.latest_session,
-                    deadline,
-                )
-                .await
-            {
+            if let Err(failure) = self.expire_ephemeral_agent(project, child, deadline).await {
                 first_failure.get_or_insert(failure);
             }
         }
@@ -521,14 +486,24 @@ impl LaunchCoordinator {
         Ok(stopped)
     }
 
-    async fn commit_agent_retired(
+    async fn expire_ephemeral_agent(
         &self,
         project: &ProjectId,
-        agent: AgentId,
-        reason: RetirementReason,
-        final_session: Option<SessionId>,
+        child: EphemeralAgentRecord,
         deadline: &Deadline,
     ) -> Result<()> {
+        let agent = child.agent;
+        self.stop_ephemeral_jobs(project, &agent, None, owned::OneShotExit::Expired, deadline)
+            .await?;
+        if self
+            .has_unresolved_live_work(project, &agent, deadline)
+            .await?
+        {
+            return Err(error(
+                "ephemeral TTL sweep",
+                format!("expired ephemeral agent {agent} still has live or unresolved work"),
+            ));
+        }
         let admission = self.owner_project_admission(project);
         let target = agent.clone();
         let retired = self
@@ -544,50 +519,51 @@ impl LaunchCoordinator {
         }
         self.store
             .commit(admission, deadline, None, move |kernel, cx| {
-                process_commit::retire_agent(kernel, agent, reason, final_session, cx)
+                process_commit::retire_agent(
+                    kernel,
+                    agent,
+                    RetirementReason::Expired,
+                    child.latest_session,
+                    cx,
+                )
             })
             .await?;
         Ok(())
     }
 }
 
-async fn run_ephemeral_ttl_loop(coordinator: std::sync::Weak<LaunchCoordinator>) {
+async fn run_ephemeral_ttl_loop(
+    coordinator: std::sync::Weak<LaunchCoordinator>,
+    wake: Arc<tokio::sync::Notify>,
+) {
     let mut last_warning: Option<String> = None;
     loop {
+        let mut changed = std::pin::pin!(wake.notified());
+        changed.as_mut().enable();
+        let (target, gen_before) = {
+            let Some(current) = coordinator.upgrade() else {
+                return;
+            };
+            let Ok(state) = current.ephemeral_ttl.state.lock() else {
+                return;
+            };
+            let Some(target) = state.next_deadline else {
+                return;
+            };
+            if current.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            (target, state.generation)
+        };
+        tokio::select! {
+            biased;
+            () = changed => continue,
+            () = tokio::time::sleep_until(target) => {}
+        }
         let Some(current) = coordinator.upgrade() else {
             return;
         };
         if current.stopping.load(Ordering::Acquire) {
-            if let Ok(mut state) = current.ephemeral_ttl.state.lock() {
-                state.next_deadline = None;
-                state.running = false;
-            }
-            return;
-        }
-        let (target, gen_before) = {
-            let Ok(mut state) = current.ephemeral_ttl.state.lock() else {
-                return;
-            };
-            match state.next_deadline {
-                Some(t) => (t, state.generation),
-                None => {
-                    state.running = false;
-                    return;
-                }
-            }
-        };
-        let woken_early = tokio::select! {
-            () = tokio::time::sleep_until(target) => false,
-            () = current.ephemeral_ttl.wake.notified() => true,
-        };
-        if woken_early {
-            continue;
-        }
-        if current.stopping.load(Ordering::Acquire) {
-            if let Ok(mut state) = current.ephemeral_ttl.state.lock() {
-                state.next_deadline = None;
-                state.running = false;
-            }
             return;
         }
         let swept = async {
@@ -595,41 +571,32 @@ async fn run_ephemeral_ttl_loop(coordinator: std::sync::Weak<LaunchCoordinator>)
             current.sweep_ephemeral_expired(&deadline).await
         }
         .await;
-        let now = tokio::time::Instant::now();
-        let Ok(mut state) = current.ephemeral_ttl.state.lock() else {
-            return;
-        };
-        let dirty = state.generation != gen_before;
-        match swept {
-            Ok(Some(next_delay)) => {
+        let delay = match swept {
+            Ok(Some(delay)) => {
                 last_warning = None;
-                let candidate = now + next_delay;
-                state.next_deadline = Some(if dirty {
-                    state.next_deadline.map_or(candidate, |d| d.min(candidate))
-                } else {
-                    candidate
-                });
+                Some(delay)
             }
-            Ok(None) => {
-                if !dirty {
-                    state.next_deadline = None;
-                    state.running = false;
-                    return;
-                }
-            }
+            Ok(None) => None,
             Err(failure) => {
                 let msg = failure.body.to_string();
                 if last_warning.as_deref() != Some(msg.as_str()) {
                     diagnostic!("Ephemeral TTL sweep incomplete: {msg}");
                     last_warning = Some(msg);
                 }
-                let retry = now + SWEEP_RETRY_INTERVAL;
-                state.next_deadline = Some(if dirty {
-                    state.next_deadline.map_or(retry, |d| d.min(retry))
-                } else {
-                    retry
-                });
+                Some(SWEEP_RETRY_INTERVAL)
             }
+        };
+        let candidate = delay.map(|delay| tokio::time::Instant::now() + delay);
+        let Ok(mut state) = current.ephemeral_ttl.state.lock() else {
+            return;
+        };
+        state.next_deadline = if state.generation == gen_before {
+            candidate
+        } else {
+            [state.next_deadline, candidate].into_iter().flatten().min()
+        };
+        if state.next_deadline.is_none() {
+            return;
         }
     }
 }
@@ -702,5 +669,38 @@ fn inspect_session_completion<R: Snapshot>(
             Some(cursor) => after = Some(cursor),
             None => return Ok((activated, capture)),
         }
+    }
+}
+
+#[cfg(all(test, feature = "listener", target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::runtime::test_support::*;
+
+    #[test]
+    fn sleeping_ttl_timer_releases_the_coordinator_and_is_joined_on_shutdown() -> Check {
+        let f = Fixture::new()?;
+        seed(&f)?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            let host = prepared_host(&f, &rt).await?;
+            let coordinator =
+                LaunchCoordinator::open(&host, coordinator_options()?, &bound()?).await?;
+            let delay = Duration::from_secs(24 * 60 * 60);
+            coordinator.arm_ephemeral_ttl(delay);
+            tokio::task::yield_now().await;
+            assert_eq!(Arc::strong_count(&coordinator), 1);
+            coordinator.stopping.store(true, Ordering::Release);
+            coordinator.ephemeral_ttl.wake_for_shutdown();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                coordinator.ephemeral_ttl.join(&bound()?),
+            )
+            .await??;
+            drop(coordinator);
+            release_host(&f, host).await
+        })
     }
 }

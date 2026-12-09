@@ -10,6 +10,7 @@ impl LaunchCoordinator {
     pub(super) async fn stop_startups(&self, deadline: &Deadline) -> Result<()> {
         self.stopping
             .store(true, std::sync::atomic::Ordering::Release);
+        self.ephemeral_ttl.wake_for_shutdown();
         let jobs = self
             .jobs
             .0

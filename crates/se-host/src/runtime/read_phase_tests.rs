@@ -1,37 +1,18 @@
 use super::{Step, checked_phase, close_read, plan};
-use crate::client::{BlockingIpcClient, ClientOptions, lease::ClientCredential, lease::Deadline};
+use crate::client::{BlockingIpcClient, lease::ClientCredential, lease::Deadline};
 pub(crate) use crate::runtime::test_support::fixture;
-use crate::runtime::test_support::session as session_fixture;
+use crate::runtime::test_support::{
+    self as support, bound, options, positive, session as session_fixture, start,
+};
 use crate::runtime::*;
 use crate::{AuthorizedConnection, EndpointRecord, HandshakeInput, RawOperation};
 use fixture::*;
 use se_core::{admission::read_scope, commit::Cx, ops::CliSelections};
 use se_store::*;
-use se_types::{
-    HostEpoch, HostGeneration, IdempotencyKey, MachineId, ProcessFields, ProcessInstance, Read,
-    Secret,
-};
+use se_types::{IdempotencyKey, Read, Secret};
 use sha2::{Digest, Sha256};
-use std::{
-    io::Write,
-    num::{NonZeroU16, NonZeroU32},
-    sync::Arc,
-    time::Duration,
-};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
-fn positive(n: u32) -> Result<NonZeroU32, Box<dyn std::error::Error>> {
-    NonZeroU32::new(n).ok_or_else(|| "zero test limit".into())
-}
-fn options() -> ClientOptions {
-    ClientOptions {
-        expected_generation: None,
-        timeout: Duration::from_secs(10),
-        cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    }
-}
-fn bound() -> Result<Deadline, Box<dyn std::error::Error>> {
-    Ok(Deadline::from_options(&options())?)
-}
 fn full_budget(reader: &SqliteReader, boundary: &str) -> Check {
     let first = reader
         .read_phase()
@@ -53,63 +34,16 @@ fn full_budget(reader: &SqliteReader, boundary: &str) -> Check {
     second.close()?;
     Ok(())
 }
-fn start(f: &Fixture) -> Result<HostStart, Box<dyn std::error::Error>> {
-    let machine = MachineId::new("read-phase-native-consumer")?;
-    #[cfg(any(target_os = "linux", windows))]
-    let boot = se_proc::current_runtime_identity(machine.clone())
-        .map_err(|e| format!("native runtime identity: {e:?}"))?
-        .boot_id;
-    #[cfg(target_os = "macos")]
-    let boot = se_proc::observe_boot_id()?;
-    let peer = se_proc::native_ipc::observe_ipc_self()?;
-    Ok(HostStart {
-        state_directory: f.options.state_directory.clone(),
-        epoch: HostEpoch {
-            owner: ProcessInstance::from_observation(ProcessFields {
-                machine,
-                boot,
-                pid: positive(peer.pid())?,
-                started: peer.started().clone(),
-                executable: peer.image().clone(),
-                argv_sha256: se_types::Sha256::from_bytes([0; 32]),
-            })?,
-            generation: HostGeneration::new(1)?,
-        },
-        kind: crate::HostKind::Standalone,
-        writer: WriterOptions {
-            maximum_requests: NonZeroU16::new(4).ok_or("maximum requests")?,
-            queue_requests: NonZeroU16::new(16).ok_or("queue requests")?,
-            resident_bytes: positive(1024 * 1024)?,
-            group_bytes: positive(1024 * 1024)?,
-        },
-        limits: crate::HostLimits {
-            sessions: positive(2)?,
-            active_connections: positive(2)?,
-            preauth_connections: positive(2)?,
-            parked_mail_waits: positive(2)?,
-            resident_queue_bytes: positive(1024 * 1024)?,
-            session_notice_ids: positive(16)?,
-            aggregate_notice_ids: positive(32)?,
-            response_bytes: positive(1024 * 1024)?,
-            blocking_jobs: positive(2)?,
-        },
-    })
-}
-fn seed(f: &Fixture) -> Check {
+fn seed(
+    f: &Fixture,
+    purpose: &str,
+    secret: &[u8],
+) -> Result<(se_types::SessionId, RecordId), Box<dyn std::error::Error>> {
+    support::seed(f)?;
     let (mut direct, lease) = f.direct()?;
-    let files = se_proc::NativeStateFiles::open(&f.options.state_directory)?;
-    let mut staged = files.create_staging(&f.options.state_directory)?;
-    staged.file.write_all(&[23; 32])?;
-    staged.file.sync_all()?;
-    drop(staged.file);
-    files.publish_no_replace(&staged.path, &f.options.state_directory.join("credential"))?;
     let session = session_fixture::session()?;
     let credential = session_fixture::record()?;
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_micros(),
-    )?;
+    let now = support::now()?;
     direct.append(
         f.batch(
             f.owner_project(),
@@ -119,8 +53,8 @@ fn seed(f: &Fixture) -> Check {
                 EventBody::CredentialIssued {
                     credential,
                     session: session.clone(),
-                    purpose: "session".into(),
-                    secret_sha256: Sha256::digest([17; 32]).into(),
+                    purpose: purpose.into(),
+                    secret_sha256: Sha256::digest(secret).into(),
                     expires_at_us: now + 300_000_000,
                     activation_deadline_us: now + 60_000_000,
                     expected: Expected::Absent,
@@ -128,7 +62,7 @@ fn seed(f: &Fixture) -> Check {
                 session_fixture::activated(&session)?,
                 EventBody::CredentialActivated {
                     credential,
-                    session,
+                    session: session.clone(),
                     expected: revision(1)?,
                     first_request: Some(session_fixture::record()?),
                 },
@@ -137,7 +71,7 @@ fn seed(f: &Fixture) -> Check {
         &*lease,
     )?;
     direct.close()?;
-    Ok(())
+    Ok((session, credential))
 }
 
 /// Protects: real native owner/session handshakes and operation admission, and
@@ -148,7 +82,7 @@ fn seed(f: &Fixture) -> Check {
 fn finite_host_phases_return_both_slots_before_network_and_commit() -> Check {
     let initialized = initialize_host_process()?;
     let f = Fixture::new()?;
-    seed(&f)?;
+    seed(&f, "session", &[17; 32])?;
     let engine = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(2)
@@ -167,11 +101,8 @@ fn finite_host_phases_return_both_slots_before_network_and_commit() -> Check {
             let call = admit_and_plan(&mut listener, &context, reader, &f, owner, client).await?;
             commit_phase(reader, &host, &f, call).await?;
         }
-        listener
-            .close_transport(&host.blocking_pool(), &bound()?)
-            .await?
-            .retire(&host.blocking_pool(), &bound()?)
-            .await?;
+        let (closed, retired) = listener.finish_transport(&host.blocking_pool()).await;
+        closed.and(retired)?;
         let report = host.drain_storage(&bound()?).await?;
         assert!(report.writer_joined && report.pending.is_empty());
         assert!(matches!(report.backup, Read::Present { .. }));
@@ -337,5 +268,135 @@ async fn commit_phase(
     );
     close_read(result, read.close())?;
     full_budget(reader, "after committed continuation")?;
+    Ok(())
+}
+
+#[test]
+fn loopback_disconnect_returns_mail_capacity_and_shutdown_bounds_stalled_http() -> Check {
+    let f = Fixture::new()?;
+    let secret = "fixture-session-bearer-0123456789";
+    let (session, credential) = seed(&f, crate::MCP_BEARER_PURPOSE, secret.as_bytes())?;
+    let engine = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    engine.block_on(async {
+        let mut host = HostedRuntime::prepare(
+            initialize_host_process()?,
+            start(&f)?,
+            engine.handle().clone(),
+            &bound()?,
+        )
+        .await?;
+        let listener = host.listen(engine.handle().clone(), &bound()?).await?;
+        let reader = host.execution.reader.clone();
+        let context = host.admission_context();
+        let (project, agent) = (f.project.clone(), f.a.clone());
+        let checked = async {
+            // A separate read pin occupies one of the host's two reader slots.
+            host.blocking_pool()
+                .run_owned(&bound()?, move || {
+                    let occupied = reader
+                        .read_phase()
+                        .map_err(|e| se_core::store_error::store_error(&e))?;
+                    let result = context.mail_page_for_active_external(
+                        &project, &agent, &session, credential, None,
+                    );
+                    close_read(result.map(drop), occupied.close())
+                })
+                .await?;
+            exercise_loopback(host.router()?, secret).await
+        }
+        .await;
+        let (closed, retired) = listener.finish_transport(&host.blocking_pool()).await;
+        let drain = host.drain_storage(&bound()?).await;
+        closed.and(retired)?;
+        let drain = drain?;
+        assert!(drain.writer_joined && drain.pending.is_empty());
+        checked
+    })
+}
+
+async fn exercise_loopback(router: HostedRouter, secret: &str) -> Check {
+    use tokio::io::AsyncWriteExt;
+    let http = crate::HttpListener::bind(None)?;
+    let port = http.port();
+    let (shutdown, watch) = tokio::sync::watch::channel(None);
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let limit = Duration::from_secs(3);
+
+    let opts = options();
+    let cancelled = Deadline::from_options(&opts)?;
+    opts.cancelled
+        .store(true, std::sync::atomic::Ordering::Release);
+    let active = Arc::new(std::sync::Mutex::new(Some(
+        Arc::clone(&slots).try_acquire_owned()?,
+    )));
+    let result = router
+        .next_mail(
+            Arc::new(Secret::new(secret.as_bytes().to_vec())?),
+            None,
+            Arc::clone(&active),
+            &cancelled,
+        )
+        .await;
+    if result.is_ok() || slots.available_permits() != 1 {
+        return Err("cancelled mail request retained its active permit or returned a page".into());
+    }
+
+    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    let mut client = tokio::net::TcpStream::connect(address).await?;
+    let (socket, listener_permit) = http.accept().await?;
+    drop(listener_permit);
+    let permit = Arc::clone(&slots).try_acquire_owned()?;
+    let mut connection = std::pin::pin!(crate::http::connection(
+        router.clone(),
+        socket,
+        port,
+        permit,
+        watch.clone(),
+    ));
+    let request = format!(
+        "GET /stateengine/mail/next_change HTTP/1.1\r\n\
+         Host: localhost:{port}\r\nAuthorization: Bearer {secret}\r\n\r\n"
+    );
+    let parked = async {
+        client.write_all(request.as_bytes()).await?;
+        Ok::<_, Box<dyn std::error::Error>>(Arc::clone(&slots).acquire_owned().await?)
+    };
+    let permit = tokio::select! {
+        biased;
+        result = connection.as_mut() => {
+            result?;
+            return Err("mail connection closed before the client disconnected".into());
+        }
+        result = tokio::time::timeout(limit, parked) => result??,
+    };
+    drop(client);
+    tokio::time::timeout(limit, connection).await??;
+
+    let mut client = tokio::net::TcpStream::connect(address).await?;
+    let (socket, listener_permit) = http.accept().await?;
+    drop(listener_permit);
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: localhost:{port}\r\n\
+         Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+    );
+    client.write_all(request.as_bytes()).await?;
+    tokio::time::timeout(limit, socket.readable()).await??;
+    let mut connection =
+        std::pin::pin!(crate::http::connection(router, socket, port, permit, watch));
+    let stalled = std::future::poll_fn(|cx| {
+        use std::future::Future;
+        std::task::Poll::Ready(connection.as_mut().poll(cx).is_pending())
+    })
+    .await;
+    if !stalled {
+        return Err("partial HTTP body did not stall the connection".into());
+    }
+    shutdown.send_replace(Some(bound()?));
+    tokio::time::timeout(limit, &mut connection).await??;
+    if slots.available_permits() != 1 {
+        return Err("HTTP shutdown retained the active connection permit".into());
+    }
     Ok(())
 }

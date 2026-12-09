@@ -24,72 +24,75 @@ impl AdmissionContext {
 
     pub(super) fn apply_selections(
         &self,
+        phase: se_store::ReadPhase,
         admission: &mut Admission,
-        operation: &ops::AnyOp,
+        meta: &se_core::registry::OpMeta,
         selections: Option<&CliSelections>,
         (peer, presence): (&PeerProof, Option<&OwnerPresence>),
-    ) -> Result<()> {
+    ) -> Result<se_store::ReadPhase> {
         let Some(selections) = selections else {
-            return Ok(());
+            return Ok(phase);
         };
         if let Some(project) = &selections.project {
             match (&admission.actor, &admission.scope) {
                 (Actor::Agent(_), Scope::Project(bound)) if bound != project => {
-                    return Err(SeError::invalid(
-                        "CLI project selection",
-                        "the authenticated session's exact project",
-                    ));
+                    return super::super::executor::close_read(
+                        Err(SeError::invalid(
+                            "CLI project selection",
+                            "the authenticated session's exact project",
+                        )),
+                        phase.close(),
+                    );
                 }
                 (Actor::Human(_), _) => admission.scope = Scope::Project(project.clone()),
                 _ => (),
             }
         }
-        if let Some(seat) = &selections.act_as {
-            *admission = self.act_as_seat(admission, operation.meta(), seat, (peer, presence))?;
+        let Some(seat) = &selections.act_as else {
+            return Ok(phase);
+        };
+        let checked = (|| {
+            let op = format!("{} --as", meta.name);
+            if !matches!(admission.actor, Actor::Human(_)) {
+                return Err(SeError::new(se_types::Detail::OwnerRequired(
+                    se_types::details::OwnerRequired { op },
+                )));
+            }
+            OwnerPresence::require_owner_cli(presence, peer, &op)?;
+            se_core::external_seat::check_operation(meta.name)?;
+            match &admission.scope {
+                Scope::Project(project) => Ok(project.clone()),
+                Scope::Registry => Err(SeError::new(se_types::Detail::ProjectRequired(
+                    se_types::details::ProjectRequired { choices: vec![] },
+                ))),
+            }
+        })();
+        let project = match checked {
+            Ok(project) => project,
+            Err(error) => return super::super::executor::close_read(Err(error), phase.close()),
+        };
+        let (phase, resolved) = phase
+            .with_snapshot(se_core::admission::read_scope(admission), |snapshot| {
+                se_core::external_seat::resolve(snapshot, seat, true)
+            })
+            .map_err(|error| store_error(&error))?;
+        let narrowed = resolved.and_then(|(agent, _, _)| {
+            let session = if se_core::external_seat::admits_without_session(meta.name) {
+                None
+            } else {
+                let now_us = super::super::start::now_unix_micros()?;
+                self.external
+                    .active_lease(&project, &agent, now_us)?
+                    .map(|lease| lease.session_id)
+            };
+            se_core::external_seat::narrow(meta, admission, agent, session)
+        });
+        match narrowed {
+            Ok(narrowed) => {
+                *admission = narrowed;
+                Ok(phase)
+            }
+            Err(error) => super::super::executor::close_read(Err(error), phase.close()),
         }
-        Ok(())
-    }
-
-    /// The same Owner check as external seat approval, then the shared seat
-    /// narrowing. Operations on the seat's own records act with no session;
-    /// every other agent operation borrows the seat's live lease session.
-    fn act_as_seat(
-        &self,
-        owner: &Admission,
-        meta: &se_core::registry::OpMeta,
-        seat: &str,
-        (peer, presence): (&PeerProof, Option<&OwnerPresence>),
-    ) -> Result<Admission> {
-        let op = format!("{} --as", meta.name);
-        let Actor::Human(human) = &owner.actor else {
-            return Err(SeError::new(se_types::Detail::OwnerRequired(
-                se_types::details::OwnerRequired { op },
-            )));
-        };
-        OwnerPresence::require_owner_cli(presence, peer, &op)?;
-        se_core::external_seat::check_operation(meta.name)?;
-        let Scope::Project(project) = &owner.scope else {
-            return Err(SeError::new(se_types::Detail::ProjectRequired(
-                se_types::details::ProjectRequired { choices: vec![] },
-            )));
-        };
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let (agent, _, _) = crate::external::lifecycle::resolve_external_agent(
-            phase,
-            project,
-            human,
-            owner.generation,
-            seat,
-            true,
-        )?;
-        let session = if se_core::external_seat::admits_without_session(meta.name) {
-            None
-        } else {
-            let now_us = super::super::start::now_unix_micros()?;
-            self.external
-                .active_lease(project, &agent, now_us)?
-                .map(|lease| lease.session_id)
-        };
-        se_core::external_seat::narrow(meta, owner, agent, session)
     }
 }

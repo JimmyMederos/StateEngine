@@ -21,11 +21,9 @@ use hyper::{
 use se_types::Result;
 use std::{
     convert::Infallible,
-    future::{Future, poll_fn},
     net::{IpAddr, Ipv4Addr},
     pin::pin,
     sync::{Arc, Mutex, atomic::AtomicBool},
-    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -39,6 +37,7 @@ pub(crate) const ACTIVE_CONNECTIONS: usize = 64;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// hyper's smallest legal read buffer is 8 KiB; 16 KiB bounds the header block.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct HttpListener {
@@ -141,20 +140,24 @@ pub(crate) async fn connection(
         let finished = if shutdown.borrow().is_some() {
             None
         } else {
-            let mut fenced = pin!(shutdown.changed());
-            poll_fn(|cx| {
-                if let Poll::Ready(result) = served.as_mut().poll(cx) {
-                    return Poll::Ready(Some(result));
-                }
-                fenced.as_mut().poll(cx).map(|_| None)
-            })
-            .await
+            tokio::select! {
+                biased;
+                result = served.as_mut() => Some(result),
+                _ = shutdown.changed() => None,
+            }
         };
         match finished {
             Some(result) => result,
             None => {
                 served.as_mut().graceful_shutdown();
-                served.await
+                let limit = tokio::time::Instant::now() + GRACEFUL_SHUTDOWN_TIMEOUT;
+                let limit = shutdown.borrow().as_ref().map_or(limit, |deadline| {
+                    limit.min(tokio::time::Instant::from_std(deadline.at()))
+                });
+                let Ok(result) = tokio::time::timeout_at(limit, served).await else {
+                    return Ok(());
+                };
+                result
             }
         }
     };
@@ -215,21 +218,16 @@ async fn respond(
         Err(refusal) => return refused(&refusal),
     };
     match route {
-        Route::Livez => livez_response(),
+        Route::Livez => json(
+            StatusCode::OK,
+            &serde_json::json!({"ok": true, "api": se_types::API_VERSION}),
+        ),
         Route::Mail => respond_mail(router, request, active).await,
         Route::Proof => respond_proof(router, request, port, peer).await,
         Route::Mcp => respond_mcp(router, request).await,
     }
 }
 
-/// Build the anonymous liveness body.
-fn livez_response() -> Response<Full<Bytes>> {
-    match serde_json::to_value(se_types::API_VERSION) {
-        // Anonymous liveness: no counts, projects or readiness claims.
-        Ok(api) => json(StatusCode::OK, &serde_json::json!({"ok": true, "api": api})),
-        Err(_) => status_only(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
 /// Serve a mail page or hand a session header to the bell.
 async fn respond_mail(
     router: &HostedRouter,
@@ -323,11 +321,7 @@ async fn respond_mcp(router: &HostedRouter, request: Request<Incoming>) -> Respo
         Ok(value) => (value.map(Arc::new), false),
         Err(_) => (None, true),
     };
-    let deadline = match Deadline::from_options(&ClientOptions {
-        expected_generation: None,
-        timeout: CALL_TIMEOUT,
-        cancelled: Arc::new(AtomicBool::new(false)),
-    }) {
+    let deadline = match request_deadline() {
         Ok(deadline) => deadline,
         Err(_) => return status_only(StatusCode::SERVICE_UNAVAILABLE),
     };
