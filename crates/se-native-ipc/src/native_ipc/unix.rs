@@ -330,7 +330,7 @@ fn connect_within(
                 let remaining = bound
                     .remaining()
                     .map_err(|e| error("connect IPC deadline: listen backlog stayed full", e))?;
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
             }
             _ => return Err(error("connect native IPC", cause)),
         }
