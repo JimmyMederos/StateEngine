@@ -62,6 +62,9 @@ pub fn resolve<S: se_store::Snapshot>(
         SeatOrigin::Local | SeatOrigin::RemotePeer => return Ok(None),
     }
     let subject = "project instructions";
+    if is_coordination_home(snapshot, project, subject)? {
+        return Ok(None);
+    }
     let (name, roots) = match se_core::project_row::current(snapshot, project.clone(), subject)? {
         ProjectRow::Repository { name, roots, .. } => (name, roots),
         ProjectRow::CoordinationHome { .. } | ProjectRow::Removed { .. } => return Ok(None),
@@ -70,6 +73,25 @@ pub fn resolve<S: se_store::Snapshot>(
     configured_file(configuration, project, &name, named)?
         .map(|file| Source::new(file, &roots))
         .transpose()
+}
+
+/// Whether `project` is the coordination home. Registry visibility never
+/// lists the home as a project row, so it is named by the coordination facts.
+fn is_coordination_home<S: se_store::Snapshot>(
+    snapshot: &mut S,
+    project: &ProjectId,
+    subject: &str,
+) -> Result<bool> {
+    let coordination = se_core::scope::require_present(
+        snapshot
+            .coordination()
+            .map_err(|e| se_core::store_error::store_error(&e))?,
+        subject,
+        "Run `se up` for this data home, then retry.",
+    )?;
+    Ok(coordination
+        .home
+        .is_some_and(|home| &home.project == project))
 }
 
 /// Resolve a seat's instructions on its own admission pin: who started the

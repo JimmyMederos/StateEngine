@@ -2,13 +2,15 @@
 //! coordination home, or a removed project. Every event kind is named here, so
 //! adding one forces this fold to decide whether it can head a project row.
 use se_store::{EventBody, ProjectionRecord, Root};
-use se_types::HumanId;
+use se_types::{HumanId, ProjectId};
 
 /// What a project row currently is, with its registered Owner.
 #[derive(Clone, Debug)]
 pub enum ProjectRow {
-    /// An active repository project at its latest name and roots.
+    /// An active repository project at its latest name and roots. Its ID comes
+    /// from its registration: project rows are registry-scoped.
     Repository {
+        project: ProjectId,
         owner: HumanId,
         name: String,
         roots: Vec<Root>,
@@ -87,17 +89,11 @@ pub fn repositories_named<S: se_store::Snapshot>(
         match read(record)
             .map_err(|why| crate::scope::unreadable("registered project names", why))?
         {
-            ProjectRow::Repository { name: found, .. } if found == name => {
-                match &record.current.header.scope {
-                    se_store::Scope::Project(project) => named.push(project.clone()),
-                    se_store::Scope::Registry => {
-                        return Err(crate::scope::unreadable(
-                            "registered project names",
-                            "a repository row is scoped to the registry",
-                        ));
-                    }
-                }
-            }
+            ProjectRow::Repository {
+                project,
+                name: found,
+                ..
+            } if found == name => named.push(project),
             ProjectRow::Repository { .. }
             | ProjectRow::CoordinationHome { .. }
             | ProjectRow::Removed { .. } => {}
@@ -120,17 +116,19 @@ pub fn fold<T>(
     current: &EventBody<T>,
 ) -> Result<ProjectRow, &'static str> {
     match (row_event(original), row_event(current)) {
-        (RowEvent::Registered { owner, .. }, current) => {
-            let owner = owner.clone();
+        (RowEvent::Registered { project, owner, .. }, current) => {
+            let (project, owner) = (project.clone(), owner.clone());
             match current {
                 RowEvent::Registered { name, roots, .. } | RowEvent::Updated { name, roots } => {
                     Ok(ProjectRow::Repository {
+                        project,
                         owner,
                         name: name.to_owned(),
                         roots: roots.to_vec(),
                     })
                 }
                 RowEvent::Moved { name, to } => Ok(ProjectRow::Repository {
+                    project,
                     owner,
                     name: name.to_owned(),
                     roots: vec![to.clone()],
@@ -162,6 +160,7 @@ pub fn fold<T>(
 
 enum RowEvent<'a> {
     Registered {
+        project: &'a ProjectId,
         owner: &'a HumanId,
         name: &'a str,
         roots: &'a [Root],
@@ -186,8 +185,17 @@ fn row_event<T>(body: &EventBody<T>) -> RowEvent<'_> {
     use EventBody::*;
     match body {
         ProjectRegistered {
-            owner, name, roots, ..
-        } => RowEvent::Registered { owner, name, roots },
+            project,
+            owner,
+            name,
+            roots,
+            ..
+        } => RowEvent::Registered {
+            project,
+            owner,
+            name,
+            roots,
+        },
         ProjectUpdated { name, roots, .. } => RowEvent::Updated { name, roots },
         ProjectMoved { name, to, .. } => RowEvent::Moved { name, to },
         ProjectRemoved { .. } => RowEvent::Removed,

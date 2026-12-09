@@ -47,10 +47,12 @@ fn moved_project_keeps_owner_name_and_new_root() -> Check {
     };
     match fold(&registered()?, &moved)? {
         ProjectRow::Repository {
+            project: id,
             owner: found,
             name,
             roots,
         } => {
+            assert_eq!(id, ids()?.0);
             assert_eq!(found, owner);
             assert_eq!(name, "demo");
             assert_eq!(roots.len(), 1);

@@ -40,7 +40,7 @@ fn seed(
     secret: &[u8],
 ) -> Result<(se_types::SessionId, RecordId), Box<dyn std::error::Error>> {
     support::seed(f)?;
-    let (mut direct, lease) = f.direct()?;
+    let (mut direct, lease) = support::direct(f)?;
     let session = session_fixture::session()?;
     let credential = session_fixture::record()?;
     let now = support::now()?;
