@@ -90,7 +90,7 @@ fn render_page(
     for row in &rows {
         digest.update(serde_json::to_vec(&row_value(row)?).map_err(|_| invalid())?);
     }
-    let fingerprint = format!("{:x}", digest.finalize());
+    let fingerprint = se_types::hex_lower(&digest.finalize());
     let offset = decode(&page, &fingerprint)?;
     if offset > rows.len() {
         return Err(stale());

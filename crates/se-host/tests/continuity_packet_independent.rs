@@ -219,10 +219,7 @@ fn context_and_resume_share_real_read_state_without_writing() -> Check {
     );
     assert_eq!(
         context.packet_id,
-        format!(
-            "{:x}",
-            Sha256::digest(context.assembled_model_input.as_bytes())
-        ),
+        se_types::hex_lower(&Sha256::digest(context.assembled_model_input.as_bytes())),
         "packet digest changed"
     );
     let model = model(&context)?;
@@ -285,10 +282,7 @@ fn context_byte_boundaries_preserve_unicode_and_name_every_cut() -> Check {
         );
         assert_eq!(
             context.packet_id,
-            format!(
-                "{:x}",
-                Sha256::digest(context.assembled_model_input.as_bytes())
-            ),
+            se_types::hex_lower(&Sha256::digest(context.assembled_model_input.as_bytes())),
             "packet digest changed"
         );
         let parsed = model(&context)?;

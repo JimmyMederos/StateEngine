@@ -547,7 +547,7 @@ fn repair_marker(fixture: &Fixture) -> Check {
     let marker = serde_json::to_vec(&serde_json::json!({
         "schema": "stateengine-install/v1",
         "owner": home.metadata()?.uid().to_string(),
-        "files": [{"path": asset, "sha256": format!("{:x}", Sha256::digest(bytes))}],
+        "files": [{"path": asset, "sha256": se_types::hex_lower(&Sha256::digest(bytes))}],
         "created_directories": [],
         "path_edits": [],
     }))?;

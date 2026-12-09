@@ -90,7 +90,7 @@ impl Facts {
             assert_eq!(std::fs::read(&profile)?, AFTER);
             edits.push(UninstallPathEdit {
                 target: profile.display().to_string(),
-                before_sha256: Some(format!("{:x}", Sha256::digest(AFTER))),
+                before_sha256: Some(se_types::hex_lower(&Sha256::digest(AFTER))),
                 before_bytes: Some(AFTER.len() as u64),
                 block: "owned block\n".into(),
             });
@@ -109,11 +109,11 @@ impl Facts {
             files: vec![
                 UninstallFile {
                     path: removed.display().to_string(),
-                    sha256: format!("{:x}", Sha256::digest(b"owned asset")),
+                    sha256: se_types::hex_lower(&Sha256::digest(b"owned asset")),
                 },
                 UninstallFile {
                     path: image.display().to_string(),
-                    sha256: format!("{:x}", Sha256::digest(b"retry image")),
+                    sha256: se_types::hex_lower(&Sha256::digest(b"retry image")),
                 },
             ],
             created_directories: vec![directory.display().to_string()],

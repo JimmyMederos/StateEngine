@@ -1,14 +1,5 @@
 use super::*;
-use std::sync::Mutex;
-
-/// The pipe is process-global by design; tests that install it take turns.
-static SERIAL: Mutex<()> = Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use crate::pty_bridge::signal_test_turn;
 
 fn flags(fd: RawFd, command: libc::c_int) -> libc::c_int {
     // SAFETY: fcntl query on a descriptor the test holds open.
@@ -27,7 +18,7 @@ fn errno() -> libc::c_int {
 
 #[test]
 fn install_is_nonblocking_close_on_exec_and_exclusive() -> io::Result<()> {
-    let _turn = serial();
+    let _turn = signal_test_turn();
     let pipe = SignalPipe::install()?;
     for fd in [pipe.read_fd, pipe.write_fd] {
         assert_ne!(flags(fd, libc::F_GETFL) & libc::O_NONBLOCK, 0);
@@ -48,7 +39,7 @@ fn install_is_nonblocking_close_on_exec_and_exclusive() -> io::Result<()> {
 /// a blocking write end the handler would never return at all.
 #[test]
 fn the_handler_returns_on_a_full_pipe_and_preserves_errno() -> io::Result<()> {
-    let _turn = serial();
+    let _turn = signal_test_turn();
     let pipe = SignalPipe::install()?;
     // Far beyond any pipe capacity: every call must return promptly.
     for _ in 0..200_000 {
@@ -119,7 +110,7 @@ pub(super) mod seam {
 /// wait for in-flight handlers fails deterministically.
 #[test]
 fn teardown_waits_for_a_handler_holding_the_write_end() -> io::Result<()> {
-    let _turn = serial();
+    let _turn = signal_test_turn();
     let pipe = SignalPipe::install()?;
     seam::arm();
     let handler = std::thread::spawn(|| handle_signal(libc::SIGWINCH));

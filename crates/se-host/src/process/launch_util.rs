@@ -119,22 +119,7 @@ pub fn resolve_provider(
 pub(super) use se_grapt_service::{call_context as call, wait_wake as wait};
 pub(super) fn token(prefix: &str) -> Result<Secret> {
     let random = se_proc::random_secret().map_err(|e| error("session credential entropy", e))?;
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut value = zeroize::Zeroizing::new(prefix.as_bytes().to_vec());
-    let mut accumulator = 0u32;
-    let mut bits = 0;
-    for byte in random.expose() {
-        accumulator = (accumulator << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 6 {
-            bits -= 6;
-            value.push(ALPHABET[((accumulator >> bits) & 63) as usize]);
-        }
-    }
-    if bits > 0 {
-        value.push(ALPHABET[((accumulator << (6 - bits)) & 63) as usize]);
-    }
-    Secret::new(std::mem::take(&mut *value))
+    crate::encode_prefixed_token(prefix, random.expose())
 }
 #[cfg(unix)]
 pub(super) fn script_launcher(path: &std::path::Path) -> Result<bool> {

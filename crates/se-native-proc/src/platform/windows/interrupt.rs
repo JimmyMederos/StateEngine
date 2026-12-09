@@ -94,12 +94,17 @@ impl Scope {
                 helper, root, &child.pin, &self.job,
             )?);
         }
-        let helper = self
-            .interrupt_helper
-            .as_ref()
-            .ok_or_else(|| input("native console cancellation", "retained helper custody"))?;
         loop {
-            match exit_status(&helper.pin)? {
+            let helper = self
+                .interrupt_helper
+                .as_mut()
+                .ok_or_else(|| input("native console cancellation", "retained helper custody"))?;
+            let status = exit_status(&helper.pin)?;
+            if status.is_some() {
+                helper.pin.close()?;
+                self.interrupt_helper = None;
+            }
+            match status {
                 Some(ExitStatus::Code(0)) => return Ok(StopDispatch::Requested),
                 Some(ExitStatus::Code(2)) => return Ok(StopDispatch::NotNeeded),
                 Some(status) => {

@@ -200,7 +200,7 @@ fn failure_batch<R: Snapshot>(
         serde_json::to_vec(&intent)
             .map_err(|e| scope::unreadable("failed capture identity", &e.to_string()))?,
     );
-    let phase = format!("capture-failure-{digest:x}");
+    let phase = format!("capture-failure-{}", se_types::hex_lower(&digest));
     let mut batch = batch(
         kernel,
         "agent.launch",

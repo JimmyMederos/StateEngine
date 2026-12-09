@@ -61,7 +61,7 @@ impl MailWait {
             offer_identity.update(input.conversation.as_str());
             offer_identity.update(provider.binding());
         }
-        let name = format!("{:x}", offer_identity.finalize());
+        let name = se_types::hex_lower(&offer_identity.finalize());
         let lock_path = directory.join(format!("{name}.lock"));
         if files.readback(&lock_path).map_err(native)?.is_none() {
             let staging = files.create_staging(&directory).map_err(native)?;

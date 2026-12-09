@@ -227,3 +227,31 @@ fn read_attr(file: &File, name: &std::ffi::CStr, path: &Path) -> Result<Option<V
 pub(super) fn check_directory_acl(file: &File, path: &Path) -> Result<()> {
     super::super::acl::verify_mutation_directory(file, path)
 }
+
+/// A Linux default ACL can grant access to newly created descendants even
+/// when the directory's own access mode is private.
+#[cfg(target_os = "linux")]
+pub(in crate::state_files) fn check_directory_acl(file: &File, path: &Path) -> Result<()> {
+    // SAFETY: retained directory fd and a NUL-terminated attribute name.
+    // A null output with size zero queries presence without reading contents.
+    let size = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"system.posix_acl_default".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if size >= 0 {
+        return Err(crate::state_files::unsafe_path(
+            "remove the inherited Linux default ACL with setfacl -k <dir> before using this directory",
+            path,
+        ));
+    }
+    let error = io::Error::last_os_error();
+    if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+        Ok(())
+    } else {
+        Err(io_error("inspect pinned Linux default ACL", path, error))
+    }
+}

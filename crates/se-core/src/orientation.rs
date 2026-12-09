@@ -123,10 +123,7 @@ pub fn attach_context(
     let old_text = std::mem::replace(&mut output.assembled_model_input, text);
     let old_id = std::mem::replace(
         &mut output.packet_id,
-        format!(
-            "{:x}",
-            Sha256::digest(output.assembled_model_input.as_bytes())
-        ),
+        se_types::hex_lower(&Sha256::digest(output.assembled_model_input.as_bytes())),
     );
     let old_size = std::mem::replace(
         &mut output.byte_size,

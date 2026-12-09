@@ -40,7 +40,10 @@ impl Successful {
         );
         let raw = serde_json::to_vec(&id)
             .map_err(|e| SeError::invalid("captured tool identity", &e.to_string()))?;
-        RecordKey::new(format!("tool:{:x}", sha2::Sha256::digest(raw)))
+        RecordKey::new(format!(
+            "tool:{}",
+            se_types::hex_lower(&sha2::Sha256::digest(raw))
+        ))
     }
     pub fn actor(&self) -> AtlasActor {
         AtlasActor {

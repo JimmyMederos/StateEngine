@@ -24,30 +24,32 @@ const MAX_FRAME: usize = 512 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Payload {
+pub(super) struct Payload<E = Vec<Vec<u8>>> {
     executable: Vec<u8>,
     arguments: Vec<Vec<u8>>,
-    environment: Vec<Vec<u8>>,
+    environment: E,
     cwd: Vec<u8>,
     expires_ns: u64,
 }
 impl Payload {
     pub(super) fn encode(spec: &LaunchSpec) -> ProcResult<zeroize::Zeroizing<Vec<u8>>> {
-        let mut environment = Vec::with_capacity(spec.environment.entries.len());
+        let mut environment = zeroize::Zeroizing::new(Vec::new());
+        environment.reserve_exact(spec.environment.entries.len());
         for (key, value) in &spec.environment.entries {
-            let mut bytes = key.as_bytes().to_vec();
+            let mut bytes = Vec::with_capacity(key.len() + value.len() + 1);
+            bytes.extend_from_slice(key.as_bytes());
             bytes.push(b'=');
             bytes.extend_from_slice(value.as_bytes());
             environment.push(bytes);
         }
-        let payload = Self {
+        let payload = Payload {
             executable: spec.executable.as_os_str().as_bytes().to_vec(),
             arguments: spec
                 .arguments
                 .iter()
                 .map(|arg| arg.as_bytes().to_vec())
                 .collect(),
-            environment,
+            environment: &*environment,
             cwd: spec.cwd.as_os_str().as_bytes().to_vec(),
             expires_ns: monotonic_ns()?
                 .checked_add(
@@ -60,15 +62,18 @@ impl Payload {
                 )
                 .ok_or_else(|| input("attach deadline", "native clock overflow"))?,
         };
-        let mut bytes = zeroize::Zeroizing::new(
-            serde_json::to_vec(&payload)
-                .map_err(|error| input("attach payload", &error.to_string()))?,
-        );
-        if bytes.len() > MAX_FRAME {
-            return Err(capacity("attach frame bytes", MAX_FRAME as u64));
-        }
-        let size = (bytes.len() as u32).to_le_bytes();
-        bytes.splice(..0, size);
+        let mut bytes = zeroize::Zeroizing::new(vec![0u8; MAX_FRAME + 4]);
+        let mut output = &mut bytes[4..];
+        serde_json::to_writer(&mut output, &payload).map_err(|error| {
+            if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
+                capacity("attach frame bytes", MAX_FRAME as u64)
+            } else {
+                input("attach payload", &error.to_string())
+            }
+        })?;
+        let size = MAX_FRAME - output.len();
+        bytes[..4].copy_from_slice(&(size as u32).to_le_bytes());
+        bytes.truncate(size + 4);
         Ok(bytes)
     }
 }

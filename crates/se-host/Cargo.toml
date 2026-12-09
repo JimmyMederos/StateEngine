@@ -39,7 +39,7 @@ serde.workspace = true
 shlex = "2.0.1"
 toml_edit = { version = "0.25.13", features = ["serde"] }
 similar = "=2.7.0"
-hmac = "0.12.1"
+hmac.workspace = true
 subtle = "2.6"
 base64 = { version = "0.23.1", optional = true }
 sha2.workspace = true

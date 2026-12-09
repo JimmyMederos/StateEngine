@@ -72,7 +72,9 @@ impl UninstallPathEdit {
                 return Ok(None);
             }
             let original_matches = match &self.before_sha256 {
-                Some(expected) => format!("{:x}", Sha256::digest(&contents[..split])) == *expected,
+                Some(expected) => {
+                    se_types::hex_lower(&Sha256::digest(&contents[..split])) == *expected
+                }
                 None => split == 0,
             };
             return Ok(
@@ -91,7 +93,7 @@ impl UninstallPathEdit {
             let tail = &contents[split..];
             if block.starts_with(tail) {
                 let original_matches = match &self.before_sha256 {
-                    Some(expected) => format!("{:x}", prefix.clone().finalize()) == *expected,
+                    Some(expected) => se_types::hex_lower(&prefix.clone().finalize()) == *expected,
                     None => split == 0,
                 };
                 if original_matches {

@@ -19,10 +19,6 @@ serde_json.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 
-# The pinned digest crate gates its aarch64 hardware backend behind this feature.
-[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-sha2 = { workspace = true, features = ["asm"] }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

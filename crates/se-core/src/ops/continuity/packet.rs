@@ -605,7 +605,7 @@ fn as_context(
     Ok(SessionContextOutput {
         schema_version: 1,
         contract: "secode.session-context-v1".into(),
-        packet_id: format!("{:x}", Sha256::digest(text.as_bytes())),
+        packet_id: se_types::hex_lower(&Sha256::digest(text.as_bytes())),
         project_id: identity.principal.project.id.clone(),
         agent_id: identity.principal.agent.id.clone(),
         session_id: identity.principal.session_id.clone().ok_or_else(|| {

@@ -1,6 +1,6 @@
 //! Exercise the verified connection against an independent loopback service.
 use super::*;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{
     io::{BufRead, BufReader, Read, Write},

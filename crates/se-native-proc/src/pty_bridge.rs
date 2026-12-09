@@ -255,7 +255,7 @@ pub fn poll_two_events(
             revents: 0,
         },
     ];
-    // SAFETY: two live FDs and bounded timeout.
+    // SAFETY: fds holds two initialized pollfd entries for the call.
     let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
     if rc < 0 {
         let err = io::Error::last_os_error();
@@ -264,6 +264,9 @@ pub fn poll_two_events(
         } else {
             Err(err)
         };
+    }
+    if fds.iter().any(|fd| fd.revents & libc::POLLNVAL != 0) {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
     }
     let in_mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR;
     let out_mask = libc::POLLOUT | libc::POLLHUP | libc::POLLERR;
@@ -507,13 +510,15 @@ fn build_attach_pollfds(
         sock_ev |= libc::POLLOUT;
     }
     [
+        // Disable the descriptor entirely under backpressure: poll reports HUP
+        // even with zero interest. Resume reading once queued input drains.
         p(
-            stdin_fd,
-            if stdin_fd >= 0 && sock_out_len < HIGH_WATER {
-                libc::POLLIN
+            if sock_out_len < HIGH_WATER {
+                stdin_fd
             } else {
-                0
+                -1
             },
+            libc::POLLIN,
         ),
         p(if sock_ev != 0 { sock_fd } else { -1 }, sock_ev),
         p(stdout_fd, if tty_out_len > 0 { libc::POLLOUT } else { 0 }),
@@ -568,6 +573,7 @@ fn run_tty_attach_loop_fds(
     let mut sock_out = Vec::with_capacity(4096);
     let mut tty_out = Vec::with_capacity(4096);
     let mut remote_eof = false;
+    let mut stdin_eof = false;
     let mut sock_write_closed = false;
     // poll reports these even for unrequested events; leaving one unhandled
     // makes every later poll return at once, a 100% CPU spin.
@@ -575,7 +581,11 @@ fn run_tty_attach_loop_fds(
 
     while !(remote_eof && tty_out.is_empty()) {
         let mut fds = build_attach_pollfds(
-            if sock_write_closed { -1 } else { stdin_fd },
+            if sock_write_closed || stdin_eof {
+                -1
+            } else {
+                stdin_fd
+            },
             sock_fd,
             stdout_fd,
             signals.read_fd(),
@@ -610,6 +620,7 @@ fn run_tty_attach_loop_fds(
                 break;
             }
             if resize
+                && !stdin_eof
                 && !sock_write_closed
                 && let Ok((cols, rows)) = require_tty_winsize(stdin_fd)
             {
@@ -634,10 +645,6 @@ fn run_tty_attach_loop_fds(
             sock_out.clear();
         }
         if !sock_write_closed && fds[0].revents & (libc::POLLIN | GONE) != 0 {
-            if fds[0].events == 0 {
-                queue_and_flush_eof(stream, &mut sock_out);
-                break;
-            }
             // SAFETY: nonblocking read from stdin into initialized buffer.
             let n = unsafe { libc::read(stdin_fd, in_buf.as_mut_ptr().cast(), in_buf.len()) };
             if n > 0 {
@@ -648,8 +655,8 @@ fn run_tty_attach_loop_fds(
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 )
             {
-                queue_and_flush_eof(stream, &mut sock_out);
-                break;
+                stdin_eof = true;
+                push_frame(&mut sock_out, PTY_BRIDGE_TAG_EOF, &[]);
             }
         }
         if (fds[1].events & libc::POLLIN) != 0 && fds[1].revents & (libc::POLLIN | GONE) != 0 {
@@ -661,6 +668,14 @@ fn run_tty_attach_loop_fds(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn signal_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

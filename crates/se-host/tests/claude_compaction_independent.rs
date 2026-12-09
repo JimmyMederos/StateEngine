@@ -89,7 +89,7 @@ fn seed_compaction_session(
     let compact_offset = bytes.len() as u64;
     if !broken {
         require(
-            format!("{:x}", Hasher::digest(COMPACT))
+            se_types::hex_lower(&Hasher::digest(COMPACT))
                 == "0219f726a87e8a3783d814608f2758f69ea9aadb591e15d7321cfa7f1c0167b1",
             "retained stock compaction record changed",
         )?;

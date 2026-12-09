@@ -1,4 +1,4 @@
-use super::{id, parent};
+use super::{id, open_repair_at, parent, repair_snapshot, tighten_only_mode};
 use crate::state_files::{
     Result,
     effects::{absent, changed},
@@ -6,7 +6,6 @@ use crate::state_files::{
     permissions::{PermissionKind, PermissionProtection, PermissionSnapshot},
     unsafe_path,
 };
-use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::File,
@@ -25,55 +24,15 @@ pub(in crate::state_files) struct Pin {
     file: File,
     object: [u8; 32],
 }
-fn open_at(parent: &File, name: &CString, path: &Path) -> Result<File> {
-    // SAFETY: held parent and literal NUL-terminated leaf; O_PATH acquires
-    // metadata custody without data access, execution or following the leaf.
-    let fd = unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io_error(
-            "pin repair metadata without following links",
-            path,
-            io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: successful openat transfers unique ownership of this descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
 fn snapshot(file: &File, path: &Path) -> Result<PermissionSnapshot> {
-    let meta = file
-        .metadata()
-        .map_err(|e| io_error("read permission repair metadata", path, e))?;
-    // SAFETY: immutable native current-user query, with no pointers.
-    if meta.uid() != unsafe { libc::geteuid() }
-        || (!meta.is_file() && !meta.is_dir())
-        || (meta.is_file() && meta.nlink() != 1)
-    {
-        return Err(unsafe_path(
-            "repair requires a current-user regular file/directory without hard links",
-            path,
-        ));
-    }
-    Ok(PermissionSnapshot {
-        object: Sha256::digest([meta.dev().to_le_bytes(), meta.ino().to_le_bytes()].concat())
-            .into(),
-        owner: meta.uid().to_string(),
-        kind: if meta.is_dir() {
-            PermissionKind::Directory
-        } else {
-            PermissionKind::File
-        },
-        protection: PermissionProtection::UnixMode {
+    repair_snapshot(file, path, |meta| {
+        Ok(PermissionProtection::UnixMode {
             mode: meta.mode() & 0o7777,
             group: meta.gid(),
-        },
+        })
     })
 }
+
 impl Pin {
     pub(in crate::state_files) fn open(path: &Path) -> Result<Option<Self>> {
         let (parent, name) = match parent(path) {
@@ -81,7 +40,7 @@ impl Pin {
             Err(e) if absent(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let file = match open_at(&parent, &name, path) {
+        let file = match open_repair_at(&parent, &name, path) {
             Ok(value) => value,
             Err(e) if absent(&e) => return Ok(None),
             Err(e) => return Err(e),
@@ -105,7 +64,7 @@ impl Pin {
         if id(&current, &self.path, true, false)? != id(&self.parent, &self.path, true, false)? {
             return Err(changed("permission repair parent changed", &self.path));
         }
-        let named = open_at(&self.parent, &self.name, &self.path)?;
+        let named = open_repair_at(&self.parent, &self.name, &self.path)?;
         if snapshot(&named, &self.path)?.object != self.object
             || self.snapshot()?.object != self.object
         {
@@ -126,17 +85,7 @@ impl Pin {
                 &self.path,
             ));
         };
-        let target = if expected.kind == PermissionKind::Directory {
-            0o700
-        } else {
-            0o600 | (mode & 0o100)
-        };
-        if mode & target != target {
-            return Err(unsafe_path(
-                "documented owner-only mode would add missing owner access; tighten-only repair refused",
-                &self.path,
-            ));
-        }
+        let target = tighten_only_mode(expected.kind, mode, &self.path)?;
         if mode == target {
             return Ok(());
         }
@@ -207,7 +156,21 @@ impl Pin {
                 &self.path,
             ));
         }
-        super::super::metadata(&self.file, &self.path, directory).map(|_| ())
+        if directory {
+            // O_PATH pins cannot be queried by fgetxattr. Open "." from the
+            // retained directory for a metadata-capable descriptor.
+            // SAFETY: the retained directory fd and literal relative path are valid.
+            let raw = unsafe {
+                libc::openat(
+                    self.file.as_raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            let directory = super::super::owned(raw, "open pinned repair directory", &self.path)?;
+            return super::super::metadata(&directory, &self.path, true).map(|_| ());
+        }
+        super::super::metadata(&self.file, &self.path, false).map(|_| ())
     }
     pub(in crate::state_files) fn is_owner_only(&self) -> Result<bool> {
         let snapshot = self.snapshot()?;

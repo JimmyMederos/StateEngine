@@ -122,6 +122,31 @@ pub use session::*;
 #[cfg(feature = "grapt")]
 pub use se_harness::linked;
 
+#[cfg(feature = "listener")]
+pub(crate) fn encode_prefixed_token(
+    prefix: &str,
+    raw: &[u8],
+) -> se_types::Result<se_types::Secret> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let encoded_len = (raw.len() * 8).div_ceil(6);
+    let mut value = zeroize::Zeroizing::new(Vec::with_capacity(prefix.len() + encoded_len));
+    value.extend_from_slice(prefix.as_bytes());
+    let mut accumulator = 0u32;
+    let mut bits = 0;
+    for byte in raw {
+        accumulator = (accumulator << 8) | u32::from(*byte);
+        bits += 8;
+        while bits >= 6 {
+            bits -= 6;
+            value.push(ALPHABET[((accumulator >> bits) & 63) as usize]);
+        }
+    }
+    if bits > 0 {
+        value.push(ALPHABET[((accumulator << (6 - bits)) & 63) as usize]);
+    }
+    se_types::Secret::new(std::mem::take(&mut *value))
+}
+
 #[cfg(all(test, feature = "listener"))]
 #[path = "../tests/support/acp_correction_independent.rs"]
 mod acp_correction_independent;

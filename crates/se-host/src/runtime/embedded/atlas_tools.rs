@@ -44,20 +44,17 @@ impl EmbeddedHost {
         let scope = binding::session_scope(session)?;
         let checked = scope.clone();
         let revision = session.binding_revision;
-        let fingerprint = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&json!([
-                    "atlas-tools-v1",
-                    session.identity.project.0,
-                    session.identity.agent.0,
-                    session.identity.session.0,
-                    session.generation.0,
-                    revision.0.get()
-                ]))
-                .map_err(|_| invalid("a serializable catalogue scope"))?
-            )
-        );
+        let fingerprint = se_types::hex_lower(&Sha256::digest(
+            serde_json::to_vec(&json!([
+                "atlas-tools-v1",
+                session.identity.project.0,
+                session.identity.agent.0,
+                session.identity.session.0,
+                session.generation.0,
+                revision.0.get()
+            ]))
+            .map_err(|_| invalid("a serializable catalogue scope"))?,
+        ));
         store::read(&router, scope, &deadline, move |read| {
             binding::check(read, &checked, revision)?;
             catalogue(page, epoch, &fingerprint, available)

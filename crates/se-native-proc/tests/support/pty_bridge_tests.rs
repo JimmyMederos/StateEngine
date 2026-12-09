@@ -20,6 +20,7 @@ fn raw_terminal_and_sigterm_pipe_restore_original_termios() -> io::Result<()> {
         assert_eq!(unsafe { libc::tcgetattr(slave_fd, &mut during) }, 0);
         assert_eq!(during.c_lflag & (libc::ICANON | libc::ECHO), 0);
 
+        let _turn = signal_test_turn();
         let signals = SignalPipe::install()?;
         // SAFETY: deliver SIGTERM to our own process; handler writes 'T' to self-pipe.
         assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
@@ -73,6 +74,7 @@ fn sigterm_interrupts_attach_loop_under_stdout_backpressure() -> io::Result<()> 
     push_frame(&mut frame, PTY_BRIDGE_TAG_DATA, &[b'A'; 4096]);
     server.write_all(&frame)?;
 
+    let _turn = signal_test_turn();
     let signals = SignalPipe::install()?;
     let _raw = RawTerminal::enter(slave_fd)?;
     // SAFETY: deliver SIGTERM to our own process while stdout is completely backpressured.
@@ -117,6 +119,7 @@ fn attach_loop_drains_socket_tail_after_host_close_under_stdout_backpressure() -
         Ok(())
     });
 
+    let _turn = signal_test_turn();
     let signals = SignalPipe::install()?;
     let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
         // Delay briefly so stdout pipe fills and triggers HIGH_WATER backpressure.
@@ -179,6 +182,7 @@ fn attach_loop_drains_tail_when_outbound_write_fails_after_host_close() -> io::R
         Ok(())
     });
 
+    let _turn = signal_test_turn();
     let signals = SignalPipe::install()?;
     let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
         std::thread::sleep(std::time::Duration::from_millis(40));
@@ -225,6 +229,7 @@ fn attach_loop_ends_when_idle_viewer_output_hangs_up() -> io::Result<()> {
     // SAFETY: freshly created owned pipe ends.
     let out_write = unsafe { File::from_raw_fd(out_pipe[1]) };
     let (mut client, mut server) = UnixStream::pair()?;
+    let _turn = signal_test_turn();
     let signals = SignalPipe::install()?;
     let (done, finished) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -272,5 +277,81 @@ fn non_tty_fd_is_refused_for_raw_mode_and_winsize() -> io::Result<()> {
     let (a, _b) = UnixStream::pair()?;
     assert!(RawTerminal::enter(a.as_raw_fd()).is_err());
     assert!(require_tty_winsize(a.as_raw_fd()).is_err());
+    Ok(())
+}
+
+#[test]
+fn poll_two_events_reports_invalid_descriptor() -> io::Result<()> {
+    let (stream, _peer) = UnixStream::pair()?;
+    let result = poll_two_events(stream.as_raw_fd(), true, false, i32::MAX, true, false, 100);
+    assert_eq!(
+        result.err().and_then(|error| error.raw_os_error()),
+        Some(libc::EBADF)
+    );
+    Ok(())
+}
+
+#[test]
+fn poll_two_events_reports_output_queued_before_hangup() -> io::Result<()> {
+    let (mut stream, mut peer) = UnixStream::pair()?;
+    peer.write_all(b"tail")?;
+    drop(peer);
+    assert!(poll_two_events(stream.as_raw_fd(), true, false, -1, false, false, 100)?.0);
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"tail");
+    Ok(())
+}
+
+#[test]
+fn attach_loop_drains_output_when_stdin_reaches_eof() -> io::Result<()> {
+    let _turn = signal_test_turn();
+    let (input, mut input_peer) = UnixStream::pair()?;
+    let (output, mut output_peer) = UnixStream::pair()?;
+    let (mut client, mut server) = UnixStream::pair()?;
+    let timeout = Some(std::time::Duration::from_secs(5));
+    input_peer.set_write_timeout(timeout)?;
+    server.set_read_timeout(timeout)?;
+
+    // Fill the input queue while the server pauses its reads, then close stdin.
+    let input_len = 512 * 1024;
+    let writer = std::thread::spawn(move || input_peer.write_all(&vec![b'i'; input_len]));
+    let peer = std::thread::spawn(move || -> io::Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let mut frames = Vec::new();
+        let mut count = 0;
+        loop {
+            let mut header = [0; 5];
+            server.read_exact(&mut header)?;
+            let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+            if header[0] == PTY_BRIDGE_TAG_EOF {
+                assert_eq!(len, 0);
+                break;
+            }
+            assert_eq!(header[0], PTY_BRIDGE_TAG_DATA);
+            assert!(len <= PTY_BRIDGE_MAX_CHUNK);
+            frames.resize(len, 0);
+            server.read_exact(&mut frames)?;
+            assert!(frames.iter().all(|byte| *byte == b'i'));
+            count += len;
+        }
+        assert_eq!(count, input_len);
+        frames.clear();
+        push_frame(&mut frames, PTY_BRIDGE_TAG_DATA, b"tail");
+        push_frame(&mut frames, PTY_BRIDGE_TAG_EOF, &[]);
+        server.write_all(&frames)
+    });
+
+    let signals = SignalPipe::install()?;
+    run_tty_attach_loop_fds(input.as_raw_fd(), output.as_raw_fd(), &mut client, &signals)?;
+    writer
+        .join()
+        .map_err(|_| io::Error::other("writer panicked"))??;
+    peer.join()
+        .map_err(|_| io::Error::other("peer panicked"))??;
+    drop(output);
+    let mut bytes = Vec::new();
+    output_peer.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, b"tail");
     Ok(())
 }

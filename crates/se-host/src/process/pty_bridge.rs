@@ -512,6 +512,7 @@ fn pump_loop(
     let mut sock_in = Vec::with_capacity(4096);
     let mut sock_out = Vec::with_capacity(4096);
     let mut disconnected = false;
+    let mut pty_write_closed = false;
 
     while !cancel.load(Ordering::Acquire) {
         launcher.poll_reap();
@@ -524,7 +525,7 @@ fn pump_loop(
             se_proc::pty_bridge::poll_two_events(
                 master_fd,
                 sock_out.len() < HIGH_WATER,
-                !pty_in.is_empty(),
+                !pty_write_closed && !pty_in.is_empty(),
                 stream_fd,
                 want_sock_in,
                 !sock_out.is_empty(),
@@ -533,8 +534,14 @@ fn pump_loop(
         else {
             break;
         };
-        if pty_out_ready && !pty_in.is_empty() && !flush_nonblocking(&mut master, &mut pty_in) {
-            break;
+        if pty_out_ready
+            && !pty_write_closed
+            && !pty_in.is_empty()
+            && !flush_nonblocking(&mut master, &mut pty_in)
+        {
+            // A closed slave can still have queued output on its master.
+            pty_write_closed = true;
+            pty_in.clear();
         }
         if sock_out_ready && !sock_out.is_empty() && !flush_nonblocking(&mut stream, &mut sock_out)
         {
@@ -577,6 +584,9 @@ fn pump_loop(
         {
             disconnected = true;
             break;
+        }
+        if pty_write_closed {
+            pty_in.clear();
         }
     }
     let _ = stream.shutdown(std::net::Shutdown::Both);

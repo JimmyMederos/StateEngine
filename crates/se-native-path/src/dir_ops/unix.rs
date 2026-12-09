@@ -189,26 +189,26 @@ impl DirHandle {
     }
 
     pub(super) fn read_entries(&self) -> io::Result<Vec<OsString>> {
-        // Duplicate the fd so `closedir` does not close `self.fd`, and rewind
-        // the duplicated stream to offset 0 before iterating.
-        // SAFETY: `self.fd` is a valid open directory fd.
-        let dup_raw = unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_raw < 0 {
+        // Opening "." relative to the held directory gives each enumeration
+        // an independent open file description and cursor.
+        // SAFETY: the directory fd and literal NUL-terminated path are valid.
+        let raw = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: `dup_raw` is an owned directory fd; `fdopendir` takes ownership on success.
-        let dirp = unsafe { libc::fdopendir(dup_raw) };
+        // SAFETY: `raw` is an owned directory fd; fdopendir owns it on success.
+        let dirp = unsafe { libc::fdopendir(raw) };
         if dirp.is_null() {
             let err = io::Error::last_os_error();
-            // SAFETY: `fdopendir` failed so we still own `dup_raw`.
-            unsafe {
-                libc::close(dup_raw);
-            }
+            // SAFETY: fdopendir failed, leaving ownership of the descriptor here.
+            drop(unsafe { OwnedFd::from_raw_fd(raw) });
             return Err(err);
-        }
-        // SAFETY: `dirp` is a valid `DIR*` stream.
-        unsafe {
-            libc::rewinddir(dirp);
         }
         let mut names = Vec::new();
         let read_res = loop {
@@ -232,10 +232,11 @@ impl DirHandle {
             names.push(OsString::from_vec(bytes.to_vec()));
         };
         // SAFETY: `dirp` is owned and closed exactly once.
-        unsafe {
-            libc::closedir(dirp);
-        }
+        let close_result = unsafe { libc::closedir(dirp) };
         read_res?;
+        if close_result < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(names)
     }
 

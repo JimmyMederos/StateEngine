@@ -284,7 +284,7 @@ fn publish_install_record(
         se_proc::NativeOwner::Windows { sid } => sid.clone(),
     };
     let manifest = serde_json::to_vec(
-        &serde_json::json!({"schema":"stateengine-install/v1", "owner":owner, "files":[{"path":installed,"sha256":format!("{:x}", Sha256::digest(std::fs::read(installed)?))}], "created_directories":[], "path_edits":[]}),
+        &serde_json::json!({"schema":"stateengine-install/v1", "owner":owner, "files":[{"path":installed,"sha256":se_types::hex_lower(&Sha256::digest(std::fs::read(installed)?))}], "created_directories":[], "path_edits":[]}),
     )?;
     let files = se_proc::NativeStateFiles::open(home)?;
     let mut stage = files.create_staging(home)?;

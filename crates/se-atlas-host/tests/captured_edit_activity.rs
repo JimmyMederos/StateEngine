@@ -227,7 +227,10 @@ fn expected_tool_key(
         &position,
     );
     let digest = Sha256::digest(serde_json::to_vec(&identity)?);
-    Ok(RecordKey::new(format!("tool:{digest:x}"))?)
+    Ok(RecordKey::new(format!(
+        "tool:{}",
+        se_types::hex_lower(&digest)
+    ))?)
 }
 
 fn now_ms() -> Result<i64, Box<dyn Error>> {

@@ -726,3 +726,49 @@ mod windows_stdio_boundary {
         assert!(se_native_proc::console_interrupt_entry().is_none());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn contained_wait_and_cleanup_preserve_the_same_exit_status() -> std::io::Result<()> {
+    use se_native_proc::{ContainedChild, ContainedChildSpec};
+    use std::time::{Duration, Instant};
+
+    let (mut child, _stdout, _stderr) = ContainedChild::spawn(ContainedChildSpec {
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "exit 17".into()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+    })?;
+    let observed = child.wait()?;
+    assert_eq!(observed.exit_code, Some(17));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    child.killer().kill_tree_until(deadline)?;
+    child.killer().kill_tree_until(deadline)?;
+    assert_eq!(child.try_wait()?, Some(observed));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn contained_cleanup_wakes_a_concurrent_wait() -> std::io::Result<()> {
+    use se_native_proc::{ContainedChild, ContainedChildSpec};
+
+    let (mut child, mut stdout, _stderr) = ContainedChild::spawn(ContainedChildSpec {
+        command: "/bin/sh".into(),
+        args: vec!["-c".into(), "printf ready; exec /bin/sleep 5".into()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+    })?;
+    let mut ready = [0; 5];
+    stdout.read_exact(&mut ready)?;
+    assert_eq!(&ready, b"ready");
+
+    let killer = child.killer();
+    let waiter = std::thread::spawn(move || child.wait());
+    killer.kill_tree_until(Instant::now() + Duration::from_secs(2))?;
+    let exit = waiter
+        .join()
+        .map_err(|_| std::io::Error::other("waiter panicked"))??;
+    assert_eq!(exit.signal.as_deref(), Some("SIGKILL"));
+    Ok(())
+}

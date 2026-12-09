@@ -1,7 +1,7 @@
 //! Native restart admission and replacement of both transport credentials.
 use super::*;
 use crate::client::rebind::RebindReply;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use se_store::{Actor, Admission, Scope, mail::MailSnapshot};
 use se_types::Secret;
 use sha2::{Digest, Sha256};
@@ -45,22 +45,7 @@ fn secret(
     } else {
         "sels-".into()
     };
-    let mut bytes = Zeroizing::new(prefix.into_bytes());
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut accumulator = 0u32;
-    let mut bits = 0;
-    for byte in digest.iter() {
-        accumulator = (accumulator << 8) | u32::from(*byte);
-        bits += 8;
-        while bits >= 6 {
-            bits -= 6;
-            bytes.push(ALPHABET[((accumulator >> bits) & 63) as usize]);
-        }
-    }
-    if bits > 0 {
-        bytes.push(ALPHABET[((accumulator << (6 - bits)) & 63) as usize]);
-    }
-    Secret::new(std::mem::take(&mut *bytes))
+    crate::encode_prefixed_token(&prefix, digest.as_slice())
 }
 
 fn original_process(journal: &custody::Journal) -> Result<&se_proc::ProcessIdentity> {

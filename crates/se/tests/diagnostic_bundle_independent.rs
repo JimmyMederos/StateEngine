@@ -118,7 +118,7 @@ impl Fixture {
         );
         let bytes = fs::read(&path)?;
         assert_eq!(receipt["bytes"].as_u64(), Some(bytes.len() as u64));
-        let actual_digest = format!("{:x}", Sha256::digest(&bytes));
+        let actual_digest = se_types::hex_lower(&Sha256::digest(&bytes));
         assert_eq!(receipt["sha256"].as_str(), Some(actual_digest.as_str()));
         let document: Value = serde_json::from_slice(&bytes)?;
         assert_eq!(document["schema"], "se.diagnostic-bundle-file/v1");

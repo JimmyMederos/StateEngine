@@ -45,6 +45,18 @@ pub fn file_id(file: &File) -> io::Result<FileId> {
     })
 }
 
+/// Create an independent handle to a retained file object without pathname lookup.
+pub fn reopen(file: &File, access: u32, share: u32, flags: u32) -> io::Result<File> {
+    // SAFETY: the retained file supplies a live handle; only the successful
+    // return value transfers ownership.
+    let raw = unsafe { ReOpenFile(file.as_raw_handle(), access, share, flags) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: ReOpenFile transferred one uniquely owned handle.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(raw) }))
+}
+
 /// Raw image open only: each adapter applies its own retained-file policy.
 pub fn open_image_file(path: &[u16], delete: bool) -> io::Result<File> {
     let Some((&0, prefix)) = path.split_last() else {

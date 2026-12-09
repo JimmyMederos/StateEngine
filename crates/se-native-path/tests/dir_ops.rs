@@ -590,3 +590,45 @@ fn every_child_operation_refuses_a_symlink_without_following_it() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn concurrent_enumerations_have_independent_cursors() -> Check {
+    let scratch = Scratch::new("concurrent-entries")?;
+    let mut expected = Vec::new();
+    for index in 0..512 {
+        let name = format!("entry-{index:04}-{}", "a".repeat(48));
+        fs::write(scratch.child(&name), [])?;
+        expected.push(name);
+    }
+    let handle = DirHandle::open_root(scratch.path())?;
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Check {
+        let enumerate = || -> Check {
+            start.wait();
+            for _ in 0..8 {
+                assert_eq!(names(&handle)?, expected);
+            }
+            Ok(())
+        };
+        let other = scope.spawn(enumerate);
+        enumerate()?;
+        other
+            .join()
+            .map_err(|_| Failure("enumerator panicked".into()))??;
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn directory_open_accepts_a_long_plain_path() -> Check {
+    use std::os::windows::ffi::OsStrExt;
+
+    let scratch = Scratch::new("long-directory")?;
+    let path = scratch.child(&"a".repeat(120)).join("b".repeat(140));
+    assert!(path.as_os_str().encode_wide().count() > 260);
+    fs::create_dir_all(&path)?;
+    fs::write(path.join("entry"), [])?;
+    assert_eq!(names(&DirHandle::open_root(&path)?)?, ["entry"]);
+    Ok(())
+}

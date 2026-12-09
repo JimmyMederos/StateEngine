@@ -1,7 +1,7 @@
 //! Per-launch mail-only authentication. No bearer crosses the mod's HTTP API.
 //! A nonce binds both directions to this exact origin, path and session; a
 //! redirect cannot gain a reusable credential or forge an accepted mail page.
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use se_types::{AgentId, Result, SeError, Secret, SessionId};
 use sha2::{Digest, Sha256};
 use std::{

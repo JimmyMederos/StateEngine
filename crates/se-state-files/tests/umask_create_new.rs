@@ -245,3 +245,41 @@ fn create_new_under_umask_0777_matches_fs_support() -> Result<(), Box<dyn std::e
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_directory_rejects_inheritable_acl() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsRawFd;
+
+    let _lock = UMASK_LOCK.lock().map_err(|_| "umask lock poisoned")?;
+    let scratch = ScratchDir::new("default-acl")?;
+    let private = scratch.path().join("private");
+    std::fs::create_dir(&private)?;
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
+    let file = std::fs::File::open(&private)?;
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    // Linux xattr ACL v2: owner rwx, group r-x, and other r-x.
+    for (tag, permissions) in [(1u16, 7u16), (4, 5), (32, 5)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(permissions.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    // SAFETY: the throwaway directory is held open and the ACL bytes are initialized.
+    let result = unsafe {
+        libc::fsetxattr(
+            file.as_raw_fd(),
+            c"system.posix_acl_default".as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let error = se_state_files::state_files::pin_owned_directory(&private)
+        .err()
+        .ok_or("accepted a private directory with a default ACL")?;
+    assert_eq!(error.code, StateFileErrorCode::LocationUnsafe);
+    Ok(())
+}

@@ -3,7 +3,7 @@ use std::{
     mem::zeroed,
     os::{fd::OwnedFd, unix::process::CommandExt},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
 };
 
 fn unix_signal_name(sig: i32) -> String {
@@ -78,21 +78,21 @@ fn exit_from_wait_status(status: libc::c_int) -> ContainedExit {
     }
 }
 
-/// Non-blocking, non-reaping check whether the leader process has exited.
-/// Uses `waitid(P_PID, pgid, ..., WEXITED | WNOHANG | WNOWAIT)` so the leader's
+/// Observe a leader exit without reaping it.
+/// Uses `waitid(P_PID, pgid, ..., WEXITED | WNOWAIT)` so the leader's
 /// zombie and `pgid` remain pinned in the kernel until `kill_tree_until` reaps it.
-fn leader_is_exited_no_reap(pgid: libc::pid_t) -> io::Result<bool> {
+fn observe_exit(pgid: libc::pid_t, flags: libc::c_int) -> io::Result<Option<ContainedExit>> {
     loop {
         // SAFETY: Zero initialization is the documented `waitid` no-event state.
         let mut info: libc::siginfo_t = unsafe { zeroed() };
         // SAFETY: Exact unreaped child owned by this process; `WNOWAIT` retains
-        // the PID/PGID pin and `WNOHANG` never blocks.
+        // the PID/PGID pin; the caller controls whether to block.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
                 pgid as libc::id_t,
                 &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                libc::WEXITED | libc::WNOWAIT | flags,
             )
         };
         if rc < 0 {
@@ -102,7 +102,7 @@ fn leader_is_exited_no_reap(pgid: libc::pid_t) -> io::Result<bool> {
             }
             return Err(err);
         }
-        return Ok(siginfo_pid(&info) != 0);
+        return Ok((siginfo_pid(&info) != 0).then(|| exit_from_siginfo(&info)));
     }
 }
 
@@ -120,17 +120,17 @@ fn is_darwin_eperm(err: &io::Error) -> bool {
     }
 }
 
+enum LeaderPhase {
+    Pinned,
+    ObservingExit,
+    Reaped,
+    Drained,
+}
+
 struct UnixGroupState {
-    /// Captured leader exit status, preserved across `kill_tree_until` reap so
-    /// subsequent `wait()` / `terminal/output` / `terminal/wait_for_exit` keep
-    /// reporting the exact exit code or signal.
+    phase: LeaderPhase,
+    /// Preserve the leader's exact status for waits after group cleanup.
     observed_exit: Option<ContainedExit>,
-    /// `false` while the session leader remains unreaped (which pins `pgid` in
-    /// the kernel). Once `true`, `SIGKILL` is never sent to `-pgid` again.
-    leader_reaped: bool,
-    /// `true` ONLY once `leader_reaped == true` AND `kill(-pgid, 0) == ESRCH`
-    /// has been witnessed.
-    group_empty: bool,
 }
 
 #[derive(Clone)]
@@ -140,6 +140,12 @@ pub(super) struct KillerState {
 }
 
 impl KillerState {
+    fn lock(&self) -> io::Result<MutexGuard<'_, UnixGroupState>> {
+        self.state
+            .lock()
+            .map_err(|_| io::Error::other("contained killer state poisoned"))
+    }
+
     /// Signal `-pgid` with `SIGKILL` while the unreaped leader pins `pgid`.
     /// Containment boundary: POSIX process-group signalling reaches every
     /// descendant remaining in `-pgid`; a descendant that calls `setsid` or
@@ -147,16 +153,24 @@ impl KillerState {
     /// On Darwin, `EPERM` is accepted only when `waitid(WNOWAIT)` independently
     /// witnesses that the leader has already exited.
     fn signal_group_while_pinned(&self) -> io::Result<()> {
-        // SAFETY: Negative `pgid` targets only this child's isolated group,
-        // and the caller holds `state` with `leader_reaped == false`, proving
-        // the unreaped leader still pins `pgid` in the kernel.
+        let exit = match observe_exit(self.pgid, libc::WNOHANG) {
+            Ok(exit) => exit,
+            // A sandbox can deny waitid while still permitting kill and waitpid.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => None,
+            Err(error) => return Err(error),
+        };
+        // SAFETY: Negative pgid targets the child's isolated group. The caller
+        // holds the state lock in an unreaped phase, excluding the sole waitpid
+        // reaper. The unreaped leader pins the group even if waitid is unavailable.
         let rc = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(());
             }
-            if is_darwin_eperm(&err) && leader_is_exited_no_reap(self.pgid)? {
+            if is_darwin_eperm(&err)
+                && (exit.is_some() || observe_exit(self.pgid, libc::WNOHANG)?.is_some())
+            {
                 return Ok(());
             }
             return Err(err);
@@ -178,35 +192,38 @@ impl KillerState {
         loop {
             let mut should_sleep = false;
             {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| io::Error::other("contained killer state poisoned"))?;
-                if state.group_empty {
-                    return Ok(());
-                }
-                if state.leader_reaped {
-                    break;
-                }
+                let mut state = self.lock()?;
+                let observing = match state.phase {
+                    LeaderPhase::Drained => return Ok(()),
+                    LeaderPhase::Reaped => break,
+                    LeaderPhase::Pinned => false,
+                    LeaderPhase::ObservingExit => true,
+                };
                 self.signal_group_while_pinned()?;
-                let mut raw_status: libc::c_int = 0;
-                // SAFETY: Exact unreaped child owned by this process;
-                // `state` lock prevents double-reap.
-                let rc = unsafe { libc::waitpid(self.pgid, &mut raw_status, libc::WNOHANG) };
-                if rc == self.pgid {
-                    if state.observed_exit.is_none() {
-                        state.observed_exit = Some(exit_from_wait_status(raw_status));
-                    }
-                    state.leader_reaped = true;
-                    break;
-                }
-                if rc < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                } else {
+                if observing {
+                    // waitid may be about to enter the kernel. Keep the leader
+                    // pinned until that observation returns.
                     should_sleep = true;
+                } else {
+                    let mut raw_status: libc::c_int = 0;
+                    // SAFETY: the state lock excludes another reaper and any
+                    // concurrent waitid observation of this exact child.
+                    let rc = unsafe { libc::waitpid(self.pgid, &mut raw_status, libc::WNOHANG) };
+                    if rc == self.pgid {
+                        state
+                            .observed_exit
+                            .get_or_insert_with(|| exit_from_wait_status(raw_status));
+                        state.phase = LeaderPhase::Reaped;
+                        break;
+                    }
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() != io::ErrorKind::Interrupted {
+                            return Err(err);
+                        }
+                    } else {
+                        should_sleep = true;
+                    }
                 }
             }
             let now = Instant::now();
@@ -223,18 +240,22 @@ impl KillerState {
         // Phase 2: leader is now reaped; probe `kill(-pgid, 0)` only until
         // `ESRCH` witnesses that all non-leader descendants in `-pgid` exited.
         loop {
-            // SAFETY: Signal 0 only probes whether any member remains in `-pgid`.
-            let probe = unsafe { libc::kill(-self.pgid, 0) };
-            if probe < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ESRCH) {
-                    if let Ok(mut state) = self.state.lock() {
-                        state.group_empty = true;
-                    }
+            {
+                let mut state = self.lock()?;
+                if matches!(state.phase, LeaderPhase::Drained) {
                     return Ok(());
                 }
-                if !is_darwin_eperm(&err) {
-                    return Err(err);
+                // SAFETY: signal 0 queries existence without delivering a signal.
+                let probe = unsafe { libc::kill(-self.pgid, 0) };
+                if probe < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ESRCH) {
+                        state.phase = LeaderPhase::Drained;
+                        return Ok(());
+                    }
+                    if !is_darwin_eperm(&err) {
+                        return Err(err);
+                    }
                 }
             }
             let now = Instant::now();
@@ -290,8 +311,7 @@ impl Inner {
             pgid,
             state: Arc::new(Mutex::new(UnixGroupState {
                 observed_exit: None,
-                leader_reaped: false,
-                group_empty: false,
+                phase: LeaderPhase::Pinned,
             })),
         };
         Ok((
@@ -310,56 +330,28 @@ impl Inner {
     }
 
     fn wait_no_reap(&mut self, flags: libc::c_int) -> io::Result<Option<ContainedExit>> {
-        if let Ok(state) = self.killer.state.lock()
-            && let Some(exit) = &state.observed_exit
         {
-            return Ok(Some(exit.clone()));
+            let mut state = self.killer.lock()?;
+            if let Some(exit) = &state.observed_exit {
+                return Ok(Some(exit.clone()));
+            }
+            state.phase = LeaderPhase::ObservingExit;
         }
-        loop {
-            // SAFETY: Zero initialization is the documented `waitid` no-event state.
-            let mut info: libc::siginfo_t = unsafe { zeroed() };
-            // SAFETY: Exact unreaped child owned by `self`; `WNOWAIT` retains
-            // the leader's PID/PGID in the kernel until `kill_tree_until`.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.killer.pgid as libc::id_t,
-                    &mut info,
-                    flags,
-                )
-            };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.raw_os_error() == Some(libc::ECHILD)
-                    && let Ok(state) = self.killer.state.lock()
-                    && let Some(exit) = &state.observed_exit
-                {
-                    return Ok(Some(exit.clone()));
-                }
-                return Err(err);
-            }
-            if siginfo_pid(&info) == 0 {
-                return Ok(None);
-            }
-            let exit = exit_from_siginfo(&info);
-            if let Ok(mut state) = self.killer.state.lock()
-                && state.observed_exit.is_none()
-            {
-                state.observed_exit = Some(exit.clone());
-            }
-            return Ok(Some(exit));
-        }
+        // Group cleanup can signal while waitid blocks, but it cannot reap
+        // until waitid has returned and this observation releases the pin.
+        let observed = observe_exit(self.killer.pgid, flags);
+        let mut state = self.killer.lock()?;
+        state.phase = LeaderPhase::Pinned;
+        state.observed_exit = observed?;
+        Ok(state.observed_exit.clone())
     }
 
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ContainedExit>> {
-        self.wait_no_reap(libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+        self.wait_no_reap(libc::WNOHANG)
     }
 
     pub(super) fn wait(&mut self) -> io::Result<ContainedExit> {
-        self.wait_no_reap(libc::WEXITED | libc::WNOWAIT)?
+        self.wait_no_reap(0)?
             .ok_or_else(|| io::Error::other("waitid returned without child exit record"))
     }
 

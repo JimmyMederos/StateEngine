@@ -25,8 +25,8 @@ fn path(home: &Path, project: &ProjectId, action: Action, kind: Kind) -> std::pa
         "codex-adoption-status"
     })
     .join(format!(
-        "{:x}-{}.json",
-        Sha256::digest(project.as_str()),
+        "{}-{}.json",
+        se_types::hex_lower(&Sha256::digest(project.as_str())),
         action.name()
     ))
 }

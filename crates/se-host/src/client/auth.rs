@@ -4,7 +4,7 @@ use super::endpoint::VersionWire;
 use super::wire::{MAX_ENDPOINT_BYTES, MAX_FRAME_BYTES, decode_json, encode_frame, encode_json};
 pub use crate::connection_hello::{decode_server_hello, encode_server_hello};
 use crate::{EndpointRecord, ServerChallenge};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use se_types::{Result, SeError, Secret};
 use serde::de;
 use serde::{Deserialize, Serialize};

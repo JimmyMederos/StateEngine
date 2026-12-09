@@ -559,7 +559,7 @@ fn publish_manifest(
     };
     let manifest = serde_json::to_vec(&serde_json::json!({
         "schema":"stateengine-install/v1", "owner":owner,
-        "files":[{"path":image,"sha256":format!("{:x}", Sha256::digest(std::fs::read(image)?))}],
+        "files":[{"path":image,"sha256":se_types::hex_lower(&Sha256::digest(std::fs::read(image)?))}],
         "created_directories":[], "path_edits":[],
     }))?;
     let files = se_proc::NativeStateFiles::open(&f.options.state_directory)?;

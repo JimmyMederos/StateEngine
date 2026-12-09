@@ -70,6 +70,10 @@ fn metadata(file: &File, path: &Path, directory: bool) -> Result<std::fs::Metada
     }
     #[cfg(target_os = "macos")]
     acl::verify(file, meta.uid(), path)?;
+    #[cfg(target_os = "linux")]
+    if directory {
+        effects::metadata::check_directory_acl(file, path)?;
+    }
     Ok(meta)
 }
 fn components(path: &Path) -> Result<Vec<&OsStr>> {

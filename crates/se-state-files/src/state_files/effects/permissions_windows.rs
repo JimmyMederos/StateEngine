@@ -11,14 +11,11 @@ use crate::state_files::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
-    io,
-    os::windows::io::{AsRawHandle, FromRawHandle},
+    fs::{File, OpenOptions},
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
-    ptr,
 };
 use windows_sys::Win32::{
-    Foundation::*,
     Security::{Authorization::SE_FILE_OBJECT, *},
     Storage::FileSystem::*,
 };
@@ -29,35 +26,16 @@ pub(in crate::state_files) struct Pin {
     file: File,
     object: [u8; 32],
 }
-fn open_metadata(path: &Path, repair: bool) -> Result<File> {
+fn open_metadata(path: &Path) -> Result<File> {
     let name = wide(path)?;
-    // SAFETY: retained terminated path, metadata/security rights plus the one
-    // share-enforcing right, no handle inheritance, no leaf reparse traversal
-    // and no delete sharing for this pin.
-    let raw = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            SHARE_ENFORCING_ACCESS
-                | FILE_READ_ATTRIBUTES
-                | READ_CONTROL
-                | if repair { WRITE_DAC } else { 0 },
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-        return Err(io_error(
-            "pin permission repair metadata",
-            path,
-            io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: successful CreateFileW transfers unique ownership of this handle.
-    Ok(unsafe { File::from_raw_handle(raw) })
+    OpenOptions::new()
+        .access_mode(SHARE_ENFORCING_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(std::ffi::OsString::from_wide(&name[..name.len() - 1]))
+        .map_err(|error| io_error("pin permission repair metadata", path, error))
 }
+
 fn snapshot(file: &File, path: &Path) -> Result<PermissionSnapshot> {
     let info = se_native_path::windows::file::file_information(file)
         .map_err(|e| io_error("read repair object kind", path, e))?;
@@ -115,7 +93,7 @@ impl Pin {
             Err(e) if absent(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let file = match open_metadata(&parent.path.join(name), false) {
+        let file = match open_metadata(&parent.path.join(name)) {
             Ok(value) => value,
             Err(e) if absent(&e) => return Ok(None),
             Err(e) => return Err(e),
@@ -146,7 +124,7 @@ impl Pin {
             .path
             .file_name()
             .ok_or_else(|| unsafe_path("repair leaf missing", &self.path))?;
-        let named = open_metadata(&current.path.join(name), false)?;
+        let named = open_metadata(&current.path.join(name))?;
         if snapshot(&named, &self.path)?.object != self.object
             || self.snapshot()?.object != self.object
         {
@@ -168,10 +146,16 @@ impl Pin {
         // Diagnosis keeps read-only metadata handles. Request WRITE_DAC only
         // at the admitted effect, and compare that held object's full snapshot
         // before changing it; a newly named object never inherits the plan.
-        let writable = open_metadata(&self.path, true)?;
+        let writable = se_native_path::windows::file::reopen(
+            &self.file,
+            SHARE_ENFORCING_ACCESS | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        )
+        .map_err(|error| io_error("reopen pinned repair object", &self.path, error))?;
         if snapshot(&writable, &self.path)? != *expected {
             return Err(changed(
-                "named repair object changed before tightening",
+                "pinned repair object changed before tightening",
                 &self.path,
             ));
         }

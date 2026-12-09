@@ -274,7 +274,7 @@ fn read_bundle(fixture: &Fixture, receipt: &Value) -> Check<Value> {
     assert!(fs::symlink_metadata(&path)?.is_file());
     let bytes = fs::read(&path)?;
     assert_eq!(receipt["bytes"].as_u64(), Some(bytes.len() as u64));
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = se_types::hex_lower(&Sha256::digest(&bytes));
     assert_eq!(receipt["sha256"].as_str(), Some(digest.as_str()));
     Ok(serde_json::from_slice(&bytes)?)
 }

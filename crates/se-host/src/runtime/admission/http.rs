@@ -263,7 +263,7 @@ impl AdmissionContext {
         origin: String,
         image: se_types::Sha256,
     ) -> Result<serde_json::Value> {
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
         let result = (|| {
             self.check_generation(&phase)?;

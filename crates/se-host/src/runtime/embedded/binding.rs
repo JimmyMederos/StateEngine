@@ -4,7 +4,7 @@ use crate::{
     HostedRouter,
     linked::{FromLinked, ToLinked},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use se_core::{scope, store_error::store_error};
 use se_store::{Actor, Admission, EventBody, Expected, ReadScope, Snapshot, Visibility};
 use se_types::{Read, Result, SeError};

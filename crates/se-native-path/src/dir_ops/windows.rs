@@ -4,11 +4,12 @@ use super::{ChildInfo, ChildKind, DeleteChildError, DirOpError, NodeId};
 use crate::windows::file::{file_id, file_information};
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, Read, Write},
     mem::{size_of, zeroed},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
@@ -28,13 +29,13 @@ use windows_sys::{
             UNICODE_STRING,
         },
         Storage::FileSystem::{
-            CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-            FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-            FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo,
-            FileDispositionInfo, FileFullDirectoryInfo, FileFullDirectoryRestartInfo,
-            GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO,
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileBasicInfo, FileDispositionInfo,
+            FileFullDirectoryInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -60,33 +61,25 @@ fn wide_literal_name(name: &OsStr) -> io::Result<Vec<u16>> {
     Ok(units)
 }
 
-fn wide_path_nul(path: &Path) -> io::Result<Vec<u16>> {
-    let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if units.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path contains NUL",
-        ));
-    }
-    units.push(0);
-    Ok(units)
-}
-
 fn nt_open_relative(
     parent: &File,
-    name: &OsStr,
+    name: Option<&OsStr>,
     access: u32,
     share: u32,
     disposition: u32,
     options: u32,
 ) -> io::Result<File> {
-    let mut units = wide_literal_name(name)?;
+    let mut units = name.map(wide_literal_name).transpose()?.unwrap_or_default();
     let byte_len = u16::try_from(units.len().saturating_mul(2))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name too long"))?;
     let mut ustr = UNICODE_STRING {
         Length: byte_len,
         MaximumLength: byte_len,
-        Buffer: units.as_mut_ptr(),
+        Buffer: if name.is_some() {
+            units.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        },
     };
     let attrs = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -99,7 +92,8 @@ fn nt_open_relative(
     let mut raw = ptr::null_mut();
     // SAFETY: zeroed `IO_STATUS_BLOCK` is valid POD for `NtCreateFile`.
     let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
-    // SAFETY: `attrs` references live `parent` handle and `ustr` buffer for this call.
+    // SAFETY: `attrs` references a live parent handle and valid name descriptor.
+    // A zero-length name with a null buffer opens the directory itself.
     let status = unsafe {
         NtCreateFile(
             &mut raw,
@@ -196,7 +190,7 @@ fn delete_on_verified_handle(
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
     let handle = nt_open_relative(
         parent,
-        name,
+        Some(name),
         DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         share,
         FILE_OPEN,
@@ -219,7 +213,7 @@ fn delete_on_verified_handle(
         drop(handle);
         let rw = nt_open_relative(
             parent,
-            name,
+            Some(name),
             DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
             share,
             FILE_OPEN,
@@ -303,29 +297,17 @@ fn parse_full_dir_records(raw: &[u8], names: &mut Vec<OsString>) -> io::Result<(
 
 impl DirHandle {
     pub(super) fn open_root(path: &Path) -> Result<Self, DirOpError> {
-        let wide = wide_path_nul(path).map_err(DirOpError::Io)?;
-        // SAFETY: `wide` is NUL-terminated; opens existing directory without following reparse points.
-        // Omit `FILE_SHARE_DELETE` so the OS prevents displacing a held directory during traversal/deletion.
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                ptr::null_mut(),
-            )
-        };
-        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-            let err = io::Error::last_os_error();
-            return Err(match err.kind() {
+        // std's native open handles long paths and keeps Win32 normalization.
+        // Withhold delete sharing so a held directory cannot be displaced.
+        let file = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|err| match err.kind() {
                 io::ErrorKind::NotFound => DirOpError::NotFound,
                 _ => DirOpError::Io(err),
-            });
-        }
-        // SAFETY: `CreateFileW` succeeded and transferred one unique handle.
-        let file = File::from(unsafe { OwnedHandle::from_raw_handle(raw) });
+            })?;
         let info = classify_handle(&file).map_err(DirOpError::Io)?;
         match info.kind {
             ChildKind::Dir => Ok(Self { file }),
@@ -337,7 +319,7 @@ impl DirHandle {
     pub(super) fn open_child_dir(&self, name: &OsStr) -> Result<Self, DirOpError> {
         let file = nt_open_relative(
             &self.file,
-            name,
+            Some(name),
             FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
@@ -361,23 +343,25 @@ impl DirHandle {
     }
 
     pub(super) fn read_entries(&self) -> io::Result<Vec<OsString>> {
+        // An independently reopened file object has its own directory cursor.
+        let directory = nt_open_relative(
+            &self.file,
+            None,
+            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
         let mut names = Vec::new();
         // 8-byte aligned buffer for `FILE_FULL_DIR_INFO` records.
         let mut buf = vec![0u64; 4096];
-        let mut first = true;
         loop {
-            let class = if first {
-                first = false;
-                FileFullDirectoryRestartInfo
-            } else {
-                FileFullDirectoryInfo
-            };
             let byte_len = (buf.len() * size_of::<u64>()) as u32;
-            // SAFETY: `self.file` is a valid directory handle and `buf` is 8-byte aligned.
+            // SAFETY: `directory` is a valid directory handle and `buf` is 8-byte aligned.
             let ok = unsafe {
                 GetFileInformationByHandleEx(
-                    self.file.as_raw_handle(),
-                    class,
+                    directory.as_raw_handle(),
+                    FileFullDirectoryInfo,
                     buf.as_mut_ptr().cast(),
                     byte_len,
                 )
@@ -400,7 +384,7 @@ impl DirHandle {
     pub(super) fn inspect_child(&self, name: &OsStr) -> Result<ChildInfo, DirOpError> {
         let file = nt_open_relative(
             &self.file,
-            name,
+            Some(name),
             FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
@@ -420,7 +404,7 @@ impl DirHandle {
     ) -> Result<Vec<u8>, DirOpError> {
         let mut file = nt_open_relative(
             &self.file,
-            name,
+            Some(name),
             GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN,
@@ -451,7 +435,7 @@ impl DirHandle {
     pub(super) fn create_child_file_exclusive(&self, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
         let mut file = nt_open_relative(
             &self.file,
-            name,
+            Some(name),
             FILE_WRITE_DATA | SYNCHRONIZE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_CREATE,

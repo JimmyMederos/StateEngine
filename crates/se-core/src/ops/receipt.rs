@@ -378,7 +378,7 @@ pub fn message<R: Snapshot>(
         idempotency_key: key(&output.commit)?,
         body: BodyDigest {
             bytes: body.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(body.as_bytes())),
+            sha256: se_types::hex_lower(&Sha256::digest(body.as_bytes())),
         },
         delivery: Delivery {
             state: recipient

@@ -20,8 +20,8 @@ fn provider_name(provider: &Path) -> IpcNativeResult<String> {
         )
     })?;
     Ok(format!(
-        "ipc-adoption-provider-{:x}.json",
-        Hasher::digest(bytes)
+        "ipc-adoption-provider-{}.json",
+        se_types::hex_lower(&Hasher::digest(bytes))
     ))
 }
 const LOCK: &str = "ipc-adoption-image.lock";

@@ -185,10 +185,7 @@ fn typed_code_context_uses_only_available_space_on_both_consumers() -> Check {
     assert_eq!(linked.byte_size, linked.assembled_model_input.len() as u64);
     assert_eq!(
         linked.packet_id,
-        format!(
-            "{:x}",
-            Sha256::digest(linked.assembled_model_input.as_bytes())
-        )
+        se_types::hex_lower(&Sha256::digest(linked.assembled_model_input.as_bytes()))
     );
     assert!(encoded("secode.session-context-v1", &linked)? <= 32768);
     drop(read);

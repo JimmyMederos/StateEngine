@@ -4,11 +4,18 @@ use crate::{windows_native::attributes::Attributes, *};
 use std::{
     ffi::OsStr,
     mem::{size_of, zeroed},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
+    path::{Component, Path, PathBuf, Prefix},
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::*, Security::SECURITY_ATTRIBUTES, Storage::FileSystem::*, System::Threading::*,
+    Foundation::*,
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::*,
+    System::{SystemServices::JOB_OBJECT_QUERY, Threading::*},
 };
 
 fn quoted(arg: &OsStr) -> Vec<u16> {
@@ -100,21 +107,16 @@ pub(super) fn interrupt_helper(
     root_pin: &Handle,
     job: &Handle,
 ) -> ProcResult<Child> {
+    let helper = launch_path(helper)?;
     let cwd = helper
         .parent()
         .ok_or_else(|| input("console helper", "an absolute installed image"))?;
-    let root_pin = capability(
-        root_pin,
-        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-        ProcErrorCode::StopDispatchFailed,
-        "duplicate console capability",
-    )?;
-    let job_pin = capability(
-        job,
-        windows_sys::Win32::System::SystemServices::JOB_OBJECT_QUERY | READ_CONTROL,
-        ProcErrorCode::StopDispatchFailed,
-        "duplicate console capability",
-    )?;
+    let code = ProcErrorCode::StopDispatchFailed;
+    let operation = "duplicate console capability";
+    let inherit = |pin, access| capability(pin, access, code, operation);
+    let root_access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let root_pin = inherit(root_pin, root_access)?;
+    let job_pin = inherit(job, JOB_OBJECT_QUERY | READ_CONTROL)?;
     let request = serde_json::to_string(&super::interrupt::Request {
         root: root.clone(),
         root_handle: root_pin.0 as usize as u64,
@@ -126,7 +128,7 @@ pub(super) fn interrupt_helper(
     }
     create_command(
         Command {
-            executable: helper.to_owned(),
+            executable: helper.clone(),
             arguments: vec![super::CONSOLE_INTERRUPT_ENTRY.into(), request.into()],
             environment: Environment {
                 entries: Vec::new(),
@@ -254,6 +256,32 @@ fn set_attr<'a>(attrs: &mut Attributes<'a>, key: u32, value: &'a [HANDLE]) -> Pr
         .set(key as usize, value, "UpdateProcThreadAttribute")
         .map_err(|e| native(ProcErrorCode::LaunchFailed, e.operation, e.source))
 }
+fn launch_path(path: &Path) -> ProcResult<PathBuf> {
+    let absolute = std::path::absolute(path)
+        .map_err(|error| input("native launch path", &error.to_string()))?;
+    let units: Vec<_> = absolute.as_os_str().encode_wide().collect();
+    if units.len() < 248 {
+        return Ok(absolute);
+    }
+    // Only prefix paths that Windows has normalized from plain syntax.
+    let invalid = || input("native launch path", "a bounded drive or UNC path");
+    let Some(Component::Prefix(prefix)) = absolute.components().next() else {
+        return Err(invalid());
+    };
+    let (prefix, skip) = match prefix.kind() {
+        Prefix::Disk(_) => (r"\\?\", 0),
+        Prefix::UNC(..) => (r"\\?\UNC\", 2),
+        Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..) => ("", 0),
+        Prefix::DeviceNS(_) | Prefix::Verbatim(_) => return Err(invalid()),
+    };
+    if prefix.len() + units.len() - skip >= 32767 {
+        return Err(invalid());
+    }
+    let mut extended: Vec<_> = prefix.encode_utf16().collect();
+    extended.extend(&units[skip..]);
+    Ok(std::ffi::OsString::from_wide(&extended).into())
+}
+
 fn create_command(spec: Command, job: &Handle) -> ProcResult<Child> {
     let line = command_line(spec.executable.as_os_str(), &spec.arguments)?;
     let env = environment_block(spec.environment);
@@ -283,14 +311,15 @@ fn create_command(spec: Command, job: &Handle) -> ProcResult<Child> {
     startup.lpAttributeList = attributes.pointer();
     // SAFETY: native process output is POD; ownership is taken only on success.
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
-    let mode_flag = if spec.mode.is_headless() {
-        CREATE_NO_WINDOW
-    } else {
-        CREATE_NEW_CONSOLE
-    };
-    let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | mode_flag;
-    let application = wide(spec.executable.as_os_str());
-    let cwd = wide(spec.cwd.as_os_str());
+    let flags = CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT
+        | if spec.mode.is_headless() {
+            CREATE_NO_WINDOW
+        } else {
+            CREATE_NEW_CONSOLE
+        };
+    let application = wide(launch_path(&spec.executable)?.as_os_str());
+    let cwd = wide(launch_path(&spec.cwd)?.as_os_str());
     let create = |flags, info: &mut PROCESS_INFORMATION| {
         // CreateProcessW may modify its command line, including on failure.
         let mut command_line = line.clone();

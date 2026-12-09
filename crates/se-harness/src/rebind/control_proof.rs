@@ -1,6 +1,6 @@
 //! Possession proof for a restarted service's control connection.
 use super::unreadable;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use se_types::{Result, Secret};
 use sha2::Sha256;
 

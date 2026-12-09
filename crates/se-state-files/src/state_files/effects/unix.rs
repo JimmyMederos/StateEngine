@@ -1,6 +1,6 @@
 use super::{components, name, owned};
 #[path = "unix_metadata.rs"]
-mod metadata;
+pub(super) mod metadata;
 #[cfg(target_os = "linux")]
 #[path = "permissions_linux.rs"]
 pub(in crate::state_files) mod permissions;
@@ -9,7 +9,12 @@ pub(in crate::state_files) mod permissions;
 pub(in crate::state_files) mod permissions;
 use crate::advisory_lock::AdvisoryLock;
 use crate::state_files::effects::{DirectoryRemoval, absent, changed, digest, verify};
-use crate::state_files::{Result, io_error, unsafe_path};
+use crate::state_files::{
+    Result, io_error,
+    permissions::{PermissionKind, PermissionProtection, PermissionSnapshot},
+    unsafe_path,
+};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::File,
@@ -42,6 +47,69 @@ fn id(file: &File, path: &Path, directory: bool, owner: bool) -> Result<(u64, u6
     Ok((meta.dev(), meta.ino()))
 }
 
+fn open_repair_at(parent: &File, name: &std::ffi::CStr, path: &Path) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    let access = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    let access = libc::O_EVTONLY | libc::O_NONBLOCK;
+    // SAFETY: held parent and literal NUL-terminated leaf; neither metadata
+    // access mode reads file contents nor follows a symlink at the leaf.
+    let raw = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            access | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    owned(raw, "pin repair metadata without following links", path)
+}
+
+fn repair_snapshot(
+    file: &File,
+    path: &Path,
+    protection: impl FnOnce(&std::fs::Metadata) -> Result<PermissionProtection>,
+) -> Result<PermissionSnapshot> {
+    let meta = file
+        .metadata()
+        .map_err(|e| io_error("read permission repair metadata", path, e))?;
+    // SAFETY: immutable native current-user query, with no pointers.
+    if meta.uid() != unsafe { libc::geteuid() }
+        || (!meta.is_file() && !meta.is_dir())
+        || (meta.is_file() && meta.nlink() != 1)
+    {
+        return Err(unsafe_path(
+            "repair requires a current-user regular file/directory without hard links",
+            path,
+        ));
+    }
+    Ok(PermissionSnapshot {
+        object: Sha256::digest([meta.dev().to_le_bytes(), meta.ino().to_le_bytes()].concat())
+            .into(),
+        owner: meta.uid().to_string(),
+        kind: if meta.is_dir() {
+            PermissionKind::Directory
+        } else {
+            PermissionKind::File
+        },
+        protection: protection(&meta)?,
+    })
+}
+
+fn tighten_only_mode(kind: PermissionKind, mode: u32, path: &Path) -> Result<u32> {
+    let target = if kind == PermissionKind::Directory {
+        0o700
+    } else {
+        0o600 | (mode & 0o100)
+    };
+    if mode & target != target {
+        return Err(unsafe_path(
+            "documented owner-only mode would add missing owner access; tighten-only repair refused",
+            path,
+        ));
+    }
+    Ok(target)
+}
+
 /// Share the native private-primary-group ancestor policy. Sticky shared
 /// ancestors protect child names, but the final mutation parent is never shared
 /// with arbitrary users. POSIX ACL write masks remain reflected in mode bits.
@@ -58,6 +126,10 @@ pub(super) fn trusted_directory(file: &File, path: &Path, final_parent: bool) ->
     }
     #[cfg(target_os = "macos")]
     metadata::check_directory_acl(file, path)?;
+    #[cfg(target_os = "linux")]
+    if final_parent {
+        metadata::check_directory_acl(file, path)?;
+    }
     Ok(())
 }
 

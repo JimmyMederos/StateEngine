@@ -296,3 +296,49 @@ fn pty_bridge_verifies_token_pumps_io_resizes_and_tears_down()
     );
     Ok(())
 }
+
+#[test]
+fn pump_drains_output_after_terminal_input_write_fails()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    // A read-only pipe makes the terminal input write fail deterministically.
+    // Its buffered output remains readable when poll reports the hangup.
+    let (reader, mut writer) = std::io::pipe()?;
+    let master = File::from(std::os::fd::OwnedFd::from(reader));
+    se_proc::pty_bridge::set_nonblocking(master.as_raw_fd())?;
+    let (host, mut viewer) = UnixStream::pair()?;
+    host.set_nonblocking(true)?;
+    viewer.set_read_timeout(Some(Duration::from_secs(2)))?;
+    write_test_frame(&mut viewer, PTY_BRIDGE_TAG_DATA, b"queued input")?;
+    writer.write_all(b"ready")?;
+
+    let pump = std::thread::spawn(move || {
+        pump_loop(
+            master,
+            host,
+            LauncherGuard(None),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            None,
+        );
+    });
+    let mut bytes = Vec::new();
+    assert_eq!(
+        read_test_frame(&mut viewer, &mut bytes)?,
+        Some(PTY_BRIDGE_TAG_DATA)
+    );
+    assert_eq!(bytes, b"ready");
+
+    writer.write_all(b"tail")?;
+    drop(writer);
+    assert_eq!(
+        read_test_frame(&mut viewer, &mut bytes)?,
+        Some(PTY_BRIDGE_TAG_DATA)
+    );
+    assert_eq!(bytes, b"tail");
+    assert_eq!(
+        read_test_frame(&mut viewer, &mut bytes)?,
+        Some(PTY_BRIDGE_TAG_EOF)
+    );
+    pump.join().map_err(|_| "pump thread panicked")?;
+    Ok(())
+}
