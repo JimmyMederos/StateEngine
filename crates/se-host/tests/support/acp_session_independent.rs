@@ -495,7 +495,9 @@ async fn session_foreign_or_invalid_updates_keep_the_original_input_uncertain() 
             "partial-echo" => f.update(chunk("user_message_chunk", "original"))?,
             "unfinished-tool" => f.update(json!({"sessionUpdate":"tool_call","toolCallId":"tool","status":"in_progress"}))?,
             "mode-change" => f.update(json!({"sessionUpdate":"current_mode_update","currentModeId":"unsafe"}))?,
-            _ => f.update(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"image","data":"synthetic"}}))?,
+            // Non-text typed blocks (e.g. image) are skipped gracefully; a
+            // malformed non-object content payload still fails the session.
+            _ => f.update(json!({"sessionUpdate":"agent_message_chunk","content":"not-an-object"}))?,
         }
         f.complete(id, "end_turn").await?;
         assert!(f.session.observe()?.failure.is_some(), "{variant}");

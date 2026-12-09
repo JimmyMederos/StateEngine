@@ -489,7 +489,9 @@ async fn a_complete_reply_in_an_earlier_read_survives_bad_stdout() -> Check {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_or_invalid_envelopes_keep_the_preceding_complete_reply() -> Check {
     for suffix in [
-        b"\n".as_slice(),
+        // Blank lines are tolerated as framing no-ops; malformed JSON still
+        // fails the transport while keeping the preceding complete reply.
+        b"not-json\n".as_slice(),
         b"{\"jsonrpc\":\"1.0\",\"id\":1,\"result\":{}}\n",
         b"{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{}}\n",
     ] {
