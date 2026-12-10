@@ -428,6 +428,10 @@ pub(super) fn host_peers(
     }
 }
 pub(super) fn merge_resources(runtime: &mut RuntimeView, observed: &Result<AnyOutput>) {
+    if !se_core::ops::HOST_SELF_ACCOUNTING {
+        // This platform's host omits the measurement, so there is none to merge.
+        return;
+    }
     let hosted = match observed {
         Ok(AnyOutput::ProjectStatus(status)) => Ok(&status.value.runtime),
         Ok(_) => {

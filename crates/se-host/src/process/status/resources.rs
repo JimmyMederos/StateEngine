@@ -1,17 +1,19 @@
 //! Counter failures affect the optional measurement, never the host's status.
+//! Platforms without self-accounting omit the measurement instead of failing it.
 use se_core::ops::RuntimeView;
 
+const _: () = assert!(se_core::ops::HOST_SELF_ACCOUNTING == cfg!(target_os = "linux"));
+
 pub(super) fn observe(runtime: &mut RuntimeView) {
-    match sample() {
-        Ok(sample) => {
-            runtime.resources = Some(sample);
-            runtime.resources_unavailable = None;
-        }
-        Err(error) => {
-            runtime.resources = None;
-            runtime.resources_unavailable = Some(error.to_string());
-        }
-    }
+    #[cfg(target_os = "linux")]
+    let measured = Some(sample());
+    #[cfg(not(target_os = "linux"))]
+    let measured: Option<se_types::Result<_>> = None;
+    (runtime.resources, runtime.resources_unavailable) = match measured {
+        Some(Ok(sample)) => (Some(sample), None),
+        Some(Err(error)) => (None, Some(error.to_string())),
+        None => (None, None),
+    };
 }
 
 #[cfg(target_os = "linux")]
@@ -28,12 +30,4 @@ fn sample() -> se_types::Result<se_core::ops::ResourceSample> {
         sampled_at: se_core::ops::receipt::timestamp(crate::runtime::start::now_unix_micros()?)?,
         method: "linux:getrusage(RUSAGE_SELF)+/proc/self/statm".into(),
     })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn sample() -> se_types::Result<se_core::ops::ResourceSample> {
-    Err(se_core::scope::unreadable(
-        "host self resources",
-        "native self-accounting is unavailable on this platform",
-    ))
 }
