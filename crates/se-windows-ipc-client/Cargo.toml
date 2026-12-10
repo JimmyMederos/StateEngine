@@ -3,7 +3,7 @@ name = "se-windows-ipc-client"
 description = "Safe Windows local IPC client verification and private state-file reader for embedders"
 # Explicit values rather than workspace inheritance, so the crate directory can
 # be vendored as it is.
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT OR Apache-2.0"

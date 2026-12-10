@@ -106,7 +106,7 @@ jobs:
           builds = root / 'builds'
           for directory in builds.glob('native-*'):
               directory.rename(builds / directory.name.removeprefix('native-'))
-          subprocess.run(['python', '-B', 'scripts/release/release_assets.py', '--builds', str(builds), '--out', str(root / 'release'), '--tag', os.environ['RELEASE_TAG']], check=True)
+          subprocess.run(['python', '-B', 'scripts/release/release_assets.py', '--builds', str(builds), '--out', str(root / 'release'), '--tag', os.environ['RELEASE_TAG'], '--repository-url', 'https://github.com/' + os.environ['GITHUB_REPOSITORY']], check=True)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-assets
@@ -163,7 +163,7 @@ jobs:
           export HOME="$RUNNER_TEMP/install-home"
           export SE_HOME="$RUNNER_TEMP/install-state"
           mkdir -p "$HOME"
-          curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/StateEngine/StateEngine/releases/download/$RELEASE_TAG/install.sh" -o "$RUNNER_TEMP/install.sh"
+          curl --proto '=https' --proto-redir '=https' -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/$RELEASE_TAG/install.sh" -o "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh"
           "$HOME/.local/bin/se" --version
       - name: Install the public Windows release in isolated user directories
@@ -173,7 +173,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'install-home'
           $env:SE_HOME = Join-Path $env:RUNNER_TEMP 'install-state'
-          $installerScript = Invoke-RestMethod "https://github.com/StateEngine/StateEngine/releases/download/$env:RELEASE_TAG/install.ps1"
+          $installerScript = Invoke-RestMethod "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:RELEASE_TAG/install.ps1"
           Invoke-Expression $installerScript
           & (Join-Path $env:LOCALAPPDATA 'StateEngine/bin/se.exe') --version
           if ($LASTEXITCODE -ne 0) { throw 'installed version readback failed' }
@@ -218,7 +218,8 @@ jobs:
           set -euo pipefail
           python3 -B scripts/release/npm_release.py \
             --release-dir "$RUNNER_TEMP/release" \
-            --out "$RUNNER_TEMP/npm-packages"
+            --out "$RUNNER_TEMP/npm-packages" \
+            --repository-url "https://github.com/${GITHUB_REPOSITORY}"
       - name: Publish npm packages in dependency order
         shell: bash
         env:
@@ -230,6 +231,10 @@ jobs:
             if [ -n "$NPMRC" ]; then rm -f "$NPMRC"; fi
           }
           trap cleanup EXIT
+          if [ -z "${NODE_AUTH_TOKEN:-}" ] && [ "${GITHUB_REPOSITORY:-}" != "StateEngine/StateEngine" ]; then
+            echo "npm publish skipped on ${GITHUB_REPOSITORY}: NPM_TOKEN is not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
             NPMRC="$RUNNER_TEMP/.npmrc"
             umask 077
@@ -355,7 +360,8 @@ jobs:
           python3 -B scripts/release/brew_release.py \
             --release-dir "$RUNNER_TEMP/release" \
             --out "$RUNNER_TEMP/stateengine.rb" \
-            --repository "$GITHUB_WORKSPACE"
+            --repository "$GITHUB_WORKSPACE" \
+            --repository-url "https://github.com/${GITHUB_REPOSITORY}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: homebrew-formula

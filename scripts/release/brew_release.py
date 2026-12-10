@@ -38,7 +38,11 @@ def license_expression(repository, source):
     raise ValueError("source license requires an explicit Homebrew expression; no license is inferred")
 
 
-def prepare(release_directory, output, repository):
+DEFAULT_REPOSITORY_URL = "https://github.com/StateEngine/StateEngine"
+REPOSITORY_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def prepare(release_directory, output, repository, repository_url=DEFAULT_REPOSITORY_URL):
     release = json.loads((release_directory / "release.json").read_bytes())
     if (release["schema"] != "stateengine.release-assets/v1" or release["trust"] != "unsigned"
             or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", release["version"])
@@ -46,7 +50,10 @@ def prepare(release_directory, output, repository):
             or not re.fullmatch(r"[0-9a-f]{40}", release["source_commit"])
             or set(release["packages"]) != set(TARGETS.values()) | {"x86_64-pc-windows-msvc"}):
         raise ValueError("release metadata is incomplete or unsupported")
-    base = "https://github.com/StateEngine/StateEngine/releases/download/" + release["tag"]
+    repo_url = repository_url.rstrip("/")
+    if not REPOSITORY_URL_RE.fullmatch(repo_url):
+        raise ValueError("release repository URL must name a GitHub repository")
+    base = repo_url + "/releases/download/" + release["tag"]
     if release["base_url"] != base:
         raise ValueError("release URL differs from the version tag")
     if output.exists() or output.is_symlink():
@@ -112,8 +119,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True, help="new Formula/stateengine.rb path")
     parser.add_argument("--repository", type=Path, default=HERE.parents[1],
                         help="Git checkout containing the release source's configured license metadata")
+    parser.add_argument("--repository-url", default=DEFAULT_REPOSITORY_URL,
+                        help="GitHub repository URL hosting the tagged release assets")
     args = parser.parse_args()
-    print(json.dumps(prepare(args.release_dir.resolve(), args.out.absolute(), args.repository.resolve())))
+    print(json.dumps(prepare(args.release_dir.resolve(), args.out.absolute(), args.repository.resolve(), args.repository_url)))
 
 
 if __name__ == "__main__":

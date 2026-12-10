@@ -14,6 +14,14 @@ import tomllib
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parents[1]
 REPOSITORY = "https://github.com/StateEngine/StateEngine"
+REPOSITORY_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def validated_repository_url(url):
+    url = url.rstrip("/")
+    if not REPOSITORY_URL_RE.fullmatch(url):
+        raise ValueError("release repository URL must name a GitHub repository")
+    return url
 
 
 def digest(path):
@@ -69,7 +77,7 @@ def release_identity(tag):
     return version, source
 
 
-def prepare(builds, output, tag):
+def prepare(builds, output, tag, repository_url=REPOSITORY):
     version, source = release_identity(tag)
     if output.exists() or output.is_symlink() or output.resolve().is_relative_to(ROOT):
         raise ValueError("release output must be a new directory outside the source tree")
@@ -84,7 +92,7 @@ def prepare(builds, output, tag):
         stage = Path(temporary) / "release"
         stage.mkdir()
         packages = {}
-        base = f"{REPOSITORY}/releases/download/{tag}"
+        base = f"{validated_repository_url(repository_url)}/releases/download/{tag}"
         for target in targets:
             arguments = [sys.executable, "-B", str(SCRIPTS / "assemble.py"),
                          "--build", str(builds / target), "--out", str(stage)]
@@ -117,6 +125,8 @@ def main():
                         help="directory containing one build.py output per target triple")
     parser.add_argument("--out", type=Path, help="new release-asset directory")
     parser.add_argument("--tag", required=True)
+    parser.add_argument("--repository-url", default=REPOSITORY,
+                        help="GitHub repository URL hosting the tagged release assets")
     parser.add_argument("--check-tag", action="store_true", help="check source identity before native builds")
     args = parser.parse_args()
     if args.check_tag:
@@ -125,7 +135,7 @@ def main():
         return
     if args.builds is None or args.out is None:
         parser.error("--builds and --out are required for assembly")
-    print(json.dumps(prepare(args.builds.resolve(), args.out.absolute(), args.tag)))
+    print(json.dumps(prepare(args.builds.resolve(), args.out.absolute(), args.tag, args.repository_url)))
 
 
 if __name__ == "__main__":

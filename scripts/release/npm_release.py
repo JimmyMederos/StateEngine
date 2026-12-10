@@ -41,7 +41,11 @@ def license_identifier(notice_path):
     raise ValueError("release notice is missing its license identifier")
 
 
-def prepare(release_directory, output):
+DEFAULT_REPOSITORY_URL = "https://github.com/StateEngine/StateEngine"
+REPOSITORY_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def prepare(release_directory, output, repository_url=DEFAULT_REPOSITORY_URL):
     release = json.loads((release_directory / "release.json").read_bytes())
     if (release["schema"] != "stateengine.release-assets/v1" or release["trust"] != "unsigned"
             or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", release["version"])
@@ -49,7 +53,10 @@ def prepare(release_directory, output):
             or not re.fullmatch(r"[0-9a-f]{40}", release["source_commit"])
             or set(release["packages"]) != set(PLATFORMS.values())):
         raise ValueError("release metadata is incomplete or unsupported")
-    base = "https://github.com/StateEngine/StateEngine/releases/download/" + release["tag"]
+    repo_url = repository_url.rstrip("/")
+    if not REPOSITORY_URL_RE.fullmatch(repo_url):
+        raise ValueError("release repository URL must name a GitHub repository")
+    base = repo_url + "/releases/download/" + release["tag"]
     if release["base_url"] != base:
         raise ValueError("release URL differs from the version tag")
     if output.exists() or output.is_symlink() or output.resolve().is_relative_to(HERE.parents[1]):
@@ -124,8 +131,10 @@ def main():
     parser.add_argument("--release-dir", type=Path, required=True,
                         help="downloaded release.json and its four exact release archives")
     parser.add_argument("--out", type=Path, required=True, help="new directory for npm package sources")
+    parser.add_argument("--repository-url", default=DEFAULT_REPOSITORY_URL,
+                        help="GitHub repository URL hosting the tagged release assets")
     args = parser.parse_args()
-    print(json.dumps(prepare(args.release_dir.resolve(), args.out.absolute())))
+    print(json.dumps(prepare(args.release_dir.resolve(), args.out.absolute(), args.repository_url)))
 
 
 if __name__ == "__main__":
