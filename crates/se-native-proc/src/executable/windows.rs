@@ -21,29 +21,32 @@ pub(super) fn lock(path: &Path) -> Result<Vec<File>> {
 
 fn open(path: &Path, directory: bool) -> Result<File> {
     let name = wide(path)?;
-    // SAFETY: terminated native path and no inherited handles. Directory handles
-    // deny writes and deletion, including directory reparse-point changes. All
-    // handles remain owned by the invocation through native process creation.
-    // NT enforces that sharing only for a handle with a data, execute or delete
-    // right (`IoCheckShareAccess`), so directories also request
-    // `FILE_LIST_DIRECTORY`; attributes alone would deny nothing.
+    let (access, share, flags) = if directory {
+        (
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    } else {
+        (GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, 0)
+    };
+    // SAFETY: terminated native path, no inherited handles. No handle shares
+    // delete, so no rename or delete of a held component can open it; NT
+    // enforces sharing only with a data, execute or delete right
+    // (`IoCheckShareAccess`), hence `FILE_LIST_DIRECTORY` on directories.
+    // Directories share writes: a rename into a directory opens it with
+    // `FILE_WRITE_DATA`, so read-only sharing on ancestors like the temp folder
+    // collided with unrelated renames. Each held directory contains the next
+    // held component, and NTFS refuses link reparse points on non-empty
+    // directories; the image shares reads only. Handles live through creation.
     let raw = unsafe {
         CreateFileW(
             name.as_ptr(),
-            if directory {
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES
-            } else {
-                GENERIC_READ | READ_CONTROL
-            },
-            FILE_SHARE_READ,
+            access,
+            share,
             ptr::null(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT
-                | if directory {
-                    FILE_FLAG_BACKUP_SEMANTICS
-                } else {
-                    0
-                },
+            FILE_FLAG_OPEN_REPARSE_POINT | flags,
             ptr::null_mut(),
         )
     };
