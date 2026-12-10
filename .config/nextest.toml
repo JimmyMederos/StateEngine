@@ -11,7 +11,9 @@ max-threads = 1
 
 # Every suite that drives the account-wide installation claim, not only the
 # two that first exposed the contention. The adoption suite takes the claim in
-# `init --adopt` and `uninstall` while its fixture home stays private.
+# `init --adopt` and `uninstall` while its fixture home stays private; the
+# installer, lock-release, and Windows policy suites also acquire the same
+# per-account lock.
 [[profile.default.overrides]]
-filter = 'package(=se) & ((binary(=runtime_refusals) & test(=uninstall_verifies_live_host_shutdown_before_removing_files)) | binary(=wave2_custody_cli_independent) | binary(=adoption_settings_review))'
+filter = '(package(=se) & ((binary(=runtime_refusals) & test(=uninstall_verifies_live_host_shutdown_before_removing_files)) | binary(=wave2_custody_cli_independent) | binary(=adoption_settings_review) | binary(=standalone_install_sh) | binary(=installation_contention))) | (package(=se-proc) & binary(=lock_release_across_spawn)) | (package(=se-native-proc) & binary(=windows_native_helpers_review))'
 test-group = 'installation-custody'
