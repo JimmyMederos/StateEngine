@@ -1,5 +1,5 @@
 use se_store::*;
-use se_types::Read;
+use se_types::{Read, SessionId};
 #[path = "support/store_fixture.rs"]
 mod fixture;
 use fixture::*;
@@ -156,6 +156,101 @@ fn corrupted_immutable_turn_refuses_without_absence_substitution() -> Check {
         error.code,
         StoreErrorCode::ProjectionInconsistent | StoreErrorCode::Unreadable
     ));
+    read.close()?;
+    Ok(())
+}
+
+/// Commits each provider notice as one system turn of `session`, in order.
+fn notices(
+    f: &Fixture,
+    d: &mut SqliteDirect,
+    lease: &Lease,
+    session: &SessionId,
+    vendors: &[&str],
+) -> Check {
+    let source = record()?;
+    active(f, d, lease, session, source)?;
+    for (n, vendor) in vendors.iter().enumerate() {
+        let mut batch = capture(
+            f,
+            session,
+            source,
+            b"first",
+            10 * n as u64,
+            n as u64 + 1,
+            vendor,
+        )?;
+        if let EventBody::SessionTurn { role, .. } = &mut batch.events[0].body {
+            *role = Role::System;
+        }
+        d.append(batch, lease)?;
+    }
+    Ok(())
+}
+
+/// Protects: session transcript metadata — a session's newest notices, omitted count and
+/// last compaction never include another session of the same agent, before or after it.
+#[test]
+fn session_transcript_metadata_counts_only_that_session() -> Check {
+    let f = Fixture::new()?;
+    let (mut d, lease) = f.direct()?;
+    let (first, second, third) = (session()?, session()?, session()?);
+    let end = |id: &SessionId| -> Result<AtomicBatch, Box<dyn std::error::Error>> {
+        let ended = EventBody::SessionEnded {
+            session: id.clone(),
+            expected: revision(2)?,
+            reason: InputText::Inline("finished".into()),
+            final_turn: None,
+            final_cursor: None,
+        };
+        f.batch(
+            f.owner_project(),
+            Some(request(&format!("end-{id}"))?),
+            vec![ended],
+        )
+    };
+    let compact = "se.notice.v1/compact/0/summary:0/aa";
+    notices(
+        &f,
+        &mut d,
+        &lease,
+        &first,
+        &["se.notice.v1/a/0/x:0/aa", compact],
+    )?;
+    d.append(end(&first)?, &*lease)?;
+    let later = [
+        "se.notice.v1/b/0/x:0/aa",
+        "se.notice.v1/b/1/x:0/aa",
+        "plain",
+    ];
+    notices(&f, &mut d, &lease, &second, &later)?;
+    d.append(end(&second)?, &*lease)?;
+    notices(
+        &f,
+        &mut d,
+        &lease,
+        &third,
+        &[compact, "se.notice.v1/c/0/x:0/aa"],
+    )?;
+    let mut read = d.snapshot(f.scoped(Visibility::Owner))?;
+    let mut metadata = |session: Option<SessionId>| {
+        read.transcript_events(f.a.clone(), session, budget(1, 64 * 1024, None)?)
+            .map_err(Box::<dyn std::error::Error>::from)
+    };
+    let one = metadata(Some(first.clone()))?;
+    assert_eq!((one.events.len(), one.omitted), (1, 1));
+    assert!(matches!(one.last_compaction, Read::Present { .. }));
+    let two = metadata(Some(second.clone()))?;
+    assert_eq!((two.events.len(), two.omitted), (1, 1));
+    assert!(matches!(two.last_compaction, Read::Absent { .. }));
+    let three = metadata(Some(third.clone()))?;
+    assert_eq!((three.events.len(), three.omitted), (1, 1));
+    let Read::Present { value } = three.last_compaction else {
+        return Err("the newest session lost its own compaction".into());
+    };
+    assert_eq!(value.header.session, Some(third));
+    let all = metadata(None)?;
+    assert_eq!((all.events.len(), all.omitted), (1, 5));
     read.close()?;
     Ok(())
 }

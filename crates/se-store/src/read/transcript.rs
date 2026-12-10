@@ -37,7 +37,19 @@ impl SqliteSnapshot {
             let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
             let id = key(&self.db, "session", session.as_str(), &scope, false)?;
             filter.push_str(" AND t.session_id=?");
-            params.push(rusqlite::types::Value::Blob(id));
+            params.push(rusqlite::types::Value::Blob(id.clone()));
+            // A turn commits only into an existing session of the same agent,
+            // so its sequence is after the session's first one. Bounding the
+            // agent index there scans one session, not every session's notices.
+            let first = self.query_seqs_before(
+                "SELECT 1,first_seq,1 FROM sessions WHERE project_id=? AND session_id=?",
+                vec![params[0].clone(), rusqlite::types::Value::Blob(id)],
+                until,
+            )?;
+            if let Some((_, first, _)) = first.first() {
+                filter.push_str(" AND t.event_seq>=?");
+                params.push(rusqlite::types::Value::Integer(*first));
+            }
         }
         let mut limited = params.clone();
         limited.push(rusqlite::types::Value::Integer(i64::from(
