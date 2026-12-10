@@ -393,10 +393,12 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
         status.set(Maint::Pending);
         return;
     }
-    if !status.idle() {
+    if copy || !status.idle() {
         // Traffic: copy frames only. PASSIVE takes no WAL write lock, so
         // commits keep appending while it runs. A reset needs the writer
-        // quiet and stays with the idle path or the writer's own cutoff.
+        // quiet and stays with the idle path or the writer's own cutoff. A
+        // copy request skipped the quiet interval, so the writer finishing
+        // its commit is no evidence that the traffic ended.
         if wal.log > wal.done {
             status.set(match checkpoint(db, "PASSIVE") {
                 Ok(_) => Maint::Pending,
@@ -443,18 +445,7 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
     // New frames to copy: PASSIVE is the mode that never waits on a reader in
     // the WAL, reporting busy instead.
     match checkpoint(db, "PASSIVE") {
-        Ok((busy, log, done)) if busy == 0 && done == log => {
-            // The copy completed fully, so reset the file to zero now instead
-            // of leaving it at its high-water size until an idle gap.
-            match checkpoint(db, "TRUNCATE") {
-                Ok((_, log, _)) => status.set(if log > 0 {
-                    Maint::Pending
-                } else {
-                    Maint::Clear
-                }),
-                Err(error) => status.set(Maint::Failed(error)),
-            }
-        }
+        Ok((busy, log, done)) if busy == 0 && done == log => reset_after_copy(db, status),
         Ok((busy, log, done)) => status.set(if busy != 0 || log > done {
             Maint::Pending
         } else {
@@ -463,10 +454,82 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
         Err(error) => status.set(Maint::Failed(error)),
     }
 }
+/// The copy completed, so reset the file to zero now instead of leaving it at
+/// its high-water size until an idle gap. PASSIVE reports the log it started
+/// from, and commits kept appending while it ran: a TRUNCATE holds the WAL
+/// write lock while it copies those frames and syncs, and on a slow disk that
+/// hold outlasts the writer's busy timeout into a spurious Busy refusal. Reset
+/// only a writer still idle and a WAL with nothing left to copy, so the
+/// TRUNCATE owes no copy; anything newer is debt for the next quiet interval.
+fn reset_after_copy(db: &Connection, status: &Status) {
+    match probe(db) {
+        Ok(wal) if wal.log > wal.done || !status.idle() => status.set(Maint::Pending),
+        Ok(_) => match checkpoint(db, "TRUNCATE") {
+            Ok((_, log, _)) => status.set(if log > 0 {
+                Maint::Pending
+            } else {
+                Maint::Clear
+            }),
+            Err(error) => status.set(Maint::Failed(error)),
+        },
+        Err(error) => status.set(Maint::Failed(error)),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Protects: a completed copy never escalates to a TRUNCATE that owes a
+    /// copy of frames appended meanwhile (held under the WAL write lock, which
+    /// starved a slow-disk writer into Busy), nor to any reset under traffic.
+    #[test]
+    fn reset_after_copy_owes_no_copy_and_no_traffic() -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let dir = std::env::temp_dir().join(format!(
+            "se-store-reset-{}-{}",
+            std::process::id(),
+            nanos.as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let result = reset_cases(&dir.join("state.db"));
+        let removed = std::fs::remove_dir_all(&dir);
+        result?;
+        Ok(removed?)
+    }
+    fn reset_cases(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let writer = Connection::open(path)?;
+        writer.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE t(x BLOB); INSERT INTO t VALUES (zeroblob(65536));",
+        )?;
+        let task = Connection::open(path)?;
+        let status = Status::default();
+        status.set_idle(true);
+        checkpoint(&task, "PASSIVE")?;
+        writer.execute_batch("INSERT INTO t VALUES (zeroblob(65536))")?;
+        reset_after_copy(&task, &status);
+        let wal = probe(&task)?;
+        assert!(
+            status.pending() && wal.log > wal.done,
+            "a reset copied frames appended after the copy: {wal:?}"
+        );
+        checkpoint(&task, "PASSIVE")?;
+        status.set_idle(false);
+        reset_after_copy(&task, &status);
+        let wal = probe(&task)?;
+        assert!(
+            status.pending() && wal.log > 0,
+            "a reset ran under traffic: {wal:?}"
+        );
+        status.set_idle(true);
+        reset_after_copy(&task, &status);
+        let wal = probe(&task)?;
+        assert!(
+            !status.pending() && wal.log == 0,
+            "an idle, fully copied WAL was not reset: {wal:?}"
+        );
+        Ok(())
+    }
     #[test]
     fn join_records_a_panicked_task_as_failed() -> StoreResult<()> {
         let status = Status::default();

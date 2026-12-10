@@ -19,21 +19,22 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{
-        CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        CreateFileW, DELETE, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     },
 };
 
 type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Open `path` with `DELETE`, sharing everything, as a rename would.
-fn delete_open(path: &Path) -> std::io::Result<()> {
+/// Open `path` with `access`, sharing everything, and hold it.
+fn open_shared(path: &Path, access: u32) -> std::io::Result<fs::File> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: terminated path, null security attributes and template.
     let raw = unsafe {
         CreateFileW(
             name.as_ptr(),
-            DELETE | FILE_READ_ATTRIBUTES,
+            access | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             ptr::null(),
             OPEN_EXISTING,
@@ -45,8 +46,12 @@ fn delete_open(path: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: the successful open transferred one owned handle; dropping closes it.
-    drop(unsafe { fs::File::from_raw_handle(raw) });
-    Ok(())
+    Ok(unsafe { fs::File::from_raw_handle(raw) })
+}
+
+/// Open `path` with `DELETE`, sharing everything, as a rename would.
+fn delete_open(path: &Path) -> std::io::Result<()> {
+    open_shared(path, DELETE).map(drop)
 }
 
 fn assert_denied(path: &Path, pin: &str) {
@@ -73,6 +78,39 @@ fn executable_creation_pin_denies_deleting_its_directories() -> Check {
         .prepare()?;
     let (_command, creation) = invocation.command()?;
     assert_denied(&directory, "the executable creation pin");
+    drop(creation);
+    delete_open(&directory)?;
+    Ok(())
+}
+
+/// Fails on ancestor pins that withhold write sharing. Renaming an entry into
+/// a directory opens that directory with `FILE_ADD_FILE` (`FILE_WRITE_DATA`),
+/// so such pins could not be taken while another process renamed into a
+/// shared ancestor like the temp folder, and refused its renames while held.
+/// Deleting a held directory must still be denied.
+#[test]
+fn executable_creation_pin_admits_renames_into_its_directories() -> Check {
+    let root = cleanup_directory::private_case_directory()?.cleanup_on_drop();
+    let directory = root.join("tools");
+    fs::create_dir(&directory)?;
+    let image = directory.join("pinned-image.bin");
+    fs::write(&image, b"pinned image bytes")?;
+    let staged = root.join("staged.bin");
+    fs::write(&staged, b"unrelated rename")?;
+    // An in-flight rename target open on every pinned directory.
+    let targets = [
+        open_shared(&root, FILE_ADD_FILE)?,
+        open_shared(&directory, FILE_ADD_FILE)?,
+    ];
+    let invocation = se_native_proc::NativeExecutablePin::open(&image)?
+        .ok_or("pinned image missing")?
+        .prepare()?;
+    let (_command, creation) = invocation.command()?;
+    drop(targets);
+    fs::rename(&staged, directory.join("renamed.bin"))?;
+    fs::rename(directory.join("renamed.bin"), &staged)?;
+    assert_denied(&directory, "the executable creation pin");
+    assert_denied(&image, "the executable creation pin");
     drop(creation);
     delete_open(&directory)?;
     Ok(())
