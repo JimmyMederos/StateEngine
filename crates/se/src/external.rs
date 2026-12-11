@@ -136,6 +136,54 @@ fn transport_command() -> Command {
         )
 }
 
+fn finish(
+    result: Result<()>,
+    json: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> io::Result<u8> {
+    match result {
+        Ok(()) => Ok(0),
+        Err(err) => crate::render::error::write(&err, &RenderCx::default(), json, stdout, stderr),
+    }
+}
+
+/// A seat command's caller and project: the Owner's for the seat `--as` names,
+/// otherwise the caller's own.
+fn seat_scope(
+    home: Option<PathBuf>,
+    project: Option<String>,
+    agent: Option<&str>,
+    json: bool,
+    op: &str,
+) -> Result<(crate::bootstrap::Bootstrap, Option<ProjectId>)> {
+    use crate::bootstrap::Bootstrap;
+    Ok(if let Some(seat) = agent {
+        let cx = Bootstrap::resolve_owner(home, false, json, op)?;
+        let project = seat_project(&cx, project.as_deref(), seat)?;
+        (cx, Some(project))
+    } else {
+        let cx = Bootstrap::resolve_either(home, project.clone(), false, json)?;
+        let project = resolve_optional_project(&cx, project.as_deref())?;
+        (cx, project)
+    })
+}
+
+/// The caller's identity in this data home, observed on one closed pin.
+fn observe(
+    cx: &crate::bootstrap::Bootstrap,
+) -> Result<(crate::route::files::Files, crate::route::admit::Caller)> {
+    let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
+        crate::route::setup::inspect_phase(&cx.home, None)?
+    else {
+        return Err(crate::route::setup::required(cx));
+    };
+    let caller = crate::route::admit::observe(cx, &mut phase, &files)?;
+    phase.close().map_err(|e| store_error(&e))?;
+    drop(reader);
+    Ok((files, caller))
+}
+
 fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -149,16 +197,13 @@ fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
     let json = sub.get_flag("json");
     let quiet = sub.get_flag("quiet");
     let result = (|| -> Result<()> {
-        let cx = if agent.is_some() {
-            crate::bootstrap::Bootstrap::resolve_owner(home, false, json, "session.activity")?
-        } else {
-            crate::bootstrap::Bootstrap::resolve_either(home, project_arg.clone(), false, json)?
-        };
-        let project = if let Some(seat) = &agent {
-            Some(seat_project(&cx, project_arg.as_deref(), seat)?)
-        } else {
-            resolve_optional_project(&cx, project_arg.as_deref())?
-        };
+        let (cx, project) = seat_scope(
+            home,
+            project_arg,
+            agent.as_deref(),
+            json,
+            "session.activity",
+        )?;
         let request = ExternalRequest::SessionActivity {
             project,
             agent,
@@ -183,12 +228,7 @@ fn run_msg_activity(sub: &clap::ArgMatches) -> io::Result<u8> {
         }
         .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))
     })();
-    match result {
-        Ok(()) => Ok(0),
-        Err(err) => {
-            crate::render::error::write(&err, &RenderCx::default(), json, &mut stdout, &mut stderr)
-        }
-    }
+    finish(result, json, &mut stdout, &mut stderr)
 }
 
 fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
@@ -254,12 +294,7 @@ fn run_external(ext: &clap::ArgMatches) -> io::Result<u8> {
         render_external_output(&out, json, quiet, &mut stdout)
             .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))
     })();
-    match result {
-        Ok(()) => Ok(0),
-        Err(err) => {
-            crate::render::error::write(&err, &RenderCx::default(), json, &mut stdout, &mut stderr)
-        }
-    }
+    finish(result, json, &mut stdout, &mut stderr)
 }
 
 fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
@@ -274,16 +309,7 @@ fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
     let json = wait.get_flag("json");
     let quiet = wait.get_flag("quiet");
     let result = (|| -> Result<()> {
-        let cx = if agent.is_some() {
-            crate::bootstrap::Bootstrap::resolve_owner(home, false, json, "msg.wait")?
-        } else {
-            crate::bootstrap::Bootstrap::resolve_either(home, project_arg.clone(), false, json)?
-        };
-        let project = if let Some(seat) = &agent {
-            Some(seat_project(&cx, project_arg.as_deref(), seat)?)
-        } else {
-            resolve_optional_project(&cx, project_arg.as_deref())?
-        };
+        let (cx, project) = seat_scope(home, project_arg, agent.as_deref(), json, "msg.wait")?;
         let request = ExternalRequest::MailWait {
             project,
             agent,
@@ -306,12 +332,7 @@ fn run_msg_wait(wait: &clap::ArgMatches) -> io::Result<u8> {
         }
         Ok(())
     })();
-    match result {
-        Ok(()) => Ok(0),
-        Err(err) => {
-            crate::render::error::write(&err, &RenderCx::default(), json, &mut stdout, &mut stderr)
-        }
-    }
+    finish(result, json, &mut stdout, &mut stderr)
 }
 
 /// A bridge approves its own pending claim with the same Owner proof and host
@@ -334,14 +355,7 @@ fn send_owner_external(
     request: ExternalRequest,
     timeout: Duration,
 ) -> Result<OperationOutput> {
-    let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(&cx.home, None)?
-    else {
-        return Err(crate::route::setup::required(cx));
-    };
-    let caller = crate::route::admit::observe(cx, &mut phase, &files)?;
-    phase.close().map_err(|e| store_error(&e))?;
-    drop(reader);
+    let (files, caller) = observe(cx)?;
     if !matches!(caller.admission.actor, se_store::Actor::Human(_))
         || caller.admission.session.is_some()
     {
@@ -387,14 +401,7 @@ fn send_seat_request(
     request: ExternalRequest,
     timeout: Duration,
 ) -> Result<OperationOutput> {
-    let crate::route::setup::Setup::Present((files, (reader, mut phase))) =
-        crate::route::setup::inspect_phase(&cx.home, None)?
-    else {
-        return Err(crate::route::setup::required(cx));
-    };
-    let caller = crate::route::admit::observe(cx, &mut phase, &files)?;
-    phase.close().map_err(|e| store_error(&e))?;
-    drop(reader);
+    let (files, caller) = observe(cx)?;
     let endpoint = se_core::scope::require_present(
         crate::route::execute::endpoint(&files)?,
         "mail wait host",

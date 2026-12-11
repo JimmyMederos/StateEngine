@@ -211,9 +211,7 @@ impl LaunchCoordinator {
         if !work.custody.released {
             work.admission = work.cleanup_admission.clone();
             self.finish(&mut work, witness, deadline).await?;
-            if !job.settled.swap(true, Ordering::AcqRel) {
-                self.dec_activity();
-            }
+            self.settle(&job);
         }
         Ok(true)
     }
@@ -269,9 +267,7 @@ impl LaunchCoordinator {
         self.finish(work, witness, ctx.deadline)
             .await
             .map_err(|failure| successor_failure(report, failure))?;
-        if !ctx.job.settled.swap(true, Ordering::AcqRel) {
-            self.dec_activity();
-        }
+        self.settle(ctx.job);
         if let Some(failure) = &work.capture.failure
             && !ctx.plan.input.override_live
         {

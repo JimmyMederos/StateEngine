@@ -83,15 +83,7 @@ pub(crate) fn inspect_live_seat(
     generation: u64,
     agent_id: &AgentId,
 ) -> Result<LiveSeatCheck> {
-    let admission = Admission {
-        scope: Scope::Project(project.clone()),
-        actor: Actor::Human(owner.clone()),
-        session: None,
-        generation,
-    };
-    let mut snap = phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))?;
+    let mut snap = owner_snapshot(phase, project, owner, generation)?;
     let res = (|| {
         let target = se_core::scope::require_present(
             snap.control_target(agent_id.clone())
@@ -118,27 +110,11 @@ pub(crate) fn inspect_live_seat(
             } = &orig.body
             {
                 if *sess_gen != generation {
-                    let (session_id, lease_generation) = match &session_rec.current.body {
-                        EventBody::SessionActivated {
-                            session,
-                            containment:
-                                ContainmentFact::ExternalSeat {
-                                    lease_generation, ..
-                                },
-                            ..
-                        } => (session.clone(), Some(*lease_generation)),
-                        EventBody::SessionActivated { session, .. }
-                        | EventBody::SessionPrepared { session, .. } => (session.clone(), None),
-                        _ => continue,
+                    let Some(stale) = live_external_session(session_rec)? else {
+                        continue;
                     };
-                    let cred_id = external_credential_id(&session_id)?;
                     return Ok(LiveSeatCheck::StaleExternal(
-                        ActiveExternalSession {
-                            session_id,
-                            session_rev: session_rec.revision,
-                            lease_generation,
-                            cred: Some((cred_id, rev(2))),
-                        },
+                        stale,
                         super::HOST_GENERATION_EXITED_REASON,
                     ));
                 }
@@ -344,43 +320,14 @@ pub(crate) async fn session_is_active_on_store(
     session_id: &SessionId,
     deadline: &Deadline,
 ) -> Result<bool> {
-    let reads = store.reads.clone();
-    let generation = store.generation;
-    let project = project.clone();
-    let owner = owner.clone();
     let target = session_id.clone();
-    store
-        .pool
-        .run_owned(deadline, move || {
-            let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-            let admission = Admission {
-                scope: Scope::Project(project),
-                actor: Actor::Human(owner),
-                session: None,
-                generation: generation.get(),
-            };
-            let mut snap = phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let active = match snap.session(target).map_err(|e| store_error(&e)) {
-                Ok(se_types::Read::Present { value }) => Ok(matches!(
-                    value.current.body,
-                    EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
-                )),
-                Ok(se_types::Read::Absent { .. }) => Ok(false),
-                Ok(se_types::Read::Unreadable { reason, .. }) => Err(se_core::scope::unreadable(
-                    "external seat session verification",
-                    &reason,
-                )),
-                Ok(se_types::Read::Unknown { what }) => Err(se_core::scope::unreadable(
-                    "external seat session verification",
-                    &what,
-                )),
-                Err(err) => Err(err),
-            };
-            crate::runtime::executor::close_read(active, snap.close())
-        })
-        .await
+    let found = owner_read(store, owner, project, deadline, |snap| snap.session(target)).await?;
+    verified("external seat session verification", found, |value| {
+        matches!(
+            value.current.body,
+            EventBody::SessionPrepared { .. } | EventBody::SessionActivated { .. }
+        )
+    })
 }
 
 pub(crate) async fn session_is_active(
@@ -420,39 +367,11 @@ pub(crate) async fn revocation_receipt_committed_on_store(
     deadline: &Deadline,
 ) -> Result<bool> {
     let request = revoke_request_identity(session_id, key)?;
-    let reads = store.reads.clone();
-    let generation = store.generation;
-    let project = project.clone();
-    let owner = owner.clone();
-    store
-        .pool
-        .run_owned(deadline, move || {
-            let phase = reads.read_phase().map_err(|e| store_error(&e))?;
-            let admission = Admission {
-                scope: Scope::Project(project),
-                actor: Actor::Human(owner),
-                session: None,
-                generation: generation.get(),
-            };
-            let mut snap = phase
-                .into_snapshot(se_core::admission::read_scope(&admission))
-                .map_err(|e| store_error(&e))?;
-            let committed = match snap.resolve_request(&request).map_err(|e| store_error(&e)) {
-                Ok(se_types::Read::Present { .. }) => Ok(true),
-                Ok(se_types::Read::Absent { .. }) => Ok(false),
-                Ok(se_types::Read::Unreadable { reason, .. }) => Err(se_core::scope::unreadable(
-                    "external revoke receipt verification",
-                    &reason,
-                )),
-                Ok(se_types::Read::Unknown { what }) => Err(se_core::scope::unreadable(
-                    "external revoke receipt verification",
-                    &what,
-                )),
-                Err(err) => Err(err),
-            };
-            crate::runtime::executor::close_read(committed, snap.close())
-        })
-        .await
+    let found = owner_read(store, owner, project, deadline, move |snap| {
+        snap.resolve_request(&request)
+    })
+    .await?;
+    verified("external revoke receipt verification", found, |_| true)
 }
 
 pub(crate) fn fresh_revoke_identity(session_id: &SessionId) -> Result<WriteIdentity> {
@@ -631,15 +550,7 @@ pub(crate) fn find_active_external_session(
     generation: u64,
     agent_id: &AgentId,
 ) -> Result<Option<ActiveExternalSession>> {
-    let admission = Admission {
-        scope: Scope::Project(project.clone()),
-        actor: Actor::Human(owner.clone()),
-        session: None,
-        generation,
-    };
-    let mut snap = phase
-        .into_snapshot(se_core::admission::read_scope(&admission))
-        .map_err(|e| store_error(&e))?;
+    let mut snap = owner_snapshot(phase, project, owner, generation)?;
     let res = (|| {
         let target = se_core::scope::require_present(
             snap.control_target(agent_id.clone())
@@ -662,30 +573,93 @@ pub(crate) fn find_active_external_session(
             if !is_external {
                 continue;
             }
-            let (session_id, lease_generation) = match &session_rec.current.body {
-                EventBody::SessionActivated {
-                    session,
-                    containment:
-                        ContainmentFact::ExternalSeat {
-                            lease_generation, ..
-                        },
-                    ..
-                } => (session.clone(), Some(*lease_generation)),
-                EventBody::SessionActivated { session, .. }
-                | EventBody::SessionPrepared { session, .. } => (session.clone(), None),
-                _ => continue,
-            };
-            let cred_id = external_credential_id(&session_id)?;
-            return Ok(Some(ActiveExternalSession {
-                session_id,
-                session_rev: session_rec.revision,
-                lease_generation,
-                cred: Some((cred_id, rev(2))),
-            }));
+            if let Some(live) = live_external_session(session_rec)? {
+                return Ok(Some(live));
+            }
         }
         Ok(None)
     })();
     crate::runtime::executor::close_read(res, snap.close())
+}
+
+/// One project's records as its Owner reads them.
+fn owner_snapshot(
+    phase: se_store::ReadPhase,
+    project: &ProjectId,
+    owner: &se_types::HumanId,
+    generation: u64,
+) -> Result<se_store::SqliteSnapshot> {
+    let admission = Admission {
+        scope: Scope::Project(project.clone()),
+        actor: Actor::Human(owner.clone()),
+        session: None,
+        generation,
+    };
+    phase
+        .into_snapshot(se_core::admission::read_scope(&admission))
+        .map_err(|e| store_error(&e))
+}
+
+/// One owned read of the project's records as its Owner.
+async fn owner_read<T: Send + 'static>(
+    store: &crate::runtime::store::Store,
+    owner: &se_types::HumanId,
+    project: &ProjectId,
+    deadline: &Deadline,
+    read: impl FnOnce(&mut se_store::SqliteSnapshot) -> se_store::StoreResult<T> + Send + 'static,
+) -> Result<T> {
+    let (reads, generation) = (store.reads.clone(), store.generation.get());
+    let (project, owner) = (project.clone(), owner.clone());
+    store
+        .pool
+        .run_owned(deadline, move || {
+            let phase = reads.read_phase().map_err(|e| store_error(&e))?;
+            let mut snap = owner_snapshot(phase, &project, &owner, generation)?;
+            let found = read(&mut snap).map_err(|e| store_error(&e));
+            crate::runtime::executor::close_read(found, snap.close())
+        })
+        .await
+}
+
+/// Whether a present record satisfies `holds`; only absence is a plain no.
+fn verified<T>(
+    subject: &str,
+    found: se_types::Read<T>,
+    holds: impl FnOnce(T) -> bool,
+) -> Result<bool> {
+    match found {
+        se_types::Read::Present { value } => Ok(holds(value)),
+        se_types::Read::Absent { .. } => Ok(false),
+        se_types::Read::Unreadable { reason, .. } => {
+            Err(se_core::scope::unreadable(subject, &reason))
+        }
+        se_types::Read::Unknown { what } => Err(se_core::scope::unreadable(subject, &what)),
+    }
+}
+
+/// The retirement target of an external seat's session that has not ended.
+fn live_external_session(
+    record: &se_store::ProjectionRecord,
+) -> Result<Option<ActiveExternalSession>> {
+    let (session, lease_generation) = match &record.current.body {
+        EventBody::SessionActivated {
+            session,
+            containment:
+                ContainmentFact::ExternalSeat {
+                    lease_generation, ..
+                },
+            ..
+        } => (session, Some(*lease_generation)),
+        EventBody::SessionActivated { session, .. }
+        | EventBody::SessionPrepared { session, .. } => (session, None),
+        _ => return Ok(None),
+    };
+    Ok(Some(ActiveExternalSession {
+        session_id: session.clone(),
+        session_rev: record.revision,
+        lease_generation,
+        cred: Some((external_credential_id(session)?, rev(2))),
+    }))
 }
 
 pub(crate) fn rev(v: u64) -> Revision {

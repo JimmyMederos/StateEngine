@@ -340,33 +340,40 @@ fn try_linux_candidate(
             }
             return Ok(None);
         }
-        let spec = if is_codex {
+        return Ok(Some(xterm_window(is_codex, executable)));
+    }
+    let viewers = vec![TerminalViewer::Cli { executable, kind }];
+    Ok(Some(bridged_window(is_codex, viewers)))
+}
+
+#[cfg(target_os = "linux")]
+fn xterm_window(is_codex: bool, executable: PathBuf) -> SelectedWindow {
+    let adapter = TerminalAdapter::Xterm;
+    SelectedWindow {
+        spec: if is_codex {
             WindowSpec::UnixTerminalWithBackend {
                 executable,
-                adapter: TerminalAdapter::Xterm,
+                adapter,
             }
         } else {
             WindowSpec::UnixTerminal {
                 executable,
-                adapter: TerminalAdapter::Xterm,
+                adapter,
             }
-        };
-        return Ok(Some(SelectedWindow {
-            spec,
-            viewers: Vec::new(),
-        }));
+        },
+        viewers: Vec::new(),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn bridged_window(is_codex: bool, viewers: Vec<TerminalViewer>) -> SelectedWindow {
     let spec = if is_codex {
-        WindowSpec::UnixPtyBridgeWithBackend {
-            slave_path: PathBuf::new(),
-        }
+        let slave_path = PathBuf::new();
+        WindowSpec::UnixPtyBridgeWithBackend { slave_path }
     } else {
         WindowSpec::UnixPtyBridge
     };
-    Ok(Some(SelectedWindow {
-        spec,
-        viewers: vec![TerminalViewer::Cli { executable, kind }],
-    }))
+    SelectedWindow { spec, viewers }
 }
 
 #[cfg(target_os = "linux")]
@@ -450,31 +457,10 @@ fn select_linux_with_resolver(
                 viewers.push(xterm);
             }
         }
-        let spec = if is_codex {
-            WindowSpec::UnixPtyBridgeWithBackend {
-                slave_path: PathBuf::new(),
-            }
-        } else {
-            WindowSpec::UnixPtyBridge
-        };
-        return Ok(SelectedWindow { spec, viewers });
+        return Ok(bridged_window(is_codex, viewers));
     }
     if let Some(executable) = xterm_fallback {
-        let spec = if is_codex {
-            WindowSpec::UnixTerminalWithBackend {
-                executable,
-                adapter: TerminalAdapter::Xterm,
-            }
-        } else {
-            WindowSpec::UnixTerminal {
-                executable,
-                adapter: TerminalAdapter::Xterm,
-            }
-        };
-        return Ok(SelectedWindow {
-            spec,
-            viewers: Vec::new(),
-        });
+        return Ok(xterm_window(is_codex, executable));
     }
 
     Err(unavailable(tried))

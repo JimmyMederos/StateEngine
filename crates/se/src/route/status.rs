@@ -249,7 +249,7 @@ fn observe_runtime(
                 ));
             }
             if lease_held {
-                output.pending.push(PendingFact{what:"stale endpoint".into(),since:None,detail:"The shared native writer lease is held by this observation; the published endpoint is not an active host owner.".into()});
+                output.pending.push(unknown("stale endpoint", "The shared native writer lease is held by this observation; the published endpoint is not an active host owner.".into()));
                 return Ok(());
             }
             let options = execute::options();
@@ -278,49 +278,34 @@ fn observe_runtime(
                                 output.runtime.detachment_notice = value.session_notice(files.0.root());
                                 output.runtime.detachment = Some(value.detachment);
                             }
-                            Ok(Read::Absent { checked }) => output.pending.push(PendingFact {
-                                what: "host detachment".into(),
-                                since: None,
-                                detail: checked,
-                            }),
-                            Ok(other) => output.pending.push(PendingFact {
-                                what: "host detachment".into(),
-                                since: None,
-                                detail: format!("{other:?}"),
-                            }),
-                            Err(error) => output.pending.push(PendingFact {
-                                what: "host detachment".into(),
-                                since: None,
-                                detail: error.to_string(),
-                            }),
+                            Ok(Read::Absent { checked }) => output.pending.push(unknown("host detachment", checked)),
+                            Ok(other) => output.pending.push(unknown("host detachment", format!("{other:?}"))),
+                            Err(error) => output.pending.push(unknown("host detachment", error.to_string())),
                         }
                     }
                 }
-                Err(error) => output.pending.push(PendingFact {
-                    what: "runtime observation".into(),
-                    since: None,
-                    detail: error.to_string(),
-                }),
+                Err(error) => output.pending.push(unknown("runtime observation", error.to_string())),
             }
         }
-        Ok(Read::Absent { checked }) => output.pending.push(PendingFact {
-            what: "runtime observation".into(),
-            since: None,
-            detail: format!("No runtime connection file was found. Running agents have not been checked; use se doctor for this home. Details: {checked}"),
-        }),
+        Ok(Read::Absent { checked }) => output.pending.push(unknown("runtime observation", format!("No runtime connection file was found. Running agents have not been checked; use se doctor for this home. Details: {checked}"))),
         Ok(_) => {
             return Err(scope::unreadable(
                 "runtime endpoint",
                 "native endpoint read did not establish presence or absence",
             ));
         }
-        Err(error) => output.pending.push(PendingFact {
-            what: "runtime observation".into(),
-            since: None,
-            detail: error.to_string(),
-        }),
+        Err(error) => output.pending.push(unknown("runtime observation", error.to_string())),
     }
     Ok(())
+}
+
+/// A fact this status could not establish, since no known time.
+fn unknown(what: &str, detail: String) -> PendingFact {
+    PendingFact {
+        what: what.into(),
+        since: None,
+        detail,
+    }
 }
 
 fn git_observation(
@@ -358,24 +343,21 @@ fn git_observation(
                 && view.head.is_some()
                 && view.commits.is_none()
             {
-                pending.push(PendingFact { what: "repository state".into(), since: None,
-                    detail: "Commit count is unknown: the history walk did not finish before its bounded deadline; the branch and uncommitted state are still reported.".into() });
+                pending.push(unknown("repository state", "Commit count is unknown: the history walk did not finish before its bounded deadline; the branch and uncommitted state are still reported.".into()));
             }
             if let Some(view) = &observed
                 && view.head.is_some()
                 && view.uncommitted.is_none()
             {
-                pending.push(PendingFact { what: "repository state".into(), since: None,
-                    detail: "Uncommitted state is unknown: the working-tree scan did not settle before its bounded deadline; the branch and commit count are still reported.".into() });
+                pending.push(unknown("repository state", "Uncommitted state is unknown: the working-tree scan did not settle before its bounded deadline; the branch and commit count are still reported.".into()));
             }
             observed
         }
         Err(error) => {
-            pending.push(PendingFact {
-                what: "repository state".into(),
-                since: None,
-                detail: format!("Git state could not be read: {error}"),
-            });
+            pending.push(unknown(
+                "repository state",
+                format!("Git state could not be read: {error}"),
+            ));
             None
         }
     }

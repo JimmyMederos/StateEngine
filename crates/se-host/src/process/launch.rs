@@ -466,26 +466,7 @@ impl LaunchCoordinator {
             )
         })?;
         let harness = self.harness_for(plan.profile.provider)?;
-        if !plan.control.processes.is_empty()
-            || plan
-                .control
-                .sessions
-                .iter()
-                .any(|s| !matches!(s.current.body, EventBody::SessionPrepared { .. }))
-        {
-            return Err(SeError::invalid(
-                "launch target state",
-                "stop or reconcile the target's existing live preparation before a new launch",
-            ));
-        }
-        // A cold retry is never allowed to allocate another native child over a
-        // durable C1. The retained supervisor handles warm retries by request key.
-        if plan.replayed {
-            return Err(unreadable(
-                "launch retry",
-                "the original FULL reservation already exists; reconcile that lifecycle before another native effect",
-            ));
-        }
+        unstarted(&plan)?;
         self.check_resume_source(&plan, &work.admission, deadline)
             .await?;
         let mut qualified = self.qualify(&plan, images, deadline).await?;
@@ -527,6 +508,7 @@ impl LaunchCoordinator {
                 deadline,
                 &self.options.configuration,
                 &plan,
+                &work.admission,
             )
             .await?,
         };
@@ -786,4 +768,28 @@ impl LaunchCoordinator {
             policy,
         })
     }
+}
+
+fn unstarted(plan: &LaunchPlan) -> Result<()> {
+    if !plan.control.processes.is_empty()
+        || plan
+            .control
+            .sessions
+            .iter()
+            .any(|s| !matches!(s.current.body, EventBody::SessionPrepared { .. }))
+    {
+        return Err(SeError::invalid(
+            "launch target state",
+            "stop or reconcile the target's existing live preparation before a new launch",
+        ));
+    }
+    // A cold retry is never allowed to allocate another native child over a
+    // durable C1. The retained supervisor handles warm retries by request key.
+    if plan.replayed {
+        return Err(unreadable(
+            "launch retry",
+            "the original FULL reservation already exists; reconcile that lifecycle before another native effect",
+        ));
+    }
+    Ok(())
 }

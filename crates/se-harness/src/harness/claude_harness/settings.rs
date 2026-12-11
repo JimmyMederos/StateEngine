@@ -14,7 +14,7 @@ pub(super) async fn has_saved_mode(
     timeout: Duration,
 ) -> Result<bool> {
     if timeout.is_zero() {
-        return Err(invalid("an unexpired native settings deadline"));
+        return Err(expired(timeout));
     }
     let until = tokio::time::Instant::now() + timeout;
     let query_until = until - (timeout / 10).min(Duration::from_millis(500));
@@ -75,18 +75,12 @@ pub(super) async fn has_saved_mode(
     }).await;
     // Retained direct child only. Prove its exit on both success and refusal.
     let killed = child.start_kill();
-    if !matches!(
-        tokio::time::timeout_at(until, child.wait()).await,
-        Ok(Ok(_))
-    ) {
-        return Err(invalid(
-            "the native settings probe's witnessed exit before retrying",
-        ));
-    }
+    let exited = tokio::time::timeout_at(until, child.wait()).await;
+    exited
+        .map_err(|_| expired(timeout))?
+        .map_err(|e| unreadable(&e.to_string()))?;
     killed.map_err(|e| unreadable(&e.to_string()))?;
-    checked.map_err(|_| {
-        invalid("native settings within the launch deadline; retry or check Claude Code")
-    })?
+    checked.map_err(|_| expired(timeout))?
 }
 
 fn saved_mode(settings: &Value) -> Result<bool> {
@@ -127,6 +121,9 @@ fn saved_mode(settings: &Value) -> Result<bool> {
     Ok(true)
 }
 
+fn expired(timeout: Duration) -> SeError {
+    super::io::probe_deadline("Claude permission settings", timeout)
+}
 fn invalid(expected: &str) -> SeError {
     SeError::invalid("Claude permission settings", expected)
 }

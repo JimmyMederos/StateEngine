@@ -6,7 +6,6 @@ use se_store::{
     Actor, Admission, ControlTarget, EventBody, OwnerGuardProcess, ProcessState, Scope,
 };
 use se_types::{Read, Result};
-use std::sync::atomic::Ordering;
 impl LaunchCoordinator {
     pub(super) async fn cold_stop_job(
         self: &Arc<Self>,
@@ -39,9 +38,7 @@ impl LaunchCoordinator {
             .await?;
         if work.custody.released {
             let job = self.retain_recovered(work)?;
-            job.settled.store(true, Ordering::Release);
-            self.activity
-                .send_modify(|count| *count = count.saturating_sub(1));
+            self.settle(&job);
             return Ok(Some(job));
         }
         self.restore_capture_status(&mut work, deadline).await?;
@@ -56,9 +53,7 @@ impl LaunchCoordinator {
         let complete = work.custody.released;
         let job = self.retain_recovered(work)?;
         if complete {
-            job.settled.store(true, Ordering::Release);
-            self.activity
-                .send_modify(|count| *count = count.saturating_sub(1));
+            self.settle(&job);
         }
         Ok(Some(job))
     }

@@ -59,18 +59,15 @@ fn file_settled(effect: &FileEffect, preserve: bool) -> bool {
 }
 
 fn preserve_file(file: &UninstallFile) -> FileEffect {
+    let unreadable = |reason: &str, error: String| FileEffect {
+        path: file.path.clone(),
+        outcome: FileOutcome::Unreadable,
+        witness: witness(WitnessState::Failed, reason, Some(error)),
+    };
     let expected = match digest_bytes(&file.sha256) {
         Ok(value) => value,
         Err(error) => {
-            return FileEffect {
-                path: file.path.clone(),
-                outcome: FileOutcome::Unreadable,
-                witness: witness(
-                    WitnessState::Failed,
-                    "owned Fish PATH file digest is invalid",
-                    Some(error.to_string()),
-                ),
-            };
+            return unreadable("owned Fish PATH file digest is invalid", error.to_string());
         }
     };
     match OwnedFile::open(Path::new(&file.path)) {
@@ -102,25 +99,15 @@ fn preserve_file(file: &UninstallFile) -> FileEffect {
                     None,
                 ),
             },
-            Err(error) => FileEffect {
-                path: file.path.clone(),
-                outcome: FileOutcome::Unreadable,
-                witness: witness(
-                    WitnessState::Failed,
-                    "owned Fish PATH file custody check failed",
-                    Some(error.to_string()),
-                ),
-            },
-        },
-        Err(error) => FileEffect {
-            path: file.path.clone(),
-            outcome: FileOutcome::Unreadable,
-            witness: witness(
-                WitnessState::Failed,
+            Err(error) => unreadable(
                 "owned Fish PATH file custody check failed",
-                Some(error.to_string()),
+                error.to_string(),
             ),
         },
+        Err(error) => unreadable(
+            "owned Fish PATH file custody check failed",
+            error.to_string(),
+        ),
     }
 }
 

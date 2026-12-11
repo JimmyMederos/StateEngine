@@ -44,36 +44,23 @@ fn section(result: Result<AnyOutput>) -> Value {
                 return json!({"state":"oversized", "max_bytes":SECTION_BYTES,
                     "reason":"The observation could not be serialized within the export bound; no partial data is included"});
             }
-            match serde_json::from_slice::<Value>(&bounded.0) {
-                Ok(data) => {
-                    let exit_code = output.exit_code();
-                    // An unhealthy diagnosis is collected; a partial/unreadable
-                    // source is not. A normal first status page may exit zero
-                    // while its continuation still makes this collection partial.
-                    let pages_complete = match &output {
-                        AnyOutput::ProjectStatus(status) => {
-                            status
-                                .value
-                                .agents
-                                .as_ref()
-                                .is_none_or(|page| page.window().complete())
-                                && status
-                                    .value
-                                    .projects
-                                    .as_ref()
-                                    .is_none_or(|page| page.window().complete())
-                        }
-                        _ => true,
-                    };
-                    let complete = pages_complete
-                        && (exit_code == 0
-                            || (matches!(&output, AnyOutput::DoctorInspect(_)) && exit_code == 1));
-                    json!({"state":"observed", "exit_code":exit_code, "complete":complete, "data":data})
+            let Ok(data) = serde_json::from_slice::<Value>(&bounded.0) else {
+                return json!({"state":"unreadable", "reason":"The typed observation could not be decoded for export"});
+            };
+            let exit_code = output.exit_code();
+            // An unhealthy diagnosis is collected; a partial/unreadable
+            // source is not. A normal first status page may exit zero
+            // while its continuation still makes this collection partial.
+            let pages_complete = match &output {
+                AnyOutput::ProjectStatus(status) => {
+                    whole(&status.value.agents) && whole(&status.value.projects)
                 }
-                Err(_) => {
-                    json!({"state":"unreadable", "reason":"The typed observation could not be decoded for export"})
-                }
-            }
+                _ => true,
+            };
+            let complete = pages_complete
+                && (exit_code == 0
+                    || (matches!(&output, AnyOutput::DoctorInspect(_)) && exit_code == 1));
+            json!({"state":"observed", "exit_code":exit_code, "complete":complete, "data":data})
         }
         // Never export a partial error string: a cut can split a quoted secret.
         // Private causes are not part of the diagnostic surface.
@@ -89,6 +76,9 @@ fn section(result: Result<AnyOutput>) -> Value {
             }
         }
     }
+}
+fn whole<T>(page: &Option<se_types::Page<T>>) -> bool {
+    page.as_ref().is_none_or(|page| page.window().complete())
 }
 fn observed(value: &Value) -> bool {
     value["state"] == "observed"
@@ -118,16 +108,11 @@ fn project_roots(status: &Result<AnyOutput>) -> Vec<String> {
         .value
         .projects
         .as_ref()
-        .map(|page| {
-            page.items()
-                .iter()
-                .filter_map(|project| project.root.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(removal) = &status.value.removal {
-        roots.push(removal.root.clone());
-    }
+        .into_iter()
+        .flat_map(|page| page.items())
+        .filter_map(|project| project.root.clone())
+        .collect();
+    roots.extend(status.value.removal.iter().map(|r| r.root.clone()));
     roots
 }
 // Remote SSH destinations from the protected binding store join the redaction

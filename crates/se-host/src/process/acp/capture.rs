@@ -30,12 +30,20 @@ impl LaunchCoordinator {
             )
         })?)?
         .clone();
+        // A released scope's survivors may hold its output open forever, so its
+        // interrupted prompt is captured now or never.
+        let released = work.custody.releasing && binding.session.observe()?.active_input.is_some();
         let final_capture = work.retirement.process_retired
             || work.custody.reconciled
-            || work.retirement.session_retired;
+            || work.retirement.session_retired
+            || released;
         if final_capture {
             self.drain_final_acp(work, &binding, deadline).await?;
         }
+        let ended = match &work.custody.witness {
+            Some(_) => "The native provider exited",
+            None => "The owner released this session, whose native provider may still be running,",
+        };
         let observation = binding.session.observe()?;
         let conversation = se_types::ProviderSessionId::new(
             observation
@@ -57,7 +65,7 @@ impl LaunchCoordinator {
                     .iter()
                     .map(|request| Ok((Some(*request), binding.items(*request)?)))
                     .collect::<Result<Vec<_>>>()?
-            } else if let Some(items) = binding.interrupted_items()? {
+            } else if let Some(items) = binding.interrupted_items(ended)? {
                 incomplete = true;
                 vec![(None, items)]
             } else {
@@ -111,52 +119,47 @@ impl LaunchCoordinator {
         }
         if final_capture {
             require_settled(
+                ended,
                 incomplete,
                 observation.active_input.is_some() || observation.cancelling,
             )?;
         }
         Ok(())
     }
-    /// A final capture reads only after the native exit is witnessed and the
-    /// live stream has drained.
+    /// A final capture reads only after the native exit is witnessed, or this
+    /// host closed its own end of a released scope's stream, and what arrived
+    /// has drained.
     async fn drain_final_acp(
         &self,
         work: &owned::Work,
         binding: &crate::harness::acp::Binding,
         deadline: &Deadline,
     ) -> Result<()> {
+        let call = || super::super::launch_util::call(self.store.generation, deadline);
         if work.custody.witness.is_none() {
-            return Err(error(
-                "ACP final capture",
-                "original native exit witness is absent",
-            ));
+            if !work.custody.releasing {
+                return Err(error(
+                    "ACP final capture",
+                    "original native exit witness is absent",
+                ));
+            }
+            binding.session.close(call()?).await?;
         }
-        binding
-            .session
-            .drain_stream(&super::super::launch_util::call(
-                self.store.generation,
-                deadline,
-            )?)
-            .await
+        binding.session.drain_stream(&call()?).await
     }
 }
 
-/// After native exit, an interrupted prompt or unsettled input is never
-/// reported as a completed turn.
-fn require_settled(incomplete: bool, unsettled: bool) -> Result<()> {
-    if incomplete {
-        return Err(error(
-            "ACP final capture",
-            "The native provider exited without completing the original prompt. Observed partial input, replies and tool updates are saved as incomplete diagnostics, not a completed turn or proof of input acceptance. Preserve this history and use se launch <agent> to start a separate conversation without replaying the interrupted input.",
-        ));
-    }
-    if unsettled {
-        return Err(error(
-            "ACP final capture",
-            "Original protocol input or cancellation remains unsettled after native exit; no completion is claimed.",
-        ));
-    }
-    Ok(())
+/// A prompt cut short, or input left unsettled, is never reported as a
+/// completed turn. `ended` states what is proved to have cut it short.
+fn require_settled(ended: &str, incomplete: bool, unsettled: bool) -> Result<()> {
+    let reason = if incomplete {
+        "before the original prompt completed. Observed partial input, replies and tool updates are saved as incomplete diagnostics, not a completed turn or proof of input acceptance. Preserve this history and use se launch <agent> to start a separate conversation without replaying the interrupted input."
+    } else if unsettled {
+        "with original protocol input or cancellation unsettled; no completion is claimed."
+    } else {
+        return Ok(());
+    };
+    Err(error("ACP final capture", format!("{ended} {reason}")))
 }
 
 /// One structured item bound to its exact source range, planned inside the

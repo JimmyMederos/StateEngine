@@ -201,6 +201,8 @@ impl Harness for ClaudeHarness {
             let conversation = claude::conversation(request)?;
             let environment = claude::launch_environment(request.sign_in.as_ref());
             let command = request.executable.to_local()?;
+            // Both probes share this call's one bound.
+            let until = tokio::time::Instant::now() + cx.timeout;
             let signed_in = io::authentication(&command, &environment, cx.timeout).await;
             signed_in.map_err(|error| io::without_terminal(error, request.sign_in.is_none()))?;
             let fallback = request.mode.is_headless()
@@ -210,7 +212,7 @@ impl Harness for ClaudeHarness {
                     &command,
                     &request.cwd.to_local()?,
                     &environment,
-                    cx.timeout,
+                    until.saturating_duration_since(tokio::time::Instant::now()),
                 )
                 .await?;
             let mut invocation =

@@ -141,12 +141,8 @@ fn replay(
     // live target still match, and resolve a gone spelling against its
     // existing prefix, so equivalent spellings of a moved-on target
     // still identify the same request.
-    let requested = PathBuf::from(&input.root);
-    let absolute = if requested.is_absolute() {
-        requested
-    } else {
-        cx.cwd.join(requested)
-    };
+    // `join` keeps an already absolute folder as it is.
+    let absolute = cx.cwd.join(&input.root);
     let target = match se_proc::canonicalize_path(&absolute) {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => resolve_moved_target(&absolute)
@@ -244,12 +240,7 @@ fn refuse_registered_roots(from_roots: &[se_store::Root], target: &Path) -> Resu
     Ok(())
 }
 fn resolve_target(cx: &Bootstrap, root: &str) -> Result<PathBuf> {
-    let requested = PathBuf::from(root);
-    let absolute = if requested.is_absolute() {
-        requested
-    } else {
-        cx.cwd.join(requested)
-    };
+    let absolute = cx.cwd.join(root);
     let target = se_proc::canonicalize_path(&absolute).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             refusal(

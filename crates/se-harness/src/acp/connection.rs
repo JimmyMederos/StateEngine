@@ -544,18 +544,12 @@ impl Connection {
             .await
     }
 
-    /// Called only after the coordinator's native cleanup has witnessed exit.
+    /// Called once native exit is witnessed, or to release an unproved scope.
     /// Timed-out joins stay retained in the connection for the next close.
     pub async fn close(&self, cx: CallContext) -> Result<()> {
         let until = until(&cx)?;
         self.closing.store(true, Ordering::Release);
-        self.fail(
-            failure(
-                "ACP connection",
-                "native owner is closing the witnessed scope",
-            )
-            .body,
-        )?;
+        self.fail(failure("ACP connection", "the host closed this connection").body)?;
         join(&self.writes, until).await?;
         self.io
             .close(&self.transport, context(self.generation, until)?)

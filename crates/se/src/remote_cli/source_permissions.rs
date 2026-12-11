@@ -1,6 +1,7 @@
 //! Source permissions are available at the end of the existing pairing flow.
+use super::permissions::{PageChoice, line, next_page, page_choice};
 use super::*;
-use std::io::{BufRead, IsTerminal};
+use std::io::IsTerminal;
 
 pub(super) fn command<H: OwnerCommands + Presentation>(
     m: &ArgMatches,
@@ -20,13 +21,7 @@ pub(super) fn command<H: OwnerCommands + Presentation>(
             stderr,
         );
     }
-    if json
-        || !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-        || m.get_flag("version")
-        || m.get_one::<String>("project").is_some()
-        || text(m, "key").is_some()
-    {
+    if json || !super::permissions::plain_terminal(m) {
         return host.write_error(
             &invalid(
                 "source-agent permission review requires a native Owner terminal: run se remote permissions --name <saved-alias>, or se remote permissions --local on the destination; omit --json, --project, --version and --key",
@@ -117,32 +112,14 @@ pub(super) fn review_at<H: OwnerCommands>(
             writeln!(stdout, "Source permission saved.")?;
         }
         print_contacts(stdout, &contacts)?;
-        writeln!(
-            stdout,
-            "Choose an agent number to allow or revoke, n for the next page, or Enter to finish."
-        )?;
-        stdout.flush()?;
-        let selected = line(&mut input)?;
-        if selected.is_empty() {
-            return Ok(());
-        }
-        if selected == "n" {
-            if output.value["more"] == true {
-                after = serde_json::from_value(output.value["next"].clone())
-                    .map_err(io::Error::other)?;
-            } else {
-                writeln!(stdout, "There are no more source agents.")?;
+        let contact = match page_choice(stdout, &mut input, &contacts)? {
+            PageChoice::Finish => return Ok(()),
+            PageChoice::Next => {
+                after = next_page(stdout, &output.value, "source")?.or(after);
+                continue;
             }
-            continue;
-        }
-        let Some(contact) = selected
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| contacts.get(n))
-        else {
-            writeln!(stdout, "Choose a number shown on this page.")?;
-            continue;
+            PageChoice::Again => continue,
+            PageChoice::Item(contact) => contact,
         };
         writeln!(
             stdout,
@@ -156,17 +133,6 @@ pub(super) fn review_at<H: OwnerCommands>(
         };
         change = Some(permission_change(contact, allowed)?);
     }
-}
-
-fn line(input: &mut impl BufRead) -> io::Result<String> {
-    let mut bytes = Vec::new();
-    let count = std::io::Read::take(input, 257).read_until(b'\n', &mut bytes)?;
-    if count > 256 || (count > 0 && bytes.last() != Some(&b'\n')) {
-        return Err(io::Error::other("pairing choice exceeds 256 bytes"));
-    }
-    String::from_utf8(bytes)
-        .map(|s| s.trim().to_owned())
-        .map_err(io::Error::other)
 }
 
 fn print_contacts(

@@ -21,18 +21,12 @@ impl AdmissionContext {
     pub(super) fn owner_external_lease(
         &self,
         pin: &mut AdmissionPin,
-        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
+        caller: OwnerCaller<'_>,
         op: &str,
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<crate::external::ActiveLease> {
-        let (project, agent) = self.owner_seat(
-            pin,
-            (peer, connection, override_authority, grant, presence),
-            op,
-            project,
-            agent,
-        )?;
+        let (project, agent) = self.owner_seat(pin, caller, op, project, agent)?;
         let now_us = super::super::start::now_unix_micros()?;
         self.external
             .active_lease(&project, &agent, now_us)?
@@ -44,28 +38,12 @@ impl AdmissionContext {
     pub(super) fn owner_seat(
         &self,
         pin: &mut AdmissionPin,
-        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
+        caller: OwnerCaller<'_>,
         op: &str,
         project: Option<ProjectId>,
         agent: Option<String>,
     ) -> Result<(ProjectId, AgentId)> {
-        let (admission, _) = self.caller(
-            pinned(pin)?,
-            CallerProof {
-                peer,
-                connection,
-                override_authority,
-                grant,
-                presence,
-            },
-            OwnerInventoryMode::Strict,
-        )?;
-        if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
-            return Err(SeError::new(se_types::Detail::OwnerRequired(
-                se_types::details::OwnerRequired { op: op.into() },
-            )));
-        }
-        crate::client::presence::OwnerPresence::require_owner_cli(presence, peer, op)?;
+        self.owner_cli(pinned(pin)?, caller, op)?;
         let project = project.ok_or_else(|| {
             SeError::new(se_types::Detail::ProjectRequired(
                 se_types::details::ProjectRequired { choices: vec![] },
@@ -116,26 +94,33 @@ impl AdmissionContext {
     pub(super) fn require_external_owner(
         &self,
         phase: &mut se_store::ReadPhase,
-        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
+        caller: OwnerCaller<'_>,
         op: &str,
     ) -> Result<()> {
-        if override_authority.is_some() {
+        if caller.2.is_some() {
             return Err(SeError::invalid(
                 "external owner control",
                 "an owner-authenticated native terminal connection without per-call overrides",
             ));
         }
-        let (admission, _terminal) = self.caller(
-            phase,
-            CallerProof {
-                peer,
-                connection,
-                override_authority: None,
-                grant,
-                presence,
-            },
-            OwnerInventoryMode::Strict,
-        )?;
+        self.owner_cli(phase, caller, op)
+    }
+
+    /// The verified Owner's own terminal, at `se`.
+    fn owner_cli(
+        &self,
+        phase: &mut se_store::ReadPhase,
+        (peer, connection, override_authority, grant, presence): OwnerCaller<'_>,
+        op: &str,
+    ) -> Result<()> {
+        let proof = CallerProof {
+            peer,
+            connection,
+            override_authority,
+            grant,
+            presence,
+        };
+        let (admission, _) = self.caller(phase, proof, OwnerInventoryMode::Strict)?;
         if !matches!(admission.actor, Actor::Human(_)) || admission.session.is_some() {
             return Err(SeError::new(se_types::Detail::OwnerRequired(
                 se_types::details::OwnerRequired { op: op.into() },

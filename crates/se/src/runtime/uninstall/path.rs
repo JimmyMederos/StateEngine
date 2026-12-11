@@ -2,32 +2,24 @@ use super::*;
 pub(super) fn reconcile_paths(plan: &ValidatedUninstallPlan, effects: &mut UninstallEffects) {
     effects.path_complete = true;
     for edit in plan.path_edits() {
-        let result = path_edit(edit, &mut effects.path);
-        match result {
-            Ok(action) => effects.integrations.push(IntegrationEffect {
-                path: edit.target.clone(),
-                entry: edit.block.clone(),
-                action,
-                witness: witness(
-                    WitnessState::Witnessed,
-                    "exact owned PATH block reconciliation with outside native readback",
-                    None,
-                ),
-            }),
+        let (action, witness) = match path_edit(edit, &mut effects.path) {
+            Ok(action) => {
+                let reason = "exact owned PATH block reconciliation with outside native readback";
+                (action, witness(WitnessState::Witnessed, reason, None))
+            }
             Err(error) => {
                 effects.path_complete = false;
-                effects.integrations.push(IntegrationEffect {
-                    path: edit.target.clone(),
-                    entry: edit.block.clone(),
-                    action: FileOutcome::ConflictKept,
-                    witness: witness(
-                        WitnessState::Failed,
-                        "PATH preserved or publication explicitly unresolved",
-                        Some(error.to_string()),
-                    ),
-                });
+                let reason = "PATH preserved or publication explicitly unresolved";
+                let failed = witness(WitnessState::Failed, reason, Some(error.to_string()));
+                (FileOutcome::ConflictKept, failed)
             }
-        }
+        };
+        effects.integrations.push(IntegrationEffect {
+            path: edit.target.clone(),
+            entry: edit.block.clone(),
+            action,
+            witness,
+        });
     }
     effects.path.witness = witness(
         if effects.path_complete {
@@ -44,31 +36,27 @@ pub(super) fn reconcile_paths(plan: &ValidatedUninstallPlan, effects: &mut Unins
 pub(super) fn preserve_paths(plan: &ValidatedUninstallPlan, effects: &mut UninstallEffects) {
     effects.path_complete = true;
     for edit in plan.path_edits() {
-        match preserve_edit(edit, &mut effects.path) {
-            Ok(()) => effects.integrations.push(IntegrationEffect {
-                path: edit.target.clone(),
-                entry: edit.block.clone(),
-                action: FileOutcome::Unchanged,
-                witness: witness(
-                    WitnessState::Witnessed,
-                    "owned PATH custody preserved for the replacement; no bytes written",
-                    None,
-                ),
-            }),
+        let (action, witness) = match preserve_edit(edit, &mut effects.path) {
+            Ok(()) => {
+                let reason = "owned PATH custody preserved for the replacement; no bytes written";
+                (
+                    FileOutcome::Unchanged,
+                    witness(WitnessState::Witnessed, reason, None),
+                )
+            }
             Err(error) => {
                 effects.path_complete = false;
-                effects.integrations.push(IntegrationEffect {
-                    path: edit.target.clone(),
-                    entry: edit.block.clone(),
-                    action: FileOutcome::Unreadable,
-                    witness: witness(
-                        WitnessState::Failed,
-                        "PATH custody preserved check failed",
-                        Some(error.to_string()),
-                    ),
-                });
+                let reason = "PATH custody preserved check failed";
+                let failed = witness(WitnessState::Failed, reason, Some(error.to_string()));
+                (FileOutcome::Unreadable, failed)
             }
-        }
+        };
+        effects.integrations.push(IntegrationEffect {
+            path: edit.target.clone(),
+            entry: edit.block.clone(),
+            action,
+            witness,
+        });
     }
     effects.path.witness = witness(
         if effects.path_complete {

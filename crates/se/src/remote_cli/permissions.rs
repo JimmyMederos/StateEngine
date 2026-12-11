@@ -11,14 +11,7 @@ pub(super) fn command<H: OwnerCommands + Presentation>(
     if !m.get_flag("launch") {
         return super::source_permissions::command(m, json, stdout, stderr, host);
     }
-    if text(m, "name").is_none()
-        || json
-        || !io::stdin().is_terminal()
-        || !io::stdout().is_terminal()
-        || m.get_flag("version")
-        || m.get_one::<String>("project").is_some()
-        || text(m, "key").is_some()
-    {
+    if text(m, "name").is_none() || json || !plain_terminal(m) {
         return host.write_error(
             &invalid(
                 "launch permission review requires a native Owner terminal: run se remote permissions --name <saved-alias> --launch; omit --json, --project, --version and --key",
@@ -65,4 +58,57 @@ pub(super) fn line(input: &mut impl BufRead) -> io::Result<String> {
     String::from_utf8(bytes)
         .map(|s| s.trim().to_owned())
         .map_err(io::Error::other)
+}
+/// Whether the Owner can answer here, with no option these reviews ignore.
+pub(super) fn plain_terminal(m: &ArgMatches) -> bool {
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && !m.get_flag("version")
+        && m.get_one::<String>("project").is_none()
+        && text(m, "key").is_none()
+}
+pub(super) enum PageChoice<'a, T> {
+    Finish,
+    Next,
+    Again,
+    Item(&'a T),
+}
+pub(super) fn page_choice<'a, T>(
+    stdout: &mut impl Write,
+    input: &mut impl BufRead,
+    page: &'a [T],
+) -> io::Result<PageChoice<'a, T>> {
+    writeln!(
+        stdout,
+        "Choose an agent number to allow or revoke, n for the next page, or Enter to finish."
+    )?;
+    stdout.flush()?;
+    let selected = line(input)?;
+    let number = selected
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1));
+    Ok(
+        match (selected.as_str(), number.and_then(|n| page.get(n))) {
+            ("", _) => PageChoice::Finish,
+            ("n", _) => PageChoice::Next,
+            (_, Some(item)) => PageChoice::Item(item),
+            (_, None) => {
+                writeln!(stdout, "Choose a number shown on this page.")?;
+                PageChoice::Again
+            }
+        },
+    )
+}
+/// The next page's cursor, or `None` once the Owner is told it is the last.
+pub(super) fn next_page<T: serde::de::DeserializeOwned>(
+    stdout: &mut impl Write,
+    output: &serde_json::Value,
+    kind: &str,
+) -> io::Result<Option<T>> {
+    if output["more"] == true {
+        return serde_json::from_value(output["next"].clone()).map_err(io::Error::other);
+    }
+    writeln!(stdout, "There are no more {kind} agents.")?;
+    Ok(None)
 }

@@ -149,10 +149,7 @@ impl LaunchCoordinator {
             .await;
             match result {
                 Ok(()) => {
-                    if !job.settled.swap(true, Ordering::AcqRel) {
-                        self.activity
-                            .send_modify(|count| *count = count.saturating_sub(1));
-                    }
+                    self.settle(job);
                     report.stopped = report.stopped.saturating_add(1);
                 }
                 Err(error) => {

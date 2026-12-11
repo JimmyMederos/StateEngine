@@ -33,6 +33,21 @@ struct PumpContext<'a> {
     cancel_signal: Option<Arc<crate::http::mail::SubscriptionSignal>>,
     heartbeat_interval: Duration,
 }
+impl PumpContext<'_> {
+    /// Whether the subscription was revoked, once its client is told.
+    async fn refuse_cancelled(
+        &self,
+        exchange: &mut AdmittedExchange,
+        shutdown: &mut watch::Receiver<Option<Deadline>>,
+    ) -> Result<bool> {
+        let cancelled = is_cancelled(&self.cancel_signal);
+        if cancelled {
+            let bytes = self.sub.max_batch_bytes;
+            send_error(exchange, revoked_error(), bytes, shutdown).await?;
+        }
+        Ok(cancelled)
+    }
+}
 
 struct ProducerConfig {
     router: HostedRouter,
@@ -137,14 +152,7 @@ async fn pump_stream(
     rx: &mut mpsc::Receiver<ProducerEvent>,
     fatal_rx: &mut oneshot::Receiver<SeError>,
 ) -> Result<()> {
-    if is_cancelled(&pump.cancel_signal) {
-        send_error(
-            exchange,
-            revoked_error(),
-            pump.sub.max_batch_bytes,
-            shutdown,
-        )
-        .await?;
+    if pump.refuse_cancelled(exchange, shutdown).await? {
         return Ok(());
     }
     if pump.sub.after_cursor.is_none() {
@@ -162,14 +170,7 @@ async fn pump_stream(
 
     let mut fatal_rx = Some(fatal_rx);
     loop {
-        if is_cancelled(&pump.cancel_signal) {
-            send_error(
-                exchange,
-                revoked_error(),
-                pump.sub.max_batch_bytes,
-                shutdown,
-            )
-            .await?;
+        if pump.refuse_cancelled(exchange, shutdown).await? {
             return Ok(());
         }
         let wait_fatal = wait_optional(&mut fatal_rx);
@@ -247,14 +248,7 @@ async fn handle_producer_item(
 ) -> Result<bool> {
     match item {
         Some(ProducerEvent::Frame(frame, cur)) => {
-            if is_cancelled(&pump.cancel_signal) {
-                send_error(
-                    exchange,
-                    revoked_error(),
-                    pump.sub.max_batch_bytes,
-                    shutdown,
-                )
-                .await?;
+            if pump.refuse_cancelled(exchange, shutdown).await? {
                 return Ok(false);
             }
             let wrapped = SubscribeFrame::Event(frame);
@@ -286,14 +280,7 @@ async fn handle_heartbeat_tick(
     shutdown: &mut watch::Receiver<Option<Deadline>>,
     head_cursor: &str,
 ) -> Result<bool> {
-    if is_cancelled(&pump.cancel_signal) {
-        send_error(
-            exchange,
-            revoked_error(),
-            pump.sub.max_batch_bytes,
-            shutdown,
-        )
-        .await?;
+    if pump.refuse_cancelled(exchange, shutdown).await? {
         return Ok(false);
     }
     if let Err(err) = scan::verify_live_authority(pump.router, pump.sub).await {

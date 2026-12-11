@@ -1,4 +1,5 @@
 //! Native pairing asks the Owner to choose existing saved destination identities.
+use super::permissions::{PageChoice, next_page, page_choice};
 use super::*;
 use se_store::remote::LaunchCandidate;
 use se_types::Read;
@@ -42,32 +43,14 @@ pub(super) fn review<H: OwnerCommands>(
             )?;
         }
         show_targets(stdout, &targets)?;
-        writeln!(
-            stdout,
-            "Choose an agent number to allow or revoke, n for the next page, or Enter to finish."
-        )?;
-        stdout.flush()?;
-        let selected = super::permissions::line(input)?;
-        if selected.is_empty() {
-            return Ok(());
-        }
-        if selected == "n" {
-            if output.value["more"] == true {
-                after = serde_json::from_value(output.value["next"].clone())
-                    .map_err(io::Error::other)?;
-            } else {
-                writeln!(stdout, "There are no more destination agents.")?;
+        let target = match page_choice(stdout, input, &targets)? {
+            PageChoice::Finish => return Ok(()),
+            PageChoice::Next => {
+                after = next_page(stdout, &output.value, "destination")?.or(after);
+                continue;
             }
-            continue;
-        }
-        let target = selected
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| targets.get(n));
-        let Some(target) = target else {
-            writeln!(stdout, "Choose a number shown on this page.")?;
-            continue;
+            PageChoice::Again => continue,
+            PageChoice::Item(target) => target,
         };
         change = choose_change(stdout, input, target)?;
     }

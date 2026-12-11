@@ -524,13 +524,12 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         self.revoke_credentials(work, deadline).await?;
         if let Err(error) = self.flush_capture(work, deadline).await {
-            // A durable capture failure cannot keep a proved-empty native scope
-            // and its revoked agent session active forever. Publication of that
-            // failure must have succeeded before this retirement is legal.
-            if !work.retirement.process_retired
-                || work.custody.witness.is_none()
-                || work.capture.failure.is_none()
-            {
+            // A durable capture failure cannot keep a proved-empty native scope,
+            // or one its owner relinquishes, and its revoked agent session
+            // active forever. Publication of that failure must have succeeded
+            // before this retirement is legal.
+            let exited = work.retirement.process_retired && work.custody.witness.is_some();
+            if !(exited || work.custody.releasing) || work.capture.failure.is_none() {
                 return Err(error);
             }
         }
@@ -614,10 +613,6 @@ impl LaunchCoordinator {
         Ok(())
     }
 }
-/// An explicit override shares this stop's budget with the forced stop and
-/// its receipt commit, so cap it at half of what remains to keep that final
-/// half bounded, however large the injected window is. The default window
-/// keeps its original size.
 /// Why an uncontained scope stayed unproved after its root exited.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UnprovedCause {

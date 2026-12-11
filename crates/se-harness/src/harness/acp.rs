@@ -27,7 +27,7 @@ pub struct Binding {
     incarnation: Mutex<Option<Vec<u8>>>,
     capture_offset: AtomicU64,
     interrupted_captured: AtomicBool,
-    interrupted_prefix: Mutex<Option<(String, String)>>,
+    interrupted_prefix: Mutex<Option<(String, String, String)>>,
     cwd: String,
 }
 impl Binding {
@@ -448,13 +448,18 @@ impl Harness for AcpHarness {
                     cancellation: cx.cancellation.clone(),
                 })
                 .await;
-            session
+            let closed = session
                 .close(CallContext {
                     timeout: until.saturating_duration_since(tokio::time::Instant::now()),
                     ..cx
                 })
-                .await?;
-            drained
+                .await;
+            // Capture has already settled or recorded what it could not read,
+            // so an undrained stream matters only when the close failed too.
+            match (closed, drained) {
+                (Err(error), Err(undrained)) => Err(error.with_cause(undrained)),
+                (closed, _) => closed,
+            }
         })
     }
 }

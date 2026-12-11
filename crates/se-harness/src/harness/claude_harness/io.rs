@@ -237,7 +237,7 @@ async fn probe_output(
     }
 }
 
-fn probe_deadline(subject: &str, timeout: Duration) -> SeError {
+pub(super) fn probe_deadline(subject: &str, timeout: Duration) -> SeError {
     let deadline_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
     ErrorBody::new(Detail::DeadlineExceeded(DeadlineExceeded {
         op: subject.into(),

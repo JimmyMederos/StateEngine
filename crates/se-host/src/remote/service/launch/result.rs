@@ -8,7 +8,7 @@ pub(in crate::remote::service) struct Completion {
     pub(in crate::remote::service) key: se_types::IdempotencyKey,
     pub(in crate::remote::service) operation: &'static str,
     pub(in crate::remote::service) attribution: RemoteAttribution,
-    pub(in crate::remote::service) admission: Admission,
+    pub(in crate::remote::service) admission: se_store::Admission,
     pub(in crate::remote::service) native_key: se_types::IdempotencyKey,
     pub(in crate::remote::service) replayed: bool,
 }

@@ -232,7 +232,7 @@ impl LaunchCoordinator {
                 work.custody.key=Some(key.clone());
                 work.admission=admission;
                 self.release_target(&mut work,&mut row,deadline).await?;
-                if !job.settled.swap(true,Ordering::AcqRel){self.activity.send_modify(|count|*count=count.saturating_sub(1));}
+                self.settle(&job);
                 return Ok(());
             }
             if work.custody.released {
@@ -246,7 +246,7 @@ impl LaunchCoordinator {
                 return Ok(());
             }
             self.stop_and_finish(&mut work, key, admission, fence, admitted_here, deadline).await?;
-            if !job.settled.swap(true,Ordering::AcqRel){self.activity.send_modify(|count|*count=count.saturating_sub(1));}
+            self.settle(&job);
             fill_stopped(&mut row,&work,false,&self.options.home)?;Ok(())
         }.await;
         if let Err(error) = result {

@@ -31,17 +31,13 @@ pub(super) fn collect(home: &Path) -> Value {
         Err(_) => return unreadable("Cannot inspect the selected state home"),
         Ok(_) => (),
     }
-    let files = match se_proc::NativeStateFiles::open(home) {
-        Ok(files) => files,
-        Err(_) => {
-            return unreadable(
-                "Native owner-only state-home custody could not be established; no log contents were read",
-            );
-        }
+    let Ok(files) = se_proc::NativeStateFiles::open(home) else {
+        return unreadable(
+            "Native owner-only state-home custody could not be established; no log contents were read",
+        );
     };
-    let entries = match std::fs::read_dir(home) {
-        Ok(entries) => entries,
-        Err(_) => return unreadable("The retained startup-log directory cannot be enumerated"),
+    let Ok(entries) = std::fs::read_dir(home) else {
+        return unreadable("The retained startup-log directory cannot be enumerated");
     };
     let mut candidates = Vec::new();
     for (scanned, entry) in entries.enumerate() {
@@ -50,13 +46,10 @@ pub(super) fn collect(home: &Path) -> Value {
                 "The directory exceeds the 4096-entry inventory bound; no partial inventory is exported",
             );
         }
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
-                return unreadable(
-                    "A directory entry could not be read; no partial inventory is exported",
-                );
-            }
+        let Ok(entry) = entry else {
+            return unreadable(
+                "A directory entry could not be read; no partial inventory is exported",
+            );
         };
         if !log_name(&entry.file_name()) {
             continue;

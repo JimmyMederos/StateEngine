@@ -1,8 +1,10 @@
 //! The Owner's private per-project instructions, named by
 //! `[projects.<project>].instructions_file` in config.toml and delivered with
-//! every local repository seat's operating prompt. A seat started for a
-//! remote peer never receives them. Reads block: async callers run them on
-//! the blocking pool.
+//! every local repository seat's operating prompt. A seat a remote peer
+//! started, directly or through agents, never receives them. Reads block:
+//! async callers run them on the blocking pool.
+mod lineage;
+
 use se_config::config_policy::{ConfigFile, ProjectEntry};
 use se_core::project_row::ProjectRow;
 use se_types::{Detail, ProjectId, Result, SeError, details};
@@ -14,7 +16,8 @@ use std::{
 /// The largest instructions file a seat receives, in bytes.
 pub const MAX_PROJECT_INSTRUCTIONS_BYTES: usize = 64 * 1024;
 
-/// Who started a seat: only a locally started seat receives the Owner's file.
+/// Who started a seat, directly or through the agents that launched it: only
+/// a locally started seat receives the Owner's file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SeatOrigin {
     Local,
@@ -47,10 +50,11 @@ impl Source {
     }
 }
 
-/// Resolve a seat's instructions from one Owner-visibility snapshot: the
-/// project's row, its roots and, for a name-keyed entry, every registered
-/// project with that name are read from the same pin. `None` for a remote
-/// peer's seat, the coordination home, or a project without a file.
+/// Resolve a seat's instructions from one Owner snapshot scoped to `project`,
+/// which alone reads the coordination home as itself rather than as a missing
+/// project: the project's row, its roots and, for a name-keyed entry, every
+/// registered project with that name come from the same pin. `None` for a
+/// remote peer's seat, the coordination home, or a project without a file.
 pub fn resolve<S: se_store::Snapshot>(
     configuration: &ConfigFile,
     snapshot: &mut S,
@@ -62,9 +66,6 @@ pub fn resolve<S: se_store::Snapshot>(
         SeatOrigin::Local | SeatOrigin::RemotePeer => return Ok(None),
     }
     let subject = "project instructions";
-    if is_coordination_home(snapshot, project, subject)? {
-        return Ok(None);
-    }
     let (name, roots) = match se_core::project_row::current(snapshot, project.clone(), subject)? {
         ProjectRow::Repository { name, roots, .. } => (name, roots),
         ProjectRow::CoordinationHome { .. } | ProjectRow::Removed { .. } => return Ok(None),
@@ -75,88 +76,48 @@ pub fn resolve<S: se_store::Snapshot>(
         .transpose()
 }
 
-/// Whether `project` is the coordination home. Registry visibility never
-/// lists the home as a project row, so it is named by the coordination facts.
-fn is_coordination_home<S: se_store::Snapshot>(
-    snapshot: &mut S,
-    project: &ProjectId,
-    subject: &str,
-) -> Result<bool> {
-    let coordination = se_core::scope::require_present(
-        snapshot
-            .coordination()
-            .map_err(|e| se_core::store_error::store_error(&e))?,
-        subject,
-        "Run `se up` for this data home, then retry.",
-    )?;
-    Ok(coordination
-        .home
-        .is_some_and(|home| &home.project == project))
-}
-
 /// Resolve a seat's instructions on its own admission pin: who started the
 /// seat, its project's row and that row's namesakes are all read on `phase`,
-/// the last two with the registry visibility of `owner`, the protected Owner.
+/// the last two with the visibility of `owner`, the protected Owner.
 pub fn on_pin(
     configuration: &ConfigFile,
     phase: se_store::ReadPhase,
     seat: &se_store::Admission,
     owner: se_store::Actor,
 ) -> Result<Option<Source>> {
-    let (project, origin) = match seat_origin(&phase, seat) {
-        Ok(Some(seat)) => seat,
-        Ok(None) => return closed(Ok(None), phase.close()),
-        Err(error) => return closed(Err(error), phase.close()),
+    let (phase, seated) = lineage::of_seat(phase, seat)?;
+    let Some((project, origin)) = seated else {
+        return close_read(Ok(None), phase.close());
     };
-    let owner = se_store::Admission {
-        scope: se_store::Scope::Registry,
-        actor: owner,
-        session: None,
-        generation: seat.generation,
-    };
+    let owner = owner_scope(&project, owner, seat.generation);
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&owner))
         .map_err(|e| se_core::store_error::store_error(&e))?;
     let source = resolve(configuration, &mut read, &project, origin);
-    closed(source, se_store::Snapshot::close(read))
+    close_read(source, se_store::Snapshot::close(read))
 }
 
-/// A read's result once its pin closed; a failed close never hides the
-/// result's own error.
-fn closed<T>(result: Result<T>, close: se_store::StoreResult<()>) -> Result<T> {
-    match (result, close) {
+/// A read's result once its pin closed; a failed close adds to its own error.
+fn close_read<T>(result: Result<T>, closed: se_store::StoreResult<()>) -> Result<T> {
+    match (result, closed) {
         (result, Ok(())) => result,
         (Ok(_), Err(error)) => Err(se_core::store_error::store_error(&error)),
         (Err(original), Err(error)) => Err(original.with_cause(error)),
     }
 }
 
-/// A seat's project and who started it. An agent session not launched for a
-/// remote peer, or the Owner, is local; a remote principal is a remote peer;
-/// a guest, a session-less agent, or the Chief of Staff acting on an attached
-/// project is no seat of that project at all.
-fn seat_origin(
-    phase: &se_store::ReadPhase,
-    seat: &se_store::Admission,
-) -> Result<Option<(ProjectId, SeatOrigin)>> {
-    use se_store::{Actor, Scope};
-    let project = match &seat.scope {
-        Scope::Project(project) => project,
-        Scope::Registry => return Ok(None),
-    };
-    let origin = match (&seat.actor, &seat.session) {
-        (Actor::Agent(agent), Some(session)) => {
-            match phase.session_launched_remotely(project, agent, session) {
-                Ok(true) => SeatOrigin::RemotePeer,
-                Ok(false) => SeatOrigin::Local,
-                Err(e) => return Err(se_core::store_error::store_error(&e)),
-            }
-        }
-        (Actor::Human(_), _) => SeatOrigin::Local,
-        (Actor::Remote(_), _) => SeatOrigin::RemotePeer,
-        (Actor::Agent(_), None) | (Actor::Guest | Actor::Chief(_), _) => return Ok(None),
-    };
-    Ok(Some((project.clone(), origin)))
+/// The Owner reading one project.
+fn owner_scope(
+    project: &ProjectId,
+    owner: se_store::Actor,
+    generation: u64,
+) -> se_store::Admission {
+    se_store::Admission {
+        scope: se_store::Scope::Project(project.clone()),
+        actor: owner,
+        session: None,
+        generation,
+    }
 }
 
 /// The instructions file configured for a project. An entry keyed by the
@@ -198,9 +159,9 @@ fn ambiguous(name: &str, count: usize, id: &ProjectId) -> SeError {
     ))
 }
 
-/// A managed launch's instructions, resolved under the Owner's registry
-/// visibility and read on the blocking pool before spawn. A Chief of Staff
-/// launch has none, and neither has a launch for a remote peer or its delegate.
+/// A managed launch's instructions, resolved under the Owner's visibility and
+/// read on the blocking pool before spawn. A Chief of Staff launch has none,
+/// and neither has a seat a remote peer started, directly or through agents.
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
@@ -210,23 +171,21 @@ pub(crate) async fn for_launch(
     deadline: &crate::client::lease::Deadline,
     configuration: &ConfigFile,
     plan: &se_core::ops::agent_launch::LaunchPlan,
+    caller: &se_store::Admission,
 ) -> Result<Option<String>> {
     use se_core::ops::agent_launch::LaunchWorkspace;
-    let origin = match (&plan.remote, &plan.delegated_from) {
-        (None, None) => SeatOrigin::Local,
-        (Some(_), _) | (None, Some(_)) => SeatOrigin::RemotePeer,
-    };
     match plan.workspace {
         LaunchWorkspace::Repository if !configuration.projects.is_empty() => {}
         LaunchWorkspace::Repository | LaunchWorkspace::CoordinationHome => return Ok(None),
     }
-    let owner = se_store::Admission {
-        scope: se_store::Scope::Registry,
-        actor: se_store::Actor::Human(plan.owner.clone()),
-        session: None,
-        generation: store.generation.get(),
-    };
-    let (configuration, project) = (configuration.clone(), plan.project.id.clone());
+    let origin = lineage::of_launch(store, deadline, plan, caller).await?;
+    let project = plan.project.id.clone();
+    let owner = owner_scope(
+        &project,
+        se_store::Actor::Human(plan.owner.clone()),
+        store.generation.get(),
+    );
+    let configuration = configuration.clone();
     let source = store
         .read(owner, deadline, move |cx| {
             resolve(&configuration, cx.read, &project, origin)
@@ -235,6 +194,38 @@ pub(crate) async fn for_launch(
     match source {
         Some(source) => store.pool.run_owned(deadline, move || source.read()).await,
         None => Ok(None),
+    }
+}
+
+/// Refuse to reopen a saved conversation that may hold the Owner's private
+/// instructions for a seat a remote peer started through a local agent.
+/// Checked before a relaunch stops anything.
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub(crate) async fn refuse_private_resume(
+    store: &crate::runtime::store::Store,
+    deadline: &crate::client::lease::Deadline,
+    configuration: &ConfigFile,
+    plan: &se_core::ops::agent_launch::LaunchPlan,
+    caller: &se_store::Admission,
+) -> Result<()> {
+    let (project, name) = (plan.project.id.as_str(), plan.project.name.as_str());
+    if !matches!(plan.conversation, se_types::Read::Present { .. })
+        || !configuration.may_have_project_instructions(project, name)
+    {
+        return Ok(());
+    }
+    match lineage::of_launch(store, deadline, plan, caller).await? {
+        SeatOrigin::Local => Ok(()),
+        SeatOrigin::RemotePeer => Err(SeError::new(Detail::CapabilityInvalid(
+            details::CapabilityInvalid {
+                subject: "resume for a remote peer's agent".into(),
+                reason: "a remote peer started the agent making this launch, and this saved conversation may hold the Owner's private project instructions".into(),
+                next_step: "Launch without resume for a fresh conversation, or ask the project Owner to resume it from their own terminal.".into(),
+            },
+        ))),
     }
 }
 

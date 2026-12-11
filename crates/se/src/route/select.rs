@@ -130,13 +130,15 @@ pub(crate) fn cwd_project<S: Snapshot>(
     )
 }
 
-/// One read of `home` under the protected Owner's registry admission, for a
-/// host-less MCP `initialize`.
+/// One read of `home`'s `project` as its protected Owner, for a host-less MCP
+/// `initialize`.
 pub(crate) fn owner_read<T>(
     home: &std::path::Path,
+    project: &se_types::ProjectId,
     read: impl FnOnce(&mut se_store::SqliteSnapshot) -> Result<T>,
 ) -> Result<T> {
-    let (reader, admission) = owner_registry(home)?;
+    let (reader, mut admission) = owner_registry(home)?;
+    admission.scope = Scope::Project(project.clone());
     let mut snap = open_snapshot(&reader, &admission)?;
     let result = read(&mut snap);
     super::execute::finish_read(result, snap.close().map_err(|e| store_error(&e)))

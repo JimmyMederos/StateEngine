@@ -52,9 +52,15 @@ impl LaunchCoordinator {
                 remaining,
             )?
         };
+        work.custody.releasing = true;
         if !work.retirement.session_retired {
             self.retire_session(work, "owner released an unproved tracked process", deadline)
                 .await?;
+        } else if !work.capture.flushed
+            && let Err(error) = self.flush_capture(work, deadline).await
+            && work.capture.failure.is_none()
+        {
+            return Err(error);
         }
         self.retire_files(work, deadline).await?;
         if existing.is_none() {

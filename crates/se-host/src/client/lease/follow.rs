@@ -9,7 +9,6 @@ impl BlockingConnection {
         options: &ClientOptions,
         mut consume: impl FnMut(crate::OperationOutput) -> Result<()>,
     ) -> Result<()> {
-        use crate::client::wire;
         let crate::IpcRequest::Operation(operation) = &call.request else {
             return Err(SeError::invalid("mail follow", "message.list"));
         };
@@ -32,28 +31,9 @@ impl BlockingConnection {
                 "an owner-authenticated message-list stream",
             ));
         }
-        let deadline = Deadline::from_options(options)?;
-        let frame = wire::encode_call(&call)?;
-        let mut stream = self
-            .stream
-            .take()
-            .ok_or_else(|| SeError::invalid("mail follow", "an open authenticated channel"))?;
-        let writing = deadline.stage(WRITE_TIMEOUT)?;
-        stream.set_bound(writing.native_bound());
-        wire::write_frame_bounded(&mut stream, &frame, &writing)?;
+        let mut next = self.open_follow("mail follow", &call, options)?;
         loop {
-            let deadline = Deadline::from_options(options)?;
-            stream.set_bound(deadline.native_bound());
-            let limit = self.hello.maximum_reply_bytes.get() as usize;
-            let bytes = wire::read_payload_bounded(&mut stream, limit, &deadline)?;
-            let response = wire::decode_response(
-                bytes.as_bytes(),
-                call.version,
-                call.generation,
-                call.request_id,
-                limit,
-            )?;
-            match response.result {
+            match next()? {
                 crate::IpcResult::Output(output) => consume(*output)?,
                 crate::IpcResult::Error(error) => return Err(error.body().clone().into()),
             }
@@ -68,7 +48,6 @@ impl BlockingConnection {
         options: &ClientOptions,
         mut consume: impl FnMut(crate::events::SubscribeFrame) -> Result<bool>,
     ) -> Result<()> {
-        use crate::client::wire;
         let crate::IpcRequest::Subscribe(_) = &call.request else {
             return Err(SeError::invalid("events.subscribe", "a Subscribe request"));
         };
@@ -83,28 +62,9 @@ impl BlockingConnection {
                 "a stream matching this authenticated connection's API and generation",
             ));
         }
-        let deadline = Deadline::from_options(options)?;
-        let frame = wire::encode_call(&call)?;
-        let mut stream = self
-            .stream
-            .take()
-            .ok_or_else(|| SeError::invalid("events.subscribe", "an open authenticated channel"))?;
-        let writing = deadline.stage(WRITE_TIMEOUT)?;
-        stream.set_bound(writing.native_bound());
-        wire::write_frame_bounded(&mut stream, &frame, &writing)?;
+        let mut next = self.open_follow("events.subscribe", &call, options)?;
         loop {
-            let deadline = Deadline::from_options(options)?;
-            stream.set_bound(deadline.native_bound());
-            let limit = self.hello.maximum_reply_bytes.get() as usize;
-            let bytes = wire::read_payload_bounded(&mut stream, limit, &deadline)?;
-            let response = wire::decode_response(
-                bytes.as_bytes(),
-                call.version,
-                call.generation,
-                call.request_id,
-                limit,
-            )?;
-            match response.result {
+            match next()? {
                 crate::IpcResult::Output(output) => {
                     if output.schema != crate::events::EVENT_STREAM_SCHEMA {
                         return Err(se_core::scope::unreadable(
@@ -134,5 +94,39 @@ impl BlockingConnection {
                 crate::IpcResult::Error(error) => return Err(error.body().clone().into()),
             }
         }
+    }
+
+    /// Send `call` on this channel, then read one bounded reply per call.
+    fn open_follow<'a>(
+        &mut self,
+        subject: &str,
+        call: &'a crate::IpcEnvelope,
+        options: &'a ClientOptions,
+    ) -> Result<impl FnMut() -> Result<crate::IpcResult> + use<'a>> {
+        use crate::client::wire;
+        let deadline = Deadline::from_options(options)?;
+        let frame = wire::encode_call(call)?;
+        let mut stream = self
+            .stream
+            .take()
+            .ok_or_else(|| SeError::invalid(subject, "an open authenticated channel"))?;
+        let writing = deadline.stage(WRITE_TIMEOUT)?;
+        stream.set_bound(writing.native_bound());
+        wire::write_frame_bounded(&mut stream, &frame, &writing)?;
+        let limit = self.hello.maximum_reply_bytes.get() as usize;
+        Ok(move || {
+            let deadline = Deadline::from_options(options)?;
+            stream.set_bound(deadline.native_bound());
+            let bytes = wire::read_payload_bounded(&mut stream, limit, &deadline)?;
+            let (version, generation) = (call.version, call.generation);
+            wire::decode_response(
+                bytes.as_bytes(),
+                version,
+                generation,
+                call.request_id,
+                limit,
+            )
+            .map(|response| response.result)
+        })
     }
 }

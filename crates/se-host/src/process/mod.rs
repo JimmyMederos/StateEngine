@@ -174,6 +174,12 @@ impl LaunchCoordinator {
     fn dec_activity(&self) {
         self.activity.send_modify(|n| *n = n.saturating_sub(1));
     }
+    /// Count a job's lifecycle as over, once.
+    fn settle(&self, job: &supervisor::Job) {
+        if !job.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.dec_activity();
+        }
+    }
 
     /// Compose the one startup order: bind, install, take the protected
     /// inventory and reconcile it before the caller publishes readiness.

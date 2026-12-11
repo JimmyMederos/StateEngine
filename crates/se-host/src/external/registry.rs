@@ -60,6 +60,31 @@ struct PendingClaimEntry {
     bridge: Arc<Mutex<crate::runtime::admission::external::BridgeBinding>>,
 }
 
+impl PendingClaimEntry {
+    fn require_open(&self, host_generation: Generation) -> Result<()> {
+        if self.host_generation != host_generation {
+            return Err(SeError::invalid(
+                "external claim generation",
+                "a claim opened against the current host generation",
+            ));
+        }
+        if Instant::now() >= self.expires_at {
+            return Err(SeError::invalid(
+                "external claim",
+                "an unexpired pending claim; reconnect the bridge to open a fresh claim",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn unknown_claim() -> SeError {
+    SeError::invalid(
+        "external claim",
+        "an existing unexpired pending claim; run `se external list` to inspect open claims",
+    )
+}
+
 struct ClaimReceiver {
     peer_binding: Vec<u8>,
     connection_nonce: [u8; 32],
@@ -319,24 +344,8 @@ impl ExternalRegistry {
     ) -> Result<PeekedClaim> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
         prune_expired(&mut guard);
-        let entry = guard.pending.get(claim_id).ok_or_else(|| {
-            SeError::invalid(
-                "external claim",
-                "an existing unexpired pending claim; run `se external list` to inspect open claims",
-            )
-        })?;
-        if entry.host_generation != host_generation {
-            return Err(SeError::invalid(
-                "external claim generation",
-                "a claim opened against the current host generation",
-            ));
-        }
-        if Instant::now() >= entry.expires_at {
-            return Err(SeError::invalid(
-                "external claim",
-                "an unexpired pending claim; reconnect the bridge to open a fresh claim",
-            ));
-        }
+        let entry = guard.pending.get(claim_id).ok_or_else(unknown_claim)?;
+        entry.require_open(host_generation)?;
         Ok(PeekedClaim {
             project_id: entry.project_id.clone(),
             agent_id: entry.agent_id.clone(),
@@ -351,24 +360,8 @@ impl ExternalRegistry {
     ) -> Result<ConsumedClaim> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
         prune_expired(&mut guard);
-        let entry = guard.pending.remove(claim_id).ok_or_else(|| {
-            SeError::invalid(
-                "external claim",
-                "an existing unexpired pending claim; run `se external list` to inspect open claims",
-            )
-        })?;
-        if entry.host_generation != host_generation {
-            return Err(SeError::invalid(
-                "external claim generation",
-                "a claim opened against the current host generation",
-            ));
-        }
-        if Instant::now() >= entry.expires_at {
-            return Err(SeError::invalid(
-                "external claim",
-                "an unexpired pending claim; reconnect the bridge to open a fresh claim",
-            ));
-        }
+        let entry = guard.pending.remove(claim_id).ok_or_else(unknown_claim)?;
+        entry.require_open(host_generation)?;
         if let Some(receiver) = guard.receivers.get_mut(&entry.claim_id) {
             receiver.approved = true;
         }

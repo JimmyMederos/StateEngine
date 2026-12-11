@@ -568,7 +568,8 @@ impl McpBackend for ExternalBackend {
         let (home, project) = (&self.spec.state_home, &self.spec.project_id);
         let configuration = super::backend::configuration(Some(home.clone()))?;
         let local = SeatOrigin::Local;
-        crate::route::select::owner_read(home, |s| resolve(&configuration, s, project, local))?
+        let read = |s: &mut _| resolve(&configuration, s, project, local);
+        crate::route::select::owner_read(home, project, read)?
             .map_or(Ok(None), |source| source.read())
     }
 

@@ -1,7 +1,6 @@
 //! Closed saved-profile launches retain native custody and their boundary permit.
 use super::*;
 use se_core::ops::LaunchReply;
-use se_store::{Actor, Admission, Scope};
 pub(super) mod result;
 
 impl Service {
@@ -23,30 +22,9 @@ impl Service {
                 "readable saved native launch configuration",
             )
         })?;
-        let custody = self
-            .router
-            .execution
-            .custody
-            .get()
-            .cloned()
-            .ok_or_else(|| {
-                SeError::invalid(
-                    "remote launch",
-                    "the destination native process coordinator",
-                )
-            })?;
-        let admission = Admission {
-            actor: Actor::Remote(authority.grant().principal.clone()),
-            scope: Scope::Project(input.target.project.clone()),
-            session: None,
-            generation: self.router.execution.generation.get(),
-        };
-        let deadline =
-            crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-                expected_generation: Some(self.router.execution.generation),
-                timeout: Duration::from_secs(30),
-                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            })?;
+        let principal = authority.grant().principal.clone();
+        let (custody, admission, deadline) =
+            self.native("remote launch", principal, &input.target.project)?;
         let store = crate::runtime::store::Store::for_execution(&self.router.execution);
         let planned_input = input.clone();
         let planned_attribution = attribution.clone();

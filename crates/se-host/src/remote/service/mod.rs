@@ -43,17 +43,43 @@ impl Service {
         let request = view_request::ViewRequest::local(admission, input)?;
         Ok(Box::new(watch::Watch::from_request(self, request)?))
     }
+    fn deadline(&self, timeout: Duration) -> Result<crate::client::lease::Deadline> {
+        crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
+            expected_generation: Some(self.router.execution.generation),
+            timeout,
+            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+    /// The native coordinator a remote peer's admitted work runs through, its
+    /// admission to one project, and its bound.
+    fn native(
+        &self,
+        subject: &str,
+        principal: se_types::RemotePrincipalId,
+        project: &se_types::ProjectId,
+    ) -> Result<(
+        Arc<dyn crate::CustodyExecutor>,
+        se_store::Admission,
+        crate::client::lease::Deadline,
+    )> {
+        let execution = &self.router.execution;
+        let custody = execution.custody.get().cloned().ok_or_else(|| {
+            SeError::invalid(subject, "the destination native process coordinator")
+        })?;
+        let admission = se_store::Admission {
+            actor: se_store::Actor::Remote(principal),
+            scope: se_store::Scope::Project(project.clone()),
+            session: None,
+            generation: execution.generation.get(),
+        };
+        Ok((custody, admission, self.deadline(Duration::from_secs(30))?))
+    }
     pub(crate) async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.router.check_open()?;
-        let deadline =
-            crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-                expected_generation: Some(self.router.execution.generation),
-                timeout: Duration::from_secs(10),
-                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            })?;
+        let deadline = self.deadline(Duration::from_secs(10))?;
         self.router
             .execution
             .blocking

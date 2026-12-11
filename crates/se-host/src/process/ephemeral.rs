@@ -474,10 +474,7 @@ impl LaunchCoordinator {
                     work.custody.witness = Some(witness.clone());
                     self.finish(&mut work, witness, deadline).await?;
                 }
-                if !job.settled.swap(true, Ordering::AcqRel) {
-                    self.activity
-                        .send_modify(|count| *count = count.saturating_sub(1));
-                }
+                self.settle(&job);
                 stopped = true;
             }
             work.wake.event.notify_waiters();

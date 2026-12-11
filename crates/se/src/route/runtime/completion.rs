@@ -47,15 +47,7 @@ pub(super) fn witness(
     key: &se_types::IdempotencyKey,
     bound: &Deadline,
 ) -> Result<()> {
-    let fields = endpoint.epoch.owner.fields();
-    let current = se_proc::current_runtime_identity(fields.machine.clone())
-        .map_err(|e| scope::unreadable("shutdown native boot", &format!("{e:?}")))?;
-    if current.boot_relation(&fields.boot) != se_proc::RuntimeBootRelation::Same {
-        return Err(scope::unreadable(
-            "shutdown native boot",
-            "native boot does not match or cannot be compared to authenticated stop admission",
-        ));
-    }
+    require_same_boot(endpoint)?;
     let lock = scope::require_present(
         files
             .readback(&files.0.root().join("runtime.lock"))
@@ -112,8 +104,7 @@ pub(super) fn witness(
     }
 }
 
-fn exited(endpoint: &EndpointRecord, bound: &Deadline) -> Result<bool> {
-    bound.remaining()?;
+fn require_same_boot(endpoint: &EndpointRecord) -> Result<()> {
     let fields = endpoint.epoch.owner.fields();
     let current = se_proc::current_runtime_identity(fields.machine.clone())
         .map_err(|e| scope::unreadable("shutdown native boot", &format!("{e:?}")))?;
@@ -123,6 +114,13 @@ fn exited(endpoint: &EndpointRecord, bound: &Deadline) -> Result<bool> {
             "native boot does not match or cannot be compared to authenticated stop admission",
         ));
     }
+    Ok(())
+}
+
+fn exited(endpoint: &EndpointRecord, bound: &Deadline) -> Result<bool> {
+    bound.remaining()?;
+    let fields = endpoint.epoch.owner.fields();
+    require_same_boot(endpoint)?;
     let mut last_read_failure = None;
     let observed = loop {
         bound.remaining().map_err(|deadline| {

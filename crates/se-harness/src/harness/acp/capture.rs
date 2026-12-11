@@ -3,7 +3,7 @@ use super::*;
 use crate::acp::{CompletedTurn, TurnItem};
 use crate::harness::tool_capture::{self, Fact};
 use se_core::ops::transcript::{Position, Record};
-use se_store::Role;
+use se_store::{Role, TRANSCRIPT_EVENT_PREFIX as EVENT};
 use sha2::{Digest, Sha256};
 
 pub struct Item {
@@ -46,8 +46,9 @@ impl Item {
 impl Binding {
     /// An interrupted prompt must survive independently of this live binding.
     /// Split the complete JSON on UTF-8 boundaries; no byte is truncated and
-    /// every fragment stays below the canonical body's one-MiB limit.
-    pub fn interrupted_items(&self) -> Result<Option<Vec<Item>>> {
+    /// every fragment stays below the canonical body's one-MiB limit. The
+    /// notice opens with `ended`, what is proved to have cut the prompt short.
+    pub fn interrupted_items(&self, ended: &str) -> Result<Option<Vec<Item>>> {
         if self.interrupted_captured.load(Ordering::Acquire) {
             return Ok(Some(Vec::new()));
         }
@@ -61,9 +62,12 @@ impl Binding {
             let Some((key, prefix)) = self.session.interrupted_prefix()? else {
                 return Ok(None);
             };
-            *saved = Some((key, serde_json::to_string(&prefix).map_err(error)?));
+            let notice = format!(
+                "{ended} before this prompt completed. These observations are partial; input acceptance and a terminal reply are unproved."
+            );
+            *saved = Some((key, serde_json::to_string(&prefix).map_err(error)?, notice));
         }
-        let (key, payload) = saved
+        let (key, payload, notice) = saved
             .as_ref()
             .ok_or_else(|| error("original interrupted prefix absent"))?;
         let mut fragments = Vec::new();
@@ -76,22 +80,26 @@ impl Binding {
             fragments.push(&payload[offset..end]);
             offset = end;
         }
-        let key = se_types::hex_lower(&Sha256::digest(key.as_bytes()));
         let count = fragments.len();
-        let items = fragments.into_iter().enumerate().map(|(part, fragment)| {
-            let body = serde_json::to_string(&json!({
-                "schema":"se.acp-interrupted-prefix-part/v1",
-                "notice":"The native provider exited before this prompt completed. These observations are partial; input acceptance and a terminal reply are unproved.",
-                "part":part,"parts":count,"fragment":fragment,
-            })).map_err(error)?;
-            Ok(Item {
-                vendor: format!("{}acp/{key}/interrupted/{part}", se_store::TRANSCRIPT_EVENT_PREFIX),
-                role: Role::System,
-                bytes: body.as_bytes().to_vec(),
-                facts: Vec::new(),
-                content: Content::Text(body),
+        let items = fragments
+            .into_iter()
+            .enumerate()
+            .map(|(part, fragment)| {
+                let body = serde_json::to_string(&json!({
+                    "schema":"se.acp-interrupted-prefix-part/v1",
+                    "notice":notice,
+                    "part":part,"parts":count,"fragment":fragment,
+                }))
+                .map_err(error)?;
+                Ok(Item {
+                    vendor: vendor(EVENT, key, &format!("interrupted/{part}")),
+                    role: Role::System,
+                    bytes: body.as_bytes().to_vec(),
+                    facts: Vec::new(),
+                    content: Content::Text(body),
+                })
             })
-        }).collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         Ok(Some(items))
     }
     pub fn acknowledge_interrupted(&self, end: u64) {
@@ -148,11 +156,7 @@ impl Binding {
                         .get(index)
                         .ok_or_else(|| error("sealed tool index differs"))?;
                     items.push(Item {
-                        vendor: format!(
-                            "{}acp/{}/tool/{index}",
-                            se_store::TRANSCRIPT_EVENT_PREFIX,
-                            se_types::hex_lower(&Sha256::digest(turn.input_key.as_bytes()))
-                        ),
+                        vendor: vendor(EVENT, &turn.input_key, &format!("tool/{index}")),
                         role: Role::System,
                         bytes: serde_json::to_vec(update).map_err(error)?,
                         facts: tool_capture::acp::facts(update, turn.request, &self.cwd)?,
@@ -183,11 +187,7 @@ impl Binding {
                         })
                     };
                     items.push(Item {
-                        vendor: format!(
-                            "{}acp/{}/unrecognized/{index}",
-                            se_store::TRANSCRIPT_EVENT_PREFIX,
-                            se_types::hex_lower(&Sha256::digest(turn.input_key.as_bytes()))
-                        ),
+                        vendor: vendor(EVENT, &turn.input_key, &format!("unrecognized/{index}")),
                         role: Role::System,
                         bytes,
                         facts: Vec::new(),
@@ -202,15 +202,15 @@ impl Binding {
         Ok(items)
     }
 }
+fn vendor(prefix: &str, input_key: &str, label: &str) -> String {
+    let key = se_types::hex_lower(&Sha256::digest(input_key.as_bytes()));
+    format!("{prefix}acp/{key}/{label}")
+}
 fn text(turn: &CompletedTurn, label: &str, role: Role, text: &str) -> Result<Item> {
-    let vendor = format!(
-        "acp/{}/{label}",
-        se_types::hex_lower(&Sha256::digest(turn.input_key.as_bytes()))
-    );
     let bytes = serde_json::to_vec(&json!({"input":turn.input_key,"item":label,"text":text}))
         .map_err(error)?;
     Ok(Item {
-        vendor,
+        vendor: vendor("", &turn.input_key, label),
         role,
         bytes,
         facts: Vec::new(),

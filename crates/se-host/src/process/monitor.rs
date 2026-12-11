@@ -207,10 +207,7 @@ impl LaunchCoordinator {
         };
         Some(match result {
             Ok(()) => {
-                if !job.settled.swap(true, Ordering::AcqRel) {
-                    self.activity
-                        .send_modify(|count| *count = count.saturating_sub(1));
-                }
+                self.settle(job);
                 Pass::Done
             }
             Err(error) => {
@@ -283,10 +280,7 @@ impl LaunchCoordinator {
                 work.custody.witness = Some(witness.clone());
                 match self.finish(work, witness, &bound).await {
                     Ok(()) => {
-                        if !job.settled.swap(true, Ordering::AcqRel) {
-                            self.activity
-                                .send_modify(|count| *count = count.saturating_sub(1));
-                        }
+                        self.settle(job);
                         work.wake.event.notify_waiters();
                         work.wake.event.notify_one();
                         StopOutcome::Settled
@@ -314,10 +308,7 @@ impl LaunchCoordinator {
         state.admission = state.cleanup_admission.clone();
         match self.finish(state, witness, deadline).await {
             Ok(()) => {
-                if !job.settled.swap(true, Ordering::AcqRel) {
-                    self.activity
-                        .send_modify(|count| *count = count.saturating_sub(1));
-                }
+                self.settle(job);
                 true
             }
             Err(error) => {

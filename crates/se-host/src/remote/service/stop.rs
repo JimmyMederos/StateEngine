@@ -1,6 +1,5 @@
 //! Stop one recorded remote launch through the ordinary native stop path.
 use super::*;
-use se_store::{Actor, Admission, Scope};
 
 impl Service {
     pub(super) async fn stop(
@@ -16,27 +15,9 @@ impl Service {
                 "an authorized stop request",
             ));
         };
-        let custody = self
-            .router
-            .execution
-            .custody
-            .get()
-            .cloned()
-            .ok_or_else(|| {
-                SeError::invalid("remote stop", "the destination native process coordinator")
-            })?;
-        let admission = Admission {
-            actor: Actor::Remote(authority.grant().principal.clone()),
-            scope: Scope::Project(input.target.project.clone()),
-            session: None,
-            generation: self.router.execution.generation.get(),
-        };
-        let deadline =
-            crate::client::lease::Deadline::from_options(&crate::client::ClientOptions {
-                expected_generation: Some(self.router.execution.generation),
-                timeout: Duration::from_secs(30),
-                cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            })?;
+        let principal = authority.grant().principal.clone();
+        let (custody, admission, deadline) =
+            self.native("remote stop", principal, &input.target.project)?;
         let store = crate::runtime::store::Store::for_execution(&self.router.execution);
         let planned = input.clone();
         let planned_attribution = attribution.clone();

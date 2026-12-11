@@ -24,10 +24,7 @@ impl LaunchCoordinator {
                     work.admission = work.cleanup_admission.clone();
                     match self.finish(&mut work, *witness, deadline).await {
                         Ok(()) => {
-                            if !job.settled.swap(true, Ordering::AcqRel) {
-                                self.activity
-                                    .send_modify(|count| *count = count.saturating_sub(1));
-                            }
+                            self.settle(&job);
                         }
                         Err(error) => {
                             work.cleanup.failure = Some(error.body.clone());

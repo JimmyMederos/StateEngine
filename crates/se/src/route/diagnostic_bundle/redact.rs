@@ -12,9 +12,11 @@ use serde_json::Value;
 const MAX_DEPTH: usize = 32;
 const OMITTED: &str = "[redacted unparseable or deeply nested structured text]";
 const OPAQUE_REPLACEMENT: &str = "[redacted opaque value]";
-// Structured scans may revisit a line after a stray opener. This many scanned
-// bytes per input byte keeps that linear; past it the suffix is withheld.
+// Scans may revisit a line after a stray opener. This many scanned bytes per
+// input byte keeps that linear; past it only one line is scanned at a time.
 const SCAN_PER_BYTE: usize = 64;
+// Authentication schemes that name how the credential after them is presented.
+const AUTH_SCHEMES: [&str; 6] = ["bearer", "basic", "digest", "token", "negotiate", "apikey"];
 
 pub(super) struct Redactor {
     sensitive_key: Regex,
@@ -33,7 +35,7 @@ impl Redactor {
     ) -> Result<Self> {
         // One vocabulary covers structured fields, assignments and CLI flags.
         let prefix = format!(
-            r#"(?is)(?:["']?[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*["']?\s*[:=]\s*|--[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*\s+)"#
+            r#"(?is)(?:["']?[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*["']?\s*[:=]>?\s*|--[a-z0-9_-]*(?:{SENSITIVE_LABEL})[a-z0-9_-]*\s+)"#
         );
         let mut rules = credential_rules();
         for (pattern, replacement) in [
@@ -52,10 +54,10 @@ impl Redactor {
         ] {
             rules.push((pattern.into(), replacement));
         }
-        let mut replacements = Vec::new();
-        for (pattern, replacement) in rules {
-            replacements.push((compile_pattern(&pattern)?, replacement));
-        }
+        let replacements = rules
+            .into_iter()
+            .map(|(pattern, replacement)| Ok((compile_pattern(&pattern)?, replacement)))
+            .collect::<Result<_>>()?;
         Ok(Self {
             sensitive_key: compile_pattern(&format!("(?i)({SENSITIVE_LABEL})"))?,
             sensitive_prefix: compile_pattern(&prefix)?,
@@ -78,6 +80,7 @@ impl Redactor {
         let mut decoded = String::new();
         let mut next_fragment: Option<Option<usize>> = None;
         let mut scan = text.len().saturating_mul(SCAN_PER_BYTE);
+        let mut labelled_scan = scan;
         loop {
             let offset = text.len() - remaining.len();
             // JSON consumed on the previous iteration owns its internal labels;
@@ -104,7 +107,7 @@ impl Redactor {
                 prefixes.next();
                 // Lex the whole value, not just a JSON fragment in it. A prefix
                 // and suffix can belong to the same unquoted credential value.
-                let end = start + assigned_end(&text[start..], &mut scan);
+                let end = assigned_end(text, start, &mut labelled_scan);
                 decoded.push_str(&text[offset..start]);
                 decoded.push_str("[redacted]");
                 remaining = &text[end..];
@@ -121,7 +124,13 @@ impl Redactor {
                 remaining = &fragment[tag_end..];
                 continue;
             }
-            let end = structured_end(fragment, &mut scan, true);
+            // Never re-scan the suffix quadratically once the budget is spent:
+            // one line at a time still withholds every undecodable fragment.
+            let line = fragment.split('\n').next().unwrap_or(fragment);
+            let region = if scan == 0 { line } else { fragment };
+            let mut line_scan = region.len() * 2;
+            let budget = if scan == 0 { &mut line_scan } else { &mut scan };
+            let end = structured_end(region, budget, Lexing::Json);
             match end.map(|end| (end, serde_json::from_str::<Value>(&fragment[..end]))) {
                 Some((end, Ok(mut value))) => {
                     self.value_at(&mut value, depth + 1);
@@ -130,16 +139,11 @@ impl Redactor {
                     );
                     remaining = &fragment[end..];
                 }
-                // Never re-scan the suffix quadratically once the scan budget is spent.
-                _ if scan == 0 => {
-                    decoded.push_str(OMITTED);
-                    remaining = "";
-                    break;
-                }
                 // An undecodable fragment is withheld, never copied, so mixed prose
                 // and escaped JSON cannot leak past prose patterns.
                 _ => {
-                    let until = self.withheld_end(fragment, end, &mut scan);
+                    let dump = structured_end(region, budget, Lexing::Dump);
+                    let until = self.withheld_end(fragment, end.max(dump), &mut labelled_scan);
                     decoded.push_str(OMITTED);
                     remaining = &fragment[until..];
                 }
@@ -194,13 +198,14 @@ impl Redactor {
             let key = self.key_end.find_at(fragment, begin.end());
             until = until.max(key.map_or(fragment.len(), |key| key.end()));
         }
-        // A separator ending the line spans into the next one, so look one line on.
-        let next = fragment[line..].get(1..).and_then(|rest| rest.find('\n'));
-        let window = &fragment[..next.map_or(fragment.len(), |at| line + 1 + at)];
+        // A separator ending the line spans any blank lines into the next one.
+        let gap = |ch: char| !(ch.is_whitespace() || matches!(ch, ':' | '='));
+        let next = line + fragment[line..].find(gap).unwrap_or(0);
+        let end = fragment[next..].find('\n').map(|at| next + at);
+        let window = &fragment[..end.unwrap_or(fragment.len())];
         let labels = self.sensitive_prefix.find_iter(window);
         for prefix in labels.take_while(|prefix| prefix.start() < line) {
-            let value = prefix.end();
-            until = until.max(value + assigned_end(&fragment[value..], scan));
+            until = until.max(assigned_end(fragment, prefix.end(), scan));
         }
         until
     }
@@ -256,69 +261,148 @@ fn benign_bracket_tag_end(text: &str) -> Option<usize> {
     None
 }
 
+/// What a candidate's quotes mean to [`structured_end`].
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Lexing {
+    /// JSON: only double quotes.
+    Json,
+    /// Another language's container, whose strings may be single-quoted.
+    Dump,
+    /// A labelled value, whose strings may also span any line end.
+    Labelled,
+}
+
 // A single linear scan isolates each candidate, including quoted scalar strings.
 // Do not repeatedly parse overlapping suffixes of malformed text. The JSON
 // parser validates delimiter types and has its own finite parsing depth bound.
-// With `line_quotes` a quote open at a raw line end was stray, since a JSON
-// string never holds one: the candidate ends there instead of pairing with an
-// unrelated quote lines later. A labelled value spans lines to its close.
-fn structured_end(text: &str, scan: &mut usize, line_quotes: bool) -> Option<usize> {
+// An unlabelled quote still open where the first line ends was stray: the
+// candidate ends there rather than pair with an unrelated quote lines later.
+fn structured_end(text: &str, scan: &mut usize, lexing: Lexing) -> Option<usize> {
     let mut depth = 0usize;
-    let quote = if text.starts_with('\'') { '\'' } else { '"' };
-    let mut quoted = false;
+    let mut quote = None;
+    let mut first_line = lexing != Lexing::Labelled;
     let mut escaped = false;
     for (index, ch) in text.char_indices() {
         *scan = scan.checked_sub(1)?;
-        if quoted {
-            if line_quotes && depth == 0 && ch == '\n' {
-                return None;
-            } else if escaped {
+        if ch == '\n' && std::mem::take(&mut first_line) && quote.is_some() {
+            return None;
+        }
+        if quote.is_some() {
+            if escaped {
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
-            } else if ch == quote {
-                quoted = false;
+            } else if quote == Some(ch) {
+                quote = None;
                 if depth == 0 {
                     return Some(index + 1);
                 }
             }
-        } else {
-            match ch {
-                ch if ch == quote => quoted = true,
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(index + 1);
-                    }
+            continue;
+        }
+        match ch {
+            '"' => quote = Some(ch),
+            '\'' if lexing != Lexing::Json && !in_word(&text[..index]) => quote = Some(ch),
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index + 1);
                 }
-                _ => (),
             }
+            _ => (),
         }
     }
     None
 }
 
-// Top-level whitespace and prose separators end an assigned value; separators
-// inside balanced containers or quoted segments do not. An unclosed segment
-// never closes anywhere after it, so it may continue on every later line: it
-// consumes the whole suffix rather than publishing a credential's tail.
-fn assigned_end(text: &str, scan: &mut usize) -> usize {
-    let mut remaining = text;
-    while let Some(ch) = remaining.chars().next() {
-        if ch.is_whitespace() || matches!(ch, ',' | ';' | ']' | '}') {
+// Where the assigned value at `start` ends: at top-level whitespace or a prose
+// separator, never one inside a balanced container or quotes. An unclosed
+// segment consumes the whole suffix rather than publish a credential's tail.
+fn assigned_end(text: &str, start: usize, scan: &mut usize) -> usize {
+    if let Some(end) = block_scalar_end(text, start) {
+        return end;
+    }
+    let mut at = start;
+    loop {
+        let from = at;
+        while let Some(ch) = text[at..].chars().next() {
+            if ch.is_whitespace() || matches!(ch, ',' | ';' | ']' | '}') {
+                break;
+            }
+            at += match ch {
+                '"' | '\'' if at > from && literal_quote(text, start, at) => 1,
+                '{' | '[' | '"' | '\'' => {
+                    match structured_end(&text[at..], scan, Lexing::Labelled) {
+                        Some(end) => end,
+                        None => return text.len(),
+                    }
+                }
+                _ => ch.len_utf8(),
+            };
+        }
+        // A bare scheme such as `Bearer` is not the credential: that follows it.
+        let word = &text[from..at];
+        if !AUTH_SCHEMES.iter().any(|s| word.eq_ignore_ascii_case(s)) {
+            return at;
+        }
+        at = text.len() - text[at..].trim_start().len();
+    }
+}
+
+// Whether `'` after `before` is inside a word (not a string prefix or `-H`).
+fn in_word(before: &str) -> bool {
+    let head = before.trim_end_matches(char::is_alphanumeric);
+    let prefixes = ["", "b", "f", "r", "u", "br", "rb", "fr", "rf"];
+    let flag = head.ends_with('-') && !head[..head.len() - 1].ends_with(char::is_alphanumeric);
+    !flag
+        && !prefixes
+            .iter()
+            .any(|p| before[head.len()..].eq_ignore_ascii_case(p))
+}
+
+// Quote at `at` opens no string: word apostrophe or closing `-H 'Token: x'`.
+fn literal_quote(text: &str, start: usize, at: usize) -> bool {
+    let (quote, rest) = text[at..].split_at(1);
+    if rest.starts_with(char::is_alphanumeric) {
+        let line = rest.split('\n').next().unwrap_or(rest);
+        return quote == "'" && in_word(&text[..at]) && !line.contains(quote);
+    }
+    let ends =
+        rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ",;)]}".contains(c));
+    ends && text[..start]
+        .rfind(['\n', '"', '\''])
+        .filter(|&o| quote != "'" || !in_word(&text[..o]))
+        .and_then(|o| text[o..].strip_prefix(quote))
+        .is_some_and(|s| s.starts_with(char::is_alphanumeric))
+}
+
+// Where a YAML block scalar (`password: |`) ends: after its first text line and
+// every later one blank or indented past the line its value starts on.
+fn block_scalar_end(text: &str, start: usize) -> Option<usize> {
+    let header = text[start..].split('\n').next()?;
+    let marker = header
+        .split('#')
+        .next()?
+        .trim_end()
+        .strip_prefix(['|', '>'])?;
+    if !marker.chars().all(|ch| matches!(ch, '+' | '-' | '0'..='9')) {
+        return None;
+    }
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let key = text[..start].rfind('\n').map_or(0, |at| at + 1);
+    let key = indent(&text[key..start]);
+    let mut end = start + header.len();
+    let mut begun = false;
+    for line in text[end..].split_inclusive('\n') {
+        let blank = line.trim().is_empty();
+        if begun && !blank && indent(line) <= key {
             break;
         }
-        if matches!(ch, '{' | '[' | '"' | '\'') {
-            let Some(end) = structured_end(remaining, scan, false) else {
-                return text.len();
-            };
-            remaining = &remaining[end..];
-        } else {
-            remaining = &remaining[ch.len_utf8()..];
-        }
+        begun |= !blank;
+        end += line.len();
     }
-    text.len() - remaining.len()
+    Some(start + text[start..end].trim_end().len())
 }
 
 fn compile_pattern(pattern: &str) -> Result<Regex> {
@@ -332,9 +416,7 @@ fn compile_pattern(pattern: &str) -> Result<Regex> {
 
 fn compile_paths(cx: &Bootstrap, project_roots: &[String]) -> Result<Vec<Regex>> {
     let mut roots = vec![cx.home.clone(), cx.cwd.clone()];
-    for root in project_roots {
-        roots.push(root.into());
-    }
+    roots.extend(project_roots.iter().map(Into::into));
     for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
         if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
             roots.push(value.into());
@@ -380,9 +462,8 @@ fn compile_remotes(remotes: &[String]) -> Result<Vec<Regex>> {
     }
     remote_values.sort_by_key(|value| std::cmp::Reverse(value.len()));
     remote_values.dedup();
-    let mut remote_patterns = Vec::new();
-    for remote in remote_values {
-        remote_patterns.push(compile_pattern(&format!("(?i){}", regex::escape(&remote)))?);
-    }
-    Ok(remote_patterns)
+    remote_values
+        .iter()
+        .map(|remote| compile_pattern(&format!("(?i){}", regex::escape(remote))))
+        .collect()
 }

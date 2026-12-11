@@ -102,8 +102,13 @@ impl ProviderIoPlatform for Io {
     fn finish_input<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+    /// Closing the host's own pipe ends ends its reads, whoever else holds them.
     fn close<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async {
+            let _ = self.output.send(StreamRead::Eof);
+            let _ = self.error.send(StreamRead::Eof);
+            Ok(())
+        })
     }
 }
 fn cx() -> Check<CallContext> {
@@ -410,5 +415,34 @@ async fn an_incomplete_stdout_eof_still_lets_the_owner_close_complete() -> Check
         .failure
         .ok_or("the incomplete EOF was not recorded")?;
     assert!(!failure.message().is_empty());
+    Ok(())
+}
+
+/// An owner's release cannot wait for an exit that may never be proved: with
+/// the agent still holding stdout open, the drain alone expires, and closing
+/// the host's own end settles the interrupted prompt for capture instead.
+#[tokio::test]
+async fn releasing_an_acp_agent_that_holds_stdout_settles_its_interrupted_prompt() -> Check {
+    let f = Fixture::ready().await?;
+    let request = f.prompt().await?;
+    let before = f.session.observe()?.processed;
+    f.emit(update(json!({"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":"partial"}})))?;
+    eventually(|| f.session.observe().is_ok_and(|s| s.processed > before)).await?;
+    let brief = CallContext::new(Generation::new(1)?, Duration::from_millis(100));
+    assert!(f.session.drain_stream(&brief).await.is_err());
+    assert!(f.session.interrupted_prefix().is_err());
+    f.session.close(cx()?).await?;
+    f.session.drain_stream(&cx()?).await?;
+    let (_, prefix) = f
+        .session
+        .interrupted_prefix()?
+        .ok_or("the interrupted prompt was lost")?;
+    assert!(prefix.to_string().contains("partial"), "{prefix}");
+    assert!(!prefix["failure"].is_null(), "{prefix}");
+    assert!(!f.session.observe()?.completed.contains(&request));
+    // A retried release repeats the close and drain.
+    f.session.close(cx()?).await?;
+    f.session.drain_stream(&cx()?).await?;
     Ok(())
 }

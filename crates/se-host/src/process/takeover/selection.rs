@@ -248,6 +248,14 @@ impl LaunchCoordinator {
         if plan.replayed {
             return Ok(None);
         }
+        crate::project_instructions::refuse_private_resume(
+            &self.store,
+            deadline,
+            &self.options.configuration,
+            plan,
+            admission,
+        )
+        .await?;
         let images = if plan.profile.provider == se_store::Provider::Grapt {
             Some(self.preflight_grapt(plan, deadline).await?)
         } else {

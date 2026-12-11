@@ -563,7 +563,7 @@ impl Session {
                 .map_err(|_| failure("ACP drain", "stream observation closed"))?;
         }
     }
-    /// Call only after witnessed native exit and drain. This is a provisional
+    /// Call only after the stream is drained. This is a provisional
     /// prefix, never a completed turn or proof the offered input was accepted.
     pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
         let transport = self.connection.diagnostics()?;

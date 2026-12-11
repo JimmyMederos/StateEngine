@@ -210,6 +210,8 @@ impl LaunchCoordinator {
     ) -> Result<()> {
         if work.meta.capture
             && work.session.activated
+            // A release never waits for capture its owner's receipt reports failed.
+            && !(work.custody.releasing && work.capture.failure.is_some())
             && let Some(binding) = work
                 .binding
                 .as_ref()

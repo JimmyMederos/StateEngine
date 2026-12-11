@@ -87,6 +87,8 @@ pub(super) struct Retirement {
 #[derive(Default)]
 pub(super) struct Custody {
     pub released: bool,
+    /// Its owner is relinquishing this scope, whose exit may never be proved.
+    pub releasing: bool,
     /// Reconciled natively, leaving no live handle to release.
     pub reconciled: bool,
     pub witness: Option<se_proc::StopWitness>,
