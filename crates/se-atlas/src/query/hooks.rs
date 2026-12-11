@@ -11,7 +11,7 @@ use super::{
 };
 use crate::index::{Result, store::Reader};
 use rusqlite::params;
-use serde_json::Value;
+use se_types::code::AtlasPrincipal;
 use std::collections::HashSet;
 
 /// Importers and tests listed; the rest are counted.
@@ -31,16 +31,18 @@ pub struct Hooks {
     pub tests: Section<CoveringTest>,
     pub changes: Section<RecentChange>,
     /// Records that mention the defining files or symbols, each counted
-    /// once: project-visible ones, and restricted ones whose audience hint
-    /// names the viewer. A record the viewer is not named on is never
-    /// counted, so this never reveals that one exists.
+    /// once: project-visible ones, and restricted ones `viewer` may read. Any
+    /// other record is never counted, so this never reveals that one exists.
     pub mentions: usize,
 }
 
-/// Summarise the target for an edit hook, for `viewer`: a principal as the
-/// record feed writes it into `records.audience`, or `None` to count only
-/// project-visible records.
-pub fn hooks(reader: &Reader, target: &Target, viewer: Option<&Value>) -> Result<Answer<Hooks>> {
+/// Summarise the target for an edit hook, for `viewer`, or for `None` to count
+/// only project-visible records.
+pub fn hooks(
+    reader: &Reader,
+    target: &Target,
+    viewer: Option<&AtlasPrincipal>,
+) -> Result<Answer<Hooks>> {
     let snapshot = reader.snapshot()?;
     let target = match Answer::unresolved(resolve_in(&snapshot, target)?) {
         Ok(target) => target,
@@ -105,7 +107,7 @@ pub fn hooks(reader: &Reader, target: &Target, viewer: Option<&Value>) -> Result
 fn mention_count(
     conn: &rusqlite::Connection,
     target: &TargetOf,
-    viewer: Option<&Value>,
+    viewer: Option<&AtlasPrincipal>,
 ) -> Result<usize> {
     let mut select = conn.prepare_cached(
         "SELECT m.source_id, r.visibility='project', r.audience FROM mentions m
@@ -119,7 +121,7 @@ fn mention_count(
         })?;
         for row in rows {
             let (record, project, audience): (i64, bool, Option<Vec<u8>>) = row?;
-            if project || names(audience.as_deref(), viewer) {
+            if project || may_read(audience.as_deref(), viewer) {
                 records.insert(record);
             }
         }
@@ -127,13 +129,17 @@ fn mention_count(
     Ok(records.len())
 }
 
-/// Whether a restricted record's audience hint names `viewer`. A missing or
-/// unreadable audience names no one.
-fn names(audience: Option<&[u8]>, viewer: Option<&Value>) -> bool {
-    let (Some(audience), Some(viewer)) = (audience, viewer) else {
-        return false;
-    };
-    serde_json::from_slice::<Vec<Value>>(audience).is_ok_and(|keys| keys.contains(viewer))
+/// Whether `viewer` may read a restricted record, as core's read policy has
+/// it: the owner reads the whole project, an agent what its audience hint
+/// names (a missing or unreadable one names no one), others nothing.
+fn may_read(audience: Option<&[u8]>, viewer: Option<&AtlasPrincipal>) -> bool {
+    match viewer {
+        Some(AtlasPrincipal::Human(_)) => true,
+        Some(viewer @ AtlasPrincipal::Agent(_)) => audience
+            .and_then(|keys| serde_json::from_slice::<Vec<AtlasPrincipal>>(keys).ok())
+            .is_some_and(|keys| keys.contains(viewer)),
+        Some(AtlasPrincipal::Guest | AtlasPrincipal::Remote(_)) | None => false,
+    }
 }
 
 #[cfg(test)]

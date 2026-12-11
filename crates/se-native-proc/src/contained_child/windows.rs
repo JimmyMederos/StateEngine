@@ -228,7 +228,7 @@ fn build_win_cmdline(command: &OsStr, args: &[OsString]) -> Vec<u16> {
 }
 
 /// Win32 requires an environment block sorted by name, case-insensitively.
-fn build_win_env_block(entries: &[(OsString, OsString)]) -> Vec<u16> {
+pub(crate) fn environment_block(entries: &[(OsString, OsString)]) -> Vec<u16> {
     let upper = |u: u16| u8::try_from(u).map_or(u, |b| u16::from(b.to_ascii_uppercase()));
     let mut sorted: Vec<_> = entries.iter().collect();
     sorted.sort_by_cached_key(|(k, _)| k.encode_wide().map(upper).collect::<Vec<u16>>());
@@ -262,7 +262,7 @@ impl Inner {
         let (stderr_read, stderr_write) = create_inheritable_pipe()?;
 
         let cmdline = build_win_cmdline(&spec.command, &spec.args);
-        let env_block = build_win_env_block(&build_sanitized_env(&spec.env));
+        let env_block = environment_block(&build_sanitized_env(&spec.env));
         let mut cwd_wide: Vec<u16> = spec.cwd.as_os_str().encode_wide().collect();
         cwd_wide.push(0);
 

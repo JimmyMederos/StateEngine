@@ -42,17 +42,17 @@ fn an_import_written_before_its_target_reaches_impact_and_hooks() -> TestResult 
     let later = Instant::now() + Duration::from_secs(30);
     let found = live
         .root()?
-        .hook_symbol("linked", &HookRead::new(&viewer, later)?)?
+        .hook_symbol("linked", &HookRead::new(viewer.clone(), later))?
         .ok_or("the symbol must resolve")?;
     assert_eq!(found.callers, ["src/a.js"]);
     // A read at a passed deadline is cut short or ends alone; either way
     // the pooled reader keeps no interrupt, so the next hook answers.
-    let passed = HookRead::new(&viewer, Instant::now())?;
+    let passed = HookRead::new(viewer.clone(), Instant::now());
     for _ in 0..3 {
         let _ = live.root()?.hook_symbol("linked", &passed);
         let again = live
             .root()?
-            .hook_symbol("linked", &HookRead::new(&viewer, later)?)?;
+            .hook_symbol("linked", &HookRead::new(viewer.clone(), later))?;
         assert_eq!(
             again.map(|found| found.callers),
             Some(vec!["src/a.js".to_owned()])

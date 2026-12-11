@@ -23,7 +23,7 @@ mod capture_fixture;
 mod host_fixture;
 mod support;
 
-use se_atlas_host::service::{RecordCheck, Root, RootSpec};
+use se_atlas_host::service::{HookRead, RecordCheck, Root, RootSpec};
 use se_atlas_host::{
     atlas_owner::{
         Service,
@@ -66,7 +66,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const SERVICE_FILE: &str = "src/service.rs";
@@ -405,6 +405,27 @@ fn assert_edit_hidden(f: &Fixture, host: &FeedHost, root: &Root) -> Check {
     Ok(())
 }
 
+/// An adopted session's hook reads as the owner, who may read every record;
+/// another agent's hook must not learn that this one exists.
+fn assert_hook_mentions(f: &Fixture, root: &Root) -> Check {
+    for (viewer, mentions) in [
+        (AtlasPrincipal::Human(f.owner.clone()), 1),
+        (AtlasPrincipal::Agent(f.a.clone()), 1),
+        (AtlasPrincipal::Agent(f.b.clone()), 0),
+        (AtlasPrincipal::Guest, 0),
+    ] {
+        let read = HookRead::new(viewer.clone(), Instant::now() + Duration::from_secs(30));
+        let found = root
+            .hook_symbol("serve", &read)?
+            .ok_or("the edited symbol must resolve")?;
+        if found.mentions != mentions {
+            let seen = found.mentions;
+            return Err(format!("{viewer:?} counted {seen} mentions, not {mentions}").into());
+        }
+    }
+    Ok(())
+}
+
 fn assert_sql(state_dir: &Path, fact: &TurnFact, agent: &AgentId) -> Check {
     let db = support::epoch_db_path(state_dir)?;
     let conn = rusqlite::Connection::open(&db)?;
@@ -499,6 +520,16 @@ fn assert_sql_touch(conn: &rusqlite::Connection, fact: &TurnFact, agent: &AgentI
     if restricted.is_none() {
         return Err("the restricted edit touch must point at its record".into());
     }
+    let recent: i64 = conn.query_row(
+        "SELECT count(*) FROM activity a JOIN touches t USING(target_kind, target_key)
+         JOIN records r ON r.id = t.source_record
+         WHERE r.record_id = ?1 AND a.last_touch_unix_ms = t.at_unix_ms",
+        rusqlite::params![fact.key.as_str()],
+        |row| row.get(0),
+    )?;
+    if recent != 1 {
+        return Err(format!("expected one activity row for the edit, found {recent}").into());
+    }
     Ok(())
 }
 
@@ -558,6 +589,7 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
     assert_edit_visible(&f, &feed_host, &root, &fact)?;
     assert_edit_hidden(&f, &feed_host, &root)?;
     assert_sql(&state_dir, &fact, &f.a)?;
+    assert_hook_mentions(&f, &root)?;
     root.stop(support::STOP_TIMEOUT)?;
     Ok(())
 }

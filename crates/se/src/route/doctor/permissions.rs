@@ -74,7 +74,7 @@ fn describe(
     );
     value.expected = Some(
         if kind == PermissionKind::Directory {
-            "Current OS owner; exact owner-only directory protection (Unix 0700)"
+            "Current OS owner; exact owner-only directory protection (Unix 0700, no Linux default ACL)"
         } else {
             "Current OS owner; owner-only file protection (Unix 0600, or 0700 retaining existing owner execute access)"
         }

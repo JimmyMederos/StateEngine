@@ -16,10 +16,6 @@ from native_payload import publish
 from release_archive import digest, extract
 
 HERE = Path(__file__).resolve().parent
-REPOSITORY = {
-    "type": "git",
-    "url": "git+https://github.com/StateEngine/StateEngine.git",
-}
 PLATFORMS = {
     "linux-x64": "x86_64-unknown-linux-gnu",
     "win32-x64": "x86_64-pc-windows-msvc",
@@ -56,6 +52,8 @@ def prepare(release_directory, output, repository_url=DEFAULT_REPOSITORY_URL):
     repo_url = repository_url.rstrip("/")
     if not REPOSITORY_URL_RE.fullmatch(repo_url):
         raise ValueError("release repository URL must name a GitHub repository")
+    # npm provenance requires the manifest to name the repository that built it.
+    repository = {"type": "git", "url": f"git+{repo_url}.git"}
     base = repo_url + "/releases/download/" + release["tag"]
     if release["base_url"] != base:
         raise ValueError("release URL differs from the version tag")
@@ -98,7 +96,7 @@ def prepare(release_directory, output, repository_url=DEFAULT_REPOSITORY_URL):
                         "license": license_id,
                         "description": "Native StateEngine payload", "os": [operating_system],
                         "cpu": [cpu], "files": ["payload"],
-                        "repository": REPOSITORY}
+                        "repository": repository}
             if operating_system == "linux":
                 metadata["libc"] = ["glibc"]
             document(package / "package.json", metadata)
@@ -115,7 +113,7 @@ def prepare(release_directory, output, repository_url=DEFAULT_REPOSITORY_URL):
             "license": license_id,
             "description": "StateEngine native command-line interface", "bin": {"se": "bin/se.mjs"},
             "engines": {"node": ">=18"}, "files": ["bin", "platforms.json", "LICENSE", "README.md"],
-            "repository": REPOSITORY,
+            "repository": repository,
             "optionalDependencies": {pin["package"]: release["version"] for pin in pins.values()},
         })
         document(wrapper / "platforms.json", {"source_commit": release["source_commit"], "platforms": pins})

@@ -107,29 +107,38 @@ fn assert_label_readback(file: &File, descriptor: &Descriptor) -> Check {
     let mut ace = ptr::null_mut();
     // SAFETY: retained queried SACL and writable ACE output.
     assert_ne!(unsafe { GetAce(sacl, 0, &mut ace) }, 0);
-    // SAFETY: the independently queried mandatory ACE has this native layout.
-    let actual = unsafe { &*ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>() };
+    let ace = ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
+    // SAFETY: GetAce returned a complete ACE header inside the retained ACL.
+    let header = unsafe { (&raw const (*ace).Header).read() };
     assert_eq!(
-        actual.Header.AceType, 0x11,
+        header.AceType, 0x11,
         "fixture label normalized into another ACE type"
     );
     let expected = descriptor.acl(true)?;
     let mut expected_ace = ptr::null_mut();
     // SAFETY: retained fixture SDDL ACL and writable ACE output.
     assert_ne!(unsafe { GetAce(expected, 0, &mut expected_ace) }, 0);
-    // SAFETY: SDDL ML ACE supplies this exact native layout.
-    let expected = unsafe { &*expected_ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>() };
-    assert_eq!(
-        actual.Header.AceFlags, expected.Header.AceFlags,
-        "fixture flags changed"
-    );
-    assert_eq!(actual.Mask, expected.Mask, "fixture mask changed");
+    let expected_ace = expected_ace.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
+    // SAFETY: the SDDL ML ACE starts with this header inside its retained ACL.
+    let expected = unsafe { (&raw const (*expected_ace).Header).read() };
+    assert_eq!(header.AceFlags, expected.AceFlags, "fixture flags changed");
+    // SAFETY: the SDDL and its type-checked readback are both label ACEs, whose
+    // fixed part holds the mask.
+    let masks = unsafe {
+        [
+            (&raw const (*ace).Mask).read(),
+            (&raw const (*expected_ace).Mask).read(),
+        ]
+    };
+    assert_eq!(masks[0], masks[1], "fixture mask changed");
     assert_ne!(
-        // SAFETY: both retained mandatory ACEs contain valid SIDs.
+        // SAFETY: both retained ACEs hold a valid variable-length SID. No
+        // reference narrows the pointers to `SidStart`'s one declared u32, so
+        // each keeps its whole ACL's provenance.
         unsafe {
             EqualSid(
-                (&raw const actual.SidStart).cast_mut().cast(),
-                (&raw const expected.SidStart).cast_mut().cast(),
+                (&raw mut (*ace).SidStart).cast(),
+                (&raw mut (*expected_ace).SidStart).cast(),
             )
         },
         0,

@@ -223,12 +223,11 @@ fn link(
                 ORDER BY at_unix_ms DESC, ordinal DESC LIMIT ?3)",
             params![kind, key, TOUCHES_PER_TARGET],
         )?;
-        // The summary leaves restricted records out; core checks them per viewer.
+        // Owner-wide, restricted records included: a per-viewer reader uses `touches`.
         tx.execute(
             "INSERT INTO activity(target_kind, target_key, last_touch_unix_ms, inbound_resolved)
              SELECT ?1, ?2, max(at_unix_ms), 0 FROM touches
-             WHERE target_kind=?1 AND target_key=?2 AND restricted_record IS NULL
-             GROUP BY target_kind, target_key
+             WHERE target_kind=?1 AND target_key=?2 GROUP BY target_kind, target_key
              ON CONFLICT(target_kind, target_key) DO UPDATE
                SET last_touch_unix_ms=excluded.last_touch_unix_ms",
             params![kind, key],
@@ -352,14 +351,12 @@ fn refresh(tx: &Transaction<'_>, keys: &[(String, Vec<u8>)]) -> rusqlite::Result
     for (kind, key) in keys {
         tx.execute(
             "DELETE FROM activity WHERE target_kind=?1 AND target_key=?2 AND inbound_resolved=0
-               AND NOT EXISTS(SELECT 1 FROM touches WHERE target_kind=?1 AND target_key=?2
-                                AND restricted_record IS NULL)",
+               AND NOT EXISTS(SELECT 1 FROM touches WHERE target_kind=?1 AND target_key=?2)",
             params![kind, key],
         )?;
         tx.execute(
             "UPDATE activity SET last_touch_unix_ms=(SELECT max(at_unix_ms) FROM touches
-               WHERE target_kind=?1 AND target_key=?2 AND restricted_record IS NULL)
-             WHERE target_kind=?1 AND target_key=?2",
+               WHERE target_kind=?1 AND target_key=?2) WHERE target_kind=?1 AND target_key=?2",
             params![kind, key],
         )?;
     }

@@ -4,8 +4,8 @@ pub(crate) mod console;
 pub(crate) mod iocp_slot;
 pub(crate) mod job;
 pub(crate) use se_native_ipc::windows_process::{
-    Error, acl, allocation, attributes, handle, parent, parents, process_sid, process_start, query,
-    sid_text,
+    Error, acl, allocation, attributes, creation_order, handle, parent, parents, process_sid,
+    process_start, query, sid_text,
 };
 use std::{fs::File, io, os::windows::io::AsRawHandle, path::Path};
 use windows_sys::Win32::Storage::FileSystem::*;

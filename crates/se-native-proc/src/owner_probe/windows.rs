@@ -1,5 +1,6 @@
 use super::*;
 use crate::ScopeIdentity;
+use se_native_ipc::creation_order::CreationOrder;
 use std::{
     collections::BTreeMap,
     os::windows::{
@@ -112,6 +113,12 @@ fn stamp(pid: ProcessId, parent: ProcessId, process: &OwnedHandle) -> Result<Pro
         start: StartIdentity::Windows { creation_filetime },
     })
 }
+/// Where a retained process falls in this boot's creation order.
+fn order(process: &OwnedHandle) -> Result<CreationOrder> {
+    // SAFETY: `process` is a retained query-capable process handle.
+    unsafe { crate::windows_native::creation_order(process.as_raw_handle()) }
+        .map_err(|e| native(e.operation, e.source))
+}
 pub(super) fn console_presence() -> Result<(bool, bool)> {
     Ok((console(STD_INPUT_HANDLE)?, console(STD_OUTPUT_HANDLE)?))
 }
@@ -214,16 +221,8 @@ fn walk(target: ProcessId, records: &[ProcessRecord]) -> Result<Ancestry> {
         // and a reused creator may have appeared after the snapshot. Check the
         // actual retained object's birth/liveness before requiring a live row.
         let observed = stamp(pid, ProcessId(0), &process)?;
-        if let Some((child, _)) = ancestry.last()
-            && let (
-                StartIdentity::Windows {
-                    creation_filetime: parent,
-                },
-                StartIdentity::Windows {
-                    creation_filetime: child,
-                },
-            ) = (&observed.start, &child.start)
-            && parent > child
+        if let Some((_, child)) = ancestry.last()
+            && !order(&process)?.precedes(order(child)?)
         {
             break;
         }
@@ -247,19 +246,6 @@ fn walk(target: ProcessId, records: &[ProcessRecord]) -> Result<Ancestry> {
         }
         let parent = parent(pid, &process, &mut fallback)?;
         let value = stamp(pid, ProcessId(parent), &process)?;
-        if let Some((child, _)) = ancestry.last()
-            && let (
-                StartIdentity::Windows {
-                    creation_filetime: a,
-                },
-                StartIdentity::Windows {
-                    creation_filetime: b,
-                },
-            ) = (&value.start, &child.start)
-            && a > b
-        {
-            break;
-        }
         pid = value.parent;
         ancestry.push((value, process));
     }

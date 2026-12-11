@@ -2,8 +2,10 @@
 //! typed adapters add their own operation context without copying native walks.
 pub use se_native_path::windows::{acl, allocation};
 pub use se_state_files::windows_attributes::{self as attributes, Error};
+mod creation;
 mod parent;
 mod process_query;
+pub use creation::creation_order;
 pub use parent::parent;
 pub use process_query::{Query, check_mapped_executable, maps_executable, query};
 use std::{

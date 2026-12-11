@@ -12,11 +12,31 @@ pub(super) fn lock(path: &Path) -> Result<Vec<File>> {
     let mut files = Vec::with_capacity(parents.len() + 1);
     // Lock from the volume/share root down. Each subsequent open is reached
     // through already-held components, so a directory rename cannot redirect it.
-    for directory in parents {
+    for directory in &parents {
         files.push(open(directory, true)?);
     }
-    files.push(open(path, false)?);
+    let image = open(path, false)?;
+    // Until its child was pinned, an empty ancestor could still become a link.
+    for (file, directory) in files.iter().zip(&parents) {
+        verify_component(file, directory, true)?;
+    }
+    files.push(image);
     Ok(files)
+}
+
+/// Refuses a held component that is now a reparse point or another kind.
+fn verify_component(file: &File, path: &Path, directory: bool) -> Result<()> {
+    let info = crate::windows_native::file_information(file)
+        .map_err(|error| io_error("inspect executable path component", path, error))?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
+    {
+        return Err(unsafe_path(
+            "executable path component changed kind or is a reparse point",
+            path,
+        ));
+    }
+    Ok(())
 }
 
 fn open(path: &Path, directory: bool) -> Result<File> {
@@ -38,7 +58,8 @@ fn open(path: &Path, directory: bool) -> Result<File> {
     // `FILE_WRITE_DATA`, so read-only sharing on ancestors like the temp folder
     // collided with unrelated renames. Each held directory contains the next
     // held component, and NTFS refuses link reparse points on non-empty
-    // directories; the image shares reads only. Handles live through creation.
+    // directories, so `lock` re-verifies each once its child is held; the
+    // image shares reads only. Handles live through creation.
     let raw = unsafe {
         CreateFileW(
             name.as_ptr(),
@@ -59,15 +80,6 @@ fn open(path: &Path, directory: bool) -> Result<File> {
     }
     // SAFETY: successful CreateFileW transferred one unique owned handle.
     let file = unsafe { File::from_raw_handle(raw) };
-    let info = crate::windows_native::file_information(&file)
-        .map_err(|error| io_error("inspect executable path component", path, error))?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
-    {
-        return Err(unsafe_path(
-            "executable path component changed kind or is a reparse point",
-            path,
-        ));
-    }
+    verify_component(&file, path, directory)?;
     Ok(file)
 }

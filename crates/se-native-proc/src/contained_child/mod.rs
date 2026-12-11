@@ -10,7 +10,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -92,19 +92,21 @@ fn build_sanitized_env(overrides: &[(OsString, OsString)]) -> Vec<(OsString, OsS
 
 /// Win32 strings and the environment block end at the first NUL, so one would
 /// hide `evil.bat\0.exe` from `refuse_batch_script` or cut the block short.
-fn refuse_embedded_nul(spec: &ContainedChildSpec) -> io::Result<()> {
-    let fields = [
-        ("command", spec.command.as_os_str()),
-        ("working directory", spec.cwd.as_os_str()),
-    ]
-    .into_iter()
-    .chain(spec.args.iter().map(|arg| ("argument", arg.as_os_str())))
-    .chain(spec.env.iter().flat_map(|(name, value)| {
-        [
-            ("environment name", name.as_os_str()),
-            ("environment value", value.as_os_str()),
-        ]
-    }));
+pub(crate) fn refuse_embedded_nul(
+    command: &OsStr,
+    cwd: &Path,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> io::Result<()> {
+    let fields = [("command", command), ("working directory", cwd.as_os_str())]
+        .into_iter()
+        .chain(args.iter().map(|arg| ("argument", arg.as_os_str())))
+        .chain(env.iter().flat_map(|(name, value)| {
+            [
+                ("environment name", name.as_os_str()),
+                ("environment value", value.as_os_str()),
+            ]
+        }));
     for (field, text) in fields {
         if text.as_encoded_bytes().contains(&0) {
             return Err(io::Error::new(
@@ -119,7 +121,7 @@ fn refuse_embedded_nul(spec: &ContainedChildSpec) -> io::Result<()> {
 /// `CreateProcessW` runs `.bat`/`.cmd` through `cmd.exe`, which ignores argv
 /// quoting (CVE-2024-24576); trailing dots/spaces, `C:` and `::$DATA` hide it.
 #[cfg(any(windows, test))]
-fn refuse_batch_script(command: &OsStr) -> io::Result<()> {
+pub(crate) fn refuse_batch_script(command: &OsStr) -> io::Result<()> {
     let text = command.to_string_lossy().to_ascii_lowercase();
     let leaf = text.rsplit(['\\', '/']).next().unwrap_or_default();
     let mut parts = leaf
@@ -143,6 +145,8 @@ mod windows;
 use unix as imp;
 #[cfg(windows)]
 use windows as imp;
+#[cfg(windows)]
+pub(crate) use windows::environment_block;
 
 /// Thread-safe handle that terminates the contained process tree without
 /// blocking behind `wait()`.
@@ -172,7 +176,7 @@ impl ContainedChild {
     /// Spawn a contained child process with sanitized baseline environment,
     /// piped stdout/stderr, and null stdin.
     pub fn spawn(spec: ContainedChildSpec) -> io::Result<(Self, File, File)> {
-        refuse_embedded_nul(&spec)?;
+        refuse_embedded_nul(&spec.command, &spec.cwd, &spec.args, &spec.env)?;
         let (inner, stdout, stderr) = imp::Inner::spawn(spec)?;
         Ok((Self(inner), stdout, stderr))
     }
@@ -244,7 +248,8 @@ mod tests {
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{case:?}");
             assert!(refused.to_string().contains("NUL"), "{case:?}: {refused}");
         }
-        refuse_embedded_nul(&spec("tool"))
+        let plain = spec("tool");
+        refuse_embedded_nul(&plain.command, &plain.cwd, &plain.args, &plain.env)
     }
 
     #[test]

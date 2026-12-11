@@ -118,7 +118,7 @@ fn create(
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let environment = environment_block(spec);
+    let environment = crate::contained_child::environment_block(&spec.environment.entries);
     // SAFETY: native process output POD is writable and owned only after successful creation.
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     // SAFETY: exact installed application, owned terminated argv/env, explicit
@@ -180,24 +180,6 @@ fn process_attributes<'a>(
         )
         .map_err(|e| fail(e.operation, e.source))?;
     Ok(attributes)
-}
-
-/// A sorted, double-terminated UTF-16 environment block.
-fn environment_block(spec: &RuntimeLaunchSpec) -> Vec<u16> {
-    let mut sorted: Vec<_> = spec.environment.entries.iter().collect();
-    sorted.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
-    let mut environment = Vec::new();
-    for (key, value) in sorted {
-        environment.extend(key.encode_wide());
-        environment.push(b'=' as u16);
-        environment.extend(value.encode_wide());
-        environment.push(0);
-    }
-    if environment.is_empty() {
-        environment.push(0);
-    }
-    environment.push(0);
-    environment
 }
 
 /// Handles are about to close in the parent, regardless of native outcome.

@@ -86,15 +86,16 @@ impl Pending {
                 Ok(records::Fed::Indexing) => return self.back_off(pass, true),
                 Err(error) => {
                     super::report("Code index record feed paused", &error);
-                    // A rebuild that began after the summary was read holds the writer too.
-                    return self.back_off(pass, records::rebuilding(&self.root));
+                    // A writer busy with its own batch is not a failed feed.
+                    let summary = self.root.summary();
+                    return self.back_off(pass, summary.is_ok_and(|s| records::busy(&s.state)));
                 }
             }
         }
     }
 
-    fn back_off(&mut self, pass: &mut Pass, rebuilding: bool) -> bool {
-        self.retry = next_retry(self.retry, rebuilding);
+    fn back_off(&mut self, pass: &mut Pass, busy: bool) -> bool {
+        self.retry = next_retry(self.retry, busy);
         if let Some((at, _, _)) = self.retry {
             pass.schedule(at);
         }
@@ -102,12 +103,12 @@ impl Pending {
     }
 }
 
-/// The next attempt; rebuild polling backs off without spending failure retries.
-fn next_retry(retry: Option<Retry>, rebuilding: bool) -> Option<Retry> {
-    let (failures, rebuilds) = retry.map_or((0, 0), |(_, f, r)| (f, r));
-    if rebuilding {
-        let delay = RETRIES[rebuilds.min(RETRIES.len() - 1)];
-        return Some((Instant::now() + delay, failures, rebuilds.saturating_add(1)));
+/// The next attempt; polling a busy writer backs off without spending failure retries.
+fn next_retry(retry: Option<Retry>, busy: bool) -> Option<Retry> {
+    let (failures, polls) = retry.map_or((0, 0), |(_, f, p)| (f, p));
+    if busy {
+        let delay = RETRIES[polls.min(RETRIES.len() - 1)];
+        return Some((Instant::now() + delay, failures, polls.saturating_add(1)));
     }
     retry_delay(failures).map(|delay| (Instant::now() + delay, failures + 1, 0))
 }
@@ -117,10 +118,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rebuilding_writer_keeps_its_feed_queued_while_failures_run_out() {
+    fn a_busy_writer_keeps_its_feed_queued_while_failures_run_out() {
         let exhaust = |start| RETRIES.iter().fold(start, |r, _| next_retry(r, false));
         assert!(exhaust(None).is_some_and(|r| next_retry(Some(r), false).is_none()));
-        let rebuilding = (0..12).fold(None, |r, _| next_retry(r, true));
+        let updating = se_types::code::IndexState::Updating {
+            pending_files: 1,
+            pending_change_batches: 1,
+            discovery_complete: true,
+        };
+        let rebuilding = (0..12).fold(None, |r, _| next_retry(r, records::busy(&updating)));
         assert!(rebuilding.is_some_and(|(at, f, _)| f == 0 && at <= Instant::now() + RETRIES[3]));
         assert!(exhaust(rebuilding).is_some_and(|r| next_retry(Some(r), false).is_none()));
     }

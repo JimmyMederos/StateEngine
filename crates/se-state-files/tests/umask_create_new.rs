@@ -256,6 +256,13 @@ fn private_directory_rejects_inheritable_acl() -> Result<(), Box<dyn std::error:
     let private = scratch.path().join("private");
     std::fs::create_dir(&private)?;
     std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
+    let owner_only = || {
+        se_state_files::PermissionRepairPin::open(&private)?
+            .ok_or("private directory pin missing")?
+            .is_owner_only()
+            .map_err(Box::<dyn std::error::Error>::from)
+    };
+    assert!(owner_only()?);
     let file = std::fs::File::open(&private)?;
     let mut acl = 2u32.to_le_bytes().to_vec();
     // Linux xattr ACL v2: owner rwx, group r-x, and other r-x.
@@ -281,5 +288,16 @@ fn private_directory_rejects_inheritable_acl() -> Result<(), Box<dyn std::error:
         .err()
         .ok_or("accepted a private directory with a default ACL")?;
     assert_eq!(error.code, StateFileErrorCode::LocationUnsafe);
+    // The doctor's observation agrees with the check that repair must pass,
+    // and repair names the remedy a mode change cannot supply.
+    assert!(!owner_only()?);
+    let mut pin = se_state_files::PermissionRepairPin::open(&private)?
+        .ok_or("private directory pin missing")?;
+    let expected = pin.snapshot().clone();
+    let refused = pin
+        .tighten_owner_only(&expected)
+        .err()
+        .ok_or("reported a directory with a default ACL as repaired")?;
+    assert!(refused.to_string().contains("setfacl -k"), "{refused}");
     Ok(())
 }

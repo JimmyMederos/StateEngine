@@ -56,7 +56,7 @@ fn augment_v5<R: Snapshot>(
     // A mention count from a feed that lags core would be a guess.
     let counted = owner.records.is_root_current(project, &summary, ticket)?;
     let engine = owner.engine(project, root)?;
-    let hook = HookRead::new(&principal(admission)?, end)?;
+    let hook = HookRead::new(principal(admission)?, end);
     match &input.target {
         AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted, &hook),
         AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted, &hook),

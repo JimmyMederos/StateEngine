@@ -228,10 +228,21 @@ pub(super) fn check_directory_acl(file: &File, path: &Path) -> Result<()> {
     super::super::acl::verify_mutation_directory(file, path)
 }
 
+#[cfg(target_os = "linux")]
+pub(in crate::state_files) fn check_directory_acl(file: &File, path: &Path) -> Result<()> {
+    if !has_default_acl(file, path)? {
+        return Ok(());
+    }
+    Err(crate::state_files::unsafe_path(
+        "remove the inherited Linux default ACL with setfacl -k <dir> before using this directory",
+        path,
+    ))
+}
+
 /// A Linux default ACL can grant access to newly created descendants even
 /// when the directory's own access mode is private.
 #[cfg(target_os = "linux")]
-pub(in crate::state_files) fn check_directory_acl(file: &File, path: &Path) -> Result<()> {
+pub(super) fn has_default_acl(file: &File, path: &Path) -> Result<bool> {
     // SAFETY: retained directory fd and a NUL-terminated attribute name.
     // A null output with size zero queries presence without reading contents.
     let size = unsafe {
@@ -243,14 +254,11 @@ pub(in crate::state_files) fn check_directory_acl(file: &File, path: &Path) -> R
         )
     };
     if size >= 0 {
-        return Err(crate::state_files::unsafe_path(
-            "remove the inherited Linux default ACL with setfacl -k <dir> before using this directory",
-            path,
-        ));
+        return Ok(true);
     }
     let error = io::Error::last_os_error();
     if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
-        Ok(())
+        Ok(false)
     } else {
         Err(io_error("inspect pinned Linux default ACL", path, error))
     }

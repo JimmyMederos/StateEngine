@@ -149,34 +149,39 @@ impl Pin {
     }
     pub(in crate::state_files) fn verify_private(&self) -> Result<()> {
         let snapshot = self.snapshot()?;
-        let directory = snapshot.kind == PermissionKind::Directory;
-        if !self.is_owner_only()? {
+        if !owner_only_mode(&snapshot) {
             return Err(changed(
                 "exact documented owner-only mode was not retained",
                 &self.path,
             ));
         }
-        if directory {
-            // O_PATH pins cannot be queried by fgetxattr. Open "." from the
-            // retained directory for a metadata-capable descriptor.
-            // SAFETY: the retained directory fd and literal relative path are valid.
-            let raw = unsafe {
-                libc::openat(
-                    self.file.as_raw_fd(),
-                    c".".as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
-            };
-            let directory = super::super::owned(raw, "open pinned repair directory", &self.path)?;
-            return super::super::metadata(&directory, &self.path, true).map(|_| ());
+        if snapshot.kind == PermissionKind::Directory {
+            return super::super::metadata(&self.directory()?, &self.path, true).map(|_| ());
         }
         super::super::metadata(&self.file, &self.path, false).map(|_| ())
     }
     pub(in crate::state_files) fn is_owner_only(&self) -> Result<bool> {
         let snapshot = self.snapshot()?;
-        Ok(
-            matches!(snapshot.protection, PermissionProtection::UnixMode { mode, .. }
-            if mode == 0o700 || (snapshot.kind == PermissionKind::File && mode == 0o600)),
-        )
+        Ok(owner_only_mode(&snapshot)
+            && (snapshot.kind == PermissionKind::File
+                || !super::metadata::has_default_acl(&self.directory()?, &self.path)?))
     }
+
+    /// A metadata-capable descriptor: fgetxattr refuses O_PATH pins.
+    fn directory(&self) -> Result<File> {
+        // SAFETY: the retained directory fd and literal relative path are valid.
+        let raw = unsafe {
+            libc::openat(
+                self.file.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        super::super::owned(raw, "open pinned repair directory", &self.path)
+    }
+}
+
+fn owner_only_mode(snapshot: &PermissionSnapshot) -> bool {
+    matches!(snapshot.protection, PermissionProtection::UnixMode { mode, .. }
+        if mode == 0o700 || (snapshot.kind == PermissionKind::File && mode == 0o600))
 }

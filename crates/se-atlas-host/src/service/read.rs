@@ -40,24 +40,21 @@ pub struct HookSymbol {
     pub line: u32,
     /// Files importing the defining file and holding the name.
     pub callers: Vec<String>,
-    /// Project-visible records mentioning the symbol or its file.
+    /// Records the viewer may read that mention the symbol or its file.
     pub mentions: usize,
 }
 
 /// Who an edit hook reads for, and when its answer stops being useful.
 pub struct HookRead {
-    /// The viewer as the record feed writes it into a record's audience:
-    /// restricted records count toward mentions only when they name it.
-    viewer: serde_json::Value,
+    /// Restricted records count toward mentions only where it may read them.
+    viewer: AtlasPrincipal,
     /// Store reads are interrupted, and lock waits cut short, here.
     deadline: Instant,
 }
 
 impl HookRead {
-    pub fn new(viewer: &AtlasPrincipal, deadline: Instant) -> Result<Self> {
-        let viewer = serde_json::to_value(viewer)
-            .map_err(|e| se_types::SeError::invalid("Atlas hook viewer", &e.to_string()))?;
-        Ok(Self { viewer, deadline })
+    pub fn new(viewer: AtlasPrincipal, deadline: Instant) -> Self {
+        Self { viewer, deadline }
     }
 }
 

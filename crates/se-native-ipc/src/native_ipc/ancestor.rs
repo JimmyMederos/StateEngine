@@ -17,37 +17,37 @@ pub fn provider_ancestor(
         bound,
     )?;
     let mut pid = peer.pid();
-    let mut chain: Vec<(u32, se_types::StartIdentity, Option<NativeIpcPeer>)> = Vec::new();
+    let mut chain: Vec<(u32, Birth, Option<NativeIpcPeer>)> = Vec::new();
     for _ in 0..64 {
         bound
             .remaining()
             .map_err(|e| error("provider ancestry deadline", e))?;
-        let (started, stored, matched) = observe_step(pid, peer, &expected, &expected_hash, bound)?;
+        let (birth, stored, matched) = observe_step(pid, peer, &expected, &expected_hash, bound)?;
         if chain.is_empty()
             && stored
                 .as_ref()
-                .map_or(&started != peer.started(), |s| !same_birth(s, peer))
+                .map_or(&birth.started != peer.started(), |s| !same_birth(s, peer))
         {
             return Err(changed("hook peer incarnation changed"));
         }
         if chain
             .last()
-            .is_some_and(|(_, child, _)| !predates(&started, child))
+            .is_some_and(|(_, child, _)| !predates(&birth, child))
         {
             return Err(changed("provider parent PID was reused"));
         }
-        chain.push((pid, started, stored));
+        chain.push((pid, birth, stored));
         if let Some(candidate) = matched {
             // Reobserve every retained birth and edge; a stale parent PID is
             // not ancestry, even when it now names the configured image.
-            for (index, (orig_pid, orig_started, orig_peer)) in chain.iter().enumerate() {
+            for (index, (orig_pid, orig, orig_peer)) in chain.iter().enumerate() {
                 let birth_ok = match orig_peer {
                     _ if index + 1 == chain.len() => same_birth(
                         &observe(candidate.pid(), peer.principal(), bound)?,
                         &candidate,
                     ),
-                    Some(orig) => same_birth(&observe(*orig_pid, peer.principal(), bound)?, orig),
-                    None => &observe_birth(*orig_pid, peer.principal(), bound)? == orig_started,
+                    Some(seen) => same_birth(&observe(*orig_pid, peer.principal(), bound)?, seen),
+                    None => observe_birth(*orig_pid, peer.principal(), bound)? == *orig,
                 };
                 let parent_ok = chain
                     .get(index + 1)
@@ -68,11 +68,15 @@ pub fn provider_ancestor(
         "no same-owner configured native provider ancestor",
     ))
 }
-type Step = (
-    se_types::StartIdentity,
-    Option<NativeIpcPeer>,
-    Option<NativeIpcPeer>,
-);
+type Step = (Birth, Option<NativeIpcPeer>, Option<NativeIpcPeer>);
+/// A process's start identity and, on Windows, its place in creation order:
+/// the start alone is a wall-clock reading that a clock step can reverse.
+#[derive(Eq, PartialEq)]
+pub(super) struct Birth {
+    pub started: se_types::StartIdentity,
+    #[cfg(windows)]
+    pub order: crate::creation_order::CreationOrder,
+}
 fn observe_step(
     pid: u32,
     hook_peer: &NativeIpcPeer,
@@ -82,7 +86,7 @@ fn observe_step(
 ) -> IpcNativeResult<Step> {
     #[cfg(windows)]
     {
-        let (principal, started, path) = super::windows_peer::observe_birth(pid, true)?;
+        let (principal, birth, path) = super::windows_peer::observe_birth(pid, true)?;
         if &principal != hook_peer.principal() {
             return Err(changed("provider owner differs"));
         }
@@ -91,7 +95,7 @@ fn observe_step(
             .then(|| observe(pid, hook_peer.principal(), bound))
             .transpose()?
             .filter(|c| {
-                c.started() == &started
+                c.started() == &birth.started
                     && c.image()
                         .to_local()
                         .ok()
@@ -99,7 +103,7 @@ fn observe_step(
                         .is_some_and(matches_path)
                     && c.image_sha256() == *expected_hash
             });
-        Ok((started, None, matched))
+        Ok((birth, None, matched))
     }
     #[cfg(not(windows))]
     {
@@ -111,31 +115,31 @@ fn observe_step(
                 .map_err(|e| error("decode provider image", std::io::Error::other(e)))?
                 == expected
             && current.image_sha256() == *expected_hash;
-        let started = current.started().clone();
+        let birth = Birth {
+            started: current.started().clone(),
+        };
         Ok(if found {
-            (started, None, Some(current))
+            (birth, None, Some(current))
         } else {
-            (started, Some(current), None)
+            (birth, Some(current), None)
         })
     }
 }
-fn observe_birth(
-    pid: u32,
-    principal: &IpcPrincipal,
-    bound: &IpcIoBound,
-) -> IpcNativeResult<se_types::StartIdentity> {
+fn observe_birth(pid: u32, principal: &IpcPrincipal, bound: &IpcIoBound) -> IpcNativeResult<Birth> {
     bound
         .remaining()
         .map_err(|e| error("provider liveness deadline", e))?;
     #[cfg(windows)]
     {
-        let (owner, started, _) = super::windows_peer::observe_birth(pid, false)?;
+        let (owner, birth, _) = super::windows_peer::observe_birth(pid, false)?;
         (&owner == principal)
-            .then_some(started)
+            .then_some(birth)
             .ok_or_else(|| changed("provider owner differs"))
     }
     #[cfg(not(windows))]
-    Ok(observe(pid, principal, bound)?.started().clone())
+    Ok(Birth {
+        started: observe(pid, principal, bound)?.started().clone(),
+    })
 }
 fn same_birth(left: &NativeIpcPeer, right: &NativeIpcPeer) -> bool {
     left.pid() == right.pid()
@@ -143,18 +147,15 @@ fn same_birth(left: &NativeIpcPeer, right: &NativeIpcPeer) -> bool {
         && left.image() == right.image()
         && left.image_sha256() == right.image_sha256()
 }
-fn predates(parent: &se_types::StartIdentity, child: &se_types::StartIdentity) -> bool {
+#[cfg(windows)]
+fn predates(parent: &Birth, child: &Birth) -> bool {
+    parent.order.precedes(child.order)
+}
+#[cfg(not(windows))]
+fn predates(parent: &Birth, child: &Birth) -> bool {
     use se_types::StartIdentity as S;
-    match (parent, child) {
+    match (&parent.started, &child.started) {
         (S::Linux { start_ticks: a }, S::Linux { start_ticks: b }) => a <= b,
-        (
-            S::Windows {
-                creation_filetime: a,
-            },
-            S::Windows {
-                creation_filetime: b,
-            },
-        ) => a <= b,
         _ => false,
     }
 }
@@ -223,7 +224,7 @@ fn parent(pid: u32) -> IpcNativeResult<u32> {
 /// changes the path a running provider reports without ending it.
 pub fn provider_is_live(provider: &NativeIpcPeer, bound: &IpcIoBound) -> IpcNativeResult<bool> {
     match observe_birth(provider.pid(), provider.principal(), bound) {
-        Ok(started) => Ok(&started == provider.started()),
+        Ok(birth) => Ok(&birth.started == provider.started()),
         Err(error) if error.source.kind() == std::io::ErrorKind::NotFound => Ok(false),
         #[cfg(windows)]
         Err(error)

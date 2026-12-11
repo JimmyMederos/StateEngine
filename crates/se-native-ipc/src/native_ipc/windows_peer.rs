@@ -100,8 +100,11 @@ pub(super) fn observe(pid: u32, bound: &IpcIoBound) -> IpcNativeResult<NativeIpc
 pub(super) fn observe_birth(
     pid: u32,
     with_path: bool,
-) -> IpcNativeResult<(IpcPrincipal, StartIdentity, Option<PathBuf>)> {
+) -> IpcNativeResult<(IpcPrincipal, super::ancestor::Birth, Option<PathBuf>)> {
     let (process, sid, creation_filetime) = process_identity(pid)?;
+    // SAFETY: `process` is a retained PROCESS_QUERY_INFORMATION handle pinned above.
+    let order = unsafe { crate::windows_process::creation_order(process.as_raw_handle()) }
+        .map_err(|e| process_error(&process, error(e.operation, e.source)))?;
     let image = with_path
         .then(|| {
             // SAFETY: `process` is a retained PROCESS_QUERY_INFORMATION handle pinned above.
@@ -112,7 +115,10 @@ pub(super) fn observe_birth(
     check_live(&process)?;
     Ok((
         IpcPrincipal::Windows { sid },
-        StartIdentity::Windows { creation_filetime },
+        super::ancestor::Birth {
+            started: StartIdentity::Windows { creation_filetime },
+            order,
+        },
         image,
     ))
 }

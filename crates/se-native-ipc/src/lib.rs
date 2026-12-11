@@ -4,6 +4,8 @@
 //! proofs live in a focused OS crate without process-supervision coupling.
 
 mod canonical_path;
+#[cfg(any(windows, test))]
+pub mod creation_order;
 #[cfg(target_os = "linux")]
 pub mod linux_native;
 #[cfg(windows)]

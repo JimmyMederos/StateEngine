@@ -11,7 +11,7 @@ use se_atlas::query::{
     impact::{ImpactRequest, impact},
     refs::{RefsRequest, refs},
 };
-use serde_json::json;
+use se_types::{AgentId, HumanId, code::AtlasPrincipal};
 use support::{TestRepo, TestResult};
 
 const LIB: &str = "pub mod app;\npub mod reader;\n";
@@ -203,8 +203,8 @@ fn hook_mentions_count_restricted_records_only_for_their_audience() -> TestResul
         [],
         |row| row.get(0),
     )?;
-    let seat = json!({"agent": "ag_fake_seat"});
-    let other = json!({"agent": "ag_fake_other"});
+    let agent = |n| AgentId::from_parts(n, [1; 10]).map(AtlasPrincipal::Agent);
+    let (seat, other, stranger) = (agent(1)?, agent(2)?, agent(3)?);
     let records: [(&str, &str, Option<Vec<u8>>); 4] = [
         ("project", "project", None),
         (
@@ -229,7 +229,7 @@ fn hook_mentions_count_restricted_records_only_for_their_audience() -> TestResul
     }
     let reader = repo.reader()?;
     let target = Target::File("src/door.rs".into());
-    let count = |viewer: Option<&serde_json::Value>| -> Result<usize, Box<dyn std::error::Error>> {
+    let count = |viewer: Option<&AtlasPrincipal>| -> Result<usize, Box<dyn std::error::Error>> {
         match hooks(&reader, &target, viewer)? {
             Answer::Found(found) => Ok(found.mentions),
             _ => Err("the file must resolve".into()),
@@ -238,6 +238,10 @@ fn hook_mentions_count_restricted_records_only_for_their_audience() -> TestResul
     assert_eq!(count(None)?, 1);
     assert_eq!(count(Some(&seat))?, 2);
     assert_eq!(count(Some(&other))?, 3);
-    assert_eq!(count(Some(&json!({"agent": "ag_fake_stranger"})))?, 1);
+    assert_eq!(count(Some(&stranger))?, 1);
+    assert_eq!(count(Some(&AtlasPrincipal::Guest))?, 1);
+    // The owner reads the whole project, as core's read policy has it.
+    let owner = AtlasPrincipal::Human(HumanId::from_parts(4, [1; 10])?);
+    assert_eq!(count(Some(&owner))?, 4);
     Ok(())
 }

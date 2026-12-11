@@ -1,4 +1,5 @@
 use super::identity::*;
+use crate::contained_child::{environment_block, refuse_batch_script, refuse_embedded_nul};
 use crate::support::*;
 use crate::{windows_native::attributes::Attributes, *};
 use std::{
@@ -13,8 +14,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Security::SECURITY_ATTRIBUTES,
-    Storage::FileSystem::*,
+    Storage::FileSystem::{READ_CONTROL, SYNCHRONIZE},
     System::{SystemServices::JOB_OBJECT_QUERY, Threading::*},
 };
 
@@ -63,8 +63,7 @@ pub(super) fn create(spec: LaunchSpec, job: &Handle, persistent: bool) -> ProcRe
         ));
     }
     let capabilities = if persistent {
-        // Keep one minimal non-privileged handle in the child so Windows
-        // retains the named job in the object namespace after host exit.
+        // One minimal handle in the child keeps the job's name after host exit.
         vec![capability(
             job,
             SYNCHRONIZE,
@@ -146,18 +145,30 @@ pub(super) fn interrupt_helper(
     )
 }
 fn capability(source: &Handle, rights: u32, code: ProcErrorCode, api: &str) -> ProcResult<Handle> {
+    // SAFETY: `source` is a live owned handle for the whole call.
+    unsafe { inheritable(source.0, rights, 0, code, api) }
+}
+/// # Safety
+/// `source` must stay a live kernel handle of this process for the call.
+unsafe fn inheritable(
+    source: HANDLE,
+    rights: u32,
+    options: DUPLICATE_HANDLE_OPTIONS,
+    code: ProcErrorCode,
+    api: &str,
+) -> ProcResult<Handle> {
     let mut copy = ptr::null_mut();
-    // SAFETY: live original object, explicit reduced rights, unique inheritable
-    // duplicate retained until atomic handle-list creation has completed.
+    // SAFETY: the caller keeps `source` live; the unique inheritable duplicate
+    // is retained until atomic handle-list creation has completed.
     if unsafe {
         DuplicateHandle(
             GetCurrentProcess(),
-            source.0,
+            source,
             GetCurrentProcess(),
             &mut copy,
             rights,
             1,
-            0,
+            options,
         )
     } == 0
     {
@@ -178,22 +189,6 @@ fn command_line(executable: &OsStr, arguments: &[std::ffi::OsString]) -> ProcRes
     }
     Ok(line)
 }
-fn environment_block(environment: Environment) -> Vec<u16> {
-    let mut entries = environment.entries;
-    entries.sort_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
-    let mut env = Vec::new();
-    for (key, value) in entries {
-        env.extend(key.encode_wide());
-        env.push(b'=' as u16);
-        env.extend(value.encode_wide());
-        env.push(0);
-    }
-    if env.is_empty() {
-        env.push(0);
-    }
-    env.push(0);
-    env
-}
 fn prepare_stdio_handles(mode: LaunchMode, stdio: StandardIo) -> ProcResult<Vec<Handle>> {
     let streams = [stdio.stdin, stdio.stdout, stdio.stderr];
     if mode == LaunchMode::Window && streams.iter().any(Option::is_some) {
@@ -206,47 +201,24 @@ fn prepare_stdio_handles(mode: LaunchMode, stdio: StandardIo) -> ProcResult<Vec<
     }
     let mut inherited = Vec::with_capacity(3);
     for stream in streams {
-        let handle = if let Some(file) = stream {
-            // Borrowed File owns this handle; duplicate without transferring it.
-            let mut duplicate = ptr::null_mut();
-            // SAFETY: the File and process pseudo handles outlive duplication;
-            // output ownership transfers immediately into inherited's RAII handle.
-            if unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    file.as_raw_handle(),
-                    GetCurrentProcess(),
-                    &mut duplicate,
-                    0,
-                    1,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } == 0
-            {
-                return Err(last(ProcErrorCode::LaunchFailed, "duplicate child stdio"));
-            }
-            Handle(duplicate)
-        } else {
-            // SAFETY: native security POD starts zeroed, with its size/inheritance filled next.
-            let mut security: SECURITY_ATTRIBUTES = unsafe { zeroed() };
-            security.nLength = size_of_val(&security) as u32;
-            security.bInheritHandle = 1;
-            // SAFETY: constant terminated null-device name and live attributes;
-            // only this explicit stream duplicate is inheritable.
-            let raw = unsafe {
-                CreateFileW(
-                    wide(OsStr::new("NUL")).as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    &security,
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    ptr::null_mut(),
-                )
-            };
-            // SAFETY: the successful open above transferred unique ownership to `raw`.
-            unsafe { Handle::new(raw, "open child null stream") }?
+        let file = match stream {
+            Some(file) => file,
+            None => std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open("NUL")
+                .map_err(|e| native(ProcErrorCode::LaunchFailed, "open child null stream", e))?,
         };
+        // SAFETY: the owned File keeps its handle live through duplication.
+        let handle = unsafe {
+            inheritable(
+                file.as_raw_handle(),
+                0,
+                DUPLICATE_SAME_ACCESS,
+                ProcErrorCode::LaunchFailed,
+                "duplicate child stdio",
+            )
+        }?;
         inherited.push(handle);
     }
     Ok(inherited)
@@ -283,8 +255,12 @@ fn launch_path(path: &Path) -> ProcResult<PathBuf> {
 }
 
 fn create_command(spec: Command, job: &Handle) -> ProcResult<Child> {
+    let (image, env) = (spec.executable.as_os_str(), &spec.environment.entries);
+    refuse_embedded_nul(image, &spec.cwd, &spec.arguments, env)
+        .and_then(|()| refuse_batch_script(image))
+        .map_err(|refused| input("native launch command", &refused.to_string()))?;
     let line = command_line(spec.executable.as_os_str(), &spec.arguments)?;
-    let env = environment_block(spec.environment);
+    let env = environment_block(&spec.environment.entries);
     // SAFETY: native startup POD starts zeroed; size and used fields are set below.
     let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
@@ -370,4 +346,29 @@ fn create_command(spec: Command, job: &Handle) -> ProcResult<Child> {
         identity: None,
         pid: ProcessId(info.dwProcessId),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn batch_scripts_and_embedded_nuls_are_refused_before_creation() {
+    for image in [r"C:\tools\RUN.CMD. ", "C:\\run.bat\0.exe"] {
+        let command = Command {
+            executable: image.into(),
+            arguments: vec!["\"&whoami".into()],
+            environment: Environment { entries: vec![] },
+            stdio: StandardIo {
+                stdin: None,
+                stdout: None,
+                stderr: None,
+            },
+            mode: LaunchMode::Headless,
+            cwd: std::env::temp_dir(),
+            capabilities: vec![],
+        };
+        let refused = create_command(command, &Handle(ptr::null_mut())).err();
+        assert!(
+            refused.is_some_and(|e| e.code == ProcErrorCode::InvalidInput),
+            "{image:?}"
+        );
+    }
 }

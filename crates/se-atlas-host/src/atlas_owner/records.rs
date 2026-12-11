@@ -86,10 +86,10 @@ pub fn chunk(host: &dyn AtlasHost, owner: &HumanId, root: &Root) -> Result<Fed> 
     close_read(result, snapshot.close())
 }
 
-/// Whether the writer is busy with a rebuild, which can outlast every feed retry.
-pub(super) fn rebuilding(root: &Root) -> bool {
-    root.summary()
-        .is_ok_and(|summary| matches!(summary.state, IndexState::ColdIndexing { .. }))
+/// Whether the writer's rebuild or reconcile can outlast every feed retry.
+pub(super) fn busy(state: &IndexState) -> bool {
+    use IndexState::{ColdIndexing, Updating};
+    matches!(state, ColdIndexing { .. } | Updating { .. })
 }
 
 /// A captured tool path inside this worktree, if it names an indexable file

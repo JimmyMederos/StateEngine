@@ -161,6 +161,43 @@ class ArchiveAssembly(unittest.TestCase):
         self.assertIn("checksum mismatch", result.stderr)
         self.assertFalse(output.exists())
 
+    def test_npm_manifests_name_the_hosting_repository(self):
+        for directory in self.builds.values():
+            notice = directory / "notices/stateengine/LICENSE"
+            notice.parent.mkdir()
+            notice.write_text("Synthetic license.\n")
+            metadata = json.loads((directory / "build.json").read_text())
+            metadata["files"]["notices/stateengine/LICENSE"] = digest(notice)
+            (directory / "build.json").write_text(json.dumps(metadata))
+        hosting = "https://github.com/example-org/example-fork"
+        base = hosting + "/releases/download/v0.0.1"
+        packages = {}
+        for target in INPUTS["targets"]:
+            options = [part for other, directory in self.builds.items()
+                       if other != target for part in ("--remote-build", str(directory))]
+            result, _ = self.assemble(target, "release", *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            archive = Path(json.loads(result.stdout)["archive"])
+            packages[target] = {"file": archive.name, "url": base + "/" + archive.name,
+                                "sha256": digest(archive), "bytes": archive.stat().st_size}
+        (self.root / "release/release.json").write_text(json.dumps({
+            "schema": "stateengine.release-assets/v1", "version": "0.0.1", "tag": "v0.0.1",
+            "source_commit": "1" * 40, "trust": "unsigned", "base_url": base,
+            "packages": packages}))
+        output = self.root / "npm"
+        result = subprocess.run(
+            [sys.executable, "-B", str(RELEASE / "npm_release.py"), "--release-dir",
+             str(self.root / "release"), "--out", str(output), "--repository-url", hosting + "/"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        order = json.loads((output / "publish-order.json").read_text())["packages"]
+        self.assertEqual(len(order), 5)
+        for package in order:
+            manifest = json.loads((output / package["directory"] / "package.json").read_text())
+            self.assertEqual(manifest["repository"],
+                             {"type": "git", "url": f"git+{hosting}.git"}, package["name"])
+
 
 class MetadataSelection(unittest.TestCase):
     def test_metadata_selects_compile_features_and_platform(self):
