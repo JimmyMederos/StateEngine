@@ -4,9 +4,11 @@
 //! Copies outside the store's custody are named, never treated as erased.
 pub(crate) mod apply;
 pub(crate) mod permit;
+pub(crate) mod request;
 mod residuals;
 mod resume;
 use crate::{connection, error::*, open::SqliteHost, *};
+use request::{admit, bind, completed_request, owner_request};
 use residuals::{atlas, inventory, recipient_transcripts, residual, same_inventory};
 use resume::{committed_generations, open_manifest, pinned_generations, replanned};
 use rusqlite::{Connection, OptionalExtension};
@@ -318,25 +320,6 @@ fn derived_event(erasure: &RecordId, part: &str, at_us: i64) -> StoreResult<Even
     random.copy_from_slice(&digest[..10]);
     EventId::from_parts(u64::try_from(at_us / 1000).map_err(invalid)?, random).map_err(invalid)
 }
-/// The request each erasure commit records: its key is derived from the
-/// erasure and the step, and its intent digests the step's manifest, so a
-/// retried commit replays its retained receipt instead of committing twice.
-fn step_request(erasure: &RecordId, step: &str, manifest: &[u8]) -> StoreResult<RequestIdentity> {
-    let id = uuid::Uuid::from_bytes(*erasure.as_bytes());
-    Ok(RequestIdentity {
-        key: se_types::IdempotencyKey::new(format!("erasure-{id}-{step}")).map_err(invalid)?,
-        intent: IntentDigest {
-            operation: "store.erasure",
-            codec_version: 1,
-            sha256: Sha256::new()
-                .chain_update(step)
-                .chain_update([0])
-                .chain_update(manifest)
-                .finalize()
-                .into(),
-        },
-    })
-}
 fn batch(
     host: &SqliteHost,
     info: &StoreInfo,
@@ -448,10 +431,11 @@ fn request(
     host: &mut SqliteHost,
     info: &StoreInfo,
     plan: &ErasurePlan,
-    owner: &HumanId,
+    approval: &ErasureApproval,
     observed: Observed,
     generations: &[RecordId],
 ) -> StoreResult<()> {
+    let owner = &approval.owner;
     let mut events = vec![(
         derived_event(&plan.id, "requested", connection::now()?)?,
         EventBody::ErasureRequested {
@@ -482,8 +466,7 @@ fn request(
         };
         events.push((event, erased));
     }
-    let manifest = apply::manifest(&plan.id, &plan.targets, &plan.residuals, Some(generations));
-    let request = step_request(&plan.id, "requested", manifest.as_bytes())?;
+    let request = owner_request(&approval.request_key, &plan.targets);
     let batch = batch(host, info, &observed.scope, owner, events, request)?;
     host.engine
         .db
@@ -577,8 +560,12 @@ pub(crate) fn erase(
             "copies outside StateEngine's custody remain; review them and confirm to forget anyway",
         ));
     }
+    admit(host, &approval.owner, &approval.request_key, &plan)?;
     let options = host.reader.options()?;
     let recorded = recorded(host, &plan.id)?;
+    if recorded.is_some() {
+        bind(host, &info, &plan.id, &approval)?;
+    }
     let mut report = ErasureReport {
         erasure: plan.id,
         completed_event: None,
@@ -628,7 +615,7 @@ pub(crate) fn erase(
             ));
         }
         let owned = generations(lease, &options, &info)?;
-        request(host, &info, &plan, &approval.owner, observed, &owned)?;
+        request(host, &info, &plan, &approval, observed, &owned)?;
         Ok(owned)
     } else {
         // An interrupted erasure resumes its physical cleanup against the generations
@@ -724,7 +711,7 @@ impl Cleanup<'_> {
             incarnation: info.incarnation,
             witnesses: approval.buffer_witnesses.clone(),
         };
-        let request = step_request(&plan.id, "completed", &manifest)?;
+        let request = completed_request(&plan.id, &manifest)?;
         let bodies = vec![(event, body)];
         let batch = batch(host, info, &scope, &approval.owner, bodies, request)?;
         // A replayed commit names the completion event it first recorded.

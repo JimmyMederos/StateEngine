@@ -248,9 +248,18 @@ fn session_transcript_metadata_counts_only_that_session() -> Check {
     let Read::Present { value } = three.last_compaction else {
         return Err("the newest session lost its own compaction".into());
     };
-    assert_eq!(value.header.session, Some(third));
+    assert_eq!(value.header.session, Some(third.clone()));
     let all = metadata(None)?;
     assert_eq!((all.events.len(), all.omitted), (1, 5));
+    let unknown = metadata(Some(session()?))?;
+    let foreign = read.transcript_events(f.b.clone(), Some(third), budget(1, 64 * 1024, None)?)?;
+    for none in [unknown, foreign] {
+        assert!(
+            none.events.is_empty() && none.omitted == 0,
+            "an absent or foreign session reads nothing"
+        );
+        assert!(matches!(none.last_compaction, Read::Absent { .. }));
+    }
     read.close()?;
     Ok(())
 }

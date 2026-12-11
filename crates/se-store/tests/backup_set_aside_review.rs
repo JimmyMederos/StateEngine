@@ -418,6 +418,7 @@ impl Secret {
         let approval = ErasureApproval {
             erasure: plan.id,
             owner: self.f.owner.clone(),
+            request_key: se_types::IdempotencyKey::new("forget")?,
             expected_incarnation: 1,
             buffer_witnesses: vec![],
             accept_named_residuals: true,

@@ -59,6 +59,8 @@ fn erase(f: &Fixture, running: &Running, plan: &ErasurePlan) -> R<StoreResult<Er
     let approval = ErasureApproval {
         erasure: plan.id,
         owner: f.owner.clone(),
+        // Each planned erasure is its own request.
+        request_key: se_types::IdempotencyKey::new(se_types::hex_lower(plan.id.as_bytes()))?,
         expected_incarnation: 1,
         buffer_witnesses: vec![],
         accept_named_residuals: true,
@@ -400,7 +402,8 @@ fn forgetting_drops_replay_fingerprints_and_keys_its_own_commits() -> Check {
         [
             (
                 "erasure.requested".into(),
-                format!("erasure-{id}-requested"),
+                // The owner's own key, as `erase` supplies it.
+                se_types::hex_lower(planned.id.as_bytes()),
                 true
             ),
             (

@@ -415,16 +415,10 @@ impl Engine {
                 }
             })?;
             descriptors.push(d);
-            let runtime = matches!(
-                e.body,
-                EventBody::RuntimeOwnerEstablished { .. }
-                    | EventBody::RuntimeHandoverRecorded { .. }
-                    | EventBody::RecoveryRecorded { .. }
-            );
-            if runtime && !maintenance {
+            if input::maintenance_only(&e.body) && !maintenance {
                 return Err(fail(
                     StoreErrorCode::InvalidTransition,
-                    "runtime facts require exclusive drained maintenance",
+                    "runtime and erasure facts require exclusive drained maintenance",
                 ));
             }
         }

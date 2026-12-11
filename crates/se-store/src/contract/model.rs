@@ -447,6 +447,8 @@ pub struct ErasurePlan {
 pub struct ErasureApproval {
     pub erasure: RecordId,
     pub owner: HumanId,
+    /// The owner's own key: it admits this erasure's targets and no others.
+    pub request_key: IdempotencyKey,
     pub expected_incarnation: u64,
     pub buffer_witnesses: Vec<EventId>,
     pub accept_named_residuals: bool,

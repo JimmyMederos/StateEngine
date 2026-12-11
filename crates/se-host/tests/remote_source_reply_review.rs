@@ -382,6 +382,7 @@ fn a_forgotten_reply_does_not_wedge_the_replies_after_it() -> Check {
     let approval = ErasureApproval {
         erasure: plan.id,
         owner: f.owner.clone(),
+        request_key: se_types::IdempotencyKey::new("forget")?,
         expected_incarnation: 1,
         buffer_witnesses: vec![],
         accept_named_residuals: true,

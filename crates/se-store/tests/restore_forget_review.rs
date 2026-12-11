@@ -117,6 +117,7 @@ fn forget_after_restore_leaves_no_unnamed_preserved_copy() -> Check {
             ErasureApproval {
                 erasure: plan.id,
                 owner: f.owner.clone(),
+                request_key: se_types::IdempotencyKey::new("forget")?,
                 expected_incarnation: u64::try_from(incarnation)?,
                 buffer_witnesses: vec![],
                 accept_named_residuals: true,

@@ -63,6 +63,13 @@ pub(crate) struct Wal {
     pub done: i64,
     pub bytes: u64,
 }
+impl Wal {
+    /// SQLite reported -1/-1: lock contention kept it from counting frames, so
+    /// this proves neither an empty log nor a fully copied one.
+    pub(crate) fn unmeasured(&self) -> bool {
+        self.log < 0
+    }
+}
 /// Frame accounting from one connection's view. The WAL index is shared, so
 /// every connection's NOOP reports the same log/done/bytes: done == log means
 /// every frame is in the main database and no reader pins an older snapshot.
@@ -164,7 +171,8 @@ impl Engine {
         }
         // Whatever held the WAL cannot turn a failed pressure checkpoint into
         // permission to keep appending. The preceding commit stays known.
-        if probe(&self.db)?.bytes >= MAX_WAL_BYTES {
+        let after = probe(&self.db)?;
+        if after.unmeasured() || after.bytes >= MAX_WAL_BYTES {
             return Err(cutoff_refusal(failure.as_deref()));
         }
         Ok(elapsed)
@@ -178,6 +186,11 @@ impl Engine {
                 return None;
             }
         };
+        if wal.unmeasured() {
+            // No evidence that the debt is paid: keep it, and any retained failure.
+            self.defer_checkpoint();
+            return None;
+        }
         if wal.bytes >= MAX_WAL_BYTES {
             return self.run_checkpoint(&wal).0;
         }

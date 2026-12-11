@@ -35,6 +35,28 @@ pub(crate) fn manifest(
     }
     value.to_string()
 }
+/// Erasure is the owner's alone: an erasure fact needs the project's owner, outside
+/// any agent session, on the host writer. `by` is whom a removal names.
+pub(crate) fn authorize(
+    c: &Connection,
+    header: &EventHeader,
+    project: Option<&[u8]>,
+    lease: &LeaseIdentity,
+    by: Option<&se_types::HumanId>,
+) -> StoreResult<()> {
+    let owned = match project {
+        Some(project) => crate::apply::project::is_owner(c, header, project)?,
+        None => false,
+    };
+    let attributed = by.is_none_or(|by| header.actor == Actor::Human(by.clone()));
+    if !owned || !attributed || header.session.is_some() || lease.mode != LeaseMode::Host {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "only the project's owner can forget its content, through the running host",
+        ));
+    }
+    Ok(())
+}
 fn erasure_key(erasure: &RecordId) -> StoreResult<Vec<u8>> {
     Ok(erasure.as_bytes().to_vec())
 }

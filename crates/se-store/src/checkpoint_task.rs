@@ -184,6 +184,14 @@ impl Status {
         *seen = None;
         closed.load(Ordering::Acquire)
     }
+    /// Record debt without evidence about the log: a retained failure outranks
+    /// it and stays until a tick that measured the log succeeds.
+    fn owe(&self) {
+        let mut cell = self.state.lock();
+        if !cell.pending() {
+            *cell = Maint::Pending;
+        }
+    }
     fn set(&self, maint: Maint) {
         *self.state.lock() = maint;
     }
@@ -335,9 +343,7 @@ fn run(
             Err(_) => {
                 // Contention leaves debt, but cannot clear a retained failure
                 // without a successful maintenance tick.
-                if !status.pending() {
-                    status.set(Maint::Pending);
-                }
+                status.owe();
             }
         }
         // Only owe work after a tick that left debt: frames a pinned reader
@@ -389,6 +395,10 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
         status.set(Maint::Clear);
         return;
     }
+    if wal.unmeasured() {
+        status.owe();
+        return;
+    }
     if context.suppress_checkpoint(wal.log, wal.bytes >= MAX_WAL_BYTES) {
         status.set(Maint::Pending);
         return;
@@ -401,6 +411,7 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
         // its commit is no evidence that the traffic ended.
         if wal.log > wal.done {
             status.set(match checkpoint(db, "PASSIVE") {
+                Ok((_, log, _)) if log < 0 => return status.owe(),
                 Ok(_) => Maint::Pending,
                 Err(error) => Maint::Failed(error),
             });
@@ -424,14 +435,7 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
         if !status.idle() {
             return;
         }
-        match checkpoint(db, "TRUNCATE") {
-            Ok((_, log, _)) => status.set(if log > 0 {
-                Maint::Pending
-            } else {
-                Maint::Clear
-            }),
-            Err(error) => status.set(Maint::Failed(error)),
-        }
+        after_reset(checkpoint(db, "TRUNCATE"), status);
         return;
     }
     // Fully checkpointed and small: nothing to do, and no debt left behind.
@@ -445,7 +449,10 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
     // New frames to copy: PASSIVE is the mode that never waits on a reader in
     // the WAL, reporting busy instead.
     match checkpoint(db, "PASSIVE") {
-        Ok((busy, log, done)) if busy == 0 && done == log => reset_after_copy(db, status),
+        Ok((0, log, done)) if log >= 0 && done == log => {
+            reset_after_copy(db, context, status);
+        }
+        Ok((_, log, _)) if log < 0 => status.owe(),
         Ok((busy, log, done)) => status.set(if busy != 0 || log > done {
             Maint::Pending
         } else {
@@ -461,23 +468,84 @@ fn tick(db: &Connection, context: &BackupContext, lease: &Arc<dyn RuntimeLease>,
 /// hold outlasts the writer's busy timeout into a spurious Busy refusal. Reset
 /// only a writer still idle and a WAL with nothing left to copy, so the
 /// TRUNCATE owes no copy; anything newer is debt for the next quiet interval.
-fn reset_after_copy(db: &Connection, status: &Status) {
+fn reset_after_copy(db: &Connection, context: &BackupContext, status: &Status) {
     match probe(db) {
-        Ok(wal) if wal.log > wal.done || !status.idle() => status.set(Maint::Pending),
-        Ok(_) => match checkpoint(db, "TRUNCATE") {
-            Ok((_, log, _)) => status.set(if log > 0 {
-                Maint::Pending
-            } else {
-                Maint::Clear
-            }),
-            Err(error) => status.set(Maint::Failed(error)),
-        },
+        Ok(wal) if wal.unmeasured() => status.owe(),
+        Ok(wal) if wal.log > wal.done || !status.idle() => {
+            status.set(Maint::Pending);
+        }
+        // A backup may have pinned the log while the copy ran.
+        Ok(wal) if context.suppress_checkpoint(wal.log, wal.bytes >= MAX_WAL_BYTES) => {
+            status.set(Maint::Pending);
+        }
+        Ok(_) => after_reset(checkpoint(db, "TRUNCATE"), status),
+        Err(error) => status.set(Maint::Failed(error)),
+    }
+}
+/// The debt a reset leaves. Only an uncontended, emptied log clears it: SQLite
+/// reports contention as busy with -1 frame counts, which measured nothing.
+fn after_reset(report: StoreResult<(i64, i64, i64)>, status: &Status) {
+    match report {
+        Ok((0, 0, _)) => status.set(Maint::Clear),
+        Ok((_, log, _)) if log < 0 => status.owe(),
+        Ok(_) => status.set(Maint::Pending),
         Err(error) => status.set(Maint::Failed(error)),
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Protects: a contended reset keeps its debt, so it is retried.
+    #[test]
+    fn a_contended_reset_stays_pending() {
+        let status = Status::default();
+        for contended in [(1, -1, -1), (1, 0, 0), (0, -1, -1), (1, 8, 8), (0, 8, 8)] {
+            status.set(Maint::Clear);
+            after_reset(Ok(contended), &status);
+            assert!(
+                status.pending() && !status.failed(),
+                "{contended:?} was not kept as debt"
+            );
+        }
+        after_reset(Ok((0, 0, 0)), &status);
+        assert!(!status.pending(), "an emptied log owes nothing");
+    }
+    /// Protects: a log that could not be measured is debt, and never replaces a
+    /// retained failure that a later flush would then clear silently.
+    #[test]
+    fn an_unmeasured_log_keeps_a_retained_failure() -> Result<(), Box<dyn std::error::Error>> {
+        // SQLite reports -1/-1 for a database without a write-ahead log.
+        let db = Connection::open_in_memory()?;
+        assert!(probe(&db)?.unmeasured());
+        let context = backup_context(std::path::Path::new("unused"))?;
+        let status = Status::default();
+        status.set_idle(true);
+        reset_after_copy(&db, &context, &status);
+        assert!(status.pending() && !status.failed());
+        status.set(Maint::Failed(invalid("planted failure")));
+        reset_after_copy(&db, &context, &status);
+        after_reset(Ok((1, -1, -1)), &status);
+        status.clear_pending();
+        assert!(status.failed(), "an unmeasured log hid the failure");
+        Ok(())
+    }
+    fn backup_context(path: &std::path::Path) -> StoreResult<BackupContext> {
+        Ok(BackupContext {
+            state: Arc::new(crate::backup_context::State {
+                store: StoreId::from_parts(1_700_000_000_000, [1; 10]).map_err(invalid)?,
+                incarnation: 1,
+                generation: 1,
+                path: path.to_path_buf(),
+                slots: crate::read_slots::ReadSlots::new(
+                    std::num::NonZeroU32::new(2).ok_or_else(|| invalid("reader capacity"))?,
+                )?,
+                pending: AtomicBool::new(false),
+                pinned: AtomicBool::new(false),
+                abort: AtomicBool::new(false),
+            }),
+        })
+    }
 
     /// Protects: a completed copy never escalates to a TRUNCATE that owes a
     /// copy of frames appended meanwhile (held under the WAL write lock, which
@@ -503,11 +571,12 @@ mod tests {
              CREATE TABLE t(x BLOB); INSERT INTO t VALUES (zeroblob(65536));",
         )?;
         let task = Connection::open(path)?;
+        let context = backup_context(path)?;
         let status = Status::default();
         status.set_idle(true);
         checkpoint(&task, "PASSIVE")?;
         writer.execute_batch("INSERT INTO t VALUES (zeroblob(65536))")?;
-        reset_after_copy(&task, &status);
+        reset_after_copy(&task, &context, &status);
         let wal = probe(&task)?;
         assert!(
             status.pending() && wal.log > wal.done,
@@ -515,14 +584,22 @@ mod tests {
         );
         checkpoint(&task, "PASSIVE")?;
         status.set_idle(false);
-        reset_after_copy(&task, &status);
+        reset_after_copy(&task, &context, &status);
         let wal = probe(&task)?;
         assert!(
             status.pending() && wal.log > 0,
             "a reset ran under traffic: {wal:?}"
         );
         status.set_idle(true);
-        reset_after_copy(&task, &status);
+        context.state.pinned.store(true, Ordering::Release);
+        reset_after_copy(&task, &context, &status);
+        let wal = probe(&task)?;
+        assert!(
+            status.pending() && wal.log > 0,
+            "a reset raced a pinned backup: {wal:?}"
+        );
+        context.state.pinned.store(false, Ordering::Release);
+        reset_after_copy(&task, &context, &status);
         let wal = probe(&task)?;
         assert!(
             !status.pending() && wal.log == 0,

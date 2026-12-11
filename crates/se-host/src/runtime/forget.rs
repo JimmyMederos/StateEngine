@@ -76,8 +76,14 @@ fn receipt(input: &StoreForget, plan: &ErasurePlan, outcome: &str) -> Result<Era
         next: None,
     })
 }
-async fn fresh_plan(context: &ExecutionContext, input: &StoreForget) -> Result<ErasurePlan> {
-    let planning = context.writer.erasure_plan(input.events.clone());
+async fn fresh_plan(
+    context: &ExecutionContext,
+    input: &StoreForget,
+    owner: &se_types::HumanId,
+) -> Result<ErasurePlan> {
+    let (events, key) = (input.events.clone(), input.idempotency_key.clone());
+    let writer = &context.writer;
+    let planning = writer.erasure_plan_keyed(events, owner.clone(), key);
     planning
         .map_err(|e| store_error(&e))?
         .await
@@ -108,27 +114,25 @@ pub(super) async fn execute(
                 .incarnation)
         })
         .await?;
-    let plan = fresh_plan(&context, &input).await?;
+    let plan = fresh_plan(&context, &input, &owner).await?;
     let mut planned = receipt(&input, &plan, "planned")?;
     // `--yes` confirms the plan the owner saw, by its digest; any other plan is shown instead.
     if !input.yes || input.plan.as_deref() != Some(planned.plan.as_str()) {
-        let next = confirm(&input, &planned.plan);
-        planned.next = Some(match (input.yes, &input.plan) {
-            (false, _) => next,
-            (true, None) => ForgetNext {
-                text: "Nothing was erased: --yes confirms a printed plan by its digest. Review this plan, then confirm".into(),
-                argv: next.argv,
-            },
-            (true, Some(_)) => ForgetNext {
-                text: "Nothing was erased: the plan changed since the one you confirmed. Review it, then confirm".into(),
-                argv: next.argv,
-            },
-        });
+        let mut next = confirm(&input, &planned.plan);
+        if input.yes {
+            next.text = match &input.plan {
+                None => "Nothing was erased: --yes confirms a printed plan by its digest. Review this plan, then confirm",
+                Some(_) => "Nothing was erased: the plan changed since the one you confirmed. Review it, then confirm",
+            }
+            .into();
+        }
+        planned.next = Some(next);
         return Ok(planned.into());
     }
     let approval = ErasureApproval {
         erasure: plan.id,
-        owner,
+        owner: owner.clone(),
+        request_key: input.idempotency_key.clone(),
         expected_incarnation: incarnation,
         // No delivery buffer reports a readback witness; residuals are named instead.
         buffer_witnesses: Vec::new(),
@@ -142,7 +146,8 @@ pub(super) async fn execute(
         Ok(report) => report,
         // Nothing was erased: show the changed copies and ask again.
         Err(error) if error.code == StoreErrorCode::ErasurePlanChanged => {
-            let mut planned = receipt(&input, &fresh_plan(&context, &input).await?, "planned")?;
+            let plan = fresh_plan(&context, &input, &owner).await?;
+            let mut planned = receipt(&input, &plan, "planned")?;
             planned.next = Some(ForgetNext {
                 text: "Nothing was erased: the copies StateEngine cannot erase changed since planning. Review them above, then confirm".into(),
                 argv: confirm(&input, &planned.plan).argv,
@@ -156,15 +161,12 @@ pub(super) async fn execute(
         residuals: report.residuals.clone(),
         ..plan
     };
-    let mut done = receipt(
-        &input,
-        &committed,
-        if report.cleanup_complete {
-            "forgotten"
-        } else {
-            "incomplete"
-        },
-    )?;
+    let outcome = if report.cleanup_complete {
+        "forgotten"
+    } else {
+        "incomplete"
+    };
+    let mut done = receipt(&input, &committed, outcome)?;
     done.backups_replaced = report.backups_replaced;
     done.completed_event = report.completed_event;
     if !report.cleanup_complete {

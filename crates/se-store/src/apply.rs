@@ -62,6 +62,8 @@ pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> 
                 e.body,
                 EventBody::RuntimeOwnerEstablished { .. }
                     | EventBody::RuntimeHandoverRecorded { .. }
+                    // A later key joins the erasure this event already requested.
+                    | EventBody::ErasureRequested { .. }
             )
         {
             return Err(fail(
@@ -362,38 +364,58 @@ fn recorded(
                 "decision ledger writes are retired; existing events remain readable through history",
             ));
         }
-        ErasureRequested {
-            erasure,
-            targets,
-            residuals,
-            generations,
-        } => crate::erasure::apply::requested(
-            c,
-            seq,
-            &erasure,
-            &targets,
-            &residuals,
-            generations.as_deref(),
-        )?,
-        TurnErased {
-            target,
-            erasure,
-            original_bytes,
-            ..
-        } => crate::erasure::apply::body(c, s, &target, &erasure, original_bytes, "turn")?,
-        MessageErased {
-            target,
-            erasure,
-            original_bytes,
-            ..
-        } => crate::erasure::apply::body(c, s, &target, &erasure, original_bytes, "message")?,
+        b @ (ErasureRequested { .. }
+        | TurnErased { .. }
+        | MessageErased { .. }
+        | ErasureCompleted { .. }) => forget(x, b, authority.lease)?,
         RecoveryRecorded {
             receipt,
             target,
             target_incarnation,
             ..
         } => record_recovery(&x, authority.lease, &target, target_incarnation, &receipt)?,
-        ErasureCompleted { erasure, .. } => crate::erasure::apply::completed(c, seq, &erasure)?,
+        _ => return later("projection"),
+    }
+    Ok(())
+}
+/// Erasure facts, each admitted to the project's owner before it applies.
+fn forget(x: Ctx<'_>, body: EventBody<InputText>, lease: &LeaseIdentity) -> StoreResult<()> {
+    use EventBody::*;
+    let (c, s, seq) = (x.c, x.s, x.seq);
+    let admit = |by| crate::erasure::apply::authorize(c, x.header, x.pk, lease, by);
+    match body {
+        ErasureRequested {
+            erasure,
+            targets,
+            residuals,
+            generations,
+        } => {
+            admit(None)?;
+            let pinned = generations.as_deref();
+            crate::erasure::apply::requested(c, seq, &erasure, &targets, &residuals, pinned)?
+        }
+        TurnErased {
+            target,
+            erasure,
+            original_bytes,
+            by,
+        } => {
+            admit(Some(&by))?;
+            crate::erasure::apply::body(c, s, &target, &erasure, original_bytes, "turn")?
+        }
+        MessageErased {
+            target,
+            erasure,
+            original_bytes,
+            by,
+        } => {
+            admit(Some(&by))?;
+            crate::erasure::apply::body(c, s, &target, &erasure, original_bytes, "message")?
+        }
+        ErasureCompleted { erasure, .. } => {
+            admit(None)?;
+            crate::erasure::apply::completed(c, seq, &erasure)?
+        }
         _ => return later("projection"),
     }
     Ok(())

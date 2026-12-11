@@ -15,6 +15,86 @@ pub(crate) fn natural_kind<T>(body: &EventBody<T>) -> bool {
             | EventBody::MessageDismissed { .. }
     )
 }
+/// Facts only exclusive maintenance may append. Every variant is listed, so a new
+/// one cannot compile until its author decides who may write it.
+pub(super) fn maintenance_only<T>(body: &EventBody<T>) -> bool {
+    use EventBody::*;
+    match body {
+        RuntimeOwnerEstablished { .. }
+        | RuntimeHandoverRecorded { .. }
+        | RecoveryRecorded { .. }
+        | ErasureRequested { .. }
+        | TurnErased { .. }
+        | MessageErased { .. }
+        | ErasureCompleted { .. } => true,
+        ChannelRecorded { .. }
+        | RemoteSecurity { .. }
+        | RemoteMessageAttributed { .. }
+        | RemoteLaunchAttributed { .. }
+        | RemoteDelegateAttributed { .. }
+        | RemoteMailboxRecorded { .. }
+        | ProjectCaptainChanged { .. }
+        | CaptainMessageRouted { .. }
+        | CoordinationHomeCreated { .. }
+        | ChiefDesignated { .. }
+        | ProjectAttached { .. }
+        | ProjectAttachmentRevoked { .. }
+        | ChiefDirectiveRouted { .. }
+        | AssignmentOpened { .. }
+        | AssignmentTransitioned { .. }
+        | ProjectRegistered { .. }
+        | ProjectUpdated { .. }
+        | ProjectMoved { .. }
+        | ProjectRemoved { .. }
+        | PrincipalRegistered { .. }
+        | PrincipalRenamed { .. }
+        | AgentRetired { .. }
+        | AliasImported { .. }
+        | ProfileSaved { .. }
+        | GrantRecorded { .. }
+        | SessionPrepared { .. }
+        | SessionActivated { .. }
+        | SessionEnded { .. }
+        | SessionRevoked { .. }
+        | CredentialIssued { .. }
+        | CredentialActivated { .. }
+        | CredentialRotated { .. }
+        | CredentialRevoked { .. }
+        | MessageSent { .. }
+        | WorkMessageSent { .. }
+        | MessageDelivered { .. }
+        | MessageRead { .. }
+        | MessageDismissed { .. }
+        | MessageSuperseded { .. }
+        | DecisionProposed { .. }
+        | DecisionRatified { .. }
+        | DecisionRejected { .. }
+        | DecisionRetracted { .. }
+        | DecisionSuperseded { .. }
+        | SessionTurn { .. }
+        | SessionTurnPublished { .. }
+        | CaptureSource { .. }
+        | CaptureProgress { .. }
+        | CaptureVerified { .. }
+        | CaptureFailed { .. }
+        | CaptureSuppressed { .. }
+        | ProcessRegistered { .. }
+        | ProcessTransition { .. }
+        | WorkingStateSet { .. }
+        | CursorRecorded { .. }
+        | CursorAcknowledged { .. }
+        | EffectRequested { .. }
+        | EffectOffered { .. }
+        | EffectSettled { .. }
+        | IntegrationRecorded { .. }
+        | BackupRecorded { .. }
+        | ImportStarted { .. }
+        | ImportProgress { .. }
+        | ImportFinished { .. }
+        | ImportUnreadable { .. }
+        | LegacyRetained { .. } => false,
+    }
+}
 pub(crate) fn batch_sizes(batch: &AtomicBatch) -> StoreResult<(usize, usize)> {
     let mut resident = 0usize;
     let mut materialized = 0usize;
