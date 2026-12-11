@@ -375,6 +375,10 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if [ "${GITHUB_REPOSITORY:-}" != "StateEngine/StateEngine" ]; then
+            echo "Homebrew formula uploaded as artifact homebrew-formula; tap push skipped outside StateEngine/StateEngine." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
             echo "Homebrew formula uploaded as artifact homebrew-formula; tap push skipped because HOMEBREW_TAP_TOKEN is not configured." >> "$GITHUB_STEP_SUMMARY"
             exit 0
