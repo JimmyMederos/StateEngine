@@ -105,13 +105,9 @@ pub(super) async fn execute(
         }
     };
     let incarnation = context
-        .run_foreground(deadline, |context| {
-            executor::check_generation(&context.reader, context.generation)?;
-            Ok(context
-                .reader
-                .info()
-                .map_err(|e| store_error(&e))?
-                .incarnation)
+        .run_foreground(deadline, |ctx| {
+            executor::check_generation(&ctx.reader, ctx.generation)?;
+            Ok(ctx.reader.info().map_err(|e| store_error(&e))?.incarnation)
         })
         .await?;
     let plan = fresh_plan(&context, &input, &owner).await?;
