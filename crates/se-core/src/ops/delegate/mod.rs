@@ -149,6 +149,8 @@ pub struct DelegateStartPlan {
     pub permission: PermissionProfile,
     pub ephemeral: EphemeralSpec,
     pub max_active_per_parent: u32,
+    /// `[delegation].max_depth` when planned; the writer rechecks the chain.
+    pub max_depth: u32,
     pub composed_task: String,
     pub handoff_included: bool,
     pub idempotency_key: IdempotencyKey,

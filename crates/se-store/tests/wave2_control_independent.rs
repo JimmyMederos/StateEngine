@@ -155,6 +155,7 @@ fn delegated_creation(
     batch.delegated = Some(DelegatedWrite {
         max_active_children: cap,
         ttl_seconds: 60,
+        max_depth: 2,
         launch_profile: None,
         allow_captain_owner_profiles: false,
     });
@@ -283,6 +284,7 @@ fn delegated_reservation(
     batch.delegated = Some(DelegatedWrite {
         max_active_children: 4,
         ttl_seconds,
+        max_depth: 2,
         launch_profile: Some(revision),
         allow_captain_owner_profiles: false,
     });

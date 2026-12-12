@@ -16,13 +16,11 @@ use crate::{
 use se_config::config_policy::{ConfigFile, DelegationConfig, EffectiveSandbox};
 use se_store::{
     Actor, AtomicBatch, EphemeralSpec, EventBody, Expected, GrantKey, PermissionProfile,
-    PrincipalKind, Profile, ReadBudget, Snapshot,
+    PrincipalKind, Profile, Snapshot,
 };
 use se_types::{
-    AgentId, Detail, IdempotencyKey, Named, NativePath, PageRequest, ProjectId, Read, Result,
-    SeError, details,
+    AgentId, Detail, IdempotencyKey, Named, NativePath, ProjectId, Read, Result, SeError, details,
 };
-use std::{num::NonZeroU32, time::Duration};
 
 pub fn plan_start<R: Snapshot>(
     kernel: &Kernel,
@@ -39,7 +37,13 @@ pub fn plan_start<R: Snapshot>(
     input.validate()?;
     configuration.validate()?;
     admitted(cx)?;
-    require_delegate_authority("delegate.start", cx)?;
+    // A saved caller still needs its own grant; a temporary caller's whole
+    // creator chain is checked with its tree below.
+    if let Actor::Agent(creator) = cx.admission.actor.clone()
+        && principal_is_ephemeral(cx, &creator)? != Some(true)
+    {
+        require_create_grant("delegate.start", &creator, cx)?;
+    }
     let requester = match cx.admission.actor {
         Actor::Agent(_) => Requester::Agent,
         _ => Requester::Owner,
@@ -106,13 +110,17 @@ pub(crate) fn plan_worker<R: Snapshot>(
     )?;
     // A retry continues from what its worker committed; only a new worker
     // takes this machine's current defaults and allowlist.
-    let launch = match &existing_agent {
+    let mut launch = match &existing_agent {
         Some((agent, _)) => committed_launch(agent, cx)?,
         None => new_launch(&input, configuration, allowlist)?,
     };
     let max_active_per_parent = configuration.delegation.max_active_per_parent();
-    if existing_agent.is_none() {
-        enforce_active_child_cap(max_active_per_parent, cx)?;
+    let max_depth = configuration.delegation.max_depth();
+    if existing_agent.is_none()
+        && let Some(lineage) =
+            enforce_active_child_cap(kernel, max_active_per_parent, max_depth, cx)?
+    {
+        launch.ttl_seconds = within_ancestors(launch.ttl_seconds, &lineage)?;
     }
     let (composed_task, handoff_included) = compose_task(&input, cx)?;
     let role = input
@@ -148,6 +156,7 @@ pub(crate) fn plan_worker<R: Snapshot>(
             ttl_seconds: launch.ttl_seconds,
         },
         max_active_per_parent,
+        max_depth,
         composed_task,
         handoff_included,
         idempotency_key: input.idempotency_key,
@@ -273,7 +282,7 @@ pub fn create_ephemeral_batch<R: Snapshot>(
     )?
     .is_none()
     {
-        enforce_active_child_cap(plan.max_active_per_parent, cx)?;
+        enforce_active_child_cap(kernel, plan.max_active_per_parent, plan.max_depth, cx)?;
     }
     let identity = EventBody::PrincipalRegistered {
         principal: Actor::Agent(plan.agent_id.clone()),
@@ -321,6 +330,7 @@ pub fn create_ephemeral_batch<R: Snapshot>(
         batch.delegated = Some(se_store::DelegatedWrite {
             max_active_children: plan.max_active_per_parent,
             ttl_seconds: plan.ephemeral.ttl_seconds,
+            max_depth: plan.max_depth,
             launch_profile: None,
             // Creation never takes the captain launch exception.
             allow_captain_owner_profiles: false,
@@ -329,56 +339,59 @@ pub fn create_ephemeral_batch<R: Snapshot>(
     Ok(batch)
 }
 
-/// Refuse when this parent already has `cap` active temporary children: a
-/// local parent's in its project, a remote machine's across this whole store.
-pub fn enforce_active_child_cap<R: Snapshot>(cap: u32, cx: &mut Cx<'_, R>) -> Result<()> {
-    if let Actor::Remote(_) = &cx.admission.actor {
-        let active = cx
-            .read
-            .remote_active_workers()
-            .map_err(|error| store_error(&error))?;
-        return if active >= cap {
-            Err(over_cap(active, cap, &cx.admission.actor))
-        } else {
-            Ok(())
-        };
+/// Refuse when this caller already has `cap` active agents: a local caller's
+/// whole delegation tree in its project, counted at every level and read with
+/// the same lineage checks the writer repeats, or a remote machine's workers
+/// across this whole store. A local caller's lineage is returned.
+pub fn enforce_active_child_cap<R: Snapshot>(
+    kernel: &Kernel,
+    cap: u32,
+    max_depth: u32,
+    cx: &mut Cx<'_, R>,
+) -> Result<Option<se_store::DelegationLineage>> {
+    let (active, lineage) = match &cx.admission.actor {
+        Actor::Remote(_) => (
+            cx.read
+                .remote_active_workers()
+                .map_err(|error| store_error(&error))?,
+            None,
+        ),
+        Actor::Agent(_) | Actor::Human(_) | Actor::Guest | Actor::Chief(_) => {
+            let lineage = cx
+                .read
+                .delegation_lineage(max_depth, kernel.facts()?.occurred_at_us)
+                .map_err(|error| store_error(&error))?;
+            (lineage.tree_active, Some(lineage))
+        }
+    };
+    if active >= cap {
+        return Err(over_cap(active, cap, &cx.admission.actor));
     }
-    let mut after = None;
-    let mut active_children: u32 = 0;
-    loop {
-        let budget = ReadBudget {
-            page: PageRequest {
-                after: after.clone(),
-                limit: NonZeroU32::new(256).ok_or_else(|| SeError::invalid("limit", "positive"))?,
-                max_bytes: NonZeroU32::new(512 * 1024)
-                    .ok_or_else(|| SeError::invalid("bytes", "positive"))?,
+    Ok(lineage)
+}
+
+/// Seconds a new child's lifetime keeps clear of its shortest-lived temporary
+/// ancestor's, so the writer, which rechecks a moment later, still finds the
+/// child inside that lifetime.
+const ANCESTOR_MARGIN_SECONDS: u32 = 5;
+
+/// A new child's lifetime, lowered so it never outlives a temporary ancestor.
+fn within_ancestors(ttl_seconds: u32, lineage: &se_store::DelegationLineage) -> Result<u32> {
+    let Some(left) = lineage.remaining_seconds else {
+        return Ok(ttl_seconds);
+    };
+    match left.saturating_sub(ANCESTOR_MARGIN_SECONDS) {
+        0 => Err(SeError::new(Detail::StateConflict(
+            details::StateConflict {
+                subject: "delegate.start".into(),
+                reason: format!(
+                    "a temporary agent above this one has {left}s left, too little for a new helper"
+                ),
+                next_step: "Return your result to the parent agent instead of delegating further."
+                    .into(),
             },
-            deadline: Duration::from_secs(2),
-        };
-        let page = cx
-            .read
-            .active_principals(budget)
-            .map_err(|error| store_error(&error))?;
-        let next = page.next().cloned();
-        for record in page.into_items() {
-            let original = record.original.as_deref().unwrap_or(&record.current);
-            if let EventBody::PrincipalRegistered {
-                created_by,
-                ephemeral: Some(_),
-                ..
-            } = &original.body
-                && created_by.as_ref() == Some(&cx.admission.actor)
-            {
-                active_children = active_children.saturating_add(1);
-                if active_children >= cap {
-                    return Err(over_cap(active_children, cap, &cx.admission.actor));
-                }
-            }
-        }
-        match next {
-            Some(cursor) => after = Some(cursor),
-            None => return Ok(()),
-        }
+        ))),
+        limit => Ok(ttl_seconds.min(limit)),
     }
 }
 
@@ -394,7 +407,9 @@ fn over_cap(active: u32, cap: u32, actor: &Actor) -> SeError {
         ),
         _ => (
             "delegate.start",
-            format!("parent already has {active} active temporary agents (cap is {cap})"),
+            format!(
+                "this delegation tree already has {active} active agents across all its levels (cap is {cap})"
+            ),
             "Wait for an active temporary agent to finish or cancel one with se delegate cancel <agent>.",
         ),
     };
@@ -429,21 +444,32 @@ pub(crate) fn principal_is_ephemeral<R: Snapshot>(
     }
 }
 
-/// An agent caller is not itself temporary (depth 1) and holds its create grant.
+/// An agent caller is a saved agent holding its create grant: `agent.create`
+/// and remote delegation never take a temporary caller, which may only start
+/// nested helpers through `delegate.start`.
 pub(crate) fn require_delegate_authority<R: Snapshot>(op: &str, cx: &mut Cx<'_, R>) -> Result<()> {
-    let Actor::Agent(creator) = &cx.admission.actor else {
+    let Actor::Agent(creator) = cx.admission.actor.clone() else {
         return Ok(());
     };
-    if principal_is_ephemeral(cx, creator)? == Some(true) {
+    if principal_is_ephemeral(cx, &creator)? == Some(true) {
         return Err(SeError::new(Detail::StateConflict(
             details::StateConflict {
                 subject: op.into(),
-                reason: "temporary agents cannot delegate grandchildren (depth limit is 1)".into(),
-                next_step: "Return your result to the parent agent instead of delegating further."
+                reason: format!("temporary agents cannot use {op}; it needs a saved agent"),
+                next_step: "Return your result to the parent agent, or start a temporary helper with delegate.start if your delegation tree allows another level."
                     .into(),
             },
         )));
     }
+    require_create_grant(op, &creator, cx)
+}
+
+/// A saved agent caller holds its own active create grant.
+fn require_create_grant<R: Snapshot>(
+    op: &str,
+    creator: &AgentId,
+    cx: &mut Cx<'_, R>,
+) -> Result<()> {
     let grant = cx
         .read
         .grant(

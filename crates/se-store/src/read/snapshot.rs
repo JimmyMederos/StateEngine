@@ -355,6 +355,28 @@ impl Snapshot for SqliteSnapshot {
             budget,
         )
     }
+    fn delegation_lineage(
+        &mut self,
+        max_depth: u32,
+        now_us: i64,
+    ) -> StoreResult<DelegationLineage> {
+        self.require_local_port()?;
+        if self.info.schema_version < 17 {
+            return Err(fail(
+                StoreErrorCode::Unreadable,
+                "this store predates temporary agents; restart the host to upgrade it",
+            ));
+        }
+        let p = self.project_bytes()?;
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        crate::delegation::read_lineage(
+            &self.db,
+            (&p, &scope),
+            &self.scope.admission.actor,
+            now_us,
+            max_depth,
+        )
+    }
     fn remote_active_workers(&mut self) -> StoreResult<u32> {
         let Actor::Remote(principal) = &self.scope.admission.actor else {
             return Err(fail(
