@@ -103,18 +103,86 @@ fn headless_claude_follows_the_saved_preset() -> Check {
     }
     for rule in [
         "Bash(cargo test:*)",
+        "PowerShell(cargo test:*)",
         "Bash(cargo nextest run:*)",
+        "PowerShell(cargo nextest run:*)",
         "WebSearch",
     ] {
         assert!(default.iter().any(|a| a == rule), "{rule} in {default:?}");
     }
-    assert!(!default.iter().any(|a| a == "Bash"));
+    assert!(!default.iter().any(|a| a == "Bash" || a == "PowerShell"));
     let full = arguments(&request(WorkspaceWrite, permissions(Preset::Full, true))?)?;
     assert!(full.iter().any(|a| a == "Bash"));
+    assert!(full.iter().any(|a| a == "PowerShell"));
     assert!(!full.iter().any(|a| a == "--disallowedTools"));
     let locked = arguments(&request(ReadOnly, permissions(Preset::Locked, false))?)?;
     assert!(has(&locked, ["--permission-mode", "default"]));
     assert!(has(&locked, ["--tools", "Read,Glob,Grep,ToolSearch"]));
-    assert!(!locked.iter().any(|a| a.starts_with("Bash")));
+    assert!(
+        !locked
+            .iter()
+            .any(|a| a.starts_with("Bash") || a.starts_with("PowerShell"))
+    );
+    Ok(())
+}
+
+struct TempDir(std::path::PathBuf);
+impl TempDir {
+    fn new(label: &str) -> Check<Self> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Protects: a Python repository with only root `test_*.py` or `*_test.py`
+/// files detects pytest (including Windows `py -m pytest`) and allows both
+/// Bash and PowerShell rules for Claude headless launches.
+#[test]
+fn root_python_test_files_reach_claude_bash_and_powershell_rules() -> Check {
+    use se_store::PermissionProfile::WorkspaceWrite;
+    for filename in ["test_cart.py", "cart_test.py"] {
+        let dir = TempDir::new("py-test")?;
+        std::fs::write(dir.path().join(filename), "def test_ok(): assert True\n")?;
+        let tests = se_host::launch_permissions::test_commands(dir.path())?;
+        let args = arguments(&request(
+            WorkspaceWrite,
+            LaunchPermissions {
+                preset: Preset::Default,
+                network: false,
+                tests,
+            },
+        )?)?;
+        for rule in [
+            "Bash(pytest:*)",
+            "PowerShell(pytest:*)",
+            "Bash(python -m pytest:*)",
+            "PowerShell(python -m pytest:*)",
+            "Bash(python3 -m pytest:*)",
+            "PowerShell(python3 -m pytest:*)",
+            "Bash(py -m pytest:*)",
+            "PowerShell(py -m pytest:*)",
+        ] {
+            assert!(
+                args.iter().any(|a| a == rule),
+                "{filename}: missing {rule} in {args:?}"
+            );
+        }
+    }
+    let dir_only = TempDir::new("py-dir")?;
+    std::fs::create_dir(dir_only.path().join("test_not_a_file.py"))?;
+    let none = se_host::launch_permissions::test_commands(dir_only.path())?;
+    assert_eq!(none.commands().count(), 0);
     Ok(())
 }

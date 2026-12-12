@@ -1,0 +1,210 @@
+//! Real-binary verification for `se init` root Python test detection and
+//! re-running `se init --preset <locked|default|full>` in both direct and
+//! live-host modes.
+#[path = "../../test-support/provider_home.rs"]
+mod provider_home;
+
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Check = Result<(), Box<dyn std::error::Error>>;
+
+struct TempRoot(PathBuf);
+impl TempRoot {
+    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+        cmd.args(["--home", &self.0.join("home").display().to_string(), "down"]);
+        provider_home::isolate(&mut cmd, &self.0);
+        let _ = cmd.output();
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_se(
+    root: &Path,
+    home: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+    cmd.current_dir(cwd)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .arg("--home")
+        .arg(home)
+        .args(args);
+    provider_home::isolate(&mut cmd, root);
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", system_root);
+    }
+    let out = cmd.output()?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn run_se_ok(
+    root: &Path,
+    home: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (ok, stdout, stderr) = run_se(root, home, cwd, args)?;
+    if !ok {
+        return Err(format!("se {args:?} failed:\nstdout={stdout}\nstderr={stderr}").into());
+    }
+    Ok(stdout)
+}
+
+fn saved_profile(
+    root: &Path,
+    home: &Path,
+    cwd: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let stdout = run_se_ok(
+        root,
+        home,
+        cwd,
+        &["config", "get", "agent.main.profile", "--json"],
+    )?;
+    let json: Value = serde_json::from_str(&stdout)?;
+    Ok(json["value"]["value"]
+        .as_str()
+        .ok_or("missing agent.main.profile value")?
+        .to_owned())
+}
+
+#[test]
+fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
+    let root = TempRoot::new("init-preset-direct")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("pyrepo");
+    fs::create_dir_all(&repo)?;
+    fs::write(
+        repo.join("test_cart.py"),
+        "def test_add(): assert 1 + 1 == 2\n",
+    )?;
+
+    let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    assert!(initial.contains("Preset default:"), "initial={initial}");
+    assert!(
+        initial.contains("pytest, python -m pytest, python3 -m pytest, py -m pytest"),
+        "expected pytest commands in {initial}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+
+    let to_full = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(to_full.contains("Preset full:"), "to_full={to_full}");
+    assert!(
+        to_full.contains("updated main permission profile to full"),
+        "to_full={to_full}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+
+    // Plain re-init without --preset keeps the saved full profile.
+    let kept = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    assert!(kept.contains("Preset full:"), "kept={kept}");
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+
+    // Provider mismatch refuses without mutating the saved profile.
+    let (ok, _, _) = run_se(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "codex", "--preset", "locked"],
+    )?;
+    assert!(!ok, "provider mismatch must refuse");
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+
+    let to_locked = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "locked"],
+    )?;
+    assert!(
+        to_locked.contains("Preset locked:"),
+        "to_locked={to_locked}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+
+    let back_default = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    assert!(
+        back_default.contains("Preset default:"),
+        "back_default={back_default}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
+    let root = TempRoot::new("init-preset-live")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    assert!(initial.contains("Preset default:"), "initial={initial}");
+    run_se_ok(root.path(), &home, &repo, &["up"])?;
+
+    let to_full = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(to_full.contains("Preset full:"), "to_full={to_full}");
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+
+    let config_text = fs::read_to_string(home.join("config.toml"))?;
+    assert!(
+        config_text.contains("[profiles.full]"),
+        "expected [profiles.full] in config.toml:\n{config_text}"
+    );
+
+    let back_default = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    assert!(
+        back_default.contains("Preset default:"),
+        "back_default={back_default}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+
+    run_se_ok(root.path(), &home, &repo, &["down"])?;
+    Ok(())
+}

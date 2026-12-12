@@ -58,23 +58,31 @@ pub fn launch(value: &LaunchReply, out: &mut impl Write) -> io::Result<()> {
     )
 }
 
-/// A headless Claude Code agent with a workspace-write profile runs in its
-/// accept-edits mode (or the mode saved in Claude's own settings) with no
-/// terminal to answer a prompt, so any shell command Claude's own allow rules
-/// do not cover is refused. Read-only profiles have no shell tool at all, and
-/// `approval` does not reach Claude, so only Claude's allow rules help.
+/// Summarize what the active preset allows headless Claude to run, matching `se init`.
 fn headless_approval_note(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
-    use se_config::config_policy::EffectiveSandbox;
-    if value.provider == se_types::Provider::Claude
-        && value.surface == "headless"
-        && value.permission_profile.sandbox == EffectiveSandbox::WorkspaceWrite
+    use se_config::config_policy::Preset;
+    if value.provider != se_types::Provider::Claude
+        || value.surface != "headless"
+        || value.permission_profile.bypass
     {
-        writeln!(
-            out,
-            "Note: this headless agent has no terminal to approve tool requests, so Claude refuses any shell command its own permission settings do not already allow. To let it run commands such as your tests, add them to permissions.allow in this project's .claude/settings.json, for example \"Bash(cargo test:*)\"."
-        )?;
+        return Ok(());
     }
-    Ok(())
+    let summary = match value.permission_profile.preset {
+        Preset::Locked => {
+            "Preset locked: this headless agent reads and searches only; file edits and shell commands are refused. Change it with se init --preset default|full or set preset under"
+        }
+        Preset::Default => {
+            "Preset default: this headless agent edits files and runs only detected project test commands; other shell commands are refused. Change it with se init --preset full or set preset = \"full\" under"
+        }
+        Preset::Full => {
+            "Preset full: this headless agent edits files and runs shell commands. Change it with se init --preset default|locked or set preset under"
+        }
+    };
+    writeln!(
+        out,
+        "{summary} [profiles.{}] in config.toml.",
+        value.permission_profile.name
+    )
 }
 
 fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {

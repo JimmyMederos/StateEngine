@@ -118,26 +118,8 @@ fn prepare_input(
 /// A non-default preset is saved as the named profile of the same name,
 /// written on first use. An owner's own profile by that name must give it.
 fn preset_profile(configuration: &mut ConfigFile, input: &ProjectInit) -> Result<()> {
-    let Some(preset) = input.preset.filter(|preset| !preset.is_default()) else {
-        return Ok(());
-    };
-    configuration
-        .profiles
-        .entry(preset.name().into())
-        .or_insert_with(|| se_config::config_policy::Profile::for_preset(preset));
-    let provider = input.provider.unwrap_or_default();
-    if configuration
-        .resolve_profile(preset.name(), provider, true)?
-        .preset
-        != preset
-    {
-        return Err(SeError::invalid(
-            "preset",
-            &format!(
-                "[profiles.{0}] in config.toml to give the {0} preset; rename or correct that profile, then retry",
-                preset.name()
-            ),
-        ));
+    if let Some(preset) = input.preset {
+        project::ensure_preset_profile(configuration, input.provider, preset)?;
     }
     Ok(())
 }
@@ -328,25 +310,9 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         configuration,
         adoption,
     } = live;
-    // If `input.harness` is a built-in preset or newly edited config entry not
-    // yet in the running host's startup snapshot, the live host persists and
-    // reloads it in-place inside `project.init` without interrupting running agents.
-    if let Some(preset) = input.preset
-        && !preset.is_default()
-        && !cx.config.value.profiles.contains_key(preset.name())
-    {
-        return Err(SeError::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: "preset profile configuration".into(),
-                reason: format!(
-                    "preset profile `{}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use it",
-                    preset.name()
-                ),
-                next_step: "Run se down with the same --home, then retry se init and run se up"
-                    .into(),
-            },
-        )));
-    }
+    // If `input.harness` or `input.preset` needs a config entry not yet in the
+    // running host's snapshot, the live host persists and reloads it in-place
+    // inside `project.init` without interrupting running agents.
     input.native_root = Some(NativePath::from_local(repository.path.clone())?);
     input.resolved_name = Some(repository.name.clone());
     let credential = execute::credential(cx, &files)?;

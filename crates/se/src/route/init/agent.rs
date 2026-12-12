@@ -1,4 +1,4 @@
-//! Find or atomically create the initial saved identity, then read it back.
+//! Find or create the initial saved identity, update its preset if requested, then read it back.
 use super::*;
 pub(super) fn initial_agent(
     input: &ProjectInit,
@@ -6,57 +6,100 @@ pub(super) fn initial_agent(
     lease: &DirectLease,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
-) -> Result<(AgentRow, bool)> {
+) -> Result<(AgentRow, bool, bool)> {
     let mut snap = super::super::select::open_snapshot(store, admission)?;
     let found = project::find_saved_agent(&mut snap, &input.agent);
     let found = execute::finish_read(found, snap.close().map_err(|e| store_error(&e)))?;
     let (agent, created) = match found {
         Some(agent) => (agent, false),
-        None => create_initial_agent(input, store, lease, admission, configuration)?,
+        None => match run_direct(
+            project::initial_agent_op(input)?,
+            "setup creates a safe saved identity without claiming human presence",
+            store,
+            lease,
+            admission,
+            configuration,
+        )? {
+            AnyOutput::AgentCreate(value) => (
+                value.value.agent.id,
+                value.value.outcome == AgentOutcome::Created,
+            ),
+            _ => {
+                return Err(scope::unreadable(
+                    "initial agent",
+                    "atomic identity/profile creation did not return its receipt",
+                ));
+            }
+        },
     };
+    let mut row = read_saved_agent(store, admission, &agent)?;
+    project::verify_saved_agent(&row, input)?;
+    let mut profile_updated = false;
+    if !created
+        && let Some(preset) = input.preset
+        && row.profile != preset.name()
+    {
+        match run_direct(
+            project::initial_agent_profile_op(&agent, input, preset)?,
+            "setup updates a safe preset profile without claiming human presence",
+            store,
+            lease,
+            admission,
+            configuration,
+        )? {
+            AnyOutput::ConfigSet(_) => {}
+            _ => {
+                return Err(scope::unreadable(
+                    "initial agent profile",
+                    "atomic preset profile update did not return its receipt",
+                ));
+            }
+        }
+        row = read_saved_agent(store, admission, &agent)?;
+        profile_updated = true;
+    }
+    Ok((row, created, profile_updated))
+}
+fn read_saved_agent(
+    store: &mut SqliteDirect,
+    admission: &Admission,
+    agent: &AgentId,
+) -> Result<AgentRow> {
     let mut snap = super::super::select::open_snapshot(store, admission)?;
     let row = project::read_saved_agent(
         &mut Cx {
             read: &mut snap,
             admission,
         },
-        &agent,
+        agent,
     );
-    let row = execute::finish_read(row, snap.close().map_err(|e| store_error(&e)))?;
-    project::verify_saved_agent(&row, input)?;
-    Ok((row, created))
+    execute::finish_read(row, snap.close().map_err(|e| store_error(&e)))
 }
-fn create_initial_agent(
-    input: &ProjectInit,
+fn run_direct(
+    op: AnyOp,
+    reason: &str,
     store: &mut SqliteDirect,
     lease: &DirectLease,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
-) -> Result<(AgentId, bool)> {
+) -> Result<AnyOutput> {
     let kernel = Kernel::new(execute::facts()?)?.with_configuration(configuration.clone())?;
-    let op = project::initial_agent_op(input)?;
     match crate::route::direct::execute(
         store,
         lease,
         admission,
         &se_core::admission::HumanTerminal::Refused {
-            reason: "setup creates a safe saved identity without claiming human presence".into(),
+            reason: reason.into(),
         },
         &kernel,
         op,
         &CliSelections::default(),
     )? {
-        crate::route::direct::Outcome::Complete(AnyOutput::AgentCreate(value))
-        | crate::route::direct::Outcome::Committed {
-            output: AnyOutput::AgentCreate(value),
-            ..
-        } => {
-            let created = value.value.outcome == AgentOutcome::Created;
-            Ok((value.value.agent.id, created))
-        }
-        _ => Err(scope::unreadable(
+        crate::route::direct::Outcome::Complete(output)
+        | crate::route::direct::Outcome::Committed { output, .. } => Ok(output),
+        crate::route::direct::Outcome::Custody(_) => Err(scope::unreadable(
             "initial agent",
-            "atomic identity/profile creation did not return its receipt",
+            "setup operation unexpectedly returned a custody plan",
         )),
     }
 }

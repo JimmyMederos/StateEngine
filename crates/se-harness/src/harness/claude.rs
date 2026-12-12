@@ -174,6 +174,7 @@ pub fn invocation(
 /// the user's personal settings, plugins and skills stay out, as do web tools
 /// unless the profile allows network. Project settings still apply.
 fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsString>) {
+    use se_config::config_policy::Preset;
     let permissions = &request.permissions;
     arguments.extend([
         "--setting-sources".into(),
@@ -184,14 +185,16 @@ fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsS
         format!("mcp__{MCP_SERVER}").into(),
     ]);
     match permissions.preset {
-        se_config::config_policy::Preset::Locked => {}
-        se_config::config_policy::Preset::Default => arguments.extend(
-            permissions
-                .tests
-                .commands()
-                .map(|command| format!("Bash({command}:*)").into()),
-        ),
-        se_config::config_policy::Preset::Full => arguments.push("Bash".into()),
+        Preset::Locked => {}
+        Preset::Default => {
+            for cmd in permissions.tests.commands() {
+                arguments.extend([
+                    format!("Bash({cmd}:*)").into(),
+                    format!("PowerShell({cmd}:*)").into(),
+                ]);
+            }
+        }
+        Preset::Full => arguments.extend(["Bash".into(), "PowerShell".into()]),
     }
     if !permissions.network {
         arguments.extend([

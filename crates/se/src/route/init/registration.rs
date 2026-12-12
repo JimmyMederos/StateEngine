@@ -68,10 +68,16 @@ pub(super) fn finish(
         observed.os_owner(),
         configuration,
     )?;
-    let (agent, agent_created) =
+    let (agent, agent_created, profile_updated) =
         agent_setup::initial_agent(input, store, lease, &admission, configuration)?;
     if agent_created {
         changed.push("created the initial saved agent".into());
+    }
+    if profile_updated {
+        changed.push(format!(
+            "updated {} permission profile to {}",
+            agent.name, agent.profile
+        ));
     }
     if config_changed {
         changed.push("persisted the setup configuration".into());

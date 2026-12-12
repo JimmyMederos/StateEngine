@@ -469,6 +469,35 @@ pub fn verify_saved_agent(row: &super::AgentRow, input: &super::ProjectInit) -> 
     Ok(())
 }
 
+/// Ensure `configuration` defines a safe (non-bypass) profile for `preset`.
+/// Returns `true` when `configuration` was modified.
+pub fn ensure_preset_profile(
+    configuration: &mut se_config::config_policy::ConfigFile,
+    provider: Option<se_types::Provider>,
+    preset: se_config::config_policy::Preset,
+) -> Result<bool> {
+    let mut changed = false;
+    if !preset.is_default() && !configuration.profiles.contains_key(preset.name()) {
+        configuration.profiles.insert(
+            preset.name().into(),
+            se_config::config_policy::Profile::for_preset(preset),
+        );
+        changed = true;
+    }
+    let resolved =
+        configuration.resolve_profile(preset.name(), provider.unwrap_or_default(), true)?;
+    if resolved.preset != preset || resolved.bypass {
+        return Err(SeError::invalid(
+            "preset",
+            &format!(
+                "[profiles.{0}] in config.toml to give the {0} preset without bypass; rename or correct that profile, then retry",
+                preset.name()
+            ),
+        ));
+    }
+    Ok(changed)
+}
+
 /// Build the `AgentCreate` operation for the initial saved agent.
 pub fn initial_agent_op(input: &super::ProjectInit) -> Result<super::AnyOp> {
     Ok(super::AnyOp::AgentCreate(super::AgentCreate {
@@ -477,12 +506,23 @@ pub fn initial_agent_op(input: &super::ProjectInit) -> Result<super::AnyOp> {
         name: input.agent.clone(),
         provider: input.provider,
         model: input.model.clone(),
-        profile: input
-            .preset
-            .filter(|preset| !preset.is_default())
-            .map(|preset| preset.name().to_owned()),
+        profile: input.preset.map(|preset| preset.name().to_owned()),
         idempotency_key: phase_key(&input.idempotency_key, "agent")?,
         external: false,
+    }))
+}
+
+/// Build the `ConfigSet` operation that updates an existing initial agent's
+/// saved profile to the explicitly requested `--preset`.
+pub fn initial_agent_profile_op(
+    agent: &se_types::AgentId,
+    input: &super::ProjectInit,
+    preset: se_config::config_policy::Preset,
+) -> Result<super::AnyOp> {
+    Ok(super::AnyOp::ConfigSet(super::ConfigSet {
+        key: format!("agent.{agent}.profile"),
+        value: preset.name().to_owned(),
+        idempotency_key: phase_key(&input.idempotency_key, "agent-profile")?,
     }))
 }
 
