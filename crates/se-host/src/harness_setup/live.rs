@@ -543,12 +543,7 @@ fn resolve_preset(
     match crate::resolve_provider_executable(configuration, Provider::Acp, config_file, Some(name))
     {
         Ok(executable) => Ok((executable, None)),
-        Err(original)
-            if matches!(
-                original.body.detail(),
-                Detail::ProviderCliNotFound(_)
-            ) =>
-        {
+        Err(original) if matches!(original.body.detail(), Detail::ProviderCliNotFound(_)) => {
             let Some(package) = preset.package.as_ref() else {
                 return Err(with_remedy(original));
             };
