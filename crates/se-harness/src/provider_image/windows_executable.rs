@@ -13,6 +13,23 @@ enum PackageImage {
     OpenCodePlatform,
 }
 
+fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn first_native_image(
+    candidates: impl IntoIterator<Item = PathBuf>,
+) -> io::Result<Option<PathBuf>> {
+    for candidate in candidates {
+        if native_image(&candidate)? {
+            #[cfg(windows)]
+            let candidate = se_proc::canonicalize_path(&candidate)?;
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
 fn file(path: &Path) -> io::Result<bool> {
     match fs::metadata(path) {
         Ok(metadata) => Ok(metadata.is_file()),
@@ -38,10 +55,10 @@ fn native_image(path: &Path) -> io::Result<bool> {
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} has no native Windows image header", path.display()),
-        ));
+        return Err(invalid(format!(
+            "{} has no native Windows image header",
+            path.display()
+        )));
     }
     #[cfg(windows)]
     if native {
@@ -67,65 +84,59 @@ pub(crate) fn resolve_package(
     if native_image(path)? {
         return Ok(Some((path.to_path_buf(), None)));
     }
-    let (command, package_name, title, layout) = match provider {
-        Some(Provider::Codex) => ("codex", "@openai/codex", "Codex", PackageImage::Vendor),
-        Some(Provider::Claude) => (
+    let Some(stem) = path.file_stem() else {
+        return Ok(None);
+    };
+    let (command, packages, title, layout): (&str, &[&str], &str, PackageImage) = match provider {
+        Some(Provider::Codex) if stem.eq_ignore_ascii_case("codex") => {
+            ("codex", &["@openai/codex"], "Codex", PackageImage::Vendor)
+        }
+        Some(Provider::Claude) if stem.eq_ignore_ascii_case("claude") => (
             "claude",
-            "@anthropic-ai/claude-code",
+            &["@anthropic-ai/claude-code"],
             "Claude",
             PackageImage::DeclaredBin,
         ),
-        Some(Provider::Acp)
-            if path
-                .file_stem()
-                .is_some_and(|name| name.eq_ignore_ascii_case("opencode")) =>
-        {
-            (
-                "opencode",
-                "opencode-ai",
-                "OpenCode",
-                PackageImage::OpenCodePlatform,
-            )
-        }
+        Some(Provider::Acp) if stem.eq_ignore_ascii_case("opencode") => (
+            "opencode",
+            &["@opencode/cli", "opencode-ai"],
+            "OpenCode",
+            PackageImage::OpenCodePlatform,
+        ),
         _ => return Ok(None),
     };
-    if !path
-        .file_stem()
-        .is_some_and(|name| name.eq_ignore_ascii_case(command))
-    {
-        return Ok(None);
-    }
     let mut launcher = file(path)?;
     if path.extension().is_none() {
         for extension in ["cmd", "bat", "ps1"] {
             launcher |= file(&path.with_extension(extension))?;
         }
     }
-    if !launcher {
+    let Some(prefix) = launcher.then(|| path.parent()).flatten() else {
         return Ok(None);
+    };
+    for &package_name in packages {
+        let Some(package) = super::package_roots::unique_installed_root(prefix, package_name)?
+        else {
+            continue;
+        };
+        let manifest = package.join("package.json");
+        let bytes = se_proc::file_access::read_bounded_regular_file(&manifest, 65536)?;
+        let metadata: serde_json::Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+        if metadata.get("name").and_then(serde_json::Value::as_str) != Some(package_name) {
+            return Err(invalid(format!("{title} package identity differs")));
+        }
+        let image = match layout {
+            PackageImage::Vendor => codex_image(&package)?,
+            PackageImage::DeclaredBin => declared_image(&package, command, &metadata)?,
+            PackageImage::OpenCodePlatform => {
+                opencode_image(&package, package_name, command, &metadata)?
+            }
+        };
+        if let Some(image) = image {
+            return Ok(Some((image, Some(package))));
+        }
     }
-    let Some(prefix) = path.parent() else {
-        return Ok(None);
-    };
-    let Some(package) = super::package_roots::unique_installed_root(prefix, package_name)? else {
-        return Ok(None);
-    };
-    let manifest = package.join("package.json");
-    let bytes = se_proc::file_access::read_bounded_regular_file(&manifest, 65536)?;
-    let metadata: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if metadata.get("name").and_then(serde_json::Value::as_str) != Some(package_name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{title} package identity differs"),
-        ));
-    }
-    let image = match layout {
-        PackageImage::Vendor => codex_image(&package)?,
-        PackageImage::DeclaredBin => declared_image(&package, command, &metadata)?,
-        PackageImage::OpenCodePlatform => opencode_image(&package, command, &metadata)?,
-    };
-    Ok(image.map(|image| (image, Some(package))))
+    Ok(None)
 }
 
 fn declared_image(
@@ -146,8 +157,7 @@ fn declared_image(
             Component::Prefix(_) | Component::RootDir | Component::ParentDir
         )
     }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid(
             "installed provider command must be relative to its package",
         ));
     }
@@ -164,10 +174,7 @@ fn declared_image(
         Err(error) => return Err(error),
     };
     if !image.starts_with(&root) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "installed provider command escapes its package",
-        ));
+        return Err(invalid("installed provider command escapes its package"));
     }
     if native_image(&image)? {
         return se_proc::canonicalize_path(image).map(Some);
@@ -183,55 +190,42 @@ fn codex_image(package: &Path) -> io::Result<Option<PathBuf>> {
     } else {
         return Ok(None);
     };
-    let mut vendors = vec![
+    let tail = format!("{target}/bin/codex.exe");
+    let vendors = [
+        Some(package.join(format!("node_modules/@openai/{platform}/vendor"))),
         package
-            .join("node_modules/@openai")
-            .join(platform)
-            .join("vendor"),
+            .parent()
+            .map(|scope| scope.join(platform).join("vendor")),
+        Some(package.join("vendor")),
     ];
-    if let Some(scope) = package.parent() {
-        vendors.push(scope.join(platform).join("vendor"));
-    }
-    vendors.push(package.join("vendor"));
-    for vendor in vendors {
-        let candidate = vendor.join(target).join("bin/codex.exe");
-        if native_image(&candidate)? {
-            #[cfg(windows)]
-            let candidate = se_proc::canonicalize_path(&candidate)?;
-            return Ok(Some(candidate));
-        }
-    }
-    Ok(None)
+    first_native_image(vendors.into_iter().flatten().map(|v| v.join(&tail)))
 }
 
 fn opencode_image(
     package: &Path,
+    package_name: &str,
     command: &str,
     metadata: &serde_json::Value,
 ) -> io::Result<Option<PathBuf>> {
     if let Some(image) = declared_image(package, command, metadata)? {
         return Ok(Some(image));
     }
-    let platforms: &[&str] = if cfg!(target_arch = "x86_64") {
-        &["opencode-windows-x64", "opencode-windows-x64-baseline"]
+    let suffixes: &[&str] = if cfg!(target_arch = "x86_64") {
+        &["windows-x64", "windows-x64-baseline"]
     } else if cfg!(target_arch = "aarch64") {
-        &["opencode-windows-arm64"]
+        &["windows-arm64"]
     } else {
         return Ok(None);
     };
-    let mut bases = vec![package.join("node_modules")];
-    if let Some(node_modules) = package.parent() {
-        bases.push(node_modules.to_path_buf());
-    }
-    for base in bases {
-        for platform in platforms {
-            let candidate = base.join(platform).join("bin/opencode.exe");
-            if native_image(&candidate)? {
-                #[cfg(windows)]
-                let candidate = se_proc::canonicalize_path(&candidate)?;
-                return Ok(Some(candidate));
-            }
-        }
-    }
-    Ok(None)
+    let (nested, prefix) = if package_name == "@opencode/cli" {
+        (package.join("node_modules/@opencode"), "cli")
+    } else {
+        (package.join("node_modules"), "opencode")
+    };
+    let bases = [Some(nested), package.parent().map(Path::to_path_buf)];
+    first_native_image(bases.into_iter().flatten().flat_map(|base| {
+        suffixes
+            .iter()
+            .map(move |suffix| base.join(format!("{prefix}-{suffix}/bin/opencode.exe")))
+    }))
 }
