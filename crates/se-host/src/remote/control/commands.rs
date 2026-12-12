@@ -48,9 +48,15 @@ impl Control {
                 destination,
                 alias,
                 distribution,
+                remote_home,
             } => {
-                self.add(router, owner, destination, alias, distribution, deadline)
-                    .await?
+                let req = add::AddRequest {
+                    destination,
+                    alias,
+                    distribution,
+                    remote_home,
+                };
+                self.add(router, owner, req, deadline).await?
             }
             OwnerInput::PrepareAdd { destination, alias } => {
                 let _configure = self.configure.lock().await;

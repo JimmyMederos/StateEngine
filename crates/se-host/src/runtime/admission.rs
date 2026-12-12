@@ -25,7 +25,7 @@ use zeroize::Zeroizing;
 mod adoption;
 mod codex;
 pub(crate) mod external;
-mod http;
+pub(crate) mod http;
 pub(crate) use http::Inbox;
 #[cfg(feature = "remote")]
 mod remote;
@@ -52,7 +52,7 @@ pub(crate) struct AdmissionContext {
     pub generation: se_types::Generation,
     pub image_sha256: se_types::Sha256,
     pub state_directory: std::path::PathBuf,
-    pub configuration: Option<se_config::config_policy::ConfigFile>,
+    pub live_config: crate::harness_setup::live::LiveConfig,
     /// Exact selected configuration file; absent when the embedded caller
     /// configured values without a file. The origin label is derived here so
     /// the host never invents an origin for in-memory configuration.
@@ -527,12 +527,17 @@ impl AdmissionContext {
         })();
         super::executor::close_read(result, read.close())
     }
+    pub(crate) fn configuration_snapshot(
+        &self,
+    ) -> Result<Option<se_config::config_policy::ConfigFile>> {
+        self.live_config.snapshot()
+    }
     fn kernel(&self, facts: se_core::dispatch::CallFacts) -> Result<se_core::dispatch::Kernel> {
         let kernel =
             se_core::dispatch::Kernel::new(facts)?.with_command_home(&self.state_directory);
-        match &self.configuration {
+        match self.configuration_snapshot()? {
             Some(configuration) => {
-                let mut kernel = kernel.with_configuration(configuration.clone())?;
+                let mut kernel = kernel.with_configuration(configuration)?;
                 if let Some(file) = &self.configuration_file {
                     kernel = kernel.with_config_origin(format!("config.toml {}", file.display()));
                 }
@@ -766,7 +771,7 @@ impl AdmissionContext {
 impl HostedRuntime {
     pub(crate) fn admission_context(&self) -> AdmissionContext {
         AdmissionContext {
-            configuration: self.configuration.clone(),
+            live_config: self.execution.live_config.clone(),
             configuration_file: self.configuration_file.clone(),
             prepared_requests: self.prepared_requests.clone(),
             external: self.execution.external.clone(),

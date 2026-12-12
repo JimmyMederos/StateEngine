@@ -148,6 +148,59 @@ pub struct HarnessAddOutput {
     pub configuration: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessList {}
+
+impl Validate for HarnessList {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessEntryKind {
+    Builtin,
+    Configured,
+    Preset,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum HarnessAvailability {
+    Available,
+    NotFound,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessListEntry {
+    pub name: String,
+    pub title: String,
+    pub kind: HarnessEntryKind,
+    pub provider: Provider,
+    pub configured: bool,
+    pub status: HarnessAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arguments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct HarnessListOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<String>,
+    pub harnesses: Vec<HarnessListEntry>,
+}
+
 impl Validate for HarnessAdd {
     fn validate(&self) -> Result<()> {
         se_config::config_policy::harness::validate_name(&self.name)?;

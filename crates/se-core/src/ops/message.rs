@@ -5,10 +5,12 @@ use super::{
     receipt,
 };
 use crate::{commit::Cx, scope, store_error::store_error};
+use schemars::JsonSchema;
 use se_store::{
     Actor, MailDirection, MessageQuery, MessageRecord, ReadBudget, Snapshot, StoredText,
 };
-use se_types::{Detail, Page, PageRequest, Result, SeError, details};
+use se_types::{Cursor, Detail, MessageId, Page, PageRequest, Result, SeError, details};
+use serde::{Deserialize, Serialize};
 use std::{num::NonZeroU32, time::Duration};
 
 /// Successful display names live only for this finite page's read snapshot.
@@ -507,4 +509,45 @@ pub(crate) fn exit_code(value: &super::MessagePage) -> u8 {
     } else {
         page.window().exit_code(false)
     }
+}
+
+/// Default bounded wait duration for `stateengine_msg_wait` when omitted.
+pub const DEFAULT_MESSAGE_WAIT_SECONDS: u64 = 30;
+/// Hard upper bound for `stateengine_msg_wait` timeout.
+pub const MAX_MESSAGE_WAIT_SECONDS: u64 = 60;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageWait {
+    /// Cursor from a previous `stateengine_msg_wait` call; waits until unread
+    /// mail advances past this cursor.
+    #[serde(default)]
+    pub after: Option<Cursor>,
+    /// Maximum wait duration in seconds (default 30, clamped to 0..=60).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl MessageWait {
+    pub fn bounded_timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+            .unwrap_or(DEFAULT_MESSAGE_WAIT_SECONDS)
+            .min(MAX_MESSAGE_WAIT_SECONDS)
+    }
+}
+
+impl Validate for MessageWait {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MessageWaitOutput {
+    /// `"messages"` when unread mail is available, or `"timeout"` when the wait elapsed.
+    pub status: String,
+    pub timed_out: bool,
+    pub ids: Vec<MessageId>,
+    pub cursor: Cursor,
+    pub complete: bool,
 }

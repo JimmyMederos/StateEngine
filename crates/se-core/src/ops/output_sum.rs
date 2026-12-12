@@ -117,6 +117,7 @@ HistoryList => HistoryList, HistoryPage;
 HistorySearch => HistorySearch, SearchPage;
 MessageSend => MessageSend, MessageOutput;
 MessageList => MessageList, MessagePage;
+MessageWait => MessageWait, MessageWaitOutput;
 MessageRead => MessageRead, MessageReadOutput;
 MessageDisposition => MessageAck, DispositionReceipt;
 WorkingStateGet => WorkingStateGet, WorkingStateOutput;
@@ -155,6 +156,7 @@ ConfigGet => ConfigGet, ConfigValueOutput;
 ConfigSet => ConfigSet, AgentConfigReceipt;
 ConfigList => ConfigList, ConfigPageOutput;
 HarnessAdd => HarnessAdd, HarnessAddOutput;
+HarnessList => HarnessList, HarnessListOutput;
 }
 
 impl From<LaunchResult> for AnyOutput {

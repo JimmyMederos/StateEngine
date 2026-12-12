@@ -2,16 +2,26 @@
 use super::*;
 use se_types::Read;
 use sha2::Digest;
+pub(super) struct AddRequest {
+    pub destination: String,
+    pub alias: String,
+    pub distribution: se_types::NativePath,
+    pub remote_home: Option<String>,
+}
 impl Control {
     pub(super) async fn add(
         &self,
         router: &crate::HostedRouter,
         owner: auth::VerifiedLocalOwner,
-        destination: String,
-        alias: String,
-        distribution: se_types::NativePath,
+        request: AddRequest,
         deadline: &crate::client::lease::Deadline,
     ) -> Result<serde_json::Value> {
+        let AddRequest {
+            destination,
+            alias,
+            distribution,
+            remote_home,
+        } = request;
         self.security.owner(&owner)?;
         let _configure = self.configure.lock().await;
         let prior = self
@@ -19,8 +29,13 @@ impl Control {
             .await?;
         // Explicit setup may renew an expired session through authorized SSH.
         // Ordinary agent calls never create or restore machine authority.
-        let (session, command) =
-            ssh::connect(&destination, self.security.host(), distribution.to_local()?).await?;
+        let (session, command) = ssh::connect(
+            &destination,
+            self.security.host(),
+            distribution.to_local()?,
+            remote_home.as_deref(),
+        )
+        .await?;
         if let Some(prior) = &prior
             && prior.binding.paired.host != session.device.host
         {

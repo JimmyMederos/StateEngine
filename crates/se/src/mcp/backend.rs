@@ -199,7 +199,11 @@ impl Backend {
         let started = Instant::now();
         self.ensure_client(secret, &operation, started)?;
         // Discovery/authentication consume this call's original budget too.
-        options.timeout = crate::route::execute::options().timeout;
+        options.timeout = if let AnyOp::MessageWait(ref input) = operation {
+            std::time::Duration::from_secs(input.bounded_timeout_seconds().saturating_add(10))
+        } else {
+            crate::route::execute::options().timeout
+        };
         charge_elapsed(&mut options, started)?;
         let guest_project = self.client.as_ref().and_then(|client| {
             client.guest_ticket().and_then(|ticket| {
@@ -226,7 +230,13 @@ impl Backend {
                 let mut client = crate::ipc::SessionForwarder::connect_renewed(
                     &endpoint, secret, &options, false,
                 )?;
-                options.timeout = crate::route::execute::options().timeout;
+                options.timeout = if let AnyOp::MessageWait(ref input) = operation {
+                    std::time::Duration::from_secs(
+                        input.bounded_timeout_seconds().saturating_add(10),
+                    )
+                } else {
+                    crate::route::execute::options().timeout
+                };
                 charge_elapsed(&mut options, started)?;
                 let output = client.forward(secret, operation, &options)?;
                 self.client = Some(client);

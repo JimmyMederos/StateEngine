@@ -296,20 +296,9 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         configuration,
         adoption,
     } = live;
-    if let Some(name) = input.harness.as_deref()
-        && !cx.config.value.harnesses.contains_key(name)
-    {
-        return Err(SeError::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: "harness configuration".into(),
-                reason: format!(
-                    "harness `{name}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use an unpublished harness"
-                ),
-                next_step: "Run se down with the same --home, then retry se init and run se up"
-                    .into(),
-            },
-        )));
-    }
+    // If `input.harness` is a built-in preset or newly edited config entry not
+    // yet in the running host's startup snapshot, the live host persists and
+    // reloads it in-place inside `project.init` without interrupting running agents.
     input.native_root = Some(NativePath::from_local(repository.path.clone())?);
     input.resolved_name = Some(repository.name.clone());
     let credential = execute::credential(cx, &files)?;

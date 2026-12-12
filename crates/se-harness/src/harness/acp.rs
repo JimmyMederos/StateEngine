@@ -6,7 +6,7 @@ use se_config::config_policy::{ConfigFile, Provider, ResolvedProfile};
 use se_types::{Result, SeError};
 use serde_json::json;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 mod capture;
@@ -15,7 +15,7 @@ mod mail;
 
 pub struct AcpHarness {
     io: Arc<dyn ProviderIoPlatform>,
-    configuration: ConfigFile,
+    configuration: RwLock<ConfigFile>,
     se_executable: std::path::PathBuf,
     home: std::path::PathBuf,
     mcp_port: u16,
@@ -91,15 +91,31 @@ impl AcpHarness {
     ) -> Self {
         Self {
             io,
-            configuration,
+            configuration: RwLock::new(configuration),
             se_executable,
             home,
             mcp_port,
         }
     }
+    pub fn update_configuration(&self, configuration: ConfigFile) -> Result<()> {
+        configuration.validate()?;
+        *self
+            .configuration
+            .write()
+            .map_err(|_| error("ACP configuration lock is poisoned"))? = configuration;
+        Ok(())
+    }
+    fn snapshot_configuration(&self) -> Result<ConfigFile> {
+        Ok(self
+            .configuration
+            .read()
+            .map_err(|_| error("ACP configuration lock is poisoned"))?
+            .clone())
+    }
     fn resolved(&self, request: &HarnessRequest) -> Result<ResolvedProfile> {
+        let configuration = self.snapshot_configuration()?;
         Self::validate_launch(
-            &self.configuration,
+            &configuration,
             &request.profile.named_profile,
             request.profile.model.as_deref(),
             request.profile.harness.as_deref(),
@@ -249,8 +265,14 @@ impl Harness for AcpHarness {
         _cx: CallContext,
     ) -> HostFuture<'a, ProviderInvocation> {
         Box::pin(async move {
-            self.resolved(request)?;
-            let settings = self.configuration.acp_settings(
+            let configuration = self.snapshot_configuration()?;
+            Self::validate_launch(
+                &configuration,
+                &request.profile.named_profile,
+                request.profile.model.as_deref(),
+                request.profile.harness.as_deref(),
+            )?;
+            let settings = configuration.acp_settings(
                 request.profile.harness.as_deref(),
                 &request.profile.named_profile,
             )?;
@@ -308,7 +330,13 @@ impl Harness for AcpHarness {
     ) -> HostFuture<'a, LaunchOutcome> {
         Box::pin(async move {
             let request = attach.request;
-            let resolved = self.resolved(&request)?;
+            let configuration = self.snapshot_configuration()?;
+            let resolved = Self::validate_launch(
+                &configuration,
+                &request.profile.named_profile,
+                request.profile.model.as_deref(),
+                request.profile.harness.as_deref(),
+            )?;
             let (connection, incoming) =
                 Connection::open(self.io.clone(), attach.transport, cx.generation).await;
             let policy = PermissionPolicy::from_saved_approval(resolved.approval);
@@ -334,7 +362,7 @@ impl Harness for AcpHarness {
                 initial: Mutex::new(Some((
                     request.key.as_str().into(),
                     crate::harness::with_seat_prompt(
-                        self.configuration.atlas.enabled,
+                        configuration.atlas.enabled,
                         request.project_instructions.as_deref(),
                         request.initial_input.as_str(),
                     ),
@@ -359,7 +387,7 @@ impl Harness for AcpHarness {
                 cancellation: cx.cancellation.clone(),
             };
             binding.session.initialize(remaining()).await?;
-            let settings = self.configuration.acp_settings(
+            let settings = configuration.acp_settings(
                 request.profile.harness.as_deref(),
                 &request.profile.named_profile,
             )?;

@@ -10,8 +10,9 @@ impl LaunchCoordinator {
         admission: &se_store::Admission,
         deadline: &crate::client::lease::Deadline,
     ) -> se_types::Result<()> {
+        let configuration = self.live_configuration();
         crate::harness::acp::AcpHarness::validate_launch(
-            &self.options.configuration,
+            &configuration,
             &plan.profile.named_profile,
             plan.profile.model.as_deref(),
             plan.profile.harness.as_deref(),

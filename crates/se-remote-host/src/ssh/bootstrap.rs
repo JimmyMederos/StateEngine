@@ -27,17 +27,24 @@ pub async fn connect(
     destination: &str,
     source: RemoteHostId,
     distribution: PathBuf,
+    remote_home: Option<&str>,
 ) -> Result<(BootstrapSession, String)> {
     let image = super::image::describe(destination, &distribution).await?;
     let remote = image.remote();
     let windows = image.windows;
-    let args = [
+    let source_hex = source.0.hex();
+    let mut args = Vec::with_capacity(7);
+    if let Some(home) = remote_home {
+        args.push("--home");
+        args.push(home);
+    }
+    args.extend([
         "remote",
         "__accept",
         "--source-host",
-        &source.0.hex(),
+        source_hex.as_str(),
         "--json",
-    ];
+    ]);
     // The upload's bytes were hash-verified at publication in this same
     // pairing, and the promotion is a byte-preserving rename of that
     // verified file inside a directory only the destination account can
@@ -79,9 +86,20 @@ pub async fn connect(
             "remote bootstrap changed the authenticated source machine",
         ));
     }
-    let authorization =
-        build_remote_se_command(&remote, windows, &["remote", "__authorize", "--json"]);
+    let authorization = authorization_command(&remote, windows, remote_home);
     Ok((session, authorization))
+}
+
+/// Build the saved remote `__authorize` command, pinning `--home <PATH>` when
+/// the pairing targets a custom remote StateEngine data directory.
+pub fn authorization_command(remote_bin: &str, windows: bool, remote_home: Option<&str>) -> String {
+    let mut auth_args = Vec::with_capacity(5);
+    if let Some(home) = remote_home {
+        auth_args.push("--home");
+        auth_args.push(home);
+    }
+    auth_args.extend(["remote", "__authorize", "--json"]);
+    build_remote_se_command(remote_bin, windows, &auth_args)
 }
 
 /// POSIX single-quote escaping: neutralizes every shell metacharacter.

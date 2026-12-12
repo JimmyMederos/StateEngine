@@ -102,7 +102,7 @@ impl LaunchCoordinator {
     ) -> Result<LaunchPlan> {
         let input = plan.input.clone();
         let seed = plan.seed.clone();
-        let configuration = self.options.configuration.clone();
+        let configuration = self.live_configuration();
         self.store
             .plan(
                 admission.clone(),

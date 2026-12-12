@@ -490,6 +490,9 @@ pub(super) fn finish<R: ReadStore>(
         }));
         value.projects = Some(projects::page(reader, admission, &cx.home)?);
     }
+    if value.chief.is_none() {
+        value.chief = projects::chief_summary(reader, admission, &cx.home)?;
+    }
     if value.removal.is_none() {
         let rows = value.agents.as_ref().map_or(&[][..], |page| page.items());
         // A first launch is only advice while no agent has been launched; afterwards the

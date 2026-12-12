@@ -28,12 +28,12 @@ impl AdmissionContext {
     /// The Owner's private instructions for the bearer's repository project,
     /// resolved on the bearer's own admission pin.
     pub fn mcp_project_instructions(&self, secret: &se_types::Secret) -> Result<Option<String>> {
-        let Some(configuration) = &self.configuration else {
+        let Some(configuration) = self.configuration_snapshot()? else {
             return Ok(None);
         };
         let (phase, seat) = self.mcp_admission(secret)?;
         let owner = Actor::Human(self.owner.clone());
-        crate::project_instructions::on_pin(configuration, phase, &seat, owner)?
+        crate::project_instructions::on_pin(&configuration, phase, &seat, owner)?
             .map_or(Ok(None), |source| source.read())
     }
 

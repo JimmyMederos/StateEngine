@@ -81,8 +81,25 @@ fn control(
 fn printed_for_chief(op: &AnyOp) -> bool {
     matches!(
         op,
-        AnyOp::AgentLaunch(_) | AnyOp::AgentStop(_) | AnyOp::HistoryList(_)
+        AnyOp::AgentLaunch(_)
+            | AnyOp::AgentStop(_)
+            | AnyOp::HistoryList(_)
+            | AnyOp::HistorySearch(_)
     )
+}
+
+fn is_history(op: &AnyOp) -> bool {
+    matches!(op, AnyOp::HistoryList(_) | AnyOp::HistorySearch(_))
+}
+
+fn coordination_home_id(snapshot: &mut SqliteSnapshot) -> Result<Option<ProjectId>> {
+    match snapshot.coordination().map_err(|e| store_error(&e))? {
+        Read::Present { value } => Ok(value.home.map(|home| home.project)),
+        Read::Absent { .. } | Read::Unknown { .. } => Ok(None),
+        Read::Unreadable { source, reason, .. } => {
+            Err(se_core::scope::unreadable(&source, &reason))
+        }
+    }
 }
 
 /// Choose the admitted project, with the Chief of Staff's own rules first:
@@ -121,6 +138,12 @@ pub(super) fn select_scope(
             seat_in(snapshot, admission, agent, &cx.home, &cx.cwd)?
                 .filter(|(home, _)| home.as_str() == project)
                 .map(|(home, _)| home)
+        }
+        (Some(project), None) if is_history(op) => {
+            coordination_home_id(snapshot)?.filter(|home| home.as_str() == project)
+        }
+        (None, Some(agent)) if is_history(op) => {
+            seat_in(snapshot, admission, agent, &cx.home, &cx.cwd)?.map(|(home, _)| home)
         }
         _ => None,
     };

@@ -16,12 +16,16 @@ impl Service {
                 "an authorized launch request",
             ));
         };
-        let configuration = self.router.context.configuration.clone().ok_or_else(|| {
-            SeError::invalid(
-                "remote launch",
-                "readable saved native launch configuration",
-            )
-        })?;
+        let configuration = self
+            .router
+            .context
+            .configuration_snapshot()?
+            .ok_or_else(|| {
+                SeError::invalid(
+                    "remote launch",
+                    "readable saved native launch configuration",
+                )
+            })?;
         let principal = authority.grant().principal.clone();
         let (custody, admission, deadline) =
             self.native("remote launch", principal, &input.target.project)?;

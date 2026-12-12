@@ -278,9 +278,14 @@ impl ExternalBackend {
     }
 
     fn call_sync(&mut self, capability: &Secret, operation: AnyOp) -> Result<Value> {
+        let timeout = if let AnyOp::MessageWait(ref input) = operation {
+            Duration::from_secs(input.bounded_timeout_seconds().saturating_add(10))
+        } else {
+            Duration::from_secs(30)
+        };
         let options = ClientOptions {
             expected_generation: Some(self.endpoint.generation),
-            timeout: Duration::from_secs(30),
+            timeout,
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let output = match self.forward(capability, operation, &options) {

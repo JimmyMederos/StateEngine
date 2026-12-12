@@ -60,6 +60,7 @@ pub const MCP_IDENTITY_ARGUMENT_ROLES: &[(&str, &[FieldRole])] = &[
     ("stateengine_msg_ack", CALLER_FIELDS),
     ("stateengine_msg_dismiss", CALLER_FIELDS),
     ("stateengine_msg_list", CALLER_FIELDS),
+    ("stateengine_msg_wait", CALLER_FIELDS),
     ("stateengine_working_state_get", CALLER_FIELDS),
     ("stateengine_working_state_set", CALLER_FIELDS),
     ("stateengine_session_publish_turn", CALLER_FIELDS),

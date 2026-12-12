@@ -22,6 +22,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
         destination,
         alias,
         distribution,
+        remote_home,
     } = input
     else {
         return host.execute_owner(context, Input::Ready(input));
@@ -60,6 +61,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
                     destination,
                     alias,
                     distribution,
+                    remote_home,
                 },
                 cancelled.clone(),
             )

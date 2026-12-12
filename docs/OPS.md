@@ -325,7 +325,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 85 operations (78 core, 7 Atlas), 41 MCP tools (39 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -385,6 +385,7 @@ Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). P
 | `message.ack` | msg ack | `stateengine_msg_ack` | either | write |
 | `message.dismiss` | msg dismiss | `stateengine_msg_dismiss` | either | write |
 | `message.list` | msg list | `stateengine_msg_list` | either | read |
+| `message.wait` | none — Use `se msg wait` on the CLI; MCP sessions use stateengine_msg_wait. | `stateengine_msg_wait` | session | read |
 | `message.inbox` | msg inbox | none | either | read |
 | `working_state.get` | working-state | `stateengine_working_state_get` | either | read |
 | `session.publish_turn` | session publish-turn | `stateengine_session_publish_turn` | either | write |
@@ -411,6 +412,7 @@ Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). P
 | `config.get` | config get | none | owner | read |
 | `config.set` | config set | none | owner | write |
 | `harness.add` | harness add | none | owner | write |
+| `harness.list` | harness list | none | either | read |
 | `config.list` | config list | none | owner | read |
 
 `store.import_node` needs the optional `import` build feature; the standard release archive does not enable it.
@@ -421,5 +423,7 @@ Planned operations (design tables, not yet registered): `credential.rotate`, `mc
 
 Planned MCP tools: `stateengine_session_turn`
 
-Registered without a design-table row: `worktree.remove` (CLI `worktree remove`), `harness.add` (CLI `harness add`)
+Registered without a design-table row: `worktree.remove` (CLI `worktree remove`), `message.wait` (MCP only), `harness.add` (CLI `harness add`), `harness.list` (CLI `harness list`)
+
+Registered MCP tools not named in the design tables: `stateengine_msg_wait`
 <!-- END GENERATED: ops-inventory -->
