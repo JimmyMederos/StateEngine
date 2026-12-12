@@ -255,6 +255,62 @@ fn opencode_windows_shims_resolve_packaged_native_executable() -> Check {
 }
 
 #[test]
+fn opencode_scoped_cli_shims_resolve_declared_and_platform_executables() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "node_modules/@opencode/cli/package.json",
+            br#"{"name":"@opencode/cli","version":"0.0.0-test","bin":{"opencode":"./bin/opencode.exe"}}"#,
+        )?;
+        let declared = put(
+            root,
+            "node_modules/@opencode/cli/bin/opencode.exe",
+            b"MZ native-header fixture",
+        )?;
+        let expected_declared = se_proc::canonicalize_path(&declared)?;
+        for extension in ["cmd", "ps1"] {
+            let shim = put(
+                root,
+                &format!("opencode.{extension}"),
+                b"synthetic script launcher",
+            )?;
+            assert_eq!(
+                windows_executable::resolve(&shim, Some(Provider::Acp))?,
+                Some(expected_declared.clone())
+            );
+            assert_eq!(
+                windows_executable::resolve(&root.join("opencode"), Some(Provider::Acp))?,
+                Some(expected_declared.clone())
+            );
+            fs::remove_file(shim)?;
+        }
+
+        fs::remove_file(&declared)?;
+        let plat = if cfg!(target_arch = "aarch64") {
+            "cli-windows-arm64"
+        } else {
+            "cli-windows-x64"
+        };
+        let nested = put(
+            root,
+            &format!("node_modules/@opencode/cli/node_modules/@opencode/{plat}/bin/opencode.exe"),
+            b"MZ native-header fixture",
+        )?;
+        let expected_nested = if cfg!(windows) {
+            se_proc::canonicalize_path(&nested)?
+        } else {
+            nested
+        };
+        let shim = put(root, "opencode.cmd", b"synthetic script launcher")?;
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))?,
+            Some(expected_nested)
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn opencode_native_exe_takes_precedence_over_shim() -> Check {
     fixture(|root| {
         put(
