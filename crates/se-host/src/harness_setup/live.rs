@@ -1,5 +1,7 @@
 //! Shared harness preset preparation, listing, and owner-only live config reload.
 #[cfg(feature = "listener")]
+pub(crate) use super::config_reload::{CONFIG_LIMIT, LiveConfig};
+#[cfg(feature = "listener")]
 use crate::runtime::{BlockingClass, ExecutedCall, ExecutionContext, HostedInput};
 #[cfg(feature = "listener")]
 use crate::{client::lease::Deadline, state_files::Files};
@@ -20,63 +22,10 @@ use se_store::{Actor, Admission, Scope, StateFiles};
 use se_types::{Detail, Provider, Result, SeError};
 #[cfg(feature = "listener")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "listener")]
-use std::sync::{Arc, Mutex, RwLock};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-
-#[cfg(feature = "listener")]
-const CONFIG_LIMIT: usize = 1024 * 1024;
-
-#[cfg(feature = "listener")]
-#[derive(Clone, Default)]
-pub(crate) struct LiveConfig {
-    current: Arc<RwLock<Option<ConfigFile>>>,
-    file: Arc<RwLock<Option<PathBuf>>>,
-    write_lock: Arc<Mutex<()>>,
-}
-
-#[cfg(feature = "listener")]
-impl LiveConfig {
-    pub(crate) fn set(&self, configuration: ConfigFile, file: Option<PathBuf>) -> Result<()> {
-        configuration.validate()?;
-        *self.current.write().map_err(|_| {
-            scope::unreadable("host configuration", "live config lock is poisoned")
-        })? = Some(configuration);
-        *self.file.write().map_err(|_| {
-            scope::unreadable("host configuration", "live config path lock is poisoned")
-        })? = file;
-        Ok(())
-    }
-
-    pub(crate) fn replace(&self, configuration: ConfigFile) -> Result<()> {
-        configuration.validate()?;
-        *self.current.write().map_err(|_| {
-            scope::unreadable("host configuration", "live config lock is poisoned")
-        })? = Some(configuration);
-        Ok(())
-    }
-
-    pub(crate) fn snapshot(&self) -> Result<Option<ConfigFile>> {
-        Ok(self
-            .current
-            .read()
-            .map_err(|_| scope::unreadable("host configuration", "live config lock is poisoned"))?
-            .clone())
-    }
-
-    pub(crate) fn file(&self) -> Result<Option<PathBuf>> {
-        Ok(self
-            .file
-            .read()
-            .map_err(|_| {
-                scope::unreadable("host configuration", "live config path lock is poisoned")
-            })?
-            .clone())
-    }
-}
 
 #[cfg(feature = "listener")]
 pub(crate) fn needs_reload(input: &HostedInput, admission: &Admission) -> bool {
@@ -350,10 +299,7 @@ fn add_harness_blocking(
     input: HarnessAdd,
 ) -> Result<HarnessAddOutput> {
     input.validate()?;
-    let _guard = live
-        .write_lock
-        .lock()
-        .map_err(|_| scope::unreadable("harness configuration", "config write lock is poisoned"))?;
+    let _guard = live.lock_write()?;
     let path = live
         .file()?
         .unwrap_or_else(|| state_dir.join("config.toml"));
@@ -439,10 +385,7 @@ fn ensure_harness_blocking(
     provider: Option<Provider>,
     harness: &str,
 ) -> Result<ConfigFile> {
-    let _guard = live
-        .write_lock
-        .lock()
-        .map_err(|_| scope::unreadable("harness configuration", "config write lock is poisoned"))?;
+    let _guard = live.lock_write()?;
     if let Some(current) = live.snapshot()?
         && current.harnesses.contains_key(harness)
     {
@@ -475,7 +418,7 @@ fn ensure_harness_blocking(
     if let Some(custody) = custody {
         custody.reload_configuration(parsed.clone())?;
     }
-    live.replace(parsed.clone())?;
+    live.replace_published(parsed.clone(), path.clone(), bytes.as_bytes())?;
     Ok(parsed)
 }
 

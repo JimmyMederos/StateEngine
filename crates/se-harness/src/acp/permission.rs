@@ -72,6 +72,9 @@ impl PermissionPolicy {
             Self::Preset(permissions) => permissions,
         };
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
+        if kind == "other" && is_stateengine_mcp_tool(tool) {
+            return Ok(());
+        }
         let tests = || command(tool).is_some_and(|c| permissions.tests.allows(&c));
         match (permissions.preset, kind) {
             (Preset::Locked | Preset::Default | Preset::Full, "read" | "search" | "think") => {
@@ -245,4 +248,76 @@ fn selected(id: &str) -> Value {
 }
 fn cancelled() -> Value {
     json!({"outcome":{"outcome":"cancelled"}})
+}
+
+/// StateEngine enforces every authorization server-side inside `se-core`, so its
+/// own MCP tools are allowed under every preset (matching Claude's `mcp__stateengine`),
+/// while unrelated `"other"` tools and third-party MCP servers remain refused.
+fn is_stateengine_mcp_tool(tool: &Value) -> bool {
+    if let Some(raw_input) = tool.get("rawInput").and_then(Value::as_object)
+        && let Some(matched) = match_mcp_object(raw_input)
+    {
+        return matched;
+    }
+    if let Some(meta) = tool.get("_meta").and_then(Value::as_object) {
+        if let Some(mcp) = meta.get("mcp").and_then(Value::as_object)
+            && let Some(matched) = match_mcp_object(mcp)
+        {
+            return matched;
+        }
+        if let Some(matched) = match_mcp_object(meta) {
+            return matched;
+        }
+        if tool
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            .is_some_and(is_stateengine_tool_name)
+        {
+            return true;
+        }
+    }
+    ["name", "title"].into_iter().any(|field| {
+        tool.get(field)
+            .and_then(Value::as_str)
+            .is_some_and(is_stateengine_tool_name)
+    })
+}
+
+fn match_mcp_object(obj: &serde_json::Map<String, Value>) -> Option<bool> {
+    let server = ["ServerName", "server_name", "serverName", "server"]
+        .into_iter()
+        .find_map(|key| obj.get(key));
+    let tool = ["ToolName", "tool_name", "toolName", "tool", "name"]
+        .into_iter()
+        .find_map(|key| obj.get(key));
+    if let Some(server) = server {
+        if server.as_str() != Some("stateengine") {
+            return Some(false);
+        }
+        return Some(match tool {
+            Some(value) => value.as_str().is_some_and(is_stateengine_tool_name),
+            None => true,
+        });
+    }
+    ["ToolName", "tool_name", "toolName"]
+        .into_iter()
+        .find_map(|key| obj.get(key))
+        .map(|value| value.as_str().is_some_and(is_stateengine_tool_name))
+}
+
+fn is_stateengine_tool_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_prefix("mcp__stateengine__")
+        .or_else(|| trimmed.strip_prefix("mcp_stateengine_"))
+        .or_else(|| trimmed.strip_prefix("stateengine/"))
+        .or_else(|| trimmed.strip_prefix("stateengine:"))
+        .or_else(|| trimmed.strip_prefix("stateengine."))
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    candidate.len() > "stateengine_".len()
+        && candidate.starts_with("stateengine_")
+        && candidate
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }

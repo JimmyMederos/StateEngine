@@ -105,7 +105,7 @@ impl HostPort for LaunchCoordinator {
     fn resolve_grapt_provider<'a>(&'a self, deadline: &'a Deadline) -> PortFuture<'a, PathBuf> {
         Box::pin(async move {
             let selected_file = self.configuration_file.clone();
-            let configuration = self.options.configuration.clone();
+            let configuration = self.live_configuration();
             self.store
                 .pool
                 .run_owned(deadline, move || {

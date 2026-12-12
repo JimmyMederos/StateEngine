@@ -305,3 +305,260 @@ fn remote_init_accepts_remote_home_and_data_dir_and_rejects_invalid_paths() -> C
     }
     Ok(())
 }
+
+const FAKE_ACP_SCRIPT: &str = r#"
+import json, os, sys
+
+session_file = sys.argv[1] if len(sys.argv) > 1 else None
+if session_file and os.environ.get("SE_SESSION") and not os.path.exists(session_file):
+    with open(session_file, "w", encoding="utf-8") as fh:
+        fh.write(os.environ["SE_SESSION"])
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+            },
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/new":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "fake-acp-conv-1"},
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "session/prompt":
+        update = {
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "fake-acp-conv-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Fake ACP reply."},
+                },
+            },
+        }
+        sys.stdout.write(json.dumps(update) + "\n")
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"},
+        }
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif req_id is not None:
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#;
+
+fn run_se_with_env(
+    home: &Path,
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> Result<(bool, String, String), Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+    cmd.current_dir(cwd)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .arg("--home")
+        .arg(home)
+        .args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output()?;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn launch_live_acp_parent(
+    home: &Path,
+    repo: &Path,
+    fake_bin_dir: &Path,
+    acp_script: &Path,
+    session_file: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let preset_agent = run_se_json_with_path(
+        home,
+        repo,
+        Some(fake_bin_dir),
+        &["agent", "add", "goose-worker", "--harness", "goose"],
+    )?;
+    assert_eq!(preset_agent["agent"]["harness"], "goose");
+
+    let python_exe = if Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let _added = run_se_json(
+        home,
+        repo,
+        &[
+            "harness",
+            "add",
+            "live-acp",
+            "--command",
+            python_exe,
+            "--arg",
+            &acp_script.display().to_string(),
+            "--arg",
+            &session_file.display().to_string(),
+        ],
+    )?;
+    let _acp_agent = run_se_json(
+        home,
+        repo,
+        &["agent", "add", "acp-parent", "--harness", "live-acp"],
+    )?;
+    let _grant = run_se_json(
+        home,
+        repo,
+        &["config", "set", "agent.acp-parent.can-create", "true"],
+    )?;
+
+    let (launch_ok, launch_out, launch_err) =
+        run_se(home, repo, &["launch", "acp-parent", "--detach", "--json"])?;
+    assert!(
+        launch_ok,
+        "live launch of agent with newly added protocol profile failed:\nstdout={launch_out}\nstderr={launch_err}"
+    );
+    for _ in 0..40 {
+        if let Ok(text) = fs::read_to_string(session_file)
+            && !text.trim().is_empty()
+        {
+            return Ok(text.trim().to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err("fake ACP parent did not record SE_SESSION".into())
+}
+
+fn verify_disk_config_reload_and_recovery(home: &Path, repo: &Path, parent_session: &str) -> Check {
+    let (before_ok, before_out, before_err) = run_se_with_env(
+        home,
+        repo,
+        &[("SE_SESSION", parent_session)],
+        &[
+            "delegate",
+            "--harness",
+            "live-acp",
+            "--role",
+            "helper",
+            "--task",
+            "ping",
+        ],
+    )?;
+    assert!(
+        !before_ok,
+        "delegation should be refused while allowlist is empty"
+    );
+    let before_combined = format!("{before_out}{before_err}");
+    assert!(
+        before_combined.contains("delegation") && before_combined.contains("allow"),
+        "unexpected refusal before edit: {before_combined}"
+    );
+
+    let config_path = home.join("config.toml");
+    let valid_before_edit = fs::read_to_string(&config_path)?;
+    let updated_config =
+        format!("{valid_before_edit}\n[delegation]\nallow = [\"claude\", \"live-acp\"]\n");
+    fs::write(&config_path, &updated_config)?;
+
+    let (after_ok, after_out, after_err) = run_se_with_env(
+        home,
+        repo,
+        &[("SE_SESSION", parent_session)],
+        &[
+            "delegate",
+            "--harness",
+            "live-acp",
+            "--role",
+            "helper",
+            "--task",
+            "ping",
+            "--json",
+        ],
+    )?;
+    assert!(
+        after_ok,
+        "delegation after live config.toml edit failed without restart:\nstdout={after_out}\nstderr={after_err}"
+    );
+
+    let broken_config = format!("{valid_before_edit}\n[delegation]\nallow = [123]\n");
+    fs::write(&config_path, &broken_config)?;
+    let (bad_ok, bad_out, bad_err) = run_se(home, repo, &["config", "list"])?;
+    assert!(!bad_ok, "expected invalid config.toml to fail config list");
+    let bad_combined = format!("{bad_out}{bad_err}");
+    assert!(
+        bad_combined.contains("delegation.allow") && bad_combined.contains("config.toml"),
+        "expected diagnostic naming config.toml and delegation.allow, got: {bad_combined}"
+    );
+
+    fs::write(&config_path, &updated_config)?;
+    let _recovered = run_se_json(home, repo, &["config", "list"])?;
+    Ok(())
+}
+
+#[test]
+fn live_preset_launch_and_disk_config_reload_without_restart() -> Check {
+    let root = TempRoot::new("v016-live-reload")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let fake_bin_dir = root.path().join("bin");
+    for dir in [&repo, &fake_bin_dir] {
+        fs::create_dir_all(dir)?;
+    }
+
+    let native_bin = Path::new(env!("CARGO_BIN_EXE_se"));
+    let fake_goose = fake_bin_dir.join("goose");
+    fs::copy(native_bin, &fake_goose)?;
+    fs::set_permissions(&fake_goose, fs::Permissions::from_mode(0o700))?;
+
+    let acp_script = root.path().join("fake_acp.py");
+    fs::write(&acp_script, FAKE_ACP_SCRIPT)?;
+    let session_file = root.path().join("parent_session.txt");
+
+    let _init = run_se_json_with_path(
+        &home,
+        &repo,
+        Some(&fake_bin_dir),
+        &["init", "--repo", &repo.display().to_string()],
+    )?;
+    let _up = run_se_json_with_path(&home, &repo, Some(&fake_bin_dir), &["up"])?;
+    let pid_before = run_se_json(&home, &repo, &["status"])?["runtime"]["process"]["pid"]
+        .as_u64()
+        .ok_or("host pid missing after se up")?;
+
+    let parent_session =
+        launch_live_acp_parent(&home, &repo, &fake_bin_dir, &acp_script, &session_file)?;
+    verify_disk_config_reload_and_recovery(&home, &repo, &parent_session)?;
+
+    let pid_after = run_se_json(&home, &repo, &["status"])?["runtime"]["process"]["pid"]
+        .as_u64()
+        .ok_or("host pid missing after live disk config reload")?;
+    assert_eq!(pid_before, pid_after, "host restarted unexpectedly");
+
+    let (ok_down, _, stderr_down) = run_se(&home, &repo, &["down"])?;
+    assert!(ok_down, "se down failed: {stderr_down}");
+    Ok(())
+}

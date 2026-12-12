@@ -490,8 +490,9 @@ impl LaunchCoordinator {
                 crate::launch_permissions::test_commands(&cwd)
             })
             .await?;
+        let live_configuration = self.live_configuration();
         let request = HarnessRequest {
-            permissions: self.options.configuration.launch_permissions(
+            permissions: live_configuration.launch_permissions(
                 &plan.profile.named_profile,
                 plan.profile.provider.into(),
                 tests,
@@ -519,7 +520,7 @@ impl LaunchCoordinator {
             project_instructions: crate::project_instructions::for_launch(
                 &self.store,
                 deadline,
-                &self.live_configuration(),
+                &live_configuration,
                 &plan,
                 &work.admission,
             )

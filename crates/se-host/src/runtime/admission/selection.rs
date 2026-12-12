@@ -96,3 +96,55 @@ impl AdmissionContext {
         }
     }
 }
+
+impl AdmissionContext {
+    /// Non-blocking snapshot of the latest validated in-memory configuration.
+    pub(crate) fn configuration_snapshot(
+        &self,
+    ) -> Result<Option<se_config::config_policy::ConfigFile>> {
+        self.live_config.snapshot()
+    }
+
+    /// Blocking refresh of `config.toml` from disk; must only run on blocking threads.
+    pub(crate) fn refresh_configuration(
+        &self,
+    ) -> Result<Option<se_config::config_policy::ConfigFile>> {
+        self.live_config
+            .refresh_from_disk(&self.state_directory, self.custody.get().map(Arc::as_ref))
+    }
+
+    pub(super) fn kernel(
+        &self,
+        facts: se_core::dispatch::CallFacts,
+    ) -> Result<se_core::dispatch::Kernel> {
+        self.kernel_with_reload(facts, false)
+    }
+
+    pub(super) fn kernel_with_reload(
+        &self,
+        facts: se_core::dispatch::CallFacts,
+        allow_stale_on_reload_error: bool,
+    ) -> Result<se_core::dispatch::Kernel> {
+        let kernel =
+            se_core::dispatch::Kernel::new(facts)?.with_command_home(&self.state_directory);
+        let loaded = match self.refresh_configuration() {
+            Ok(cfg) => cfg,
+            Err(_) if allow_stale_on_reload_error => self.configuration_snapshot()?,
+            Err(error) => return Err(error),
+        };
+        match loaded {
+            Some(configuration) => {
+                let mut kernel = kernel.with_configuration(configuration)?;
+                let origin = self
+                    .live_config
+                    .file()?
+                    .or_else(|| self.configuration_file.clone());
+                if let Some(file) = origin {
+                    kernel = kernel.with_config_origin(format!("config.toml {}", file.display()));
+                }
+                Ok(kernel)
+            }
+            None => Ok(kernel),
+        }
+    }
+}

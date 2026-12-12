@@ -1,9 +1,13 @@
 //! Owner-authored `[delegation]` allowlist and bounds for temporary agent delegation.
-use super::{Profile, Provider, invalid};
+use super::{
+    AcpConfig, AtlasConfig, CaptureConfig, ConfigFile, LaunchConfig, Profile, ProjectConfig,
+    Provider, Providers, RuntimeConfig, default_profiles, harness, harness::HarnessDescriptor,
+    invalid,
+};
 use schemars::JsonSchema;
 use se_types::{Detail, Result, SeError, details};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use std::{collections::BTreeMap, fmt};
 
 pub const DEFAULT_MAX_ACTIVE_PER_PARENT: u32 = 4;
 pub const MAX_ACTIVE_PER_PARENT: u32 = 16;
@@ -12,6 +16,22 @@ pub const MAX_TTL_SECONDS: u32 = 86_400;
 pub const DEFAULT_MAX_DEPTH: u32 = 2;
 pub const MAX_DELEGATION_DEPTH: u32 = 4;
 
+const KNOWN_ACP_HARNESSES: &[&str] = &[
+    "antigravity",
+    "auggie",
+    "cline",
+    "cursor",
+    "deepseek",
+    "gemini",
+    "goose",
+    "grok",
+    "hermes",
+    "kimi",
+    "omp",
+    "opencode",
+    "qwen-code",
+];
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationAllowEntry {
@@ -19,8 +39,49 @@ pub struct DelegationAllowEntry {
     pub profile: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum AllowItem {
+    Explicit(DelegationAllowEntry),
+    Shorthand(String),
+}
+
+impl<'de> Deserialize<'de> for AllowItem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct AllowItemVisitor;
+        impl<'de> de::Visitor<'de> for AllowItemVisitor {
+            type Value = AllowItem;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(
+                    "a provider/harness name (such as \"claude\" or \"antigravity\") or a table { provider = \"...\", profile = \"...\" }",
+                )
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(AllowItem::Shorthand(value.to_owned()))
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                DelegationAllowEntry::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(AllowItem::Explicit)
+            }
+        }
+        deserializer.deserialize_any(AllowItemVisitor)
+    }
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct RawDelegationConfig {
+    max_active_per_parent: Option<u32>,
+    ttl_seconds: Option<u32>,
+    max_depth: Option<u32>,
+    allow: Vec<AllowItem>,
+    remote_allow: Vec<AllowItem>,
+    allow_captain_owner_profiles: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, JsonSchema)]
 pub struct DelegationConfig {
     /// Maximum concurrent active temporary children per parent (default 4, max 16).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +108,42 @@ pub struct DelegationConfig {
     /// keep the `allow` rules above.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_captain_owner_profiles: bool,
+    #[serde(skip)]
+    #[schemars(skip)]
+    allow_shorthands: Vec<String>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    remote_allow_shorthands: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for DelegationConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = RawDelegationConfig::deserialize(deserializer)?;
+        let (allow, allow_shorthands) = split_items(raw.allow);
+        let (remote_allow, remote_allow_shorthands) = split_items(raw.remote_allow);
+        Ok(Self {
+            max_active_per_parent: raw.max_active_per_parent,
+            ttl_seconds: raw.ttl_seconds,
+            max_depth: raw.max_depth,
+            allow,
+            remote_allow,
+            allow_captain_owner_profiles: raw.allow_captain_owner_profiles,
+            allow_shorthands,
+            remote_allow_shorthands,
+        })
+    }
+}
+
+fn split_items(items: Vec<AllowItem>) -> (Vec<DelegationAllowEntry>, Vec<String>) {
+    let mut explicit = Vec::new();
+    let mut shorthands = Vec::new();
+    for item in items {
+        match item {
+            AllowItem::Explicit(entry) => explicit.push(entry),
+            AllowItem::Shorthand(name) => shorthands.push(name),
+        }
+    }
+    (explicit, shorthands)
 }
 
 impl DelegationConfig {
@@ -56,6 +153,8 @@ impl DelegationConfig {
             && self.max_depth.is_none()
             && self.allow.is_empty()
             && self.remote_allow.is_empty()
+            && self.allow_shorthands.is_empty()
+            && self.remote_allow_shorthands.is_empty()
             && !self.allow_captain_owner_profiles
     }
 
@@ -70,6 +169,31 @@ impl DelegationConfig {
 
     pub fn max_depth(&self) -> u32 {
         self.max_depth.unwrap_or(DEFAULT_MAX_DEPTH)
+    }
+
+    /// Resolve shorthand string entries (e.g. `"claude"`, `"antigravity"`) against
+    /// the file's configured providers, harnesses, and profiles. Unknown names stay
+    /// queued so `validate()` reports a structured error naming the bad entry.
+    pub(super) fn resolve_shorthands(
+        &mut self,
+        providers: &Providers,
+        harnesses: &BTreeMap<String, HarnessDescriptor>,
+        profiles: &BTreeMap<String, Profile>,
+    ) {
+        resolve_list(
+            &mut self.allow,
+            &mut self.allow_shorthands,
+            providers,
+            harnesses,
+            profiles,
+        );
+        resolve_list(
+            &mut self.remote_allow,
+            &mut self.remote_allow_shorthands,
+            providers,
+            harnesses,
+            profiles,
+        );
     }
 
     pub(super) fn validate(&self, profiles: &BTreeMap<String, Profile>) -> Result<()> {
@@ -100,8 +224,18 @@ impl DelegationConfig {
                 "expected an integer in 1..=4",
             ));
         }
-        validate_list("delegation.allow", &self.allow, profiles)?;
-        validate_list("delegation.remote_allow", &self.remote_allow, profiles)
+        validate_list(
+            "delegation.allow",
+            &self.allow,
+            &self.allow_shorthands,
+            profiles,
+        )?;
+        validate_list(
+            "delegation.remote_allow",
+            &self.remote_allow,
+            &self.remote_allow_shorthands,
+            profiles,
+        )
     }
 
     pub fn is_allowed(&self, provider: Provider, profile: &str) -> bool {
@@ -124,13 +258,85 @@ impl DelegationConfig {
     }
 }
 
+fn resolve_list(
+    entries: &mut Vec<DelegationAllowEntry>,
+    shorthands: &mut Vec<String>,
+    providers: &Providers,
+    harnesses: &BTreeMap<String, HarnessDescriptor>,
+    profiles: &BTreeMap<String, Profile>,
+) {
+    let mut unresolved = Vec::new();
+    for name in shorthands.drain(..) {
+        match resolve_shorthand(&name, providers, harnesses, profiles) {
+            Some(entry) => {
+                if !entries.contains(&entry) {
+                    entries.push(entry);
+                }
+            }
+            None => unresolved.push(name),
+        }
+    }
+    *shorthands = unresolved;
+}
+
+fn resolve_shorthand(
+    name: &str,
+    providers: &Providers,
+    harnesses: &BTreeMap<String, HarnessDescriptor>,
+    profiles: &BTreeMap<String, Profile>,
+) -> Option<DelegationAllowEntry> {
+    if let Some(provider) = Provider::from_id(name) {
+        let profile = providers.get(provider).profile.clone();
+        return Some(DelegationAllowEntry { provider, profile });
+    }
+    if let Some(descriptor) = harnesses.get(name) {
+        let acp_profile = &providers.acp.profile;
+        let profile = if descriptor.permissions.contains_key(acp_profile) {
+            acp_profile.clone()
+        } else if descriptor.permissions.len() == 1
+            && let Some(only) = descriptor.permissions.keys().next()
+        {
+            only.clone()
+        } else {
+            acp_profile.clone()
+        };
+        return Some(DelegationAllowEntry {
+            provider: Provider::Acp,
+            profile,
+        });
+    }
+    if KNOWN_ACP_HARNESSES.contains(&name) {
+        let profile = if providers.acp.profile != "default" {
+            providers.acp.profile.clone()
+        } else if profiles.contains_key("protocol") {
+            "protocol".into()
+        } else {
+            "default".into()
+        };
+        return Some(DelegationAllowEntry {
+            provider: Provider::Acp,
+            profile,
+        });
+    }
+    None
+}
+
 fn validate_list(
     field: &str,
     list: &[DelegationAllowEntry],
+    unresolved: &[String],
     profiles: &BTreeMap<String, Profile>,
 ) -> Result<()> {
-    if list.len() > 64 {
+    if list.len() + unresolved.len() > 64 {
         return Err(invalid(field, "expected at most 64 allowlist entries"));
+    }
+    if let Some(unknown) = unresolved.first() {
+        return Err(invalid(
+            field,
+            &format!(
+                "unknown provider or harness '{unknown}'; use a built-in provider (\"claude\", \"codex\", \"acp\"), a configured/catalog harness (such as \"antigravity\" or \"opencode\"), or {{ provider = \"...\", profile = \"...\" }}"
+            ),
+        ));
     }
     for entry in list {
         if entry.profile.is_empty()
@@ -175,8 +381,58 @@ fn require_listed(
             subject: format!("delegation.{field}"),
             reason,
             next_step: format!(
-                "Add {{ provider = \"{name}\", profile = \"{profile}\" }} under [delegation].{field} in config.toml and retry."
+                "Add \"{name}\" or {{ provider = \"{name}\", profile = \"{profile}\" }} under [delegation].{field} in config.toml and retry."
             ),
         },
     )))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfigFile {
+    #[serde(default)]
+    harnesses: BTreeMap<String, harness::HarnessDescriptor>,
+    version: u16,
+    #[serde(default)]
+    default_project: String,
+    #[serde(default)]
+    runtime: RuntimeConfig,
+    #[serde(default)]
+    launch: LaunchConfig,
+    #[serde(default)]
+    providers: Providers,
+    #[serde(default)]
+    acp: AcpConfig,
+    #[serde(default = "default_profiles")]
+    profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    atlas: AtlasConfig,
+    #[serde(default)]
+    capture: CaptureConfig,
+    #[serde(default)]
+    delegation: DelegationConfig,
+    #[serde(default)]
+    projects: BTreeMap<String, ProjectConfig>,
+}
+
+impl<'de> Deserialize<'de> for ConfigFile {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut raw = RawConfigFile::deserialize(deserializer)?;
+        raw.delegation
+            .resolve_shorthands(&raw.providers, &raw.harnesses, &raw.profiles);
+        Ok(Self {
+            harnesses: raw.harnesses,
+            version: raw.version,
+            default_project: raw.default_project,
+            runtime: raw.runtime,
+            launch: raw.launch,
+            providers: raw.providers,
+            acp: raw.acp,
+            profiles: raw.profiles,
+            atlas: raw.atlas,
+            capture: raw.capture,
+            delegation: raw.delegation,
+            projects: raw.projects,
+        })
+    }
 }

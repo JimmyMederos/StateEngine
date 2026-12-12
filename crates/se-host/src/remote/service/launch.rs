@@ -16,19 +16,22 @@ impl Service {
                 "an authorized launch request",
             ));
         };
+        let principal = authority.grant().principal.clone();
+        let (custody, admission, deadline) =
+            self.native("remote launch", principal, &input.target.project)?;
+        let context = self.router.context.clone();
         let configuration = self
             .router
-            .context
-            .configuration_snapshot()?
+            .execution
+            .blocking
+            .run_owned(&deadline, move || context.refresh_configuration())
+            .await?
             .ok_or_else(|| {
                 SeError::invalid(
                     "remote launch",
                     "readable saved native launch configuration",
                 )
             })?;
-        let principal = authority.grant().principal.clone();
-        let (custody, admission, deadline) =
-            self.native("remote launch", principal, &input.target.project)?;
         let store = crate::runtime::store::Store::for_execution(&self.router.execution);
         let planned_input = input.clone();
         let planned_attribution = attribution.clone();

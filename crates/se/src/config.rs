@@ -87,39 +87,14 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path, explicit: bool) -> Resul
 }
 
 fn parse_error(path: &Path, text: &str, error: toml::de::Error) -> SeError {
-    let line = error.span().map(|span| {
-        1 + text.as_bytes()[..span.start.min(text.len())]
-            .iter()
-            .filter(|byte| **byte == b'\n')
-            .count()
-    });
-    let location = match line {
-        Some(line) => format!("{} line {line}", path.display()),
-        None => path.display().to_string(),
-    };
-    // serde's deny_unknown_fields uses this fixed diagnostic. Keep the key and
-    // line, without printing the source snippet or any configuration values.
-    if let Some(field) = error
-        .message()
-        .strip_prefix("unknown field `")
-        .and_then(|message| message.split_once('`').map(|(field, _)| field))
-    {
-        return SeError::new(Detail::InputUnknownField(details::InputUnknownField {
-            op: format!("config.toml ({location})"),
-            field: field.into(),
-            next_step: "Remove the unknown key from the selected user config file".into(),
-        }));
-    }
-    SeError::new(Detail::ConfigurationInvalid(
-        details::ConfigurationInvalid {
-            subject: location,
-            reason: "invalid TOML or a configuration value with an unsupported type or value"
-                .into(),
-            next_step:
-                "Correct the selected config.toml; version must be 1 and keys must be supported"
-                    .into(),
-        },
-    ))
+    let offset = error.span().map(|span| span.start);
+    let path_display = path.display().to_string();
+    se_config::parse_diagnostic::format_config_parse_error(
+        &path_display,
+        text,
+        offset,
+        error.message(),
+    )
     .with_cause(error)
 }
 
