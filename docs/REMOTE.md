@@ -14,11 +14,13 @@ To pair a machine and initialize a remote project in one Owner-driven command:
 se remote init my-server:/srv/repo --alias build --agent worker
 ```
 
-Pass `--allow-launch` only when you explicitly want to grant remote launch consent
-for the initialized agent; without it, launch permission stays off by default. If
-any phase fails (SSH host-key check, staging, pairing, remote project init, or
-launch consent), `se remote init` reports every completed phase alongside the
-failed phase rather than claiming success.
+Pass `--remote-home <PATH>` (alias `--data-dir`) when you want remote setup to use a
+separate StateEngine home on the destination machine instead of its default data
+directory. Pass `--allow-launch` only when you explicitly want to grant remote launch
+consent for the initialized agent; without it, launch permission stays off by default.
+If any phase fails (SSH host-key check, staging, pairing, remote project init, or
+launch consent), `se remote init` reports every completed phase alongside the failed
+phase rather than claiming success.
 
 To pair a machine without initializing a remote project:
 

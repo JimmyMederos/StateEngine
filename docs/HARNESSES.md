@@ -21,22 +21,24 @@ StateEngine does not supply one.
 Choose the first agent's provider with `se init --provider claude` or
 `se init --provider codex`, and add more with `se agent add NAME --provider ...`.
 
-## Permission profiles
+## Permission profiles and presets
 
-A permission profile is the saved set of rules for what an agent may do. `se init`
-prints the selected provider's default profile and how to change it. For example, the
-default Codex profile reads `workspace-write, approval never, network false, bypass false`:
+A permission profile is the saved set of rules for what an agent may do. Choose the
+headless permission preset during setup with `se init --preset locked|default|full`:
 
-- `workspace-write` allows edits in the agent's permitted workspace and scratch locations.
-- `approval never` means no interactive requests for tool approval.
-- `network false` disables tool network access.
-- `bypass false` keeps sandbox bypass disabled.
+- `default` allows file edits and the project's detected test commands (`cargo test`,
+  `pytest`, `npm test`, `go test`, and similar) while keeping network and arbitrary
+  shell off. `se init` prints every test command it detected and allowed.
+- `locked` keeps agents read-only (read and search only; no edits or shell).
+- `full` allows file edits and shell commands without enabling sandbox bypass.
 
-These are provider tool permissions, not a provider sign-in check. Profiles live as
-named `[profiles.NAME]` sections in the state home's `config.toml`; for example, set
-`network = true` under `[profiles.default]` to allow network access. Relaunch the
-agent to apply a change. `se config` changes saved agent settings, not permission
-profiles.
+Every headless harness enforces the same preset: Claude Code runs with explicit
+permission flags (`--setting-sources project,local`, keeping personal user plugins and
+settings out, and disabling web tools unless `network = true`), Codex runs inside its
+configured sandbox, and ACP protocol agents have each tool permission request answered
+by the active preset. Profiles live as named `[profiles.NAME]` sections in the state
+home's `config.toml`; for example, set `network = true` under `[profiles.default]` to
+allow network access. Relaunch the agent to apply a change.
 
 ## Per-agent model settings
 
@@ -52,8 +54,12 @@ Read or change a saved value with `se config get agent.AGENT.model_provider` or
 `base_url`, `wire_api` and `context_window`. Use `null` to inherit the provider
 default; clear `base_url` and `wire_api` before clearing their `model_provider`.
 Changes apply on the next launch; they do not reconfigure a running session.
-`se config set` changes owner settings, so it must run in your own interactive terminal
-(TTY): it refuses when stdin or stdout is piped or redirected, or when an agent runs it.
+`se config set` checks caller authority by ancestry rather than requiring a TTY for
+every key: a managed agent may tune its own `model`, `model_provider`,
+`reasoning_effort`, and `context_window`; the Owner or the Owner's standalone lead
+agent (outside any StateEngine-managed agent tree) may also set `can-create`,
+`network`, and non-bypass `profile`; selecting a sandbox-bypass profile and
+destructive `--yes` operations still require an interactive human terminal.
 
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
@@ -75,17 +81,16 @@ omitting `--resume`. Sign in and select a model using that agent's own setup.
 
 The native agent owns its permissions and sandboxing. StateEngine does not add an
 execution sandbox or network restriction to the protocol, so choose the agent's
-native permission level explicitly. With the saved `approval = "never"` setting,
-StateEngine answers each protocol permission request with the agent's "allow once"
-option. It never selects a persistent "always allow" option, so a request that offers
-no "allow once" option is cancelled with a reason. Other approval settings refuse
-requests with a reason, because a headless approval interface is not implemented yet.
+native permission level explicitly. For headless ACP launches, StateEngine answers each
+protocol permission request according to the saved preset (`locked`: reads and search
+only; `default`: reads, edits, and the project's detected test commands; `full`: reads,
+edits, and shell commands; web fetch only when `network = true`), selecting `"allow once"`
+when permitted and never a persistent `"always allow"`. Only an explicitly named bypass
+profile with `approval = "never"` approves every call unconditionally.
 When `se init --harness` sets up the first catalogue agent and the shared ACP settings
-are unchanged, it selects the `[profiles.protocol]` profile and prints it. It creates
-that profile with `approval = "never"` only if it is absent; an existing
-`[profiles.protocol]` keeps its own approval setting. Otherwise your
-`[providers.acp].profile` and its settings are kept, and init prints the profile the
-agent will use. A protocol mode or saved StateEngine profile does not establish OS
+are unchanged, it selects the `[profiles.protocol]` profile and prints it. Otherwise
+your `[providers.acp].profile` and its settings are kept, and init prints the profile
+the agent will use. A protocol mode or saved StateEngine profile does not establish OS
 containment.
 
 Agents that access files or terminals through their ACP client instead of directly can
@@ -191,21 +196,22 @@ keeps its names until you edit it. Every protocol agent also inherits the proxy 
 trust variables (`HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and
 related), including through the background runtime.
 
-For any other installed protocol agent, register it from your own terminal without
-editing the file by hand:
+Run `se harness list` (or `--json`) to see built-in providers, configured harnesses,
+and catalogue presets with executable detection status. You can also add an agent with
+any catalogue preset directly via `se agent add helper --harness gemini` without
+re-running `se init`.
+
+For any other installed protocol agent, register it live from your own terminal
+without stopping the runtime or editing `config.toml` by hand:
 
 ```sh
-se down
 se harness add my-agent --command protocol-agent --arg=--acp --env OPENAI_API_KEY
-se up
 se agent add helper --harness my-agent
 ```
 
 `se harness add` appends `[harnesses.my-agent]` to `config.toml`, keeping the existing
-contents, and maps the `[providers.acp].profile` launch profile to the agent's native
-default. A running host keeps the configuration it started with, so registration
-refuses while one runs. `se down` stops the host and the agents it manages; their
-saved conversations stay, and `se up` starts it again with the new entry.
+contents, maps the `[providers.acp].profile` launch profile to the agent's native
+default, and reloads a running host in place without interrupting active agents.
 Registration also works before `se init`. `--env` lists variable names only; values
 stay in your environment. The command must already be installed, built-in provider
 names are refused, and an existing entry is never replaced.

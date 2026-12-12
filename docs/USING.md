@@ -179,11 +179,19 @@ on an existing adoption to add it. A hook with no confident answer within its de
 
 Direct messages go to one agent. A `question`, `blocker` or `done` message with no
 recipient goes to the project's current captain (`se captain set`, shown by
-`se captain show`). Project work is recorded with `se assignment write`, whose
-`--action` is `open`, `accept`, `done`, `block` or `hand-back`, and listed with
-`se assignment list`. Listing or resuming does not mark messages read; reading and
-acknowledging do, while dismissal does not. A committed message is not evidence of
-delivery, reading or task completion.
+`se captain show`). MCP clients and managed agents can wait for new replies without
+polling via `stateengine_msg_wait` (bounded timeout, up to 60 seconds). Project work
+is recorded with `se assignment write`, whose `--action` is `open`, `accept`, `done`,
+`block` or `hand-back`, and listed with `se assignment list`. Listing, waiting, or
+resuming does not mark messages read; reading and acknowledging do, while dismissal
+does not. A committed message is not evidence of delivery, reading or task completion.
+`se history` shows conversation turns (`session.turn`) by default; pass `--all` (or
+`--raw`) to inspect lifecycle and provider metadata events, or `--kind` to filter.
+When initialized, the Chief of Staff appears in its own section of `se status` and can
+be inspected with `se history --agent chief` while staying isolated from repository
+project targets. Temporary delegated agents may also delegate nested sub-agents up to
+`[delegation].max_depth` (default `2`, maximum `4`), bounded by their parent chain's
+remaining lifetime, active tree cap, and root `can-create` authority.
 
 ## Private project instructions
 
