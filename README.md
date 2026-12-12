@@ -1,6 +1,12 @@
 <div align="center">
 
-# StateEngine
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stateengine-logo-on-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/stateengine-logo-on-light.svg">
+    <img alt="StateEngine" src="docs/assets/stateengine-logo-on-light.svg" width="380">
+  </picture>
+</h1>
 
 **Give your coding agent a goal. It can map the code, coordinate other agents, and run work on another machine.**
 
