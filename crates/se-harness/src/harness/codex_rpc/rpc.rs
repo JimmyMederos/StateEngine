@@ -155,8 +155,17 @@ pub(super) async fn read(
                 match reply {
                     Ok((Some(reply), _)) => {
                         let _ = reply.send(result.map_err(|failure| {
+                            let category = crate::harness::failure_class::classify_rpc_error(
+                                failure.code,
+                                Some(&failure.message),
+                                None,
+                            );
                             let reason = diagnostic(failure.code, &failure.message);
-                            RequestFailure { code: Some(failure.code), error: incompatible(&reason, "Inspect the provider/profile and retry only after resolving the original input.") }
+                            let next_step = category.next_step("Codex");
+                            RequestFailure {
+                                code: Some(failure.code),
+                                error: incompatible(&reason, &next_step),
+                            }
                         }));
                         Ok(())
                     }
@@ -212,8 +221,10 @@ pub(super) async fn read(
 // substring replacement cannot make it safe. Retain classification, never the
 // untrusted text or data, in durable/public diagnostics.
 fn diagnostic(code: i64, message: &str) -> String {
+    let category = crate::harness::failure_class::classify_rpc_error(code, Some(message), None);
+    let summary = category.summary();
     format!(
-        "provider refused request ({code}); untrusted diagnostic withheld ({} bytes)",
+        "provider refused request ({code}): {summary}; raw diagnostic withheld ({} bytes)",
         message.len()
     )
 }

@@ -80,10 +80,11 @@ impl HostServeExit {
             let result = stop.reply(&reply, &drain_deadline).await;
             stages.mark("stop-reply-return", result.is_ok());
             if let Err(error) = result {
-                unresolved.fail(
-                    format!("Stop reply delivery remains unconfirmed: {error}"),
-                    error,
-                );
+                // On Windows named pipes, the stop client may finish reading
+                // the reply and close its handle before server flush completes.
+                // Record the transport error on host errors without tainting
+                // post-transport resource closure facts.
+                unresolved.errors.push(error);
             }
         }
         let pool = self.runtime.blocking_pool();

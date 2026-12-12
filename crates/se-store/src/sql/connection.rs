@@ -115,6 +115,27 @@ pub fn configure(
             )
             .map_err(sql)?;
         }
+        c.create_scalar_function(
+            "se_contains_ci",
+            2,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            |ctx| {
+                let needle = ctx.get::<String>(1)?;
+                let bytes = match ctx.get_raw(0) {
+                    rusqlite::types::ValueRef::Blob(bytes) => bytes,
+                    rusqlite::types::ValueRef::Text(bytes) => bytes,
+                    _ => return Ok(0i64),
+                };
+                match std::str::from_utf8(bytes) {
+                    Ok(text) => Ok(i64::from(text.to_lowercase().contains(&needle))),
+                    // Pass invalid UTF-8 through so Rust records it as unreadable.
+                    Err(_) => Ok(1i64),
+                }
+            },
+        )
+        .map_err(sql)?;
         for (name, expected) in [
             ("foreign_keys", 1i64),
             ("trusted_schema", 0),

@@ -121,10 +121,22 @@ pub(crate) fn publish(files: &dyn StateFiles, root: &Path, record: &RuntimeClosu
             return Ok(());
         }
     }
-    let expected = old.as_ref().map(|v| Sha256::digest(v).into());
-    files
-        .replace_owned(&root.join(FILE), expected, &bytes)
-        .map_err(|e| store_error(&e))?;
+    let mut current_old = old;
+    let target = root.join(FILE);
+    for attempt in 0..25u8 {
+        let expected = current_old.as_ref().map(|v| Sha256::digest(v).into());
+        match files.replace_owned(&target, expected, &bytes) {
+            Ok(()) => break,
+            Err(error) if cfg!(windows) && attempt < 24 && transient_windows_publish(&error) => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                current_old = self::bytes(files, root)?;
+                if current_old.as_deref() == Some(bytes.as_slice()) {
+                    return Ok(());
+                }
+            }
+            Err(error) => return Err(store_error(&error)),
+        }
+    }
     if self::bytes(files, root)?.as_deref() != Some(bytes.as_slice()) {
         return Err(scope::unreadable(
             "runtime close receipt",
@@ -133,6 +145,15 @@ pub(crate) fn publish(files: &dyn StateFiles, root: &Path, record: &RuntimeClosu
     }
     Ok(())
 }
+#[cfg(feature = "listener")]
+fn transient_windows_publish(error: &se_store::StoreError) -> bool {
+    if matches!(error.code, se_store::StoreErrorCode::Busy) {
+        return true;
+    }
+    let text = error.to_string();
+    text.contains("os error 5") || text.contains("os error 32") || text.contains("os error 33")
+}
+
 #[cfg(feature = "listener")]
 fn preserve_corrupt(files: &dyn StateFiles, root: &Path, prior: &[u8]) -> Result<()> {
     let digest = Sha256::digest(prior);

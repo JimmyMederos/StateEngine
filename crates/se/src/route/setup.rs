@@ -43,6 +43,13 @@ pub(super) fn inspect_for_init(
     inspect_home(home, generated_at, Some(recovered))
 }
 fn inspect_home(home: &Path, generated_at: String, pending_init: Option<bool>) -> Result<Setup> {
+    if pending_init.is_some() && se_proc::is_empty_unprotected_user_home(home) {
+        return Ok(missing(
+            home,
+            generated_at,
+            format!("empty pre-created directory at {}", home.display()),
+        ));
+    }
     let observed = inspect_with(
         home,
         generated_at,

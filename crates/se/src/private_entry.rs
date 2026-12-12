@@ -16,8 +16,29 @@ pub fn dispatch_install_hold(args: &[OsString]) -> Option<Result<i32>> {
         Some("__install-replace-custody") => Some(crate::installer::read_replace_custody(args)),
         #[cfg(unix)]
         Some("__pty-attach") => Some(se_host::pty_attach::run(args)),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Some("__atlas-warm") => Some(run_atlas_warm(args)),
         _ => None,
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn run_atlas_warm(args: &[OsString]) -> Result<i32> {
+    let (Some(home), Some(project), Some(source)) = (args.get(2), args.get(3), args.get(4)) else {
+        return Ok(0);
+    };
+    let Some(project) = project
+        .to_str()
+        .and_then(|value| value.parse::<se_types::ProjectId>().ok())
+    else {
+        return Ok(0);
+    };
+    let _ = se_host::warm_atlas_index(
+        std::path::Path::new(home),
+        &project,
+        std::path::Path::new(source),
+    );
+    Ok(0)
 }
 
 #[cfg(windows)]

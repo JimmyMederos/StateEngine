@@ -520,22 +520,60 @@ fn resolve_preset(
         ),
         command: Some(se_types::Cmd::Manual),
     };
-    let executable =
-        crate::resolve_provider_executable(configuration, Provider::Acp, config_file, Some(name))
-            .map_err(|mut e| {
-            e.body = e.body.with_remedy(remedy());
-            e
-        })?;
-    let script = preset
-        .package
-        .as_ref()
-        .map(|package| super::node_entrypoint(package, &executable))
-        .transpose()
-        .map_err(|mut e| {
-            e.body = e.body.with_remedy(remedy());
-            e
-        })?;
-    Ok((executable, script))
+    let with_remedy = |mut e: SeError| {
+        e.body = e.body.with_remedy(remedy());
+        e
+    };
+    if preset.descriptor.command == "node" {
+        let executable = crate::resolve_provider_executable(
+            configuration,
+            Provider::Acp,
+            config_file,
+            Some(name),
+        )
+        .map_err(with_remedy)?;
+        let script = preset
+            .package
+            .as_ref()
+            .map(|package| super::node_entrypoint(package, &executable))
+            .transpose()
+            .map_err(with_remedy)?;
+        return Ok((executable, script));
+    }
+    match crate::resolve_provider_executable(configuration, Provider::Acp, config_file, Some(name))
+    {
+        Ok(executable) => Ok((executable, None)),
+        Err(original)
+            if matches!(
+                original.body.detail(),
+                Detail::ProviderCliNotFound(_)
+            ) =>
+        {
+            let Some(package) = preset.package.as_ref() else {
+                return Err(with_remedy(original));
+            };
+            let mut node_config = configuration.clone();
+            if let Some(descriptor) = node_config.harnesses.get_mut(name) {
+                descriptor.command = "node".into();
+            }
+            let Ok(node_exe) = crate::resolve_provider_executable(
+                &node_config,
+                Provider::Acp,
+                config_file,
+                Some(name),
+            ) else {
+                return Err(with_remedy(original));
+            };
+            match super::node_entrypoint(package, &node_exe) {
+                Ok(script) => Ok((node_exe, Some(script))),
+                Err(error) if matches!(error.body.detail(), Detail::ProviderCliNotFound(_)) => {
+                    Err(with_remedy(original))
+                }
+                Err(error) => Err(with_remedy(error)),
+            }
+        }
+        Err(error) => Err(with_remedy(error)),
+    }
 }
 
 #[cfg(not(all(

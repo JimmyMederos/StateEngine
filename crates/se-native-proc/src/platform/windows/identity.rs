@@ -211,7 +211,13 @@ pub fn read_process_until(
             Err(error)
                 if error.native.as_ref().is_some_and(|failure| {
                     failure.api == "QueryFullProcessImageNameW"
-                        && failure.code == Some(i64::from(ERROR_ACCESS_DENIED))
+                        && matches!(
+                            failure.code,
+                            Some(code)
+                                if code == i64::from(ERROR_ACCESS_DENIED)
+                                    || code == i64::from(ERROR_GEN_FAILURE)
+                                    || code == i64::from(ERROR_PARTIAL_COPY)
+                        )
                 }) =>
             {
                 error

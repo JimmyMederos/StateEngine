@@ -208,6 +208,33 @@ pub(in crate::state_files) fn finish_private_replacement(file: &File, path: &Pat
     set_protected_dacl(file, path, descriptor, "finish private replacement DACL")
 }
 
+/// Strictly verify the pinned handle is owned by the exact current user SID
+/// (never foreign accounts, SYSTEM, or Administrators).
+pub(in crate::state_files) fn is_exact_current_user_owner(
+    file: &File,
+    path: &Path,
+) -> Result<bool> {
+    let user = User::current(path)?;
+    let descriptor = security(file, path, false)?;
+    Ok(equal(descriptor.owner, user.sid()))
+}
+
+/// Apply the protected directory DACL to an already-verified empty, non-reparse,
+/// current-user-owned pre-created `--home` directory handle.
+pub(in crate::state_files) fn apply_empty_home_dacl(
+    file: &File,
+    path: &Path,
+    layout: Layout,
+) -> Result<()> {
+    let descriptor = descriptor_for(path, true, layout)?;
+    set_protected_dacl(
+        file,
+        path,
+        descriptor,
+        "protect empty pre-created state directory",
+    )
+}
+
 fn set_protected_dacl(
     file: &File,
     path: &Path,
@@ -464,4 +491,133 @@ fn verify_writer_aces(
         }
     }
     Ok(())
+}
+
+/// Open an existing or freshly created final `--home` directory during explicit
+/// initialization. If it already existed with inherited permissions and is
+/// strictly empty, non-reparse, and owned by the exact current user, apply the
+/// protected DACL on the pinned handle and re-verify both security and emptiness.
+pub(super) fn open_or_protect_empty_root(path: &Path, layout: Layout) -> Result<File> {
+    use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
+    let file = super::open_with_layout(path, true, false, true, 0, layout)?;
+    let identity = super::metadata(&file, path, true, false)?;
+    let verify_err = match verify_for(&file, path, false, layout) {
+        Ok(()) => return Ok(file),
+        Err(error) => error,
+    };
+    if !is_exact_current_user_owner(&file, path)?
+        || !is_pinned_directory_empty(&file, path, identity)?
+    {
+        return Err(verify_err);
+    }
+    let writable = super::open_with_layout(path, true, false, true, WRITE_DAC, layout)?;
+    if super::metadata(&writable, path, true, false)? != identity {
+        return Err(crate::state_files::effects::changed(
+            "empty pre-created state directory changed before protection",
+            path,
+        ));
+    }
+    if !is_exact_current_user_owner(&writable, path)?
+        || !is_pinned_directory_empty(&writable, path, identity)?
+    {
+        return Err(verify_err);
+    }
+    apply_empty_home_dacl(&writable, path, layout)?;
+    let after = super::metadata_for(&writable, path, true, layout)?;
+    if after != identity || !is_pinned_directory_empty(&writable, path, identity)? {
+        return Err(unsafe_path(
+            "pre-created state directory changed while applying protected DACL",
+            path,
+        ));
+    }
+    Ok(writable)
+}
+
+/// Read-only check used by `se init` pre-flight inspection: true only when
+/// `path` is an existing non-reparse directory owned by the exact current user
+/// with no entries at all. Never mutates permissions or follows links.
+pub(crate) fn is_empty_unprotected_user_home(path: &Path) -> bool {
+    let Ok(file) = super::open_with_layout(path, true, false, false, 0, Layout::State) else {
+        return false;
+    };
+    let Ok(identity) = super::metadata(&file, path, true, false) else {
+        return false;
+    };
+    if verify_for(&file, path, false, Layout::State).is_ok() {
+        return false;
+    }
+    is_exact_current_user_owner(&file, path).unwrap_or(false)
+        && is_pinned_directory_empty(&file, path, identity).unwrap_or(false)
+}
+
+struct FindCloseGuard(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for FindCloseGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::FindClose,
+        };
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: owns the live search handle returned by FindFirstFileW.
+            unsafe {
+                FindClose(self.0);
+            }
+        }
+    }
+}
+
+fn is_pinned_directory_empty(file: &File, path: &Path, expected: super::Identity) -> Result<bool> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW},
+    };
+    let physical = super::final_local_path(file, path)?;
+    if super::metadata(file, path, true, false)? != expected {
+        return Err(crate::state_files::effects::changed(
+            "state directory changed before emptiness check",
+            path,
+        ));
+    }
+    let mut pattern: Vec<u16> = physical.as_os_str().encode_wide().collect();
+    if !pattern.ends_with(&[u16::from(b'\\')]) {
+        pattern.push(u16::from(b'\\'));
+    }
+    pattern.push(u16::from(b'*'));
+    pattern.push(0);
+    // SAFETY: zero-initialized WIN32_FIND_DATAW and NUL-terminated UTF-16 pattern.
+    let mut entry: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: pattern is NUL-terminated and entry is a valid writable WIN32_FIND_DATAW.
+    let raw = unsafe { FindFirstFileW(pattern.as_ptr(), &mut entry) };
+    if raw == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) {
+            return Ok(super::metadata(file, path, true, false)? == expected);
+        }
+        return Err(io_error("inspect pre-created state directory", path, error));
+    }
+    let _guard = FindCloseGuard(raw);
+    loop {
+        let len = entry
+            .cFileName
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(entry.cFileName.len());
+        let name = &entry.cFileName[..len];
+        let is_dot = name == [u16::from(b'.')] || name == [u16::from(b'.'), u16::from(b'.')];
+        if !is_dot {
+            return Ok(false);
+        }
+        // SAFETY: live search handle and valid writable WIN32_FIND_DATAW.
+        if unsafe { FindNextFileW(raw, &mut entry) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                break;
+            }
+            return Err(io_error(
+                "enumerate pre-created state directory",
+                path,
+                error,
+            ));
+        }
+    }
+    Ok(super::metadata(file, path, true, false)? == expected)
 }

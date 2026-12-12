@@ -128,7 +128,10 @@
         }
       }
     },
-    "package": null
+    "package": {
+      "name": "opencode-ai",
+      "bin": "opencode"
+    }
   },
   "gemini": {
     "title": "Gemini CLI",

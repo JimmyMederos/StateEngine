@@ -1,8 +1,11 @@
-//! Whether a provider CLI is installed and meets the launch version floor, before any launch.
+//! Whether a provider CLI or configured harness is installed and runnable, before any launch.
 use crate::adoption::Kind;
 use se_config::config_policy::ConfigFile;
 use se_types::{Detail, Result, SeError};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const BUDGET: Duration = Duration::from_secs(5);
 
@@ -13,6 +16,18 @@ pub enum CliState {
         version: String,
     },
     Missing,
+    Refused(SeError),
+}
+
+/// One configured protocol harness (`[harnesses.<name>]` or legacy `[providers.acp]`).
+pub enum HarnessState {
+    Ready {
+        executable: PathBuf,
+        entrypoint: Option<PathBuf>,
+    },
+    Missing {
+        command: String,
+    },
     Refused(SeError),
 }
 
@@ -44,8 +59,72 @@ pub fn observe(configuration: &ConfigFile, kind: Kind) -> CliState {
     }
 }
 
+/// Verify a configured protocol harness's executable (and any absolute script
+/// entrypoint in its first argument) without spawning the agent.
+pub fn observe_harness(
+    configuration: &ConfigFile,
+    name: Option<&str>,
+    configuration_file: Option<&Path>,
+) -> HarnessState {
+    let (command, first_arg) = match name {
+        Some(harness) => match configuration.harnesses.get(harness) {
+            Some(descriptor) => (
+                descriptor.command.as_str(),
+                descriptor.arguments.first().map(String::as_str),
+            ),
+            None => {
+                return HarnessState::Refused(SeError::invalid(
+                    "harness",
+                    &format!("descriptor {harness:?} is not configured"),
+                ));
+            }
+        },
+        None => (
+            configuration
+                .providers
+                .acp
+                .command
+                .as_deref()
+                .unwrap_or_default(),
+            configuration.acp.arguments.first().map(String::as_str),
+        ),
+    };
+    let executable = match crate::resolve_provider_executable(
+        configuration,
+        se_types::Provider::Acp,
+        configuration_file,
+        name,
+    ) {
+        Ok(executable) => executable,
+        Err(error) if matches!(error.body.detail(), Detail::ProviderCliNotFound(_)) => {
+            return HarnessState::Missing {
+                command: command.to_owned(),
+            };
+        }
+        Err(error) => return HarnessState::Refused(error),
+    };
+    let entrypoint = match first_arg {
+        Some(arg) if !arg.starts_with('-') && Path::new(arg).is_absolute() => {
+            let path = PathBuf::from(arg);
+            if let Err(error) = se_proc::file_access::with_readable_regular_file(&path, |_| Ok(()))
+            {
+                return HarnessState::Refused(se_core::scope::unreadable(
+                    "harness entrypoint",
+                    &format!("{} is not readable: {error}", path.display()),
+                ));
+            }
+            Some(path)
+        }
+        _ => None,
+    };
+    HarnessState::Ready {
+        executable,
+        entrypoint,
+    }
+}
+
 /// The same probes launch runs, on a private reactor so no caller runtime is blocked.
-fn version(executable: &std::path::Path, kind: Kind) -> Result<String> {
+fn version(executable: &Path, kind: Kind) -> Result<String> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {

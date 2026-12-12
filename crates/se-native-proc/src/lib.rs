@@ -112,9 +112,9 @@ pub use monotonic::monotonic_micros;
 mod birth_time;
 pub use birth_time::{ProcessBirthTime, observe_process_birth};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod self_resources;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub use self_resources::{SelfResources, observe_self_resources};
 
 #[cfg(windows)]

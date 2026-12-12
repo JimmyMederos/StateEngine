@@ -131,6 +131,7 @@ fn row<S: Snapshot>(cx: &mut Cx<'_, S>, record: MessageRecord) -> Result<Message
         "message sent event",
         scope::COMMITTED_READ_RECOVERY,
     )?;
+    let from = super::message::automated_notice_sender(event.header.door, &body, from);
     Ok(MessageRow {
         channel_reply: super::message::channel_reply(cx, &record.message, &record.recipient)?,
         remote_reply: super::message::remote_reply_from(&from, &record.message),

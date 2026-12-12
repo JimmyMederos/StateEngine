@@ -10,6 +10,7 @@ use std::{
 enum PackageImage {
     Vendor,
     DeclaredBin,
+    OpenCodePlatform,
 }
 
 fn file(path: &Path) -> io::Result<bool> {
@@ -74,6 +75,18 @@ pub(crate) fn resolve_package(
             "Claude",
             PackageImage::DeclaredBin,
         ),
+        Some(Provider::Acp)
+            if path
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("opencode")) =>
+        {
+            (
+                "opencode",
+                "opencode-ai",
+                "OpenCode",
+                PackageImage::OpenCodePlatform,
+            )
+        }
         _ => return Ok(None),
     };
     if !path
@@ -110,6 +123,7 @@ pub(crate) fn resolve_package(
     let image = match layout {
         PackageImage::Vendor => codex_image(&package)?,
         PackageImage::DeclaredBin => declared_image(&package, command, &metadata)?,
+        PackageImage::OpenCodePlatform => opencode_image(&package, command, &metadata)?,
     };
     Ok(image.map(|image| (image, Some(package))))
 }
@@ -185,6 +199,38 @@ fn codex_image(package: &Path) -> io::Result<Option<PathBuf>> {
             #[cfg(windows)]
             let candidate = se_proc::canonicalize_path(&candidate)?;
             return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+fn opencode_image(
+    package: &Path,
+    command: &str,
+    metadata: &serde_json::Value,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(image) = declared_image(package, command, metadata)? {
+        return Ok(Some(image));
+    }
+    let platforms: &[&str] = if cfg!(target_arch = "x86_64") {
+        &["opencode-windows-x64", "opencode-windows-x64-baseline"]
+    } else if cfg!(target_arch = "aarch64") {
+        &["opencode-windows-arm64"]
+    } else {
+        return Ok(None);
+    };
+    let mut bases = vec![package.join("node_modules")];
+    if let Some(node_modules) = package.parent() {
+        bases.push(node_modules.to_path_buf());
+    }
+    for base in bases {
+        for platform in platforms {
+            let candidate = base.join(platform).join("bin/opencode.exe");
+            if native_image(&candidate)? {
+                #[cfg(windows)]
+                let candidate = se_proc::canonicalize_path(&candidate)?;
+                return Ok(Some(candidate));
+            }
         }
     }
     Ok(None)

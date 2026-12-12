@@ -189,7 +189,13 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
                 | "working"
                 | "cancelling",
             ) => ("working", phase),
-            Some("interrupted" | "failed" | "authentication-required") => ("attention", phase),
+            Some(
+                "interrupted"
+                | "failed"
+                | "authentication-required"
+                | "usage-limit"
+                | "context-limit",
+            ) => ("attention", phase),
             _ if waiting_on.is_some() => ("blocked", None),
             // Local work still running outranks waiting on a reviewer.
             Some("turn-completed" | "idle") if local.is_some() => ("background", local),

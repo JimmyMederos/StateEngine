@@ -109,6 +109,11 @@ pub use process_io::UnixProviderIo;
 pub use process_io::WindowsProviderIo;
 #[cfg(feature = "listener")]
 use se_atlas_host::atlas_continuity;
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub use se_atlas_host::atlas_owner::warm_root as warm_atlas_index;
 pub use se_atlas_host::{atlas_hooks, atlas_queries, atlas_records, atlas_runtime};
 pub(crate) use se_harness::session;
 #[cfg(feature = "listener")]

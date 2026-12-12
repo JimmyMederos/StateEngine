@@ -432,3 +432,18 @@ pub fn pin_runtime_temporary_parent(path: &Path) -> Result<File> {
 pub(crate) fn validate_existing_ancestor(file: &File, path: &Path) -> Result<()> {
     os::validate_ancestor(file, path)
 }
+
+/// On Windows, true when `path` is an existing, non-reparse, strictly empty
+/// directory owned by the exact current user that only lacks the protected
+/// StateEngine DACL (so `se init` may apply it). Always false on non-Windows.
+pub fn is_empty_unprotected_user_home(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_empty_unprotected_user_home(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}

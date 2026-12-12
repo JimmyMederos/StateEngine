@@ -265,7 +265,7 @@ fn provider_command_with<T>(
             "https://code.claude.com/docs/en/setup",
         ),
         se_types::Provider::Acp => (
-            "acp",
+            harness.unwrap_or("acp"),
             "ACP harness",
             "the selected harness installation instructions",
         ),

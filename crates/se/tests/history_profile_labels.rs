@@ -101,7 +101,7 @@ fn plain_history_uses_onboarding_profile_terms() -> Check {
         .arg(home)
         .arg("--project")
         .arg(project)
-        .args(["history", "--limit", "100"])
+        .args(["history", "--all", "--limit", "100"])
         .output()?;
     let value: serde_json::Value = serde_json::from_slice(&json.stdout).map_err(|error| {
         format!(
@@ -136,7 +136,7 @@ fn plain_history_uses_onboarding_profile_terms() -> Check {
         .arg(home)
         .arg("--project")
         .arg(project)
-        .args(["history", "--limit", "100"])
+        .args(["history", "--all", "--limit", "100"])
         .output()?;
     let text = plain(plain_output)?;
     assert!(
