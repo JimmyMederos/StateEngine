@@ -170,6 +170,7 @@ pub(crate) fn delegated_write(
     se_store::DelegatedWrite {
         max_active_children: configuration.delegation.max_active_per_parent(),
         ttl_seconds: configuration.delegation.ttl_seconds(),
+        max_depth: configuration.delegation.max_depth(),
         launch_profile,
         allow_captain_owner_profiles: configuration.delegation.allow_captain_owner_profiles,
     }

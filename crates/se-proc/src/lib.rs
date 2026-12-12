@@ -118,12 +118,12 @@ pub use se_native_proc::{
     NativeRuntimeIdentity, RuntimeAdmission, RuntimeBootRelation, RuntimeBootstrap,
     RuntimeStartupStderr, current_process_identity, current_runtime_identity,
 };
-#[cfg(target_os = "linux")]
-pub use se_native_proc::{
-    SelfResources, observe_self_resources, runtime_user_scope_empty, verify_runtime_user_scope,
-};
+#[cfg(any(target_os = "linux", windows))]
+pub use se_native_proc::{SelfResources, observe_self_resources};
 #[cfg(target_os = "macos")]
 pub use se_native_proc::{observe_boot_id, process_attach_entry};
+#[cfg(target_os = "linux")]
+pub use se_native_proc::{runtime_user_scope_empty, verify_runtime_user_scope};
 
 #[cfg(target_os = "linux")]
 pub(crate) use se_native_ipc::linux_native;
@@ -137,7 +137,10 @@ mod runtime;
 pub use runtime::{read_process, read_process_until};
 pub(crate) use se_custody::support;
 
-pub use se_state_files::{FileOwnerError, FileOwnerInitialization, initialize_file_creation_owner};
+pub use se_state_files::{
+    FileOwnerError, FileOwnerInitialization, initialize_file_creation_owner,
+    is_empty_unprotected_user_home,
+};
 pub use se_state_files::{NativeEntropyError, fill_entropy, random_secret};
 pub use state_files::NativeMetadataPin;
 #[cfg(windows)]

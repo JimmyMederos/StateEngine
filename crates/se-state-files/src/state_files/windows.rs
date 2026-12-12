@@ -17,9 +17,9 @@ use windows_sys::Win32::{
     System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
 };
 
-mod metadata;
+pub(crate) mod metadata;
 mod relative;
-pub(crate) mod security;
+mod security;
 use security::{Layout, descriptor};
 fn validate_component(value: &std::ffi::OsStr, path: &Path) -> Result<()> {
     let units: Vec<_> = value.encode_wide().collect();
@@ -226,7 +226,7 @@ fn walk_with_ancestry(
     private_from: Option<&Path>,
     layout: Layout,
 ) -> Result<(File, bool)> {
-    walk_with_parent(path, create, private_from, layout, false)
+    walk_with_parent(path, create, private_from, layout, false, false)
         .map(|(file, ordinary, _)| (file, ordinary))
 }
 fn walk_with_parent(
@@ -235,6 +235,7 @@ fn walk_with_parent(
     private_from: Option<&Path>,
     layout: Layout,
     retain_parent: bool,
+    adopt_empty: bool,
 ) -> Result<(File, bool, Option<File>)> {
     require_local_volume(path)?;
     let mut prefix = PathBuf::new();
@@ -290,9 +291,13 @@ fn walk_with_parent(
         // Ancestors need query/traverse only. The final private root and every
         // descendant receive full protection checks, never an inherited-DACL guess.
         let file = if at_root || depth >= private_depth {
-            let file = open(&prefix, true, false, true)?;
-            metadata_for(&file, &prefix, true, layout)?;
-            file
+            if create && at_root && adopt_empty {
+                security::open_or_protect_empty_root(&prefix, layout)?
+            } else {
+                let file = open(&prefix, true, false, true)?;
+                metadata_for(&file, &prefix, true, layout)?;
+                file
+            }
         } else {
             let data = wide(&prefix)?;
             let observed = open_walk_ancestor(&prefix, &data, AncestorOpen::Inspect)?;
@@ -332,6 +337,8 @@ fn walk_with_parent(
         .map(|file| (file, reparse_pins.is_empty(), root_parent))
         .ok_or_else(|| unsafe_path("state directory missing", path))
 }
+pub(crate) use security::is_empty_unprotected_user_home;
+
 enum AncestorOpen {
     Inspect,
     PinLink,
@@ -382,6 +389,11 @@ fn ancestor_information(file: &File, path: &Path) -> Result<BY_HANDLE_FILE_INFOR
 
 pub(super) fn create_directories(path: &Path) -> Result<()> {
     let file = walk(path, true, None)?;
+    file.sync_all()
+        .map_err(|e| io_error("flush created state directory", path, e))
+}
+pub(super) fn create_directories_adopting_empty(path: &Path) -> Result<()> {
+    let (file, _, _) = walk_with_parent(path, true, None, Layout::State, false, true)?;
     file.sync_all()
         .map_err(|e| io_error("flush created state directory", path, e))
 }
@@ -453,7 +465,7 @@ impl Directory {
         Self::open_for(path, Layout::State, true)
     }
     fn open_for(path: &Path, layout: Layout, retain: bool) -> Result<Self> {
-        let (file, _, parent) = walk_with_parent(path, false, None, layout, retain)?;
+        let (file, _, parent) = walk_with_parent(path, false, None, layout, retain, false)?;
         let identity = metadata_for(&file, path, true, layout)?;
         let resolved_root = final_local_path(&file, path)?;
         Ok(Self {
@@ -482,7 +494,7 @@ impl Directory {
             Some(Err(error)) if !relative::retry_by_name(&error) => return Err(error),
             _ => (),
         }
-        let (found, _, parent) = walk_with_parent(path, false, None, self.layout, true)?;
+        let (found, _, parent) = walk_with_parent(path, false, None, self.layout, true, false)?;
         self.same_metadata_root(&found, path)?;
         if let Some(parent) = parent {
             retained.refresh(parent);

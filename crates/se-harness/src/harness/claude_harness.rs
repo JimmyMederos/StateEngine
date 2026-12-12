@@ -11,7 +11,6 @@ mod completion;
 mod context;
 mod io;
 mod mail;
-mod settings;
 mod startup;
 use crate::{
     BindingWitness, CallContext, ConfigPlan, Harness, HarnessAttach, HarnessBinding, HarnessKind,
@@ -201,20 +200,8 @@ impl Harness for ClaudeHarness {
             let conversation = claude::conversation(request)?;
             let environment = claude::launch_environment(request.sign_in.as_ref());
             let command = request.executable.to_local()?;
-            // Both probes share this call's one bound.
-            let until = tokio::time::Instant::now() + cx.timeout;
             let signed_in = io::authentication(&command, &environment, cx.timeout).await;
             signed_in.map_err(|error| io::without_terminal(error, request.sign_in.is_none()))?;
-            let fallback = request.mode.is_headless()
-                && request.profile.named_profile == "default"
-                && request.profile.permission == se_store::PermissionProfile::WorkspaceWrite
-                && !settings::has_saved_mode(
-                    &command,
-                    &request.cwd.to_local()?,
-                    &environment,
-                    until.saturating_duration_since(tokio::time::Instant::now()),
-                )
-                .await?;
             let mut invocation =
                 claude::invocation(&self.plan(request, &directory, &conversation), environment)?;
             if let Some(plugin) = self
@@ -232,11 +219,6 @@ impl Harness for ClaudeHarness {
                     at..at,
                     ["--plugin-dir".into(), plugin.as_os_str().to_owned()],
                 );
-            }
-            if fallback {
-                invocation
-                    .arguments
-                    .extend(["--permission-mode".into(), "acceptEdits".into()]);
             }
             Ok(invocation)
         })

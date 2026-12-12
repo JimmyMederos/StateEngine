@@ -34,8 +34,16 @@ pub fn launch(value: &LaunchReply, out: &mut impl Write) -> io::Result<()> {
     if let Some(takeover) = &value.takeover {
         stopped_previous(takeover, out)?;
     }
+    let names = super::read::named::Names::from_pairs([(
+        value.agent.id.to_string(),
+        value.agent.name.clone(),
+    )]);
     if let Some(command) = &value.retry_command {
-        writeln!(out, "Check launch: {}", command.command)?;
+        writeln!(
+            out,
+            "Check launch: {}",
+            names.command(&command.argv, &command.command, false)
+        )?;
     } else {
         writeln!(
             out,
@@ -148,14 +156,30 @@ fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
     if let Some(binding) = &value.grapt_binding {
         super::read::grapt::launch(binding, out)?;
     }
+    launch_followups(value, out)
+}
+
+fn launch_followups(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
+    let names = super::read::named::Names::from_pairs([(
+        value.agent.id.to_string(),
+        value.agent.name.clone(),
+    )]);
     if let Some(command) = &value.resume.command {
-        writeln!(out, "Resume: {command}")?;
+        let friendly = value.resume.argv.as_deref().map_or_else(
+            || names.rewrite_text(command),
+            |argv| names.command(argv, command, false),
+        );
+        writeln!(out, "Resume: {friendly}")?;
     }
     if let Some(reason) = &value.resume.reason {
         writeln!(out, "Resume: {reason}")?;
     }
     if let Some(command) = &value.replies {
-        writeln!(out, "Read replies: {}", command.command)?;
+        writeln!(
+            out,
+            "Read replies: {}",
+            names.command(&command.argv, &command.command, false)
+        )?;
     } else {
         writeln!(
             out,

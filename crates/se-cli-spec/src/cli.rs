@@ -389,6 +389,7 @@ fn input_command_project(name: &str, c: Command) -> Command {
                     .help(format!("Provider for the first agent: {}", provider_list())),
             )
             .arg(value("model").help("Model for the first agent"))
+            .arg(value("preset").value_parser(["locked", "default", "full"]).help("What headless agents may do unattended: default (edit files and run the detected test commands), locked (read only) or full (any command)"))
             .arg(toggle("launch").hide(true))
             .arg(toggle("adopt").help("Capture sessions started directly in Claude Code or Codex")),
         "project.move" => c.arg(
@@ -527,7 +528,13 @@ fn input_command_history(name: &str, c: Command) -> Command {
         "history.list" => c
             .arg(value("agent").help("Saved agent name or ID to filter on"))
             .arg(value("session").help("Session ID to filter on"))
-            .arg(value("kind").action(ArgAction::Append).help("Event kind to include; repeat for several"))
+            .arg(value("kind").action(ArgAction::Append).help("Event kind to include (defaults to session.turn); repeat for several"))
+            .arg(
+                toggle("all")
+                    .visible_alias("raw")
+                    .conflicts_with("kind")
+                    .help("Include all public lifecycle and raw provider events instead of only conversation turns"),
+            )
             .arg(
                 value("position")
                     .help("An opaque history position cursor, the position value from se history --event, scoped to this caller and project; not a time"),
@@ -594,16 +601,39 @@ fn input_command_ops(name: &str, c: Command) -> Command {
                 .help("Apply only this currently diagnosed CHECK-ID after printing its plan"),
         ),
         "assignment.write" => c
-            .arg(value("action").required(true))
-            .arg(value("assignee"))
-            .arg(value("assignment"))
-            .arg(value("body").required(true)),
+            .arg(
+                value("action")
+                    .required(true)
+                    .help("Assignment action: open, accept, block, hand-back, or done"),
+            )
+            .arg(
+                value("assignee").help("Agent name or ID assigned to the work (required for open)"),
+            )
+            .arg(
+                value("assignment").help(
+                    "Existing assignment ID (required for accept, block, hand-back, and done)",
+                ),
+            )
+            .arg(
+                value("body")
+                    .required(true)
+                    .help("Assignment description or transition note; - reads from stdin"),
+            ),
         "assignment.list" => c
-            .arg(value("limit").default_value("20"))
+            .arg(
+                value("limit")
+                    .default_value("20")
+                    .help("Maximum assignments in this page"),
+            )
             .arg(value("cursor").help("Cursor from a previous page of this same read")),
         "captain.set" => {
             c.arg(positional("captain", 1, true).help("Registered agent name or ID, or me"))
         }
+        _ => input_command_continuity(name, c),
+    }
+}
+fn input_command_continuity(name: &str, c: Command) -> Command {
+    match name {
         "continuity.resume" => c
             .arg(
                 positional("agent", 1, false)

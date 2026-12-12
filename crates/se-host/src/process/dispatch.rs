@@ -32,6 +32,12 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
     fn prepares_status(&self) -> bool {
         true
     }
+    fn reload_configuration(
+        &self,
+        configuration: se_config::config_policy::ConfigFile,
+    ) -> se_types::Result<()> {
+        self.acp.update_configuration(configuration)
+    }
     fn notify_capture(&self, session: &crate::SessionIdentity) -> se_types::Result<()> {
         use std::sync::atomic::Ordering;
         let jobs = self

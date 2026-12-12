@@ -88,7 +88,7 @@ pub fn completion_notice_batch<R: Snapshot>(
         model_label,
         input.outcome,
         capture_label,
-        input.agent.id
+        input.agent.name
     );
     if let Some(excerpt) = excerpt {
         text.push_str("\n\nFinal response excerpt:\n");

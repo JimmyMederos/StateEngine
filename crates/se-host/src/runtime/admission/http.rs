@@ -176,7 +176,7 @@ pub(crate) struct Inbox {
     pub(crate) sent_after: bool,
 }
 
-fn read_inbox(
+pub(crate) fn read_inbox(
     read: &mut se_store::SqliteSnapshot,
     agent: &se_types::AgentId,
     after: Option<&se_types::Cursor>,

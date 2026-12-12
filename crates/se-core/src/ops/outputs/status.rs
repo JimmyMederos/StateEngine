@@ -17,7 +17,7 @@ pub struct SetupView {
     pub reason: Option<String>,
 }
 /// Whether the host samples its own CPU and memory; elsewhere both resource fields are omitted.
-pub const HOST_SELF_ACCOUNTING: bool = cfg!(target_os = "linux");
+pub const HOST_SELF_ACCOUNTING: bool = cfg!(any(target_os = "linux", windows));
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ResourceSample {
     pub self_voluntary_switches: Option<u64>,
@@ -106,6 +106,25 @@ pub struct ProjectSummary {
     pub owner_unread: Option<u64>,
     pub errors: Vec<se_types::ErrorBody>,
 }
+/// Chief of Staff status inside its rootless coordination home. Clearly
+/// distinct from repository `ProjectSummary` rows and never part of `projects`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChiefStatusSummary {
+    pub home_id: ProjectId,
+    pub agent_id: AgentId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<se_types::Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    pub owner_unread: Option<u64>,
+    pub attached_projects: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<se_types::ErrorBody>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StatusOutput {
     /// In-process intent retained across the host's planning boundary.
@@ -126,6 +145,10 @@ pub struct StatusOutput {
     pub atlas: AtlasView,
     pub pending: Vec<PendingFact>,
     pub projects: Option<Page<ProjectSummary>>,
+    /// Chief of Staff in its rootless coordination home when initialized
+    /// (Owner view only). Never treated as a repository project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chief: Option<ChiefStatusSummary>,
     /// For an agent caller, a summary of each other agent in its project. Only
     /// the summary fields exist on a peer row; absent for the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]

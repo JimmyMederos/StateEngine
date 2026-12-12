@@ -1,0 +1,246 @@
+//! Lexical-aware reference line scanning and classification for `query::refs`.
+use super::confirm::{FileRead, hit_text, read_masked_lines};
+use crate::index::{
+    custody::IndexSourceRoot,
+    extract::{Grammar, declared::norm_segment, find_words},
+};
+use se_types::code::ReferenceKind as K;
+use std::collections::HashSet;
+
+const DECL_KW: &str =
+    "fn def function func struct enum trait class interface type mod namespace macro_rules";
+const EXPR_KW: &str = "case if elif while in return yield not and or";
+const TYPE_KW: &str = "impl for as is extends implements new dyn";
+const BIND_KW: &str = "let mut var const static";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetProfile {
+    File,
+    Callable(bool),
+    Type,
+    Value,
+}
+
+pub(crate) struct RefScanSpec<'a> {
+    pub name: &'a str,
+    pub case_exact: bool,
+    pub profile: TargetProfile,
+    pub declarations: &'a HashSet<(i64, u32)>,
+    pub expected_qualifiers: &'a HashSet<String>,
+    pub kinds: &'a [K],
+}
+
+pub(crate) fn scan_ref_file(
+    root: &IndexSourceRoot,
+    path: &str,
+    file_id: i64,
+    name_only: bool,
+    spec: &RefScanSpec<'_>,
+    mut emit: impl FnMut(u32, String, K),
+) -> FileRead {
+    let (mut imp_block, mut locals, mut depth) = (None, Vec::new(), 0i32);
+    let is_file = spec.profile == TargetProfile::File;
+    read_masked_lines(root, path, is_file, |grammar, line, raw, code, comments| {
+        let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
+        if grammar == Grammar::Python && !code.trim().is_empty() {
+            locals.retain(|&d| d <= indent);
+        }
+        let imp = import_state(code, &mut imp_block);
+        let kind = if spec.declarations.contains(&(file_id, line)) {
+            None
+        } else if is_file {
+            let has = |s: &str| !find_words(s, spec.name, spec.case_exact).is_empty();
+            if has(code) {
+                Some(imp.unwrap_or(K::ValueUse))
+            } else {
+                imp.filter(|_| comments.is_some_and(has))
+            }
+        } else {
+            symbol_line(
+                code,
+                (grammar, name_only, imp, depth, indent),
+                spec,
+                &mut locals,
+            )
+        };
+        if grammar != Grammar::Python {
+            for b in code.bytes() {
+                depth = (depth + i32::from(b == b'{') - i32::from(b == b'}')).max(0);
+                if b == b'}' || (b == b';' && depth == 0) {
+                    locals.retain(|&d| d <= depth && b != b';');
+                }
+            }
+        }
+        let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
+            return false;
+        };
+        emit(line, hit_text(raw), k);
+        true
+    })
+}
+
+fn symbol_line(
+    code: &str,
+    (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
+    spec: &RefScanSpec<'_>,
+    locals: &mut Vec<i32>,
+) -> Option<K> {
+    let (mut best, mut bound) = (None, None);
+    for (start, end) in find_words(code, spec.name, spec.case_exact) {
+        let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
+        if let Some(kind) = imp {
+            if !bad_qual(before, name_only, spec.expected_qualifiers) {
+                best = pick(best, kind);
+            }
+            continue;
+        }
+        let prev = prev_ident(before);
+        if kw(DECL_KW, prev) {
+            continue;
+        }
+        let colon = after.starts_with(':')
+            && !after.starts_with("::")
+            && !before.ends_with(['?', '>', '<', '=', '+', '-', '*', '/', '&', '|'])
+            && !kw(EXPR_KW, prev);
+        if colon || (kw(BIND_KW, prev) && after.starts_with(['=', ':', ';', ','])) {
+            let param = before.ends_with(['(', ',']) || (before.ends_with("mut") && depth == 0);
+            bound = Some(match grammar {
+                Grammar::Python => indent + i32::from(code.trim_start().starts_with("def ")),
+                _ if param => depth + 1,
+                _ => depth.max(1),
+            });
+            continue;
+        }
+        let sh = !locals.is_empty() || bound.is_some();
+        if let Some(k) = classify_use(before, after, prev, (grammar, name_only, sh), spec) {
+            best = pick(best, k);
+        }
+    }
+    locals.extend(bound);
+    best
+}
+
+fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
+    let t = line.trim_start();
+    let d: i32 = t
+        .bytes()
+        .map(|b| i32::from(matches!(b, b'{' | b'(')) - i32::from(matches!(b, b'}' | b')')))
+        .sum();
+    if let Some((active, depth)) = *block {
+        *block = (depth + d > 0 && !t.contains(';')).then_some((active, depth + d));
+        return Some(active);
+    }
+    let lead = t.strip_prefix("pub").map_or(t, |r| {
+        let r = r.trim_start();
+        r.strip_prefix('(')
+            .and_then(|i| i.split_once(')'))
+            .map_or(r, |(_, s)| s.trim_start())
+    });
+    let exp = (lead.len() != t.len() && (lead.starts_with("use ") || lead.starts_with("use\t")))
+        || t.starts_with("export {")
+        || t.starts_with("export *")
+        || t.starts_with("export type {");
+    let imp = [
+        "use ", "import ", "import(", "import{", "from ", "#include", "require(", "mod ",
+    ];
+    let started = if exp {
+        Some(K::Export)
+    } else if imp.iter().any(|p| lead.starts_with(p)) {
+        Some(K::Import)
+    } else {
+        None
+    };
+    if let Some(k) = started
+        && d > 0
+        && !t.contains(';')
+    {
+        *block = Some((k, d));
+    }
+    started
+}
+
+fn classify_use(
+    before: &str,
+    after: &str,
+    prev: &str,
+    (grammar, name_only, shadowed): (Grammar, bool, bool),
+    spec: &RefScanSpec<'_>,
+) -> Option<K> {
+    let call = after.starts_with('(') || after.starts_with("::<") || after.starts_with("!(");
+    if before.ends_with("::") {
+        let ok = !bad_qual(before, name_only, spec.expected_qualifiers);
+        return ok.then_some(if call {
+            K::Call
+        } else if spec.profile == TargetProfile::Type {
+            K::TypeUse
+        } else {
+            K::ValueUse
+        });
+    }
+    if before.ends_with('.') && !before.ends_with("..") {
+        let recv = prev_ident(before.trim_end_matches('.').trim_end());
+        return match (call, spec.profile) {
+            (true, TargetProfile::Callable(true)) if grammar == Grammar::Rust => None,
+            (true, _) => Some(K::Call),
+            (false, TargetProfile::Callable(_)) => spec
+                .expected_qualifiers
+                .contains(&norm_segment(recv))
+                .then_some(K::ValueUse),
+            _ => Some(K::ValueUse),
+        };
+    }
+    if call {
+        return Some(K::Call);
+    }
+    match spec.profile {
+        TargetProfile::Callable(_) => {
+            (!(after.starts_with('.') || shadowed || name_only)).then_some(K::ValueUse)
+        }
+        TargetProfile::Type if !spec.case_exact && after.starts_with('.') => None,
+        TargetProfile::Type => {
+            let ty = spec.case_exact
+                || before.ends_with([':', '<'])
+                || before.ends_with("->")
+                || kw(TYPE_KW, prev)
+                || after.starts_with("::")
+                || after.starts_with(['<', '{']);
+            Some(if ty { K::TypeUse } else { K::ValueUse })
+        }
+        TargetProfile::Value | TargetProfile::File => {
+            (!(shadowed && name_only)).then_some(K::ValueUse)
+        }
+    }
+}
+
+fn bad_qual(before: &str, name_only: bool, expected: &HashSet<String>) -> bool {
+    let Some(p) = before
+        .strip_suffix("::")
+        .filter(|_| name_only && !expected.is_empty())
+    else {
+        return false;
+    };
+    let q = prev_ident(p.trim_end());
+    !q.is_empty()
+        && !matches!(q, "self" | "Self" | "super" | "crate")
+        && !expected.contains(&norm_segment(q))
+}
+
+fn pick(cur: Option<K>, next: K) -> Option<K> {
+    let ord = [K::ValueUse, K::TypeUse, K::Call, K::Import, K::Export];
+    let r = |k| ord.iter().position(|x| *x == k);
+    Some(cur.filter(|&p| r(p) >= r(next)).unwrap_or(next))
+}
+
+fn kw(list: &str, w: &str) -> bool {
+    !w.is_empty() && list.split(' ').any(|k| k == w)
+}
+
+fn prev_ident(text: &str) -> &str {
+    let id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let at = text
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !id(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    &text[at..]
+}

@@ -96,8 +96,16 @@ pub(crate) fn resolve_project_selector(
     let mut snap = open_snapshot(&reader, &admission)?;
     let dummy = se_core::ops::AnyOp::ProjectStatus(Default::default());
     let res = gather_candidates(&mut snap, Some(selector), home, None, &dummy).and_then(
-        |(candidates, choices)| {
-            select_scope(candidates, choices, Some(selector), &dummy, &mut admission)
+        |(candidates, choices, active_count)| {
+            select_scope(
+                candidates,
+                choices,
+                active_count,
+                false,
+                Some(selector),
+                &dummy,
+                &mut admission,
+            )
         },
     );
     super::execute::finish_read(res, snap.close().map_err(|e| store_error(&e)))?;
@@ -117,10 +125,19 @@ pub(crate) fn cwd_project<S: Snapshot>(
     cwd: &std::path::Path,
 ) -> Result<Option<ProjectId>> {
     let op = se_core::ops::AnyOp::ProjectStatus(Default::default());
-    let (candidates, choices) = gather_candidates(snapshot, None, cwd, Some(cwd), &op)?;
+    let (candidates, choices, active_count) =
+        gather_candidates(snapshot, None, cwd, Some(cwd), &op)?;
     let mut selected = admission.clone();
     Ok(
-        match select_scope(candidates, choices, None, &op, &mut selected) {
+        match select_scope(
+            candidates,
+            choices,
+            active_count,
+            false,
+            None,
+            &op,
+            &mut selected,
+        ) {
             Ok(()) => match selected.scope {
                 Scope::Project(project) => Some(project),
                 Scope::Registry => None,
@@ -212,9 +229,17 @@ pub fn apply<S: Snapshot>(
         .then(|| std::fs::canonicalize(&cx.cwd))
         .transpose()
         .map_err(|e| scope::unreadable("current directory", &e.to_string()))?;
-    let (candidates, choices) =
+    let (candidates, choices, active_count) =
         gather_candidates(snapshot, requested, &cx.cwd, ancestry_cwd.as_deref(), op)?;
-    select_scope(candidates, choices, requested, op, admission)
+    select_scope(
+        candidates,
+        choices,
+        active_count,
+        true,
+        requested,
+        op,
+        admission,
+    )
 }
 fn bound_project_check<S: Snapshot>(
     snapshot: &mut S,
@@ -283,7 +308,7 @@ fn gather_candidates<S: Snapshot>(
     raw_cwd: &std::path::Path,
     ancestry_cwd: Option<&std::path::Path>,
     op: &se_core::ops::AnyOp,
-) -> Result<(Vec<Candidate>, Vec<ProjectChoice>)> {
+) -> Result<(Vec<Candidate>, Vec<ProjectChoice>, usize)> {
     let mut candidates = Vec::new();
     let mut choices = Vec::new();
     for record in inventory_at(snapshot, None)? {
@@ -307,6 +332,7 @@ fn gather_candidates<S: Snapshot>(
             candidates.push((depth, id.clone()));
         }
     }
+    let active_count = choices.len();
     if candidates.is_empty()
         && (op.meta().effect == registry::Effect::Read
             || matches!(op, se_core::ops::AnyOp::ProjectRemove(_)))
@@ -326,7 +352,7 @@ fn gather_candidates<S: Snapshot>(
             });
         }
     }
-    Ok((candidates, choices))
+    Ok((candidates, choices, active_count))
 }
 fn candidate_depth(
     requested: Option<&str>,
@@ -366,6 +392,8 @@ fn candidate_depth(
 fn select_scope(
     mut candidates: Vec<Candidate>,
     choices: Vec<ProjectChoice>,
+    active_count: usize,
+    allow_single_fallback: bool,
     requested: Option<&str>,
     op: &se_core::ops::AnyOp,
     admission: &mut Admission,
@@ -375,6 +403,14 @@ fn select_scope(
     match candidates.as_slice() {
         [(_, id)] => {
             admission.scope = Scope::Project(id.clone());
+            Ok(())
+        }
+        [] if allow_single_fallback
+            && requested.is_none()
+            && active_count == 1
+            && choices.len() == 1 =>
+        {
+            admission.scope = Scope::Project(choices[0].id.clone());
             Ok(())
         }
         [] if requested.is_none() && matches!(op, se_core::ops::AnyOp::ProjectStatus(_)) => Ok(()),

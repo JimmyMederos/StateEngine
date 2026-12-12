@@ -112,3 +112,104 @@ fn close_of(bytes: &[u8], open: usize, left: u8, right: u8) -> usize {
     }
     bytes.len()
 }
+
+/// Parse `A::b`, `a::b::C::d`, `module.symbol`, or `Type#method` into
+/// `(qualifiers, symbol_name)`. Paths containing `/` or `\` are never split.
+pub(crate) fn parse_qualified(text: &str) -> (Vec<&str>, &str) {
+    if text.contains(['/', '\\']) {
+        return (Vec::new(), text);
+    }
+    let mut parts: Vec<&str> = text
+        .split("::")
+        .flat_map(|seg| seg.split(['.', '#']))
+        .collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty()) {
+        return (Vec::new(), text);
+    }
+    let name = parts.pop().unwrap_or(text);
+    while parts.len() > 1 && matches!(parts[0], "crate" | "self" | "super") {
+        parts.remove(0);
+    }
+    (parts, name)
+}
+
+pub(crate) fn norm_segment(segment: &str) -> String {
+    segment.to_lowercase().replace('-', "_")
+}
+
+pub(crate) fn split_symbol_segments(name: &str) -> Vec<&str> {
+    name.split("::")
+        .flat_map(|p| p.split('.'))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Module-meaningful path segments for `path` (drops `"src"` wrappers and index stems).
+pub(crate) fn file_module_segments(path: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let Some(file) = parts.pop() else {
+        return Vec::new();
+    };
+    let stem = file.split('.').next().unwrap_or(file);
+    let mut segs: Vec<&str> = parts.into_iter().filter(|dir| *dir != "src").collect();
+    if !matches!(stem, "mod" | "lib" | "index" | "__init__" | "main") || segs.is_empty() {
+        segs.push(stem);
+    }
+    segs
+}
+
+/// Match `qualifiers` (outermost to innermost) against a symbol's path and
+/// ancestor symbols. Returns `Some(exact_case)` on match, `None` otherwise.
+pub(crate) fn qualifiers_match(
+    qualifiers: &[&str],
+    path: &str,
+    ancestors: &[String],
+) -> Option<bool> {
+    let (&last_q, outer_q) = qualifiers.split_last()?;
+    let file_segs = file_module_segments(path);
+    let sym_segs: Vec<&str> = ancestors
+        .iter()
+        .flat_map(|n| split_symbol_segments(n))
+        .collect();
+    let (last_norm, mut exact) = (norm_segment(last_q), true);
+    let mut full = file_segs.clone();
+    full.extend_from_slice(&sym_segs);
+
+    let same_case = |a: &str, b: &str| a.replace('-', "_") == b.replace('-', "_");
+    let stem = path
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .split('.')
+        .next()
+        .unwrap_or("");
+    let prefix_end = if let Some(&imm) = sym_segs.last() {
+        (norm_segment(imm) == last_norm).then(|| {
+            exact &= imm == last_q;
+            full.len() - 1
+        })?
+    } else if last_q.eq_ignore_ascii_case("crate") && matches!(stem, "lib" | "main") {
+        0
+    } else {
+        let i = file_segs.len().checked_sub(1)?;
+        if norm_segment(file_segs[i]) == last_norm {
+            exact &= same_case(file_segs[i], last_q);
+            i
+        } else if path.ends_with(".go") && i > 0 && norm_segment(file_segs[i - 1]) == last_norm {
+            exact &= file_segs[i - 1] == last_q;
+            i - 1
+        } else {
+            return None;
+        }
+    };
+    let mut cursor = prefix_end;
+    for &want in outer_q.iter().rev() {
+        let w = norm_segment(want);
+        let at = full[..cursor]
+            .iter()
+            .rposition(|seg| norm_segment(seg) == w)?;
+        exact &= same_case(full[at], want);
+        cursor = at;
+    }
+    Some(exact)
+}

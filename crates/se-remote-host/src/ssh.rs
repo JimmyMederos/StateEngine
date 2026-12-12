@@ -15,7 +15,7 @@ pub use authorization::{
     StartResult, launch_permissions, permissions,
 };
 pub use bootstrap::{
-    BootstrapSession, build_remote_se_command, connect, posix_single_quote,
+    BootstrapSession, authorization_command, build_remote_se_command, connect, posix_single_quote,
     powershell_single_quote, run_verified_se_command,
 };
 use se_types::Result;

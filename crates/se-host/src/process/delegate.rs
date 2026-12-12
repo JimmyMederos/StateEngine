@@ -167,7 +167,7 @@ impl LaunchCoordinator {
             owner_agent: None,
             owner_provider: None,
         };
-        let configuration = self.options.configuration.clone();
+        let configuration = self.live_configuration();
         self.store
             .plan(admission.clone(), deadline, None, move |kernel, cx| {
                 process_plan::launch(kernel, launch_input, &configuration, cx)
@@ -213,7 +213,7 @@ impl LaunchCoordinator {
     async fn qualify_delegate(&self, plan: &DelegateStartPlan, deadline: &Deadline) -> Result<()> {
         let harness = self.harness_for(plan.stored_provider)?;
         let provider = plan.provider;
-        let configuration = self.options.configuration.clone();
+        let configuration = self.live_configuration();
         let configuration_file = self.configuration_file.clone();
         let harness_name = plan.harness.clone();
         let (command, qualification) = self

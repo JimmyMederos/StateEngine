@@ -50,6 +50,7 @@ pub(crate) struct Plan {
     pub symbol_tokens: Vec<SymbolToken>,
     pub near: Vec<TokenMatch>,
     query_compact: String,
+    pub query_exact_word: Option<String>,
 }
 
 impl Plan {
@@ -171,6 +172,10 @@ fn plan_text(
         term_files: vec![HashMap::new(); terms],
         query_compact: tokens::compact(&query.split_whitespace().collect::<String>())
             .to_lowercase(),
+        query_exact_word: (words.len() == 1 && literals.is_empty())
+            .then(|| query.trim())
+            .filter(|w| w.bytes().any(|b| b.is_ascii_uppercase()))
+            .map(str::to_owned),
         ..Plan::default()
     };
     for (term, word) in words.iter().enumerate() {
@@ -445,6 +450,12 @@ fn confirm_lines(
         let mut candidate = Candidate::new(file, path, line, field, plan.terms);
         plan.match_text(text, &mut candidate);
         plan.satisfied(&candidate).then(|| {
+            let t = text.trim_start();
+            candidate.comment_line = field == HitField::Body
+                && (["//", "/*", "* ", "# ", "-- "]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+                    || t == "*");
             candidate.text = confirm::hit_text(text);
             candidate
         })

@@ -32,6 +32,8 @@ pub struct NewEvent {
 pub struct DelegatedWrite {
     pub max_active_children: u32,
     pub ttl_seconds: u32,
+    /// `[delegation].max_depth`: temporary levels a tree may hold below its root.
+    pub max_depth: u32,
     pub launch_profile: Option<Revision>,
     /// `[delegation].allow_captain_owner_profiles`: the store still proves
     /// captaincy and Owner authorship in the write transaction.

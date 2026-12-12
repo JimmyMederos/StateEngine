@@ -34,12 +34,64 @@ impl WorkspaceAccess {
 pub enum PermissionPolicy {
     NeverAsk,
     Refuse,
+    /// The saved preset decides each tool call, as it does for every harness.
+    Preset(se_config::config_policy::LaunchPermissions),
 }
 impl PermissionPolicy {
     pub fn from_saved_approval(approval: se_config::config_policy::Approval) -> Self {
         match approval {
             se_config::config_policy::Approval::Never => Self::NeverAsk,
             _ => Self::Refuse,
+        }
+    }
+    /// Only a named bypass profile that never asks approves every call.
+    pub fn from_saved(
+        resolved: &se_config::config_policy::ResolvedProfile,
+        permissions: se_config::config_policy::LaunchPermissions,
+    ) -> Self {
+        use se_config::config_policy::{Approval, EffectiveSandbox as Sandbox};
+        match (resolved.sandbox, resolved.approval) {
+            (Sandbox::Bypass, Approval::Never) => Self::NeverAsk,
+            (Sandbox::Bypass, Approval::OnRequest | Approval::Untrusted)
+            | (
+                Sandbox::ReadOnly | Sandbox::WorkspaceWrite,
+                Approval::Never | Approval::OnRequest | Approval::Untrusted,
+            ) => Self::Preset(permissions),
+        }
+    }
+    /// Whether this policy approves the tool call, or why it refuses it.
+    pub fn decide(self, tool: &Value) -> std::result::Result<(), &'static str> {
+        use se_config::config_policy::Preset;
+        let permissions = match self {
+            Self::NeverAsk => return Ok(()),
+            Self::Refuse => {
+                return Err(
+                    "The saved profile requires approval; no approval path is available. This tool call was refused.",
+                );
+            }
+            Self::Preset(permissions) => permissions,
+        };
+        let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
+        let tests = || command(tool).is_some_and(|c| permissions.tests.allows(&c));
+        match (permissions.preset, kind) {
+            (Preset::Locked | Preset::Default | Preset::Full, "read" | "search" | "think") => {
+                Ok(())
+            }
+            (Preset::Locked, _) => Err(
+                "The locked preset allows reading and searching only; this tool call was refused.",
+            ),
+            (Preset::Default | Preset::Full, "fetch") if !permissions.network => {
+                Err("Network is off for this profile; this tool call was refused.")
+            }
+            (Preset::Default | Preset::Full, "fetch" | "edit" | "delete" | "move")
+            | (Preset::Full, _) => Ok(()),
+            (Preset::Default, "execute") if tests() => Ok(()),
+            (Preset::Default, "execute") => Err(
+                "The default preset runs only the project's detected test commands; this command was refused.",
+            ),
+            (Preset::Default, _) => {
+                Err("The default preset does not allow this kind of tool call; it was refused.")
+            }
         }
     }
     /// Surface at launch and in status; protocol permissions are not containment.
@@ -50,6 +102,9 @@ impl PermissionPolicy {
             }
             Self::Refuse => {
                 "StateEngine adds no execution sandbox. The selected harness owns permissions and sandboxing. Protocol permission requests are refused because this headless session cannot collect approval."
+            }
+            Self::Preset(_) => {
+                "StateEngine adds no execution sandbox. Protocol permission requests are answered by the saved preset: reads always, edits unless locked, test commands under default, any command under full, web access only with network on."
             }
         }
     }
@@ -123,16 +178,11 @@ impl Permission {
         })
     }
     pub fn automatic(&self, policy: PermissionPolicy) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) = match policy {
-            // A never-ask profile approves this one call. A persistent allow
-            // would change the harness's own future policy, so it is not chosen.
-            PermissionPolicy::NeverAsk => (&["allow_once"], None),
-            PermissionPolicy::Refuse => (
-                &["reject_once", "reject_always"],
-                Some(
-                    "The saved profile requires approval; no approval path is available. This tool call was refused.",
-                ),
-            ),
+        let (kinds, reason): (&[&str], _) = match policy.decide(&self.view.tool) {
+            // An approval covers this one call. A persistent allow would
+            // change the harness's own future policy, so it is not chosen.
+            Ok(()) => (&["allow_once"], None),
+            Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
         };
         for kind in kinds {
             if let Some(option) = self.view.options.iter().find(|v| v.kind == *kind) {
@@ -177,6 +227,18 @@ fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
         .filter(|v| !v.is_empty() && v.len() <= cap)
         .map(str::to_owned)
         .ok_or_else(|| failure("ACP permission", "bounded option fields required"))
+}
+/// The shell command an execute call runs, as the harness reported it.
+fn command(tool: &Value) -> Option<String> {
+    match tool.pointer("/rawInput/command")? {
+        Value::String(command) => Some(command.clone()),
+        Value::Array(words) => words
+            .iter()
+            .map(|word| word.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .map(|words| words.join(" ")),
+        _ => None,
+    }
 }
 fn selected(id: &str) -> Value {
     json!({"outcome":{"outcome":"selected","optionId":id}})

@@ -109,6 +109,17 @@ pub fn search(
 }
 pub fn hit_line(hit: &SearchHit) -> String {
     let target = match &hit.target {
+        HitTarget::Code(code) if code.kind.is_some() => format!(
+            "{} {:?} {}",
+            location(&code.pointer.path, code.pointer.span),
+            code.kind.unwrap_or(SymbolKind::Function),
+            escape(&code.name)
+        ),
+        HitTarget::Code(code)
+            if code.method == FindMethod::MetadataFts && code.pointer.span.is_none() =>
+        {
+            location(&code.pointer.path, code.pointer.span)
+        }
         HitTarget::Code(code) => format!(
             "{} {}",
             location(&code.pointer.path, code.pointer.span),
@@ -128,6 +139,13 @@ pub fn hit_line(hit: &SearchHit) -> String {
         ),
     };
     let mut reason = format!("{:?}", hit.reason.mode);
+    if let HitTarget::Code(code) = &hit.target {
+        if code.kind.is_some() {
+            reason.push_str(" · symbol");
+        } else if code.method == FindMethod::MetadataFts {
+            reason.push_str(" · path");
+        }
+    }
     if let Some(agent) = &hit.reason.edited_by {
         reason.push_str(&format!(" · edited by {agent}"));
     }

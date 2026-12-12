@@ -108,6 +108,7 @@ impl ProviderIoPlatform for NoIo {
 fn request(claude: &Path) -> Check<HarnessRequest> {
     let home = claude.parent().ok_or("no fixture home")?;
     Ok(HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -149,11 +150,11 @@ fn request(claude: &Path) -> Check<HarnessRequest> {
 }
 
 #[test]
-fn claude_launch_probes_share_one_retryable_deadline() -> Check {
-    const BOUND: Duration = Duration::from_secs(3);
-    // Signing in takes most of the bound; the settings probe never answers.
-    let script =
-        "#!/bin/sh\n[ \"$1\" = auth ] || exec sleep 30\nsleep 2\necho '{\"loggedIn\":true}'\n";
+fn a_silent_sign_in_probe_bounds_the_launch_with_a_retryable_deadline() -> Check {
+    const BOUND: Duration = Duration::from_secs(1);
+    // Headless launches pass an explicit preset mode, so signing in is the
+    // only launch probe; here it never answers.
+    let script = "#!/bin/sh\nexec sleep 30\n";
     with_claude(script, |claude| {
         let home = claude.parent().ok_or("no fixture home")?.to_path_buf();
         let harness = ClaudeHarness::new(Arc::new(NoIo), home.join("se"), home, 1);
@@ -163,9 +164,10 @@ fn claude_launch_probes_share_one_retryable_deadline() -> Check {
         let invoked = block_on(harness.invocation(&request, call))?;
         let took = started.elapsed();
         assert_retryable_deadline(&invoked.err().ok_or("a sleeping probe answered")?);
-        assert!(took >= Duration::from_secs(2), "signing in was not probed");
-        // Two separate bounds would take five seconds.
-        assert!(took < Duration::from_secs(4), "probes took {took:?}");
+        assert!(
+            took < Duration::from_secs(3),
+            "the probe outlived its bound: {took:?}"
+        );
         Ok(())
     })
 }

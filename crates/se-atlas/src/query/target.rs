@@ -9,7 +9,14 @@
 use super::dir_of;
 use crate::index::{
     Result,
-    extract::{SymbolKind, display_name},
+    extract::{
+        SymbolKind,
+        declared::{
+            file_module_segments, norm_segment, parse_qualified, qualifiers_match,
+            split_symbol_segments,
+        },
+        display_name,
+    },
     policy,
     store::{ReadSnapshot, Reader},
 };
@@ -231,95 +238,170 @@ fn enclosing(snapshot: &ReadSnapshot<'_>, file: &FileRef, line: u32) -> Result<O
 }
 
 /// Every definition of a name, by path then line, up to [`MAX_DEFINITIONS`];
-/// the flag says more exist. A qualified name keeps only definitions whose
-/// parent has the qualifier's last segment. When some definitions are
-/// declared with the spelling given, only those are kept, and the flag
-/// speaks for the set returned. At most [`MAX_SCANNED_DEFINITIONS`] rows are
-/// judged; past that the flag is set.
+/// the flag says more exist. Qualified names (`module::symbol`, `Type::method`,
+/// `pkg.mod.Class.method`) narrow by parent-symbol chain and file/module path.
 pub(crate) fn symbols_named(
     snapshot: &ReadSnapshot<'_>,
     text: &str,
 ) -> Result<(Vec<SymbolRef>, bool)> {
-    let (qualifier, name) = split_qualified(text);
-    let none = Ok((Vec::new(), false));
-    if name.is_empty() {
-        return none;
-    }
-    let Some(token) = snapshot.token_id(&name.to_lowercase())? else {
-        return none;
+    let (qualifiers, name) = parse_qualified(text);
+    let Some(token) = (!name.is_empty())
+        .then(|| snapshot.token_id(&name.to_lowercase()))
+        .transpose()?
+        .flatten()
+    else {
+        return Ok((Vec::new(), false));
     };
-    let parent = match qualifier {
-        None => None,
-        Some(qualifier) => match snapshot.token_id(&qualifier.to_lowercase())? {
-            Some(parent) => Some(parent),
-            None => return none,
-        },
-    };
-    let sql = format!(
-        "{SYMBOL_SELECT} WHERE s.name=?1
-           AND (?2 IS NULL OR s.parent IN (SELECT id FROM sym WHERE name=?2))
-         ORDER BY f.path, s.line, s.id LIMIT ?3"
-    );
-    let mut select = snapshot.connection().prepare_cached(&sql)?;
     let scan = MAX_SCANNED_DEFINITIONS as i64 + 1;
-    let (mut exact, mut any, mut scanned) = (Vec::new(), Vec::new(), 0usize);
-    for row in select.query_map(params![token, parent, scan], symbol_row)? {
-        let symbol = row?;
+    let (mut exact_both, mut exact_name, mut any, mut scanned) =
+        (Vec::new(), Vec::new(), Vec::new(), 0usize);
+    let sql = if qualifiers.is_empty() {
+        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line, f.id, f.path, f.key, f.lang, f.flags, s.parent FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file WHERE s.name=?1 ORDER BY f.path, s.line, s.id LIMIT ?2".to_owned()
+    } else {
+        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
+            f.id, f.path, f.key, f.lang, f.flags, s.parent
+            FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
+            LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab vp ON vp.id = p.name
+            WHERE s.name=?1 AND (
+              (s.parent IS NOT NULL AND (vp.tok = ?2
+                OR (length(vp.tok) >= length(?2) + 2 AND substr(vp.tok, -length(?2) - 2) = '::' || ?2)
+                OR (length(vp.tok) >= length(?2) + 1 AND substr(vp.tok, -length(?2) - 1) = '.' || ?2)))
+              OR (s.parent IS NULL AND (?3 = '' OR instr(lower(replace(f.path, '-', '_')), ?3) > 0))
+            ) ORDER BY f.path, s.line, s.id LIMIT ?4"
+            .to_owned()
+    };
+    let mut select = snapshot.connection().prepare_cached(&sql)?;
+    let mut rows = if qualifiers.is_empty() {
+        select.query(params![token, scan])?
+    } else {
+        let last = qualifiers.last().copied().unwrap_or("");
+        let last_norm = norm_segment(last);
+        let needle = if last.eq_ignore_ascii_case("crate") || !last_norm.is_ascii() {
+            ""
+        } else {
+            last_norm.as_str()
+        };
+        select.query(params![token, last.to_lowercase(), needle, scan])?
+    };
+    while let Some(row) = rows.next()? {
+        let (symbol, parent) = (symbol_row(row)?, row.get::<_, Option<i64>>(12)?);
         scanned += 1;
-        if scanned > MAX_SCANNED_DEFINITIONS || exact.len() > MAX_DEFINITIONS {
+        if scanned > MAX_SCANNED_DEFINITIONS
+            || exact_both.len() > MAX_DEFINITIONS
+            || (qualifiers.is_empty() && exact_name.len() > MAX_DEFINITIONS)
+        {
             break;
         }
-        if symbol.name == name {
-            exact.push(symbol);
+        let qual_exact = if qualifiers.is_empty() {
+            false
+        } else {
+            let ancestors = ancestor_names(snapshot, parent)?;
+            let Some(exact) = qualifiers_match(&qualifiers, &symbol.file.path, &ancestors) else {
+                continue;
+            };
+            exact
+        };
+        if symbol.name == name && qual_exact {
+            exact_both.push(symbol);
+        } else if symbol.name == name && exact_name.len() <= MAX_DEFINITIONS {
+            exact_name.push(symbol);
         } else if any.len() <= MAX_DEFINITIONS {
             any.push(symbol);
         }
     }
-    let unjudged = scanned > MAX_SCANNED_DEFINITIONS;
-    let mut found = if exact.is_empty() { any } else { exact };
-    let capped = found.len() > MAX_DEFINITIONS || unjudged;
+    let mut found = if !exact_both.is_empty() {
+        exact_both
+    } else if !exact_name.is_empty() {
+        exact_name
+    } else {
+        any
+    };
+    let capped = found.len() > MAX_DEFINITIONS || scanned > MAX_SCANNED_DEFINITIONS;
     found.truncate(MAX_DEFINITIONS);
     Ok((found, capped))
 }
 
-/// `A::b`, `A.b` and `A#b` split at the last separator; a path never is.
-fn split_qualified(text: &str) -> (Option<&str>, &str) {
-    if text.contains('/') {
-        return (None, text);
+/// Walk up a symbol's parent chain (outermost first), bounded against cycles.
+pub(crate) fn ancestor_names(
+    snapshot: &ReadSnapshot<'_>,
+    mut parent: Option<i64>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT s.parent, v.tok, s.sig FROM sym s JOIN vocab v ON v.id = s.name WHERE s.id=?1",
+    )?;
+    for _ in 0..8 {
+        let Some(id) = parent else { break };
+        let Some((next, lower, sig)) = select
+            .query_row([id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .optional()?
+        else {
+            break;
+        };
+        out.push(display_name(sig.as_deref(), &lower));
+        parent = next;
     }
-    let split = text
-        .rfind("::")
-        .map(|at| (at, 2))
-        .or_else(|| text.rfind(['.', '#']).map(|at| (at, 1)));
-    match split {
-        Some((at, width)) if at > 0 && at + width < text.len() => {
-            let qualifier = &text[..at];
-            let qualifier = qualifier
-                .rsplit([':', '.', '#'])
-                .next()
-                .unwrap_or(qualifier);
-            (Some(qualifier), &text[at + width..])
-        }
-        _ => (None, text),
+    out.reverse();
+    Ok(out)
+}
+
+/// `(has_parent, normalized_qualifiers)` for a resolved symbol.
+pub(crate) fn symbol_scope(
+    snapshot: &ReadSnapshot<'_>,
+    symbol: &SymbolRef,
+) -> Result<(bool, Vec<String>)> {
+    let parent: Option<i64> = snapshot
+        .connection()
+        .prepare_cached("SELECT parent FROM sym WHERE id=?1")?
+        .query_row([symbol.id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let mut out: Vec<String> = file_module_segments(&symbol.file.path)
+        .into_iter()
+        .map(norm_segment)
+        .collect();
+    for anc in ancestor_names(snapshot, parent)? {
+        out.extend(split_symbol_segments(&anc).into_iter().map(norm_segment));
     }
+    Ok((parent.is_some(), out))
 }
 
 /// Names of indexed symbols close to `text`, best first.
 fn symbol_suggestions(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Vec<String>> {
-    let (_, name) = split_qualified(text);
+    let (qualifiers, name) = parse_qualified(text);
     let lower = name.to_lowercase();
     if lower.is_empty() {
         return Ok(Vec::new());
     }
-    let conn = snapshot.connection();
-    let mut sig = conn.prepare_cached("SELECT sig FROM sym WHERE name=?1 ORDER BY id LIMIT 1")?;
     let mut out: Vec<String> = Vec::new();
+    if !qualifiers.is_empty() {
+        for sym in symbols_named(snapshot, name)?.0 {
+            if out.len() >= MAX_SUGGESTIONS {
+                break;
+            }
+            if let Some(scope) = symbol_scope(snapshot, &sym)?.1.last() {
+                let shown = format!("{scope}::{}", sym.name);
+                if !out.contains(&shown) {
+                    out.push(shown);
+                }
+            }
+        }
+    }
+    let mut sig = snapshot
+        .connection()
+        .prepare_cached("SELECT sig FROM sym WHERE name=?1 ORDER BY id LIMIT 1")?;
     for (id, text) in crate::search::spellings(snapshot, &lower)? {
         if out.len() >= MAX_SUGGESTIONS {
             break;
         }
         let Some(signature) = sig
-            .query_row([id], |row| row.get::<_, Option<String>>(0))
+            .query_row([id], |r| r.get::<_, Option<String>>(0))
             .optional()?
         else {
             continue;

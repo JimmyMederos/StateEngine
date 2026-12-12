@@ -2,7 +2,49 @@
 use super::*;
 use rusqlite::types::Value;
 
+struct SearchCandidates {
+    scan_limit: usize,
+    rows: Vec<(u64, i64, u64)>,
+}
+
 impl SqliteSnapshot {
+    fn is_forgotten(&self, seq: i64) -> StoreResult<bool> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM erased_fields WHERE event_seq=?)",
+                [seq],
+                |row| crate::sql_value::value(row, 0),
+            )
+            .map_err(|error| self.read_sql(error))
+    }
+
+    fn search_candidates(
+        &mut self,
+        stream: &history::HistoryStream,
+        budget: &ReadBudget,
+        needle: &str,
+        deadline: Instant,
+    ) -> StoreResult<SearchCandidates> {
+        const SEARCH_SCAN_WINDOW: usize = 4_096;
+        // Bound each SQLite page to a finite candidate window so normal projects
+        // return matches on page 1 without empty pages, while huge histories still
+        // advance forward by continuation cursor instead of hitting read deadlines.
+        let scan_limit = (budget.page.limit.get() as usize).max(SEARCH_SCAN_WINDOW);
+        let base_sql = stream.sql.replacen(
+            "SELECT e.entity_revision,e.seq,e.seq ",
+            "SELECT e.entity_revision AS rev,e.seq AS seq ",
+            1,
+        );
+        let sql = format!(
+            "WITH c AS ({base_sql}) SELECT c.rev,c.seq,(EXISTS(SELECT 1 FROM payloads p WHERE p.event_seq=c.seq AND p.encoding='utf8' AND p.field IN ('body','statement','rationale','reason') AND se_contains_ci(p.content,?)=1) OR EXISTS(SELECT 1 FROM erased_fields ef WHERE ef.event_seq=c.seq)) FROM c"
+        );
+        let mut params = stream.params.clone();
+        params.push(Value::Integer(scan_limit as i64 + 1));
+        params.push(Value::Text(needle.to_owned()));
+        let rows = self.query_seqs_before(&sql, params, deadline)?;
+        Ok(SearchCandidates { scan_limit, rows })
+    }
+
     pub(super) fn read_search(
         &mut self,
         mut query: SearchQuery,
@@ -17,35 +59,34 @@ impl SqliteSnapshot {
         }
         history::normalize(&mut query.history);
         let stream = self.history_stream(&query.history, &budget, Some(&query.text))?;
-        let mut params = stream.params.clone();
-        // A limit bounds candidates, not just matches. An empty incomplete page
-        // advances past checked nonmatches instead of pretending exhaustion.
-        params.push(Value::Integer(i64::from(budget.page.limit.get()) + 1));
-        let rows = self.query_seqs_before(&stream.sql, params, deadline)?;
         let needle = query.text.to_lowercase();
+        let SearchCandidates { scan_limit, rows } =
+            self.search_candidates(&stream, &budget, &needle, deadline)?;
         let mut items = Vec::new();
         let mut bytes = 0;
         let mut last = stream.after;
         let mut stop = StopReason::Exhausted;
         let mut erased = 0;
         let mut unreadable = 0;
-        for (checked, (_, seq, _)) in rows.into_iter().enumerate() {
+        let mut checked = 0usize;
+        for (scanned, (_, seq, matched)) in rows.into_iter().enumerate() {
             query::check_deadline(deadline)?;
+            if scanned == scan_limit {
+                stop = StopReason::ItemLimit;
+                break;
+            }
+            if matched == 0 {
+                last = seq as u64;
+                continue;
+            }
             if checked == budget.page.limit.get() as usize {
                 stop = StopReason::ItemLimit;
                 break;
             }
+            checked += 1;
             // Retained erasure metadata is authoritative even if an old body
             // copy remains. Never reconstruct or search forgotten content.
-            let forgotten: bool = self
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM erased_fields WHERE event_seq=?)",
-                    [seq],
-                    |row| crate::sql_value::value(row, 0),
-                )
-                .map_err(|error| self.read_sql(error))?;
-            if forgotten {
+            if self.is_forgotten(seq)? {
                 erased += 1;
                 last = seq as u64;
                 continue;
@@ -74,7 +115,7 @@ impl SqliteSnapshot {
                 Err(error) => return Err(error),
             };
             if bytes + cost > u64::from(budget.page.max_bytes.get()) {
-                if checked == 0 {
+                if checked == 1 {
                     return Err(query::budget_failure(
                         &budget,
                         cost,

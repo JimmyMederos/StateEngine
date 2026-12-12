@@ -66,6 +66,14 @@ pub(super) fn command() -> Command {
                         .help("Optional remote agent name to register in the project"),
                 )
                 .arg(
+                    Arg::new("remote_home")
+                        .long("remote-home")
+                        .alias("data-dir")
+                        .num_args(1)
+                        .value_name("PATH")
+                        .help("Custom StateEngine data directory on the remote host"),
+                )
+                .arg(
                     Arg::new("allow_launch")
                         .long("allow-launch")
                         .action(clap::ArgAction::SetTrue)
@@ -117,6 +125,7 @@ pub(super) fn decode(name: &str, m: &ArgMatches) -> Result<Input> {
                 std::env::current_exe()
                     .map_err(|_| invalid("a readable native distribution path"))?,
             )?,
+            remote_home: None,
         },
         "disable" => OwnerInput::Disable,
         "__accept" => OwnerInput::Bootstrap {

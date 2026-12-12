@@ -482,7 +482,20 @@ impl LaunchCoordinator {
             session: Sha256::digest(pin.expose()).into(),
             http: Sha256::digest(bearer.expose()).into(),
         };
+        let cwd = plan.cwd.to_local()?;
+        let tests = self
+            .store
+            .pool
+            .run_owned(deadline, move || {
+                crate::launch_permissions::test_commands(&cwd)
+            })
+            .await?;
         let request = HarnessRequest {
+            permissions: self.options.configuration.launch_permissions(
+                &plan.profile.named_profile,
+                plan.profile.provider.into(),
+                tests,
+            )?,
             identity: SessionIdentity {
                 project: plan.project.id.clone(),
                 agent: plan.agent.id.clone(),
@@ -506,7 +519,7 @@ impl LaunchCoordinator {
             project_instructions: crate::project_instructions::for_launch(
                 &self.store,
                 deadline,
-                &self.options.configuration,
+                &self.live_configuration(),
                 &plan,
                 &work.admission,
             )
@@ -730,7 +743,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<Qualified> {
         let (selected, home) = (plan.clone(), self.options.home.clone());
-        let configuration = self.options.configuration.clone();
+        let configuration = self.live_configuration();
         let (window, policy) = self
             .on_pool(deadline, move || {
                 let window = super::window::select(&selected, &configuration)?;

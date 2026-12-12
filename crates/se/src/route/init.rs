@@ -80,7 +80,8 @@ fn prepare_input(
             },
         )));
     }
-    let configuration = super::harness_setup::prepare(cx, input)?;
+    let mut configuration = super::harness_setup::prepare(cx, input)?;
+    preset_profile(&mut configuration, input)?;
     if input.harness.is_some() {
         let binding = se_core::harness_selection::resolve(
             &configuration,
@@ -114,6 +115,32 @@ fn prepare_input(
         .transpose()?;
     Ok((configuration, repository, adoption))
 }
+/// A non-default preset is saved as the named profile of the same name,
+/// written on first use. An owner's own profile by that name must give it.
+fn preset_profile(configuration: &mut ConfigFile, input: &ProjectInit) -> Result<()> {
+    let Some(preset) = input.preset.filter(|preset| !preset.is_default()) else {
+        return Ok(());
+    };
+    configuration
+        .profiles
+        .entry(preset.name().into())
+        .or_insert_with(|| se_config::config_policy::Profile::for_preset(preset));
+    let provider = input.provider.unwrap_or_default();
+    if configuration
+        .resolve_profile(preset.name(), provider, true)?
+        .preset
+        != preset
+    {
+        return Err(SeError::invalid(
+            "preset",
+            &format!(
+                "[profiles.{0}] in config.toml to give the {0} preset; rename or correct that profile, then retry",
+                preset.name()
+            ),
+        ));
+    }
+    Ok(())
+}
 enum SetupLease {
     Direct(DirectLease),
     LiveHost {
@@ -135,7 +162,7 @@ fn acquire_setup_lease(cx: &Bootstrap) -> Result<SetupLease> {
         }
     };
     observed.authorize("project.init", observed.os_owner(), false, false)?;
-    let files = Files::create(&cx.home).map_err(|e| store_error(&e))?;
+    let files = Files::create_or_adopt_empty(&cx.home).map_err(|e| store_error(&e))?;
     drop(before);
     if let Some(lease) = DirectLease::acquire_setup(
         files,
@@ -273,6 +300,11 @@ fn configure_provider_mcp(
     let alternate_home = (crate::bootstrap::default_home().ok().as_ref() != Some(&cx.home))
         .then_some(cx.home.as_path());
     let provider = output.value.agent.provider;
+    output.value.agent.test_commands =
+        se_host::launch_permissions::test_commands(&repository.path)?
+            .commands()
+            .map(str::to_owned)
+            .collect();
     output.value.changed.extend(
         se_host::provider_mcp::configure(&repository.path, configuration, provider, alternate_home)
             .map_err(mcp_setup_error)?,
@@ -296,14 +328,19 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         configuration,
         adoption,
     } = live;
-    if let Some(name) = input.harness.as_deref()
-        && !cx.config.value.harnesses.contains_key(name)
+    // If `input.harness` is a built-in preset or newly edited config entry not
+    // yet in the running host's startup snapshot, the live host persists and
+    // reloads it in-place inside `project.init` without interrupting running agents.
+    if let Some(preset) = input.preset
+        && !preset.is_default()
+        && !cx.config.value.profiles.contains_key(preset.name())
     {
         return Err(SeError::new(se_types::Detail::StateConflict(
             se_types::details::StateConflict {
-                subject: "harness configuration".into(),
+                subject: "preset profile configuration".into(),
                 reason: format!(
-                    "harness `{name}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use an unpublished harness"
+                    "preset profile `{}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use it",
+                    preset.name()
                 ),
                 next_step: "Run se down with the same --home, then retry se init and run se up"
                     .into(),
@@ -411,6 +448,7 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
             // Harness health checks may start the host; release setup custody first.
             drop(lease);
             configure_provider_mcp(cx, &repository, &configuration, &mut value)?;
+            trigger_background_atlas_index(cx, &repository, &configuration, &value);
             Ok(value)
         }
         Err(error) => Err(match closed {
@@ -424,3 +462,46 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
 mod agent_setup;
 #[path = "init/registration.rs"]
 mod registration;
+
+/// Kick off one-shot background Atlas indexing without blocking `se init` or
+/// leaving a long-lived runtime daemon behind.
+fn trigger_background_atlas_index(
+    cx: &Bootstrap,
+    repository: &repository::Repository,
+    configuration: &ConfigFile,
+    value: &AnyOutput,
+) {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        if !configuration.atlas.enabled || !repository.nonempty {
+            return;
+        }
+        let AnyOutput::ProjectInit(output) = value else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut command = std::process::Command::new(exe);
+        command
+            .arg("__atlas-warm")
+            .arg(&cx.home)
+            .arg(output.value.project.id.as_str())
+            .arg(&repository.path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        }
+        let _ = command.spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (cx, repository, configuration, value);
+    }
+}

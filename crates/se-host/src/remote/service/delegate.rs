@@ -16,12 +16,16 @@ impl Service {
                 "an authorized delegate request",
             ));
         };
-        let configuration = self.router.context.configuration.clone().ok_or_else(|| {
-            SeError::invalid(
-                "remote delegate",
-                "readable saved destination delegation configuration",
-            )
-        })?;
+        let configuration = self
+            .router
+            .context
+            .configuration_snapshot()?
+            .ok_or_else(|| {
+                SeError::invalid(
+                    "remote delegate",
+                    "readable saved destination delegation configuration",
+                )
+            })?;
         let principal = authority.grant().principal.clone();
         let (custody, admission, deadline) =
             self.native("remote delegate", principal, &input.target.project)?;

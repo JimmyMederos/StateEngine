@@ -40,8 +40,7 @@ pub struct Bootstrap {
 /// handle is malformed. Refuse before session-pin or configuration reads.
 pub(crate) fn check_session_route(operation: &se_core::ops::AnyOp) -> Result<()> {
     if std::env::var_os("SE_SESSION").is_some()
-        && (matches!(operation.meta().auth, se_core::registry::Auth::Owner)
-            || operation.requires_human_terminal()?)
+        && (operation.requires_owner()? || operation.requires_human_terminal()?)
     {
         return Err(SeError::new(Detail::OwnerRequired(
             details::OwnerRequired {

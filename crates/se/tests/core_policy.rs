@@ -72,6 +72,9 @@ fn setup() -> Outcome<(Fixture, SqliteDirect, Arc<Lease>)> {
     Ok((f, store, lease))
 }
 fn kernel() -> Outcome<Kernel> {
+    kernel_with(se_config::config_policy::ConfigFile::default())
+}
+fn kernel_with(configuration: se_config::config_policy::ConfigFile) -> Outcome<Kernel> {
     Ok(Kernel::new(CallFacts {
         event: event()?,
         message: message()?,
@@ -82,7 +85,7 @@ fn kernel() -> Outcome<Kernel> {
         occurred_at_us: 1_700_000_000_000_000,
         door: Door::Cli,
     })?
-    .with_configuration(se_config::config_policy::ConfigFile::default())?)
+    .with_configuration(configuration)?)
 }
 fn plan(
     f: &Fixture,
@@ -237,93 +240,177 @@ fn json(output: &Output) -> Outcome<serde_json::Value> {
     })?)
 }
 
-/// Protects: actual direct CLI pipes cannot change security settings; a real owner PTY can perform the operation.
+/// Protects: delegation settings need the owner outside every StateEngine
+/// agent tree, not a terminal. An owner pipe, as the owner's own standalone
+/// agent would run it, commits; a managed seat's session marker refuses first.
 #[test]
-fn direct_cli_keeps_key_selected_human_presence() -> Check {
+fn can_create_needs_owner_ancestry_not_a_terminal() -> Check {
     let (f, store, _lease) = setup()?;
     let head = store.info()?.head;
-    let setting = format!("agent.{}.can-create", f.a);
-    let calls = [vec!["config".into(), "set".into(), setting, "true".into()]];
-    for (index, args) in calls.iter().enumerate() {
-        let key = format!("refused-direct-{index}");
-        let output =
-            command(&f.options.state_directory, f.project.as_str(), &key, args).output()?;
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "pipe command exit: {output:?}"
-        );
-        assert_eq!(json(&output)?["code"], "human-terminal-required");
-        assert_eq!(
-            store.info()?.head,
-            head,
-            "refused pipe command committed effects"
-        );
-        let mut snapshot = store.snapshot(f.scoped(Visibility::Owner))?;
-        assert!(matches!(
-            snapshot.operation_receipt(Actor::Human(f.owner.clone()), IdempotencyKey::new(key)?)?,
-            se_types::Read::Absent { .. }
-        ));
-        snapshot.close()?;
-        assert!(
-            !f.options
-                .state_directory
-                .join("endpoint.json")
-                .try_exists()?,
-            "direct call started a host"
-        );
-    }
-    #[cfg(target_os = "linux")]
-    for (index, args) in calls.iter().enumerate() {
-        let key = format!("accepted-direct-{index}");
-        let output = terminal(&command(
-            &f.options.state_directory,
-            f.project.as_str(),
-            &key,
-            args,
-        ))?;
-        assert!(
-            output.status.success(),
-            "real owner PTY refused: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let value: serde_json::Value = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .rev()
-            .find_map(|line| serde_json::from_str(line).ok())
-            .ok_or("owner PTY JSON")?;
-        assert_eq!(value["state"], "committed");
-        let mut snapshot = store.snapshot(f.scoped(Visibility::Owner))?;
-        let receipt = present(
-            snapshot.operation_receipt(Actor::Human(f.owner.clone()), IdempotencyKey::new(key)?)?,
-        )?;
-        assert_eq!(value["event_id"], receipt.primary_event.as_str());
-        snapshot.close()?;
-    }
+    let args = vec![
+        "config".into(),
+        "set".into(),
+        format!("agent.{}.can-create", f.a),
+        "true".into(),
+    ];
+    let home = &f.options.state_directory;
+    let mut seat = command(home, f.project.as_str(), "refused-seat", &args);
+    seat.env("SE_SESSION", "ses_fixture-managed-seat");
+    let output = seat.output()?;
+    assert_eq!(output.status.code(), Some(1), "seat exit: {output:?}");
+    assert_eq!(json(&output)?["code"], "owner-required");
+    assert_eq!(store.info()?.head, head, "refused seat committed effects");
+    assert!(
+        !home.join("endpoint.json").try_exists()?,
+        "refused call started a host"
+    );
+    let output = command(home, f.project.as_str(), "accepted-pipe", &args).output()?;
+    assert!(output.status.success(), "owner pipe refused: {output:?}");
+    let value = json(&output)?;
+    assert_eq!(value["state"], "committed");
     let mut snapshot = store.snapshot(f.scoped(Visibility::Owner))?;
-    #[cfg(target_os = "linux")]
-    {
-        assert!(matches!(
-            present(snapshot.grant(
-                Actor::Agent(f.a.clone()),
-                GrantKey::AgentCanCreate(f.a.clone())
-            )?)?
-            .current
-            .body,
-            EventBody::GrantRecorded { active: true, .. }
-        ));
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert!(matches!(
-            snapshot.grant(
-                Actor::Agent(f.a.clone()),
-                GrantKey::AgentCanCreate(f.a.clone())
-            )?,
-            se_types::Read::Absent { .. }
-        ));
-    }
+    let receipt = present(snapshot.operation_receipt(
+        Actor::Human(f.owner.clone()),
+        IdempotencyKey::new("accepted-pipe")?,
+    )?)?;
+    assert_eq!(value["event_id"], receipt.primary_event.as_str());
+    assert!(matches!(
+        present(snapshot.grant(
+            Actor::Agent(f.a.clone()),
+            GrantKey::AgentCanCreate(f.a.clone())
+        )?)?
+        .current
+        .body,
+        EventBody::GrantRecorded { active: true, .. }
+    ));
     snapshot.close()?;
+    store.close()?;
+    Ok(())
+}
+
+/// Protects: a managed seat changes only its own safe settings; delegation
+/// needs the owner but no terminal; a bypass profile still needs the terminal.
+#[test]
+fn config_keys_admit_seats_owners_and_terminals_by_tier() -> Check {
+    let (f, store, _lease) = setup()?;
+    let mut configuration = se_config::config_policy::ConfigFile::default();
+    configuration.profiles.insert(
+        "unrestricted".into(),
+        se_config::config_policy::Profile {
+            bypass: true,
+            ..Default::default()
+        },
+    );
+    let kernel = kernel_with(configuration)?;
+    let seat_scope = f.self_scope(&f.a);
+    let mut seat = seat_scope.admission.clone();
+    seat.session = Some(se_types::SessionId::from_parts(1_700_000_000_000, [9; 10])?);
+    let owner = f.owner_project();
+    let refused = HumanTerminal::Refused {
+        reason: "no console".into(),
+    };
+    let cases = [
+        (&seat, "model", f.a.clone(), "other-model", None),
+        (&seat, "reasoning_effort", f.a.clone(), "high", None),
+        (
+            &seat,
+            "can-create",
+            f.a.clone(),
+            "true",
+            Some("owner-required"),
+        ),
+        (
+            &seat,
+            "base_url",
+            f.a.clone(),
+            "http://127.0.0.1:9",
+            Some("owner-required"),
+        ),
+        (&seat, "model", f.b.clone(), "other-model", Some("")),
+        (&owner, "can-create", f.a.clone(), "true", None),
+        (&owner, "profile", f.a.clone(), "default", None),
+        (
+            &owner,
+            "profile",
+            f.a.clone(),
+            "unrestricted",
+            Some("human-terminal-required"),
+        ),
+    ];
+    for (index, (admission, field, agent, value, refusal)) in cases.into_iter().enumerate() {
+        let scope = match admission.actor {
+            Actor::Human(_) => f.scoped(Visibility::Owner),
+            _ => seat_scope.clone(),
+        };
+        let mut snapshot = store.snapshot(scope)?;
+        let planned = kernel.plan(
+            AnyOp::ConfigSet(ConfigSet {
+                key: format!("agent.{agent}.{field}"),
+                value: value.into(),
+                idempotency_key: IdempotencyKey::new(format!("tier-{index}"))?,
+            }),
+            &mut Cx {
+                read: &mut snapshot,
+                admission,
+            },
+            &refused,
+        );
+        snapshot.close()?;
+        match (planned, refusal) {
+            (Ok(OpStep::Commit { .. }), None) => {}
+            (Err(error), Some("")) => assert_ne!(error.code().as_str(), "internal"),
+            (Err(error), Some(code)) => assert_eq!(error.code().as_str(), code, "{field}"),
+            (outcome, _) => return Err(format!("case {index} {field}: {:?}", outcome.err()).into()),
+        }
+    }
+    store.close()?;
+    Ok(())
+}
+
+/// Protects: previews print a plan and change nothing, so an owner with no
+/// terminal reaches them; only `--yes` keeps the human-terminal gate.
+#[test]
+fn previews_need_no_terminal() -> Check {
+    let (f, store, _lease) = setup()?;
+    let head = store.info()?.head;
+    let kernel = kernel()?;
+    let refused = HumanTerminal::Refused {
+        reason: "no console".into(),
+    };
+    let event = se_types::EventId::from_parts(1_700_000_000_000, [7; 10])?;
+    for yes in [false, true] {
+        let mut snapshot = store.snapshot(f.scoped(Visibility::Owner))?;
+        let planned = kernel.plan(
+            AnyOp::StoreForget(se_core::ops::StoreForget {
+                events: vec![event.clone()],
+                yes,
+                plan: None,
+                idempotency_key: IdempotencyKey::new(format!("forget-{yes}"))?,
+            }),
+            &mut Cx {
+                read: &mut snapshot,
+                admission: &f.owner_project(),
+            },
+            &refused,
+        );
+        snapshot.close()?;
+        match (yes, planned) {
+            (false, Ok(OpStep::Custody(_))) => {}
+            (true, Err(error)) => assert_eq!(error.code().as_str(), "human-terminal-required"),
+            (_, outcome) => return Err(format!("forget yes={yes}: {:?}", outcome.err()).into()),
+        }
+    }
+    // Restore has its own route: a pipe reaches its answer, here no backup.
+    let mut preview = Command::new(env!("CARGO_BIN_EXE_se"));
+    clean(&mut preview);
+    let output = preview
+        .arg("--json")
+        .arg("--home")
+        .arg(&f.options.state_directory)
+        .args(["--key", "preview-restore", "restore"])
+        .output()?;
+    assert_eq!(json(&output)?["outcome"], "refused", "{output:?}");
+    assert_eq!(store.info()?.head, head, "a preview wrote an event");
     store.close()?;
     Ok(())
 }
@@ -347,16 +434,27 @@ fn pipe_human_presence_refuses_before_busy_writer_rendezvous() -> Check {
         probe.try_lock_shared(),
         Err(std::fs::TryLockError::WouldBlock)
     ));
+    // Confirmed erasure still needs the owner at a human terminal.
+    let event = se_types::EventId::from_parts(1_700_000_000_000, [7; 10])?;
     let calls = [vec![
-        "config".into(),
-        "set".into(),
-        format!("agent.{}.can-create", f.a),
-        "true".into(),
+        "forget".into(),
+        "--event".into(),
+        event.as_str().to_owned(),
+        "--yes".into(),
     ]];
     for (index, args) in calls.iter().enumerate() {
         let key = format!("refused-busy-{index}");
-        let output =
-            command(&f.options.state_directory, f.project.as_str(), &key, args).output()?;
+        // Erasure runs on the whole home, so it takes no --project.
+        let mut forget = Command::new(env!("CARGO_BIN_EXE_se"));
+        clean(&mut forget);
+        let home = &f.options.state_directory;
+        let output = forget
+            .arg("--json")
+            .arg("--home")
+            .arg(home)
+            .args(["--key", &key])
+            .args(args)
+            .output()?;
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert_eq!(json(&output)?["code"], "human-terminal-required");
         assert_eq!(store.info()?.head, head, "refusal committed effects");

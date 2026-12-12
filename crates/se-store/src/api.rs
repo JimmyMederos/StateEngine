@@ -360,6 +360,12 @@ pub trait Snapshot {
     /// A remote caller's live temporary workers across every project in this
     /// store: the per-machine worker bound counts these.
     fn remote_active_workers(&mut self) -> StoreResult<u32>;
+    /// The admitted Owner's or agent's place in its delegation tree at
+    /// `now_us`, checked as the write transaction checks a new temporary
+    /// child: an authorizing root, fewer than `max_depth` temporary levels,
+    /// and every temporary agent on the chain unretired and unexpired.
+    fn delegation_lineage(&mut self, max_depth: u32, now_us: i64)
+    -> StoreResult<DelegationLineage>;
     /// Whether this agent has been terminally retired (`principals.retired_seq IS NOT NULL`).
     /// Project-scoped roster visibility (same as `principals()` and `active_principals()`):
     /// readable under `Visibility::SelfOnly` for peer addressing without exposing private agent data.

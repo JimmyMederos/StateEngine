@@ -2,6 +2,7 @@
 use se_core::harness_selection::catalog::NodePackage;
 use se_types::{Result, SeError};
 use std::path::{Path, PathBuf};
+pub mod live;
 
 fn unreadable(error: impl std::fmt::Display) -> SeError {
     se_core::scope::unreadable("installed harness package", &error.to_string())

@@ -343,6 +343,7 @@ async fn connection_loop(
             super::mail_follow::serve(router, exchange, input, selections, shutdown).await?;
             return Ok(ConnectionEnd::Closed);
         }
+        let mut reply_deadline = deadline.clone();
         let output = match call {
             Ok(call)
                 if matches!(&call, RoutedCall::Deferred { admitted, .. }
@@ -359,6 +360,14 @@ async fn connection_loop(
                     output = router.execute_call(call, &deadline) => output,
                 }
             }
+            Ok(call) if is_message_wait(&call) => {
+                let Some(out) = serve_message_wait(router, &mut exchange, call, shutdown).await?
+                else {
+                    return Ok(ConnectionEnd::Closed);
+                };
+                reply_deadline = options(CALL_TIMEOUT)?;
+                out
+            }
             Ok(call) => {
                 crate::launch_sign_in::scope(sign_in, router.execute_call(call, &deadline)).await
             }
@@ -370,10 +379,42 @@ async fn connection_loop(
         let draining = shutdown.borrow().clone();
         connection = match draining {
             Some(bound) => exchange.reply_draining(output, &bound).await?,
-            None => exchange.reply(output, &deadline).await?,
+            None => exchange.reply(output, &reply_deadline).await?,
         };
     }
 }
+fn is_message_wait(call: &RoutedCall) -> bool {
+    matches!(
+        call,
+        RoutedCall::Deferred { admitted, .. }
+            if matches!(&admitted.input, HostedInput::Operation(se_core::ops::AnyOp::MessageWait(_)))
+    )
+}
+
+async fn serve_message_wait(
+    router: &HostedRouter,
+    exchange: &mut AdmittedExchange,
+    call: RoutedCall,
+    shutdown: &mut watch::Receiver<Option<Deadline>>,
+) -> Result<Option<Result<ExecutedCall>>> {
+    let wait_secs = match &call {
+        RoutedCall::Deferred { admitted, .. } => match &admitted.input {
+            HostedInput::Operation(se_core::ops::AnyOp::MessageWait(input)) => {
+                input.bounded_timeout_seconds()
+            }
+            _ => se_core::ops::DEFAULT_MESSAGE_WAIT_SECONDS,
+        },
+        _ => se_core::ops::DEFAULT_MESSAGE_WAIT_SECONDS,
+    };
+    let wait_deadline =
+        long_poll_options(std::time::Duration::from_secs(wait_secs.saturating_add(10)))?;
+    tokio::select! { biased;
+        _ = shutdown.changed() => Ok(Some(Err(SeError::invalid("message wait", "host is shutting down")))),
+        closed = exchange.wait_for_peer_close() => { closed?; Ok(None) }
+        output = router.execute_call(call, &wait_deadline) => Ok(Some(output)),
+    }
+}
+
 async fn serve_external_exchange(
     router: &HostedRouter,
     exchange: AdmittedExchange,

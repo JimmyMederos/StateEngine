@@ -16,15 +16,19 @@
 //! stands as a whole identifier. Declaration lines are not references.
 use super::{
     Answer, SymbolRef, Target, TargetOf, dir_of, importers, name_postings, page_limit,
-    target::resolve_in,
+    target::{resolve_in, symbol_scope},
 };
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{find_word, is_module_source},
+    extract::{SymbolKind, is_module_source, is_prose_or_data},
     store::{ReadSnapshot, Reader},
 };
-use crate::search::{Budget, DEFAULT_DEADLINE, FileRead, LiteralLines, hit_text};
+use crate::search::{
+    Budget, DEFAULT_DEADLINE, FileRead,
+    ref_lines::{RefScanSpec, TargetProfile, scan_ref_file},
+};
+use se_types::code::ReferenceKind;
 use std::{collections::HashSet, time::Duration};
 
 pub const DEFAULT_LIMIT: usize = 50;
@@ -53,6 +57,8 @@ pub struct RefsRequest {
     /// `next_lines` of the previous page: reference lines of the cursor's
     /// file it already listed, skipped here.
     pub cursor_lines: usize,
+    /// Optional reference kinds to keep; empty keeps all kinds.
+    pub kinds: Vec<ReferenceKind>,
     pub deadline: Duration,
 }
 
@@ -63,6 +69,7 @@ impl RefsRequest {
             limit: DEFAULT_LIMIT,
             cursor: None,
             cursor_lines: 0,
+            kinds: Vec::new(),
             deadline: DEFAULT_DEADLINE,
         }
     }
@@ -72,6 +79,7 @@ impl RefsRequest {
 pub struct RefLine {
     pub line: u32,
     pub text: String,
+    pub kind: ReferenceKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +166,7 @@ pub fn refs(
         Err(answer) => return Ok(answer),
     };
     let (name, candidates) = candidates(&snapshot, &target)?;
+    let (profile, expected_qualifiers) = scan_profile(&snapshot, &target)?;
     drop(snapshot);
     let mut out = Refs {
         imported_candidates: candidates
@@ -175,7 +184,14 @@ pub fn refs(
         .map(|symbol| (symbol.file.id, symbol.line))
         .collect();
     let case_exact = name.bytes().any(|b| b.is_ascii_uppercase());
-    let mut lines_of = LiteralLines::new(&name, case_exact)?;
+    let spec = RefScanSpec {
+        name: &name,
+        case_exact,
+        profile,
+        declarations: &declarations,
+        expected_qualifiers: &expected_qualifiers,
+        kinds: &request.kinds,
+    };
     let limit = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let (mut kept, mut files, mut bytes) = (0usize, 0usize, 0u64);
     let start = request.cursor.unwrap_or(0).min(candidates.len());
@@ -192,26 +208,20 @@ pub fn refs(
             break;
         }
         let first = if at == start { request.cursor_lines } else { 0 };
-        let mut matched = 0usize;
-        let mut lines = Vec::new();
-        let read = lines_of.read(root, &candidate.path, |line, text| {
-            let whole = if case_exact {
-                find_word(text, &name).is_some()
-            } else {
-                find_word(&text.to_ascii_lowercase(), &name).is_some()
-            };
-            let declared = declarations.contains(&(candidate.file, line));
-            if whole && !declared {
+        let (mut matched, mut lines) = (0usize, Vec::new());
+        let read = scan_ref_file(
+            root,
+            &candidate.path,
+            candidate.file,
+            candidate.accuracy == RefAccuracy::NameOnly,
+            &spec,
+            |line, text, kind| {
                 matched += 1;
-            }
-            if whole && !declared && matched > first {
-                lines.push(RefLine {
-                    line,
-                    text: hit_text(text),
-                });
-            }
-            whole && !declared
-        });
+                if matched > first {
+                    lines.push(RefLine { line, text, kind });
+                }
+            },
+        );
         files += 1;
         tally(&read, &mut out, &mut bytes);
         if lines.is_empty() {
@@ -240,6 +250,32 @@ pub fn refs(
     }
     out.name = name;
     Ok(Answer::Found(out))
+}
+
+fn scan_profile(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+) -> Result<(TargetProfile, HashSet<String>)> {
+    use SymbolKind as S;
+    let TargetOf::Symbols { symbols, .. } = target else {
+        return Ok((TargetProfile::File, HashSet::new()));
+    };
+    let (mut quals, mut has_parent) = (HashSet::new(), false);
+    for sym in symbols {
+        let (parent, scopes) = symbol_scope(snapshot, sym)?;
+        has_parent |= parent;
+        quals.extend(scopes);
+    }
+    let ks: Vec<S> = symbols.iter().filter_map(|s| s.kind).collect();
+    let all = |f: fn(&S) -> bool| !ks.is_empty() && ks.iter().all(f);
+    let profile = if all(|k| matches!(k, S::Function | S::Method | S::Macro)) {
+        TargetProfile::Callable(!has_parent && all(|k| *k == S::Function))
+    } else if all(|k| matches!(k, S::Struct | S::Enum | S::Interface | S::Class | S::Type)) {
+        TargetProfile::Type
+    } else {
+        TargetProfile::Value
+    };
+    Ok((profile, quals))
 }
 
 fn tally(read: &FileRead, out: &mut Refs, bytes: &mut u64) {
@@ -295,9 +331,11 @@ fn candidates(snapshot: &ReadSnapshot<'_>, target: &TargetOf) -> Result<(String,
                     .into_iter()
                     .map(|(path, file)| Candidate::new(file, path, RefAccuracy::ImportedFile)),
             );
+            let code_target = defining.iter().all(|file| is_module_source(&file.path));
             out.extend(
                 others
                     .into_iter()
+                    .filter(|(path, _)| !code_target || !is_prose_or_data(path))
                     .map(|(path, file)| Candidate::new(file, path, RefAccuracy::NameOnly)),
             );
             return Ok((symbol.name.clone(), out));

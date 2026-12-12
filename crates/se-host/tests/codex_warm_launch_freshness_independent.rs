@@ -17,6 +17,7 @@ use serde_json::json;
 
 fn request(f: &Fixture, sequence: u8) -> Check<HarnessRequest> {
     Ok(HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,

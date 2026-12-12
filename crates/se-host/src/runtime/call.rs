@@ -39,6 +39,7 @@ pub struct ExecutionContext {
     pub(crate) owner: se_types::HumanId,
     pub(crate) http_proofs: Arc<crate::http::proof::Challenges>,
     pub(crate) state_directory: std::path::PathBuf,
+    pub(crate) live_config: crate::harness_setup::live::LiveConfig,
     pub reader: Arc<SqliteReader>,
     pub(crate) reads: se_store::ReadPhasePool,
     pub writer: SqliteClient,
@@ -209,6 +210,14 @@ pub trait CustodyExecutor: Send + Sync {
     /// Called by the retained completion observer only after an actual commit.
     /// This is an event hint, never admission, delivery or an inbox read.
     fn notify_mail(&self, _recipients: &[super::MailRecipient]) -> se_types::Result<()> {
+        Ok(())
+    }
+    /// Push a validated live-reloaded configuration (such as a newly added
+    /// harness descriptor) into provider harnesses without stopping agents.
+    fn reload_configuration(
+        &self,
+        _configuration: se_config::config_policy::ConfigFile,
+    ) -> se_types::Result<()> {
         Ok(())
     }
     /// Wake the Chief of Staff for mail addressed to it in an attached

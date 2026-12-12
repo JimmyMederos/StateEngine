@@ -290,6 +290,9 @@ fn route_without_store(
     if let AnyOp::HarnessAdd(input) = op {
         return super::harness_setup::add(cx, input).map(ControlFlow::Break);
     }
+    if let AnyOp::HarnessList(_) = op {
+        return super::harness_setup::list(cx).map(ControlFlow::Break);
+    }
     if let AnyOp::StoreRestore(input) = op {
         return super::restore::execute(cx, input, diagnostic).map(ControlFlow::Break);
     }
@@ -507,7 +510,7 @@ fn dispatch_write(
     se_core::admission::authorize(op.meta(), &caller.admission)?;
     // Refuse before acquiring writer custody or looking for a busy host's
     // endpoint; Kernel::plan still enforces policy for every execution path.
-    if op.requires_human_terminal()? {
+    if op.requires_human_terminal_with(Some(&cx.config.value))? {
         se_core::admission::require_human_terminal(
             op.meta().name,
             &caller.admission,
@@ -585,9 +588,18 @@ fn execute_direct(
         "initialized direct store",
         "Restore access to the initialized store in this same data home before retrying with the original --key; do not recreate or replace the store.",
     )?;
+    let configuration = if let AnyOp::AgentCreate(input) = &op
+        && let Some(harness) = input.harness.as_deref()
+        && matches!(caller.admission.actor, se_store::Actor::Human(_))
+        && caller.admission.session.is_none()
+    {
+        super::harness_setup::prepare_direct_agent_harness(cx, ctx.files, harness, input.provider)?
+    } else {
+        cx.config.value.clone()
+    };
     // The same data home the host binds for its own writes.
     let kernel = Kernel::new(facts()?)?
-        .with_configuration(cx.config.value.clone())?
+        .with_configuration(configuration)?
         .with_config_origin(cx.config.origin.label())
         .with_command_home(&cx.home);
     let operation_name = op.meta().name;

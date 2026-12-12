@@ -346,31 +346,27 @@ fn run_unattested_security_checks(
     f: &Fixture,
     endpoint: &se_host::EndpointRecord,
     credential: &Secret,
-    selected: &se_core::ops::CliSelections,
 ) -> Vec<Check> {
-    [
-        ("profile", "default"),
-        ("model", "unattested-model"),
-        ("can-create", "true"),
-    ]
-    .into_iter()
-    .map(|(field, value)| {
+    // Saved agent settings need only the natively verified owner peer; a
+    // confirmed erasure still needs the attested human terminal.
+    let event = se_types::EventId::from_parts(1_700_000_000_000, [7; 10]);
+    vec![event.map_err(Into::into).and_then(|event| {
         ipc::forward(
             endpoint,
             se_host::client::lease::ClientCredential::Machine(copy_secret(credential)?),
-            se_core::ops::AnyOp::ConfigSet(se_core::ops::ConfigSet {
-                key: format!("agent.{}.{}", f.a, field),
-                value: value.into(),
-                idempotency_key: key(&format!("no-presence-{field}"))?,
+            se_core::ops::AnyOp::StoreForget(se_core::ops::StoreForget {
+                events: vec![event],
+                yes: true,
+                plan: None,
+                idempotency_key: key(&format!("no-presence-forget-{}", f.a))?,
             }),
-            selected,
+            &se_core::ops::CliSelections::default(),
             None,
             &options(),
         )
         .map(|_| ())
         .map_err(|error| error.into())
-    })
-    .collect()
+    })]
 }
 
 fn verify_post_stop_state(f: &Fixture, security_results: Vec<Check>, before: &[u8]) -> Check {
@@ -531,8 +527,7 @@ pub fn without_temp_client(args: &[std::ffi::OsString]) -> Check {
     .and_then(present)?;
     let unchanged_head =
         database_check(&f, "private live head before security", reader.info())?.head;
-    let security_results =
-        run_unattested_security_checks(&f, &ready.endpoint, &credential, &selected);
+    let security_results = run_unattested_security_checks(&f, &ready.endpoint, &credential);
     let after_security =
         database_check(&f, "private live head after security", reader.info())?.head;
     drop(reader);

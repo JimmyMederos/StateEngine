@@ -84,6 +84,7 @@ fn reservation(
     batch.delegated = Some(DelegatedWrite {
         max_active_children: 4,
         ttl_seconds: 3_600,
+        max_depth: 2,
         launch_profile: Some(Revision {
             value: std::num::NonZeroU64::MIN,
         }),
@@ -226,6 +227,7 @@ fn the_opt_in_never_admits_a_bypassed_delegated_child() -> Check {
         batch.delegated = Some(DelegatedWrite {
             max_active_children: 4,
             ttl_seconds: 3_600,
+            max_depth: 2,
             launch_profile: None,
             allow_captain_owner_profiles: true,
         });

@@ -1,3 +1,4 @@
+use super::read::named::Names;
 use se_core::ops::continuity::{HandoffOutput, ResumeOutput};
 use se_types::Read;
 use std::io::{self, Write};
@@ -19,13 +20,18 @@ pub(super) fn resume_at(
     if !value.summary.is_empty() {
         writeln!(out, "{}", value.summary)?;
     }
+    let (p, a) = (&value.principal.project, &value.principal.agent);
+    let names = Names::from_pairs([
+        (p.id.to_string(), p.name.clone()),
+        (a.id.to_string(), a.name.clone()),
+    ]);
     status_header(value, out)?;
-    working_state_section(value, out)?;
-    waiting_section(value, out)?;
+    working_state_section(value, &names, out)?;
+    waiting_section(value, &names, out)?;
     changed_section(value, out)?;
     assignments_section(value, out)?;
     orientation_section(value, out)?;
-    followup_sections(value, out)?;
+    followup_sections(value, &names, out)?;
     continue_command(value, home, out)
 }
 fn status_header(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
@@ -143,7 +149,11 @@ fn assignments_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
     }
     Ok(())
 }
-fn working_state_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn working_state_section(
+    value: &ResumeOutput,
+    names: &Names,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(out, "\nWhat was I doing?")?;
     match &value.working_state {
         Read::Present { value } => {
@@ -158,7 +168,7 @@ fn working_state_section(value: &ResumeOutput, out: &mut impl Write) -> io::Resu
             }
             writeln!(out, "{}", value.value.text)?;
             if let Some(command) = &value.command {
-                writeln!(out, "Full working state: {command}")?;
+                writeln!(out, "Full working state: {}", names.rewrite_text(command))?;
             }
         }
         Read::Absent { .. } if value.principal.preview => {
@@ -187,7 +197,7 @@ fn working_state_section(value: &ResumeOutput, out: &mut impl Write) -> io::Resu
     }
     Ok(())
 }
-fn waiting_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn waiting_section(value: &ResumeOutput, names: &Names, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "\nWhat's waiting?")?;
     for message in value.unread.items() {
         writeln!(
@@ -196,7 +206,7 @@ fn waiting_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()>
             message.from.name, message.id, message.body.text
         )?;
         if let Some(command) = &message.body.command {
-            writeln!(out, "Read in full: {command}")?;
+            writeln!(out, "Read in full: {}", names.rewrite_text(command))?;
         }
     }
     if value.unread.items().is_empty() && value.unread.window().complete() {
@@ -228,7 +238,7 @@ fn changed_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()>
     }
     super::transcript::render(&value.transcript, out)
 }
-fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn followup_sections(value: &ResumeOutput, names: &Names, out: &mut impl Write) -> io::Result<()> {
     for turn in &value.recent_turns {
         writeln!(
             out,
@@ -236,7 +246,7 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
             turn.role, turn.at, turn.event_id, turn.preview
         )?;
         if !turn.complete && !turn.command.is_empty() {
-            writeln!(out, "Full turn: {}", turn.command)?;
+            writeln!(out, "Full turn: {}", names.rewrite_text(&turn.command))?;
         }
     }
     for required in &value.required_reads {
@@ -247,6 +257,21 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
         )?;
     }
     for omitted in &value.omissions {
+        let raw_command = if omitted.command.is_empty() {
+            value
+                .omissions
+                .iter()
+                .find(|other| other.tool == omitted.tool && !other.command.is_empty())
+                .or_else(|| {
+                    value
+                        .omissions
+                        .iter()
+                        .find(|other| other.section == "recovery_commands")
+                })
+                .map_or(omitted.tool.as_str(), |other| other.command.as_str())
+        } else {
+            &omitted.command
+        };
         writeln!(
             out,
             "Omitted {} ({}; {}): {}",
@@ -256,21 +281,7 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
                 .map(|count| format!("{count} {}", omitted.unit.as_deref().unwrap_or("item(s)")))
                 .unwrap_or_else(|| "count unavailable".into()),
             omitted.reason,
-            if omitted.command.is_empty() {
-                value
-                    .omissions
-                    .iter()
-                    .find(|other| other.tool == omitted.tool && !other.command.is_empty())
-                    .or_else(|| {
-                        value
-                            .omissions
-                            .iter()
-                            .find(|other| other.section == "recovery_commands")
-                    })
-                    .map_or(omitted.tool.as_str(), |other| other.command.as_str())
-            } else {
-                &omitted.command
-            }
+            names.rewrite_text(raw_command)
         )?;
     }
     for attention in &value.attention {
@@ -296,13 +307,23 @@ fn continue_command(
         let home = home.replace('\'', "'\"'\"'");
         write!(out, " --home '{home}'")?;
     }
+    let project_label = if super::read::named::plain(&value.principal.project.name) {
+        value.principal.project.name.as_str()
+    } else {
+        value.principal.project.id.as_str()
+    };
+    let agent_label = if super::read::named::plain(&value.principal.agent.name) {
+        value.principal.agent.name.as_str()
+    } else {
+        value.principal.agent.id.as_str()
+    };
     write!(
         out,
-        " --project {} resume --since {}",
-        value.principal.project.id, value.cursor
+        " --project {project_label} resume --since {}",
+        value.cursor
     )?;
     if value.principal.preview {
-        write!(out, " --preview {}", value.principal.agent.id)?;
+        write!(out, " --preview {agent_label}")?;
     }
     writeln!(out)
 }

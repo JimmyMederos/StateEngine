@@ -179,7 +179,7 @@ fn uninstall_live_host(json: bool) -> Check {
     let history = || {
         checked(
             command(binary, home, true)
-                .args(["--project", project, "history", "--limit", "100"])
+                .args(["--project", project, "history", "--all", "--limit", "100"])
                 .output_executable()?,
         )
     };

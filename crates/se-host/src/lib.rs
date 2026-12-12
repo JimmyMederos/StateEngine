@@ -67,6 +67,7 @@ pub mod mcp {
 pub(crate) use se_harness::model;
 #[cfg(feature = "listener")]
 pub(crate) use se_store::read_budget;
+pub mod launch_permissions;
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
@@ -108,6 +109,11 @@ pub use process_io::UnixProviderIo;
 pub use process_io::WindowsProviderIo;
 #[cfg(feature = "listener")]
 use se_atlas_host::atlas_continuity;
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub use se_atlas_host::atlas_owner::warm_root as warm_atlas_index;
 pub use se_atlas_host::{atlas_hooks, atlas_queries, atlas_records, atlas_runtime};
 pub(crate) use se_harness::session;
 #[cfg(feature = "listener")]

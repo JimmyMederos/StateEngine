@@ -74,6 +74,7 @@ pub mod acp;
 pub mod codex_capture;
 #[cfg(feature = "listener")]
 pub mod context_usage;
+pub mod failure_class;
 #[cfg(feature = "grapt")]
 pub mod grapt;
 #[cfg(feature = "listener")]
@@ -115,6 +116,8 @@ pub struct OwnedLaunchFile {
     pub contents: Secret,
 }
 pub struct HarnessRequest {
+    /// The saved preset, network choice and detected test commands.
+    pub permissions: se_config::config_policy::LaunchPermissions,
     pub identity: SessionIdentity,
     pub executable: NativePath,
     pub cwd: NativePath,

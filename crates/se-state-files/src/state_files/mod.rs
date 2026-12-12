@@ -216,6 +216,16 @@ impl NativeStateFiles {
         os::create_directories(root)?;
         Self::open(root)
     }
+    /// Explicit `se init` home initialization only: like [`Self::create`], but
+    /// on Windows may apply the protected DACL to an existing strictly empty,
+    /// non-reparse directory owned by the exact current user.
+    pub fn create_or_adopt_empty(root: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        windows::create_directories_adopting_empty(root)?;
+        #[cfg(not(windows))]
+        os::create_directories(root)?;
+        Self::open(root)
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -431,4 +441,19 @@ pub fn pin_runtime_temporary_parent(path: &Path) -> Result<File> {
 #[cfg(unix)]
 pub(crate) fn validate_existing_ancestor(file: &File, path: &Path) -> Result<()> {
     os::validate_ancestor(file, path)
+}
+
+/// On Windows, true when `path` is an existing, non-reparse, strictly empty
+/// directory owned by the exact current user that only lacks the protected
+/// StateEngine DACL (so `se init` may apply it). Always false on non-Windows.
+pub fn is_empty_unprotected_user_home(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_empty_unprotected_user_home(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
 }

@@ -5,7 +5,10 @@ use crate::{bootstrap, config};
 use se_config::config_policy::ConfigFile;
 use se_types::{RenderCx, Result};
 
-pub(super) fn check(cx: &Bootstrap, at: &str) -> Result<DiagnosisCheck> {
+pub(super) fn check(
+    cx: &Bootstrap,
+    at: &str,
+) -> Result<(DiagnosisCheck, Option<config::Loaded<ConfigFile>>)> {
     let mut value = super::check(
         "configuration.file",
         "Runtime configuration",
@@ -24,9 +27,9 @@ pub(super) fn check(cx: &Bootstrap, at: &str) -> Result<DiagnosisCheck> {
         loaded.value.validate()?;
         Ok(loaded)
     });
-    match loaded {
-        Ok(config::Loaded { origin, .. }) => {
-            value.observed = Some(match origin {
+    let effective = match loaded {
+        Ok(loaded) => {
+            value.observed = Some(match &loaded.origin {
                 config::Origin::BuiltIn => {
                     format!("{subject}: absent default file; built-in defaults are valid")
                 }
@@ -35,6 +38,7 @@ pub(super) fn check(cx: &Bootstrap, at: &str) -> Result<DiagnosisCheck> {
                     path.display()
                 ),
             });
+            Some(loaded)
         }
         Err(error) => {
             value.state = CheckState::Failed;
@@ -48,7 +52,8 @@ pub(super) fn check(cx: &Bootstrap, at: &str) -> Result<DiagnosisCheck> {
                 command: None,
                 argv: None,
             });
+            None
         }
-    }
-    Ok(value)
+    };
+    Ok((value, effective))
 }

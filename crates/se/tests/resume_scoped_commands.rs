@@ -87,7 +87,7 @@ fn default_preview_reports_the_bounded_turn_tail() -> Check {
     let mut limited = args.map(str::to_owned).to_vec();
     limited.extend(["--limit", "1", "--budget", "32768", "--json"].map(str::to_owned));
     let output = run(&f, &limited)?;
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(0));
     let value: Value = serde_json::from_slice(&output.stdout)?;
     assert!(
         value["omissions"]
@@ -255,7 +255,7 @@ fn every_resume_recovery_argv_reaches_the_selected_home_without_writing() -> Che
         .map(str::to_owned);
         let output = run(&f, &args)?;
         assert!(
-            output.status.code() == Some(2),
+            output.status.code() == Some(0),
             "resume failed: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -391,7 +391,7 @@ fn printed_commands_recover(
 fn plain_commands_recover(f: &Fixture, home: &str, args: &[String], executed: &mut i32) -> Check {
     let plain_args = args[1..].to_vec();
     let plain = run(f, &plain_args)?;
-    assert_eq!(plain.status.code(), Some(2));
+    assert_eq!(plain.status.code(), Some(0));
     let plain = String::from_utf8(plain.stdout)?;
     for line in plain.lines() {
         let command = line
@@ -410,10 +410,7 @@ fn plain_commands_recover(f: &Fixture, home: &str, args: &[String], executed: &m
                 .filter(|v| !v.is_empty())
                 .map(|v| String::from_utf8(v.to_vec()))
                 .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(
-                &words[..5],
-                ["se", "--home", home, "--project", f.project.as_str()]
-            );
+            assert_eq!(&words[..5], ["se", "--home", home, "--project", "Project"]);
             let recovered = run(f, &words[1..])?;
             *executed += 1;
             assert!(

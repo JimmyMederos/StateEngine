@@ -111,12 +111,21 @@ fn spec_for(grammar: Grammar) -> Option<LexSpec> {
 /// returned unchanged.
 pub(crate) fn mask_for(grammar: Grammar, text: &str) -> String {
     match spec_for(grammar) {
-        Some(spec) => mask(text, &spec),
+        Some(spec) => mask_with(text, &spec, true),
         None => text.to_owned(),
     }
 }
 
-pub(crate) fn mask(text: &str, spec: &LexSpec) -> String {
+/// Mask only comments for the grammar while respecting string boundaries so
+/// comment delimiters inside string literals are left untouched.
+pub(crate) fn mask_comments_for(grammar: Grammar, text: &str) -> String {
+    match spec_for(grammar) {
+        Some(spec) => mask_with(text, &spec, false),
+        None => text.to_owned(),
+    }
+}
+
+fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut i = 0;
@@ -128,7 +137,9 @@ pub(crate) fn mask(text: &str, spec: &LexSpec) -> String {
             continue;
         }
         if let Some((inner, end)) = string_span(bytes, i, spec, previous) {
-            blank(&mut out, inner.0, inner.1);
+            if mask_strings {
+                blank(&mut out, inner.0, inner.1);
+            }
             previous = b'"';
             i = end;
             continue;

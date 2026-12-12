@@ -133,7 +133,7 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
                 .get("code")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| failure("ACP response", "error code absent"))?;
-            Err(protocol_error(code))
+            Err(protocol_error(code, error))
         }
         _ => {
             return Err(failure(
@@ -153,11 +153,24 @@ pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {
         .contains(&format!("agent returned protocol error {code};"))
 }
 
-fn protocol_error(code: i64) -> se_types::SeError {
+fn protocol_error(code: i64, error: &Value) -> se_types::SeError {
     // An agent can echo credentials from a rejected MCP request in its
-    // message/data. Public diagnostics retain only its numeric code.
-    failure(
+    // message/data. Classify into a fixed category; never copy raw text.
+    let category = crate::harness::failure_class::classify_rpc_error(
+        code,
+        error.get("message").and_then(Value::as_str),
+        error.get("data"),
+    );
+    let summary = category.summary();
+    let mut err = failure(
         "ACP operation",
-        format!("agent returned protocol error {code}; original request is not replayed"),
-    )
+        format!(
+            "{summary} (agent returned protocol error {code}; original request is not replayed)"
+        ),
+    );
+    err.body = err.body.with_remedy(se_types::Remedy {
+        text: category.next_step("ACP"),
+        command: Some(se_types::Cmd::Manual),
+    });
+    err
 }

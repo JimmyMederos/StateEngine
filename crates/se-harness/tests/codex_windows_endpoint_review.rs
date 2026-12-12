@@ -236,6 +236,7 @@ fn make_request(cwd: &Path, seed: u8) -> Check<HarnessRequest> {
         NetworkPolicy::Offline
     };
     Ok(HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,

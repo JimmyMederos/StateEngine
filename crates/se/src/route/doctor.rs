@@ -65,7 +65,8 @@ fn observe<R: se_store::ReadStore>(
         return observe_loose_observation(cx, &at, checks, extra);
     }
     checks.extend(extra.iter().cloned());
-    checks.push(configuration::check(cx, &at)?);
+    let (config_check, loaded_config) = configuration::check(cx, &at)?;
+    checks.push(config_check);
     checks.push(adoption::check(cx, &at));
     checks.extend(lifecycle::checks(cx, files, reader, &at)?);
     let lock = files
@@ -89,7 +90,10 @@ fn observe<R: se_store::ReadStore>(
     checks.push(endpoint_check);
     drop(lock);
     checks.extend(installation::checks(cx, &at));
-    checks.extend(providers::checks(cx, &at));
+    checks.extend(providers::checks(
+        loaded_config.as_ref().unwrap_or(&cx.config),
+        &at,
+    ));
     Ok(Observed {
         diagnosis: Diagnosis::new(
             at,

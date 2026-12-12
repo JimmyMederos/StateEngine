@@ -8,8 +8,15 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
+mod lineage;
+pub use lineage::{DelegationLineage, MAX_DELEGATION_DEPTH};
+pub(crate) use lineage::{read_lineage, walk};
+
 enum Change<'a> {
-    Register,
+    /// `agent.create`: only a saved agent holding its grant creates.
+    Create,
+    /// `delegate.start`: the caller's whole creator chain must authorize it.
+    Delegate,
     Reserve(&'a se_types::AgentId),
 }
 
@@ -30,32 +37,27 @@ pub(crate) fn validate(
         .ok_or_else(|| refused("current delegated write policy is unavailable"))?;
     if !(1..=16).contains(&policy.max_active_children)
         || !(1..=86_400).contains(&policy.ttl_seconds)
+        || !(1..=MAX_DELEGATION_DEPTH).contains(&policy.max_depth)
     {
         return Err(refused("invalid delegated write limits"));
     }
     let project = project_id(c, &batch.admission.scope, false)?;
     let scope = scope_key(c, &batch.admission.scope, false)?;
     let parent = key(c, "agent", actor.as_str(), &scope, false)?;
-    let Change::Reserve(agent) = change else {
-        let grant = codec::encode(&GrantKey::AgentCanCreate(actor.clone()))?;
-        let entitled: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM principals p JOIN grants g ON g.principal_id=p.principal_id
-             WHERE p.project_id=? AND p.principal_id=? AND p.principal_kind='agent'
-              AND p.retired_seq IS NULL AND p.ephemeral_ttl_seconds IS NULL
-              AND g.scope_key=? AND g.grant_key=? AND g.active=1)",
-            params![project, parent, scope, grant],
-            |row| row.get(0),
-        ).map_err(sql)?;
-        if !entitled {
-            return Err(refused(
-                "creation requires a current grant held by a saved, active agent",
-            ));
+    let agent = match change {
+        Change::Reserve(agent) => agent,
+        Change::Delegate => {
+            let chain =
+                lineage::authorize(c, &project, &scope, &parent, recorded, policy.max_depth)?;
+            check_creation(batch, chain.ttl_limit(policy.ttl_seconds))?;
+            chain.enforce_cap(c, &project, None, policy.max_active_children)?;
+            return Ok(true);
         }
-        check_creation(batch, policy)?;
-        enforce_cap(c, &project, &parent, None, policy.max_active_children)?;
-        return Ok(true);
+        Change::Create => {
+            create(c, (&project, &scope, parent), actor, batch, policy)?;
+            return Ok(true);
+        }
     };
-
     let target = key(c, "agent", agent.as_str(), &scope, false)?;
     let row: Option<(i64, Option<i64>, i64, bool, i64)> = c
         .query_row(
@@ -110,18 +112,52 @@ pub(crate) fn validate(
     if !owner_seat {
         check_profile(profile)?;
         if target != parent {
-            enforce_cap(
-                c,
-                &project,
-                &parent,
-                Some(&target),
-                policy.max_active_children,
-            )?;
+            // A temporary launcher's helpers count against its whole tree.
+            let chain = match crate::captain::agent_flags(c, &project, &parent)? {
+                Some((_, true)) => walk(
+                    c,
+                    (&project, &scope),
+                    &parent,
+                    Some(recorded),
+                    MAX_DELEGATION_DEPTH,
+                )?,
+                Some((_, false)) | None => lineage::Chain::root(parent),
+            };
+            chain.enforce_cap(c, &project, Some(&target), policy.max_active_children)?;
         }
     }
     // Session preparation separately checks the current creator/captain
     // control (or exact self authority) before committing any credentials.
     Ok(false)
+}
+
+/// `agent.create` from an agent: only a saved, unretired agent holding its
+/// current create grant creates, never a temporary one.
+fn create(
+    c: &Connection,
+    (project, scope, parent): (&[u8], &[u8], Vec<u8>),
+    actor: &se_types::AgentId,
+    batch: &AtomicBatch,
+    policy: DelegatedWrite,
+) -> StoreResult<()> {
+    let grant = codec::encode(&GrantKey::AgentCanCreate(actor.clone()))?;
+    let entitled: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM principals p JOIN grants g ON g.principal_id=p.principal_id
+             WHERE p.project_id=? AND p.principal_id=? AND p.principal_kind='agent'
+              AND p.retired_seq IS NULL AND p.ephemeral_ttl_seconds IS NULL
+              AND g.scope_key=? AND g.grant_key=? AND g.active=1)",
+            params![project, parent, scope, grant],
+            |row| row.get(0),
+        )
+        .map_err(sql)?;
+    if !entitled {
+        return Err(refused(
+            "creation requires a current grant held by a saved, active agent",
+        ));
+    }
+    check_creation(batch, policy.ttl_seconds)?;
+    lineage::Chain::root(parent).enforce_cap(c, project, None, policy.max_active_children)
 }
 
 /// The project's Owner registered `agent` (at `seq`) as a permanent seat and
@@ -155,7 +191,7 @@ fn change(batch: &AtomicBatch) -> StoreResult<Option<Change<'_>>> {
     // label. The authority check applies where the batch creates a principal
     // or reserves a provider session.
     let change = match request.intent.operation {
-        "agent.create" | "delegate.start"
+        operation @ ("agent.create" | "delegate.start")
             if batch.events.iter().any(|event| {
                 matches!(
                     &event.body,
@@ -166,7 +202,10 @@ fn change(batch: &AtomicBatch) -> StoreResult<Option<Change<'_>>> {
                 )
             }) =>
         {
-            Change::Register
+            match operation {
+                "delegate.start" => Change::Delegate,
+                _ => Change::Create,
+            }
         }
         "agent.launch" => {
             let mut prepared = batch.events.iter().filter_map(|event| {
@@ -191,7 +230,10 @@ fn change(batch: &AtomicBatch) -> StoreResult<Option<Change<'_>>> {
     Ok(Some(change))
 }
 
-fn check_creation(batch: &AtomicBatch, policy: DelegatedWrite) -> StoreResult<()> {
+/// One child and its profile, with a lifetime within `limit` seconds: the
+/// configured TTL, lowered to the shortest remaining lifetime of any
+/// temporary agent above it.
+fn check_creation(batch: &AtomicBatch, limit: u32) -> StoreResult<()> {
     let (mut child, mut saved) = (None, None);
     for event in &batch.events {
         if let EventBody::PrincipalRegistered {
@@ -200,13 +242,11 @@ fn check_creation(batch: &AtomicBatch, policy: DelegatedWrite) -> StoreResult<()
             ..
         } = &event.body
             && (child.replace(agent).is_some()
-                || !ephemeral.is_some_and(|spec| {
-                    spec.ttl_seconds > 0 && spec.ttl_seconds <= policy.ttl_seconds
-                }))
+                || !ephemeral.is_some_and(|spec| spec.ttl_seconds > 0 && spec.ttl_seconds <= limit))
         {
-            return Err(refused(
-                "delegated creation requires one child with a bounded lifetime",
-            ));
+            return Err(refused(&format!(
+                "delegated creation requires one child with a lifetime of at most {limit}s, the configured TTL lowered to every temporary ancestor's remaining lifetime"
+            )));
         }
         if let EventBody::ProfileSaved { agent, profile, .. } = &event.body {
             check_profile(profile)?;
@@ -231,35 +271,6 @@ fn check_profile(profile: &Profile) -> StoreResult<()> {
         return Err(refused(
             "delegated profiles cannot be external, bypassed, or use custom provider settings",
         ));
-    }
-    Ok(())
-}
-
-fn enforce_cap(
-    c: &Connection,
-    project: &[u8],
-    parent: &[u8],
-    exclude: Option<&[u8]>,
-    cap: u32,
-) -> StoreResult<()> {
-    let active: u32 = c
-        .query_row(
-            "SELECT COUNT(*) FROM principals p WHERE p.project_id=?1 AND p.created_by=?2
-         AND p.retired_seq IS NULL AND (?3 IS NULL OR p.principal_id<>?3)
-         AND (p.ephemeral_ttl_seconds IS NOT NULL OR EXISTS(
-             SELECT 1 FROM sessions s WHERE s.project_id=p.project_id AND s.agent_id=p.principal_id
-              AND s.state IN ('prepared','active')))",
-            params![project, parent, exclude],
-            |row| row.get(0),
-        )
-        .map_err(sql)?;
-    if active >= cap {
-        let mut error = refused(&format!(
-            "the creator has {active} active children (limit {cap})"
-        ));
-        error.remedy.text =
-            "Wait for a child to finish or cancel a temporary child you control.".into();
-        return Err(error);
     }
     Ok(())
 }

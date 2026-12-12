@@ -31,10 +31,8 @@ impl LaunchCoordinator {
         harness_name: Option<String>,
         deadline: &Deadline,
     ) -> Result<ProviderExecutable> {
-        let (configuration, configuration_file) = (
-            self.options.configuration.clone(),
-            self.configuration_file.clone(),
-        );
+        let (configuration, configuration_file) =
+            (self.live_configuration(), self.configuration_file.clone());
         let (command, qualification) = self
             .on_pool(deadline, move || {
                 let command = resolve_provider_launch(
@@ -267,7 +265,7 @@ fn provider_command_with<T>(
             "https://code.claude.com/docs/en/setup",
         ),
         se_types::Provider::Acp => (
-            "acp",
+            harness.unwrap_or("acp"),
             "ACP harness",
             "the selected harness installation instructions",
         ),

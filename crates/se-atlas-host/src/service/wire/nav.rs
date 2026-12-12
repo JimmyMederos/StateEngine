@@ -16,22 +16,34 @@ use se_atlas::index::extract::covers::CoverHow;
 use se_atlas::query::{
     Answer as Found, Target,
     impact::{CallerVia, ImpactRequest},
-    refs::{RefAccuracy, RefGroup, RefLine, RefsRequest},
+    refs::{RefAccuracy, RefGroup, RefsRequest},
 };
 use se_types::code::AtlasText as _;
 use se_types::{
     Page, Read, Result, SeError,
     code::{
         Accuracy, Answer, AtlasCursor, AtlasTarget, CodePointer, CoverageReason, Dependent,
-        FileImpactHop, Impact, ImpactQuery, IndexSummary, Reference, ReferenceHit, ReferenceKind,
-        RefsQuery, SnapshotFreshness, SymbolId, SymbolSelector,
+        FileImpactHop, Impact, ImpactQuery, IndexSummary, Reference, ReferenceHit, RefsQuery,
+        SnapshotFreshness, SymbolId, SymbolSelector,
     },
 };
 
 pub(crate) fn target(target: &AtlasTarget) -> Result<Target> {
     Ok(match target {
-        AtlasTarget::Symbol(SymbolSelector::Name { name, .. }) => {
-            Target::Symbol(name.as_str().to_owned())
+        AtlasTarget::Symbol(SymbolSelector::Name {
+            name,
+            path,
+            container,
+            line,
+            ..
+        }) => {
+            if let (Some(p), Some(l)) = (path, line) {
+                Target::Auto(format!("{}:{l}", p.as_str()))
+            } else if let Some(c) = container {
+                Target::Symbol(format!("{}::{}", c.as_str(), name.as_str()))
+            } else {
+                Target::Symbol(name.as_str().to_owned())
+            }
         }
         AtlasTarget::Symbol(SymbolSelector::At { path, position }) => {
             Target::Auto(format!("{}:{}", path.as_str(), position.line))
@@ -114,6 +126,7 @@ pub(crate) fn refs(
         limit: usize::from(query.budget.max_results),
         cursor: start,
         cursor_lines: start_lines,
+        kinds: query.kinds.clone(),
         deadline: query.budget.work,
     };
     let found = shared.with_reader(|reader| {
@@ -160,7 +173,14 @@ pub(crate) fn refs(
             continue;
         };
         for (line_at, line) in group.lines.iter().enumerate() {
-            let hit = reference(&group.path, line, fresh, accuracy, resolved)?;
+            let hit = ReferenceHit::Code(Reference {
+                site: pointer(&group.path, Some((line.line, line.line)), None, fresh)?,
+                kind: line.kind,
+                spelling: line.text.clone(),
+                enclosing: None,
+                resolved_target: resolved,
+                accuracy,
+            });
             let cost = size(&hit) + 1;
             if items.is_empty() && bytes + cost > max_bytes {
                 return Err(records::over_budget(bytes + cost, query.budget.max_bytes));
@@ -203,31 +223,6 @@ fn listed(
         RefAccuracy::NameOnly => return None,
     };
     Some((accuracy, freshness(dirty, &group.path)?))
-}
-
-fn reference(
-    path: &str,
-    line: &RefLine,
-    fresh: SnapshotFreshness,
-    accuracy: Accuracy,
-    resolved: Option<SymbolId>,
-) -> Result<ReferenceHit> {
-    let text = line.text.trim_start();
-    let import = ["use ", "import ", "from ", "#include", "require("]
-        .iter()
-        .any(|lead| text.starts_with(lead));
-    Ok(ReferenceHit::Code(Reference {
-        site: pointer(path, Some((line.line, line.line)), None, fresh)?,
-        kind: if import {
-            ReferenceKind::Import
-        } else {
-            ReferenceKind::ValueUse
-        },
-        spelling: line.text.clone(),
-        enclosing: None,
-        resolved_target: resolved,
-        accuracy,
-    }))
 }
 
 /// A refs page cursor: the candidate file the next page starts at and the

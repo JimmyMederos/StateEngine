@@ -3,8 +3,11 @@
 A task without a child marker behaves like mail_provider's held parent. A task
 carrying `DELEGATE-CHILD:<mode>:<tag>` behaves like a headless one-shot child:
 `complete` answers at once, `hold` answers only after `release-<tag>` appears,
-`nest` first tries to delegate again over its own HTTP session, and `fail`
-exits before it starts.
+and `fail` exits before it starts. The nesting modes first delegate once more
+over the child's own HTTP session, as `<tag>g`, and record the reply: `nest`
+starts a `deepest` grandchild and then holds, `nesthold` starts a `hold`
+grandchild and then holds, and `deepest` tries one level further and then
+answers.
 """
 import json
 import os
@@ -80,18 +83,20 @@ def child(se, home, arguments, first, mode, tag):
     write_json(repo / f"child-{tag}-ready.json", {"conversation": conversation,
                                                   "native_root_pid": os.getppid(),
                                                   "helper_pid": os.getpid()})
-    if mode == "nest":
+    nested = {"nest": "deepest", "nesthold": "hold", "deepest": "complete"}.get(mode)
+    if nested:
         # The session activates after this provider proves its transports.
         end = time.monotonic() + 30
         while True:
             status, reply = call_http(server, "tools/call", {"name": "stateengine_delegate", "arguments": {
-                "task": "A grandchild must be refused", "idempotency_key": f"nested-{tag}"}}, 3)
+                "task": f"DELEGATE-CHILD:{nested}:{tag}g nested judge task",
+                "idempotency_key": f"nested-{tag}"}}, 3)
             pending = "session-not-active" in json.dumps(reply)
             if not pending or time.monotonic() >= end:
                 break
             time.sleep(0.2)
         write_json(repo / f"child-{tag}-nested.json", {"status": status, "reply": reply})
-    if mode == "hold":
+    if mode in ("hold", "nest", "nesthold"):
         while not (repo / f"release-{tag}").exists():
             time.sleep(0.05)
     answer = f"DELEGATE-ANSWER-{tag}"
@@ -113,7 +118,7 @@ def main():
     se, home, *arguments = sys.argv[1:]
     first = sys.stdin.readline()
     assert first, "host did not deliver its initial task"
-    marker = re.search(r"DELEGATE-CHILD:(complete|hold|nest|fail):([A-Za-z0-9-]+)", first)
+    marker = re.search(r"DELEGATE-CHILD:(complete|hold|nesthold|nest|deepest|fail):([A-Za-z0-9-]+)", first)
     if marker is None:
         sys.stdin = Replay(first)
         mail_provider.main()

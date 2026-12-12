@@ -129,6 +129,36 @@ pub fn require_human_terminal(
     }
 }
 
+/// [`authorize`], then each call's presence and owner policy, once before
+/// any batch or custody plan; direct and hosted adapters supply `terminal`.
+pub fn admit_call(
+    op: &crate::ops::AnyOp,
+    admission: &Admission,
+    terminal: &HumanTerminal,
+    configuration: Option<&se_config::config_policy::ConfigFile>,
+) -> Result<()> {
+    authorize(op.meta(), admission)?;
+    if op.requires_human_terminal_with(configuration)? {
+        require_human_terminal(op.meta().name, admission, terminal)?;
+    }
+    if op.requires_owner()? {
+        require_owner(op.meta().name, admission)?;
+    }
+    Ok(())
+}
+
+/// A Human admission exists only after the native check placed the caller
+/// outside every StateEngine agent tree, so the owner's own standalone agent
+/// qualifies and a managed seat, admitted as its Agent, never does.
+pub fn require_owner(op: &str, admission: &Admission) -> Result<()> {
+    match admission.actor {
+        Actor::Human(_) => Ok(()),
+        Actor::Agent(_) | Actor::Guest | Actor::Remote(_) | Actor::Chief(_) => Err(SeError::new(
+            Detail::OwnerRequired(details::OwnerRequired { op: op.into() }),
+        )),
+    }
+}
+
 pub fn read_scope(admission: &Admission) -> se_store::ReadScope {
     let visibility = match &admission.actor {
         Actor::Human(_) => se_store::Visibility::Owner,

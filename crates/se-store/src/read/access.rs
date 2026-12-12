@@ -92,7 +92,10 @@ impl SqliteSnapshot {
                         work.addressees.contains(a)
                             || self.assignment_floor_visible(&e.header.event, a)?
                     }
+                    // Its own launch profile, which its provider already
+                    // receives, so it can change its own safe settings.
                     EventBody::WorkingStateSet { agent, .. }
+                    | EventBody::ProfileSaved { agent, .. }
                     | EventBody::SessionTurn { agent, .. } => agent == a,
                     EventBody::SessionTurnPublished { turn, .. } => &turn.agent == a,
                     EventBody::CaptureSource { session, .. }

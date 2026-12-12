@@ -207,12 +207,8 @@ impl Kernel {
             return Ok(OpStep::Complete(output));
         }
         op.validate()?;
-        crate::admission::authorize(op.meta(), cx.admission)?;
-        // Direct and hosted adapters provide native observations; enforce the
-        // presence policy once here, before any batch or custody plan exists.
-        if op.requires_human_terminal()? {
-            crate::admission::require_human_terminal(op.meta().name, cx.admission, terminal)?;
-        }
+        let configuration = self.configuration.as_ref();
+        crate::admission::admit_call(&op, cx.admission, terminal, configuration)?;
         match op {
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
             AnyOp::AtlasInspect(input) => plan_atlas_read(crate::ops::AtlasRead::Inspect(input)),
@@ -281,9 +277,11 @@ impl Kernel {
             AnyOp::EventRead(input) => complete_step(crate::ops::event::read(input, cx)),
             AnyOp::MessageList(input) => plan_message_list(self, input, cx),
             AnyOp::MessageInbox(input) => plan_message_inbox(input, cx),
-            AnyOp::DiagnosticBundle(_) | AnyOp::StoreRestore(_) | AnyOp::HarnessAdd(_) => {
-                Err(home_owner_refused())
-            }
+            AnyOp::DiagnosticBundle(_)
+            | AnyOp::StoreRestore(_)
+            | AnyOp::HarnessAdd(_)
+            | AnyOp::HarnessList(_)
+            | AnyOp::MessageWait(_) => Err(home_owner_refused()),
             AnyOp::DoctorInspect(_) | AnyOp::DoctorRepair(_) => Err(doctor_refused()),
             AnyOp::ProjectInit(input) => Ok(OpStep::Custody(CustodyPlan::Initialize(input))),
             // The owner CLI route performs the native git identity proof and

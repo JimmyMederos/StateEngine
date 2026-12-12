@@ -36,5 +36,5 @@ pub use state_files::user_path::{
 pub use state_files::{
     NativeMetadataPin, NativeProfileFiles, NativeStateFiles, PermissionKind, PermissionProtection,
     PermissionRepairPin, PermissionRepairWitness, PermissionSnapshot, ProtectedStateStaging,
-    StateFileError, StateFileErrorCode,
+    StateFileError, StateFileErrorCode, is_empty_unprotected_user_home,
 };

@@ -64,6 +64,7 @@ impl HostServeExit {
         );
         let writer_joined = self.record_writes(&storage, &mut unresolved);
         let close_request = self.close_request(&mut unresolved);
+        let mut reply_pending = None;
         if let Some(stop) = self.stop.take()
             && let Some((epoch, generation, key)) = &close_request
         {
@@ -80,10 +81,10 @@ impl HostServeExit {
             let result = stop.reply(&reply, &drain_deadline).await;
             stages.mark("stop-reply-return", result.is_ok());
             if let Err(error) = result {
-                unresolved.fail(
-                    format!("Stop reply delivery remains unconfirmed: {error}"),
-                    error,
-                );
+                // Keep stop-reply transport errors on HostShutdown.pending/errors
+                // without tainting post-transport RuntimeClosure resource closure.
+                reply_pending = Some(format!("Stop reply delivery remains unconfirmed: {error}"));
+                unresolved.errors.push(error);
             }
         }
         let pool = self.runtime.blocking_pool();
@@ -111,6 +112,9 @@ impl HostServeExit {
                 &mut unresolved,
             )
             .await;
+        }
+        if let Some(entry) = reply_pending {
+            unresolved.pending.push(entry);
         }
         HostShutdown {
             runtime: self.runtime,

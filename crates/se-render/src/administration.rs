@@ -1,4 +1,5 @@
 use se_core::ops::outputs::*;
+use se_types::terminal;
 use std::io::{self, Write};
 
 pub fn agent(value: &AgentReceipt, out: &mut impl Write) -> io::Result<()> {
@@ -233,4 +234,50 @@ pub fn harness(value: &se_core::ops::HarnessAddOutput, out: &mut impl Write) -> 
         "Next: se init --harness {name} for a new project, or se agent add NAME --harness {name}",
         name = value.name
     )
+}
+
+pub fn harness_list(
+    value: &se_core::ops::HarnessListOutput,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if let Some(config) = &value.configuration {
+        writeln!(out, "Harnesses ({}):", terminal::line(config))?;
+    } else {
+        writeln!(out, "Harnesses (built-in defaults):")?;
+    }
+    if value.harnesses.is_empty() {
+        writeln!(out, "  No harnesses found.")?;
+        return Ok(());
+    }
+    for entry in &value.harnesses {
+        let kind = match entry.kind {
+            se_core::ops::HarnessEntryKind::Builtin => "built-in",
+            se_core::ops::HarnessEntryKind::Configured => "configured",
+            se_core::ops::HarnessEntryKind::Preset => "preset",
+        };
+        let status = match entry.status {
+            se_core::ops::HarnessAvailability::Available => "available",
+            se_core::ops::HarnessAvailability::NotFound => "not-found",
+            se_core::ops::HarnessAvailability::Unavailable => "unavailable",
+        };
+        let configured = if entry.configured { ", configured" } else { "" };
+        writeln!(
+            out,
+            "  {} ({}) — [{kind}{configured}] {status}",
+            terminal::line(&entry.name),
+            terminal::line(&entry.title),
+        )?;
+        if let Some(executable) = &entry.executable {
+            writeln!(out, "    Executable: {}", terminal::line(executable))?;
+        } else if let Some(command) = &entry.command {
+            writeln!(out, "    Command: {}", terminal::line(command))?;
+        }
+        if let Some(reason) = &entry.reason {
+            writeln!(out, "    Status: {}", terminal::line(reason))?;
+        }
+        if let Some(url) = &entry.setup_url {
+            writeln!(out, "    Setup: {}", terminal::line(url))?;
+        }
+    }
+    Ok(())
 }

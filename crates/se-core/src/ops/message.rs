@@ -5,10 +5,12 @@ use super::{
     receipt,
 };
 use crate::{commit::Cx, scope, store_error::store_error};
+use schemars::JsonSchema;
 use se_store::{
     Actor, MailDirection, MessageQuery, MessageRecord, ReadBudget, Snapshot, StoredText,
 };
-use se_types::{Detail, Page, PageRequest, Result, SeError, details};
+use se_types::{Cursor, Detail, MessageId, Page, PageRequest, Result, SeError, details};
+use serde::{Deserialize, Serialize};
 use std::{num::NonZeroU32, time::Duration};
 
 /// Successful display names live only for this finite page's read snapshot.
@@ -248,12 +250,6 @@ fn render_row<R: Snapshot>(
     actors: &mut ActorRefs,
     record: MessageRecord,
 ) -> Result<MessageRow> {
-    let from = if matches!(record.sender, Actor::Remote(_)) {
-        // Remote provenance belongs to each message, not just its sender.
-        receipt::mail_sender_ref(cx.read, &record)?
-    } else {
-        actors.get(cx.read, &record.sender)?
-    };
     let event = scope::require_present(
         cx.read
             .event(record.event.clone())
@@ -261,11 +257,22 @@ fn render_row<R: Snapshot>(
         "mail sent event",
         "Read the original message event in the same project, then retry this inbox/list cursor; do not send another message.",
     )?;
+    let from = if matches!(record.sender, Actor::Remote(_)) {
+        // Remote provenance belongs to each message, not just its sender.
+        receipt::mail_sender_ref(cx.read, &record)?
+    } else {
+        actors.get(cx.read, &record.sender)?
+    };
     let StoredText::Present(body) = record.body else {
         return Err(scope::unreadable(
             "message body",
             "content is erased; it cannot be represented as an empty preview",
         ));
+    };
+    let from = if matches!(record.sender, Actor::Remote(_)) {
+        from
+    } else {
+        automated_notice_sender(event.header.door, &body, from)
     };
     if !record.body_complete {
         return Err(scope::unreadable(
@@ -342,6 +349,40 @@ fn render_row<R: Snapshot>(
 /// The Owner reads mail without a delivery, the Chief of Staff is woken through
 /// its coordination home, and a remote principal is answered through the remote
 /// outbox, so none of them has a delivery in a project.
+/// Host-emitted automated notices carry `Door::Host` (unforgeable by human or
+/// agent callers). Label their sender as `system` (or the finishing agent's
+/// name) instead of repeating `owner -> owner`.
+pub(crate) fn automated_notice_sender(
+    door: se_store::Door,
+    body: &str,
+    from: ActorRef,
+) -> ActorRef {
+    const PREFIX: &str = "[StateEngine automated notice]";
+    const TEMP_PREFIX: &str = "[StateEngine automated notice] Temporary agent ";
+    if door != se_store::Door::Host || !body.starts_with(PREFIX) {
+        return from;
+    }
+    if let Some(rest) = body.strip_prefix(TEMP_PREFIX)
+        && let Some((name, after)) = rest.split_once(" (")
+        && !name.is_empty()
+        && name.len() <= 64
+        && let Some((id, _)) = after.split_once(')')
+        && !id.is_empty()
+        && id.len() <= 64
+    {
+        return ActorRef {
+            kind: "system".into(),
+            id: id.into(),
+            name: name.into(),
+        };
+    }
+    ActorRef {
+        kind: "system".into(),
+        id: "system".into(),
+        name: "system".into(),
+    }
+}
+
 pub(crate) fn delivery_state(recipient: &Actor, delivered: bool) -> &'static str {
     if matches!(
         recipient,
@@ -507,4 +548,45 @@ pub(crate) fn exit_code(value: &super::MessagePage) -> u8 {
     } else {
         page.window().exit_code(false)
     }
+}
+
+/// Default bounded wait duration for `stateengine_msg_wait` when omitted.
+pub const DEFAULT_MESSAGE_WAIT_SECONDS: u64 = 30;
+/// Hard upper bound for `stateengine_msg_wait` timeout.
+pub const MAX_MESSAGE_WAIT_SECONDS: u64 = 60;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageWait {
+    /// Cursor from a previous `stateengine_msg_wait` call; waits until unread
+    /// mail advances past this cursor.
+    #[serde(default)]
+    pub after: Option<Cursor>,
+    /// Maximum wait duration in seconds (default 30, clamped to 0..=60).
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+impl MessageWait {
+    pub fn bounded_timeout_seconds(&self) -> u64 {
+        self.timeout_seconds
+            .unwrap_or(DEFAULT_MESSAGE_WAIT_SECONDS)
+            .min(MAX_MESSAGE_WAIT_SECONDS)
+    }
+}
+
+impl Validate for MessageWait {
+    fn validate(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct MessageWaitOutput {
+    /// `"messages"` when unread mail is available, or `"timeout"` when the wait elapsed.
+    pub status: String,
+    pub timed_out: bool,
+    pub ids: Vec<MessageId>,
+    pub cursor: Cursor,
+    pub complete: bool,
 }

@@ -499,7 +499,21 @@ pub(super) async fn execute(
     };
     input.validate()?;
     let (root, repo_path, project_name) = resolve_root_and_name(&input)?;
-    let configuration = kernel.configuration().cloned().unwrap_or_default();
+    let mut configuration = kernel.configuration().cloned().unwrap_or_default();
+    if let Some(name) = input.harness.as_deref() {
+        let is_selectable_builtin = se_types::Provider::from_id(name)
+            .is_some_and(|provider| provider.registration().selectable);
+        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+            configuration = crate::harness_setup::live::ensure_harness_for_owner(
+                &context,
+                &admission,
+                input.provider,
+                name,
+                deadline,
+            )
+            .await?;
+        }
+    }
     validate_harness(&configuration, &input)?;
     let mut progress = InitProgress::default();
     let (id, created) = ensure_project(

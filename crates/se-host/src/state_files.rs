@@ -100,6 +100,11 @@ impl Files {
             .map(Self::from_native)
             .map_err(native_error)
     }
+    pub fn create_or_adopt_empty(path: &Path) -> StoreResult<Self> {
+        NativeStateFiles::create_or_adopt_empty(path)
+            .map(Self::from_native)
+            .map_err(native_error)
+    }
     /// Complete bounded immediate-file inventory through retained native
     /// custody. A budget or unsafe entry refuses the whole list.
     pub fn list_owned(

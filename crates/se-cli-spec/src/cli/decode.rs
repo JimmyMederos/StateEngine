@@ -332,6 +332,7 @@ fn decode_config(
             arguments: many(m, "arg"),
             environment: many(m, "env"),
         }),
+        "harness.list" => AnyOp::HarnessList(se_core::ops::HarnessList {}),
         "config.list" => AnyOp::ConfigList(ConfigList {
             origin: flag(m, "origin"),
             limit: required(m, "limit")?
@@ -374,6 +375,12 @@ fn decode_project(
                 })
                 .transpose()?,
             model: text(m, "model"),
+            preset: text(m, "preset")
+                .map(|v| {
+                    serde_json::from_value(serde_json::Value::String(v))
+                        .map_err(|_| SeError::invalid("preset", "locked, default or full"))
+                })
+                .transpose()?,
             launch: flag(m, "launch"),
             adopt: flag(m, "adopt"),
             idempotency_key: key()?,
@@ -437,23 +444,29 @@ fn decode_store(
 }
 fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
     let op = match name {
-        "history.list" => AnyOp::HistoryList(HistoryList {
-            session: text(m, "session")
-                .map(|value| {
-                    value
-                        .parse()
-                        .map_err(|_| SeError::invalid("session", "a canonical session ID"))
-                })
-                .transpose()?,
-            kinds: many(m, "kind"),
-            since: text(m, "position")
-                .map(se_core::ops::history::position_cursor)
-                .transpose()?,
-            limit: number(m, "limit")?,
-            cursor: text(m, "cursor").map(Cursor::new).transpose()?,
-            newest: flag(m, "newest"),
-            owner_agent: None,
-        }),
+        "history.list" => {
+            let mut kinds = many(m, "kind");
+            if kinds.is_empty() && !flag(m, "all") {
+                kinds.push("session.turn".into());
+            }
+            AnyOp::HistoryList(HistoryList {
+                session: text(m, "session")
+                    .map(|value| {
+                        value
+                            .parse()
+                            .map_err(|_| SeError::invalid("session", "a canonical session ID"))
+                    })
+                    .transpose()?,
+                kinds,
+                since: text(m, "position")
+                    .map(se_core::ops::history::position_cursor)
+                    .transpose()?,
+                limit: number(m, "limit")?,
+                cursor: text(m, "cursor").map(Cursor::new).transpose()?,
+                newest: flag(m, "newest"),
+                owner_agent: None,
+            })
+        }
         "history.search" => AnyOp::HistorySearch(HistorySearch {
             query: required(m, "query")?,
             session: text(m, "session")

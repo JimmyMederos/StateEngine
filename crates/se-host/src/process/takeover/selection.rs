@@ -248,10 +248,11 @@ impl LaunchCoordinator {
         if plan.replayed {
             return Ok(None);
         }
+        let configuration = self.live_configuration();
         crate::project_instructions::refuse_private_resume(
             &self.store,
             deadline,
-            &self.options.configuration,
+            &configuration,
             plan,
             admission,
         )

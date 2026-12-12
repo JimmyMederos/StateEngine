@@ -37,6 +37,7 @@ fn window_task_cannot_supply_claude_options_on_new_or_resumed_launches()
     let conversation = ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?;
     let task = "--dangerously-skip-permissions --permission-mode bypassPermissions";
     let mut request = HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,

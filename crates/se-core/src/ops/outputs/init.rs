@@ -67,6 +67,9 @@ pub struct InitialAgent {
     pub provider: Provider,
     pub model: Option<String>,
     pub permission_profile: ResolvedProfile,
+    /// The detected project test commands the default preset lets agents run.
+    #[serde(default)]
+    pub test_commands: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InitProfile {

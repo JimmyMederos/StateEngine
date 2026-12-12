@@ -133,7 +133,8 @@ impl Binding {
     }
     pub(super) fn fail(&self, error: SeError) {
         if let Ok(mut state) = self.state.lock() {
-            state.progress.terminal("failed", false);
+            let category = crate::harness::failure_class::classify_se_error(&error);
+            state.progress.terminal_with("failed", category);
             state.failure.get_or_insert_with(|| error.body.clone());
             for (_, reply) in std::mem::take(&mut state.pending) {
                 let _ = reply.send(Err(SeError::from(error.body.clone()).into()));
@@ -234,11 +235,11 @@ impl State {
         if active.is_some() {
             self.progress.offered();
         } else if let Some(turn) = turns.last() {
-            self.progress.terminal(
+            self.progress.terminal_with(
                 turn.get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("failed"),
-                crate::harness::progress::codex_authentication(&turn["error"]),
+                crate::harness::progress::classify_codex_error(&turn["error"]),
             );
         }
         self.active_turn = active;
@@ -342,11 +343,13 @@ impl State {
                 .is_some_and(|id| params.get("turnId").and_then(Value::as_str) == Some(id))
         {
             if method == "error" {
-                let auth = crate::harness::progress::codex_authentication(&params["error"]);
+                let category = crate::harness::progress::classify_codex_error(&params["error"]);
+                let auth =
+                    category == crate::harness::failure_class::FailureCategory::Authentication;
                 if auth && params.get("willRetry").and_then(Value::as_bool) == Some(true) {
                     self.progress.retrying_authentication();
                 } else if auth || params.get("willRetry").and_then(Value::as_bool) == Some(false) {
-                    self.progress.terminal("failed", auth);
+                    self.progress.terminal_with("failed", category);
                 }
             } else if method.starts_with("item/") {
                 self.progress.event();
@@ -384,9 +387,9 @@ impl State {
                     self.ignored.untracked_own_turns.saturating_add(1);
                 return Ok(false);
             };
-            self.progress.terminal(
+            self.progress.terminal_with(
                 status,
-                crate::harness::progress::codex_authentication(&params["turn"]["error"]),
+                crate::harness::progress::classify_codex_error(&params["turn"]["error"]),
             );
             if self.completed.len() >= 64 {
                 self.completed.pop_front();

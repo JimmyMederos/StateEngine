@@ -236,7 +236,10 @@ pub(super) fn page(value: &se_core::ops::HistoryPage, out: &mut impl Write) -> i
         present(event, true, out)?;
     }
     if value.page.items().is_empty() {
-        writeln!(out, "No events in this history page.")?;
+        writeln!(
+            out,
+            "No events in this history page. Pass --all to include lifecycle and raw provider events."
+        )?;
     }
     if let Some(cursor) = value.page.next() {
         writeln!(out, "Continue the same command with --cursor {cursor}")?;

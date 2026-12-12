@@ -132,7 +132,7 @@ Plain `se init` (including `--repo DIR`) is managed setup and writes nothing ins
 | `agent.launch` | `launch AGENT [--resume [SESSION] --provider PROVIDER --model MODEL --task TEXT --detach]` | `stateengine_agent_launch` — bound self or explicit creator- or captain-authorized `target_agent_id`, never an actor override | either | custody | owner selector, implicit self, direct-created target with current create grant, or (as captain) a saved project agent; an agent caller's saved profile must be safe and listed in `[delegation].allow`, except that `[delegation].allow_captain_owner_profiles = true` lets the current captain launch an Owner-created permanent local seat with the profile the Owner saved; fresh conversation by default or explicit verified saved-conversation resume (Owner, self or captain only), optional provider/model/task/detach; existing-but-missing/unverifiable references refuse | `LaunchResult`: launch/session/lifecycle IDs, provider conversation, readiness/refusal, running vs finished facts and resume instruction | J2–J4 |
 | `agent.stop` | `stop AGENT [--release] \| --all` | `stateengine_agent_stop` — bound self or explicit creator- or captain-authorized `target_agent_id`; all is owner-only | either | custody | owner selector/all, implicit self, direct-created target with current create grant, or (as captain) a saved project agent, never another creator's temporary agent; exact owned lifecycle resolved and rechecked | `StopReceipt`: per-agent exact-instance witness or unknown population with reason and original-conversation resume command; release relinquishes ownership of an uncontained group after a stop that could not be proved, without signalling or proving exit | J3, J5 |
 | `agent.wake` | `agent wake AGENT` | `stateengine_agent_wake` — explicit `target_agent_id` (never implicit) with self, creator or captain authorization for sessions | either | custody | explicit running agent target and observed lifecycle; owner, the agent itself, its direct creator with current create grant, or the active project captain (never another creator's temporary agent) | `WakeReceipt`: offered, pending or refused facts (delivered is reserved and never returned); never a spawn or a recipient-read claim | J4 |
-| `delegate.start` | `delegate --task TEXT [--role ROLE --provider PROVIDER --harness HARNESS --model MODEL --profile PROFILE --handoff --handoff-from AGENT --handoff-budget BYTES --handoff-since CURSOR --ttl SECONDS]` | `stateengine_delegate` | either | custody | task, optional role/provider/harness/model/profile/handoff (`--handoff-from`, `--handoff-budget`, `--handoff-since`)/ttl; owner or agent with active `can-create` grant and `[delegation].allow` `(provider, profile)` allowlist | `DelegateStartOutput`: temporary agent ID, name, session ID, provider, model, profile, TTL and handoff state | J2–J4 |
+| `delegate.start` | `delegate --task TEXT [--role ROLE --provider PROVIDER --harness HARNESS --model MODEL --profile PROFILE --handoff --handoff-from AGENT --handoff-budget BYTES --handoff-since CURSOR --ttl SECONDS]` | `stateengine_delegate` | either | custody | task, optional role/provider/harness/model/profile/handoff (`--handoff-from`, `--handoff-budget`, `--handoff-since`)/ttl; owner or agent with active `can-create` grant and `[delegation].allow` `(provider, profile)` allowlist; a temporary agent may delegate too while its tree is under `[delegation].max_depth` (default 2, max 4) and its root (the Owner, or a saved agent still holding `can-create`) authorizes it; the child's TTL never outlasts a temporary ancestor, and `[delegation].max_active_per_parent` counts the whole tree | `DelegateStartOutput`: temporary agent ID, name, session ID, provider, model, profile, TTL and handoff state | J2–J4 |
 | `delegate.cancel` | `delegate cancel AGENT` | `stateengine_delegate_cancel` | either | custody | temporary agent ID or name; owner or direct creator with active `can-create` grant | `DelegateCancelOutput`: agent ID, name, retirement and lifecycle stop facts | J3, J4 |
 | `continuity.resume` | `resume [--since CURSOR --budget BYTES --limit N] [--preview AGENT]` | `stateengine_resume` | either | read | opaque since cursor, bounded context budget; preview target only for owner | `Resume`: verified principal, continuity/working state, required reads, omissions/deferred retrieval, next cursor and integrity/readiness facts | J3, J4 |
 | `handoff.export` | `handoff export [--from AGENT --budget BYTES --since CURSOR]` | `stateengine_handoff_export` | either | read | optional agent selector (required for owner; bound agents default to self), bounded UTF-8 byte budget (256..16384, default 8192), optional opaque since cursor | `HandoffOutput`: deterministic model-agnostic handoff text, byte count, cursor, honest completeness, agent and session | J3, J4 |
@@ -325,7 +325,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 85 operations (78 core, 7 Atlas), 41 MCP tools (39 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -385,6 +385,7 @@ Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). P
 | `message.ack` | msg ack | `stateengine_msg_ack` | either | write |
 | `message.dismiss` | msg dismiss | `stateengine_msg_dismiss` | either | write |
 | `message.list` | msg list | `stateengine_msg_list` | either | read |
+| `message.wait` | none — Use `se msg wait` on the CLI; MCP sessions use stateengine_msg_wait. | `stateengine_msg_wait` | session | read |
 | `message.inbox` | msg inbox | none | either | read |
 | `working_state.get` | working-state | `stateengine_working_state_get` | either | read |
 | `session.publish_turn` | session publish-turn | `stateengine_session_publish_turn` | either | write |
@@ -409,8 +410,9 @@ Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). P
 | `project.remove` | remove | none | owner | custody |
 | `agent.show` | agent show | none | owner | read |
 | `config.get` | config get | none | owner | read |
-| `config.set` | config set | none | owner | write |
+| `config.set` | config set | none | either | write |
 | `harness.add` | harness add | none | owner | write |
+| `harness.list` | harness list | none | either | read |
 | `config.list` | config list | none | owner | read |
 
 `store.import_node` needs the optional `import` build feature; the standard release archive does not enable it.
@@ -421,5 +423,7 @@ Planned operations (design tables, not yet registered): `credential.rotate`, `mc
 
 Planned MCP tools: `stateengine_session_turn`
 
-Registered without a design-table row: `worktree.remove` (CLI `worktree remove`), `harness.add` (CLI `harness add`)
+Registered without a design-table row: `worktree.remove` (CLI `worktree remove`), `message.wait` (MCP only), `harness.add` (CLI `harness add`), `harness.list` (CLI `harness list`)
+
+Registered MCP tools not named in the design tables: `stateengine_msg_wait`
 <!-- END GENERATED: ops-inventory -->
