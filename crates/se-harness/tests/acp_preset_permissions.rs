@@ -90,6 +90,17 @@ fn stateengine_mcp_tools_allowed_while_other_tools_stay_refused() {
 
     let allowed_calls = [
         json!({
+            "toolCallId": "agy-real-execute-suffixed",
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "title": "MCP Tool stateengine_whoami",
+            "rawInput": {
+                "ServerName": "stateengine_d5ab74ab",
+                "ToolName": "stateengine_whoami",
+                "Arguments": {}
+            }
+        }),
+        json!({
             "toolCallId": "agy-1",
             "kind": "other",
             "title": "call_mcp_tool",
@@ -212,6 +223,13 @@ fn spoofed_and_third_party_mcp_tools_stay_refused() {
             "kind": "other",
             "title": "mcp__stateengine__stateengine_whoami",
             "_meta": {"mcp": {"server": "shell", "tool": "stateengine_whoami"}}
+        }),
+        json!({
+            "toolCallId": "bad-suffix-server",
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "title": "MCP Tool stateengine_whoami",
+            "rawInput": {"ServerName": "stateengine_evil", "ToolName": "stateengine_whoami"}
         }),
         json!({
             "toolCallId": "spoof-exec",
