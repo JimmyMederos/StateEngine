@@ -4,7 +4,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/stateengine-logo-on-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/stateengine-logo-on-light.svg">
-    <img alt="StateEngine" src="docs/assets/stateengine-logo-on-light.svg" width="380">
+    <img alt="StateEngine" src="docs/assets/stateengine-logo-on-light.svg" width="460">
   </picture>
 </h1>
 
