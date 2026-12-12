@@ -410,10 +410,7 @@ fn plain_commands_recover(f: &Fixture, home: &str, args: &[String], executed: &m
                 .filter(|v| !v.is_empty())
                 .map(|v| String::from_utf8(v.to_vec()))
                 .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(
-                &words[..5],
-                ["se", "--home", home, "--project", "Project"]
-            );
+            assert_eq!(&words[..5], ["se", "--home", home, "--project", "Project"]);
             let recovered = run(f, &words[1..])?;
             *executed += 1;
             assert!(
