@@ -421,6 +421,7 @@ fn ensure_preset_blocking(
     provider: Option<Provider>,
     preset: Preset,
 ) -> Result<(ConfigFile, bool)> {
+    let _write_guard = live.lock_write()?;
     let path = live
         .file()?
         .unwrap_or_else(|| state_dir.join("config.toml"));
@@ -442,15 +443,22 @@ fn ensure_preset_blocking(
     };
     observed.validate()?;
     let changed = project::ensure_preset_profile(&mut observed, provider, preset)?;
-    if changed {
+    let published = if changed {
         let encoded = toml::to_string_pretty(&observed)
             .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?;
         publish_config_bytes(state_dir, &path, pin, prior.as_deref(), encoded.as_bytes())?;
-    }
+        Some(encoded.into_bytes())
+    } else {
+        None
+    };
     if let Some(custody) = custody {
         custody.reload_configuration(observed.clone())?;
     }
-    live.replace(observed.clone())?;
+    if let Some(bytes) = published {
+        live.replace_published(observed.clone(), path, &bytes)?;
+    } else {
+        live.replace(observed.clone())?;
+    }
     Ok((observed, changed))
 }
 

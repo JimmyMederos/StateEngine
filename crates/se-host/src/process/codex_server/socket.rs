@@ -190,6 +190,16 @@ pub(super) async fn probe_served(
         }
         Ok(_) => {}
     }
+    #[cfg(unix)]
+    if let Some(parent) = control.parent() {
+        let short_root = se_proc::native_ipc::UnixSocketPaths::short_provider_root();
+        if parent.parent() == Some(short_root.as_path()) {
+            se_proc::NativeStateFiles::open(&short_root)
+                .map_err(|e| super::error("Codex server socket root", e))?;
+            se_proc::NativeStateFiles::open(parent)
+                .map_err(|e| super::error("Codex server socket directory", e))?;
+        }
+    }
     se_harness::probe_local_socket_peer(control)
         .await
         .map_err(|e| se_core::scope::unreadable("Codex control socket", &e.to_string()))

@@ -1,6 +1,7 @@
 //! Clap consumes the operation catalogue; no filesystem or ambient configuration is read here.
 mod chief;
 mod remote;
+use crate::number;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use remote::command as remote_command;
 pub use remote::parse_remote_target;
@@ -799,4 +800,3 @@ pub(crate) fn is_group(path: &[String]) -> bool {
             .filter_map(|meta| leaf(meta))
             .any(|registered| registered.len() > path.len() && starts(registered))
 }
-use crate::number;

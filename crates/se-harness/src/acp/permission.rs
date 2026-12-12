@@ -253,68 +253,91 @@ fn cancelled() -> Value {
 /// StateEngine enforces every authorization server-side inside `se-core`, so its
 /// own MCP tools are allowed under every preset (matching Claude's `mcp__stateengine`),
 /// while unrelated `"other"` tools and third-party MCP servers remain refused.
+///
+/// Identity is read only from adapter-written metadata (`_meta`) or an explicit
+/// `stateengine`-qualified adapter `title`/`name`. Model-supplied `rawInput` is
+/// never consulted for arbitrary tools; it is inspected only when the adapter's
+/// own `title` proves the call is the built-in `call_mcp_tool` dispatcher and
+/// `ServerName` names `"stateengine"` explicitly.
 fn is_stateengine_mcp_tool(tool: &Value) -> bool {
-    if let Some(raw_input) = tool.get("rawInput").and_then(Value::as_object)
-        && let Some(matched) = match_mcp_object(raw_input)
-    {
-        return matched;
-    }
     if let Some(meta) = tool.get("_meta").and_then(Value::as_object) {
         if let Some(mcp) = meta.get("mcp").and_then(Value::as_object)
-            && let Some(matched) = match_mcp_object(mcp)
+            && let Some(matched) = match_meta_mcp_server(mcp)
         {
             return matched;
         }
-        if let Some(matched) = match_mcp_object(meta) {
+        if let Some(matched) = match_meta_mcp_server(meta) {
             return matched;
         }
         if tool
             .pointer("/_meta/claudeCode/toolName")
             .and_then(Value::as_str)
-            .is_some_and(is_stateengine_tool_name)
+            .is_some_and(is_qualified_stateengine_tool)
         {
             return true;
         }
     }
-    ["name", "title"].into_iter().any(|field| {
+    if ["name", "title"].into_iter().any(|field| {
         tool.get(field)
             .and_then(Value::as_str)
-            .is_some_and(is_stateengine_tool_name)
+            .is_some_and(is_qualified_stateengine_tool)
+    }) {
+        return true;
+    }
+    let is_mcp_dispatcher = ["name", "title"].into_iter().any(|field| {
+        tool.get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("call_mcp_tool"))
+    });
+    if is_mcp_dispatcher && let Some(raw_input) = tool.get("rawInput").and_then(Value::as_object) {
+        let server = raw_input
+            .get("ServerName")
+            .or_else(|| raw_input.get("server_name"))
+            .and_then(Value::as_str);
+        let tool_name = raw_input
+            .get("ToolName")
+            .or_else(|| raw_input.get("tool_name"))
+            .and_then(Value::as_str);
+        return server == Some("stateengine") && tool_name.is_some_and(is_bare_stateengine_tool);
+    }
+    false
+}
+
+fn match_meta_mcp_server(obj: &serde_json::Map<String, Value>) -> Option<bool> {
+    let server = ["server", "serverName", "server_name", "ServerName"]
+        .into_iter()
+        .find_map(|key| obj.get(key))?;
+    if server.as_str() != Some("stateengine") {
+        return Some(false);
+    }
+    let tool = ["tool", "toolName", "tool_name", "ToolName", "name"]
+        .into_iter()
+        .find_map(|key| obj.get(key));
+    Some(match tool {
+        Some(value) => value
+            .as_str()
+            .is_some_and(|v| is_bare_stateengine_tool(v) || is_qualified_stateengine_tool(v)),
+        None => true,
     })
 }
 
-fn match_mcp_object(obj: &serde_json::Map<String, Value>) -> Option<bool> {
-    let server = ["ServerName", "server_name", "serverName", "server"]
-        .into_iter()
-        .find_map(|key| obj.get(key));
-    let tool = ["ToolName", "tool_name", "toolName", "tool", "name"]
-        .into_iter()
-        .find_map(|key| obj.get(key));
-    if let Some(server) = server {
-        if server.as_str() != Some("stateengine") {
-            return Some(false);
-        }
-        return Some(match tool {
-            Some(value) => value.as_str().is_some_and(is_stateengine_tool_name),
-            None => true,
-        });
-    }
-    ["ToolName", "tool_name", "toolName"]
-        .into_iter()
-        .find_map(|key| obj.get(key))
-        .map(|value| value.as_str().is_some_and(is_stateengine_tool_name))
-}
-
-fn is_stateengine_tool_name(raw: &str) -> bool {
+fn is_qualified_stateengine_tool(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let candidate = trimmed
+    let Some(candidate) = trimmed
         .strip_prefix("mcp__stateengine__")
         .or_else(|| trimmed.strip_prefix("mcp_stateengine_"))
         .or_else(|| trimmed.strip_prefix("stateengine/"))
         .or_else(|| trimmed.strip_prefix("stateengine:"))
         .or_else(|| trimmed.strip_prefix("stateengine."))
         .map(str::trim_start)
-        .unwrap_or(trimmed);
+    else {
+        return false;
+    };
+    is_bare_stateengine_tool(candidate)
+}
+
+fn is_bare_stateengine_tool(raw: &str) -> bool {
+    let candidate = raw.trim();
     candidate.len() > "stateengine_".len()
         && candidate.starts_with("stateengine_")
         && candidate

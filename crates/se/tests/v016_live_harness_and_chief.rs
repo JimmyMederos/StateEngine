@@ -562,3 +562,43 @@ fn live_preset_launch_and_disk_config_reload_without_restart() -> Check {
     assert!(ok_down, "se down failed: {stderr_down}");
     Ok(())
 }
+
+#[test]
+fn symlinked_config_toml_reloads_cleanly_while_host_runs() -> Check {
+    let root = TempRoot::new("v016-symlink-config")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let dotfiles = root.path().join("dotfiles");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&dotfiles)?;
+
+    let _init = run_se_json(
+        &home,
+        &repo,
+        &["init", "--repo", &repo.display().to_string()],
+    )?;
+
+    let config_path = home.join("config.toml");
+    let target_path = dotfiles.join("config.toml");
+    fs::rename(&config_path, &target_path)?;
+    std::os::unix::fs::symlink(&target_path, &config_path)?;
+
+    let _up = run_se_json(&home, &repo, &["up"])?;
+    let pid_before = run_se_json(&home, &repo, &["status"])?["runtime"]["process"]["pid"]
+        .as_u64()
+        .ok_or("host pid missing after se up with symlinked config")?;
+
+    let mut cfg = fs::read_to_string(&target_path)?;
+    cfg.push_str("\n[delegation]\nmax_depth = 3\nallow = [\"claude\"]\n");
+    fs::write(&target_path, cfg)?;
+
+    let _cfg_list = run_se_json(&home, &repo, &["config", "list"])?;
+    let pid_after = run_se_json(&home, &repo, &["status"])?["runtime"]["process"]["pid"]
+        .as_u64()
+        .ok_or("host pid missing after symlinked config reload")?;
+    assert_eq!(pid_before, pid_after, "host restarted unexpectedly");
+
+    let (ok_down, _, stderr_down) = run_se(&home, &repo, &["down"])?;
+    assert!(ok_down, "se down failed: {stderr_down}");
+    Ok(())
+}

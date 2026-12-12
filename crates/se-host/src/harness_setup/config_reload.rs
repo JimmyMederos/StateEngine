@@ -5,7 +5,8 @@ use se_core::scope;
 use se_types::{Detail, Result, SeError, details};
 use sha2::{Digest, Sha256};
 use std::{
-    io::ErrorKind,
+    fs::File,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, RwLock},
     time::{Duration, SystemTime},
@@ -116,8 +117,9 @@ impl LiveConfig {
 
     /// Check `config.toml` on disk and reload if it changed.
     /// Must ONLY be called from blocking threads (never Tokio async workers).
-    /// On parse/validation/I/O errors, preserves the last valid in-memory config
-    /// and returns a clear diagnostic naming the file and line.
+    /// On parse/validation/I/O errors, keeps the last valid in-memory config
+    /// intact (so fixing the file recovers without restart) and returns an
+    /// honest diagnostic for the failing request.
     pub(crate) fn refresh_from_disk(
         &self,
         state_dir: &Path,
@@ -136,6 +138,9 @@ impl LiveConfig {
         let default_path = state_dir.join("config.toml");
         let (path, explicit_file) = match configured_file {
             Some(path) => (path, true),
+            // Embedded hosts configured purely in memory (no config file bound)
+            // keep their in-memory configuration rather than adopting disk files.
+            None if current.is_some() => return Ok(current),
             None => (default_path.clone(), false),
         };
         let meta = match std::fs::metadata(&path) {
@@ -155,17 +160,14 @@ impl LiveConfig {
             return Ok(current);
         }
         let _write_guard = self.lock_write()?;
-        let bytes = match se_proc::file_access::read_bounded_regular_file(&path, CONFIG_LIMIT) {
-            Ok(bytes) => bytes,
+        let (bytes, fresh_modified) = match read_config_bounded(&path, CONFIG_LIMIT) {
+            Ok(result) => result,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return self.handle_absent(&path, &default_path, explicit_file, current, custody);
             }
             Err(error) => return Err(unreadable(&path, error)),
         };
         let sha256: [u8; 32] = Sha256::digest(&bytes).into();
-        let fresh_modified = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok());
         let fresh_fp = DiskFingerprint {
             len: bytes.len() as u64,
             modified: fresh_modified,
@@ -269,4 +271,42 @@ fn unreadable(path: &Path, error: std::io::Error) -> SeError {
         next_step: "Restore read access or fix the selected config.toml file and retry.".into(),
     }))
     .with_cause(error)
+}
+
+/// Read a bounded regular config file, following symlinks and accepting any
+/// link count to match startup `config::load`, while capturing `modified` from
+/// the same open file handle before reading so concurrent same-length edits
+/// cannot pair an old hash with a newer timestamp.
+fn read_config_bounded(
+    path: &Path,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, Option<SystemTime>)> {
+    let pre = std::fs::metadata(path)?;
+    if !pre.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let modified = meta.modified().ok();
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{} exceeds the {limit}-byte configuration ceiling",
+                path.display()
+            ),
+        ));
+    }
+    Ok((bytes, modified))
 }

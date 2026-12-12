@@ -37,7 +37,7 @@ impl WorkAddressing {
         if self.addressees.len() < min || self.addressees.len() > 20 {
             return Err(SeError::invalid(
                 "work.addressees",
-                "1..20 distinct canonical agent IDs",
+                &format!("{min}..20 distinct canonical agent IDs"),
             ));
         }
         for (index, agent) in self.addressees.iter().enumerate() {

@@ -167,7 +167,7 @@ with se init --preset locked|default|full or preset = "full" under
 
 Delegation ([delegation] in config.toml):
 Grant se config set agent.AGENT.can-create true and configure [delegation]:
-allow accepts shorthand names (allow = ["claude", "antigravity"]) or explicit
+allow accepts shorthand names (allow = ["claude", "antigravity"], where a named ACP harness allows provider = "acp" with its ACP profile) or explicit
 tables (allow = [{ provider = "acp", profile = "protocol" }]). max_depth caps
 nested delegation levels (default 2, max 4); remote_allow governs remote peers.
 

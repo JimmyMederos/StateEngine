@@ -176,7 +176,7 @@ impl LaunchCoordinator {
                     "{} scoped jobs: {}. Scope: {}.",
                     report.jobs_remaining.len(),
                     job_names(&report.jobs_remaining),
-                    report.scope.trim_end_matches('.')
+                    se_types::terminal::line(report.scope.trim_end_matches('.'))
                 ),
                 Err(failure) => format!(
                     "job inventory unavailable: {failure}; this is not an empty-job observation."
