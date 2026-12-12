@@ -198,19 +198,27 @@ pub fn set<R: Snapshot>(
 ) -> Result<(AtomicBatch, AgentConfigThen)> {
     input.validate()?;
     admitted(cx)?;
-    if !matches!(cx.admission.actor, Actor::Human(_)) {
-        return Err(SeError::new(se_types::Detail::OwnerRequired(
-            se_types::details::OwnerRequired {
-                op: "config.set".into(),
-            },
-        )));
-    }
     let (selector, field) = Field::parse(&input.key)?;
-    let human_only = se_config::config_policy::key_metadata(&input.key)?.human_only;
+    let key = se_config::config_policy::key_metadata(&input.key)?;
+    let human_only = key.human_only() || selects_bypass(&input, Some(configuration));
     let agent = match replay_target(&input.idempotency_key, cx)? {
         Some(agent) => agent,
         None => agent(selector, cx)?,
     };
+    // A managed agent changes only its own settings that any caller may.
+    match &cx.admission.actor {
+        Actor::Human(_) => {}
+        Actor::Agent(caller)
+            if caller == &agent
+                && key.authority == se_config::config_policy::ConfigKeyAuthority::AnyCaller => {}
+        Actor::Agent(_) | Actor::Guest | Actor::Remote(_) | Actor::Chief(_) => {
+            return Err(SeError::new(se_types::Detail::OwnerRequired(
+                se_types::details::OwnerRequired {
+                    op: "config.set".into(),
+                },
+            )));
+        }
+    }
     let record = field.record(&agent, cx)?;
     let (expected, cause) = match &record {
         Read::Present { value } => (
@@ -265,6 +273,13 @@ pub fn set<R: Snapshot>(
             human_only,
         },
     ))
+}
+
+/// Whether this call saves a sandbox-bypassing profile, which needs the owner
+/// at a human terminal whichever caller the key itself admits.
+pub(crate) fn selects_bypass(input: &ConfigSet, configuration: Option<&ConfigFile>) -> bool {
+    input.key.ends_with(".profile")
+        && configuration.is_none_or(|c| c.profiles.get(&input.value).is_some_and(|p| p.bypass))
 }
 
 fn profile_body(

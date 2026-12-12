@@ -477,7 +477,10 @@ pub fn initial_agent_op(input: &super::ProjectInit) -> Result<super::AnyOp> {
         name: input.agent.clone(),
         provider: input.provider,
         model: input.model.clone(),
-        profile: None,
+        profile: input
+            .preset
+            .filter(|preset| !preset.is_default())
+            .map(|preset| preset.name().to_owned()),
         idempotency_key: phase_key(&input.idempotency_key, "agent")?,
         external: false,
     }))
@@ -603,6 +606,7 @@ pub fn build_init_output(
             provider: row.provider,
             model: row.model.clone(),
             permission_profile: saved_profile(configuration, &row)?,
+            test_commands: Vec::new(),
         },
         profile: super::InitProfile {
             schema: "stateengine-init/v1".into(),

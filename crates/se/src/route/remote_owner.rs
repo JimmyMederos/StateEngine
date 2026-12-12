@@ -111,6 +111,7 @@ fn bootstrap_default_workspace(cx: &Bootstrap) -> Result<()> {
             agent: "main".into(),
             provider: None,
             model: None,
+            preset: None,
             launch: false,
             adopt: false,
             idempotency_key: se_types::IdempotencyKey::new("remote-initial-setup")?,

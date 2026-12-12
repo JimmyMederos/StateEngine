@@ -374,6 +374,12 @@ fn decode_project(
                 })
                 .transpose()?,
             model: text(m, "model"),
+            preset: text(m, "preset")
+                .map(|v| {
+                    serde_json::from_value(serde_json::Value::String(v))
+                        .map_err(|_| SeError::invalid("preset", "locked, default or full"))
+                })
+                .transpose()?,
             launch: flag(m, "launch"),
             adopt: flag(m, "adopt"),
             idempotency_key: key()?,

@@ -311,7 +311,7 @@ impl Harness for AcpHarness {
             let resolved = self.resolved(&request)?;
             let (connection, incoming) =
                 Connection::open(self.io.clone(), attach.transport, cx.generation).await;
-            let policy = PermissionPolicy::from_saved_approval(resolved.approval);
+            let policy = PermissionPolicy::from_saved(&resolved, request.permissions);
             let allow_terminal = matches!(
                 (resolved.sandbox, policy),
                 (

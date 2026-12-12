@@ -67,6 +67,7 @@ pub mod mcp {
 pub(crate) use se_harness::model;
 #[cfg(feature = "listener")]
 pub(crate) use se_store::read_budget;
+pub mod launch_permissions;
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)

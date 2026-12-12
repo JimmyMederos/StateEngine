@@ -30,8 +30,8 @@ fn provider_names_and_config_keys_accept_both_spellings() -> Check {
         let provider: Provider = serde_json::from_value(json!(name))?;
         assert_eq!(provider, Provider::Grapt);
         assert_eq!(Provider::from_id(name), Some(Provider::Grapt));
-        assert!(key_metadata(&format!("providers.{name}.command"))?.human_only);
-        assert!(key_metadata(&format!("providers.{name}.seed_profile"))?.human_only);
+        assert!(key_metadata(&format!("providers.{name}.command"))?.human_only());
+        assert!(key_metadata(&format!("providers.{name}.seed_profile"))?.human_only());
     }
     assert_eq!(serde_json::to_value(Provider::Grapt)?, json!("grapt"));
     assert_eq!(Provider::Grapt.id(), "grapt");

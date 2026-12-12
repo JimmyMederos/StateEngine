@@ -207,12 +207,8 @@ impl Kernel {
             return Ok(OpStep::Complete(output));
         }
         op.validate()?;
-        crate::admission::authorize(op.meta(), cx.admission)?;
-        // Direct and hosted adapters provide native observations; enforce the
-        // presence policy once here, before any batch or custody plan exists.
-        if op.requires_human_terminal()? {
-            crate::admission::require_human_terminal(op.meta().name, cx.admission, terminal)?;
-        }
+        let configuration = self.configuration.as_ref();
+        crate::admission::admit_call(&op, cx.admission, terminal, configuration)?;
         match op {
             AnyOp::AtlasFind(input) => plan_atlas_read(crate::ops::AtlasRead::Find(input)),
             AnyOp::AtlasInspect(input) => plan_atlas_read(crate::ops::AtlasRead::Inspect(input)),

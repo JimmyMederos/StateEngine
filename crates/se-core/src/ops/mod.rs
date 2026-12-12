@@ -320,7 +320,7 @@ ops! {
     ProjectRemove => ProjectRemove, RemoveResult, key[idempotency_key], ("project.remove",leaf(&["remove"]),no_mcp("Project removal requires the verified owner at a human terminal."),Owner,false,Always,Custody,ProjectOrAll,HostAutoStart,"se.remove",Remove,&["J5"]);
     AgentShow => AgentShow, AgentStatusOutput, key[], ("agent.show",leaf(&["agent","show"]),no_mcp("This owner CLI read inspects saved agent metadata."),Owner,false,Never,Read,Project,None,"se.agent-status",AgentStatus,&["E3","J2"]);
     ConfigGet => ConfigGet, ConfigValueOutput, key[], ("config.get",leaf(&["config","get"]),no_mcp("Saved agent settings are inspected by the owner CLI."),Owner,false,Never,Read,Project,None,"se.config-value",ConfigValue,&["E3"]);
-    ConfigSet => ConfigSet, AgentConfigReceipt, key[idempotency_key], ("config.set",leaf(&["config","set"]),no_mcp("Saved agent metadata changes are owner CLI operations."),Owner,false,ConfigKey,Write,Project,HostForWrites,"se.config-receipt",ConfigReceipt,&["E3"]);
+    ConfigSet => ConfigSet, AgentConfigReceipt, key[idempotency_key], ("config.set",leaf(&["config","set"]),no_mcp("Saved agent metadata changes are CLI operations; each key names the authority it needs."),Either,false,ConfigKey,Write,Project,HostForWrites,"se.config-receipt",ConfigReceipt,&["E3"]);
     HarnessAdd => HarnessAdd, HarnessAddOutput, key[], ("harness.add",leaf(&["harness","add"]),no_mcp("A harness descriptor chooses the program agents run; it is an owner CLI operation."),Owner,false,Never,Write,Home,None,"se.harness-add",HarnessReceipt,&["E3"]);
     ConfigList => ConfigList, ConfigPageOutput, key[], ("config.list",leaf(&["config","list"]),no_mcp("Configuration is owner administration."),Owner,false,Never,Read,Home,None,"se.config-page",ConfigPage,&["J2","J3","J4","J5"]);
 }
@@ -365,6 +365,12 @@ impl AnyOp {
         if let Self::Uninstall(input) = self {
             return Ok(!input.yes);
         }
+        // A preview prints its plan and changes nothing; only --yes acts.
+        if let Self::StoreRestore(StoreRestore { yes, .. })
+        | Self::StoreForget(StoreForget { yes, .. }) = self
+        {
+            return Ok(*yes);
+        }
         if matches!(self, Self::AgentStop(input) if input.release) {
             return Ok(true);
         }
@@ -373,7 +379,7 @@ impl AnyOp {
             HumanPolicy::Never => Ok(false),
             HumanPolicy::ConfigKey => match self {
                 Self::ConfigSet(input) => {
-                    Ok(se_config::config_policy::key_metadata(&input.key)?.human_only)
+                    Ok(se_config::config_policy::key_metadata(&input.key)?.human_only())
                 }
                 _ => Err(crate::scope::unreadable(
                     "human-presence policy",
@@ -381,6 +387,27 @@ impl AnyOp {
                 )),
             },
         }
+    }
+    /// [`Self::requires_human_terminal`], or saving a profile that bypasses
+    /// the sandbox, which only the configuration can tell.
+    pub fn requires_human_terminal_with(
+        &self,
+        configuration: Option<&se_config::config_policy::ConfigFile>,
+    ) -> Result<bool> {
+        Ok(self.requires_human_terminal()?
+            || matches!(self, Self::ConfigSet(input)
+                if agent_config::selects_bypass(input, configuration)))
+    }
+    /// Whether only the verified owner outside every StateEngine agent tree
+    /// may make this call: a person or the owner's own standalone agent.
+    pub fn requires_owner(&self) -> Result<bool> {
+        if let Self::ConfigSet(input) = self {
+            return Ok(
+                se_config::config_policy::key_metadata(&input.key)?.authority
+                    != se_config::config_policy::ConfigKeyAuthority::AnyCaller,
+            );
+        }
+        Ok(self.meta().auth == Auth::Owner)
     }
     /// Whether this call may be admitted while launch custody is pending:
     /// its operation never requires presence, and neither does this call once
@@ -608,8 +635,12 @@ const _: () = {
         }
         if matches!(row.human_only, HumanPolicy::Always | HumanPolicy::ConfigKey) {
             assert!(
-                matches!(row.auth, Auth::Owner) && matches!(row.mcp, McpExposure::None { .. }),
-                "human operations are owner CLI only"
+                !matches!(row.auth, Auth::Session) && matches!(row.mcp, McpExposure::None { .. }),
+                "human operations are CLI only and admit the owner"
+            );
+            assert!(
+                matches!(row.auth, Auth::Owner) || matches!(row.human_only, HumanPolicy::ConfigKey),
+                "only per-key policy may admit agents"
             );
         }
         let mut j = 0;

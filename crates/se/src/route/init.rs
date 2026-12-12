@@ -80,7 +80,8 @@ fn prepare_input(
             },
         )));
     }
-    let configuration = super::harness_setup::prepare(cx, input)?;
+    let mut configuration = super::harness_setup::prepare(cx, input)?;
+    preset_profile(&mut configuration, input)?;
     if input.harness.is_some() {
         let binding = se_core::harness_selection::resolve(
             &configuration,
@@ -113,6 +114,32 @@ fn prepare_input(
         .then(|| super::adoption::prepare(cx, input))
         .transpose()?;
     Ok((configuration, repository, adoption))
+}
+/// A non-default preset is saved as the named profile of the same name,
+/// written on first use. An owner's own profile by that name must give it.
+fn preset_profile(configuration: &mut ConfigFile, input: &ProjectInit) -> Result<()> {
+    let Some(preset) = input.preset.filter(|preset| !preset.is_default()) else {
+        return Ok(());
+    };
+    configuration
+        .profiles
+        .entry(preset.name().into())
+        .or_insert_with(|| se_config::config_policy::Profile::for_preset(preset));
+    let provider = input.provider.unwrap_or_default();
+    if configuration
+        .resolve_profile(preset.name(), provider, true)?
+        .preset
+        != preset
+    {
+        return Err(SeError::invalid(
+            "preset",
+            &format!(
+                "[profiles.{0}] in config.toml to give the {0} preset; rename or correct that profile, then retry",
+                preset.name()
+            ),
+        ));
+    }
+    Ok(())
 }
 enum SetupLease {
     Direct(DirectLease),
@@ -273,6 +300,11 @@ fn configure_provider_mcp(
     let alternate_home = (crate::bootstrap::default_home().ok().as_ref() != Some(&cx.home))
         .then_some(cx.home.as_path());
     let provider = output.value.agent.provider;
+    output.value.agent.test_commands =
+        se_host::launch_permissions::test_commands(&repository.path)?
+            .commands()
+            .map(str::to_owned)
+            .collect();
     output.value.changed.extend(
         se_host::provider_mcp::configure(&repository.path, configuration, provider, alternate_home)
             .map_err(mcp_setup_error)?,
@@ -296,14 +328,21 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         configuration,
         adoption,
     } = live;
-    if let Some(name) = input.harness.as_deref()
-        && !cx.config.value.harnesses.contains_key(name)
-    {
+    let unpublished = match (input.harness.as_deref(), input.preset) {
+        (Some(name), _) if !cx.config.value.harnesses.contains_key(name) => Some(("harness", name)),
+        (_, Some(preset))
+            if !preset.is_default() && !cx.config.value.profiles.contains_key(preset.name()) =>
+        {
+            Some(("preset profile", preset.name()))
+        }
+        _ => None,
+    };
+    if let Some((kind, name)) = unpublished {
         return Err(SeError::new(se_types::Detail::StateConflict(
             se_types::details::StateConflict {
-                subject: "harness configuration".into(),
+                subject: format!("{kind} configuration"),
                 reason: format!(
-                    "harness `{name}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use an unpublished harness"
+                    "{kind} `{name}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use it"
                 ),
                 next_step: "Run se down with the same --home, then retry se init and run se up"
                     .into(),

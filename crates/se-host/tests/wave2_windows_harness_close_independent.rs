@@ -289,6 +289,7 @@ fn build_harness_request(
     executable: &std::path::Path,
 ) -> Check<HarnessRequest> {
     Ok(HarnessRequest {
+        permissions: Default::default(),
         identity: identity.clone(),
         executable: NativePath::from_local(executable.to_path_buf())?,
         cwd: NativePath::from_local(root.to_path_buf())?,
