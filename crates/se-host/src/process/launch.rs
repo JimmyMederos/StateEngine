@@ -519,7 +519,7 @@ impl LaunchCoordinator {
             project_instructions: crate::project_instructions::for_launch(
                 &self.store,
                 deadline,
-                &self.options.configuration,
+                &self.live_configuration(),
                 &plan,
                 &work.admission,
             )
@@ -743,7 +743,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<Qualified> {
         let (selected, home) = (plan.clone(), self.options.home.clone());
-        let configuration = self.options.configuration.clone();
+        let configuration = self.live_configuration();
         let (window, policy) = self
             .on_pool(deadline, move || {
                 let window = super::window::select(&selected, &configuration)?;

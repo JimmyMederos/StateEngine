@@ -332,6 +332,7 @@ fn decode_config(
             arguments: many(m, "arg"),
             environment: many(m, "env"),
         }),
+        "harness.list" => AnyOp::HarnessList(se_core::ops::HarnessList {}),
         "config.list" => AnyOp::ConfigList(ConfigList {
             origin: flag(m, "origin"),
             limit: required(m, "limit")?

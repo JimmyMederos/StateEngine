@@ -65,6 +65,7 @@ impl AnyOp {
             | Self::MessageAck(_)
             | Self::MessageDismiss(_)
             | Self::MessageList(_)
+            | Self::MessageWait(_)
             | Self::MessageInbox(_)
             | Self::WorkingStateGet(_)
             | Self::SessionPublishTurn(_)
@@ -91,6 +92,7 @@ impl AnyOp {
             | Self::ConfigGet(_)
             | Self::ConfigSet(_)
             | Self::HarnessAdd(_)
+            | Self::HarnessList(_)
             | Self::ConfigList(_) => None,
         }
     }

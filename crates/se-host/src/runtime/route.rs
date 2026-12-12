@@ -686,10 +686,10 @@ fn prepare_route(
     // Long polls, host-composed operations and pinned-source capture retain
     // their specialized fresh checks. None may carry this finite pin across awaits.
     let deferred = needs_external_reconcile
-        || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
         || hook.is_some()
-        || matches!(&admitted.input,
-        HostedInput::Operation(operation) if operation.runs_outside_planner());
+        || crate::harness_setup::live::needs_reload(&admitted.input, &admitted.admission)
+        || admitted.selections.as_ref().is_some_and(|s| s.mail_follow)
+        || matches!(&admitted.input, HostedInput::Operation(op) if op.runs_outside_planner());
     if deferred {
         super::executor::close_read(
             Ok(RoutedCall::Deferred {

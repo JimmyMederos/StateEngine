@@ -156,6 +156,7 @@ fn render_human(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
         | HumanKind::ConfigValue
         | HumanKind::ConfigPage
         | HumanKind::HarnessReceipt
+        | HumanKind::HarnessList
         | HumanKind::AgentPage
         | HumanKind::AgentStatus
         | HumanKind::AgentReceipt => render_administration(kind, value, out),
@@ -170,6 +171,7 @@ fn render_human(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
         }
         HumanKind::MessageReceipt
         | HumanKind::MessagePage
+        | HumanKind::MessageWait
         | HumanKind::WorkingState
         | HumanKind::WorkingStateReceipt
         | HumanKind::RuntimeStart
@@ -381,6 +383,9 @@ fn render_administration(
         (HumanKind::HarnessReceipt, AnyOutput::HarnessAdd(value)) => {
             administration::harness(&value.value, out)
         }
+        (HumanKind::HarnessList, AnyOutput::HarnessList(value)) => {
+            administration::harness_list(&value.value, out)
+        }
         (HumanKind::AgentPage, AnyOutput::AgentList(value)) => {
             administration::agents(&value.value, out)
         }
@@ -440,6 +445,16 @@ fn render_session(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> i
         }
         (HumanKind::MessagePage, AnyOutput::MessageList(value)) => {
             read::messages(&value.value, out)
+        }
+        (HumanKind::MessageWait, AnyOutput::MessageWait(value)) => {
+            let v = &value.value;
+            writeln!(
+                out,
+                "Mail wait: {} ({} unread message(s); cursor {})",
+                v.status,
+                v.ids.len(),
+                v.cursor
+            )
         }
         (HumanKind::WorkingState, AnyOutput::WorkingStateGet(value)) => {
             read::working_state(&value.value, out)

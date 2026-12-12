@@ -23,6 +23,7 @@ pub fn status(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     agents_section(value, out)?;
     peers_section(value, out)?;
     projects_section(value, out)?;
+    chief_section(value, out)?;
     unread_lines(value, out)?;
     recording_lines(value, healthy_stopped, out)?;
     atlas_lines(value, out)?;
@@ -370,6 +371,30 @@ fn projects_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()
             }
         }
         omissions(projects, out)?;
+    }
+    Ok(())
+}
+fn chief_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
+    let Some(chief) = &value.chief else {
+        return Ok(());
+    };
+    writeln!(out, "Chief of Staff (coordination home {}):", chief.home_id)?;
+    let runner = chief
+        .provider
+        .map(|provider| super::labels::harness(provider, chief.harness.as_deref()))
+        .unwrap_or("unknown");
+    writeln!(
+        out,
+        "  {} ({}) — {}, {}; {} attached projects, {} unread for owner",
+        terminal::line(&chief.name),
+        chief.agent_id,
+        terminal::line(&chief.state),
+        terminal::line(runner),
+        chief.attached_projects,
+        count(chief.owner_unread),
+    )?;
+    for error in &chief.errors {
+        writeln!(out, "    Unreadable: {}", error.message())?;
     }
     Ok(())
 }

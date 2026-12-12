@@ -31,10 +31,8 @@ impl LaunchCoordinator {
         harness_name: Option<String>,
         deadline: &Deadline,
     ) -> Result<ProviderExecutable> {
-        let (configuration, configuration_file) = (
-            self.options.configuration.clone(),
-            self.configuration_file.clone(),
-        );
+        let (configuration, configuration_file) =
+            (self.live_configuration(), self.configuration_file.clone());
         let (command, qualification) = self
             .on_pool(deadline, move || {
                 let command = resolve_provider_launch(

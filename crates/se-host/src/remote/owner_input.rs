@@ -20,6 +20,8 @@ pub enum OwnerInput {
         destination: String,
         alias: String,
         distribution: se_types::NativePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_home: Option<String>,
     },
     PrepareAdd {
         destination: String,
@@ -134,6 +136,7 @@ impl OwnerInput {
                 destination,
                 alias,
                 distribution,
+                remote_home,
             } => {
                 se_core::ops::remote::validate_alias(alias)?;
                 if !distribution.to_local()?.is_absolute() {
@@ -141,6 +144,9 @@ impl OwnerInput {
                         "native distribution",
                         "the calling CLI's absolute executable path",
                     ));
+                }
+                if let Some(path) = remote_home {
+                    validate_remote_home(path)?;
                 }
                 #[cfg(feature = "remote")]
                 ssh::validate_destination(destination)?;
@@ -198,6 +204,24 @@ fn validate_source_change(change: Option<&SourcePermissionChange>) -> Result<()>
         return Err(SeError::invalid(
             "source permission revision",
             "its current nonzero revision, or absent for no override",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_remote_home(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.len() > 1024
+        || path.bytes().any(|b| b == 0)
+        || path.chars().any(char::is_control)
+        || path.contains('"')
+        || path.ends_with('\\')
+        || path.contains("\\ ")
+        || path.contains("\\\t")
+    {
+        return Err(SeError::invalid(
+            "remote home",
+            "a non-empty path without NUL, control characters, double quotes, or trailing/space-escaped backslashes (at most 1024 bytes)",
         ));
     }
     Ok(())

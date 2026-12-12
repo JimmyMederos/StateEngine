@@ -328,21 +328,19 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         configuration,
         adoption,
     } = live;
-    let unpublished = match (input.harness.as_deref(), input.preset) {
-        (Some(name), _) if !cx.config.value.harnesses.contains_key(name) => Some(("harness", name)),
-        (_, Some(preset))
-            if !preset.is_default() && !cx.config.value.profiles.contains_key(preset.name()) =>
-        {
-            Some(("preset profile", preset.name()))
-        }
-        _ => None,
-    };
-    if let Some((kind, name)) = unpublished {
+    // If `input.harness` is a built-in preset or newly edited config entry not
+    // yet in the running host's startup snapshot, the live host persists and
+    // reloads it in-place inside `project.init` without interrupting running agents.
+    if let Some(preset) = input.preset
+        && !preset.is_default()
+        && !cx.config.value.profiles.contains_key(preset.name())
+    {
         return Err(SeError::new(se_types::Detail::StateConflict(
             se_types::details::StateConflict {
-                subject: format!("{kind} configuration"),
+                subject: "preset profile configuration".into(),
                 reason: format!(
-                    "{kind} `{name}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use it"
+                    "preset profile `{}` is not yet published in config.toml; the running host loaded its configuration at startup and cannot use it",
+                    preset.name()
                 ),
                 next_step: "Run se down with the same --home, then retry se init and run se up"
                     .into(),

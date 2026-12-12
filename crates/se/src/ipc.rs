@@ -128,6 +128,8 @@ impl ExchangeBudget {
     fn for_operation(op: &AnyOp) -> Self {
         if matches!(op, AnyOp::ClientWatch(_) | AnyOp::RemoteWatch(_)) {
             Self::Watch
+        } else if matches!(op, AnyOp::MessageWait(_)) {
+            Self::LongPoll
         } else if matches!(op, AnyOp::StoreForget(_)) {
             Self::Erasure
         } else {

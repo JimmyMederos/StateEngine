@@ -491,6 +491,13 @@ impl LaunchCoordinator {
     }
 }
 impl LaunchCoordinator {
+    pub(super) fn live_configuration(&self) -> ConfigFile {
+        self.capability_admission
+            .configuration_snapshot()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| self.options.configuration.clone())
+    }
     fn harness_for(&self, provider: se_store::Provider) -> Result<&dyn crate::Harness> {
         match provider {
             se_store::Provider::Claude => Ok(self.harness.as_ref()),

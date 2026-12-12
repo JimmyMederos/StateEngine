@@ -101,6 +101,9 @@ pub use message_mark::{
 };
 pub mod message;
 pub use listing::{AgentList, AgentPage};
+pub use message::{
+    DEFAULT_MESSAGE_WAIT_SECONDS, MAX_MESSAGE_WAIT_SECONDS, MessageWait, MessageWaitOutput,
+};
 pub mod mcp_identity;
 mod mcp_schema;
 mod meta;
@@ -296,6 +299,7 @@ ops! {
     MessageAck => MessageAck, DispositionReceipt, key[], ("message.ack",leaf(&["msg","ack"]),tool("stateengine_msg_ack","Acknowledge a message","Mark your message read without its body. msg_id aliases message_id."),Either,false,Never,Write,Project,HostForWrites,"se.disposition-receipt",MessageReceipt,&["J4"]);
     MessageDismiss => MessageDismiss, DispositionReceipt, key[], ("message.dismiss",leaf(&["msg","dismiss"]),tool("stateengine_msg_dismiss","Dismiss a message","Dismiss your message without marking read. msg_id aliases message_id."),Either,false,Never,Write,Project,HostForWrites,"se.disposition-receipt",MessageReceipt,&["J4"]);
     MessageList => MessageList, MessagePage, key[], ("message.list",leaf(&["msg","list"]),tool("stateengine_msg_list","List your messages","List authorized mail with completeness; never marks read. full returns bodies."),Either,false,Never,Read,Project,None,"se.message-page",MessagePage,&["J4"]);
+    MessageWait => MessageWait, MessageWaitOutput, key[], ("message.wait",CliExposure::None{reason:"Use `se msg wait` on the CLI; MCP sessions use stateengine_msg_wait."},tool("stateengine_msg_wait","Wait for unread messages","Wait up to 60s (default 30s) for unread mail addressed to your agent without polling. Returns unread message IDs immediately if present, on arrival, or after timeout. Never marks messages read."),Session,false,Never,Read,Session,Host,"se.message-wait",MessageWait,&["J3"]);
     MessageInbox => MessageInbox, MessagePage, key[], ("message.inbox",leaf(&["msg","inbox"]),no_mcp("Bound agents use stateengine_msg_list with its unread inbox view."),Either,false,Never,Read,Project,None,"se.message-page",MessagePage,&["J3","J4"]);
     WorkingStateGet => WorkingStateGet, WorkingStateOutput, key[], ("working_state.get",leaf(&["working-state"]),tool("stateengine_working_state_get","Read working state","Read your note and revision."),Either,false,Never,Read,Session,None,"se.working-state",WorkingState,&["J3"]);
     SessionPublishTurn => SessionPublishTurn, SessionPublishTurnOutput, key[idempotency_key], ("session.publish_turn",leaf(&["session","publish-turn"]),tool("stateengine_session_publish_turn","Publish a completed turn","Record one completed turn of your session: summary, token usage, diff counts and decision. Prose is erasable with se forget. Retry uncertainty with the original key."),Either,false,Never,Write,Project,HostForWrites,"se.publish-turn-receipt",PublishTurn,&["J3"]);
@@ -322,6 +326,7 @@ ops! {
     ConfigGet => ConfigGet, ConfigValueOutput, key[], ("config.get",leaf(&["config","get"]),no_mcp("Saved agent settings are inspected by the owner CLI."),Owner,false,Never,Read,Project,None,"se.config-value",ConfigValue,&["E3"]);
     ConfigSet => ConfigSet, AgentConfigReceipt, key[idempotency_key], ("config.set",leaf(&["config","set"]),no_mcp("Saved agent metadata changes are CLI operations; each key names the authority it needs."),Either,false,ConfigKey,Write,Project,HostForWrites,"se.config-receipt",ConfigReceipt,&["E3"]);
     HarnessAdd => HarnessAdd, HarnessAddOutput, key[], ("harness.add",leaf(&["harness","add"]),no_mcp("A harness descriptor chooses the program agents run; it is an owner CLI operation."),Owner,false,Never,Write,Home,None,"se.harness-add",HarnessReceipt,&["E3"]);
+    HarnessList => HarnessList, HarnessListOutput, key[], ("harness.list",leaf(&["harness","list"]),no_mcp("Harness availability is a local owner CLI inspection."),Either,false,Never,Read,Home,None,"se.harness-list",HarnessList,&["E3"]);
     ConfigList => ConfigList, ConfigPageOutput, key[], ("config.list",leaf(&["config","list"]),no_mcp("Configuration is owner administration."),Owner,false,Never,Read,Home,None,"se.config-page",ConfigPage,&["J2","J3","J4","J5"]);
 }
 impl AnyOp {
@@ -341,7 +346,12 @@ impl AnyOp {
     /// exchanges, the client watch and the Chief of Staff's operations,
     /// which the host reads or re-admits project by project.
     pub fn runs_outside_planner(&self) -> bool {
-        self.is_remote() || self.is_chief_routed() || matches!(self, Self::ClientWatch(_))
+        self.is_remote()
+            || self.is_chief_routed()
+            || matches!(
+                self,
+                Self::ClientWatch(_) | Self::HarnessAdd(_) | Self::MessageWait(_)
+            )
     }
     /// The Chief of Staff's operations the host runs on attached projects.
     pub fn is_chief_routed(&self) -> bool {

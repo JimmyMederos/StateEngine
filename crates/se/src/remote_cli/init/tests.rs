@@ -16,6 +16,7 @@ fn failed_report(path: &str, detail: &str, remedy: &str) -> InitReport {
         alias: "box".into(),
         destination: "box".into(),
         remote_path: path.into(),
+        remote_home: None,
         host: None,
         project: None,
         agent: None,

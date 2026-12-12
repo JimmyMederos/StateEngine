@@ -12,6 +12,7 @@ use std::{
 };
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 pub(crate) mod bell;
+pub(crate) mod wait;
 
 pub(crate) struct Waits {
     #[cfg(feature = "remote")]
@@ -46,6 +47,7 @@ type SubscriptionEntry = (ProjectId, SessionId, Arc<SubscriptionSignal>);
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum WaitKey {
     Session(ProjectId, SessionId),
+    Mcp(ProjectId, SessionId),
     Seat(ProjectId, AgentId),
 }
 
@@ -182,6 +184,16 @@ impl Waits {
     ) -> Result<Wait> {
         let key = WaitKey::Session(recipient.project.clone(), session);
         self.park(key, recipient, Some(credential))
+    }
+    /// Park a bounded `stateengine_msg_wait` MCP tool wait without displacing
+    /// an HTTP bell or `se msg wait` watcher for the same `(project, session)`.
+    pub(crate) fn register_mcp(
+        self: &Arc<Self>,
+        session: SessionId,
+        recipient: crate::runtime::MailRecipient,
+    ) -> Result<Wait> {
+        let key = WaitKey::Mcp(recipient.project.clone(), session);
+        self.park(key, recipient, None)
     }
     /// Park the Owner's lease-less wait as an external seat. It shares the
     /// session waits' capacity, commit wakes and shutdown; a newer wait for the
@@ -358,7 +370,10 @@ impl Waits {
     }
     pub(crate) fn interrupt(&self, session: &SessionId) -> Result<()> {
         for (key, signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
-            if matches!(key, WaitKey::Session(_, found) if found == session) {
+            if matches!(
+                key,
+                WaitKey::Session(_, found) | WaitKey::Mcp(_, found) if found == session
+            ) {
                 signal.cancelled.store(true, Ordering::Release);
                 signal.changed.notify_one();
             }
@@ -387,13 +402,21 @@ impl Waits {
             }
         }
         for (key, signal) in self.sessions.lock().map_err(|_| poisoned())?.iter() {
-            // A seat wait holds no session or credential; its reads re-check.
-            let WaitKey::Session(project, session) = key else {
-                continue;
-            };
-            if changes.affects(project, session, signal.credential) {
-                bells.insert(session.clone());
-                signal.changed.notify_one();
+            match key {
+                WaitKey::Session(project, session) => {
+                    if changes.affects(project, session, signal.credential) {
+                        bells.insert(session.clone());
+                        signal.changed.notify_one();
+                    }
+                }
+                WaitKey::Mcp(project, session) => {
+                    if changes.affects(project, session, signal.credential)
+                        || changes.credentials.iter().any(|(p, _)| p == project)
+                    {
+                        signal.changed.notify_one();
+                    }
+                }
+                WaitKey::Seat(_, _) => {}
             }
         }
         Ok(bells)

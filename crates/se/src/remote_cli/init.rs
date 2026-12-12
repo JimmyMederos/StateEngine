@@ -54,6 +54,8 @@ struct InitReport {
     destination: String,
     remote_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    remote_home: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     host: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project: Option<serde_json::Value>,
@@ -90,6 +92,7 @@ impl InitReport {
 struct InitArgs {
     destination: String,
     remote_path: String,
+    remote_home: Option<String>,
     alias: String,
     agent: Option<String>,
     allow_launch: bool,
@@ -135,6 +138,17 @@ pub fn validate_remote_path(path: &str) -> Result<()> {
         return Err(SeError::invalid(
             "remote path",
             "a non-empty path without NUL, control characters, double quotes, or trailing/space-escaped backslashes (at most 4096 bytes)",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_remote_home(path: &str) -> Result<()> {
+    validate_remote_path(path)?;
+    if path.len() > 1024 {
+        return Err(SeError::invalid(
+            "remote home",
+            "at most 1024 bytes so the saved SSH authorization command fits within its bound",
         ));
     }
     Ok(())
@@ -255,12 +269,17 @@ fn decode_args(m: &ArgMatches) -> Result<InitArgs> {
     if let Some(worker) = agent.as_deref() {
         validate_agent_name(worker)?;
     }
+    let remote_home = text(m, "remote_home");
+    if let Some(path) = remote_home.as_deref() {
+        validate_remote_home(path)?;
+    }
     let distribution = NativePath::from_local(
         std::env::current_exe().map_err(|_| invalid("a readable native distribution path"))?,
     )?;
     Ok(InitArgs {
         destination,
         remote_path,
+        remote_home,
         alias,
         agent,
         allow_launch: m.get_flag("allow_launch"),
@@ -279,6 +298,7 @@ fn execute<H: OwnerCommands + Presentation + 'static>(
         alias: args.alias.clone(),
         destination: args.destination.clone(),
         remote_path: args.remote_path.clone(),
+        remote_home: args.remote_home.clone(),
         host: None,
         project: None,
         agent: None,
@@ -346,6 +366,7 @@ async fn run_phases<H: OwnerCommands + Presentation + 'static>(
         &args.destination,
         &dist_path,
         &args.remote_path,
+        args.remote_home.as_deref(),
         args.agent.as_deref(),
     )
     .await;
@@ -439,6 +460,7 @@ async fn stage_and_pair<H: OwnerCommands + Presentation + 'static>(
             destination: args.destination.clone(),
             alias: args.alias.clone(),
             distribution: args.distribution.clone(),
+            remote_home: args.remote_home.clone(),
         },
         Arc::clone(cancelled),
     )
@@ -459,11 +481,17 @@ async fn init_remote_project(
     destination: &str,
     distribution: &Path,
     remote_path: &str,
+    remote_home: Option<&str>,
     agent: Option<&str>,
 ) -> Result<RemoteProjectInit> {
     let repo_flag = format!("--repo={remote_path}");
     let agent_flag = agent.map(|worker| format!("--agent={worker}"));
-    let mut init_args: Vec<&str> = vec!["init", &repo_flag, "--json"];
+    let mut init_args: Vec<&str> = Vec::with_capacity(6);
+    if let Some(home) = remote_home {
+        init_args.push("--home");
+        init_args.push(home);
+    }
+    init_args.extend(["init", &repo_flag, "--json"]);
     if let Some(flag) = agent_flag.as_deref() {
         init_args.push(flag);
     }
@@ -738,6 +766,9 @@ fn write_human(report: &InitReport, out: &mut impl Write) -> io::Result<()> {
             out,
             "Remote init for '{alias}' ({destination}:{remote_path}) {headline}:"
         )?;
+    }
+    if let Some(home) = report.remote_home.as_deref() {
+        writeln!(out, "  Remote home: {}", terminal::line(home))?;
     }
     for phase in &report.phases {
         writeln!(

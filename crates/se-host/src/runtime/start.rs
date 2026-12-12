@@ -151,6 +151,9 @@ impl HostedRuntime {
             ));
         }
         configuration.validate()?;
+        self.execution
+            .live_config
+            .set(configuration.clone(), None)?;
         self.configuration = Some(configuration);
         self.configuration_file = None;
         Ok(())
@@ -168,7 +171,10 @@ impl HostedRuntime {
                 "an absolute selected path",
             ));
         }
-        self.configure(configuration)?;
+        self.configure(configuration.clone())?;
+        self.execution
+            .live_config
+            .set(configuration, Some(file.clone()))?;
         self.configuration_file = Some(file);
         Ok(())
     }
@@ -424,6 +430,7 @@ fn launch(options: HostStart, blocking: BlockingPool, owned: Owned) -> Result<Ho
         owner: owned.owner.clone(),
         http_proofs: Arc::default(),
         state_directory: options.state_directory.clone(),
+        live_config: crate::harness_setup::live::LiveConfig::default(),
         reader: Arc::new(owned.reader),
         reads: owned.admission_reads.clone(),
         writer: writer.client(),
