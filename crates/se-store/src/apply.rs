@@ -45,6 +45,7 @@ pub(crate) struct ApplyAuthority<'a> {
     pub lease: &'a LeaseIdentity,
     pub remote_launch: Option<&'a crate::remote::LaunchAuthority>,
     pub local_creation: bool,
+    pub transition_floors: &'a [se_types::EventId],
 }
 pub(crate) fn natural(c: &Connection, e: &NewEvent) -> StoreResult<Option<i64>> {
     let scope = scope_key(c, &e.header.scope, false)?;
@@ -217,7 +218,9 @@ pub(crate) fn apply(
         body @ MessageSuperseded { .. } => {
             message::supersede(c, header, body, seq, revision, facts)?
         }
-        body @ WorkMessageSent { .. } => work_message::send(c, header, body, seq, revision, facts)?,
+        body @ WorkMessageSent { .. } => {
+            work_message::send(c, header, body, seq, revision, facts, authority)?
+        }
         body @ (MessageRead { .. } | MessageDismissed { .. } | MessageDelivered { .. }) => {
             work_message::mark(c, header, body, seq, revision)?
         }

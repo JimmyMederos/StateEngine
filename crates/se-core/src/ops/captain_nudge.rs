@@ -300,8 +300,14 @@ fn open_work<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Vec<(Ev
     let mut work = Vec::new();
     let mut cursor = None;
     loop {
-        let page =
-            super::assignment::list(super::assignment::AssignmentList { limit: 100, cursor }, cx)?;
+        let page = super::assignment::list(
+            super::assignment::AssignmentList {
+                limit: 100,
+                cursor,
+                status: super::assignment::AssignmentFilter::Open,
+            },
+            cx,
+        )?;
         cursor = page.page.next().cloned();
         work.extend(
             page.page

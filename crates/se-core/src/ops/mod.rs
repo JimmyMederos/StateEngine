@@ -7,7 +7,8 @@ pub use atlas::*;
 pub use atlas_hook::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
 pub mod assignment;
 pub use assignment::{
-    AssignmentAction, AssignmentList, AssignmentPage, AssignmentWrite, AssignmentWriteOutput,
+    AssignmentAction, AssignmentFilter, AssignmentList, AssignmentPage, AssignmentWrite,
+    AssignmentWriteOutput,
 };
 pub mod captain;
 pub mod captain_nudge;
@@ -268,7 +269,7 @@ ops! {
     CaptainSet => CaptainSet, CaptainSetOutput, key[idempotency_key], ("captain.set",leaf(&["captain","set"]),no_mcp("Only the owner can change the project captain; use se captain set from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.captain-set",Captain,&["J3"]);
     CaptainClear => CaptainClear, CaptainClearOutput, key[idempotency_key], ("captain.clear",leaf(&["captain","clear"]),no_mcp("Only the owner can clear the project captain; use se captain clear from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.captain-clear",Captain,&["J3"]);
     AssignmentWrite => AssignmentWrite, AssignmentWriteOutput, key[idempotency_key], ("assignment.write",leaf(&["assignment","write"]),tool("stateengine_assignment_write","Change an assignment","Open or transition an assignment and record the floor message."),Either,false,Never,Write,Project,HostForWrites,"se.assignment-write",Assignment,&["J3"]);
-    AssignmentList => AssignmentList, AssignmentPage, key[], ("assignment.list",leaf(&["assignment","list"]),tool("stateengine_assignment_list","List open assignments","List open project assignments."),Either,false,Never,Read,Project,None,"se.assignment-page",Assignment,&["J3"]);
+    AssignmentList => AssignmentList, AssignmentPage, key[], ("assignment.list",leaf(&["assignment","list"]),tool("stateengine_assignment_list","List project assignments","List project assignments (open by default; set status to closed or all to include finished work)."),Either,false,Never,Read,Project,None,"se.assignment-page",Assignment,&["J3"]);
     ChiefInit => ChiefInit, ChiefInitOutput, key[idempotency_key], ("chief.init",leaf(&["chief","init"]),no_mcp("Only the owner sets up the Chief of Staff; use se chief init from an owner terminal."),Owner,false,Never,Write,Home,HostForWrites,"se.chief-init",Chief,&["J3"]);
     ChiefShow => ChiefShow, ChiefShowOutput, key[], ("chief.show",leaf(&["chief","show"]),no_mcp("Only the owner inspects the Chief of Staff and its attached projects; use se chief show."),Owner,false,Never,Read,Home,None,"se.chief-show",Chief,&["J3"]);
     ChiefAttach => ChiefAttach, ChiefAttachOutput, key[idempotency_key], ("chief.attach",leaf(&["chief","attach"]),no_mcp("Only the project owner attaches a project to the Chief of Staff; use se chief attach from an owner terminal."),Owner,false,Never,Write,Project,HostForWrites,"se.chief-attach",Chief,&["J3"]);

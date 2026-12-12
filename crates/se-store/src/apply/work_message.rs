@@ -8,6 +8,7 @@ pub(super) fn send(
     seq: i64,
     revision: u64,
     facts: Value,
+    authority: &ApplyAuthority<'_>,
 ) -> StoreResult<()> {
     let EventBody::WorkMessageSent {
         message,
@@ -28,7 +29,11 @@ pub(super) fn send(
         ));
     }
     notification::require_schema(c, quiet)?;
-    work.validate().map_err(invalid)?;
+    if authority.transition_floors.contains(&header.event) {
+        work.validate_allow_empty().map_err(invalid)?;
+    } else {
+        work.validate().map_err(invalid)?;
+    }
     if refs.len() > 20
         || !super::MESSAGE_KINDS.contains(&kind.as_str())
         || (kind == "finding") != (work.action == se_types::WorkAction::Finding)

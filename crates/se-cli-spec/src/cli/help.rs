@@ -34,7 +34,7 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "captain.set" => "Set the project captain",
         "captain.clear" => "Clear the project captain",
         "assignment.write" => "Open or update an assignment",
-        "assignment.list" => "List open assignments",
+        "assignment.list" => "List project assignments (open by default; use --all or --status)",
         "captain.show" => "Show the project captain",
         "chief.init" => "Set up the Chief of Staff in its own coordination home",
         "chief.show" => "Show the Chief of Staff and the projects attached to it",

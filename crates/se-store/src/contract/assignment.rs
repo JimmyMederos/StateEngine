@@ -2,6 +2,15 @@
 use crate::contract::Actor;
 use se_types::{AgentId, EventId, ProjectId};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentListFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AssignmentState {

@@ -398,3 +398,611 @@ fn automated_finished_notice_labels_finishing_agent_instead_of_owner_to_owner() 
     assert_ne!(notice["from"]["name"], notice["to"]["name"], "{notice}");
     Ok(())
 }
+
+fn commit_assignment(
+    store: &mut SqliteDirect,
+    lease: &Lease,
+    scope: &ReadScope,
+    input: se_core::ops::AssignmentWrite,
+) -> Result<(se_core::ops::AssignmentWriteOutput, CommitReceipt), Box<dyn std::error::Error>> {
+    let kernel = Kernel::new(CallFacts {
+        event: event()?,
+        message: message()?,
+        agent: agent()?,
+        profile_event: event()?,
+        notification_event: event()?,
+        notification_message: message()?,
+        occurred_at_us: 1_700_000_000_000_000,
+        door: Door::Cli,
+    })?;
+    let mut read = store.snapshot(scope.clone())?;
+    let step = se_core::ops::assignment::write(
+        &kernel,
+        input,
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    )?;
+    read.close()?;
+    let se_core::commit::OpStep::Commit { batch, then } = step else {
+        return Err("expected assignment commit step".into());
+    };
+    let receipt = store.append(batch, lease)?;
+    let se_core::ports::Then::Assignment(then) = then else {
+        return Err("expected assignment continuation".into());
+    };
+    let mut read = store.snapshot(scope.clone())?;
+    let out = se_core::ops::assignment::committed(
+        then,
+        receipt.clone(),
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    )?;
+    read.close()?;
+    let se_core::ops::AnyOutput::AssignmentWrite(out) = out else {
+        return Err("expected AssignmentWrite output".into());
+    };
+    Ok((out.value, receipt))
+}
+
+fn write_input(
+    action: se_core::ops::AssignmentAction,
+    assignment: Option<se_types::EventId>,
+    assignee: Option<String>,
+    body: &str,
+    key: &str,
+) -> Result<se_core::ops::AssignmentWrite, Box<dyn std::error::Error>> {
+    Ok(se_core::ops::AssignmentWrite {
+        action,
+        assignment,
+        assignee,
+        body: body.into(),
+        idempotency_key: se_types::IdempotencyKey::new(key)?,
+    })
+}
+
+fn activate_seat(
+    f: &Fixture,
+    store: &mut SqliteDirect,
+    lease: &Lease,
+    who: &AgentId,
+    tag: &str,
+) -> Result<ReadScope, Box<dyn std::error::Error>> {
+    let ses = se_types::SessionId::from_parts(1_700_000_000_000 + serial(), [2; 10])?;
+    store.append(
+        f.batch(
+            f.owner_project(),
+            Some(request(tag)?),
+            vec![
+                EventBody::SessionPrepared {
+                    session: ses.clone(),
+                    agent: who.clone(),
+                    provider: Provider::Claude,
+                    surface: None,
+                    native_ref: format!("thread-{tag}"),
+                    consent: Consent::Suppressed,
+                    generation: 1,
+                    expected: Expected::Absent,
+                },
+                EventBody::SessionActivated {
+                    session: ses.clone(),
+                    expected: revision(1)?,
+                    incumbent: None,
+                    process: None,
+                    containment: ContainmentFact::NotLaunched,
+                    witnesses: Vec::new(),
+                },
+            ],
+        )?,
+        lease,
+    )?;
+    let mut scope = f.self_scope(who);
+    scope.admission.session = Some(ses);
+    Ok(scope)
+}
+
+fn agent_unread(
+    f: &Fixture,
+    store: &SqliteDirect,
+    who: &AgentId,
+) -> Result<u64, Box<dyn std::error::Error>> {
+    let mut snap = store.snapshot(f.self_scope(who))?;
+    let count = snap.message_count(query(Some(Actor::Agent(who.clone())), true))?;
+    snap.close()?;
+    Ok(count)
+}
+
+fn woke_agent(receipt: &CommitReceipt, who: &AgentId) -> bool {
+    receipt
+        .wakes
+        .iter()
+        .any(|w| w.principal == Actor::Agent(who.clone()))
+}
+
+#[test]
+fn default_init_config_omits_providers_grapt() -> Check {
+    se_proc::initialize_file_creation_owner()?;
+    let f = Fixture::new()?;
+    let repo = f.home.join("grapt-omit-repo");
+    std::fs::create_dir(&repo)?;
+    let init = se_cmd(
+        &f.options.state_directory,
+        &repo,
+        &["--json", "init", "--name", "clean"],
+    )?;
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let config = std::fs::read_to_string(f.options.state_directory.join("config.toml"))?;
+    assert!(
+        !config.contains("[providers.grapt]"),
+        "unexpected [providers.grapt] in:\n{config}"
+    );
+    Ok(())
+}
+
+#[test]
+fn assignment_self_transition_under_agent_captain_does_not_echo_sender() -> Check {
+    use se_core::ops::AssignmentAction as Act;
+    let f = Fixture::new()?;
+    let (mut store, lease) = f.direct()?;
+    let scope_a = activate_seat(&f, &mut store, &lease, &f.a, "seat-a")?;
+    let scope_b = activate_seat(&f, &mut store, &lease, &f.b, "seat-b")?;
+    store.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("cap-agent")?),
+            vec![EventBody::ProjectCaptainChanged {
+                project: f.project.clone(),
+                captain: Some(Actor::Agent(f.a.clone())),
+                expected: Expected::Absent,
+            }],
+        )?,
+        lease.as_ref(),
+    )?;
+    let (opened, r_open) = commit_assignment(
+        &mut store,
+        &lease,
+        &scope_a,
+        write_input(
+            Act::Open,
+            None,
+            Some(f.b.to_string()),
+            "Implement task",
+            "open-1",
+        )?,
+    )?;
+    assert!(woke_agent(&r_open, &f.b));
+    let (_, r_acc) = commit_assignment(
+        &mut store,
+        &lease,
+        &scope_b,
+        write_input(
+            Act::Accept,
+            Some(opened.assignment.clone()),
+            None,
+            "Accepted",
+            "accept-1",
+        )?,
+    )?;
+    assert!(!woke_agent(&r_acc, &f.b) && woke_agent(&r_acc, &f.a));
+    let (_, r_done) = commit_assignment(
+        &mut store,
+        &lease,
+        &scope_b,
+        write_input(
+            Act::Done,
+            Some(opened.assignment),
+            None,
+            "Finished task",
+            "done-1",
+        )?,
+    )?;
+    assert!(!woke_agent(&r_done, &f.b) && woke_agent(&r_done, &f.a));
+    assert_eq!(agent_unread(&f, &store, &f.b)?, 1);
+    assert_eq!(agent_unread(&f, &store, &f.a)?, 2);
+
+    // Agent captain closes f.b's assignment: f.b gets notified, captain gets no self-echo.
+    let (opened2, _) = commit_assignment(
+        &mut store,
+        &lease,
+        &scope_a,
+        write_input(
+            Act::Open,
+            None,
+            Some(f.b.to_string()),
+            "Second task",
+            "open-2",
+        )?,
+    )?;
+    let (_, r_cap) = commit_assignment(
+        &mut store,
+        &lease,
+        &scope_a,
+        write_input(
+            Act::Done,
+            Some(opened2.assignment),
+            None,
+            "Closed by captain",
+            "done-2",
+        )?,
+    )?;
+    assert!(!woke_agent(&r_cap, &f.a) && woke_agent(&r_cap, &f.b));
+    store.close()?;
+    Ok(())
+}
+
+#[test]
+fn assignment_self_transition_under_human_captain_does_not_echo_sender() -> Check {
+    use se_core::ops::AssignmentAction as Act;
+    let f = Fixture::new()?;
+    let (mut store, lease) = f.direct()?;
+    let scope_b = activate_seat(&f, &mut store, &lease, &f.b, "seat-b")?;
+    store.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("cap-owner")?),
+            vec![
+                EventBody::PrincipalRegistered {
+                    principal: Actor::Human(f.owner.clone()),
+                    kind: PrincipalKind::Human,
+                    owner: f.owner.clone(),
+                    created_by: None,
+                    name: "owner".into(),
+                    role: "owner".into(),
+                    ephemeral: None,
+                    expected: Expected::Absent,
+                },
+                EventBody::ProjectCaptainChanged {
+                    project: f.project.clone(),
+                    captain: Some(Actor::Human(f.owner.clone())),
+                    expected: Expected::Absent,
+                },
+            ],
+        )?,
+        lease.as_ref(),
+    )?;
+    let (opened, _) = commit_assignment(
+        &mut store,
+        &lease,
+        &f.scoped(Visibility::Owner),
+        write_input(
+            Act::Open,
+            None,
+            Some(f.b.to_string()),
+            "Owner task",
+            "open-3",
+        )?,
+    )?;
+    assert_eq!(agent_unread(&f, &store, &f.b)?, 1);
+    let (_, r_done) = commit_assignment(
+        &mut store,
+        &lease,
+        &scope_b,
+        write_input(
+            Act::Done,
+            Some(opened.assignment),
+            None,
+            "Reported to owner",
+            "done-3",
+        )?,
+    )?;
+    assert!(!woke_agent(&r_done, &f.b));
+    assert_eq!(agent_unread(&f, &store, &f.b)?, 1);
+    let mut o_read = store.snapshot(f.scoped(Visibility::Owner))?;
+    assert_eq!(
+        o_read.message_count(query(Some(Actor::Human(f.owner.clone())), true))?,
+        1
+    );
+    o_read.close()?;
+    store.close()?;
+    Ok(())
+}
+
+fn list_assignment_ids(
+    home: &Path,
+    repo: &Path,
+    project: &ProjectId,
+    extra: &[&str],
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut args = vec![
+        "--json",
+        "--project",
+        project.as_str(),
+        "assignment",
+        "list",
+    ];
+    args.extend_from_slice(extra);
+    let out = se_cmd(home, repo, &args)?;
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let page: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    let items = page["items"].as_array().ok_or("items")?;
+    Ok(items
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row["id"].as_str()?.to_owned(),
+                row["state"].as_str()?.to_owned(),
+            ))
+        })
+        .collect())
+}
+
+fn closed_count_for_agent(
+    store: &SqliteDirect,
+    project: &ProjectId,
+    who: &AgentId,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut snap = store.snapshot(ReadScope {
+        admission: Admission {
+            scope: Scope::Project(project.clone()),
+            actor: Actor::Agent(who.clone()),
+            session: None,
+            generation: store.info()?.incarnation,
+        },
+        visibility: Visibility::SelfOnly(who.clone()),
+    })?;
+    let page = snap.assignments(
+        se_store::assignment::AssignmentListFilter::Closed,
+        budget(20, 65536, None)?,
+    )?;
+    snap.close()?;
+    Ok(page.items().len())
+}
+
+fn seed_mixed_assignments(
+    home: &Path,
+    repo: &Path,
+    project: &ProjectId,
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    assert!(
+        se_cmd(
+            home,
+            repo,
+            &[
+                "--json",
+                "--project",
+                project.as_str(),
+                "captain",
+                "set",
+                "me"
+            ]
+        )?
+        .status
+        .success()
+    );
+    let open = |body: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let out = se_cmd(
+            home,
+            repo,
+            &[
+                "--json",
+                "--project",
+                project.as_str(),
+                "assignment",
+                "write",
+                "--action",
+                "open",
+                "--assignee",
+                "alpha",
+                "--body",
+                body,
+            ],
+        )?;
+        assert!(out.status.success());
+        Ok(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)?["assignment"]
+                .as_str()
+                .ok_or("id")?
+                .into(),
+        )
+    };
+    let (done_id, hb_id, open_id) = (
+        open("Task done")?,
+        open("Task handed back")?,
+        open("Task open")?,
+    );
+    for (action, id, body) in [
+        ("done", &done_id, "Completed"),
+        ("hand-back", &hb_id, "Returned"),
+    ] {
+        let out = se_cmd(
+            home,
+            repo,
+            &[
+                "--json",
+                "--project",
+                project.as_str(),
+                "assignment",
+                "write",
+                "--action",
+                action,
+                "--assignment",
+                id,
+                "--body",
+                body,
+            ],
+        )?;
+        assert!(out.status.success());
+    }
+    Ok((done_id, hb_id, open_id))
+}
+
+#[test]
+fn assignment_list_filters_closed_and_enforces_visibility() -> Check {
+    se_proc::initialize_file_creation_owner()?;
+    let help = Command::new(env!("CARGO_BIN_EXE_se"))
+        .args(["assignment", "list", "--help"])
+        .output()?;
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("--all") && help_text.contains("--status"),
+        "{help_text}"
+    );
+
+    let f = Fixture::new()?;
+    let repo = f.home.join("assign-list-repo");
+    std::fs::create_dir(&repo)?;
+    let init = se_cmd(
+        &f.options.state_directory,
+        &repo,
+        &["--json", "init", "--name", "alist"],
+    )?;
+    assert!(init.status.success());
+    let project: ProjectId = serde_json::from_slice::<serde_json::Value>(&init.stdout)?["project"]
+        ["id"]
+        .as_str()
+        .ok_or("project")?
+        .parse()?;
+    let add = |name: &str| -> Result<AgentId, Box<dyn std::error::Error>> {
+        let out = se_cmd(
+            &f.options.state_directory,
+            &repo,
+            &[
+                "--json",
+                "--project",
+                project.as_str(),
+                "agent",
+                "add",
+                name,
+            ],
+        )?;
+        assert!(out.status.success());
+        Ok(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)?["agent"]["id"]
+                .as_str()
+                .ok_or(name)?
+                .parse()?,
+        )
+    };
+    let (alpha_id, beta_id) = (add("alpha")?, add("beta")?);
+
+    for (extra, expected) in [
+        (&[][..], "No open assignments."),
+        (&["--status", "closed"][..], "No closed assignments."),
+        (&["--all"][..], "No assignments."),
+    ] {
+        let mut args = vec!["--project", project.as_str(), "assignment", "list"];
+        args.extend_from_slice(extra);
+        let out = se_cmd(&f.options.state_directory, &repo, &args)?;
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(expected));
+    }
+
+    let (done_id, hb_id, open_id) =
+        seed_mixed_assignments(&f.options.state_directory, &repo, &project)?;
+    let home = &f.options.state_directory;
+    assert_eq!(
+        list_assignment_ids(home, &repo, &project, &[])?,
+        vec![(open_id, "open".into())]
+    );
+    assert_eq!(
+        list_assignment_ids(home, &repo, &project, &["--status", "closed"])?,
+        vec![(done_id, "done".into()), (hb_id, "handed_back".into())]
+    );
+    assert_eq!(
+        list_assignment_ids(home, &repo, &project, &["--all"])?.len(),
+        3
+    );
+    assert_eq!(
+        list_assignment_ids(home, &repo, &project, &["--status", "all"])?.len(),
+        3
+    );
+
+    // Newly appointed captain beta must not see alpha's previously closed assignments.
+    assert!(
+        se_cmd(
+            home,
+            &repo,
+            &[
+                "--json",
+                "--project",
+                project.as_str(),
+                "captain",
+                "set",
+                "beta"
+            ]
+        )?
+        .status
+        .success()
+    );
+    let (store, lease) = open_existing(&f)?;
+    assert_eq!(closed_count_for_agent(&store, &project, &beta_id)?, 0);
+    assert_eq!(closed_count_for_agent(&store, &project, &alpha_id)?, 2);
+    store.close()?;
+    drop(lease);
+    Ok(())
+}
+
+#[test]
+fn msg_inbox_and_list_preserve_home_in_full_read_hints() -> Check {
+    se_proc::initialize_file_creation_owner()?;
+    let f = Fixture::new()?;
+    let repo = f.home.join("hint-repo");
+    std::fs::create_dir(&repo)?;
+    let init = se_cmd(
+        &f.options.state_directory,
+        &repo,
+        &["--json", "init", "--name", "hints"],
+    )?;
+    assert!(init.status.success());
+    let project_id: String = serde_json::from_slice::<serde_json::Value>(&init.stdout)?["project"]
+        ["id"]
+        .as_str()
+        .ok_or("project id")?
+        .into();
+    let long_body = "x".repeat(800);
+    let sent = se_cmd(
+        &f.options.state_directory,
+        &repo,
+        &[
+            "--json",
+            "--project",
+            &project_id,
+            "msg",
+            "send",
+            "owner",
+            &long_body,
+            "--kind",
+            "note",
+        ],
+    )?;
+    assert!(
+        sent.status.success(),
+        "send: {}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+
+    let home_str = f.options.state_directory.display().to_string();
+    for sub in ["list", "inbox"] {
+        let out = se_cmd(
+            &f.options.state_directory,
+            &repo,
+            &["--project", &project_id, "msg", sub],
+        )?;
+        assert!(
+            out.status.success(),
+            "msg {sub}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let hint = text
+            .lines()
+            .find(|line| line.contains("Body preview; read the full message:"))
+            .ok_or_else(|| format!("missing full-read hint in msg {sub}:\n{text}"))?;
+        assert!(
+            hint.contains("--home") && hint.contains(&home_str),
+            "msg {sub} hint dropped --home ({home_str}): {hint}"
+        );
+    }
+    Ok(())
+}

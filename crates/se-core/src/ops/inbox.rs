@@ -43,7 +43,16 @@ impl Validate for MessageInbox {
     }
 }
 pub fn read<R: Snapshot>(input: MessageInbox, cx: &mut Cx<'_, R>) -> Result<MessagePage> {
-    let mut page = super::message::list(input.query(), cx)?;
+    read_at_home(input, None, cx)
+}
+
+/// Read unread inbox mail; the full-message hint names `home` when selected.
+pub fn read_at_home<R: Snapshot>(
+    input: MessageInbox,
+    home: Option<&std::path::Path>,
+    cx: &mut Cx<'_, R>,
+) -> Result<MessagePage> {
+    let mut page = super::message::list_at_home(input.query(), home, cx)?;
     page.view.op = "inbox".into();
     page.view.r#box = "inbox".into();
     Ok(page)

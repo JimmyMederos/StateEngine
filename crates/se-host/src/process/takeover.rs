@@ -414,7 +414,13 @@ impl LaunchCoordinator {
 
 fn job_names(jobs: &[TakeoverJob]) -> String {
     jobs.iter()
-        .map(|job| format!("PID {}: {}", job.pid, job.command.escape_debug()))
+        .map(|job| {
+            format!(
+                "PID {}: {}",
+                job.pid,
+                se_types::terminal::line(&job.command)
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }

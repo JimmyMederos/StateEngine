@@ -276,7 +276,7 @@ impl Kernel {
             AnyOp::HistorySearch(input) => plan_history_search(input, cx),
             AnyOp::EventRead(input) => complete_step(crate::ops::event::read(input, cx)),
             AnyOp::MessageList(input) => plan_message_list(self, input, cx),
-            AnyOp::MessageInbox(input) => plan_message_inbox(input, cx),
+            AnyOp::MessageInbox(input) => plan_message_inbox(self, input, cx),
             AnyOp::DiagnosticBundle(_)
             | AnyOp::StoreRestore(_)
             | AnyOp::HarnessAdd(_)

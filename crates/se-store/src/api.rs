@@ -348,6 +348,11 @@ pub trait Snapshot {
     /// none is set or the recorded one is retired or absent.
     fn active_captain(&mut self) -> StoreResult<Read<Option<Actor>>>;
     fn assignment(&mut self, id: EventId) -> StoreResult<Read<ProjectionRecord>>;
+    fn assignments(
+        &mut self,
+        filter: crate::assignment::AssignmentListFilter,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>>;
     fn open_assignments(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>>;
     fn held_assignments(
         &mut self,

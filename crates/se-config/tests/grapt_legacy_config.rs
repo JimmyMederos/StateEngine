@@ -37,3 +37,15 @@ fn provider_names_and_config_keys_accept_both_spellings() -> Check {
     assert_eq!(Provider::Grapt.id(), "grapt");
     Ok(())
 }
+
+#[test]
+fn default_providers_omit_unconfigured_grapt_entry() -> Check {
+    let saved = serde_json::to_value(Providers::default())?;
+    assert!(
+        saved.get("grapt").is_none(),
+        "default providers should omit unconfigured grapt: {saved}"
+    );
+    assert!(saved.get("claude").is_some());
+    assert!(saved.get("codex").is_some());
+    Ok(())
+}

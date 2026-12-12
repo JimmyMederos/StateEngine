@@ -666,7 +666,7 @@ pub(super) fn assignments(
     out: &mut impl Write,
 ) -> io::Result<()> {
     if value.page.items().is_empty() && value.page.window().complete() {
-        writeln!(out, "No open assignments.")?;
+        writeln!(out, "{}", value.status.unwrap_or_default().empty_label())?;
     }
     for row in value.page.items() {
         let assignee = row

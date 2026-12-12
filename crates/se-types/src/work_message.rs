@@ -28,7 +28,13 @@ pub struct WorkAddressing {
 
 impl WorkAddressing {
     pub fn validate(&self) -> Result<()> {
-        if !(1..=20).contains(&self.addressees.len()) {
+        self.validate_min(1)
+    }
+    pub fn validate_allow_empty(&self) -> Result<()> {
+        self.validate_min(0)
+    }
+    fn validate_min(&self, min: usize) -> Result<()> {
+        if self.addressees.len() < min || self.addressees.len() > 20 {
             return Err(SeError::invalid(
                 "work.addressees",
                 "1..20 distinct canonical agent IDs",

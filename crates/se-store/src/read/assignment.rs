@@ -3,11 +3,13 @@
 use super::*;
 
 impl SqliteSnapshot {
-    pub(super) fn read_open_assignments(
+    pub(super) fn read_assignments(
         &mut self,
+        status: crate::assignment::AssignmentListFilter,
         assignee: Option<&AgentId>,
         budget: ReadBudget,
     ) -> StoreResult<Page<ProjectionRecord>> {
+        use crate::assignment::AssignmentListFilter as Filter;
         self.require_local_port()?;
         if self.info.schema_version < 16 {
             return Err(fail(
@@ -16,9 +18,20 @@ impl SqliteSnapshot {
             ));
         }
         let p = self.project_bytes()?;
-        let mut filter = "project_id=? AND state IN ('open','working','blocked')".to_string();
-        let mut keys = vec![rusqlite::types::Value::Blob(p)];
+        let state_clause = match status {
+            Filter::Open => " AND state IN ('open','working','blocked')",
+            Filter::Closed => " AND state IN ('done','handed_back')",
+            Filter::All => "",
+        };
         let own = self.self_agent();
+        if assignee.is_none()
+            && !matches!(status, Filter::Open)
+            && let Some(agent) = own
+        {
+            return self.read_self_assignments(p, state_clause, status, &agent, budget);
+        }
+        let mut filter = format!("project_id=?{state_clause}");
+        let mut keys = vec![rusqlite::types::Value::Blob(p)];
         let assignee = match (assignee, own.as_ref()) {
             (None, Some(agent)) if !self.is_assignment_captain(agent)? => Some(agent),
             (assignee, _) => assignee,
@@ -28,6 +41,104 @@ impl SqliteSnapshot {
             filter.push_str(" AND assignee_id=?");
         }
         self.list_heads("assignments", "opened_seq", &filter, keys, budget)
+    }
+
+    fn read_self_assignments(
+        &mut self,
+        project: Vec<u8>,
+        state_clause: &str,
+        status: crate::assignment::AssignmentListFilter,
+        agent: &AgentId,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>> {
+        const CHUNK: i64 = 64;
+        let deadline = query::deadline(&budget)?;
+        let agent_key = self.agent_bytes(agent)?;
+        let binding = format!(
+            "live:assignments:self:{status:?}:{}:{agent_key:?}",
+            codec::encode(&self.scope.admission.scope)?
+        );
+        let (h, after) = self.window(&budget, &binding, true)?;
+        let sql = format!(
+            "SELECT revision,last_seq,opened_seq FROM assignments WHERE project_id=?{state_clause} AND opened_seq>? ORDER BY opened_seq LIMIT ?"
+        );
+        let (mut items, mut bytes, mut last, mut cursor, mut stop) =
+            (Vec::new(), 0u64, after, after, StopReason::Exhausted);
+        'scan: loop {
+            let params = vec![
+                rusqlite::types::Value::Blob(project.clone()),
+                rusqlite::types::Value::Integer(i64::try_from(cursor).map_err(invalid)?),
+                rusqlite::types::Value::Integer(CHUNK),
+            ];
+            let rows = self.query_seqs_before(&sql, params, deadline)?;
+            let count = rows.len();
+            if count == 0 {
+                break;
+            }
+            for (revision, seq, sort) in rows {
+                query::check_deadline(deadline)?;
+                cursor = sort;
+                let (row_assignee, state): (Vec<u8>, String) = self
+                    .db
+                    .query_row(
+                        "SELECT assignee_id,state FROM assignments WHERE project_id=? AND opened_seq=?",
+                        crate::sql_value::sql_params![project, sort as i64],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(|error| self.read_sql(error))?;
+                if row_assignee != agent_key && !self.captain_may_inspect(agent, &state, seq)? {
+                    continue;
+                }
+                if items.len() == budget.page.limit.get() as usize {
+                    stop = StopReason::ItemLimit;
+                    break 'scan;
+                }
+                let current = self.record(seq)?;
+                let original = (sort != seq as u64)
+                    .then(|| self.record(sort as i64).map(Box::new))
+                    .transpose()?;
+                let cost = query::event_size(&current)?
+                    + original
+                        .as_ref()
+                        .map(|e| query::event_size(e))
+                        .transpose()?
+                        .unwrap_or(0);
+                if bytes + cost > u64::from(budget.page.max_bytes.get()) {
+                    if items.is_empty() {
+                        return Err(query::budget_failure(
+                            &budget,
+                            cost,
+                            "first head exceeds page bytes",
+                        ));
+                    }
+                    stop = StopReason::ByteLimit;
+                    break 'scan;
+                }
+                bytes += cost;
+                last = sort;
+                items.push(ProjectionRecord {
+                    revision: codec::revision(revision)?,
+                    original,
+                    current,
+                });
+            }
+            if (count as i64) < CHUNK {
+                break;
+            }
+        }
+        self.page(
+            items,
+            &budget,
+            &binding,
+            page::PageFacts {
+                h,
+                after,
+                last,
+                bytes,
+                stop,
+                remaining: None,
+            },
+        )
     }
 
     pub(super) fn read_active_captain(&mut self) -> StoreResult<Read<Option<Actor>>> {
