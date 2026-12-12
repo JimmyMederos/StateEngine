@@ -90,8 +90,10 @@ impl LaunchCoordinator {
     }
 
     /// When a non-owner agent's session ends (outside host shutdown), stop its
-    /// active ephemeral children so each child's own `SessionEnded` path finishes
-    /// cleanly without retiring live helpers mid-task during `se down`.
+    /// active ephemeral descendants at every level, all at once, so each
+    /// helper's own `SessionEnded` path finishes without retiring live helpers
+    /// mid-task during `se down`. The whole subtree shares this one budget and
+    /// costs about one grace window, however deep it is.
     /// Caps cascade work at half of the parent's remaining stop budget (at most
     /// 15s) and never propagates errors, so `retire_files` and native release
     /// always keep enough budget to settle the parent.
@@ -118,15 +120,9 @@ impl LaunchCoordinator {
         let Ok(children) = self.all_active_ephemeral_agents(project, &bound).await else {
             return;
         };
-        let parent_actor = Actor::Agent(parent.clone());
-        for child in children {
-            if self.stopping.load(Ordering::Acquire) || bound.remaining().is_err() {
-                break;
-            }
-            if child.created_by.as_ref() != Some(&parent_actor) {
-                continue;
-            }
-            if let Err(failure) = self
+        let below = descendants(children, Actor::Agent(parent.clone()));
+        let stops = below.iter().map(|child| async {
+            let stopped = self
                 .stop_ephemeral_jobs(
                     project,
                     &child.agent,
@@ -134,15 +130,16 @@ impl LaunchCoordinator {
                     owned::OneShotExit::ParentEnded,
                     &bound,
                 )
-                .await
-            {
+                .await;
+            if let Err(failure) = stopped {
                 diagnostic!(
                     "Parent-ended cascade could not stop ephemeral child {}: {}",
                     child.agent,
                     failure.body
                 );
             }
-        }
+        });
+        futures_util::future::join_all(stops).await;
     }
 
     /// Startup and deadline-driven sweep: stop and retire ephemeral agents whose
@@ -527,6 +524,27 @@ impl LaunchCoordinator {
             .await?;
         Ok(())
     }
+}
+
+/// `parent`'s temporary descendants among `active`, at most
+/// `MAX_DELEGATION_DEPTH` levels down.
+fn descendants(active: Vec<EphemeralAgentRecord>, parent: Actor) -> Vec<EphemeralAgentRecord> {
+    let (mut rest, mut above, mut levels) = (active, vec![parent], Vec::new());
+    while !above.is_empty() && levels.len() < se_store::MAX_DELEGATION_DEPTH as usize {
+        let (level, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|record| {
+            record
+                .created_by
+                .as_ref()
+                .is_some_and(|by| above.contains(by))
+        });
+        rest = others;
+        above = level
+            .iter()
+            .map(|record| Actor::Agent(record.agent.clone()))
+            .collect();
+        levels.push(level);
+    }
+    levels.into_iter().flatten().collect()
 }
 
 async fn run_ephemeral_ttl_loop(

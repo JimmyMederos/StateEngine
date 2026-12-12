@@ -574,6 +574,14 @@ impl LaunchCoordinator {
             .await?;
         work.retirement.session_retired = true;
         self.proofs.remove(&work.meta.session)?;
+        // Helpers stop first, so their notices reach this agent before it retires.
+        Box::pin(self.cascade_parent_ended(
+            &work.meta.project.id,
+            &work.meta.agent.id,
+            &work.meta.lifecycle,
+            deadline,
+        ))
+        .await;
         if work.meta.ephemeral_one_shot {
             let live_reason = match work.one_shot_exit {
                 owned::OneShotExit::Natural => Some(se_store::RetirementReason::Completed),
@@ -601,14 +609,6 @@ impl LaunchCoordinator {
                 )
                 .await;
             }
-        } else {
-            Box::pin(self.cascade_parent_ended(
-                &work.meta.project.id,
-                &work.meta.agent.id,
-                &work.meta.lifecycle,
-                deadline,
-            ))
-            .await;
         }
         Ok(())
     }

@@ -9,6 +9,8 @@ pub const DEFAULT_MAX_ACTIVE_PER_PARENT: u32 = 4;
 pub const MAX_ACTIVE_PER_PARENT: u32 = 16;
 pub const DEFAULT_TTL_SECONDS: u32 = 3_600;
 pub const MAX_TTL_SECONDS: u32 = 86_400;
+pub const DEFAULT_MAX_DEPTH: u32 = 2;
+pub const MAX_DELEGATION_DEPTH: u32 = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +28,11 @@ pub struct DelegationConfig {
     /// Default TTL backstop in seconds for delegated children (default 3600, max 86400).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u32>,
+    /// How many levels of temporary agents a tree may hold below its Owner or
+    /// saved root (default 2, max 4): at 2, a temporary child may start one
+    /// more level of temporary helpers, which may not start any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
     /// Owner-authored `(provider, profile)` allowlist for agent-initiated delegation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<DelegationAllowEntry>,
@@ -46,6 +53,7 @@ impl DelegationConfig {
     pub fn is_default(&self) -> bool {
         self.max_active_per_parent.is_none()
             && self.ttl_seconds.is_none()
+            && self.max_depth.is_none()
             && self.allow.is_empty()
             && self.remote_allow.is_empty()
             && !self.allow_captain_owner_profiles
@@ -58,6 +66,10 @@ impl DelegationConfig {
 
     pub fn ttl_seconds(&self) -> u32 {
         self.ttl_seconds.unwrap_or(DEFAULT_TTL_SECONDS)
+    }
+
+    pub fn max_depth(&self) -> u32 {
+        self.max_depth.unwrap_or(DEFAULT_MAX_DEPTH)
     }
 
     pub(super) fn validate(&self, profiles: &BTreeMap<String, Profile>) -> Result<()> {
@@ -77,6 +89,15 @@ impl DelegationConfig {
             return Err(invalid(
                 "delegation.ttl_seconds",
                 "expected an integer in 1..=86400 seconds",
+            ));
+        }
+        if self
+            .max_depth
+            .is_some_and(|v| !(1..=MAX_DELEGATION_DEPTH).contains(&v))
+        {
+            return Err(invalid(
+                "delegation.max_depth",
+                "expected an integer in 1..=4",
             ));
         }
         validate_list("delegation.allow", &self.allow, profiles)?;

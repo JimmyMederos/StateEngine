@@ -41,8 +41,9 @@ fn owner_delegated_temporary_agents_finish_once_and_keep_honest_outcomes() -> Ch
 }
 
 /// Protects: agent delegation through the public doors. The allowlist gates
-/// only delegation, never a saved child; a child cannot delegate again; and a
-/// parent's end retires its running child ParentEnded with a matching notice.
+/// only delegation, never a saved child; a child delegates one more level and
+/// that grandchild cannot go deeper; and a parent's end retires its running
+/// child and grandchild ParentEnded with matching notices.
 #[test]
 fn agent_delegated_temporary_agents_enforce_allowlist_depth_and_parent_end() -> Check {
     run_case("agent")

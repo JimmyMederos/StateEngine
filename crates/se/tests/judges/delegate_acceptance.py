@@ -226,24 +226,41 @@ def run_agent(f):
     assert launched["state"] == "running", launched
     print("ok 8 - delegation and direct creation require the allowlist, and an approved child launches",
           flush=True)
+    # Default [delegation].max_depth = 2: the child (depth 1) starts a
+    # grandchild (depth 2), whose own attempt at depth 3 is refused.
     nested = delegated(f, "a9", "nest", recipient=True)
     attempt = wait_json(f.repo / "child-a9-nested.json", seconds=60)
-    reply = json.dumps(attempt["reply"])
-    assert attempt["reply"]["result"]["isError"] and "depth limit is 1" in reply, attempt
+    assert not attempt["reply"]["result"].get("isError"), attempt
+    grandchild = attempt["reply"]["result"]["structuredContent"]["agent_id"]
+    deeper = wait_json(f.repo / "child-a9g-nested.json", seconds=60)
+    reply = json.dumps(deeper["reply"])
+    assert deeper["reply"]["result"]["isError"] and "depth limit is 2" in reply, deeper
+    found = completed_with_notice(f, grandchild, "a9g")
+    assert found["payload"]["to"]["id"] == nested["agent_id"], found["payload"]
+    (f.repo / "release-a9").touch()
     notice = completed_with_notice(f, nested["agent_id"], "a9")
     assert notice["payload"]["to"]["id"] == f.agent, notice["payload"]
-    print("ok 9 - an allowlisted agent delegates, its child cannot delegate again, "
-          "and the parent receives the notice", flush=True)
+    print("ok 9 - an allowlisted agent's child delegates a grandchild that cannot go deeper, "
+          "and each parent receives its own child's notice", flush=True)
 
-    held = delegated(f, "a10", "hold", recipient=True)
-    child_ready(f, "a10")
+    held = delegated(f, "a10", "nesthold", recipient=True)
+    started = wait_json(f.repo / "child-a10-nested.json", seconds=60)
+    assert not started["reply"]["result"].get("isError"), started
+    below = started["reply"]["result"]["structuredContent"]["agent_id"]
+    child_ready(f, "a10g")
     f.ok("--project", f.project, "--key", str(uuid.uuid4()), "stop", f.agent)
-    row = until(lambda: retirement(f, held["agent_id"]), "parent-ended retirement")
-    assert row["payload"]["reason"] == "parent_ended", row
-    found = until(lambda: notices(f, held["agent_id"]), "parent-ended notice")
-    text = found[0]["payload"]["body"]["text"]
-    assert "stopped because its parent session ended" in text and " finished." not in text, text
-    print("ok 10 - a parent's end retires its running child ParentEnded with a matching notice", flush=True)
+    # The whole tree stops at once; a grandchild whose parent retired first
+    # reports to the Owner instead.
+    for agent, parent, owner_ok in ((held["agent_id"], f.agent, False), (below, held["agent_id"], True)):
+        row = until(lambda: retirement(f, agent), "parent-ended retirement")
+        assert row["payload"]["reason"] == "parent_ended", row
+        found = until(lambda: notices(f, agent), "parent-ended notice")
+        text = found[0]["payload"]["body"]["text"]
+        assert "stopped because its parent session ended" in text and " finished." not in text, text
+        to = found[0]["payload"]["to"]["id"]
+        assert to == parent or (owner_ok and to.startswith("hu_")), found[0]["payload"]
+    print("ok 10 - a parent's end retires its running child and grandchild ParentEnded "
+          "with matching notices", flush=True)
 
 
 def run_capture_off(f):
@@ -274,7 +291,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=False)
     cases = [
         ("owner", lambda f: append_config(f, "[delegation]\nmax_active_per_parent = 2\n"), run_owner),
-        ("agent", lambda f: append_config(f, "[delegation]\nmax_active_per_parent = 2\n"), run_agent),
+        # The running saved child counts in the parent's tree beside two temporary levels.
+        ("agent", lambda f: append_config(f, "[delegation]\nmax_active_per_parent = 3\n"), run_agent),
         ("capture-off", lambda f: edit_config(f, "[capture]\nenabled = true", "[capture]\nenabled = false"),
          run_capture_off),
     ]

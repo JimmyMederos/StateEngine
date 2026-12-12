@@ -18,8 +18,8 @@ pub mod harness;
 mod providers;
 pub use acp::{AcpConfig, reserved_environment_name, valid_environment_name};
 pub use delegation::{
-    DEFAULT_MAX_ACTIVE_PER_PARENT, DEFAULT_TTL_SECONDS, DelegationAllowEntry, DelegationConfig,
-    MAX_ACTIVE_PER_PARENT, MAX_TTL_SECONDS,
+    DEFAULT_MAX_ACTIVE_PER_PARENT, DEFAULT_MAX_DEPTH, DEFAULT_TTL_SECONDS, DelegationAllowEntry,
+    DelegationConfig, MAX_ACTIVE_PER_PARENT, MAX_DELEGATION_DEPTH, MAX_TTL_SECONDS,
 };
 pub use providers::{ProviderConfig, Providers};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

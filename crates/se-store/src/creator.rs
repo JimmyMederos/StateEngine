@@ -1,7 +1,8 @@
 //! Agent control over another project agent, read inside one transaction or
 //! snapshot: the active project captain (lifecycle and resume of saved
-//! agents), or a creator's current can-create grant plus the immutable direct
-//! created_by relation (lifecycle only).
+//! agents), a creator's current can-create grant plus the immutable direct
+//! created_by relation (lifecycle only), or a temporary creator over its own
+//! temporary helpers while its tree's root still authorizes delegation.
 use crate::{codec, error::*, identity::*, *};
 use rusqlite::{Connection, OptionalExtension};
 use se_types::AgentId;
@@ -39,7 +40,8 @@ pub(crate) fn require(
     let creator_key = key(c, "agent", creator.as_str(), scope, false)?;
     // An identity this project has no record of holds no authority here; it
     // is never read as an unretired agent.
-    let Some((creator_retired, _)) = crate::captain::agent_flags(c, project, &creator_key)? else {
+    let Some((creator_retired, temporary)) = crate::captain::agent_flags(c, project, &creator_key)?
+    else {
         return Err(refused(
             "the acting agent is not registered in this project",
             "Ask the project Owner to run this from their own terminal.".into(),
@@ -58,6 +60,16 @@ pub(crate) fn require(
             target,
             captain,
             creator_retired,
+            target_flags,
+        );
+    }
+    if temporary {
+        return temporary_creator(
+            c,
+            (project, scope),
+            &creator_key,
+            creator_retired,
+            target,
             target_flags,
         );
     }
@@ -108,6 +120,43 @@ pub(crate) fn require(
             format!("Ask the project Owner or the target's actual creator to run this{hint}."),
         )),
     }
+}
+
+/// A temporary agent launches, stops, wakes, cancels and retires only the
+/// temporary helpers it created itself, never a saved seat or another
+/// creator's helper, and only while every agent above it is unretired and the
+/// tree's root (the Owner, or a saved agent holding its current create grant)
+/// still authorizes delegation.
+fn temporary_creator(
+    c: &Connection,
+    (project, scope): (&[u8], &[u8]),
+    creator: &[u8],
+    retired: bool,
+    target: &[u8],
+    target_flags: Option<(bool, bool)>,
+) -> StoreResult<()> {
+    if retired {
+        return Err(refused(
+            "a retired temporary agent controls no other agent",
+            "Ask the project Owner to run this from their own terminal.".into(),
+        ));
+    }
+    if !matches!(target_flags, Some((_, true)))
+        || created_by(c, project, target)?.as_deref() != Some(creator)
+    {
+        return Err(refused(
+            "a temporary agent controls only the temporary helpers it created",
+            "Ask the project Owner or the target's actual creator to run this.".into(),
+        ));
+    }
+    crate::delegation::walk(
+        c,
+        (project, scope),
+        creator,
+        None,
+        crate::MAX_DELEGATION_DEPTH,
+    )
+    .map(|_| ())
 }
 
 /// Only the active captain reopens another agent's saved conversation, and
