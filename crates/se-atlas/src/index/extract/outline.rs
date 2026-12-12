@@ -449,6 +449,30 @@ pub fn find_word(text: &str, word: &str) -> Option<usize> {
     })
 }
 
+/// Every whole-identifier byte range of `word` in `text`.
+pub(crate) fn find_words(text: &str, word: &str, case_exact: bool) -> Vec<(usize, usize)> {
+    if word.is_empty() || text.len() < word.len() {
+        return Vec::new();
+    }
+    let (lower_t, lower_w);
+    let (hay, needle) = if case_exact {
+        (text, word)
+    } else {
+        lower_t = text.to_ascii_lowercase();
+        lower_w = word.to_ascii_lowercase();
+        (lower_t.as_str(), lower_w.as_str())
+    };
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    hay.match_indices(needle)
+        .filter_map(|(start, _)| {
+            let end = start + needle.len();
+            let left = start == 0 || !text[..start].chars().next_back().is_some_and(is_id);
+            let right = end == text.len() || !text[end..].chars().next().is_some_and(is_id);
+            (left && right).then_some((start, end))
+        })
+        .collect()
+}
+
 struct Frame {
     symbol: Option<usize>,
     kind: Option<SymbolKind>,

@@ -6,11 +6,11 @@
 //! is contained to that file and reported as `EXTRACT_FAILED`.
 mod c_family;
 pub mod covers;
-mod declared;
+pub(crate) mod declared;
 mod go;
 pub mod imports;
 mod js_ts;
-mod lex;
+pub(crate) mod lex;
 mod markup;
 mod outline;
 mod python;
@@ -18,8 +18,8 @@ mod rust;
 pub mod tokens;
 
 pub use declared::display_name;
-pub(crate) use outline::parents_first;
 pub use outline::{Accuracy, Symbol, SymbolKind, find_word};
+pub(crate) use outline::{find_words, parents_first};
 use std::{borrow::Cow, collections::HashMap, fmt};
 
 /// File flag bits stored in `files.flags`.
@@ -95,6 +95,15 @@ pub fn is_module_source(path: &str) -> bool {
             | Grammar::Kotlin
             | Grammar::CSharp
             | Grammar::Zig
+    )
+}
+
+/// True when the path holds prose or structured data rather than executable
+/// source code.
+pub(crate) fn is_prose_or_data(path: &str) -> bool {
+    matches!(
+        Grammar::detect(path),
+        Grammar::Markdown | Grammar::Text | Grammar::Json | Grammar::Toml | Grammar::Yaml
     )
 }
 

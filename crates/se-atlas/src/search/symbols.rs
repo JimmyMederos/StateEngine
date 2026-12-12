@@ -1,7 +1,16 @@
 //! Symbol definitions from the index: those a matched word names, those a
 //! literal names (`app-server`, `QueryReader::new`, `Reader.open`), and the
 //! labelled guesses offered when nothing matched.
-use crate::index::{Result, extract::SymbolKind, store::ReadSnapshot};
+use crate::index::{
+    Result,
+    extract::{
+        SymbolKind,
+        declared::{norm_segment, parse_qualified, qualifiers_match},
+        display_name,
+    },
+    store::ReadSnapshot,
+};
+use crate::query::target::ancestor_names;
 use crate::search::{
     Hit, HitField, HitSource, MatchKind, Scope,
     confirm::Covers,
@@ -24,21 +33,12 @@ const BY_NAME: &str =
 /// Definitions named `?1` whose parent matches `?2` (exact or trailing `::` / `.`
 /// segment), or top-level definitions whose path matches module name `?3` (empty
 /// when non-ASCII so Rust's Unicode check decides).
-const BY_NAME_IN_CONTEXT: &str = "SELECT s.file, s.line, s.kind, s.sig, v.tok, f.path
- FROM sym s JOIN files f ON f.id = s.file
- LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab v ON v.id = p.name
- WHERE s.name=?1
-   AND (
-     v.tok = ?2
-     OR (length(v.tok) >= length(?2) + 2 AND substr(v.tok, -length(?2) - 2) = '::' || ?2)
-     OR (length(v.tok) >= length(?2) + 1 AND substr(v.tok, -length(?2) - 1) = '.' || ?2)
-     OR (s.parent IS NULL AND (
-       ?3 = ''
-       OR instr('/' || lower(f.path), '/' || ?3 || '.') > 0
-       OR instr('/' || lower(f.path), '/' || ?3 || '/') > 0
-       OR substr('/' || lower(f.path), -length(?3) - 1) = '/' || ?3
-     ))
-   )
+const BY_NAME_IN_CONTEXT: &str = "SELECT s.file, s.line, s.kind, s.sig, s.parent, f.path
+ FROM sym s JOIN files f ON f.id = s.file LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab v ON v.id = p.name
+ WHERE s.name=?1 AND (v.tok = ?2
+   OR (length(v.tok) >= length(?2) + 2 AND substr(v.tok, -length(?2) - 2) = '::' || ?2)
+   OR (length(v.tok) >= length(?2) + 1 AND substr(v.tok, -length(?2) - 1) = '.' || ?2)
+   OR (s.parent IS NULL AND (?3 = '' OR instr(lower(replace(f.path, '-', '_')), ?3) > 0)))
  ORDER BY s.file, s.line LIMIT ?4";
 
 /// The limit applies before the scope filter, so a filtered search reads
@@ -96,6 +96,10 @@ pub(crate) fn token_hits(
                 continue;
             };
             let mut candidate = candidate(plan, &row, symbol, file);
+            candidate.exact_case = plan
+                .query_exact_word
+                .as_deref()
+                .is_some_and(|w| display_name(Some(&candidate.text), &w.to_ascii_lowercase()) == w);
             plan.apply(&mut candidate, token.covers, token.hit);
             candidate.full_compact = token.full;
             candidates.add(candidate);
@@ -149,27 +153,36 @@ pub(crate) fn literal_hits(
                 found.push(symbol);
             }
         }
-        if let Some((parent, name)) = qualified(&literal.text)
-            && let Some(id) = snapshot.token_id(name)?
+        let (qualifiers, qname) = parse_qualified(&literal.text);
+        let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !qualifiers.is_empty()
+            && word(qname)
+            && qualifiers.iter().all(|q| word(q))
+            && let Some(id) = snapshot.token_id(qname)?
         {
-            let path_needle = if parent.is_ascii() { parent } else { "" };
-            let named = in_context.query_map(
-                rusqlite::params![id, parent, path_needle, cap + 1],
-                |row| {
+            let last = qualifiers.last().copied().unwrap_or("");
+            let last_norm = norm_segment(last);
+            let path_needle = if last.eq_ignore_ascii_case("crate") || !last_norm.is_ascii() {
+                ""
+            } else {
+                last_norm.as_str()
+            };
+            let named =
+                in_context.query_map(rusqlite::params![id, last, path_needle, cap + 1], |row| {
                     Ok((
                         symbol_row(row)?,
-                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<i64>>(4)?,
                         row.get::<_, String>(5)?,
                     ))
-                },
-            )?;
+                })?;
             for (seen, symbol) in named.enumerate() {
-                let (symbol, parent_name, path) = symbol?;
+                let (symbol, parent_id, path) = symbol?;
                 if seen >= cap_usize {
                     truncated = true;
                     break;
                 }
-                if qualifies(parent, parent_name.as_deref(), &path) {
+                let ancestors = ancestor_names(snapshot, parent_id)?;
+                if qualifiers_match(&qualifiers, &path, &ancestors).is_some() {
                     found.push(symbol);
                 }
             }
@@ -198,44 +211,6 @@ pub(crate) fn literal_hits(
         }
     }
     Ok((files, truncated))
-}
-
-/// `(parent, name)` of a qualified literal such as `queryreader::new` or
-/// `reader.open`, cut at its last `::` or `.`.
-fn qualified(text: &str) -> Option<(&str, &str)> {
-    let cut = |separator: &str| text.rfind(separator).map(|at| (at, separator.len()));
-    let (at, width) = [cut("::"), cut(".")]
-        .into_iter()
-        .flatten()
-        .max_by_key(|(at, _)| *at)?;
-    let parent = last_segment(&text[..at]);
-    let name = &text[at + width..];
-    let word =
-        |part: &str| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_');
-    (word(parent) && word(name)).then_some((parent, name))
-}
-
-/// Whether `parent`, a qualifier's last segment, names a definition's parent
-/// symbol or, for a top-level definition, its module: the file (`store.rs`)
-/// or its directory (`store/mod.rs`, a Go package).
-fn qualifies(parent: &str, parent_name: Option<&str>, path: &str) -> bool {
-    if let Some(name) = parent_name {
-        return last_segment(name) == parent;
-    }
-    let mut components = path.rsplit('/');
-    let file = components.next().unwrap_or(path);
-    let stem = file.split('.').next().unwrap_or(file);
-    let directory = components.next().unwrap_or_default();
-    [stem, directory]
-        .iter()
-        .any(|module| module.to_lowercase() == parent)
-}
-
-/// The last `::` or `.` segment of a name (`crate::store::reader` gives
-/// `reader`).
-fn last_segment(name: &str) -> &str {
-    let tail = name.rsplit("::").next().unwrap_or(name);
-    tail.rsplit('.').next().unwrap_or(tail)
 }
 
 /// Up to three labelled close spellings, each placed at its first symbol
@@ -312,22 +287,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qualified_literals_cut_at_their_last_separator() {
-        assert_eq!(qualified("queryreader::new"), Some(("queryreader", "new")));
+    fn qualified_literals_match_symbols_and_modules() {
         assert_eq!(
-            qualified("crate::store::reader.open"),
-            Some(("reader", "open"))
+            parse_qualified("queryreader::new"),
+            (vec!["queryreader"], "new")
         );
-        assert_eq!(qualified("self.conn.run"), Some(("conn", "run")));
-        assert_eq!(qualified("a::"), None);
-        assert_eq!(qualified("open the door"), None);
-        assert_eq!(qualified("->"), None);
-        assert_eq!(last_segment("crate::cache::connection"), "connection");
-        assert!(!qualifies("reader", Some("crate::queryreader"), "a.rs"));
-        assert!(qualifies("queryreader", Some("crate::queryreader"), "a.rs"));
-        assert!(qualifies("store", None, "src/Store.rs"));
-        assert!(qualifies("store", None, "src/store/mod.rs"));
-        assert!(!qualifies("store", Some("reader"), "src/store.rs"));
+        assert_eq!(
+            parse_qualified("crate::store::reader.open"),
+            (vec!["store", "reader"], "open")
+        );
+        assert!(qualifiers_match(&["reader"], "a.rs", &["crate::queryreader".into()]).is_none());
+        assert!(qualifiers_match(&["store"], "src/store/mod.rs", &[]).is_some());
+        assert!(qualifiers_match(&["store"], "src/store.rs", &["reader".into()]).is_none());
     }
 
     #[test]

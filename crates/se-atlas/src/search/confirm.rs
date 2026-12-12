@@ -9,7 +9,7 @@
 use crate::index::{
     IndexError, Result,
     custody::{FULL_READ_LIMIT, GuardedOpen, IndexSourceRoot},
-    extract::{char_prefix, tokens::boundary},
+    extract::{Grammar, char_prefix, lex, tokens::boundary},
 };
 use crate::search::{SearchOutcome, rank::TermHit};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -257,6 +257,61 @@ pub(crate) fn read_lines(
         },
         Err(_) => FileRead::Failed,
     }
+}
+
+/// Read `path` through custody and feed `(grammar, line, raw, code, comments_only)`
+/// to `on_line`, stopping after [`LINES_PER_FILE`] kept lines.
+pub(crate) fn read_masked_lines(
+    root: &IndexSourceRoot,
+    path: &str,
+    keep_strings: bool,
+    mut on_line: impl FnMut(Grammar, u32, &str, &str, Option<&str>) -> bool,
+) -> FileRead {
+    let mut file = match root.open_guarded_file(path) {
+        Ok(GuardedOpen::File(f)) => f,
+        Ok(GuardedOpen::Absent) => return FileRead::Absent,
+        Ok(GuardedOpen::Denied | GuardedOpen::Refused) => return FileRead::Refused,
+        Err(_) => return FileRead::Failed,
+    };
+    let (size, mut buf) = (file.opened_revision().size, Vec::new());
+    if (&mut file)
+        .take(FULL_READ_LIMIT)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return FileRead::Failed;
+    }
+    let (bytes, mut partial) = (buf.len() as u64, size > FULL_READ_LIMIT);
+    if buf[..buf.len().min(8 * 1024)].contains(&0) {
+        return FileRead::Done { bytes, partial };
+    }
+    let lossy = String::from_utf8_lossy(&buf);
+    let raw = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
+    let (grammar, mut kept) = (Grammar::detect(path), 0usize);
+    let masked = lex::mask_for(grammar, raw);
+    let comments = keep_strings.then(|| lex::mask_comments_for(grammar, raw));
+    let mut c_iter = comments.as_deref().map(|s| s.split('\n'));
+    for (idx, (r, c)) in raw.split('\n').zip(masked.split('\n')).enumerate() {
+        let cm = c_iter
+            .as_mut()
+            .and_then(Iterator::next)
+            .map(|s| s.trim_end_matches('\r'));
+        let n = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if on_line(
+            grammar,
+            n,
+            r.trim_end_matches('\r'),
+            c.trim_end_matches('\r'),
+            cm,
+        ) {
+            kept += 1;
+            if kept >= LINES_PER_FILE {
+                partial = true;
+                break;
+            }
+        }
+    }
+    FileRead::Done { bytes, partial }
 }
 
 /// The trimmed text of a line as shown in a hit.

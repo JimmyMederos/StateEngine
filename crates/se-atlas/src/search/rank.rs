@@ -13,6 +13,8 @@ use std::collections::HashMap;
 const FULL_COMPACT_BONUS: i64 = 500;
 const ALL_TERMS_BONUS: i64 = 300;
 const COVERAGE_BONUS: i64 = 100;
+const EXACT_CASE_BONUS: i64 = 40;
+const COMMENT_LINE_PENALTY: i64 = 50;
 /// Bytes charged per hit beyond its path and text.
 const HIT_OVERHEAD: usize = 32;
 
@@ -55,6 +57,8 @@ pub(crate) struct Candidate {
     pub text: String,
     pub terms: Vec<Option<TermHit>>,
     pub full_compact: bool,
+    pub exact_case: bool,
+    pub comment_line: bool,
 }
 
 impl Candidate {
@@ -68,6 +72,8 @@ impl Candidate {
             text: String::new(),
             terms: vec![None; terms],
             full_compact: false,
+            exact_case: false,
+            comment_line: false,
         }
     }
 
@@ -104,6 +110,8 @@ impl Candidate {
         if self.full_compact {
             score += FULL_COMPACT_BONUS;
         }
+        score += i64::from(self.exact_case) * EXACT_CASE_BONUS
+            - i64::from(self.comment_line && self.field == HitField::Body) * COMMENT_LINE_PENALTY;
         score
     }
 
@@ -134,6 +142,8 @@ impl Candidate {
             }
         }
         self.full_compact |= other.full_compact;
+        self.exact_case |= other.exact_case;
+        self.comment_line &= self.field == HitField::Body;
     }
 }
 

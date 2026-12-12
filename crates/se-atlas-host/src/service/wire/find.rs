@@ -513,7 +513,9 @@ fn mode_of(matched: MatchKind) -> SearchMode {
 
 fn method(field: HitField, matched: MatchKind) -> FindMethod {
     match field {
-        HitField::Symbol if matches!(matched, MatchKind::Exact) => FindMethod::ExactName,
+        HitField::Symbol if matches!(matched, MatchKind::Exact | MatchKind::Literal) => {
+            FindMethod::ExactName
+        }
         HitField::Symbol => FindMethod::SplitIdentifier,
         HitField::Path => FindMethod::MetadataFts,
         HitField::Signature | HitField::Body => FindMethod::Text,

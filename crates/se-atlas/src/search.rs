@@ -26,6 +26,7 @@ mod live;
 mod query;
 mod rank;
 mod read;
+pub(crate) mod ref_lines;
 mod regex;
 mod symbols;
 
@@ -146,9 +147,9 @@ impl HitField {
     pub fn penalty(self) -> u8 {
         match self {
             Self::Symbol => 0,
-            Self::Path => 5,
-            Self::Signature => 10,
-            Self::Body => 15,
+            Self::Path => 10,
+            Self::Signature => 20,
+            Self::Body => 30,
         }
     }
 }
