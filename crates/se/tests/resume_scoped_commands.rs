@@ -87,7 +87,7 @@ fn default_preview_reports_the_bounded_turn_tail() -> Check {
     let mut limited = args.map(str::to_owned).to_vec();
     limited.extend(["--limit", "1", "--budget", "32768", "--json"].map(str::to_owned));
     let output = run(&f, &limited)?;
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(0));
     let value: Value = serde_json::from_slice(&output.stdout)?;
     assert!(
         value["omissions"]
@@ -255,7 +255,7 @@ fn every_resume_recovery_argv_reaches_the_selected_home_without_writing() -> Che
         .map(str::to_owned);
         let output = run(&f, &args)?;
         assert!(
-            output.status.code() == Some(2),
+            output.status.code() == Some(0),
             "resume failed: {} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

@@ -216,6 +216,16 @@ impl NativeStateFiles {
         os::create_directories(root)?;
         Self::open(root)
     }
+    /// Explicit `se init` home initialization only: like [`Self::create`], but
+    /// on Windows may apply the protected DACL to an existing strictly empty,
+    /// non-reparse directory owned by the exact current user.
+    pub fn create_or_adopt_empty(root: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        windows::create_directories_adopting_empty(root)?;
+        #[cfg(not(windows))]
+        os::create_directories(root)?;
+        Self::open(root)
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }

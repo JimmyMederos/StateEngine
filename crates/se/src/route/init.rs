@@ -162,7 +162,7 @@ fn acquire_setup_lease(cx: &Bootstrap) -> Result<SetupLease> {
         }
     };
     observed.authorize("project.init", observed.os_owner(), false, false)?;
-    let files = Files::create(&cx.home).map_err(|e| store_error(&e))?;
+    let files = Files::create_or_adopt_empty(&cx.home).map_err(|e| store_error(&e))?;
     drop(before);
     if let Some(lease) = DirectLease::acquire_setup(
         files,

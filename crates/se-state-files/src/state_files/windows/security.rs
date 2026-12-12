@@ -530,7 +530,14 @@ pub(super) fn open_or_protect_empty_root(path: &Path, layout: Layout) -> Result<
             path,
         ));
     }
-    Ok(writable)
+    let readonly = super::open_with_layout(path, true, false, true, 0, layout)?;
+    if super::metadata_for(&readonly, path, true, layout)? != identity {
+        return Err(unsafe_path(
+            "pre-created state directory changed after applying protected DACL",
+            path,
+        ));
+    }
+    Ok(readonly)
 }
 
 /// Read-only check used by `se init` pre-flight inspection: true only when

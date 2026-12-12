@@ -97,12 +97,6 @@ impl SqliteSnapshot {
             self.append_agent_membership(&agent, &win, &mut sql, &mut params)?;
         }
         append_history_kind_filters(query, exact_session.is_some(), &mut sql, &mut params);
-        if let Some(text) = search {
-            sql.push_str(
-                " AND (EXISTS(SELECT 1 FROM payloads p WHERE p.event_seq=e.seq AND p.encoding='utf8' AND p.field IN ('body','statement','rationale','reason') AND se_contains_ci(p.content,?)=1) OR EXISTS(SELECT 1 FROM erased_fields ef WHERE ef.event_seq=e.seq))",
-            );
-            params.push(Value::Text(text.to_lowercase()));
-        }
         sql.push_str(if exact_session.is_some() {
             " ORDER BY t.event_seq"
         } else {

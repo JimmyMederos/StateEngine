@@ -298,16 +298,17 @@ pub(crate) async fn execute_harness_add(
             },
         )));
     }
-    let (state_dir, live) = (context.state_directory.clone(), context.live_config.clone());
-    let (output, updated) = context
+    let (state_dir, live, custody) = (
+        context.state_directory.clone(),
+        context.live_config.clone(),
+        context.custody.get().cloned(),
+    );
+    let output = context
         .blocking
         .run(BlockingClass::Foreground, deadline, move || {
-            add_harness_blocking(&state_dir, &live, input)
+            add_harness_blocking(&state_dir, &live, custody.as_deref(), input)
         })
         .await?;
-    if let Some(custody) = context.custody.get() {
-        custody.reload_configuration(updated)?;
-    }
     Ok(ExecutedCall {
         host_phases: Default::default(),
         output: output.into(),
@@ -327,29 +328,27 @@ pub(crate) async fn ensure_harness_for_owner(
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
     require_owner(admission, "harness.reload")?;
-    let (state_dir, live, name) = (
+    let (state_dir, live, custody, name) = (
         context.state_directory.clone(),
         context.live_config.clone(),
+        context.custody.get().cloned(),
         harness.to_owned(),
     );
-    let updated = context
+    context
         .blocking
         .run(BlockingClass::Foreground, deadline, move || {
-            ensure_harness_blocking(&state_dir, &live, provider, &name)
+            ensure_harness_blocking(&state_dir, &live, custody.as_deref(), provider, &name)
         })
-        .await?;
-    if let Some(custody) = context.custody.get() {
-        custody.reload_configuration(updated.clone())?;
-    }
-    Ok(updated)
+        .await
 }
 
 #[cfg(feature = "listener")]
 fn add_harness_blocking(
     state_dir: &Path,
     live: &LiveConfig,
+    custody: Option<&dyn crate::runtime::CustodyExecutor>,
     input: HarnessAdd,
-) -> Result<(HarnessAddOutput, ConfigFile)> {
+) -> Result<HarnessAddOutput> {
     input.validate()?;
     let _guard = live
         .write_lock
@@ -418,24 +417,25 @@ fn add_harness_blocking(
         ));
     }
     publish_bytes(state_dir, &path, pin, prior.as_deref(), bytes.as_bytes())?;
-    live.replace(updated.clone())?;
-    Ok((
-        HarnessAddOutput {
-            name: input.name,
-            command: input.command,
-            arguments: input.arguments,
-            environment: input.environment,
-            profile,
-            configuration: path.display().to_string(),
-        },
-        updated,
-    ))
+    if let Some(custody) = custody {
+        custody.reload_configuration(updated.clone())?;
+    }
+    live.replace(updated)?;
+    Ok(HarnessAddOutput {
+        name: input.name,
+        command: input.command,
+        arguments: input.arguments,
+        environment: input.environment,
+        profile,
+        configuration: path.display().to_string(),
+    })
 }
 
 #[cfg(feature = "listener")]
 fn ensure_harness_blocking(
     state_dir: &Path,
     live: &LiveConfig,
+    custody: Option<&dyn crate::runtime::CustodyExecutor>,
     provider: Option<Provider>,
     harness: &str,
 ) -> Result<ConfigFile> {
@@ -455,6 +455,9 @@ fn ensure_harness_blocking(
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
     let (observed, prior) = load_observed_config(&mut pin)?;
     if observed.harnesses.contains_key(harness) {
+        if let Some(custody) = custody {
+            custody.reload_configuration(observed.clone())?;
+        }
         live.replace(observed.clone())?;
         return Ok(observed);
     }
@@ -469,6 +472,9 @@ fn ensure_harness_blocking(
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
     parsed.validate()?;
     publish_bytes(state_dir, &path, pin, prior.as_deref(), bytes.as_bytes())?;
+    if let Some(custody) = custody {
+        custody.reload_configuration(parsed.clone())?;
+    }
     live.replace(parsed.clone())?;
     Ok(parsed)
 }

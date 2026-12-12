@@ -107,7 +107,7 @@ def check(f, agent, arm, hit, pins):
         # Exit 2: the release is recorded while the exit stays unproved.
         assert code == 2 and '"result":"ownership-released"' in output, (attempt, code, output)
     assert not gone(pin), "a release never signals"
-    history = f.ok(*scope, "history", "--agent", f.agent, "--limit", "100")
+    history = f.ok(*scope, "history", "--agent", f.agent, "--all", "--limit", "100")
     kept = [item["payload"] for item in history["items"]
             if item["payload"].get("metadata", {}).get("kind") == "acp-interrupted-prefix"]
     saved = json.dumps(kept)
