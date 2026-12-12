@@ -115,7 +115,7 @@ impl LaunchCoordinator {
             && status.value.removal.is_none()
             && status.value.scope != se_core::ops::status::COORDINATION_HOME_SCOPE
         {
-            status.value.atlas = if !self.options.configuration.atlas.enabled {
+            status.value.atlas = if !self.live_configuration().atlas.enabled {
                 let mut view = se_core::ops::status::atlas_view(Ok(Read::Absent {
                     checked: "Atlas is disabled in this host configuration.".into(),
                 }));

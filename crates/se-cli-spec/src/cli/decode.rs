@@ -696,6 +696,12 @@ fn decode_assignment(
                 .parse()
                 .map_err(|_| SeError::invalid("limit", "1..100"))?,
             cursor: text(m, "cursor").map(Cursor::new).transpose()?,
+            status: match (flag(m, "all"), text(m, "status").as_deref()) {
+                (true, _) | (false, Some("all")) => AssignmentFilter::All,
+                (false, None | Some("open")) => AssignmentFilter::Open,
+                (false, Some("closed")) => AssignmentFilter::Closed,
+                (false, Some(_)) => return Err(SeError::invalid("status", "open, closed, or all")),
+            },
         }),
         _ => return Ok(None),
     };

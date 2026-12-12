@@ -21,7 +21,7 @@ impl LaunchCoordinator {
         let now = tokio::time::Instant::now();
         let idle_since = state.mail.idle_since.unwrap_or(now);
         state.mail.idle_since = state.mail.idle.then_some(idle_since);
-        let (interval, attempts) = self.options.configuration.runtime.captain_nudge().ok()??;
+        let (interval, attempts) = self.live_configuration().runtime.captain_nudge().ok()??;
         if job.mail_pending.load(Ordering::Acquire) || state.mail.flight.is_some() {
             return None;
         }

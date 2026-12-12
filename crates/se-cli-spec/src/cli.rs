@@ -1,6 +1,7 @@
 //! Clap consumes the operation catalogue; no filesystem or ambient configuration is read here.
 mod chief;
 mod remote;
+use crate::number;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use remote::command as remote_command;
 pub use remote::parse_remote_target;
@@ -623,9 +624,19 @@ fn input_command_ops(name: &str, c: Command) -> Command {
             .arg(
                 value("limit")
                     .default_value("20")
-                    .help("Maximum assignments in this page"),
+                    .help("Maximum assignments per page"),
             )
-            .arg(value("cursor").help("Cursor from a previous page of this same read")),
+            .arg(value("cursor").help("Cursor from a previous page of this read"))
+            .arg(
+                toggle("all")
+                    .conflicts_with("status")
+                    .help("Include closed assignments"),
+            )
+            .arg(
+                value("status")
+                    .value_parser(["open", "closed", "all"])
+                    .help("Filter: open, closed, or all"),
+            ),
         "captain.set" => {
             c.arg(positional("captain", 1, true).help("Registered agent name or ID, or me"))
         }
@@ -788,9 +799,4 @@ pub(crate) fn is_group(path: &[String]) -> bool {
             .iter()
             .filter_map(|meta| leaf(meta))
             .any(|registered| registered.len() > path.len() && starts(registered))
-}
-fn number(m: &ArgMatches, id: &str) -> Result<u16> {
-    required(m, id)?
-        .parse()
-        .map_err(|_| SeError::invalid(id, "a bounded positive integer"))
 }

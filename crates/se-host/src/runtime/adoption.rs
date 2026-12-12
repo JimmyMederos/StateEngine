@@ -133,9 +133,10 @@ impl HostedRouter {
         deadline: &Deadline,
     ) -> Result<()> {
         let selected = agent.clone();
-        let config = self.context.configuration_snapshot()?.unwrap_or_default();
+        let context = self.context.clone();
         let batch = self
             .adoption_read(owner.clone(), deadline, move |_, cx| {
+                let config = context.refresh_configuration()?.unwrap_or_default();
                 match cx
                     .read
                     .principal(Actor::Agent(selected.clone()))

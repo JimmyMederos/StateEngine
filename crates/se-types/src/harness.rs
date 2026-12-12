@@ -39,7 +39,7 @@ macro_rules! with_harness_registry {
                 selectable: true, seed_profile: false,
                 detached_no_approval: true
             };
-            Grapt grapt [] [] ["secode" "SeCode"] {
+            Grapt grapt [] [#[serde(skip_serializing_if = "is_default_provider")]] ["secode" "SeCode"] {
                 id: "grapt", title: "Grapt", selection_title: "Grapt",
                 driver: "grapt-native", command: "grapt",
                 selectable: true, seed_profile: true,

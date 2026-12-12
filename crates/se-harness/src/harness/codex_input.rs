@@ -437,12 +437,56 @@ pub fn invocation_naming(
     })
 }
 
-/// Where a login's shared app-server listens: the path the stock server takes
-/// for `--listen unix://` under that login's home.
+/// Where the stock server listens for `--listen unix://` under `codex_home`.
+/// Kept for adopting pre-existing records that did not record an explicit path.
 pub fn control_socket(codex_home: &std::path::Path) -> std::path::PathBuf {
     codex_home
         .join("app-server-control")
         .join("app-server-control.sock")
+}
+
+/// Where this StateEngine home's managed Codex app-server listens for `codex_home`.
+///
+/// Keyed by `(state_home, codex_home)` so this home's managed server never
+/// collides with an external Codex desktop app or another StateEngine home
+/// sharing the same login. On Unix, falls back to `socket_root` and the short
+/// per-user temporary root when `state_home` is too deep for `sun_path`.
+pub fn scoped_control_socket(
+    state_home: &std::path::Path,
+    socket_root: &std::path::Path,
+    codex_home: &std::path::Path,
+) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    const LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
+    let mut hasher = Sha256::new();
+    let home_bytes = state_home.as_os_str().as_encoded_bytes();
+    let login_bytes = codex_home.as_os_str().as_encoded_bytes();
+    hasher.update((home_bytes.len() as u64).to_le_bytes());
+    hasher.update(home_bytes);
+    hasher.update((login_bytes.len() as u64).to_le_bytes());
+    hasher.update(login_bytes);
+    let key = se_types::hex_lower(&hasher.finalize());
+    let short = &key[..16];
+    let preferred = state_home.join("cs").join(short).join("s");
+    if preferred.as_os_str().as_encoded_bytes().len() <= LIMIT {
+        return preferred;
+    }
+    #[cfg(unix)]
+    {
+        let dir = format!("se-cxs-{short}");
+        let under_runtime = socket_root.join(&dir).join("s");
+        if under_runtime.as_os_str().as_encoded_bytes().len() <= LIMIT {
+            return under_runtime;
+        }
+        se_proc::native_ipc::UnixSocketPaths::short_provider_root()
+            .join(&dir)
+            .join("s")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket_root;
+        preferred
+    }
 }
 
 /// The agent's own process forwards to its login's shared app-server. The host

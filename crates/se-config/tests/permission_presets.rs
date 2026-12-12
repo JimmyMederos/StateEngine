@@ -22,11 +22,37 @@ fn markers_select_only_their_own_test_commands() {
         "pytest -k slow",
         "npm test",
         "python -m pytest",
+        "py -m pytest -q",
     ] {
         assert!(mixed.allows(command), "{command}");
     }
     assert!(!mixed.allows("cargo test"));
     assert!(se_config::permission_preset::test_markers().any(|m| m == "pyproject.toml"));
+}
+
+#[test]
+fn root_python_test_files_enable_pytest_and_windows_launcher() {
+    for entry in ["test_cart.py", "cart_test.py", "test_cart_test.py"] {
+        let found = TestCommands::detect_entries([entry]);
+        for command in [
+            "pytest",
+            "python -m pytest",
+            "python3 -m pytest",
+            "py -m pytest",
+        ] {
+            assert!(found.allows(command), "{entry} should allow {command}");
+        }
+    }
+    for entry in [
+        "cart.py",
+        "test.py",
+        "test_.py",
+        "_test.py",
+        "test_cart.txt",
+    ] {
+        let found = TestCommands::detect_entries([entry]);
+        assert_eq!(found.commands().count(), 0, "{entry} should not match");
+    }
 }
 
 #[test]

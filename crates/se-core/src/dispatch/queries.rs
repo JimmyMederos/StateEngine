@@ -100,8 +100,11 @@ pub(super) fn plan_message_list<R: Snapshot>(
 }
 
 pub(super) fn plan_message_inbox<R: Snapshot>(
+    kernel: &Kernel,
     input: crate::ops::MessageInbox,
     cx: &mut Cx<'_, R>,
 ) -> Result<PlanStep> {
-    Ok(OpStep::Complete(crate::ops::inbox::read(input, cx)?.into()))
+    Ok(OpStep::Complete(
+        crate::ops::inbox::read_at_home(input, kernel.command_home.as_deref(), cx)?.into(),
+    ))
 }

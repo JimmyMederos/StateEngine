@@ -41,7 +41,12 @@ const RULES: &[(&[&str], &[&str])] = &[
             "conftest.py",
             "tests",
         ],
-        &["pytest", "python -m pytest", "python3 -m pytest"],
+        &[
+            "pytest",
+            "python -m pytest",
+            "python3 -m pytest",
+            "py -m pytest",
+        ],
     ),
     (&["uv.lock"], &["uv run pytest"]),
     (&["package.json"], &["npm test", "npm run test"]),
@@ -68,7 +73,15 @@ const RULES: &[(&[&str], &[&str])] = &[
     (&["go.mod"], &["go test"]),
 ];
 
-/// Every marker name detection asks about, each a direct child of the root.
+/// Whether a repo-root file name is a pytest module (`test_*.py` or `*_test.py`).
+pub fn is_python_test_file(name: &str) -> bool {
+    name.strip_prefix("test_")
+        .and_then(|s| s.strip_suffix(".py"))
+        .is_some_and(|s| !s.is_empty())
+        || name.strip_suffix("_test.py").is_some_and(|s| !s.is_empty())
+}
+
+/// Every fixed marker name detection asks about, each a direct child of the root.
 pub fn test_markers() -> impl Iterator<Item = &'static str> {
     RULES
         .iter()
@@ -88,6 +101,20 @@ impl TestCommands {
             }
         }
         Self(found)
+    }
+    /// Detect from repo-root entry names (fixed markers and `test_*.py`/`*_test.py`).
+    pub fn detect_entries<'a>(entries: impl IntoIterator<Item = &'a str>) -> Self {
+        let mapped: Vec<_> = entries
+            .into_iter()
+            .map(|e| {
+                if is_python_test_file(e) {
+                    "conftest.py"
+                } else {
+                    e
+                }
+            })
+            .collect();
+        Self::detect(|marker| mapped.contains(&marker))
     }
     /// Each allowed prefix, a space-separated argument list.
     pub fn commands(self) -> impl Iterator<Item = &'static str> {

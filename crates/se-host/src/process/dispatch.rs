@@ -184,7 +184,8 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
 
     fn import_profiles(&self) -> se_types::Result<Vec<se_store::Profile>> {
         use se_config::config_policy::{EffectiveSandbox, Provider};
-        let providers = match self.options.configuration.launch.provider {
+        let configuration = self.live_configuration();
+        let providers = match configuration.launch.provider {
             Provider::Claude => [Provider::Claude, Provider::Codex, Provider::Grapt],
             Provider::Codex => [Provider::Codex, Provider::Claude, Provider::Grapt],
             Provider::Grapt => [Provider::Grapt, Provider::Claude, Provider::Codex],
@@ -204,10 +205,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
             })
             .into_iter()
             .map(|(provider, stored)| {
-                let profile = self
-                    .options
-                    .configuration
-                    .resolve_profile("default", provider, false)?;
+                let profile = configuration.resolve_profile("default", provider, false)?;
                 let permission = match profile.sandbox {
                     EffectiveSandbox::ReadOnly => se_store::PermissionProfile::ReadOnly,
                     EffectiveSandbox::WorkspaceWrite => se_store::PermissionProfile::WorkspaceWrite,

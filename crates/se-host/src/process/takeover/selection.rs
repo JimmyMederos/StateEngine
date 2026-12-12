@@ -173,35 +173,43 @@ impl LaunchCoordinator {
                 .await
             {
                 Ok(report) => format!(
-                    "{} scoped jobs: {}. Scope: {}",
+                    "{} scoped jobs: {}. Scope: {}.",
                     report.jobs_remaining.len(),
                     job_names(&report.jobs_remaining),
-                    report.scope
+                    se_types::terminal::line(report.scope.trim_end_matches('.'))
                 ),
                 Err(failure) => format!(
-                    "job inventory unavailable: {failure}; this is not an empty-job observation"
+                    "job inventory unavailable: {failure}; this is not an empty-job observation."
                 ),
             };
             let root = match &identity.instance {
                 se_store::RecordedIdentity::Present(root) => format!(
-                    "recorded root PID {} / executable {:?}",
+                    "recorded root PID {} / executable {}",
                     root.fields().pid,
                     root.fields()
                         .executable
                         .to_local()
-                        .map(|path| path.display().to_string())
+                        .map(|path| se_types::terminal::line(&path.display().to_string())
+                            .into_owned())
                         .unwrap_or_else(|failure| format!("unreadable path: {failure}"))
                 ),
                 se_store::RecordedIdentity::Absent { reason } => {
-                    format!("root identity absent: {}", reason.escape_debug())
+                    format!("root identity absent: {}", se_types::terminal::line(reason))
                 }
                 se_store::RecordedIdentity::Unreadable { cause } => {
-                    format!("root identity unreadable: {}", cause.escape_debug())
+                    format!(
+                        "root identity unreadable: {}",
+                        se_types::terminal::line(cause)
+                    )
                 }
             };
+            let session = identity
+                .session
+                .as_ref()
+                .map_or_else(|| "no active session".into(), |id| format!("session {id}"));
             observed.push(format!(
-                "Lifecycle {} / session {:?} / {root}: {jobs}",
-                identity.record, identity.session
+                "Lifecycle {} / {session} / {root}: {jobs}",
+                identity.record
             ));
         }
         for session_record in &plan.control.sessions {
@@ -225,14 +233,15 @@ impl LaunchCoordinator {
         if observed.is_empty() {
             observed.push("The complete control inventory has active session bindings without an unreleased native lifecycle; their retained cleanup must finish before replacement.".into());
         }
+        let summary = observed.join("\n");
+        let suffix = if summary.ends_with('.') { "" } else { "." };
         confirmation(
             plan,
             &self.options.home,
             format!(
-                "{} active session bindings; {} managed lifecycles. {} No process was stopped.",
+                "{} active session bindings; {} managed lifecycles. {summary}{suffix} No process was stopped.",
                 plan.control.sessions.len(),
                 plan.control.processes.len(),
-                observed.join("\n")
             ),
         )
         .unwrap_or_else(|failure| failure)

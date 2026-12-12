@@ -93,6 +93,8 @@ pub fn completion_notice_batch<R: Snapshot>(
     if let Some(excerpt) = excerpt {
         text.push_str("\n\nFinal response excerpt:\n");
         text.push_str(&excerpt);
+    } else if input.capture == CaptureOutcome::Verified {
+        text.push_str("\n\nNo assistant reply was captured before exit.");
     }
     let key: IdempotencyKey = format!("ephemeral-complete-{}", input.child_session).parse()?;
     let notice = EventBody::MessageSent {

@@ -563,7 +563,7 @@ impl LaunchCoordinator {
         };
         let session = work.meta.session.clone();
         let active = work.session.active;
-        let outcome = reason.clone();
+        let outcome = one_shot_outcome_detail(work, &reason);
         self.store
             .commit(
                 work.cleanup_admission.clone(),
@@ -654,6 +654,63 @@ fn grace_window(options: &ProcessConfiguration, deadline: &Deadline) -> Result<D
             ProcessOptions::DEFAULT_STOP_GRACE_MS,
         ))),
     }
+}
+
+/// Fold any observed ACP protocol failure, permission refusal, binding failure,
+/// or cleanup/custody failure into the one-shot completion notice outcome so
+/// failed delegated workers never retire silently.
+fn one_shot_outcome_detail(work: &Work, base: &str) -> String {
+    const MAX_DETAIL_BYTES: usize = 768;
+    let mut details: Vec<String> = Vec::new();
+    let mut push_unique = |label: &str, raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || base.contains(trimmed) {
+            return;
+        }
+        let item = format!("{label}: {trimmed}");
+        if !details
+            .iter()
+            .any(|existing| existing == &item || existing.contains(trimmed))
+        {
+            details.push(item);
+        }
+    };
+    if let Some(binding) = work
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.get::<crate::harness::acp::Binding>())
+        && let Ok(observed) = binding.session.observe()
+    {
+        if let Some(failure) = &observed.failure {
+            push_unique("protocol failure", &failure.message());
+        }
+        if let Some(refusal) = observed.permission_refusal {
+            push_unique("permission refused", refusal.reason);
+        }
+    }
+    if let Some(binding) = &work.binding
+        && let Some(failure) = binding.observe(work.meta.capture).failure
+    {
+        push_unique("binding failure", &failure.message());
+    }
+    if let Some(failure) = &work.cleanup.failure {
+        push_unique("failure", &failure.message());
+    }
+    if let Some(failure) = &work.custody.failure {
+        push_unique("custody failure", &failure.message());
+    }
+    if details.is_empty() {
+        return base.to_owned();
+    }
+    let joined = format!("{base}; {}", details.join("; "));
+    if joined.len() <= MAX_DETAIL_BYTES {
+        return joined;
+    }
+    let mut end = MAX_DETAIL_BYTES.saturating_sub(3);
+    while end > 0 && !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &joined[..end])
 }
 
 #[cfg(test)]

@@ -10,3 +10,10 @@ pub use cli::{
 };
 pub use meta::metadata_output;
 pub use se_core::ops::{AgentCommand, CliSelections, command_name, diagnostic_word};
+
+pub(crate) fn number(m: &clap::ArgMatches, id: &str) -> se_types::Result<u16> {
+    m.get_one::<String>(id)
+        .ok_or_else(|| se_types::SeError::invalid(id, "a required value"))?
+        .parse()
+        .map_err(|_| se_types::SeError::invalid(id, "a bounded positive integer"))
+}

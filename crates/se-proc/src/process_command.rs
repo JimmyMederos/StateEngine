@@ -71,7 +71,7 @@ pub fn read_process_command(
     #[cfg(any(windows, target_os = "macos"))]
     let command = format!(
         "executable only: {}",
-        current.image.display().to_string().escape_debug()
+        se_types::terminal::line(&current.image.display().to_string())
     );
     if live()?.is_none() {
         return Ok(None);

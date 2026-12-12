@@ -433,7 +433,7 @@ impl LaunchCoordinator {
     }
     /// When the configured gap since the last offer ends, if it has not.
     pub(super) fn offer_gap(&self, state: &owned::Work) -> Option<tokio::time::Instant> {
-        let interval = mail_wake_interval(&self.options.configuration.runtime).ok()?;
+        let interval = mail_wake_interval(&self.live_configuration().runtime).ok()?;
         if interval.is_zero() {
             return None;
         }

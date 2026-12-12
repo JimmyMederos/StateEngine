@@ -103,6 +103,10 @@ impl CodexHarness {
             windows_shell: Mutex::new(None),
         }
     }
+    /// Protected runtime socket root for short-path Unix fallback.
+    pub fn socket_root(&self) -> &Path {
+        &self.socket_root
+    }
     /// The environment and Windows sandbox selection the login's shared
     /// app-server starts with: what a private Codex process used to receive.
     pub fn server_settings(

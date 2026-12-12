@@ -28,7 +28,7 @@ impl AdmissionContext {
     /// The Owner's private instructions for the bearer's repository project,
     /// resolved on the bearer's own admission pin.
     pub fn mcp_project_instructions(&self, secret: &se_types::Secret) -> Result<Option<String>> {
-        let Some(configuration) = self.configuration_snapshot()? else {
+        let Some(configuration) = self.refresh_configuration()? else {
             return Ok(None);
         };
         let (phase, seat) = self.mcp_admission(secret)?;

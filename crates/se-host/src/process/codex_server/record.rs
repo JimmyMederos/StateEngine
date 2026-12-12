@@ -11,6 +11,8 @@ pub(super) struct Record {
     pub checkpoint: Checkpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_sandbox: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_socket: Option<NativePath>,
 }
 
 impl LaunchCoordinator {

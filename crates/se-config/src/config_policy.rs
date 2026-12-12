@@ -204,8 +204,7 @@ pub enum ProjectEntry<'a> {
 fn default_profiles() -> BTreeMap<String, Profile> {
     BTreeMap::from([("default".into(), Profile::default())])
 }
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ConfigFile {
     /// Named, finite launch data for the shared protocol driver.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

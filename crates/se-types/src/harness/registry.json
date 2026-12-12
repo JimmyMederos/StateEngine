@@ -28,7 +28,7 @@
     "title": "Grapt",
     "driver": "grapt-native",
     "command": "grapt",
-    "omit_default_config": false,
+    "omit_default_config": true,
     "seed_profile": true,
     "detached_no_approval": true,
     "selection": "builtin"

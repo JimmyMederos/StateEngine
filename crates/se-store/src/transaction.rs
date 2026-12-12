@@ -563,10 +563,19 @@ impl Engine {
         }
         self.validate_post_admission(&mut batch, info)?;
         let local_creation = crate::delegation::validate(&self.db, &batch, info, recorded)?;
+        let transition_floors: Vec<se_types::EventId> = batch
+            .events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::AssignmentTransitioned { floor_event, .. } => Some(floor_event.clone()),
+                _ => None,
+            })
+            .collect();
         let authority = apply::ApplyAuthority {
             lease: &self.identity,
             remote_launch: remote_launch.as_ref(),
             local_creation,
+            transition_floors: &transition_floors,
         };
         let descriptors = self.describe_batch(&batch, maintenance)?;
         if batch.request.is_none() {

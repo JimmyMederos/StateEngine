@@ -25,14 +25,31 @@ mod socket;
 mod spec;
 pub(crate) use record::owner_checkpoints;
 use record::{Record, checkpoint_source, refusal, remove_record};
-use socket::{probe_served, socket_fits, verify_peer_identity, wait_served};
+use socket::{
+    prepare_control_socket, probe_served, recorded_control, resolve_control_socket,
+    retire_control_socket, socket_fits, unrecorded_server, verify_peer_identity, wait_served,
+};
 pub(super) use spec::ServerLaunch;
-use spec::codex_server_spec;
+use spec::{codex_reservation, codex_server_spec};
 
 const RECORD_VERSION: u16 = 1;
 const RECORD_BYTES: usize = 1024 * 1024;
 /// A first start on a fresh login has been observed to take about 15 seconds.
 const READY: Duration = Duration::from_secs(60);
+
+/// Verified control socket and optional peer identity for a ready Codex server.
+pub(super) struct ReadyServer {
+    pub control: PathBuf,
+    pub verified: Option<se_proc::ProcessIdentity>,
+}
+
+struct ExistingCheck<'a> {
+    login: &'a Path,
+    probe_control: &'a Path,
+    path: &'a Path,
+    launch: &'a ServerLaunch,
+    requester: &'a se_types::LifecycleId,
+}
 
 enum Recovered {
     Started(Arc<se_proc::OwnedProcess>, se_proc::ProcessIdentity),
@@ -130,105 +147,159 @@ impl LaunchCoordinator {
         Ok(true)
     }
 
-    /// Make sure the login's shared server is serving before an agent starts.
-    /// Returns the verified server identity when Windows sandbox verification
-    /// is required so the forwarder enforces it on every live upstream connection.
+    fn scoped_control_socket(&self, login: &Path) -> PathBuf {
+        crate::harness::codex_input::scoped_control_socket(
+            &self.options.home,
+            self.codex.socket_root(),
+            login,
+        )
+    }
+
+    async fn reuse_or_retire_recorded(
+        &self,
+        slot: &mut std::collections::BTreeMap<
+            PathBuf,
+            (Arc<se_proc::OwnedProcess>, se_proc::ProcessIdentity),
+        >,
+        mut record: Option<Record>,
+        check: ExistingCheck<'_>,
+        deadline: &Deadline,
+    ) -> Result<Option<ReadyServer>> {
+        let ExistingCheck {
+            login,
+            probe_control,
+            path,
+            launch,
+            requester,
+        } = check;
+        let require_verified = launch.windows_sandbox.is_some();
+        if let Some(peer) = probe_served(probe_control).await? {
+            let Some(rec) = record.take() else {
+                return unrecorded_server(probe_control.to_owned(), launch.windows_sandbox)
+                    .map(Some);
+            };
+            let (owner, verified) = match slot.remove(login) {
+                Some(held) => held,
+                None => self.adopt_codex_server(path, rec.clone(), deadline).await?,
+            };
+            if let Err(err) = verify_peer_identity(login, peer, &verified, require_verified) {
+                slot.insert(login.to_owned(), (owner, verified));
+                return Err(err);
+            }
+            match self.check_sandbox_restart(login, &verified, &rec, launch, requester, "running") {
+                Ok(true) => {
+                    self.stop_and_remove_codex(owner, path, recorded_control(&rec), deadline)
+                        .await?;
+                }
+                Ok(false) => {
+                    self.set_codex_login(requester, login, Some(verified.clone()))?;
+                    slot.insert(login.to_owned(), (owner, verified.clone()));
+                    return Ok(Some(ReadyServer {
+                        control: probe_control.to_owned(),
+                        verified: require_verified.then_some(verified),
+                    }));
+                }
+                Err(err) => {
+                    slot.insert(login.to_owned(), (owner, verified));
+                    return Err(err);
+                }
+            }
+        }
+        let Some(rec) = record else {
+            return Ok(None);
+        };
+        let old = recorded_control(&rec);
+        match self.recover_codex_server(path, &rec, deadline).await? {
+            Recovered::Started(owner, verified) => {
+                match self
+                    .check_sandbox_restart(login, &verified, &rec, launch, requester, "starting")
+                {
+                    Ok(true) => {
+                        self.stop_and_remove_codex(owner, path, old, deadline)
+                            .await?;
+                        slot.remove(login);
+                    }
+                    Ok(false) => {
+                        self.set_codex_login(requester, login, Some(verified.clone()))?;
+                        slot.insert(login.to_owned(), (owner, verified.clone()));
+                        wait_served(login, probe_control, &verified, require_verified, deadline)
+                            .await?;
+                        return Ok(Some(ReadyServer {
+                            control: probe_control.to_owned(),
+                            verified: require_verified.then_some(verified),
+                        }));
+                    }
+                    Err(err) => {
+                        slot.insert(login.to_owned(), (owner, verified));
+                        return Err(err);
+                    }
+                }
+            }
+            Recovered::Unstarted(owner) => {
+                self.stop_and_remove_codex(owner, path, old, deadline)
+                    .await?;
+                slot.remove(login);
+            }
+            Recovered::Exited => self.remove_codex_record(path, old, deadline).await?,
+        }
+        Ok(None)
+    }
+
+    /// Make sure this home's shared server for `login` is serving before an agent starts.
+    /// Returns its control socket and, when Windows sandbox verification is required,
+    /// the verified server identity so the forwarder enforces it on every connection.
     pub(super) async fn ensure_codex_server(
         &self,
         login: PathBuf,
         launch: ServerLaunch,
         requester: &se_types::LifecycleId,
         deadline: &Deadline,
-    ) -> Result<Option<se_proc::ProcessIdentity>> {
+    ) -> Result<ReadyServer> {
         self.set_codex_login(requester, &login, None)?;
         let require_verified = launch.windows_sandbox.is_some();
-        let control = crate::harness::codex_input::control_socket(&login);
-        socket_fits(&control)?;
         let path = self.codex_record(&login);
         let mut slot =
             crate::runtime::pool::within(deadline, self.codex_server.slot.lock()).await?;
         let deadline = &Deadline::idle()?.stage(READY)?;
-        let mut record = self.read_codex_record(&path, deadline).await?;
-        if let Some(peer) = probe_served(&control).await? {
-            let Some(record) = record.take() else {
-                if let Some(wanted) = launch.windows_sandbox {
-                    return Err(crate::codex_rpc::incompatible(
-                        &format!(
-                            "an external Codex app-server is already serving {} with an unknown Windows sandbox mode (launch requires {:?})",
-                            login.display(),
-                            wanted,
-                        ),
-                        "Stop that external Codex app-server and retry so StateEngine can start one with the configured windows.sandbox.",
-                    ));
-                }
-                return Ok(None);
-            };
-            let (owner, verified) = match slot.remove(&login) {
-                Some(held) => held,
-                None => {
-                    self.adopt_codex_server(&path, record.clone(), deadline)
-                        .await?
-                }
-            };
-            if let Err(err) = verify_peer_identity(&login, peer, &verified, require_verified) {
-                slot.insert(login.clone(), (owner, verified));
-                return Err(err);
-            }
-            match self
-                .check_sandbox_restart(&login, &verified, &record, &launch, requester, "running")
-            {
-                Ok(true) => self.stop_and_remove_codex(owner, &path, deadline).await?,
-                Ok(false) => {
-                    self.set_codex_login(requester, &login, Some(verified.clone()))?;
-                    slot.insert(login.clone(), (owner, verified.clone()));
-                    return Ok(require_verified.then_some(verified));
-                }
-                Err(err) => {
-                    slot.insert(login.clone(), (owner, verified));
-                    return Err(err);
-                }
-            }
-        }
-        if let Some(record) = record {
-            match self.recover_codex_server(&path, &record, deadline).await? {
-                Recovered::Started(owner, verified) => {
-                    match self.check_sandbox_restart(
-                        &login, &verified, &record, &launch, requester, "starting",
-                    ) {
-                        Ok(true) => {
-                            self.stop_and_remove_codex(owner, &path, deadline).await?;
-                            slot.remove(&login);
-                        }
-                        Ok(false) => {
-                            self.set_codex_login(requester, &login, Some(verified.clone()))?;
-                            slot.insert(login.clone(), (owner, verified.clone()));
-                            wait_served(&login, &control, &verified, require_verified, deadline)
-                                .await?;
-                            return Ok(require_verified.then_some(verified));
-                        }
-                        Err(err) => {
-                            slot.insert(login.clone(), (owner, verified));
-                            return Err(err);
-                        }
-                    }
-                }
-                Recovered::Unstarted(owner) => {
-                    self.stop_and_remove_codex(owner, &path, deadline).await?;
-                    slot.remove(&login);
-                }
-                Recovered::Exited => self.remove_codex_record(&path, deadline).await?,
-            }
+        let initial = self.read_codex_record(&path, deadline).await?;
+        let probe_control = resolve_control_socket(
+            &self.options.home,
+            self.codex.socket_root(),
+            &login,
+            initial.as_ref(),
+        )?;
+        socket_fits(&probe_control)?;
+        let check = ExistingCheck {
+            login: &login,
+            probe_control: &probe_control,
+            path: &path,
+            launch: &launch,
+            requester,
+        };
+        if let Some(ready) = self
+            .reuse_or_retire_recorded(&mut slot, initial, check, deadline)
+            .await?
+        {
+            return Ok(ready);
         }
         if let Some((previous, _)) = slot.remove(&login) {
             self.release_ended_codex_server(previous, deadline).await?;
         }
+        let control = self.scoped_control_socket(&login);
+        socket_fits(&control)?;
+        if control != probe_control && probe_served(&control).await?.is_some() {
+            return unrecorded_server(control, launch.windows_sandbox);
+        }
         let (owner, verified) = self
-            .start_codex_server(&login, &path, launch, deadline)
+            .start_codex_server(&login, &control, &path, launch, deadline)
             .await?;
         self.set_codex_login(requester, &login, Some(verified.clone()))?;
         slot.insert(login.clone(), (owner, verified.clone()));
         wait_served(&login, &control, &verified, require_verified, deadline).await?;
-        Ok(require_verified.then_some(verified))
+        Ok(ReadyServer {
+            control,
+            verified: require_verified.then_some(verified),
+        })
     }
 
     /// After restart, take back custody of every server a previous host
@@ -265,15 +336,16 @@ impl LaunchCoordinator {
             return Ok(None);
         };
         let login = record.login.to_local()?;
+        let old = recorded_control(&record);
         let settled = async {
             match self.recover_codex_server(path, &record, deadline).await? {
                 Recovered::Started(owner, identity) => Ok(Some((login.clone(), owner, identity))),
                 Recovered::Unstarted(owner) => self
-                    .stop_and_remove_codex(owner, path, deadline)
+                    .stop_and_remove_codex(owner, path, old, deadline)
                     .await
                     .map(|()| None),
                 Recovered::Exited => self
-                    .remove_codex_record(path, deadline)
+                    .remove_codex_record(path, old, deadline)
                     .await
                     .map(|()| None),
             }
@@ -349,6 +421,7 @@ impl LaunchCoordinator {
             // A record of an earlier server: settled with the others below.
             return Ok(());
         }
+        let old = recorded_control(&record);
         let source = checkpoint_source(&record.checkpoint)?;
         self.save_codex_record(
             &path,
@@ -362,7 +435,7 @@ impl LaunchCoordinator {
             deadline,
         )
         .await?;
-        self.remove_codex_record(&path, deadline).await
+        self.remove_codex_record(&path, old, deadline).await
     }
 
     async fn retire_recorded(&self, path: &Path, deadline: &Deadline) -> Result<()> {
@@ -370,11 +443,12 @@ impl LaunchCoordinator {
             return Ok(());
         };
         let login = record.login.to_local()?;
+        let old = recorded_control(&record);
         let settled = async {
             match self.recover_codex_server(path, &record, deadline).await? {
-                Recovered::Exited => self.remove_codex_record(path, deadline).await,
+                Recovered::Exited => self.remove_codex_record(path, old, deadline).await,
                 Recovered::Started(owner, _) | Recovered::Unstarted(owner) => {
-                    self.stop_and_remove_codex(owner, path, deadline).await
+                    self.stop_and_remove_codex(owner, path, old, deadline).await
                 }
             }
         };
@@ -385,19 +459,31 @@ impl LaunchCoordinator {
         &self,
         owner: Arc<se_proc::OwnedProcess>,
         path: &Path,
+        control: Option<PathBuf>,
         deadline: &Deadline,
     ) -> Result<()> {
         let witness = self.stop_codex_server(&owner, deadline).await?;
         self.release_witnessed_codex_server(owner, witness, deadline)
             .await?;
-        self.remove_codex_record(path, deadline).await
+        self.remove_codex_record(path, control, deadline).await
     }
 
-    async fn remove_codex_record(&self, path: &Path, deadline: &Deadline) -> Result<()> {
+    async fn remove_codex_record(
+        &self,
+        path: &Path,
+        control: Option<PathBuf>,
+        deadline: &Deadline,
+    ) -> Result<()> {
         let path = path.to_path_buf();
         self.store
             .pool
-            .run_owned(deadline, move || remove_record(&path))
+            .run_owned(deadline, move || {
+                remove_record(&path)?;
+                if let Some(control) = control {
+                    retire_control_socket(&control);
+                }
+                Ok(())
+            })
             .await
     }
 
@@ -589,17 +675,19 @@ impl LaunchCoordinator {
     async fn start_codex_server(
         &self,
         login: &Path,
+        control: &Path,
         path: &Path,
         launch: ServerLaunch,
         deadline: &Deadline,
     ) -> Result<(Arc<se_proc::OwnedProcess>, se_proc::ProcessIdentity)> {
-        let reservation = self.codex_reservation()?;
+        let reservation = codex_reservation(self.host, &self.owner, self.options.epoch.generation)?;
         let lifecycle = reservation.lifecycle.clone();
         let mut record = Record {
             version: RECORD_VERSION,
             login: NativePath::from_local(login.to_owned())?,
             checkpoint: self.codex_checkpoint(CheckpointKind::Reservation(reservation.clone()))?,
             windows_sandbox: launch.windows_sandbox.map(str::to_owned),
+            control_socket: Some(NativePath::from_local(control.to_owned())?),
         };
         self.save_codex_record(path, &record, deadline).await?;
         let scratch = path.with_extension("tmp");
@@ -607,10 +695,12 @@ impl LaunchCoordinator {
             lifecycle,
             self.options.epoch.generation,
             login,
+            control,
             launch,
             &scratch,
             deadline,
-        );
+        )?;
+        let control_for_prep = control.to_owned();
         let native = self.native.clone();
         let prepared = self
             .store
@@ -618,6 +708,7 @@ impl LaunchCoordinator {
             .run_owned(deadline, move || {
                 se_proc::NativeStateFiles::create(&scratch)
                     .map_err(|e| error("Codex server temporary directory", e))?;
+                prepare_control_socket(&control_for_prep)?;
                 native
                     .prepare_launch(reservation, spec)
                     .map_err(super::prepare_error)
@@ -643,34 +734,6 @@ impl LaunchCoordinator {
             .finish_codex_launch(path, record, ticket, deadline)
             .await?;
         Ok((owner, identity))
-    }
-
-    fn codex_reservation(&self) -> Result<se_proc::LaunchReservation> {
-        let mut bytes = [0; 10];
-        se_proc::fill_entropy(&mut bytes).map_err(|e| error("Codex server lifecycle", e))?;
-        let created = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| error("Codex server clock", e))?;
-        let lifecycle = se_types::LifecycleId::from_parts(created.as_millis() as u64, bytes)?;
-        let mut nonce = [0; 16];
-        se_proc::fill_entropy(&mut nonce).map_err(|e| error("Codex server scope", e))?;
-        let reservation = se_proc::LaunchReservation {
-            format_version: 1,
-            lifecycle: lifecycle.clone(),
-            host: self.host,
-            owner: self.owner.clone(),
-            generation: self.options.epoch.generation,
-            scope_nonce: nonce,
-            parent: if cfg!(windows) {
-                se_proc::ReservationParent::Windows
-            } else if cfg!(target_os = "macos") {
-                se_proc::ReservationParent::MacOs
-            } else {
-                se_proc::ReservationParent::LinuxTracked
-            },
-            created_at_unix_ns: created.as_nanos(),
-        };
-        Ok(reservation)
     }
 
     /// Record each exec barrier and authorize it until the server has started.
@@ -724,65 +787,6 @@ impl LaunchCoordinator {
                     tokio::time::sleep(deadline.remaining()?.min(Duration::from_millis(25))).await;
                 }
             }
-        }
-    }
-
-    async fn stop_codex_server(
-        &self,
-        owner: &Arc<se_proc::OwnedProcess>,
-        deadline: &Deadline,
-    ) -> Result<se_proc::StopWitness> {
-        let native = self.native.clone();
-        let process = owner.clone();
-        let generation = self.options.epoch.generation;
-        let at = deadline.at();
-        // Already exited: its exit is the witness. Otherwise one stop request.
-        let first: std::result::Result<se_proc::StopAttempt, se_proc::StopWitness> = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
-                if let StopObservation::Complete(witness) = native
-                    .witness_exit(&process)
-                    .map_err(|e| error("Codex shared server exit", e))?
-                {
-                    return Ok(Err(*witness));
-                }
-                let prepared = native
-                    .prepare_stop(&process, generation, at)
-                    .map_err(|e| error("Codex shared server stop", e))?;
-                native
-                    .request_stop(prepared)
-                    .map(Ok)
-                    .map_err(|e| error("Codex shared server stop", e))
-            })
-            .await?;
-        let mut attempt = match first {
-            Err(witness) => return Ok(witness),
-            Ok(attempt) => attempt,
-        };
-        attempt
-            .dispatch
-            .map_err(|e| error("Codex shared server stop", e))?;
-        loop {
-            let native = self.native.clone();
-            let (ticket, observed) = self
-                .store
-                .pool
-                .run_owned(deadline, move || {
-                    let observed = native
-                        .witness_stop(&attempt.ticket)
-                        .map_err(|e| error("Codex shared server exit", e))?;
-                    Ok((attempt.ticket, observed))
-                })
-                .await?;
-            if let StopObservation::Complete(witness) = observed {
-                return Ok(*witness);
-            }
-            attempt = se_proc::StopAttempt {
-                ticket,
-                dispatch: Ok(se_proc::StopDispatch::Requested),
-            };
-            tokio::time::sleep(deadline.remaining()?.min(Duration::from_millis(25))).await;
         }
     }
 }

@@ -124,15 +124,26 @@ impl Snapshot for SqliteSnapshot {
         );
         self.settle_point(reader, "assignment", read)
     }
+    fn assignments(
+        &mut self,
+        filter: crate::assignment::AssignmentListFilter,
+        budget: ReadBudget,
+    ) -> StoreResult<Page<ProjectionRecord>> {
+        self.read_assignments(filter, None, budget)
+    }
     fn open_assignments(&mut self, budget: ReadBudget) -> StoreResult<Page<ProjectionRecord>> {
-        self.read_open_assignments(None, budget)
+        self.read_assignments(crate::assignment::AssignmentListFilter::Open, None, budget)
     }
     fn held_assignments(
         &mut self,
         agent: &AgentId,
         budget: ReadBudget,
     ) -> StoreResult<Page<ProjectionRecord>> {
-        self.read_open_assignments(Some(agent), budget)
+        self.read_assignments(
+            crate::assignment::AssignmentListFilter::Open,
+            Some(agent),
+            budget,
+        )
     }
     fn principal(&mut self, id: Actor) -> StoreResult<Read<ProjectionRecord>> {
         if self.scope.admission.scope == Scope::Registry {

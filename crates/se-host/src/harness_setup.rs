@@ -2,6 +2,8 @@
 use se_core::harness_selection::catalog::NodePackage;
 use se_types::{Result, SeError};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "listener")]
+pub(crate) mod config_reload;
 pub mod live;
 
 fn unreadable(error: impl std::fmt::Display) -> SeError {

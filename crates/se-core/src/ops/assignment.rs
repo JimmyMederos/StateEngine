@@ -36,6 +36,32 @@ pub(crate) fn require_closed<R: Snapshot>(cx: &mut Cx<'_, R>, subject: &str) -> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentFilter {
+    #[default]
+    Open,
+    Closed,
+    All,
+}
+
+impl AssignmentFilter {
+    pub const fn empty_label(self) -> &'static str {
+        match self {
+            Self::Open => "No open assignments.",
+            Self::Closed => "No closed assignments.",
+            Self::All => "No assignments.",
+        }
+    }
+    fn to_store(self) -> se_store::assignment::AssignmentListFilter {
+        match self {
+            Self::Open => se_store::assignment::AssignmentListFilter::Open,
+            Self::Closed => se_store::assignment::AssignmentListFilter::Closed,
+            Self::All => se_store::assignment::AssignmentListFilter::All,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AssignmentList {
@@ -43,6 +69,8 @@ pub struct AssignmentList {
     pub limit: u16,
     #[serde(default)]
     pub cursor: Option<Cursor>,
+    #[serde(default)]
+    pub status: AssignmentFilter,
 }
 fn default_limit() -> u16 {
     20
@@ -146,6 +174,26 @@ impl AssignmentState {
 pub fn classify_open_record(
     record: &se_store::ProjectionRecord,
 ) -> Result<(EventId, AgentId, EventId, AssignmentState)> {
+    let (id, assignee, floor, state) = classify_record(record, AssignmentFilter::Open)?;
+    let open = match state {
+        "open" => AssignmentState::Open,
+        "working" => AssignmentState::Working,
+        "blocked" => AssignmentState::Blocked,
+        _ => {
+            return Err(scope::unreadable(
+                "assignment",
+                "open projection has the wrong event",
+            ));
+        }
+    };
+    Ok((id, assignee, floor, open))
+}
+
+fn classify_record(
+    record: &se_store::ProjectionRecord,
+    filter: AssignmentFilter,
+) -> Result<(EventId, AgentId, EventId, &'static str)> {
+    use se_store::assignment::AssignmentTransition as T;
     let original = record.original.as_deref().unwrap_or(&record.current);
     let EventBody::AssignmentOpened {
         assignment,
@@ -159,23 +207,39 @@ pub fn classify_open_record(
             "opening event has the wrong kind",
         ));
     };
-    let state = match &record.current.body {
-        EventBody::AssignmentOpened { .. } => AssignmentState::Open,
+    let (state, is_open) = match &record.current.body {
+        EventBody::AssignmentOpened { .. } => ("open", true),
         EventBody::AssignmentTransitioned {
-            action: se_store::assignment::AssignmentTransition::Accept,
-            ..
-        } => AssignmentState::Working,
+            action: T::Accept, ..
+        } => ("working", true),
         EventBody::AssignmentTransitioned {
-            action: se_store::assignment::AssignmentTransition::Block,
+            action: T::Block, ..
+        } => ("blocked", true),
+        EventBody::AssignmentTransitioned {
+            action: T::Done, ..
+        } => ("done", false),
+        EventBody::AssignmentTransitioned {
+            action: T::HandBack,
             ..
-        } => AssignmentState::Blocked,
+        } => ("handed_back", false),
         _ => {
             return Err(scope::unreadable(
                 "assignment",
-                "open projection has the wrong event",
+                "assignment projection has the wrong event",
             ));
         }
     };
+    let expected = match filter {
+        AssignmentFilter::Open => is_open,
+        AssignmentFilter::Closed => !is_open,
+        AssignmentFilter::All => true,
+    };
+    if !expected {
+        return Err(scope::unreadable(
+            "assignment",
+            "assignment state disagrees with requested filter",
+        ));
+    }
     Ok((
         assignment.clone(),
         assignee.clone(),
@@ -188,6 +252,8 @@ pub fn classify_open_record(
 pub struct AssignmentPage {
     pub project: se_types::Named<se_types::ProjectId>,
     pub consistency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AssignmentFilter>,
     #[serde(flatten)]
     pub page: Page<AssignmentRow>,
 }
@@ -203,6 +269,7 @@ pub fn held<R: Snapshot>(
         AssignmentList {
             limit: 10,
             cursor: None,
+            status: AssignmentFilter::Open,
         },
         Some(agent),
         cx,
@@ -240,16 +307,17 @@ fn read_page<R: Snapshot>(
         },
         deadline: Duration::from_secs(5),
     };
+    let status = input.status;
     let page = match assignee {
         Some(agent) => cx.read.held_assignments(agent, budget),
-        None => cx.read.open_assignments(budget),
+        None => cx.read.assignments(status.to_store(), budget),
     }
     .map_err(|e| store_error(&e))?;
     let window = page.window().clone();
     let next = page.next().cloned();
     let mut rows = Vec::new();
     for record in page.into_items() {
-        let (assignment, assignee, floor_event, state) = classify_open_record(&record)?;
+        let (assignment, assignee, floor_event, state) = classify_record(&record, status)?;
         // A name is display only: if it cannot be read, the row still carries the exact ID.
         let assignee_name = super::receipt::named_agent(cx.read, &assignee)
             .ok()
@@ -259,7 +327,7 @@ fn read_page<R: Snapshot>(
             assignee,
             assignee_name,
             preview: Some(preview(cx.read, &floor_event)),
-            state: state.as_str().into(),
+            state: state.into(),
             revision: record.revision.value.get(),
             latest_event: record.current.header.event,
         });
@@ -267,6 +335,7 @@ fn read_page<R: Snapshot>(
     Ok(AssignmentPage {
         project: super::receipt::named_project(cx)?,
         consistency: "live-keyset".into(),
+        status: Some(status),
         page: Page::new(rows, window, next)?,
     })
 }
@@ -471,6 +540,29 @@ fn action_parts(
     }
 }
 
+/// Opening wakes only the assignee; transitions notify only non-sending peers.
+fn floor_addressees(
+    action: AssignmentAction,
+    actor: &se_store::Actor,
+    captain: &se_store::Actor,
+    assignee: &AgentId,
+) -> Vec<AgentId> {
+    if matches!(action, AssignmentAction::Open) {
+        return vec![assignee.clone()];
+    }
+    let mut list = Vec::new();
+    if actor != &se_store::Actor::Agent(assignee.clone()) {
+        list.push(assignee.clone());
+    }
+    if let se_store::Actor::Agent(agent) = captain
+        && actor != &se_store::Actor::Agent(agent.clone())
+        && !list.contains(agent)
+    {
+        list.push(agent.clone());
+    }
+    list
+}
+
 fn build_write<R: Snapshot>(
     kernel: &crate::dispatch::Kernel,
     input: AssignmentWrite,
@@ -501,16 +593,7 @@ fn build_write<R: Snapshot>(
         }
     };
     authorize_action(input.action, &cx.admission.actor, &captain, &assignee)?;
-    let mut addressees = vec![assignee.clone()];
-    // Opening wakes only the assignee: a woken captain would take up work
-    // meant for someone else. Outcomes (done, blocked, hand-back) still route
-    // to the captain, which sees every open assignment in its list either way.
-    if !matches!(input.action, AssignmentAction::Open)
-        && let se_store::Actor::Agent(agent) = &captain
-        && !addressees.contains(agent)
-    {
-        addressees.push(agent.clone());
-    }
+    let addressees = floor_addressees(input.action, &cx.admission.actor, &captain, &assignee);
     let (work_action, kind, transition) = action_parts(input.action);
     let refs = if transition.is_some() {
         vec![assignment.clone()]

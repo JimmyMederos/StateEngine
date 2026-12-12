@@ -252,7 +252,12 @@ stream_max_retries = 0
         receipt["stage"] = "managed launch"
         launch = self.cli("launch", "Worker", "--detach", "--task", TASK)
         require(launch["state"] == "running", "The managed launch did not reach running")
-        socket = self.login / "app-server-control/app-server-control.sock"
+        records = sorted((self.state / "codex-servers").glob("*.json"))
+        require(len(records) == 1, f"expected one codex server record, found {len(records)}")
+        recorded = json.loads(records[0].read_text(encoding="utf-8")).get("control_socket")
+        require(isinstance(recorded, dict) and recorded.get("encoding") == "unix_bytes",
+                "codex server record is missing its scoped unix control_socket")
+        socket = Path(bytes(recorded["units"]).decode("utf-8"))
         thread = launch["conversation_id"]
         with connect(str(socket), uri="ws://localhost/", open_timeout=5, close_timeout=2) as connection:
             rpc = AppServer(connection)

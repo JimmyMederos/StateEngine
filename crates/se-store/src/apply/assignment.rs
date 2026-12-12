@@ -84,22 +84,29 @@ fn floor_text(
     else {
         return Err(invalid("assignment floor message is unavailable"));
     };
-    if !work.addressees.contains(assignee) {
-        return Err(invalid(
-            "assignment floor message must address its assignee",
-        ));
-    }
-    if matches!(audience, Audience::AssigneeOnly) && work.addressees.len() != 1 {
-        return Err(invalid(
-            "an opening assignment floor message must address only its assignee",
-        ));
-    }
-    if let Audience::WithCaptain(Some(Actor::Agent(id))) = audience
-        && !work.addressees.contains(id)
-    {
-        return Err(invalid(
-            "assignment floor message must address its current captain",
-        ));
+    match audience {
+        Audience::AssigneeOnly => {
+            if work.addressees.as_slice() != std::slice::from_ref(assignee) {
+                return Err(invalid(
+                    "an opening assignment floor message must address only its assignee",
+                ));
+            }
+        }
+        Audience::WithCaptain(captain) => {
+            if h.actor != Actor::Agent(assignee.clone()) && !work.addressees.contains(assignee) {
+                return Err(invalid(
+                    "assignment floor message must address its assignee",
+                ));
+            }
+            if let Some(Actor::Agent(id)) = captain
+                && h.actor != Actor::Agent(id.clone())
+                && !work.addressees.contains(id)
+            {
+                return Err(invalid(
+                    "assignment floor message must address its current captain",
+                ));
+            }
+        }
     }
     Ok(text)
 }
