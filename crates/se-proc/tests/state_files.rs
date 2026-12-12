@@ -562,7 +562,7 @@ fn independently_inherited_side_file_is_readable_without_write_access() -> Check
 #[test]
 fn create_protects_empty_precreated_dir_and_refuses_nonempty_unprotected_dir() -> Check {
     let home = Home::new()?;
-    let empty_dir = home.root().join("precreated-empty");
+    let empty_dir = home.0.join("precreated-empty");
     fs::create_dir(&empty_dir)?;
     assert!(se_proc::is_empty_unprotected_user_home(&empty_dir));
     assert_eq!(
@@ -573,11 +573,12 @@ fn create_protects_empty_precreated_dir_and_refuses_nonempty_unprotected_dir() -
         StateFileErrorCode::LocationUnsafe
     );
     let files = NativeStateFiles::create_or_adopt_empty(&empty_dir)?;
+    observe_protection(&empty_dir)?;
     assert!(!se_proc::is_empty_unprotected_user_home(&empty_dir));
     drop(files);
     NativeStateFiles::open(&empty_dir)?;
 
-    let nonempty_dir = home.root().join("precreated-nonempty");
+    let nonempty_dir = home.0.join("precreated-nonempty");
     fs::create_dir(&nonempty_dir)?;
     fs::write(nonempty_dir.join("existing.txt"), b"keep me")?;
     assert!(!se_proc::is_empty_unprotected_user_home(&nonempty_dir));
