@@ -11,6 +11,7 @@ fn external_stdio_gets_only_the_new_public_session_in_both_surfaces()
 -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let mut request = HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -56,6 +57,7 @@ fn external_stdio_gets_only_the_new_public_session_in_both_surfaces()
         approval: Approval::Never,
         network: false,
         bypass: false,
+        preset: Default::default(),
     };
     for mode in [LaunchMode::Headless, LaunchMode::Window] {
         request.mode = mode;
@@ -103,6 +105,7 @@ fn a_named_windows_sandbox_reaches_the_providers_launch_settings()
 -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     let request = HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [4; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [5; 10])?,
@@ -148,6 +151,7 @@ fn a_named_windows_sandbox_reaches_the_providers_launch_settings()
         approval: Approval::Never,
         network: false,
         bypass: false,
+        preset: Default::default(),
     };
     let launch = codex_input::CodexLaunch {
         request: &request,

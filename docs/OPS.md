@@ -409,7 +409,7 @@ Registered: 83 operations (76 core, 7 Atlas), 40 MCP tools (38 core, 2 Atlas). P
 | `project.remove` | remove | none | owner | custody |
 | `agent.show` | agent show | none | owner | read |
 | `config.get` | config get | none | owner | read |
-| `config.set` | config set | none | owner | write |
+| `config.set` | config set | none | either | write |
 | `harness.add` | harness add | none | owner | write |
 | `config.list` | config list | none | owner | read |
 

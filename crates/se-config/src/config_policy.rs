@@ -9,6 +9,8 @@ use std::{
 
 pub use se_types::{DEFAULT_BLOCKING_JOBS, MAX_BLOCKING_JOBS, MIN_BLOCKING_JOBS};
 
+pub use crate::config_keys::{ConfigKeyAuthority, ConfigKeyMeta, key_metadata};
+pub use crate::permission_preset::{LaunchPermissions, Preset, TestCommands};
 pub use se_types::Provider;
 mod acp;
 pub mod delegation;
@@ -132,6 +134,22 @@ pub struct Profile {
     /// from default serialization so existing resolved-profile wires stay put.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub git_write: bool,
+    /// What headless agents may do unattended; read-only sandboxes are locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Preset>,
+}
+impl Profile {
+    /// The saved profile `se init --preset` writes for a non-default preset.
+    pub fn for_preset(preset: Preset) -> Self {
+        Self {
+            sandbox: match preset {
+                Preset::Locked => Sandbox::ReadOnly,
+                Preset::Default | Preset::Full => Sandbox::WorkspaceWrite,
+            },
+            preset: Some(preset),
+            ..Self::default()
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -269,6 +287,16 @@ impl ConfigFile {
                 return Err(invalid(
                     "profiles.git_write",
                     "Git writes require an explicitly selected named workspace-write profile without bypass",
+                ));
+            }
+            if match profile.preset {
+                Some(Preset::Locked) => profile.sandbox != Sandbox::ReadOnly || profile.bypass,
+                Some(Preset::Full) => profile.bypass,
+                Some(Preset::Default) | None => false,
+            } {
+                return Err(invalid(
+                    "profiles.preset",
+                    "locked needs sandbox = \"read-only\"; locked and full never combine with bypass",
                 ));
             }
         }
@@ -445,6 +473,25 @@ impl ConfigFile {
             approval,
             network: profile.network,
             bypass: profile.bypass,
+            preset: match (profile.bypass, profile.sandbox) {
+                (true, _) => Preset::Full,
+                (false, Sandbox::ReadOnly) => Preset::Locked,
+                (false, Sandbox::WorkspaceWrite) => profile.preset.unwrap_or_default(),
+            },
+        })
+    }
+    /// The permissions a headless launch of this saved profile enforces.
+    pub fn launch_permissions(
+        &self,
+        name: &str,
+        provider: Provider,
+        tests: TestCommands,
+    ) -> Result<LaunchPermissions> {
+        let resolved = self.resolve_profile(name, provider, true)?;
+        Ok(LaunchPermissions {
+            preset: resolved.preset,
+            network: resolved.network,
+            tests,
         })
     }
 }
@@ -455,6 +502,8 @@ pub struct ResolvedProfile {
     pub approval: Approval,
     pub network: bool,
     pub bypass: bool,
+    #[serde(default, skip_serializing_if = "Preset::is_default")]
+    pub preset: Preset,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -462,11 +511,6 @@ pub enum EffectiveSandbox {
     ReadOnly,
     WorkspaceWrite,
     Bypass,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ConfigKeyMeta {
-    pub human_only: bool,
-    pub agent_record: bool,
 }
 /// Each provider's own config directory variable that is set, made absolute against this
 /// process's directory: providers' commands may run elsewhere, so this one path is both
@@ -501,35 +545,6 @@ pub fn unusable_config_dir(name: &str, dir: &std::path::Path, title: &str) -> Op
         dir.display()
     ))
 }
-pub fn key_metadata(key: &str) -> Result<ConfigKeyMeta> {
-    if let Some((name, field)) = key
-        .strip_prefix("agent.")
-        .and_then(|key| key.rsplit_once('.'))
-        && !name.is_empty()
-        && (matches!(field, "model" | "profile" | "can-create")
-            || se_types::ProviderSettings::is_field(field))
-    {
-        return Ok(ConfigKeyMeta {
-            human_only: true,
-            agent_record: true,
-        });
-    }
-    let parts: Vec<_> = key.split('.').collect();
-    let (human_only, agent_record) = match parts.as_slice() {
-        ["default_project"] | ["launch", "provider" | "terminal"] | ["atlas", "enabled" | "hooks"] => (false, false),
-        ["runtime", "listen_port" | "blocking_jobs" | "mail_wake_interval_seconds" | "captain_nudge_idle_seconds" | "captain_nudge_attempts"] | ["capture", "enabled"] => (true, false),
-        ["providers", "claude" | "codex" | "grapt" | "secode" | "acp", "command" | "model" | "profile"] => (matches!(parts[2], "command" | "profile"), false),
-        ["providers", "grapt" | "secode", "seed_profile"] => (true, false),
-        ["acp", "arguments" | "environment" | "mode"] => (true, false),
-        ["profiles", name, "sandbox" | "network" | "approval" | "bypass" | "git_write"] if !name.is_empty() => (true, false),
-        _ => return Err(SeError::new(Detail::InputUnknownField(details::InputUnknownField { op: "config".into(), field: key.into(), next_step: "Use se help config for available commands; saved agent fields are model, profile, can-create, model_provider, base_url, wire_api, reasoning_effort and context_window.".into() }))),
-    };
-    Ok(ConfigKeyMeta {
-        human_only,
-        agent_record,
-    })
-}
-
 #[cfg(test)]
 mod git_profile_tests {
     use super::*;
@@ -545,7 +560,7 @@ mod git_profile_tests {
             },
         );
         config.validate()?;
-        assert!(key_metadata("profiles.git-workspace.git_write")?.human_only);
+        assert!(key_metadata("profiles.git-workspace.git_write")?.human_only());
         let selected = config.resolve_profile("git-workspace", Provider::Codex, true)?;
         assert_eq!(selected.sandbox, EffectiveSandbox::WorkspaceWrite);
         let wire = serde_json::to_value(selected)
@@ -608,7 +623,7 @@ mod runtime_budget_tests {
             };
             assert_eq!(config.resolve_blocking_jobs(Some(cores))?.get(), expected);
         }
-        assert!(key_metadata("runtime.blocking_jobs")?.human_only);
+        assert!(key_metadata("runtime.blocking_jobs")?.human_only());
         Ok(())
     }
     #[test]

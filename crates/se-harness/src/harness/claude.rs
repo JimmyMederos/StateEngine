@@ -114,22 +114,23 @@ pub fn invocation(
         }
         .into(),
         launch.conversation.as_str().into(),
-        // Only this host's tools are pre-approved; no human answers prompts.
-        "--allowedTools".into(),
-        format!("mcp__{MCP_SERVER}").into(),
     ]);
     // Claude Code injects MCP `initialize` `instructions` directly into context,
     // so the seat operating prompt is delivered once via MCP without duplicating
     // it in `--append-system-prompt`.
-    // Only the default workspace profile inherits native permission settings.
-    // A selected read-only policy and all named profiles remain explicit.
-    if request.profile.named_profile != "default"
-        || request.profile.permission == se_store::PermissionProfile::ReadOnly
-    {
-        arguments.extend([
-            "--permission-mode".into(),
-            permission_mode(request.profile.permission).into(),
-        ]);
+    if request.mode == se_proc::LaunchMode::Window {
+        // A person attends the console; only named and read-only choices are explicit.
+        arguments.extend(["--allowedTools".into(), format!("mcp__{MCP_SERVER}").into()]);
+        if request.profile.named_profile != "default"
+            || request.profile.permission == se_store::PermissionProfile::ReadOnly
+        {
+            arguments.extend([
+                "--permission-mode".into(),
+                permission_mode(request.profile.permission).into(),
+            ]);
+        }
+    } else {
+        headless_permissions(request, &mut arguments);
     }
     if request.profile.permission == se_store::PermissionProfile::ReadOnly {
         // Keep file inspection and MCP mail available without mutating built-ins.
@@ -169,8 +170,39 @@ pub fn invocation(
     })
 }
 
-/// Named profiles and read-only choices select a per-launch permission mode;
-/// the default workspace profile consults native settings before headless launch.
+/// No person answers a headless prompt, so the preset is the whole policy:
+/// the user's personal settings, plugins and skills stay out, as do web tools
+/// unless the profile allows network. Project settings still apply.
+fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsString>) {
+    let permissions = &request.permissions;
+    arguments.extend([
+        "--setting-sources".into(),
+        "project,local".into(),
+        "--permission-mode".into(),
+        permission_mode(request.profile.permission).into(),
+        "--allowedTools".into(),
+        format!("mcp__{MCP_SERVER}").into(),
+    ]);
+    match permissions.preset {
+        se_config::config_policy::Preset::Locked => {}
+        se_config::config_policy::Preset::Default => arguments.extend(
+            permissions
+                .tests
+                .commands()
+                .map(|command| format!("Bash({command}:*)").into()),
+        ),
+        se_config::config_policy::Preset::Full => arguments.push("Bash".into()),
+    }
+    if !permissions.network {
+        arguments.extend([
+            "--disallowedTools".into(),
+            "WebFetch".into(),
+            "WebSearch".into(),
+        ]);
+    }
+}
+
+/// The per-launch permission mode a saved profile selects.
 fn permission_mode(profile: se_store::PermissionProfile) -> &'static str {
     match profile {
         // The built-in tool list enforces read-only; default mode permits MCP mail.
@@ -500,6 +532,7 @@ mod transcript_location_tests {
         roots: Vec<NativePath>,
     ) -> std::result::Result<HarnessRequest, Box<dyn std::error::Error>> {
         Ok(HarnessRequest {
+            permissions: Default::default(),
             identity: crate::SessionIdentity {
                 project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
                 agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,

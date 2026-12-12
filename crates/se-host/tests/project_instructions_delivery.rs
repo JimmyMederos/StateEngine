@@ -18,6 +18,7 @@ fn request(
 ) -> Result<HarnessRequest, Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()?;
     Ok(HarnessRequest {
+        permissions: Default::default(),
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -68,6 +69,7 @@ fn thread(
         approval: Approval::Never,
         network: false,
         bypass: false,
+        preset: Default::default(),
     };
     codex_input::thread(&codex_input::CodexLaunch {
         request,

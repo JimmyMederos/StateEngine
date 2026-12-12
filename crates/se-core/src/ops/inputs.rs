@@ -85,6 +85,9 @@ pub struct ProjectInit {
     pub agent: String,
     pub provider: Option<Provider>,
     pub model: Option<String>,
+    /// What the first agent may do unattended; absent keeps its provider's profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<se_config::config_policy::Preset>,
     #[serde(default)]
     pub launch: bool,
     #[serde(default)]

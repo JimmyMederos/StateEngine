@@ -28,6 +28,7 @@ pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
         labels::harness(value.agent.provider, value.agent.harness.as_deref())
     )?;
     profile(&value.agent.permission_profile, out)?;
+    preset(&value.agent, out)?;
     for integration in &value.integrations {
         writeln!(
             out,
@@ -60,6 +61,30 @@ pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
         value.agent.name, value.agent.name
     )?;
     Ok(())
+}
+
+/// Exactly what headless agents may do unattended under the saved preset.
+fn preset(agent: &InitialAgent, out: &mut impl Write) -> io::Result<()> {
+    use se_config::config_policy::Preset;
+    let tests = agent.test_commands.join(", ");
+    match agent.permission_profile.preset {
+        Preset::Locked => writeln!(
+            out,
+            "Preset locked: headless agents read and search only; no file edits and no shell commands."
+        ),
+        Preset::Default if tests.is_empty() => writeln!(
+            out,
+            "Preset default: headless agents edit files; no test command was detected, so they run no shell commands. Choose --preset full to allow every command."
+        ),
+        Preset::Default => writeln!(
+            out,
+            "Preset default: headless agents edit files and run only these test commands: {tests}. Any other shell command is refused."
+        ),
+        Preset::Full => writeln!(
+            out,
+            "Preset full: headless agents edit files and run any shell command."
+        ),
+    }
 }
 
 pub(super) fn profile(value: &ResolvedProfile, out: &mut impl Write) -> io::Result<()> {

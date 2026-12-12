@@ -160,11 +160,12 @@ fn run(
         // still read; the terminal, session and provider checks below apply.
         None => owner::without_store(&cx.home)?,
     };
+    // Only a confirmed restore needs the terminal; its preview changes nothing.
     observed.authorize(
         "store.restore",
         observed.os_owner(),
         cx.session.is_some(),
-        true,
+        input.yes,
     )?;
     let request = request(input)?;
     let live_owners = live

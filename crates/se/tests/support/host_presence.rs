@@ -74,21 +74,18 @@ pub fn client(args: &[std::ffi::OsString]) -> Check {
             Some(observed),
             &options(),
         );
-        if mode == "terminal" {
+        // Delegation needs the owner outside every agent tree, not a
+        // terminal: only a managed seat's session marker refuses.
+        if mode != "session" {
             assert_eq!(serde_json::to_value(output?)?["state"], "committed");
         } else {
             let error = output
                 .err()
-                .ok_or_else(|| format!("non-human native presence accepted {name}"))?;
-            let expected = if mode == "session" {
-                matches!(error.body.detail(), se_types::Detail::OwnerRequired(_))
-            } else {
-                matches!(
-                    error.body.detail(),
-                    se_types::Detail::HumanTerminalRequired(_)
-                )
-            };
-            assert!(expected, "wrong {name} presence refusal: {error}");
+                .ok_or_else(|| format!("a managed seat's presence accepted {name}"))?;
+            assert!(
+                matches!(error.body.detail(), se_types::Detail::OwnerRequired(_)),
+                "wrong {name} presence refusal: {error}"
+            );
             assert_eq!(reader.info()?.head, head, "refused {name} wrote an event");
         }
     }
@@ -255,8 +252,8 @@ pub fn clients(f: &Fixture) -> Check {
     )?)?;
     assert_eq!(
         grant.revision.value.get(),
-        1,
-        "a refused native presence case changed the grant"
+        3,
+        "pipe, provider and terminal owners each record the grant; the seat does not"
     );
     assert!(matches!(
         grant.current.body,

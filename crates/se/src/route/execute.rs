@@ -507,7 +507,7 @@ fn dispatch_write(
     se_core::admission::authorize(op.meta(), &caller.admission)?;
     // Refuse before acquiring writer custody or looking for a busy host's
     // endpoint; Kernel::plan still enforces policy for every execution path.
-    if op.requires_human_terminal()? {
+    if op.requires_human_terminal_with(Some(&cx.config.value))? {
         se_core::admission::require_human_terminal(
             op.meta().name,
             &caller.admission,
