@@ -195,9 +195,9 @@ def main():
         path = Path(explicit_path)
     else:
         path = codex_home / 'app-server-control' / 'app-server-control.sock'
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        if path.is_socket():
-            path.unlink()
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if path.is_socket():
+        path.unlink()
     server = socket.socket(socket.AF_UNIX)
     server.bind(str(path))
     if os.name != 'nt':

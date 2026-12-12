@@ -95,9 +95,6 @@ impl LaunchCoordinator {
         if provider == se_types::Provider::Codex {
             let login = codex_login
                 .ok_or_else(|| error("Codex launch", "the login chosen for this launch"))?;
-            invocation
-                .arguments
-                .push(crate::harness::codex_input::control_socket(&login).into_os_string());
             let settings = self.codex.server_settings(request, &login)?;
             let windows_sandbox = settings.windows_sandbox;
             let mut server = ProviderInvocation {
@@ -126,10 +123,11 @@ impl LaunchCoordinator {
                 environment: server.environment.entries,
                 windows_sandbox,
             };
-            if let Some(verified) = self
+            let ready = self
                 .ensure_codex_server(login, launch, &plan.lifecycle, deadline)
-                .await?
-            {
+                .await?;
+            invocation.arguments.push(ready.control.into_os_string());
+            if let Some(verified) = ready.verified {
                 invocation
                     .arguments
                     .push(format!("--expected-peer-pid={}", verified.pid.0).into());

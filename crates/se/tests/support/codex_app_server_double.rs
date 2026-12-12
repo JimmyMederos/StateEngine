@@ -67,7 +67,11 @@ pub fn serve(args: &[OsString]) -> io::Result<()> {
         std::fs::create_dir_all(&directory)?;
         directory.join("app-server-control.sock")
     } else {
-        PathBuf::from(listen)
+        let path = PathBuf::from(listen);
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory)?;
+        }
+        path
     };
     // Only this private login's own stale endpoint can be here.
     if std::fs::symlink_metadata(&path).is_ok() {
