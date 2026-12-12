@@ -13,21 +13,28 @@ pub(super) fn report(
     bound: &Deadline,
 ) -> Result<Option<se_host::client::closure::RuntimeClosure>> {
     let mut last_issue = None;
+    let mut exited_at: Option<std::time::Instant> = None;
     loop {
         report_remaining(bound, last_issue.as_deref())?;
         // Observe exit before reading: a publication followed by exit between
         // these samples must not turn a completed per-agent report into None.
         let already_exited =
             endpoint.kind == se_host::HostKind::Standalone && exited(endpoint, bound)?;
+        if already_exited && exited_at.is_none() {
+            exited_at = Some(std::time::Instant::now());
+        }
+        let settled_after_exit = exited_at
+            .is_some_and(|at| !cfg!(windows) || at.elapsed() >= Duration::from_millis(500));
         match se_host::client::closure::read(files, files.0.root()) {
             Ok(Some(record)) if record.matches(endpoint, key) => return Ok(Some(record)),
-            Err(error) if already_exited => return Err(error),
+            Err(error) if already_exited && settled_after_exit => return Err(error),
             Err(error) => last_issue = Some(error.to_string()),
             _ => (),
         }
         // Legacy standalone hosts have no close-receipt producer. Once the
-        // exact owner exited it cannot publish later; final OS checks still apply.
-        if already_exited {
+        // exact owner exited (and on Windows, NTFS rename/delete settled) it
+        // cannot publish later; final OS checks still apply.
+        if already_exited && settled_after_exit {
             return Ok(None);
         }
         std::thread::sleep(
@@ -55,6 +62,7 @@ pub(super) fn witness(
         "shutdown runtime lease",
         "Preserve the runtime lock and reread this same data home's shutdown state.",
     )?;
+    let mut transient_since: Option<std::time::Instant> = None;
     loop {
         bound.remaining()?;
         if endpoint.kind != se_host::HostKind::Standalone || exited(endpoint, bound)? {
@@ -62,14 +70,35 @@ pub(super) fn witness(
                 Ok(()) => {
                     // Hold the observed exclusive lock while checking publication:
                     // a racing successor cannot be mistaken for this old owner.
-                    match execute::endpoint(files)? {
+                    let endpoint_state = execute::endpoint(files);
+                    let closure_state = match &endpoint_state {
+                        Ok(Read::Absent { .. }) => {
+                            Some(se_host::client::closure::read(files, files.0.root()))
+                        }
+                        _ => None,
+                    };
+                    if cfg!(windows) {
+                        let transient =
+                            endpoint_state.is_err() || matches!(closure_state, Some(Err(_)));
+                        if transient
+                            && transient_since
+                                .get_or_insert_with(std::time::Instant::now)
+                                .elapsed()
+                                < Duration::from_millis(500)
+                        {
+                            let _ = lock.unlock();
+                            std::thread::sleep(Duration::from_millis(15).min(bound.remaining()?));
+                            continue;
+                        }
+                    }
+                    match endpoint_state? {
                         Read::Absent { .. } => (),
                         _ => Err(scope::unreadable(
                             "shutdown endpoint retirement",
                             "the authenticated runtime's protected endpoint is still present under the exclusive lease",
                         ))?,
                     }
-                    match se_host::client::closure::read(files, files.0.root())? {
+                    match closure_state.transpose()?.flatten() {
                         Some(record)
                             if record.matches(endpoint, key) && record.resources_closed =>
                         {

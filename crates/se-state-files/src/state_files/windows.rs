@@ -17,9 +17,9 @@ use windows_sys::Win32::{
     System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
 };
 
-mod metadata;
+pub(crate) mod metadata;
 mod relative;
-pub(crate) mod security;
+mod security;
 use security::{Layout, descriptor};
 fn validate_component(value: &std::ffi::OsStr, path: &Path) -> Result<()> {
     let units: Vec<_> = value.encode_wide().collect();
@@ -290,9 +290,13 @@ fn walk_with_parent(
         // Ancestors need query/traverse only. The final private root and every
         // descendant receive full protection checks, never an inherited-DACL guess.
         let file = if at_root || depth >= private_depth {
-            let file = open(&prefix, true, false, true)?;
-            metadata_for(&file, &prefix, true, layout)?;
-            file
+            if create && at_root {
+                security::open_or_protect_empty_root(&prefix, layout)?
+            } else {
+                let file = open(&prefix, true, false, true)?;
+                metadata_for(&file, &prefix, true, layout)?;
+                file
+            }
         } else {
             let data = wide(&prefix)?;
             let observed = open_walk_ancestor(&prefix, &data, AncestorOpen::Inspect)?;
@@ -332,6 +336,8 @@ fn walk_with_parent(
         .map(|file| (file, reparse_pins.is_empty(), root_parent))
         .ok_or_else(|| unsafe_path("state directory missing", path))
 }
+pub(crate) use security::is_empty_unprotected_user_home;
+
 enum AncestorOpen {
     Inspect,
     PinLink,

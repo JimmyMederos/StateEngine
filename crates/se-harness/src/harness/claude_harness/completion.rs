@@ -75,13 +75,20 @@ impl Completion {
                     ));
                 }
                 self.observe_context(line, conversation);
-                self.progress.lock().map_err(|_| poisoned())?.terminal(
+                let category = if frame.is_error {
+                    serde_json::from_slice::<serde_json::Value>(line)
+                        .map(|value| crate::harness::failure_class::classify_claude_result(&value))
+                        .unwrap_or(crate::harness::failure_class::FailureCategory::General)
+                } else {
+                    crate::harness::failure_class::FailureCategory::General
+                };
+                self.progress.lock().map_err(|_| poisoned())?.terminal_with(
                     if frame.is_error {
                         "failed"
                     } else {
                         "completed"
                     },
-                    false,
+                    category,
                 );
                 Ok(Some(true))
             });
@@ -119,7 +126,8 @@ impl Completion {
     }
     pub(super) fn fail(&self, error: SeError) {
         if let Ok(mut progress) = self.progress.lock() {
-            progress.terminal("failed", false);
+            let category = crate::harness::failure_class::classify_se_error(&error);
+            progress.terminal_with("failed", category);
         }
         if let Ok(mut failure) = self.failure.lock() {
             *failure = Some(error.body);

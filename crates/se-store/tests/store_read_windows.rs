@@ -90,9 +90,16 @@ fn query_mail(agent: &se_types::AgentId) -> MessageQuery {
 fn search_advances_nonmatches_and_binds_scope_query_and_original_high_water() -> Check {
     let f = Fixture::new()?;
     let (mut d, lease) = f.direct()?;
-    for (index, text) in ["first nonmatch", "İstanbul TARGET café", "third nonmatch"]
-        .iter()
-        .enumerate()
+    for (index, text) in [
+        "first nonmatch",
+        "second nonmatch",
+        "İstanbul TARGET café",
+        "middle nonmatch",
+        "later TARGET match",
+        "trailing nonmatch",
+    ]
+    .iter()
+    .enumerate()
     {
         d.append(
             f.send(
@@ -106,13 +113,16 @@ fn search_advances_nonmatches_and_binds_scope_query_and_original_high_water() ->
         )?;
     }
     let mut snap = d.snapshot(f.self_scope(&f.b))?;
+    // SQL filtering skips leading nonmatches so the first hit appears on page 1.
     let first = snap.search(search("target"), budget(1, 65536, None)?)?;
-    assert!(first.items().is_empty());
+    let hit = first.items().first().ok_or("page-1 match omitted")?;
+    assert!(matches!(&hit.snippet, StoredText::Present(s) if s == "İstanbul TARGET café"));
+    assert!(hit.body_complete);
     assert_eq!(
         first.window().fields().ok_or("missing window")?.stop_reason,
         StopReason::ItemLimit
     );
-    let cursor = first.next().cloned().ok_or("nonmatch lost continuation")?;
+    let cursor = first.next().cloned().ok_or("match lost continuation")?;
     assert!(cursor.as_str().len() <= 192);
     snap.close()?;
     d.append(
@@ -127,13 +137,10 @@ fn search_advances_nonmatches_and_binds_scope_query_and_original_high_water() ->
     )?;
     let mut snap = d.snapshot(f.self_scope(&f.b))?;
     let second = snap.search(search("target"), budget(1, 65536, Some(cursor.clone()))?)?;
-    let hit = second.items().first().ok_or("match omitted")?;
-    assert!(matches!(&hit.snippet, StoredText::Present(s) if s == "İstanbul TARGET café"));
-    assert!(hit.body_complete);
-    let third = snap.search(search("target"), budget(1, 65536, second.next().cloned())?)?;
-    assert!(third.items().is_empty());
+    let second_hit = second.items().first().ok_or("second match omitted")?;
+    assert!(matches!(&second_hit.snippet, StoredText::Present(s) if s == "later TARGET match"));
     assert!(
-        third.next().is_none(),
+        second.next().is_none(),
         "new event escaped original high water"
     );
     assert_eq!(

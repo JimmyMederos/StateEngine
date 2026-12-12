@@ -124,18 +124,63 @@ fn resolve(
     name: &str,
     preset: &catalog::Preset,
 ) -> Result<(std::path::PathBuf, Option<std::path::PathBuf>)> {
-    let executable = se_host::resolve_provider_executable(
+    if preset.descriptor.command == "node" {
+        let executable = se_host::resolve_provider_executable(
+            configuration,
+            se_types::Provider::Acp,
+            None,
+            Some(name),
+        )?;
+        let script = preset
+            .package
+            .as_ref()
+            .map(|package| se_host::harness_setup::node_entrypoint(package, &executable))
+            .transpose()?;
+        return Ok((executable, script));
+    }
+    match se_host::resolve_provider_executable(
         configuration,
         se_types::Provider::Acp,
         None,
         Some(name),
-    )?;
-    let script = preset
-        .package
-        .as_ref()
-        .map(|package| se_host::harness_setup::node_entrypoint(package, &executable))
-        .transpose()?;
-    Ok((executable, script))
+    ) {
+        Ok(executable) => Ok((executable, None)),
+        Err(original)
+            if matches!(
+                original.body.detail(),
+                se_types::Detail::ProviderCliNotFound(_)
+            ) =>
+        {
+            let Some(package) = preset.package.as_ref() else {
+                return Err(original);
+            };
+            let mut node_config = configuration.clone();
+            if let Some(descriptor) = node_config.harnesses.get_mut(name) {
+                descriptor.command = "node".into();
+            }
+            let Ok(node_exe) = se_host::resolve_provider_executable(
+                &node_config,
+                se_types::Provider::Acp,
+                None,
+                Some(name),
+            ) else {
+                return Err(original);
+            };
+            match se_host::harness_setup::node_entrypoint(package, &node_exe) {
+                Ok(script) => Ok((node_exe, Some(script))),
+                Err(error)
+                    if matches!(
+                        error.body.detail(),
+                        se_types::Detail::ProviderCliNotFound(_)
+                    ) =>
+                {
+                    Err(original)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]

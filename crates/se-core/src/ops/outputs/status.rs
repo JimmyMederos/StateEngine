@@ -17,7 +17,7 @@ pub struct SetupView {
     pub reason: Option<String>,
 }
 /// Whether the host samples its own CPU and memory; elsewhere both resource fields are omitted.
-pub const HOST_SELF_ACCOUNTING: bool = cfg!(target_os = "linux");
+pub const HOST_SELF_ACCOUNTING: bool = cfg!(any(target_os = "linux", windows));
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ResourceSample {
     pub self_voluntary_switches: Option<u64>,

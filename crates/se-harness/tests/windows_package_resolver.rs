@@ -215,3 +215,59 @@ fn unreadable_package_metadata_is_not_reported_absent() -> Check {
         Ok(())
     })
 }
+
+#[test]
+fn opencode_windows_shims_resolve_packaged_native_executable() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "node_modules/opencode-ai/package.json",
+            br#"{"name":"opencode-ai","version":"0.0.0-test","bin":{"opencode":"./bin/opencode"}}"#,
+        )?;
+        let plat = if cfg!(target_arch = "aarch64") {
+            "opencode-windows-arm64"
+        } else {
+            "opencode-windows-x64"
+        };
+        let payload = put(
+            root,
+            &format!("node_modules/{plat}/bin/opencode.exe"),
+            b"MZ native-header fixture",
+        )?;
+        for extension in ["cmd", "ps1"] {
+            let shim = put(
+                root,
+                &format!("opencode.{extension}"),
+                b"synthetic script launcher",
+            )?;
+            assert_eq!(
+                windows_executable::resolve(&shim, Some(Provider::Acp))?,
+                Some(payload.clone())
+            );
+            assert_eq!(
+                windows_executable::resolve(&root.join("opencode"), Some(Provider::Acp))?,
+                Some(payload.clone())
+            );
+            fs::remove_file(shim)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn opencode_native_exe_takes_precedence_over_shim() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "opencode.cmd",
+            b"@echo off
+",
+        )?;
+        let image = put(root, "opencode.exe", b"MZ native-header fixture")?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("opencode"), Some(Provider::Acp))?,
+            Some(image)
+        );
+        Ok(())
+    })
+}

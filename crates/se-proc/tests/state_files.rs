@@ -554,3 +554,32 @@ fn independently_inherited_side_file_is_readable_without_write_access() -> Check
     assert_eq!(read(file)?, b"independent inherited bytes");
     Ok(())
 }
+
+/// Protects: an empty pre-created current-user directory on Windows receives
+/// the protected DACL during `NativeStateFiles::create`, while a non-empty
+/// unprotected directory is still refused with `LocationUnsafe`.
+#[cfg(windows)]
+#[test]
+fn create_protects_empty_precreated_dir_and_refuses_nonempty_unprotected_dir() -> Check {
+    let home = Home::new()?;
+    let empty_dir = home.root().join("precreated-empty");
+    fs::create_dir(&empty_dir)?;
+    assert!(se_proc::is_empty_unprotected_user_home(&empty_dir));
+    let files = NativeStateFiles::create(&empty_dir)?;
+    assert!(!se_proc::is_empty_unprotected_user_home(&empty_dir));
+    drop(files);
+    NativeStateFiles::open(&empty_dir)?;
+
+    let nonempty_dir = home.root().join("precreated-nonempty");
+    fs::create_dir(&nonempty_dir)?;
+    fs::write(nonempty_dir.join("existing.txt"), b"keep me")?;
+    assert!(!se_proc::is_empty_unprotected_user_home(&nonempty_dir));
+    assert_eq!(
+        NativeStateFiles::create(&nonempty_dir)
+            .err()
+            .ok_or("non-empty unprotected dir accepted")?
+            .code,
+        StateFileErrorCode::LocationUnsafe
+    );
+    Ok(())
+}

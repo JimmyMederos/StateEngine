@@ -1,21 +1,20 @@
-//! Linux counters for the calling host only; children are never sampled.
-use crate::{
-    ProcErrorCode, ProcResult,
-    support::{input, native},
-};
-use std::{
-    fs::File,
-    io::{self, Read},
-};
+//! Host self-accounting counters for the calling process only; children are never sampled.
+#[cfg(target_os = "linux")]
+use crate::support::input;
+use crate::{ProcErrorCode, ProcResult, support::native};
+use std::io;
+#[cfg(target_os = "linux")]
+use std::{fs::File, io::Read};
 
 pub struct SelfResources {
-    pub voluntary_switches: u64,
-    pub involuntary_switches: u64,
+    pub voluntary_switches: Option<u64>,
+    pub involuntary_switches: Option<u64>,
     pub cpu_user_us: u64,
     pub cpu_system_us: u64,
     pub rss_bytes: u64,
 }
 
+#[cfg(target_os = "linux")]
 pub fn observe_self_resources() -> ProcResult<SelfResources> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: SELF selects this process including its threads, with one writable
@@ -77,10 +76,75 @@ pub fn observe_self_resources() -> ProcResult<SelfResources> {
         .checked_mul(page)
         .ok_or_else(|| input("host self resources", "RSS counter overflow"))?;
     Ok(SelfResources {
-        voluntary_switches: nonnegative(usage.ru_nvcsw)?,
-        involuntary_switches: nonnegative(usage.ru_nivcsw)?,
+        voluntary_switches: Some(nonnegative(usage.ru_nvcsw)?),
+        involuntary_switches: Some(nonnegative(usage.ru_nivcsw)?),
         cpu_user_us: micros(usage.ru_utime)?,
         cpu_system_us: micros(usage.ru_stime)?,
         rss_bytes,
+    })
+}
+
+#[cfg(windows)]
+pub fn observe_self_resources() -> ProcResult<SelfResources> {
+    use std::mem::{MaybeUninit, size_of};
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    // SAFETY: GetCurrentProcess returns the immutable current-process pseudo handle.
+    let process = unsafe { GetCurrentProcess() };
+    let mut creation = MaybeUninit::<FILETIME>::uninit();
+    let mut exit = MaybeUninit::<FILETIME>::uninit();
+    let mut kernel = MaybeUninit::<FILETIME>::uninit();
+    let mut user = MaybeUninit::<FILETIME>::uninit();
+    // SAFETY: valid current-process pseudo handle and four distinct writable FILETIME outputs.
+    if unsafe {
+        GetProcessTimes(
+            process,
+            creation.as_mut_ptr(),
+            exit.as_mut_ptr(),
+            kernel.as_mut_ptr(),
+            user.as_mut_ptr(),
+        )
+    } == 0
+    {
+        return Err(native(
+            ProcErrorCode::IdentityUnreadable,
+            "GetProcessTimes",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: GetProcessTimes succeeded and initialized both kernel and user FILETIMEs.
+    let (kernel, user) = unsafe { (kernel.assume_init(), user.assume_init()) };
+    let filetime_to_us = |ft: FILETIME| -> u64 {
+        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        ticks / 10
+    };
+    let mut counters = MaybeUninit::<PROCESS_MEMORY_COUNTERS>::zeroed();
+    let cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: `counters` is zero-initialized and has the exact fixed-size
+    // PROCESS_MEMORY_COUNTERS layout; initializing `cb` before the call matches Win32 ABI.
+    unsafe {
+        (*counters.as_mut_ptr()).cb = cb;
+    }
+    // SAFETY: valid current-process pseudo handle and exact fixed-size PROCESS_MEMORY_COUNTERS buffer.
+    if unsafe { GetProcessMemoryInfo(process, counters.as_mut_ptr(), cb) } == 0 {
+        return Err(native(
+            ProcErrorCode::IdentityUnreadable,
+            "GetProcessMemoryInfo",
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: GetProcessMemoryInfo succeeded and populated the fixed-size struct.
+    let counters = unsafe { counters.assume_init() };
+    Ok(SelfResources {
+        voluntary_switches: None,
+        involuntary_switches: None,
+        cpu_user_us: filetime_to_us(user),
+        cpu_system_us: filetime_to_us(kernel),
+        rss_bytes: counters.WorkingSetSize as u64,
     })
 }

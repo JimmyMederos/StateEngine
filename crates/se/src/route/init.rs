@@ -411,6 +411,7 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
             // Harness health checks may start the host; release setup custody first.
             drop(lease);
             configure_provider_mcp(cx, &repository, &configuration, &mut value)?;
+            trigger_background_atlas_index(cx, &repository, &configuration, &value);
             Ok(value)
         }
         Err(error) => Err(match closed {
@@ -424,3 +425,46 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
 mod agent_setup;
 #[path = "init/registration.rs"]
 mod registration;
+
+/// Kick off one-shot background Atlas indexing without blocking `se init` or
+/// leaving a long-lived runtime daemon behind.
+fn trigger_background_atlas_index(
+    cx: &Bootstrap,
+    repository: &repository::Repository,
+    configuration: &ConfigFile,
+    value: &AnyOutput,
+) {
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        if !configuration.atlas.enabled || !repository.nonempty {
+            return;
+        }
+        let AnyOutput::ProjectInit(output) = value else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut command = std::process::Command::new(exe);
+        command
+            .arg("__atlas-warm")
+            .arg(&cx.home)
+            .arg(output.value.project.id.as_str())
+            .arg(&repository.path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+        }
+        let _ = command.spawn();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (cx, repository, configuration, value);
+    }
+}

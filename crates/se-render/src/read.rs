@@ -3,7 +3,7 @@ pub(super) mod context;
 #[path = "grapt.rs"]
 pub(super) mod grapt;
 #[path = "named.rs"]
-mod named;
+pub(crate) mod named;
 #[path = "notification.rs"]
 pub(super) mod notification;
 #[path = "provider.rs"]

@@ -437,23 +437,29 @@ fn decode_store(
 }
 fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
     let op = match name {
-        "history.list" => AnyOp::HistoryList(HistoryList {
-            session: text(m, "session")
-                .map(|value| {
-                    value
-                        .parse()
-                        .map_err(|_| SeError::invalid("session", "a canonical session ID"))
-                })
-                .transpose()?,
-            kinds: many(m, "kind"),
-            since: text(m, "position")
-                .map(se_core::ops::history::position_cursor)
-                .transpose()?,
-            limit: number(m, "limit")?,
-            cursor: text(m, "cursor").map(Cursor::new).transpose()?,
-            newest: flag(m, "newest"),
-            owner_agent: None,
-        }),
+        "history.list" => {
+            let mut kinds = many(m, "kind");
+            if kinds.is_empty() && !flag(m, "all") {
+                kinds.push("session.turn".into());
+            }
+            AnyOp::HistoryList(HistoryList {
+                session: text(m, "session")
+                    .map(|value| {
+                        value
+                            .parse()
+                            .map_err(|_| SeError::invalid("session", "a canonical session ID"))
+                    })
+                    .transpose()?,
+                kinds,
+                since: text(m, "position")
+                    .map(se_core::ops::history::position_cursor)
+                    .transpose()?,
+                limit: number(m, "limit")?,
+                cursor: text(m, "cursor").map(Cursor::new).transpose()?,
+                newest: flag(m, "newest"),
+                owner_agent: None,
+            })
+        }
         "history.search" => AnyOp::HistorySearch(HistorySearch {
             query: required(m, "query")?,
             session: text(m, "session")

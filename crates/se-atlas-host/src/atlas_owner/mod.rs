@@ -332,6 +332,56 @@ fn close_read<T>(result: Result<T>, closed: se_store::StoreResult<()>) -> Result
     }
 }
 
+/// Build the initial v5 Atlas index for one initialized repository root without
+/// acquiring the host's runtime lease, exiting early if a live host appears.
+pub fn warm_root(
+    state_directory: &std::path::Path,
+    project: &ProjectId,
+    source: &std::path::Path,
+) -> Result<()> {
+    if state_directory.join("endpoint.json").exists() || !source.exists() {
+        return Ok(());
+    }
+    let native = se_types::NativePath::from_local(source.to_path_buf())?;
+    let canonical_key = serde_json::to_vec(&native)
+        .map_err(|error| SeError::invalid("Atlas warm root", &error.to_string()))?;
+    let atlas_home = state_directory.join(se_types::code::ATLAS_STATE_DIRECTORY);
+    let specs = roots::specs(
+        project,
+        &[se_store::Root {
+            path: native,
+            canonical_key,
+        }],
+        &atlas_home,
+    )?;
+    let Some(spec) = specs.into_iter().next() else {
+        return Ok(());
+    };
+    let root = Root::start(spec)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if state_directory.join("endpoint.json").exists() || !state_directory.exists() {
+            break;
+        }
+        if let Ok(summary) = root.summary()
+            && matches!(
+                summary.state,
+                se_types::code::IndexState::Current
+                    | se_types::code::IndexState::Partial { .. }
+                    | se_types::code::IndexState::VerificationNeeded { .. }
+                    | se_types::code::IndexState::Suspended { .. }
+                    | se_types::code::IndexState::Unreadable { .. }
+                    | se_types::code::IndexState::Closed
+            )
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = root.stop(REPLACE_STOP);
+    Ok(())
+}
+
 fn admission(host: &dyn AtlasHost, owner: &HumanId, scope: Scope) -> Admission {
     Admission {
         scope,

@@ -74,6 +74,7 @@ pub mod acp;
 pub mod codex_capture;
 #[cfg(feature = "listener")]
 pub mod context_usage;
+pub mod failure_class;
 #[cfg(feature = "grapt")]
 pub mod grapt;
 #[cfg(feature = "listener")]

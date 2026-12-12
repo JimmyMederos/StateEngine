@@ -246,7 +246,32 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
             required.kind, required.id, required.why
         )?;
     }
+    let names = super::read::named::Names::from_pairs([
+        (
+            value.principal.project.id.to_string(),
+            value.principal.project.name.clone(),
+        ),
+        (
+            value.principal.agent.id.to_string(),
+            value.principal.agent.name.clone(),
+        ),
+    ]);
     for omitted in &value.omissions {
+        let raw_command = if omitted.command.is_empty() {
+            value
+                .omissions
+                .iter()
+                .find(|other| other.tool == omitted.tool && !other.command.is_empty())
+                .or_else(|| {
+                    value
+                        .omissions
+                        .iter()
+                        .find(|other| other.section == "recovery_commands")
+                })
+                .map_or(omitted.tool.as_str(), |other| other.command.as_str())
+        } else {
+            &omitted.command
+        };
         writeln!(
             out,
             "Omitted {} ({}; {}): {}",
@@ -256,21 +281,7 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
                 .map(|count| format!("{count} {}", omitted.unit.as_deref().unwrap_or("item(s)")))
                 .unwrap_or_else(|| "count unavailable".into()),
             omitted.reason,
-            if omitted.command.is_empty() {
-                value
-                    .omissions
-                    .iter()
-                    .find(|other| other.tool == omitted.tool && !other.command.is_empty())
-                    .or_else(|| {
-                        value
-                            .omissions
-                            .iter()
-                            .find(|other| other.section == "recovery_commands")
-                    })
-                    .map_or(omitted.tool.as_str(), |other| other.command.as_str())
-            } else {
-                &omitted.command
-            }
+            names.rewrite_text(raw_command)
         )?;
     }
     for attention in &value.attention {
@@ -296,13 +307,23 @@ fn continue_command(
         let home = home.replace('\'', "'\"'\"'");
         write!(out, " --home '{home}'")?;
     }
+    let project_label = if super::read::named::plain(&value.principal.project.name) {
+        value.principal.project.name.as_str()
+    } else {
+        value.principal.project.id.as_str()
+    };
+    let agent_label = if super::read::named::plain(&value.principal.agent.name) {
+        value.principal.agent.name.as_str()
+    } else {
+        value.principal.agent.id.as_str()
+    };
     write!(
         out,
-        " --project {} resume --since {}",
-        value.principal.project.id, value.cursor
+        " --project {project_label} resume --since {}",
+        value.cursor
     )?;
     if value.principal.preview {
-        write!(out, " --preview {}", value.principal.agent.id)?;
+        write!(out, " --preview {agent_label}")?;
     }
     writeln!(out)
 }

@@ -179,34 +179,15 @@ pub struct ResumeOutput {
 }
 impl ResumeOutput {
     pub fn exit_code(&self) -> u8 {
-        // A healthy owner preview can succeed with a bounded history tail.
-        let default_tail = self
-            .omissions
-            .iter()
-            .any(|item| item.reason == DEFAULT_TAIL_REASON);
-        let preview_turn_budget_only = self.principal.preview
-            && self.unread.window().complete()
-            && !self.more_assignments
-            && !self.omissions.is_empty()
-            && self.omissions.iter().all(|item| {
-                (matches!(
-                    (item.section.as_str(), item.reason.as_str()),
-                    (
-                        "recent_turns",
-                        "packet byte budget" | "byte budget" | DEFAULT_TAIL_REASON
-                    )
-                ) || (default_tail
-                    && item.section == "recent_turn_content"
-                    && item.reason == "UTF-8 content preview"))
-                    && item.count.is_some_and(|count| count > 0)
-            });
-        if self.resume_status == "integrity_blocked"
-            || (!self.complete && !preview_turn_budget_only)
-        {
-            2
-        } else {
-            0
+        if self.resume_status == "integrity_blocked" {
+            return 2;
         }
+        // A clean owner preview exits 0 even when bounded packet/preview
+        // limits omit older turns, full bodies, or extra pages.
+        if self.principal.preview {
+            return 0;
+        }
+        if !self.complete { 2 } else { 0 }
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
