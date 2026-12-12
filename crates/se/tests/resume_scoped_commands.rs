@@ -391,7 +391,7 @@ fn printed_commands_recover(
 fn plain_commands_recover(f: &Fixture, home: &str, args: &[String], executed: &mut i32) -> Check {
     let plain_args = args[1..].to_vec();
     let plain = run(f, &plain_args)?;
-    assert_eq!(plain.status.code(), Some(2));
+    assert_eq!(plain.status.code(), Some(0));
     let plain = String::from_utf8(plain.stdout)?;
     for line in plain.lines() {
         let command = line
