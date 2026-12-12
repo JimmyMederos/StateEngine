@@ -1,3 +1,4 @@
+use super::read::named::Names;
 use se_core::ops::continuity::{HandoffOutput, ResumeOutput};
 use se_types::Read;
 use std::io::{self, Write};
@@ -19,13 +20,18 @@ pub(super) fn resume_at(
     if !value.summary.is_empty() {
         writeln!(out, "{}", value.summary)?;
     }
+    let (p, a) = (&value.principal.project, &value.principal.agent);
+    let names = Names::from_pairs([
+        (p.id.to_string(), p.name.clone()),
+        (a.id.to_string(), a.name.clone()),
+    ]);
     status_header(value, out)?;
-    working_state_section(value, out)?;
-    waiting_section(value, out)?;
+    working_state_section(value, &names, out)?;
+    waiting_section(value, &names, out)?;
     changed_section(value, out)?;
     assignments_section(value, out)?;
     orientation_section(value, out)?;
-    followup_sections(value, out)?;
+    followup_sections(value, &names, out)?;
     continue_command(value, home, out)
 }
 fn status_header(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
@@ -143,7 +149,11 @@ fn assignments_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
     }
     Ok(())
 }
-fn working_state_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn working_state_section(
+    value: &ResumeOutput,
+    names: &Names,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(out, "\nWhat was I doing?")?;
     match &value.working_state {
         Read::Present { value } => {
@@ -158,7 +168,7 @@ fn working_state_section(value: &ResumeOutput, out: &mut impl Write) -> io::Resu
             }
             writeln!(out, "{}", value.value.text)?;
             if let Some(command) = &value.command {
-                writeln!(out, "Full working state: {command}")?;
+                writeln!(out, "Full working state: {}", names.rewrite_text(command))?;
             }
         }
         Read::Absent { .. } if value.principal.preview => {
@@ -187,7 +197,7 @@ fn working_state_section(value: &ResumeOutput, out: &mut impl Write) -> io::Resu
     }
     Ok(())
 }
-fn waiting_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn waiting_section(value: &ResumeOutput, names: &Names, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "\nWhat's waiting?")?;
     for message in value.unread.items() {
         writeln!(
@@ -196,7 +206,7 @@ fn waiting_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()>
             message.from.name, message.id, message.body.text
         )?;
         if let Some(command) = &message.body.command {
-            writeln!(out, "Read in full: {command}")?;
+            writeln!(out, "Read in full: {}", names.rewrite_text(command))?;
         }
     }
     if value.unread.items().is_empty() && value.unread.window().complete() {
@@ -228,7 +238,7 @@ fn changed_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()>
     }
     super::transcript::render(&value.transcript, out)
 }
-fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn followup_sections(value: &ResumeOutput, names: &Names, out: &mut impl Write) -> io::Result<()> {
     for turn in &value.recent_turns {
         writeln!(
             out,
@@ -236,7 +246,7 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
             turn.role, turn.at, turn.event_id, turn.preview
         )?;
         if !turn.complete && !turn.command.is_empty() {
-            writeln!(out, "Full turn: {}", turn.command)?;
+            writeln!(out, "Full turn: {}", names.rewrite_text(&turn.command))?;
         }
     }
     for required in &value.required_reads {
@@ -246,16 +256,6 @@ fn followup_sections(value: &ResumeOutput, out: &mut impl Write) -> io::Result<(
             required.kind, required.id, required.why
         )?;
     }
-    let names = super::read::named::Names::from_pairs([
-        (
-            value.principal.project.id.to_string(),
-            value.principal.project.name.clone(),
-        ),
-        (
-            value.principal.agent.id.to_string(),
-            value.principal.agent.name.clone(),
-        ),
-    ]);
     for omitted in &value.omissions {
         let raw_command = if omitted.command.is_empty() {
             value
