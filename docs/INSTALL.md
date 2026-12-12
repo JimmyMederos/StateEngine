@@ -24,24 +24,24 @@ Release archives are named `stateengine-VERSION-TARGET-unsigned` with the ending
 **Linux and macOS:**
 
 ```sh
-curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/StateEngine/StateEngine/releases/latest/download/install.sh | sh
+curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.sh | sh
 ```
 
 **Windows PowerShell:**
 
 ```powershell
-irm https://github.com/StateEngine/StateEngine/releases/latest/download/install.ps1 | iex
+irm https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.ps1 | iex
 ```
 
 To finish the whole download before anything runs, so an interrupted transfer can
 never execute a partial script, use these forms instead:
 
 ```sh
-(se_installer=$(mktemp) || exit; trap 'rm -f "$se_installer"' 0; curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/StateEngine/StateEngine/releases/latest/download/install.sh -o "$se_installer" && sh "$se_installer")
+(se_installer=$(mktemp) || exit; trap 'rm -f "$se_installer"' 0; curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.sh -o "$se_installer" && sh "$se_installer")
 ```
 
 ```powershell
-& { $ErrorActionPreference = 'Stop'; $se_installer = irm https://github.com/StateEngine/StateEngine/releases/latest/download/install.ps1; iex $se_installer }
+& { $ErrorActionPreference = 'Stop'; $se_installer = irm https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.ps1; iex $se_installer }
 ```
 
 For a specific version, replace `latest/download` with `download/vVERSION`. Each
@@ -67,11 +67,11 @@ startup file or PATH at all, pass the opt-out flag; the installer then prints th
 to add:
 
 ```sh
-curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/StateEngine/StateEngine/releases/latest/download/install.sh | sh -s -- --no-modify-path
+curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.sh | sh -s -- --no-modify-path
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://github.com/StateEngine/StateEngine/releases/latest/download/install.ps1))) -NoModifyPath
+& ([scriptblock]::Create((irm https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.ps1))) -NoModifyPath
 ```
 
 The extracted archive's installers take the same flags:

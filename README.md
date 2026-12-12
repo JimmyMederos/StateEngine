@@ -12,7 +12,7 @@
 
 *The local control plane for coding agents — one native Rust binary.*
 
-[![Release](https://img.shields.io/github/v/release/StateEngine/StateEngine?display_name=tag)](https://github.com/StateEngine/StateEngine/releases)
+[![Release](https://img.shields.io/github/v/release/JimmyMederos/StateEngine?display_name=tag)](https://github.com/JimmyMederos/StateEngine/releases)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](docs/INSTALL.md#supported-platforms)
 [![Built with Rust](https://img.shields.io/badge/rust-single%20native%20binary-orange.svg)](Cargo.toml)
@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 > [!NOTE]
-> **Early alpha (`v0.1.5`).** StateEngine is pre-1.0: commands and saved state can change between releases. Start on a backed-up repo and [report issues on GitHub](https://github.com/StateEngine/StateEngine/issues).
+> **Early alpha (`v0.1.5`).** StateEngine is pre-1.0: commands and saved state can change between releases. Start on a backed-up repo and [report issues on GitHub](https://github.com/JimmyMederos/StateEngine/issues).
 
 ---
 
@@ -76,12 +76,12 @@ StateEngine ships as one native `se` executable with bundled SQLite and no exter
 
 **Linux & macOS**
 ```sh
-curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/StateEngine/StateEngine/releases/latest/download/install.sh | sh
+curl --proto '=https' --proto-redir '=https' -fsSL https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 ```powershell
-irm https://github.com/StateEngine/StateEngine/releases/latest/download/install.ps1 | iex
+irm https://github.com/JimmyMederos/StateEngine/releases/latest/download/install.ps1 | iex
 ```
 
 **npm** (Node.js 18+, installs the matching native binary with `--ignore-scripts` support)
