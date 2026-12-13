@@ -533,9 +533,12 @@ pub trait Snapshot {
     fn coordination_home_owner(&mut self) -> StoreResult<Option<se_types::HumanId>> {
         Ok(None)
     }
-    /// Whether `selector` names the Chief of Staff currently attached to this project.
-    fn matches_attached_chief(&mut self, _selector: &str) -> StoreResult<bool> {
-        Ok(false)
+    /// Check whether `selector` aims at the Chief of Staff currently attached to this project.
+    fn matches_attached_chief(
+        &mut self,
+        _selector: &str,
+    ) -> StoreResult<crate::AttachedChiefMatch> {
+        Ok(crate::AttachedChiefMatch::NoMatch { attached: false })
     }
     /// Exact credential head for host-owned rotation and cleanup; owner-only.
     fn credential_head(&self, _id: RecordId) -> StoreResult<Read<CredentialHead>> {

@@ -31,25 +31,29 @@ pub(crate) fn coordination_home_owner(
         .transpose()
 }
 
-/// Whether `selector` names the Chief of Staff currently attached to `scope`'s project.
+/// Check whether `selector` aims at the Chief of Staff attached to `scope`'s project.
+/// Non-owner callers only match generic labels (`chief` / `chief of staff`) so
+/// agents in an attached project cannot probe the coordination home's private
+/// Chief display name or agent ID.
 pub(crate) fn matches_attached_chief(
     db: &Connection,
     schema: u32,
     scope: &ReadScope,
     selector: &str,
-) -> StoreResult<bool> {
+) -> StoreResult<crate::AttachedChiefMatch> {
+    use crate::AttachedChiefMatch;
     if schema < super::SCHEMA {
-        return Ok(false);
+        return Ok(AttachedChiefMatch::NoMatch { attached: false });
     }
     let Scope::Project(project) = &scope.admission.scope else {
-        return Ok(false);
+        return Ok(AttachedChiefMatch::NoMatch { attached: false });
     };
     let project_key = identity::key(db, "project", project.as_str(), &[0], false)?;
     let Some((home, Some(chief_bytes))) = super::home(db)? else {
-        return Ok(false);
+        return Ok(AttachedChiefMatch::NoMatch { attached: false });
     };
     if project_key == home {
-        return Ok(false);
+        return Ok(AttachedChiefMatch::NoMatch { attached: false });
     }
     let attached: bool = db
         .query_row(
@@ -59,26 +63,37 @@ pub(crate) fn matches_attached_chief(
         )
         .map_err(sql)?;
     if !attached {
-        return Ok(false);
+        return Ok(AttachedChiefMatch::NoMatch { attached: false });
     }
-    if selector.eq_ignore_ascii_case("chief") || selector.eq_ignore_ascii_case("chief of staff") {
-        return Ok(true);
+    let generic =
+        selector.eq_ignore_ascii_case("chief") || selector.eq_ignore_ascii_case("chief of staff");
+    let is_owner = matches!(scope.visibility, Visibility::Owner)
+        && matches!(scope.admission.actor, Actor::Human(_))
+        && scope.admission.session.is_none();
+    if !is_owner {
+        return Ok(if generic {
+            AttachedChiefMatch::Matched { owner_target: None }
+        } else {
+            AttachedChiefMatch::NoMatch { attached: true }
+        });
     }
     let mut home_scope = vec![1];
     home_scope.extend_from_slice(&home);
     let wire = identity::wire(db, "agent", &chief_bytes, &home_scope)?;
-    if selector == wire {
-        return Ok(true);
-    }
-    let name: Option<String> = db
+    let name: String = db
         .query_row(
             "SELECT display_name FROM principals WHERE project_id=? AND principal_id=?",
             rusqlite::params![home, chief_bytes],
             |r| r.get(0),
         )
-        .optional()
         .map_err(sql)?;
-    Ok(name.is_some_and(|name| name.eq_ignore_ascii_case(selector)))
+    if generic || selector == wire || name.eq_ignore_ascii_case(selector) {
+        Ok(AttachedChiefMatch::Matched {
+            owner_target: Some((project_id(db, &home)?, name)),
+        })
+    } else {
+        Ok(AttachedChiefMatch::NoMatch { attached: true })
+    }
 }
 
 /// A Chief of Staff snapshot opens only on a project attached right now.

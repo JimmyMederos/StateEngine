@@ -91,21 +91,22 @@ fn format_silence(seconds: u64) -> String {
     }
 }
 
-/// Latest permission refusal for this agent, preferring live ACP runtime state
-/// and falling back to recorded refusals in the latest session's transcript.
+/// Latest permission refusal for this agent. A live ACP runtime owns its
+/// current turn's refusal state (cleared when a new turn starts); saved
+/// session transcript refusals are only used when no live runtime is present.
 pub(super) fn latest_refusal(agent: &se_core::ops::AgentRow) -> Option<&str> {
-    if let Some(Read::Present { value }) = &agent.acp_runtime
-        && let Some(reason) = value.last_permission_refusal.as_deref()
-    {
-        return Some(reason);
+    match &agent.acp_runtime {
+        Some(Read::Present { value }) => value.last_permission_refusal.as_deref(),
+        _ => {
+            if let Read::Present { value: events } = &agent.session.transcript.transcript_events {
+                return events
+                    .iter()
+                    .find(|event| event.record.kind == "acp-permission-refusal")
+                    .and_then(|event| event.record.message.as_deref());
+            }
+            None
+        }
     }
-    if let Read::Present { value: events } = &agent.session.transcript.transcript_events {
-        return events
-            .iter()
-            .find(|event| event.record.kind == "acp-permission-refusal")
-            .and_then(|event| event.record.message.as_deref());
-    }
-    None
 }
 
 /// Surface a factual note when a launched agent is idle, stopped, or needs

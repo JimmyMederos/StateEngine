@@ -315,6 +315,19 @@ fn permission_refusal_shows_on_agent_line_while_live_and_after_stop() -> Check {
     };
     let mut clean = acp_row("idle", None, None, "idle", 0)?;
     clean.name = "clean".into();
+    // Simulate a live agent that had a refusal on an earlier turn and then
+    // moved on to a clean turn (so `last_permission_refusal` was cleared).
+    let mut moved_on = acp_row("idle", None, None, "idle", 0)?;
+    moved_on.name = "moved-on".into();
+    let mut old_rec = se_core::ops::transcript::Record::new("acp-permission-refusal", None);
+    old_rec.message = Some("old turn refusal".into());
+    moved_on.session.transcript.transcript_events = Read::Present {
+        value: vec![se_core::ops::transcript::TranscriptEvent {
+            event_id: se_types::EventId::from_parts(1_700_000_000_000, [13; 10])?,
+            session_id: se_types::SessionId::from_parts(1_700_000_000_000, [14; 10])?,
+            record: old_rec,
+        }],
+    };
 
     let mut status =
         se_core::ops::status::missing("/home".into(), "2026-12-13T00:00:00Z".into(), "ok".into());
@@ -329,7 +342,11 @@ fn permission_refusal_shows_on_agent_line_while_live_and_after_stop() -> Check {
             git: None,
         },
     };
-    status.agents = Some(Page::new(vec![live, stopped, clean], window, None)?);
+    status.agents = Some(Page::new(
+        vec![live, stopped, clean, moved_on],
+        window,
+        None,
+    )?);
     let mut buf = Vec::new();
     se_render::output(&AnyOutput::from(status), false, false, &mut buf)?;
     let text = String::from_utf8(buf)?;
@@ -344,6 +361,11 @@ fn permission_refusal_shows_on_agent_line_while_live_and_after_stop() -> Check {
     assert!(
         text.contains("Agent clean: idle for 12s — unread messages 0\n"),
         "clean agent header must not show refusal tag:\n{text}"
+    );
+    assert!(
+        text.contains("Agent moved-on: idle for 12s — unread messages 0\n")
+            && !text.contains("old turn refusal"),
+        "live agent after a clean turn must not show stale refusal:\n{text}"
     );
     assert_eq!(
         text.matches("Tool request refused:").count(),

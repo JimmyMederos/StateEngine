@@ -30,8 +30,8 @@ pub struct HistoryList {
     /// Read the page newest-first; the cursor continues toward the oldest event.
     #[serde(default)]
     pub newest: bool,
-    /// Include permission-refusal notices alongside chat turns (default plain `se history`).
-    #[serde(default)]
+    /// Include permission-refusal notices alongside conversation turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_refusals: bool,
     #[serde(skip)]
     #[schemars(skip)]

@@ -136,7 +136,6 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         false,
     )?;
     assert!(codex_default.contains("Codex's workspace-write OS sandbox"));
-
     assert!(
         codex_default.contains("Codex home note:")
             && codex_default.contains("trust_level")

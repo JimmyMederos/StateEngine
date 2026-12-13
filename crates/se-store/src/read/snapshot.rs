@@ -637,7 +637,7 @@ impl Snapshot for SqliteSnapshot {
     fn coordination_home_owner(&mut self) -> StoreResult<Option<se_types::HumanId>> {
         crate::chief::coordination_home_owner(&self.db, self.info.schema_version, &self.scope)
     }
-    fn matches_attached_chief(&mut self, selector: &str) -> StoreResult<bool> {
+    fn matches_attached_chief(&mut self, selector: &str) -> StoreResult<crate::AttachedChiefMatch> {
         crate::chief::matches_attached_chief(
             &self.db,
             self.info.schema_version,

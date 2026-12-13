@@ -448,7 +448,7 @@ fn input_command_history(name: &str, c: Command) -> Command {
         "history.list" => c
             .arg(value("agent").help("Saved agent name or ID to filter on"))
             .arg(value("session").help("Session ID to filter on"))
-            .arg(value("kind").action(ArgAction::Append).help("Event kind to include (defaults to session.turn); repeat for several"))
+            .arg(value("kind").action(ArgAction::Append).help("Event kind to include (defaults to conversation turns and permission refusals; pass --kind session.turn for turns only); repeat for several"))
             .arg(
                 toggle("all")
                     .visible_alias("raw")
