@@ -86,7 +86,7 @@ pub fn targets<R: ChiefSnapshot>(cx: &mut Cx<'_, R>) -> Result<Option<ChiefTarge
         if e.code == se_store::StoreErrorCode::ScopeMismatch {
             se_types::SeError::new(se_types::Detail::CapabilityInvalid(
                 se_types::details::CapabilityInvalid {
-                    subject: "for the Chief of Staff status report".into(),
+                    subject: "Chief of Staff status report".into(),
                     reason: e.cause.clone(),
                     next_step: e.remedy.text.clone(),
                 },

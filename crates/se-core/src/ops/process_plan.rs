@@ -322,7 +322,7 @@ fn project_facts<R: Snapshot>(
     };
     let cwd = roots
         .first()
-        .ok_or_else(|| scope::unreadable("launch project", "registered project has no root"))?
+        .ok_or_else(|| scope::missing_project_root("launch project"))?
         .path
         .clone();
     Ok((

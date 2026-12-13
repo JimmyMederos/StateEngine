@@ -159,23 +159,23 @@ impl Prepared {
         match config.get_bool("core.ignorecase") {
             Ok(true) => (),
             Ok(false) => {
-                return Err("case-sensitive Git status requires a fresh observation".into());
+                return Err("case-sensitive Git status is enabled (core.ignorecase=false)".into());
             }
             Err(error) if error.code() == ErrorCode::NotFound => {
-                return Err("unknown Git path case policy requires a fresh observation".into());
+                return Err("Git core.ignorecase is not set".into());
             }
             Err(error) => return Err(describe(error)),
         }
         for name in ["core.excludesfile", "core.attributesfile"] {
             match config.get_string(name) {
-                Ok(_) => return Err("external Git rules require a fresh observation".into()),
+                Ok(_) => return Err(format!("external Git config `{name}` is set")),
                 Err(error) if error.code() == ErrorCode::NotFound => (),
                 Err(error) => return Err(describe(error)),
             }
         }
         for name in [".config/git/ignore", ".config/git/attributes"] {
             match std::fs::symlink_metadata(profile.join(name)) {
-                Ok(_) => return Err("global Git rules require a fresh observation".into()),
+                Ok(_) => return Err(format!("global Git config file `~/{name}` is present")),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
                 Err(error) => return Err(error.to_string()),
             }
@@ -223,16 +223,16 @@ impl Prepared {
         self.check_index()?;
         let index = self.repository.index().map_err(describe)?;
         if index.iter().any(|entry| entry.mode & 0o170000 == 0o160000) {
-            return Err("submodules require a fresh observation".into());
+            return Err("repository uses Git submodules".into());
         }
         let mut names = std::collections::HashMap::new();
         let mut directories = std::collections::HashSet::new();
         let mut bytes = 0usize;
         for entry in index.iter() {
             let path = std::str::from_utf8(&entry.path)
-                .map_err(|_| "non-UTF-8 Git paths require a fresh observation")?;
+                .map_err(|_| "repository contains non-UTF-8 Git paths")?;
             if !path.is_ascii() {
-                return Err("non-ASCII Git paths require a fresh observation".into());
+                return Err("repository contains non-ASCII Git paths".into());
             }
             if path.len() > 4096 {
                 return Err("Git path exceeds the watched path bound".into());
@@ -256,7 +256,7 @@ impl Prepared {
                 .insert(folded, path.to_owned())
                 .is_some_and(|old| old != path)
             {
-                return Err("case-colliding Git paths require a fresh observation".into());
+                return Err("repository contains case-colliding Git paths".into());
             }
             if names.len() > 32768 {
                 return Err("Git index exceeds the watched inventory bound".into());
@@ -300,7 +300,7 @@ impl Prepared {
                     return Err("working-tree change set exceeds its bound".into());
                 }
                 if !path.is_ascii() {
-                    return Err("non-ASCII changes require a fresh observation".into());
+                    return Err("working tree has non-ASCII changed paths".into());
                 }
                 changed_bytes = changed_bytes.saturating_add(path.len());
                 if path.len() > 4096 || changed_bytes > 4_000_000 {
@@ -403,7 +403,7 @@ pub(super) fn watch_environment() -> Result<PathBuf, String> {
                 .as_encoded_bytes()
                 .eq_ignore_ascii_case(b"XDG_CONFIG_HOME")
     }) {
-        return Err("Git environment overrides require a fresh observation".into());
+        return Err("Git environment overrides (GIT_* or XDG_CONFIG_HOME) are set".into());
     }
     let claim = se_proc::installation_claim_path().map_err(|e| e.to_string())?;
     let profile = claim

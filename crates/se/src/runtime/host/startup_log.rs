@@ -127,7 +127,10 @@ impl StartupLog {
         };
         let remedy = match error.body.remedy(&se_types::RenderCx::default()) {
             Ok(mut remedy) => {
-                remedy.text.push_str(". ");
+                if !remedy.text.ends_with('.') {
+                    remedy.text.push('.');
+                }
+                remedy.text.push(' ');
                 remedy.text.push_str(&diagnostic);
                 remedy
             }

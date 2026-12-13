@@ -309,9 +309,12 @@ fn startup_failure(
                     error.code(),
                     se_types::Code::DeadlineExceeded | se_types::Code::RuntimeStartPending
                 );
-                let diagnostic =
-                    se_core::scope::unreadable("runtime startup", &format!("{error}; {observed}"))
-                        .with_cause(error);
+                let diagnostic = se_core::scope::unreadable_with(
+                    "runtime startup",
+                    &format!("{error}; {observed}"),
+                    "Inspect the startup log and run `se doctor` before retrying.",
+                )
+                .with_cause(error);
                 if timed_out && no_reported_failure {
                     SeError::new(se_types::Detail::RuntimeStartPending(
                         se_types::details::RuntimeStartPending { waited_ms: 0 },

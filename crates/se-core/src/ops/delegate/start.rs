@@ -28,12 +28,8 @@ pub fn plan_start<R: Snapshot>(
     configuration: Option<&ConfigFile>,
     cx: &mut Cx<'_, R>,
 ) -> Result<DelegateStartPlan> {
-    let configuration = configuration.ok_or_else(|| {
-        scope::unreadable(
-            "delegation configuration",
-            "adapter-resolved ConfigFile is not bound",
-        )
-    })?;
+    let configuration =
+        configuration.ok_or_else(|| scope::missing_configuration("delegation configuration"))?;
     input.validate()?;
     configuration.validate()?;
     admitted(cx)?;
@@ -594,7 +590,7 @@ fn project_facts<R: Snapshot>(
     };
     let cwd = roots
         .first()
-        .ok_or_else(|| scope::unreadable("delegation project", "project has no registered root"))?
+        .ok_or_else(|| scope::missing_project_root("delegation project"))?
         .path
         .clone();
     Ok((id, owner, name, cwd))

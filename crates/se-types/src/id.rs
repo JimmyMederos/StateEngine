@@ -9,12 +9,12 @@ pub fn format_timestamp(micros: i64) -> Result<String> {
     let micros = u64::try_from(micros)
         .map_err(|_| SeError::invalid("recorded_at", "nonnegative Unix microseconds"))?;
     let value = UnixMicros::new(micros)?.to_string();
-    let value = value.strip_suffix(" UTC").ok_or_else(|| SeError::new(
-        crate::Detail::SourceUnreadable(crate::details::SourceUnreadable {
-            subject: "UTC formatter".into(), reason: "missing UTC suffix".into(),
-            next_step: "Restore access and retry the original request identity; unreadable state is not absent.".into(),
-        }),
-    ))?;
+    let value = value.strip_suffix(" UTC").ok_or_else(|| {
+        SeError::new(crate::Detail::Internal(crate::details::Internal {
+            report_id: "utc-format".into(),
+            location: "se_types::id::format_timestamp".into(),
+        }))
+    })?;
     Ok(format!("{}Z", value.replacen(' ', "T", 1)))
 }
 

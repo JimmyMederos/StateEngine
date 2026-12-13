@@ -300,6 +300,20 @@ pub fn unreadable_with(subject: &str, reason: &str, next_step: &str) -> SeError 
         next_step: next_step.into(),
     }))
 }
+pub fn missing_project_root(subject: &str) -> SeError {
+    unreadable_with(
+        subject,
+        "registered project has no root",
+        "Run `se doctor` or re-register the project with `se init --repo DIR`.",
+    )
+}
+pub fn missing_configuration(subject: &str) -> SeError {
+    unreadable_with(
+        subject,
+        "configuration is not loaded for this request",
+        "Run `se doctor` to check config.toml and retry.",
+    )
+}
 
 /// An active project record's registered name: its latest registration,
 /// update or move, else its original registration, or the coordination

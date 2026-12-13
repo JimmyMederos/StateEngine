@@ -22,12 +22,10 @@ pub fn lock<R: ReadStore>(
         "runtime lock",
         "Restore the protected runtime lock before retrying explicit setup or removal.",
     )?;
-    lock.try_lock().map_err(|error| {
-        scope::unreadable(
-            "empty-home exclusion",
-            &format!("runtime or direct writer is active: {error}"),
-        )
-    })?;
+    let why = |e| format!("runtime or direct writer is active: {e}");
+    let step = "Stop the host with `se down` (same `--home`) and retry.";
+    lock.try_lock()
+        .map_err(|e| scope::unreadable_with("empty-home exclusion", &why(e), step))?;
     verify(files, reader, admission, bound.remaining()?)?;
     Ok(lock)
 }
@@ -61,10 +59,9 @@ pub fn verify<R: ReadStore>(
     let projects = projects?;
     closed?;
     if !projects.items().is_empty() || !projects.window().complete() {
-        return Err(scope::unreadable(
-            "empty-home exclusion",
-            "registered projects remain or their inventory is incomplete; the original credential must be restored rather than regenerated",
-        ));
+        let reason = "registered projects remain or their inventory is incomplete; the original credential must be restored rather than regenerated";
+        let step = "Restore the original credential for this home, or run `se remove --all` first.";
+        return Err(scope::unreadable_with("empty-home exclusion", reason, step));
     }
     match reader.runtime_owner().map_err(|e| store_error(&e))? {
         se_types::Read::Present { value } => {
