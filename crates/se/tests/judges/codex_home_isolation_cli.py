@@ -223,7 +223,7 @@ class Judge:
         os.kill(server_a2["pid"], signal.SIGKILL)
         wait_exit(helper_a2, timeout=10.0)
         wait_exit(server_a2, timeout=10.0)
-        self.call(self.home_a, self.root / "repo_a", "--project", proj_a, "stop", agent_a, "--force")
+        self.call(self.home_a, self.root / "repo_a", "--project", proj_a, "stop", agent_a)
         launch_a3 = self.ok(self.home_a, self.root / "repo_a", "--project", proj_a, "launch", agent_a, "--detach", "--force")
         assert launch_a3["state"] == "running"
         ready_a3 = wait_json(self.codex_home / f'ready-{launch_a3["session_id"]}.json', 20)
