@@ -141,7 +141,12 @@ fn running(
         "Process: PID {}, started {}",
         value.process.pid, value.process.started_at
     )?;
-    writeln!(out, "Containment: {}", value.containment)?;
+    let containment = if value.containment == "contained" {
+        "contained (process-tree cleanup only, not an OS sandbox)"
+    } else {
+        value.containment.as_str()
+    };
+    writeln!(out, "Process containment: {containment}")?;
     if let Some(takeover) = &value.takeover {
         stopped_previous(takeover, out)?;
     }
@@ -154,6 +159,12 @@ fn running(
     }
     write::profile(&value.permission_profile, value.surface == "headless", out)?;
     headless_preset_note(value, home, out)?;
+    if value.provider == se_types::Provider::Codex {
+        writeln!(
+            out,
+            "Codex home note: Codex CLI shares your Codex home and may add [projects.<dir>] trust_level entries to your Codex config.toml."
+        )?;
+    }
     writeln!(
         out,
         "Model: {}",

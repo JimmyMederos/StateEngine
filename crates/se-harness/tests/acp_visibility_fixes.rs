@@ -334,7 +334,7 @@ async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> 
     );
 
     // Mid-turn active progress should already be flushable for `se history` before end_turn!
-    f.wait_for(|obs| obs.active_flushable >= 2).await?;
+    f.wait_for(|obs| obs.active_flushable >= 3).await?;
     let progress = f
         .session
         .active_progress("k1", 0)?
@@ -344,6 +344,12 @@ async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> 
     assert_eq!(progress.messages[0].text, "I will run a diagnostic script.");
     assert!(matches!(progress.order[0], TurnItem::Message { index: 0 }));
     assert!(matches!(progress.order[1], TurnItem::Tool { index: 0 }));
+    assert!(matches!(progress.order[2], TurnItem::Refusal { index: 0 }));
+    assert!(
+        progress.refusals[0].contains("Refused command: python -c 'print(1)'"),
+        "refusal should enter turn order for durable capture: {:?}",
+        progress.refusals
+    );
 
     // Agent finishes turn without emitting a final tool_call_update for the refused tool.
     f.emit(json!({
@@ -573,4 +579,84 @@ fn permission_hardening_blocks_execute_title_spoof_raw_command_mcp_and_secrets()
         detail.contains("[REDACTED]"),
         "expected redaction marker: {detail}"
     );
+}
+
+#[tokio::test]
+async fn cancelled_opaque_rpc_and_recovered_stderr_behave_honestly() -> Check {
+    // 1. Empty cancelled prompt while stderr reports quota fails honestly.
+    let f1 = Fixture::ready(default_policy()).await?;
+    let req1 = f1
+        .session
+        .prompt("k2b".into(), "PONG".into(), cx()?)
+        .await?;
+    f1.emit_stderr("Quota exceeded for quota metric: limit: 20. Please retry in 22h42m\n")?;
+    f1.wait_for(|obs| obs.live_stderr_issue == Some(FailureCategory::UsageLimit))
+        .await?;
+    f1.emit(json!({"jsonrpc": "2.0", "id": req1, "result": {"stopReason": "cancelled"}}))?;
+    f1.wait_for(|obs| obs.failure.is_some()).await?;
+    let failure1 = f1
+        .session
+        .observe()?
+        .failure
+        .ok_or("missing cancelled failure")?;
+    assert_eq!(classify_error_body(&failure1), FailureCategory::UsageLimit);
+    f1.stop().await?;
+
+    // 2. Opaque -32603 RPC error upgrades using live stderr classification.
+    let f2 = Fixture::ready(default_policy()).await?;
+    let req2 = f2
+        .session
+        .prompt("k2c".into(), "Resume check".into(), cx()?)
+        .await?;
+    f2.emit_stderr("Error: 429 RESOURCE_EXHAUSTED daily limit\n")?;
+    f2.wait_for(|obs| obs.live_stderr_issue == Some(FailureCategory::UsageLimit))
+        .await?;
+    f2.emit(json!({"jsonrpc": "2.0", "id": req2, "error": {"code": -32603, "message": "Internal error"}}))?;
+    f2.wait_for(|obs| obs.failure.is_some()).await?;
+    let failure2 = f2
+        .session
+        .observe()?
+        .failure
+        .ok_or("missing upgraded failure")?;
+    assert_eq!(classify_error_body(&failure2), FailureCategory::UsageLimit);
+    f2.stop().await?;
+
+    // 3. Recovery clears stale stderr: harmless later stderr and a later empty cancel do NOT fail.
+    let f3 = Fixture::ready(default_policy()).await?;
+    let req3 = f3
+        .session
+        .prompt("k3a".into(), "First".into(), cx()?)
+        .await?;
+    f3.emit_stderr("Error: 429 Too Many Requests - quota exceeded\n")?;
+    f3.wait_for(|obs| obs.live_stderr_issue == Some(FailureCategory::UsageLimit))
+        .await?;
+    f3.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "conv-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recovered."}}
+        }
+    }))?;
+    f3.wait_for(|obs| obs.live_stderr_issue.is_none()).await?;
+    f3.emit_stderr("debug: harmless progress log\n")?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        f3.session.observe()?.live_stderr_issue,
+        None,
+        "stale stderr prefix must never re-trigger after recovery"
+    );
+    f3.emit(json!({"jsonrpc": "2.0", "id": req3, "result": {"stopReason": "end_turn"}}))?;
+    f3.wait_for(|obs| obs.completed.contains(&req3)).await?;
+    let req4 = f3
+        .session
+        .prompt("k3b".into(), "Second".into(), cx()?)
+        .await?;
+    f3.emit(json!({"jsonrpc": "2.0", "id": req4, "result": {"stopReason": "cancelled"}}))?;
+    f3.wait_for(|obs| obs.completed.contains(&req4)).await?;
+    assert!(
+        f3.session.observe()?.failure.is_none(),
+        "clean cancel after prior recovered stderr must not fail the session"
+    );
+    f3.stop().await
 }

@@ -49,7 +49,7 @@ flowchart LR
 ```
 
 > [!NOTE]
-> **Early alpha (`v0.1.5`).** StateEngine is pre-1.0: commands and saved state can change between releases. Start on a backed-up repo and [report issues on GitHub](https://github.com/JimmyMederos/StateEngine/issues).
+> **Early alpha (`v0.1.6`).** StateEngine is pre-1.0: commands and saved state can change between releases. Start on a backed-up repo and [report issues on GitHub](https://github.com/JimmyMederos/StateEngine/issues).
 
 ---
 

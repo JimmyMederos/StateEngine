@@ -124,7 +124,12 @@ pub fn agent_status(value: &AgentStatusOutput, out: &mut impl Write) -> io::Resu
                 writeln!(out, "Surface: {surface}")?;
             }
             if let Some(containment) = &value.session.containment {
-                writeln!(out, "Recorded containment: {containment}")?;
+                let label = if containment == "contained" {
+                    "contained (process-tree cleanup only, not an OS sandbox)"
+                } else {
+                    containment.as_str()
+                };
+                writeln!(out, "Recorded process containment: {label}")?;
             }
             if let Some(reason) = &value.session.containment_cause {
                 writeln!(

@@ -22,6 +22,10 @@ pub enum TurnItem {
     Tool {
         index: usize,
     },
+    /// A protocol permission request refused by the saved preset during this turn.
+    Refusal {
+        index: usize,
+    },
     /// An update variant this version does not recognise, retained raw.
     Unrecognized {
         index: usize,
@@ -36,6 +40,7 @@ pub struct ActiveProgress {
     pub input: String,
     pub messages: Vec<CapturedMessage>,
     pub tools: Vec<Value>,
+    pub refusals: Vec<String>,
     pub unrecognized: Vec<Value>,
     pub order: Vec<TurnItem>,
     pub flushed_to: usize,
@@ -48,6 +53,8 @@ pub struct CompletedTurn {
     pub input: String,
     pub messages: Vec<CapturedMessage>,
     pub tools: Vec<Value>,
+    #[serde(default)]
+    pub refusals: Vec<String>,
     /// Raw updates whose variant this version does not recognise.
     #[serde(default)]
     pub unrecognized: Vec<Value>,
@@ -66,6 +73,7 @@ pub(super) struct Turn {
     pub input: String,
     pub messages: Vec<CapturedMessage>,
     pub tools: Vec<Value>,
+    refusals: Vec<String>,
     unrecognized: Vec<Value>,
     order: Vec<TurnItem>,
     statuses: BTreeMap<String, String>,
@@ -90,6 +98,7 @@ impl Turn {
             input,
             messages: Vec::new(),
             tools: Vec::new(),
+            refusals: Vec::new(),
             unrecognized: Vec::new(),
             order: Vec::new(),
             statuses: BTreeMap::new(),
@@ -114,6 +123,17 @@ impl Turn {
         self.refused_tools.insert(id.into());
         Ok(())
     }
+    /// Record a preset permission refusal in turn order so durable capture
+    /// commits it atomically with the active turn and its input key.
+    pub(super) fn record_refusal(&mut self, reason: String) -> Result<()> {
+        self.count(reason.len() + std::mem::size_of::<TurnItem>())?;
+        self.order.push(TurnItem::Refusal {
+            index: self.refusals.len(),
+        });
+        self.refusals.push(reason);
+        self.last_message = None;
+        Ok(())
+    }
     /// Number of leading `order` entries that can never receive further chunks
     /// (every item up to and including the latest tool or unrecognized update).
     pub(super) fn flushable_order_len(&self) -> usize {
@@ -122,7 +142,14 @@ impl Turn {
         }
         self.order
             .iter()
-            .rposition(|item| matches!(item, TurnItem::Tool { .. } | TurnItem::Unrecognized { .. }))
+            .rposition(|item| {
+                matches!(
+                    item,
+                    TurnItem::Tool { .. }
+                        | TurnItem::Refusal { .. }
+                        | TurnItem::Unrecognized { .. }
+                )
+            })
             .map_or(0, |last| last + 1)
     }
     /// Snapshot permanently sealed prefix items after `from_order` for live capture.
@@ -138,6 +165,7 @@ impl Turn {
             input: self.input.clone(),
             messages: self.messages.clone(),
             tools: self.tools.clone(),
+            refusals: self.refusals.clone(),
             unrecognized: self.unrecognized.clone(),
             order: self.order[..flushed_to].to_vec(),
             flushed_to,
@@ -349,6 +377,7 @@ impl Turn {
             input: self.input.clone(),
             messages: self.messages.clone(),
             tools,
+            refusals: self.refusals.clone(),
             unrecognized: self.unrecognized.clone(),
             order,
             stop_reason: reason.into(),

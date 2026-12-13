@@ -25,6 +25,8 @@ fn acp_row(
                 activity: activity.into(),
                 phase_started_at: None,
                 phase_seconds: Some(12),
+                silent_seconds: None,
+                stderr_warning: None,
                 mode: None,
                 last_permission_refusal: refusal.map(str::to_owned),
                 provisional_reply: None,
@@ -105,7 +107,7 @@ fn status_and_agent_list_surface_acp_failure_refusal_and_unread_note() -> Check 
     let row = acp_row(
         "usage-limit",
         Some(
-            "The default preset runs only the project's detected test commands; this command was refused. Refused command: python -c 'print(1)'",
+            "The locked preset allows reads and searches only; this command was refused. Refused command: python -c 'print(1)'",
         ),
         Some(err.body),
         "attention",
@@ -186,6 +188,102 @@ fn status_and_agent_list_surface_acp_failure_refusal_and_unread_note() -> Check 
         list_text.contains("Protocol failed:")
             && list_text.contains("usage, quota, or rate limit reached"),
         "{list_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stuck_warning_silence_and_resume_fallback_render_cleanly() -> Check {
+    let project_id = ProjectId::from_parts(1, [9; 10])?;
+    let window: Window = serde_json::from_value(json!({
+        "from": null,
+        "to": null,
+        "limit": 20,
+        "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let mut stuck = acp_row("working", None, None, "attention", 0)?;
+    if let Some(Read::Present { value }) = &mut stuck.acp_runtime {
+        value.mode = Some("default".into());
+        value.silent_seconds = Some(245);
+        value.stderr_warning = Some(se_core::ops::AcpStderrWarning {
+            category: "usage-limit".into(),
+            summary: "usage, quota, or rate limit reached".into(),
+        });
+    }
+    stuck.resume = ResumeCommand {
+        ready: false,
+        mode: "unavailable".into(),
+        reason: Some("No captured conversation is available.".into()),
+        command: None,
+        argv: None,
+    };
+    let mut status =
+        se_core::ops::status::missing("/home".into(), "2026-12-13T00:00:00Z".into(), "ok".into());
+    status.setup.state = se_core::ops::SetupState::Configured;
+    status.scope = "project".into();
+    status.project = Read::Present {
+        value: ProjectView {
+            id: project_id.clone(),
+            name: "demo".into(),
+            root: "/repo".into(),
+            registered_at: "2026-12-13T00:00:00Z".into(),
+            git: None,
+        },
+    };
+    status.agents = Some(Page::new(vec![stuck], window, None)?);
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(status), false, false, &mut buf)?;
+    let text = String::from_utf8(buf)?;
+    assert!(
+        text.contains("Provider mode: default (provider's internal mode, not StateEngine preset)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Provider warning: usage, quota, or rate limit reached"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Silence: no provider events for 4m 5s"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Resolve the issue above"),
+        "fallback must not reference a nonexistent issue line:
+{text}"
+    );
+
+    let event = se_core::ops::EventOutput::Present(se_core::ops::HistoryEvent {
+        event_id: se_types::EventId::from_parts(1_700_000_000_000, [8; 10])?,
+        position: se_types::Cursor::new("1")?,
+        recorded_at: "2026-12-13T00:00:00Z".into(),
+        project: Named {
+            id: project_id,
+            name: "demo".into(),
+        },
+        actor: se_types::ActorRef {
+            kind: "agent".into(),
+            id: "ag_test".into(),
+            name: "remover".into(),
+        },
+        writer: se_types::Writer::Direct,
+        read_at: se_types::Cursor::new("1")?,
+        kind: "transcript.event".into(),
+        payload: json!({
+            "session_id": "ses_test",
+            "metadata": {
+                "kind": "acp-permission-refusal",
+                "message": "The locked preset allows reads and searches only. Refused command: rm -rf /tmp/x"
+            }
+        }),
+    });
+    let mut ev_buf = Vec::new();
+    se_render::output(&AnyOutput::from(event), false, false, &mut ev_buf)?;
+    let ev_text = String::from_utf8(ev_buf)?;
+    assert!(
+        ev_text.contains("Permission refused")
+            && ev_text.contains("Refused command: rm -rf /tmp/x"),
+        "{ev_text}"
     );
     Ok(())
 }

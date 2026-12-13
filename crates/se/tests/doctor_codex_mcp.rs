@@ -155,7 +155,15 @@ fn doctor_codex_mcp_rejects_absent_unrelated_malformed_and_broken_toml() -> Chec
             .is_some_and(|s| s.contains("no `[mcp_servers.stateengine]` entry")),
         "{no_entry}"
     );
-    assert!(no_entry["fix"]["text"].is_string(), "{no_entry}");
+    let fix_text = no_entry["fix"]["text"]
+        .as_str()
+        .ok_or("missing codex fix text")?;
+    assert!(
+        fix_text.contains("se --home ")
+            && fix_text.contains("init --harness codex")
+            && fix_text.contains("codex mcp add stateengine -- se --home "),
+        "non-default home must appear in both Codex registration commands: {fix_text}"
+    );
 
     // 3. Malformed TOML -> unmeasured (NOT collapsed to absent or ok!).
     fs::write(&config_toml, "[mcp_servers.stateengine\ncommand = \n")?;

@@ -170,7 +170,20 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
         ),
         (Some(Read::Unreadable { .. }), _) => (None, None, true),
         (_, Some(Read::Present { value })) => (
-            Some(value.activity.as_str()),
+            Some(
+                value
+                    .stderr_warning
+                    .as_ref()
+                    .filter(|_| value.activity == "working")
+                    .map(|w| w.category.as_str())
+                    .filter(|c| {
+                        matches!(
+                            *c,
+                            "usage-limit" | "authentication-required" | "context-limit"
+                        )
+                    })
+                    .unwrap_or(value.activity.as_str()),
+            ),
             phase_of(&value.phase_started_at, value.phase_seconds),
             false,
         ),
@@ -194,7 +207,8 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
                 | "failed"
                 | "authentication-required"
                 | "usage-limit"
-                | "context-limit",
+                | "context-limit"
+                | "service-unavailable",
             ) => ("attention", phase),
             _ if waiting_on.is_some() => ("blocked", None),
             // Local work still running outranks waiting on a reviewer.

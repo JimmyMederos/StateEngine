@@ -542,7 +542,7 @@ pub(super) fn resume_advice(
                 "Continue in the current agent, or stop it before reopening its conversation."
             }
             "reconcile" => "Complete the recovery step above before reopening this conversation.",
-            _ => "Resolve the issue above, then check this agent again before resuming.",
+            _ => "Inspect `se history` or launch without `--resume` to start a fresh conversation.",
         };
         writeln!(out, "{indent}Next: {next}")
     }
