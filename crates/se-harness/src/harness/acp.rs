@@ -42,13 +42,7 @@ impl Binding {
             se_types::format_timestamp(i64::try_from(micros).ok()?).ok()
         });
         let activity = if let Some(failure) = observed.failure.as_ref() {
-            use crate::harness::failure_class::{FailureCategory, classify_error_body};
-            match classify_error_body(failure) {
-                FailureCategory::UsageLimit => "usage-limit",
-                FailureCategory::Authentication => "authentication-required",
-                FailureCategory::ContextWindow => "context-limit",
-                _ => "failed",
-            }
+            crate::harness::failure_class::classify_error_body(failure).activity_label()
         } else if observed.cancelling {
             "cancelling"
         } else if observed.active_input.is_some() {
@@ -56,10 +50,28 @@ impl Binding {
         } else {
             "idle"
         };
+        let active = observed.active_input.is_some() && observed.failure.is_none();
+        let silent_seconds = active
+            .then(|| match (observed.phase_started, observed.last_event_at) {
+                (Some(phase), Some(event)) => Some(phase.max(event).elapsed().as_secs()),
+                (Some(phase), None) => Some(phase.elapsed().as_secs()),
+                (None, Some(event)) => Some(event.elapsed().as_secs()),
+                (None, None) => None,
+            })
+            .flatten();
+        let stderr_warning = active
+            .then_some(observed.live_stderr_issue)
+            .flatten()
+            .map(|cat| se_core::ops::AcpStderrWarning {
+                category: cat.activity_label().into(),
+                summary: format!("{} — {}", cat.summary(), cat.next_step("ACP")),
+            });
         Ok(se_core::ops::AcpRuntimeView {
             activity: activity.into(),
             phase_started_at,
             phase_seconds: observed.phase_started.map(|at| at.elapsed().as_secs()),
+            silent_seconds,
+            stderr_warning,
             mode: observed.current_mode,
             last_permission_refusal: observed.permission_refusal.map(|v| v.reason),
             provisional_reply: observed

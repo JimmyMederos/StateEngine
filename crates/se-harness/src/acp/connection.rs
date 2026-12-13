@@ -46,8 +46,13 @@ pub struct Diagnostics {
     pub stdout_terminal: bool,
     pub stdout_complete: bool,
     pub events_queued: u64,
+    pub last_event_at: Option<std::time::Instant>,
     /// Private diagnostics can contain provider secrets; never render these bytes publicly.
     pub stderr_prefix: Vec<u8>,
+    /// Rolling private tail cleared on recovery so stale stderr never re-triggers.
+    pub stderr_tail: Vec<u8>,
+    /// Fixed secret-safe category for the active turn's live stderr condition.
+    pub live_stderr_issue: Option<crate::harness::failure_class::FailureCategory>,
     pub stderr_bytes: u64,
     pub stderr_complete: bool,
     pub failure: Option<ErrorBody>,
@@ -123,6 +128,14 @@ impl Connection {
 
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changed.subscribe()
+    }
+
+    /// Clear any live stderr warning once a turn completes cleanly.
+    pub(super) fn clear_live_stderr(&self) {
+        if let Ok(mut diag) = self.diagnostics.lock() {
+            diag.live_stderr_issue = None;
+            diag.stderr_tail.clear();
+        }
     }
 
     pub fn diagnostics(&self) -> Result<Diagnostics> {
@@ -429,22 +442,8 @@ impl Connection {
                 Err(error) => return Err(error),
             };
             if stream == ProviderStream::Error {
-                let mut diagnostics = self
-                    .diagnostics
-                    .lock()
-                    .map_err(|_| failure("ACP diagnostics", "poisoned state"))?;
-                diagnostics.stderr_bytes = diagnostics
-                    .stderr_bytes
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| failure("ACP diagnostics", "stderr byte count overflow"))?;
-                let remaining = (64 * 1024usize).saturating_sub(diagnostics.stderr_prefix.len());
-                diagnostics
-                    .stderr_prefix
-                    .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
-                if let Some(terminal) = terminal {
-                    diagnostics.stderr_complete = terminal.is_none();
-                    drop(diagnostics);
-                    return terminal.map_or(Ok(()), |body| Err(SeError::from(body)));
+                if let Some(done) = self.record_stderr(&bytes, terminal)? {
+                    return done;
                 }
             } else {
                 for frame in frames.feed(&bytes) {
@@ -494,10 +493,52 @@ impl Connection {
             }
         }
     }
+    fn record_stderr(
+        &self,
+        bytes: &[u8],
+        terminal: Option<Option<ErrorBody>>,
+    ) -> Result<Option<Result<()>>> {
+        let notify = {
+            let mut diag = self
+                .diagnostics
+                .lock()
+                .map_err(|_| failure("ACP diagnostics", "poisoned state"))?;
+            diag.stderr_bytes = diag
+                .stderr_bytes
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| failure("ACP diagnostics", "stderr byte count overflow"))?;
+            let remaining = (64 * 1024usize).saturating_sub(diag.stderr_prefix.len());
+            diag.stderr_prefix
+                .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+            append_stderr_tail(&mut diag.stderr_tail, bytes);
+            let live = crate::harness::failure_class::classify_live_stderr(&diag.stderr_tail);
+            let changed = live.is_some() && diag.live_stderr_issue != live;
+            if live.is_some() {
+                diag.live_stderr_issue = live;
+            }
+            if let Some(terminal) = &terminal {
+                diag.stderr_complete = terminal.is_none();
+            }
+            changed
+        };
+        if notify {
+            self.changed.send_modify(|v| *v = v.wrapping_add(1));
+        }
+        Ok(terminal.map(|done| done.map_or(Ok(()), |body| Err(SeError::from(body)))))
+    }
+
     async fn receive(&self, frame: Envelope, bytes: usize) -> Result<()> {
         let mut reply = None;
+        let recovered = matches!(
+            &frame,
+            Envelope::Update(params)
+                if matches!(
+                    params.pointer("/update/sessionUpdate").and_then(Value::as_str),
+                    Some("agent_message_chunk" | "tool_call" | "tool_call_update")
+                )
+        );
         let event = match frame {
-            Envelope::Response { id, outcome } => {
+            Envelope::Response { id, mut outcome } => {
                 let original = self
                     .pending
                     .lock()
@@ -506,6 +547,11 @@ impl Connection {
                     .ok_or_else(|| {
                         failure("ACP response", "unknown or duplicate request identity")
                     })?;
+                if let Err(err) = &outcome
+                    && let Some(upgraded) = self.upgrade_error_from_stderr(err)
+                {
+                    outcome = Err(upgraded);
+                }
                 let copied = match &outcome {
                     Ok(value) => Ok(value.clone()),
                     Err(error) => Err(SeError::from(error.body.clone())),
@@ -541,15 +587,48 @@ impl Connection {
                     "consumer closed before pending protocol work settled",
                 )
             })?;
-        self.diagnostics
-            .lock()
-            .map_err(|_| failure("ACP diagnostics", "poisoned state"))?
-            .events_queued = sequence;
+        {
+            let mut diag = self
+                .diagnostics
+                .lock()
+                .map_err(|_| failure("ACP diagnostics", "poisoned state"))?;
+            diag.events_queued = sequence;
+            diag.last_event_at = Some(std::time::Instant::now());
+            if recovered {
+                diag.live_stderr_issue = None;
+                diag.stderr_tail.clear();
+            }
+        }
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
         if let Some((sender, outcome)) = reply {
             let _ = sender.send(outcome);
         }
         Ok(())
+    }
+
+    fn upgrade_error_from_stderr(&self, err: &SeError) -> Option<SeError> {
+        use crate::harness::failure_class::{FailureCategory, classify_error_body};
+        if !wire::is_protocol_error(err, -32603)
+            || !matches!(
+                classify_error_body(&err.body),
+                FailureCategory::General | FailureCategory::ProtocolError
+            )
+        {
+            return None;
+        }
+        let category = self.diagnostics.lock().ok()?.live_stderr_issue?;
+        let mut upgraded = failure(
+            "ACP operation",
+            format!(
+                "{} (agent returned protocol error -32603; original request is not replayed)",
+                category.summary()
+            ),
+        );
+        upgraded.body = upgraded.body.with_remedy(se_types::Remedy {
+            text: category.next_step("ACP"),
+            command: Some(se_types::Cmd::Manual),
+        });
+        Some(upgraded)
     }
 
     /// Close provider stdin after accepted writes settle; native stop retains
@@ -605,6 +684,23 @@ pub(super) fn context(generation: Generation, until: Instant) -> Result<CallCont
         .checked_duration_since(Instant::now())
         .ok_or_else(|| failure("ACP deadline", "original wait bound expired"))?;
     Ok(CallContext::new(generation, remaining))
+}
+
+fn append_stderr_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
+    const MAX_TAIL: usize = 4096;
+    if chunk.len() >= MAX_TAIL {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - MAX_TAIL..]);
+        return;
+    }
+    let overflow = tail
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(MAX_TAIL);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend_from_slice(chunk);
 }
 
 /// An error message cut at a character boundary to at most 4 KiB, ellipsis included.

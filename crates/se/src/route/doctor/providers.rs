@@ -207,7 +207,24 @@ fn same_home(a: &std::path::Path, b: &std::path::Path) -> bool {
     norm(a) == norm(b)
 }
 
-const CODEX_REGISTER_FIX: &str = "Run `se init --harness codex` (or `codex mcp add stateengine -- se mcp`) to register StateEngine with Codex.";
+fn quoted_home_arg(expected_home: &std::path::Path) -> String {
+    se_core::ops::AgentCommand::home_argument(expected_home)
+        .and_then(se_core::ops::AgentCommand::quoted_word)
+        .unwrap_or_else(|| format!("<{}>", se_core::ops::AgentCommand::HOME_UNAVAILABLE))
+}
+
+fn codex_register_fix(expected_home: &std::path::Path) -> String {
+    if crate::bootstrap::default_home()
+        .ok()
+        .is_some_and(|default| same_home(&default, expected_home))
+    {
+        return "Run `se init --harness codex` (or `codex mcp add stateengine -- se mcp`) to register StateEngine with Codex.".into();
+    }
+    let home = quoted_home_arg(expected_home);
+    format!(
+        "Run `se --home {home} init --harness codex` (or `codex mcp add stateengine -- se --home {home} mcp`) to register StateEngine with Codex for this home."
+    )
+}
 
 /// Only a valid `[mcp_servers.stateengine]` entry targeting this home is `ok`.
 fn codex_findings(
@@ -238,7 +255,7 @@ fn codex_findings(
                 "No Codex configuration file exists at {} (no `[mcp_servers.stateengine]` entry)",
                 path.display()
             ),
-            codex_ready.then(|| CODEX_REGISTER_FIX.to_owned()),
+            codex_ready.then(|| codex_register_fix(expected_home)),
         ),
         UserEntryStatus::NoEntry { path } => (
             CheckState::Warning,
@@ -246,7 +263,7 @@ fn codex_findings(
                 "{} exists, but has no `[mcp_servers.stateengine]` entry",
                 path.display()
             ),
-            Some(CODEX_REGISTER_FIX.to_owned()),
+            Some(codex_register_fix(expected_home)),
         ),
         UserEntryStatus::Unreadable { path, reason } => (
             CheckState::Unmeasured,
@@ -304,16 +321,10 @@ fn codex_present_status(
                 path.display(),
                 expected_home.display()
             ),
-            Some({
-                let home_arg = se_core::ops::AgentCommand::home_argument(expected_home)
-                    .and_then(se_core::ops::AgentCommand::quoted_word)
-                    .unwrap_or_else(|| {
-                        format!("<{}>", se_core::ops::AgentCommand::HOME_UNAVAILABLE)
-                    });
-                format!(
-                    "To use Codex with this home, run `codex mcp remove stateengine` and then `se --home {home_arg} init --harness codex`."
-                )
-            }),
+            Some(format!(
+                "To use Codex with this home, run `codex mcp remove stateengine` and then `se --home {} init --harness codex`.",
+                quoted_home_arg(expected_home)
+            )),
         );
     }
     (

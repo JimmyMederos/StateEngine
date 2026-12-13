@@ -32,6 +32,17 @@ impl FailureCategory {
         }
     }
 
+    /// Public activity category label used by runtime status views.
+    pub fn activity_label(self) -> &'static str {
+        match self {
+            Self::UsageLimit => "usage-limit",
+            Self::Authentication => "authentication-required",
+            Self::ContextWindow => "context-limit",
+            Self::ServiceUnavailable => "service-unavailable",
+            _ => "failed",
+        }
+    }
+
     /// Plain-English recovery step tailored to this failure category and provider.
     pub fn next_step(self, provider: &str) -> String {
         let (status, login) = match provider {
@@ -78,6 +89,23 @@ impl FailureCategory {
             }
         }
     }
+}
+
+/// Classify private stderr bytes into a blocking provider condition only.
+pub fn classify_live_stderr(bytes: &[u8]) -> Option<FailureCategory> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let category = classify_text(&text)?;
+    matches!(
+        category,
+        FailureCategory::UsageLimit
+            | FailureCategory::Authentication
+            | FailureCategory::ContextWindow
+            | FailureCategory::ServiceUnavailable
+    )
+    .then_some(category)
 }
 
 pub fn classify_http_status(status: u64) -> Option<FailureCategory> {

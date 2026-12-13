@@ -19,6 +19,8 @@ enum Content {
     Text(String),
     /// A tool update, described by its facts.
     Tool,
+    /// A protocol tool permission request refused by the saved preset.
+    PermissionRefusal(String),
     /// A session update this client does not interpret, kept by variant name.
     Unrecognized { variant: String, message: String },
 }
@@ -31,6 +33,7 @@ impl Item {
             Content::Text(text) if self.role != Role::System => return Body::new(text.clone()),
             Content::Text(text) => ("acp-interrupted-prefix", None, Some(text)),
             Content::Tool => ("acp-tool-update", None, None),
+            Content::PermissionRefusal(text) => ("acp-permission-refusal", None, Some(text)),
             Content::Unrecognized { variant, message } => (
                 "acp-unrecognized-update",
                 Some(variant.as_str()),
@@ -174,6 +177,7 @@ impl Binding {
             input: &progress.input,
             messages: &progress.messages,
             tools: &progress.tools,
+            refusals: &progress.refusals,
             unrecognized: &progress.unrecognized,
             order: &progress.order,
             from_order,
@@ -217,6 +221,7 @@ impl Binding {
             input: &turn.input,
             messages: &turn.messages,
             tools: &turn.tools,
+            refusals: &turn.refusals,
             unrecognized: &turn.unrecognized,
             order: &turn.order,
             from_order,
@@ -230,6 +235,7 @@ struct TurnSlice<'a> {
     input: &'a str,
     messages: &'a [CapturedMessage],
     tools: &'a [serde_json::Value],
+    refusals: &'a [String],
     unrecognized: &'a [serde_json::Value],
     order: &'a [TurnItem],
     from_order: usize,
@@ -243,6 +249,7 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
         input,
         messages,
         tools,
+        refusals,
         unrecognized,
         order,
         from_order,
@@ -275,6 +282,18 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                     bytes: serde_json::to_vec(update).map_err(error)?,
                     facts: tool_capture::acp::facts(update, request, cwd)?,
                     content: Content::Tool,
+                });
+            }
+            TurnItem::Refusal { index } => {
+                let reason = refusals
+                    .get(index)
+                    .ok_or_else(|| error("sealed refusal index differs"))?;
+                items.push(Item {
+                    vendor: vendor(EVENT, input_key, &format!("refusal/{index}")),
+                    role: Role::System,
+                    bytes: reason.as_bytes().to_vec(),
+                    facts: Vec::new(),
+                    content: Content::PermissionRefusal(reason.clone()),
                 });
             }
             TurnItem::Unrecognized { index } => {

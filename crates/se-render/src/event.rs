@@ -26,27 +26,40 @@ pub(super) fn output(value: &EventOutput, out: &mut impl Write) -> io::Result<()
     }
 }
 fn present(value: &HistoryEvent, conversation_page: bool, out: &mut impl Write) -> io::Result<()> {
-    let captured_tool = value.kind == "transcript.event"
-        && value
-            .payload
-            .pointer("/metadata/kind")
-            .and_then(serde_json::Value::as_str)
-            == Some("captured-tool");
+    let meta_kind = (value.kind == "transcript.event")
+        .then(|| {
+            value
+                .payload
+                .pointer("/metadata/kind")
+                .and_then(serde_json::Value::as_str)
+        })
+        .flatten();
+    let heading = match meta_kind {
+        Some("captured-tool") => "Tool action",
+        Some("acp-permission-refusal") => "Permission refused",
+        _ => title(&value.kind),
+    };
     writeln!(
         out,
         "{} — {}",
-        terminal::line(if captured_tool {
-            "Tool action"
-        } else {
-            title(&value.kind)
-        }),
+        terminal::line(heading),
         terminal::line(&value.project.name)
     )?;
     writeln!(out, "  Event: {}", value.event_id)?;
     writeln!(out, "  By: {}", terminal::line(&value.actor.name))?;
     writeln!(out, "  At: {}", value.recorded_at)?;
-    if captured_tool {
+    if meta_kind == Some("captured-tool") {
         return tool::render(value.payload.pointer("/metadata/captured_tool"), out);
+    }
+    if meta_kind == Some("acp-permission-refusal") {
+        if let Some(reason) = value
+            .payload
+            .pointer("/metadata/message")
+            .and_then(serde_json::Value::as_str)
+        {
+            fact("Reason", &terminal::line(reason), out)?;
+        }
+        return Ok(());
     }
     let notice = (conversation_page
         && value.kind == "session.turn"

@@ -170,7 +170,20 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
         ),
         (Some(Read::Unreadable { .. }), _) => (None, None, true),
         (_, Some(Read::Present { value })) => (
-            Some(value.activity.as_str()),
+            Some(
+                value
+                    .stderr_warning
+                    .as_ref()
+                    .filter(|_| value.activity == "working")
+                    .map(|w| w.category.as_str())
+                    .filter(|c| {
+                        matches!(
+                            *c,
+                            "usage-limit" | "authentication-required" | "context-limit"
+                        )
+                    })
+                    .unwrap_or(value.activity.as_str()),
+            ),
             phase_of(&value.phase_started_at, value.phase_seconds),
             false,
         ),

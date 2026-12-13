@@ -202,10 +202,13 @@ impl Session {
                         .and_then(Value::as_str);
                     let mut response = permission.select(option)?;
                     if let Some(reason) = reason {
-                        if let (Some(tool), Some(active)) = (tool, state.active.as_mut()) {
-                            active.refused_tool(tool)?;
-                        }
                         let reason = permission.describe_refusal(reason);
+                        if let Some(active) = state.active.as_mut() {
+                            if let Some(tool) = tool {
+                                active.refused_tool(tool)?;
+                            }
+                            active.record_refusal(reason.clone())?;
+                        }
                         response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
                         state.permission_refusal = Some(PermissionRefusal { request, reason });
                     }
@@ -278,6 +281,7 @@ impl Session {
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
                 response_prompt(&mut state, id, result)?;
+                self.connection.clear_live_stderr();
             }
             _ => {}
         }
@@ -507,7 +511,10 @@ fn response_prompt(state: &mut State, id: u64, result: Value) -> Result<()> {
 /// recorded a classified quota/auth/context/service failure, surface that
 /// failure instead of reporting a silent idle turn.
 fn check_empty_prompt_stderr(state: &State, connection: &Connection, result: &Value) -> Result<()> {
-    if result.get("stopReason").and_then(Value::as_str) != Some("end_turn") {
+    if !matches!(
+        result.get("stopReason").and_then(Value::as_str),
+        Some("end_turn" | "cancelled")
+    ) {
         return Ok(());
     }
     let Some(turn) = state.active.as_ref() else {
@@ -516,23 +523,9 @@ fn check_empty_prompt_stderr(state: &State, connection: &Connection, result: &Va
     if !turn.messages.is_empty() || !turn.tools.is_empty() {
         return Ok(());
     }
-    let diagnostics = connection.diagnostics()?;
-    if diagnostics.stderr_prefix.is_empty() {
-        return Ok(());
-    }
-    let stderr_text = String::from_utf8_lossy(&diagnostics.stderr_prefix);
-    let Some(category) = crate::harness::failure_class::classify_text(&stderr_text) else {
+    let Some(category) = connection.diagnostics()?.live_stderr_issue else {
         return Ok(());
     };
-    if !matches!(
-        category,
-        crate::harness::failure_class::FailureCategory::UsageLimit
-            | crate::harness::failure_class::FailureCategory::Authentication
-            | crate::harness::failure_class::FailureCategory::ContextWindow
-            | crate::harness::failure_class::FailureCategory::ServiceUnavailable
-    ) {
-        return Ok(());
-    }
     let mut err = failure(
         "ACP operation",
         format!(

@@ -136,6 +136,21 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         false,
     )?;
     assert!(codex_default.contains("Codex's workspace-write OS sandbox"));
+    assert!(
+        codex_default.contains("Codex home note:")
+            && codex_default.contains("trust_level")
+            && codex_default.contains("config.toml"),
+        "codex launch should disclose config.toml trust_level note:
+{codex_default}"
+    );
+    assert!(
+        codex_default.contains(
+            "Process containment: contained (process-tree cleanup only, not an OS sandbox)"
+        ),
+        "containment label should clarify process-tree cleanup:
+{codex_default}"
+    );
+    assert!(!claude_default.contains("Codex home note:"));
 
     let acp_default = render_launch(
         Provider::Acp,

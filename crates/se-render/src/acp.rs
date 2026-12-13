@@ -10,7 +10,26 @@ pub(super) fn runtime(
         Read::Present { value } => {
             writeln!(out, "{prefix}Agent activity: {}", value.activity)?;
             if let Some(mode) = &value.mode {
-                writeln!(out, "{prefix}Harness mode: {mode}")?;
+                writeln!(
+                    out,
+                    "{prefix}Provider mode: {mode} (provider's internal mode, not StateEngine preset)"
+                )?;
+            }
+            if let Some(warning) = &value.stderr_warning {
+                writeln!(
+                    out,
+                    "{prefix}Provider warning: {}",
+                    se_types::terminal::line(&warning.summary)
+                )?;
+            }
+            if matches!(value.activity.as_str(), "working" | "cancelling")
+                && let Some(seconds) = value.silent_seconds.filter(|s| *s >= 30)
+            {
+                writeln!(
+                    out,
+                    "{prefix}Silence: no provider events for {}",
+                    format_silence(seconds)
+                )?;
             }
             if let Some(reason) = &value.last_permission_refusal {
                 writeln!(
@@ -55,6 +74,21 @@ pub(super) fn runtime(
         }
     }
     Ok(())
+}
+
+fn format_silence(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        let (mins, rem) = (seconds / 60, seconds % 60);
+        if rem == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {rem}s")
+        }
+    } else {
+        format!("{}h {}m", seconds / 3600, (seconds % 3600) / 60)
+    }
 }
 
 /// Surface a factual note when a launched agent is idle, stopped, or needs

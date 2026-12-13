@@ -2,7 +2,7 @@
 use crate::{EventId, IdempotencyKey, Provider};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-pub const ACP_NO_SANDBOX_NOTICE: &str = "StateEngine adds no execution sandbox; permissions and sandboxing belong to the selected harness in protocol mode.";
+pub const ACP_NO_SANDBOX_NOTICE: &str = "StateEngine answers protocol permission requests using the saved preset, but adds no OS execution sandbox; any OS sandboxing belongs to the selected harness.";
 mod agent;
 pub use agent::*;
 
