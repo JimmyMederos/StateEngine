@@ -462,28 +462,27 @@ pub fn write<R: Snapshot>(
                 "assignment receipt",
                 "Restore access to the store and retry the same key.",
             )?;
-            return Err(scope::unreadable(
-                "assignment receipt",
-                "unexpected present value",
-            ));
         }
     }
-    let captain = current_captain(cx)?;
+    let captain = super::captain::active_captain(
+        cx,
+        "Run se up or restore access to the project store, then retry.",
+    )?;
     build_write(kernel, input, cx, captain, identity)
 }
 
 fn authorize_action(
     action: AssignmentAction,
     actor: &se_store::Actor,
-    captain: &se_store::Actor,
+    captain: Option<&se_store::Actor>,
     assignee: &AgentId,
 ) -> Result<()> {
     let is_owner = matches!(actor, se_store::Actor::Human(_));
     let is_assignee = matches!(actor, se_store::Actor::Agent(id) if id == assignee);
-    let is_captain = actor == captain;
+    let is_captain = captain == Some(actor);
     // The Chief of Staff directs a project only through its captain.
     let chief_to_captain = matches!(actor, se_store::Actor::Chief(_))
-        && matches!(captain, se_store::Actor::Agent(id) if id == assignee);
+        && matches!(captain, Some(se_store::Actor::Agent(id)) if id == assignee);
     let allowed = match action {
         AssignmentAction::Open => is_owner || is_captain || chief_to_captain,
         AssignmentAction::Accept => is_assignee,
@@ -515,28 +514,14 @@ fn action_parts(
     &'static str,
     Option<se_store::assignment::AssignmentTransition>,
 ) {
+    use se_store::assignment::AssignmentTransition as T;
+    use se_types::WorkAction as W;
     match action {
-        AssignmentAction::Open => (se_types::WorkAction::Assign, "task", None),
-        AssignmentAction::Accept => (
-            se_types::WorkAction::Notify,
-            "note",
-            Some(se_store::assignment::AssignmentTransition::Accept),
-        ),
-        AssignmentAction::Done => (
-            se_types::WorkAction::Notify,
-            "done",
-            Some(se_store::assignment::AssignmentTransition::Done),
-        ),
-        AssignmentAction::Block => (
-            se_types::WorkAction::Notify,
-            "blocker",
-            Some(se_store::assignment::AssignmentTransition::Block),
-        ),
-        AssignmentAction::HandBack => (
-            se_types::WorkAction::Return,
-            "handoff",
-            Some(se_store::assignment::AssignmentTransition::HandBack),
-        ),
+        AssignmentAction::Open => (W::Assign, "task", None),
+        AssignmentAction::Accept => (W::Notify, "note", Some(T::Accept)),
+        AssignmentAction::Done => (W::Notify, "done", Some(T::Done)),
+        AssignmentAction::Block => (W::Notify, "blocker", Some(T::Block)),
+        AssignmentAction::HandBack => (W::Return, "handoff", Some(T::HandBack)),
     }
 }
 
@@ -544,7 +529,7 @@ fn action_parts(
 fn floor_addressees(
     action: AssignmentAction,
     actor: &se_store::Actor,
-    captain: &se_store::Actor,
+    captain: Option<&se_store::Actor>,
     assignee: &AgentId,
 ) -> Vec<AgentId> {
     if matches!(action, AssignmentAction::Open) {
@@ -554,7 +539,7 @@ fn floor_addressees(
     if actor != &se_store::Actor::Agent(assignee.clone()) {
         list.push(assignee.clone());
     }
-    if let se_store::Actor::Agent(agent) = captain
+    if let Some(se_store::Actor::Agent(agent)) = captain
         && actor != &se_store::Actor::Agent(agent.clone())
         && !list.contains(agent)
     {
@@ -567,7 +552,7 @@ fn build_write<R: Snapshot>(
     kernel: &crate::dispatch::Kernel,
     input: AssignmentWrite,
     cx: &mut Cx<'_, R>,
-    captain: se_store::Actor,
+    captain: Option<se_store::Actor>,
     identity: se_store::RequestIdentity,
 ) -> Result<crate::commit::OpStep<super::AnyOutput, crate::ports::Then, crate::ports::CustodyPlan>>
 {
@@ -592,8 +577,18 @@ fn build_write<R: Snapshot>(
             (assignee, id, expected)
         }
     };
-    authorize_action(input.action, &cx.admission.actor, &captain, &assignee)?;
-    let addressees = floor_addressees(input.action, &cx.admission.actor, &captain, &assignee);
+    authorize_action(
+        input.action,
+        &cx.admission.actor,
+        captain.as_ref(),
+        &assignee,
+    )?;
+    let addressees = floor_addressees(
+        input.action,
+        &cx.admission.actor,
+        captain.as_ref(),
+        &assignee,
+    );
     let (work_action, kind, transition) = action_parts(input.action);
     let refs = if transition.is_some() {
         vec![assignment.clone()]
@@ -637,7 +632,7 @@ fn build_write<R: Snapshot>(
     let mut batch = kernel.batch_with_identity(identity, floor, cx)?;
     batch.events.push(record);
     if matches!(kind, "done" | "blocker" | "handoff")
-        && matches!(captain, se_store::Actor::Human(_))
+        && let Some(captain @ se_store::Actor::Human(_)) = captain
     {
         let mut direct = kernel.event(
             EventBody::MessageSent {

@@ -9,9 +9,6 @@ pub fn handoff(value: &HandoffOutput, out: &mut impl Write) -> io::Result<()> {
     }
     Ok(())
 }
-pub fn resume(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
-    resume_at(value, None, out)
-}
 pub(super) fn resume_at(
     value: &ResumeOutput,
     home: Option<&std::path::Path>,
@@ -29,7 +26,7 @@ pub(super) fn resume_at(
     working_state_section(value, &names, out)?;
     waiting_section(value, &names, out)?;
     changed_section(value, out)?;
-    assignments_section(value, out)?;
+    assignments_section(value, home, out)?;
     orientation_section(value, out)?;
     followup_sections(value, &names, out)?;
     continue_command(value, home, out)
@@ -124,7 +121,11 @@ fn orientation_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
     Ok(())
 }
 
-fn assignments_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result<()> {
+fn assignments_section(
+    value: &ResumeOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let (links, more) = match &value.orientation {
         Some(legacy) if value.summary.is_empty() => (&legacy.assignments, legacy.more_assignments),
         _ => (&value.assignments, value.more_assignments),
@@ -144,7 +145,15 @@ fn assignments_section(value: &ResumeOutput, out: &mut impl Write) -> io::Result
             )?;
         }
         if more {
-            writeln!(out, "  More may exist: se assignment list")?;
+            writeln!(
+                out,
+                "  More may exist: {} --project {} assignment list",
+                super::se_prefix(home),
+                plain_label(
+                    &value.principal.project.name,
+                    value.principal.project.id.as_str()
+                )
+            )?;
         }
     }
     Ok(())
@@ -293,33 +302,30 @@ fn followup_sections(value: &ResumeOutput, names: &Names, out: &mut impl Write) 
         value.budget.used_bytes, value.budget.limit_bytes, value.complete
     )
 }
+fn plain_label<'a>(name: &'a str, id: &'a str) -> &'a str {
+    if super::read::named::plain(name) {
+        name
+    } else {
+        id
+    }
+}
 fn continue_command(
     value: &ResumeOutput,
     home: Option<&std::path::Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    write!(out, "Continue: se")?;
-    if let Some(home) = home {
-        let home = home.display().to_string();
-        #[cfg(windows)]
-        let home = home.replace('\'', "''");
-        #[cfg(not(windows))]
-        let home = home.replace('\'', "'\"'\"'");
-        write!(out, " --home '{home}'")?;
-    }
-    let project_label = if super::read::named::plain(&value.principal.project.name) {
-        value.principal.project.name.as_str()
-    } else {
-        value.principal.project.id.as_str()
-    };
-    let agent_label = if super::read::named::plain(&value.principal.agent.name) {
-        value.principal.agent.name.as_str()
-    } else {
-        value.principal.agent.id.as_str()
-    };
+    let project_label = plain_label(
+        &value.principal.project.name,
+        value.principal.project.id.as_str(),
+    );
+    let agent_label = plain_label(
+        &value.principal.agent.name,
+        value.principal.agent.id.as_str(),
+    );
     write!(
         out,
-        " --project {project_label} resume --since {}",
+        "Continue: {} --project {project_label} resume --since {}",
+        super::se_prefix(home),
         value.cursor
     )?;
     if value.principal.preview {

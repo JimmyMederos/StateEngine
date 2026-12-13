@@ -147,10 +147,10 @@ fn require_current_captain(
 ) -> StoreResult<()> {
     let expected_captain = match body {
         EventBody::AssignmentOpened { captain, .. }
-        | EventBody::AssignmentTransitioned { captain, .. } => captain,
+        | EventBody::AssignmentTransitioned { captain, .. } => captain.as_ref(),
         _ => return Err(invalid("assignment projection dispatch")),
     };
-    if current_captain != Some(expected_captain) {
+    if current_captain != expected_captain {
         return Err(revision_conflict(
             "captain changed; retry the same assignment request key",
         ));

@@ -212,7 +212,11 @@ pub(super) fn agents(
     Ok(())
 }
 
-pub fn harness(value: &se_core::ops::HarnessAddOutput, out: &mut impl Write) -> io::Result<()> {
+pub fn harness_at(
+    value: &se_core::ops::HarnessAddOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(
         out,
         "Harness {} saved in {}",
@@ -229,9 +233,10 @@ pub fn harness(value: &se_core::ops::HarnessAddOutput, out: &mut impl Write) -> 
         "Launch profile {} is mapped to the agent's native default; launch checks that the agent speaks ACP and reports its permissions.",
         value.profile
     )?;
+    let se = super::se_prefix(home);
     writeln!(
         out,
-        "Next: se init --harness {name} for a new project, or se agent add NAME --harness {name}",
+        "Next: {se} init --harness {name} for a new project, or {se} agent add NAME --harness {name}",
         name = value.name
     )
 }

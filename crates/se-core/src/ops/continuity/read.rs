@@ -135,12 +135,15 @@ pub(super) fn gather<R: Snapshot>(
         .map(|value| working_entry(value, working_baseline, input.since.is_some()));
     let compact = orient && limit <= DEFAULT_RESUME_LIMIT && input.byte_budget <= DEFAULT_BYTES;
     // The exact unread count is independent of this preview page.
-    let mail = unread(
+    let mut mail = unread(
         identity,
         if compact { 1 } else { limit },
         input.byte_budget,
         cx,
     )?;
+    if identity.principal.preview {
+        mail.unread_total = Some(resume_head.unread);
+    }
     let unread_total = unread_report(&mail, &mut attention)?;
     let mut omissions = Vec::new();
     let mut failures = Vec::new();

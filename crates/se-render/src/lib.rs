@@ -44,6 +44,13 @@ impl<W: Write> Write for TerminalWriter<'_, W> {
     }
 }
 
+pub(crate) fn se_prefix(home: Option<&std::path::Path>) -> String {
+    home.and_then(se_core::ops::AgentCommand::home_argument)
+        .filter(|value| !value.is_empty())
+        .and_then(se_core::ops::AgentCommand::quoted_word)
+        .map_or_else(|| "se".into(), |quoted| format!("se --home {quoted}"))
+}
+
 /// Commands printed by a local consumer retain its resolved state home.
 pub fn output_at(
     value: &AnyOutput,
@@ -68,19 +75,19 @@ pub fn output_at(
         out.flush()?;
         return Ok(code);
     }
-    if !json
-        && !quiet
-        && let AnyOutput::Resume(resume) = value
-    {
-        continuity::resume_at(&resume.value, Some(home), &mut TerminalWriter(out))?;
-        out.flush()?;
-        return Ok(value.exit_code());
-    }
-    let code = output(value, json, quiet, out)?;
+    let code = render_output(value, json, quiet, Some(home), out)?;
     Ok(atlas_code.unwrap_or(code))
 }
-
 pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) -> io::Result<u8> {
+    render_output(value, json, quiet, None, out)
+}
+fn render_output(
+    value: &AnyOutput,
+    json: bool,
+    quiet: bool,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<u8> {
     if !json && matches!(value, AnyOutput::HookClaude(_)) {
         return Err(io::Error::other(
             "native hook output requires its provider framing writer",
@@ -99,187 +106,179 @@ pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) 
             out.flush()?;
             return Ok(value.exit_code());
         }
-        render_human(value, &mut TerminalWriter(out))?;
+        render_human(value, home, &mut TerminalWriter(out))?;
     }
     out.flush()?;
     Ok(value.exit_code())
 }
-fn render_human(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    if let AnyOutput::MessageRead(value) = value {
-        return message_read(&value.value, out);
-    }
-    if let AnyOutput::MessageDisposition(value) = value {
-        return writeln!(
-            out,
-            "{}: {}.",
-            value.value.disposition, value.value.message_id
-        );
+fn render_human(
+    value: &AnyOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match value {
+        AnyOutput::MessageRead(v) => return message_read(&v.value, out),
+        AnyOutput::MessageDisposition(v) => {
+            return writeln!(out, "{}: {}.", v.value.disposition, v.value.message_id);
+        }
+        _ => {}
     }
     let kind = value.human_kind();
-    match kind {
-        HumanKind::RemoteLaunch
-        | HumanKind::RemoteStop
-        | HumanKind::RemoteDelegate
-        | HumanKind::RemoteList
-        | HumanKind::RemoteWatch
-        | HumanKind::RemoteSend => render_remote(kind, value, out),
-        HumanKind::Resume
-        | HumanKind::Handoff
-        | HumanKind::SessionContext
-        | HumanKind::Version
-        | HumanKind::Help
-        | HumanKind::Guide
-        | HumanKind::Schema => render_meta(kind, value, out),
+    if let Some(done) = render_core_outputs(kind, value, home, out) {
+        return done;
+    }
+    render_control_and_session(kind, value, home, out)
+}
+
+fn render_core_outputs(
+    kind: HumanKind,
+    value: &AnyOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> Option<io::Result<()>> {
+    Some(match (kind, value) {
+        (HumanKind::RemoteLaunch, AnyOutput::RemoteLaunch(v)) => remote::launch(&v.value, out),
+        (HumanKind::RemoteStop, AnyOutput::RemoteStop(v)) => remote::stop(&v.value, out),
+        (HumanKind::RemoteDelegate, AnyOutput::RemoteDelegate(v)) => {
+            remote::delegate(&v.value, out)
+        }
+        (HumanKind::RemoteList, AnyOutput::RemoteList(v)) => remote::list(&v.value, out),
+        (HumanKind::RemoteWatch, AnyOutput::RemoteWatch(v)) => remote::watch(&v.value, out),
+        (HumanKind::RemoteSend, AnyOutput::RemoteSend(v)) => remote::send(&v.value, out),
+        (HumanKind::Resume, AnyOutput::Resume(v)) => continuity::resume_at(&v.value, home, out),
+        (HumanKind::Handoff, AnyOutput::HandoffExport(v)) => continuity::handoff(&v.value, out),
+        (HumanKind::SessionContext, AnyOutput::SessionContext(v)) => {
+            write!(out, "{}", v.value.assembled_model_input)
+        }
+        (HumanKind::Version, AnyOutput::MetaVersion(v)) => {
+            writeln!(out, "stateengine {}", v.value.version)
+        }
+        (HumanKind::Help, AnyOutput::MetaHelp(v)) => write!(out, "{}", v.value.usage),
+        (HumanKind::Guide, AnyOutput::MetaGuide(v)) => guide::output(&v.value, out),
+        (HumanKind::Schema, AnyOutput::MetaSchema(v)) => read::schema(&v.value, out),
         #[cfg(feature = "import")]
-        HumanKind::Import => render_import(kind, value, out),
-        HumanKind::Erasure => match value {
-            AnyOutput::StoreForget(value) => forget::output(&value.value, out),
-            _ => Err(renderer_disagreement()),
-        },
-        HumanKind::Restore => match value {
-            AnyOutput::StoreRestore(value) => restore::output(&value.value, out),
-            _ => Err(renderer_disagreement()),
-        },
-        HumanKind::Init
-        | HumanKind::ProjectMove
-        | HumanKind::WorktreeRemove
-        | HumanKind::Bundle
-        | HumanKind::Diagnosis
-        | HumanKind::Repair
-        | HumanKind::Status => render_project(kind, value, out),
-        HumanKind::Assignment => render_assignment(kind, value, out),
-        HumanKind::PublishTurn => render_publish_turn(value, out),
-        HumanKind::Principal => render_principal(value, out),
-        HumanKind::Captain => render_captain(kind, value, out),
-        HumanKind::Chief => chief::render(value, out),
-        HumanKind::ConfigReceipt
-        | HumanKind::ConfigValue
-        | HumanKind::ConfigPage
-        | HumanKind::HarnessReceipt
-        | HumanKind::HarnessList
-        | HumanKind::AgentPage
-        | HumanKind::AgentStatus
-        | HumanKind::AgentReceipt => render_administration(kind, value, out),
-        HumanKind::Launch
-        | HumanKind::Stop
-        | HumanKind::Wake
-        | HumanKind::DelegateStart
-        | HumanKind::DelegateCancel
-        | HumanKind::Remove => render_control(kind, value, out),
-        HumanKind::HistoryPage | HumanKind::SearchPage | HumanKind::Event => {
-            render_history(kind, value, out)
+        (HumanKind::Import, AnyOutput::ImportNode(v)) => import::output(&v.value, out),
+        (HumanKind::Erasure, AnyOutput::StoreForget(v)) => forget::output(&v.value, out),
+        (HumanKind::Restore, AnyOutput::StoreRestore(v)) => restore::output(&v.value, out),
+        (HumanKind::Init, AnyOutput::ProjectInit(v)) => write::init(&v.value, out),
+        (HumanKind::ProjectMove, AnyOutput::ProjectMove(v)) => write::move_output(&v.value, out),
+        (HumanKind::WorktreeRemove, AnyOutput::WorktreeRemove(v)) => writeln!(
+            out,
+            "Removed worktree {} ({}; pruned={})",
+            v.value.path, v.value.worktree_name, v.value.pruned
+        ),
+        (HumanKind::Bundle, AnyOutput::DiagnosticBundle(v)) => render_bundle(&v.value, out),
+        (HumanKind::Diagnosis, AnyOutput::DoctorInspect(v)) => doctor::diagnosis(&v.value, out),
+        (HumanKind::Repair, AnyOutput::DoctorRepair(v)) => doctor::repair(&v.value, out),
+        (HumanKind::Status, AnyOutput::ProjectStatus(v)) => read::status(&v.value, out),
+        (HumanKind::Assignment, AnyOutput::AssignmentWrite(v)) => {
+            writeln!(out, "Assignment {}: {}", v.value.assignment, v.value.state)
         }
-        HumanKind::MessageReceipt
-        | HumanKind::MessagePage
-        | HumanKind::MessageWait
-        | HumanKind::WorkingState
-        | HumanKind::WorkingStateReceipt
-        | HumanKind::RuntimeStart
-        | HumanKind::RuntimeStop
-        | HumanKind::Uninstall => render_session(kind, value, out),
-        _ => Err(renderer_disagreement()),
-    }
+        (HumanKind::Assignment, AnyOutput::AssignmentList(v)) => read::assignments(&v.value, out),
+        (HumanKind::PublishTurn, AnyOutput::SessionPublishTurn(v)) => {
+            render_publish_turn(&v.value, out)
+        }
+        (HumanKind::Principal, AnyOutput::IdentityWhoami(v)) => render_principal(&v.value, out),
+        (HumanKind::Captain, _) => render_captain(value, out),
+        (HumanKind::Chief, _) => chief::render_at(value, home, out),
+        _ => return None,
+    })
 }
-fn render_remote(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
+
+fn render_control_and_session(
+    kind: HumanKind,
+    value: &AnyOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     match (kind, value) {
-        (HumanKind::RemoteLaunch, AnyOutput::RemoteLaunch(value)) => {
-            remote::launch(&value.value, out)
+        (HumanKind::ConfigReceipt, AnyOutput::ConfigSet(v)) => {
+            administration::config(&v.value, out)
         }
-        (HumanKind::RemoteStop, AnyOutput::RemoteStop(value)) => remote::stop(&value.value, out),
-        (HumanKind::RemoteDelegate, AnyOutput::RemoteDelegate(value)) => {
-            remote::delegate(&value.value, out)
+        (HumanKind::ConfigValue, AnyOutput::ConfigGet(v)) => {
+            administration::config_value(&v.value, out)
         }
-        (HumanKind::RemoteList, AnyOutput::RemoteList(value)) => remote::list(&value.value, out),
-        (HumanKind::RemoteWatch, AnyOutput::RemoteWatch(value)) => remote::watch(&value.value, out),
-        (HumanKind::RemoteSend, AnyOutput::RemoteSend(value)) => remote::send(&value.value, out),
+        (HumanKind::ConfigPage, AnyOutput::ConfigList(v)) => {
+            administration::config_page(&v.value, out)
+        }
+        (HumanKind::HarnessReceipt, AnyOutput::HarnessAdd(v)) => {
+            administration::harness_at(&v.value, home, out)
+        }
+        (HumanKind::HarnessList, AnyOutput::HarnessList(v)) => {
+            administration::harness_list(&v.value, out)
+        }
+        (HumanKind::AgentPage, AnyOutput::AgentList(v)) => administration::agents(&v.value, out),
+        (HumanKind::AgentStatus, AnyOutput::AgentShow(v)) => {
+            administration::agent_status(&v.value, out)
+        }
+        (HumanKind::AgentReceipt, AnyOutput::AgentCreate(v)) => {
+            administration::agent(&v.value, out)
+        }
+        (HumanKind::Launch, AnyOutput::AgentLaunch(v)) => control::launch_at(&v.value, home, out),
+        (HumanKind::Stop, AnyOutput::AgentStop(v)) => stop::output(&v.value, out),
+        (HumanKind::Wake, AnyOutput::AgentWake(v)) => wake::output(&v.value, out),
+        (HumanKind::DelegateStart, AnyOutput::DelegateStart(v)) => writeln!(
+            out,
+            "Delegated {} ({}) on {} [profile {}, ttl {}s]\nSession: {}",
+            v.value.name,
+            v.value.agent_id,
+            labels::provider(v.value.provider),
+            v.value.profile,
+            v.value.ttl_seconds,
+            v.value.session_id
+        ),
+        (HumanKind::DelegateCancel, AnyOutput::DelegateCancel(v)) => writeln!(
+            out,
+            "Cancelled temporary agent {} ({}): retired={}, stopped_lifecycle={}",
+            v.value.name, v.value.agent_id, v.value.retired, v.value.stopped_lifecycle
+        ),
+        (HumanKind::Remove, AnyOutput::ProjectRemove(v)) => control::remove(&v.value, out),
+        (HumanKind::HistoryPage, AnyOutput::HistoryList(v)) => event::page(&v.value, out),
+        (HumanKind::SearchPage, AnyOutput::HistorySearch(v)) => {
+            event::search_page_at(&v.value, home, out)
+        }
+        (HumanKind::Event, AnyOutput::EventRead(v)) => event::output(&v.value, out),
+        (HumanKind::MessageReceipt, AnyOutput::MessageSend(v)) => write::message(&v.value, out),
+        (HumanKind::MessagePage, AnyOutput::MessageList(v)) => read::messages(&v.value, out),
+        (HumanKind::MessageWait, AnyOutput::MessageWait(v)) => writeln!(
+            out,
+            "Mail wait: {} ({} unread message(s); cursor {})",
+            v.value.status,
+            v.value.ids.len(),
+            v.value.cursor
+        ),
+        (HumanKind::WorkingState, AnyOutput::WorkingStateGet(v)) => {
+            read::working_state(&v.value, out)
+        }
+        (HumanKind::WorkingStateReceipt, AnyOutput::WorkingStateSet(v)) => {
+            write::working_state(&v.value, out)
+        }
+        (HumanKind::RuntimeStart, AnyOutput::RuntimeUp(v)) => write::runtime_start(&v.value, out),
+        (HumanKind::RuntimeStop, AnyOutput::RuntimeDown(v)) => write::runtime_stop(&v.value, out),
+        (HumanKind::Uninstall, AnyOutput::Uninstall(v)) => write::uninstall(&v.value, out),
         _ => Err(renderer_disagreement()),
     }
 }
-fn render_meta(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::Resume, AnyOutput::Resume(value)) => continuity::resume(&value.value, out),
-        (HumanKind::Handoff, AnyOutput::HandoffExport(value)) => {
-            continuity::handoff(&value.value, out)
-        }
-        (HumanKind::SessionContext, AnyOutput::SessionContext(value)) => {
-            write!(out, "{}", value.value.assembled_model_input)
-        }
-        (HumanKind::Version, AnyOutput::MetaVersion(value)) => {
-            writeln!(out, "stateengine {}", value.value.version)
-        }
-        (HumanKind::Help, AnyOutput::MetaHelp(value)) => write!(out, "{}", value.value.usage),
-        (HumanKind::Guide, AnyOutput::MetaGuide(value)) => guide::output(&value.value, out),
-        (HumanKind::Schema, AnyOutput::MetaSchema(value)) => read::schema(&value.value, out),
-        _ => Err(renderer_disagreement()),
+
+fn render_bundle(
+    value: &se_core::ops::DiagnosticBundleOutput,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(out, "Diagnostic file: {}", value.path)?;
+    writeln!(out, "{} bytes; SHA-256 {}", value.bytes, value.sha256)?;
+    if !value.complete {
+        writeln!(
+            out,
+            "Collection incomplete; the file names unreadable or omitted sections."
+        )?;
     }
+    writeln!(
+        out,
+        "Review the redacted file before sharing it. Delete it when no longer needed."
+    )
 }
-#[cfg(feature = "import")]
-fn render_import(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::Import, AnyOutput::ImportNode(value)) => import::output(&value.value, out),
-        _ => Err(renderer_disagreement()),
-    }
-}
-fn render_project(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::Init, AnyOutput::ProjectInit(value)) => write::init(&value.value, out),
-        (HumanKind::ProjectMove, AnyOutput::ProjectMove(value)) => {
-            write::move_output(&value.value, out)
-        }
-        (HumanKind::WorktreeRemove, AnyOutput::WorktreeRemove(value)) => {
-            let v = &value.value;
-            writeln!(
-                out,
-                "Removed worktree {} ({}; pruned={})",
-                v.path, v.worktree_name, v.pruned
-            )
-        }
-        (HumanKind::Bundle, AnyOutput::DiagnosticBundle(value)) => {
-            writeln!(out, "Diagnostic file: {}", value.value.path)?;
-            writeln!(
-                out,
-                "{} bytes; SHA-256 {}",
-                value.value.bytes, value.value.sha256
-            )?;
-            if !value.value.complete {
-                writeln!(
-                    out,
-                    "Collection incomplete; the file names unreadable or omitted sections."
-                )?;
-            }
-            writeln!(
-                out,
-                "Review the redacted file before sharing it. Delete it when no longer needed."
-            )
-        }
-        (HumanKind::Diagnosis, AnyOutput::DoctorInspect(value)) => {
-            doctor::diagnosis(&value.value, out)
-        }
-        (HumanKind::Repair, AnyOutput::DoctorRepair(value)) => doctor::repair(&value.value, out),
-        (HumanKind::Status, AnyOutput::ProjectStatus(value)) => read::status(&value.value, out),
-        _ => Err(renderer_disagreement()),
-    }
-}
-fn render_assignment(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::Assignment, AnyOutput::AssignmentWrite(value)) => {
-            writeln!(
-                out,
-                "Assignment {}: {}",
-                value.value.assignment, value.value.state
-            )
-        }
-        (HumanKind::Assignment, AnyOutput::AssignmentList(value)) => {
-            read::assignments(&value.value, out)
-        }
-        _ => Err(renderer_disagreement()),
-    }
-}
-fn render_principal(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    let AnyOutput::IdentityWhoami(value) = value else {
-        return Err(renderer_disagreement());
-    };
-    let value = &value.value;
+
+fn render_principal(value: &se_core::ops::PrincipalOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "Agent {} ({}) in project {} ({})",
@@ -298,11 +297,11 @@ fn render_principal(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
         ),
     }
 }
-fn render_publish_turn(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    let AnyOutput::SessionPublishTurn(value) = value else {
-        return Err(renderer_disagreement());
-    };
-    let value = &value.value;
+
+fn render_publish_turn(
+    value: &se_core::ops::SessionPublishTurnOutput,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let verb = if matches!(value.commit.state, se_types::CommitState::Replayed) {
         "already published"
     } else {
@@ -321,157 +320,46 @@ fn render_publish_turn(value: &AnyOutput, out: &mut impl Write) -> io::Result<()
     writeln!(out, "Session {}: {body}", value.session_id)?;
     writeln!(out, "Request key: {}", value.commit.idempotency_key)
 }
-fn render_captain(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::Captain, AnyOutput::CaptainShow(value)) => {
-            if let Some(captain) = &value.value.captain {
-                writeln!(out, "Captain: {} ({})", captain.name, captain.id)?;
-            } else {
-                writeln!(out, "No captain is set.")?;
-            }
-            Ok(())
-        }
-        (HumanKind::Captain, AnyOutput::CaptainSet(value)) => {
+
+fn write_current_captain(
+    captain: Option<&se_types::ActorRef>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match captain {
+        Some(captain) => writeln!(out, "Current captain: {} ({})", captain.name, captain.id),
+        None => writeln!(out, "No current captain is set."),
+    }
+}
+
+fn render_captain(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
+    match value {
+        AnyOutput::CaptainShow(v) => match &v.value.captain {
+            Some(captain) => writeln!(out, "Captain: {} ({})", captain.name, captain.id),
+            None => writeln!(out, "No captain is set."),
+        },
+        AnyOutput::CaptainSet(v) => {
             writeln!(
                 out,
                 "Recorded captain: {} ({})",
-                value.value.captain.name, value.value.captain.id
+                v.value.captain.name, v.value.captain.id
             )?;
-            match &value.value.current_captain {
-                Some(captain) => {
-                    writeln!(out, "Current captain: {} ({})", captain.name, captain.id)?
-                }
-                None => writeln!(out, "No current captain is set.")?,
-            }
-            match &value.value.one_agent_project {
+            write_current_captain(v.value.current_captain.as_ref(), out)?;
+            match &v.value.one_agent_project {
                 se_types::Read::Present { value: true } => {
-                    writeln!(out, "Warning: this project has one agent.")?
+                    writeln!(out, "Warning: this project has one agent.")
                 }
-                se_types::Read::Present { value: false } => {}
-                other => writeln!(out, "Agent count not established: {other:?}")?,
+                se_types::Read::Present { value: false } => Ok(()),
+                other => writeln!(out, "Agent count not established: {other:?}"),
             }
-            Ok(())
         }
-        (HumanKind::Captain, AnyOutput::CaptainClear(value)) => {
+        AnyOutput::CaptainClear(v) => {
             writeln!(out, "Recorded captain clear.")?;
-            match &value.value.current_captain {
-                Some(captain) => {
-                    writeln!(out, "Current captain: {} ({})", captain.name, captain.id)?
-                }
-                None => writeln!(out, "No current captain is set.")?,
-            }
-            Ok(())
+            write_current_captain(v.value.current_captain.as_ref(), out)
         }
         _ => Err(renderer_disagreement()),
     }
 }
-fn render_administration(
-    kind: HumanKind,
-    value: &AnyOutput,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::ConfigReceipt, AnyOutput::ConfigSet(value)) => {
-            administration::config(&value.value, out)
-        }
-        (HumanKind::ConfigValue, AnyOutput::ConfigGet(value)) => {
-            administration::config_value(&value.value, out)
-        }
-        (HumanKind::ConfigPage, AnyOutput::ConfigList(value)) => {
-            administration::config_page(&value.value, out)
-        }
-        (HumanKind::HarnessReceipt, AnyOutput::HarnessAdd(value)) => {
-            administration::harness(&value.value, out)
-        }
-        (HumanKind::HarnessList, AnyOutput::HarnessList(value)) => {
-            administration::harness_list(&value.value, out)
-        }
-        (HumanKind::AgentPage, AnyOutput::AgentList(value)) => {
-            administration::agents(&value.value, out)
-        }
-        (HumanKind::AgentStatus, AnyOutput::AgentShow(value)) => {
-            administration::agent_status(&value.value, out)
-        }
-        (HumanKind::AgentReceipt, AnyOutput::AgentCreate(value)) => {
-            administration::agent(&value.value, out)
-        }
-        _ => Err(renderer_disagreement()),
-    }
-}
-fn render_control(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::Launch, AnyOutput::AgentLaunch(value)) => control::launch(&value.value, out),
-        (HumanKind::Stop, AnyOutput::AgentStop(value)) => stop::output(&value.value, out),
-        (HumanKind::Wake, AnyOutput::AgentWake(value)) => wake::output(&value.value, out),
-        (HumanKind::DelegateStart, AnyOutput::DelegateStart(value)) => {
-            let v = &value.value;
-            writeln!(
-                out,
-                "Delegated {} ({}) on {} [profile {}, ttl {}s]\nSession: {}",
-                v.name,
-                v.agent_id,
-                labels::provider(v.provider),
-                v.profile,
-                v.ttl_seconds,
-                v.session_id
-            )
-        }
-        (HumanKind::DelegateCancel, AnyOutput::DelegateCancel(value)) => {
-            let v = &value.value;
-            writeln!(
-                out,
-                "Cancelled temporary agent {} ({}): retired={}, stopped_lifecycle={}",
-                v.name, v.agent_id, v.retired, v.stopped_lifecycle
-            )
-        }
-        (HumanKind::Remove, AnyOutput::ProjectRemove(value)) => control::remove(&value.value, out),
-        _ => Err(renderer_disagreement()),
-    }
-}
-fn render_history(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::HistoryPage, AnyOutput::HistoryList(value)) => event::page(&value.value, out),
-        (HumanKind::SearchPage, AnyOutput::HistorySearch(value)) => {
-            event::search_page(&value.value, out)
-        }
-        (HumanKind::Event, AnyOutput::EventRead(value)) => event::output(&value.value, out),
-        _ => Err(renderer_disagreement()),
-    }
-}
-fn render_session(kind: HumanKind, value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
-    match (kind, value) {
-        (HumanKind::MessageReceipt, AnyOutput::MessageSend(value)) => {
-            write::message(&value.value, out)
-        }
-        (HumanKind::MessagePage, AnyOutput::MessageList(value)) => {
-            read::messages(&value.value, out)
-        }
-        (HumanKind::MessageWait, AnyOutput::MessageWait(value)) => {
-            let v = &value.value;
-            writeln!(
-                out,
-                "Mail wait: {} ({} unread message(s); cursor {})",
-                v.status,
-                v.ids.len(),
-                v.cursor
-            )
-        }
-        (HumanKind::WorkingState, AnyOutput::WorkingStateGet(value)) => {
-            read::working_state(&value.value, out)
-        }
-        (HumanKind::WorkingStateReceipt, AnyOutput::WorkingStateSet(value)) => {
-            write::working_state(&value.value, out)
-        }
-        (HumanKind::RuntimeStart, AnyOutput::RuntimeUp(value)) => {
-            write::runtime_start(&value.value, out)
-        }
-        (HumanKind::RuntimeStop, AnyOutput::RuntimeDown(value)) => {
-            write::runtime_stop(&value.value, out)
-        }
-        (HumanKind::Uninstall, AnyOutput::Uninstall(value)) => write::uninstall(&value.value, out),
-        _ => Err(renderer_disagreement()),
-    }
-}
+
 fn message_read(value: &MessageReadOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,

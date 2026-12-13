@@ -31,6 +31,10 @@ pub fn status(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     next_lines(value, out)
 }
 fn not_set_up(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
+    let se = (!value.setup.home.is_empty())
+        .then(|| se_core::ops::AgentCommand::quoted_word(&value.setup.home))
+        .flatten()
+        .map_or_else(|| "se".into(), |quoted| format!("se --home {quoted}"));
     writeln!(out, "StateEngine {} — no project here yet.", value.version)?;
     writeln!(
         out,
@@ -40,11 +44,11 @@ fn not_set_up(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  Start: se init            (registers this folder; your files and Git history stay as they are)"
+        "  Start: {se} init            (registers this folder; your files and Git history stay as they are)"
     )?;
     writeln!(
         out,
-        "  Then:  se status          (inspect the saved project and agent)"
+        "  Then:  {se} status          (inspect the saved project and agent)"
     )
 }
 fn healthy_stopped_runtime(value: &StatusOutput) -> bool {

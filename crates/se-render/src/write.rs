@@ -55,10 +55,19 @@ pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
         &value.next,
         out,
     )?;
+    let setting = format!("agent.{}.can-create", value.agent.name);
+    let cmd = se_core::ops::AgentCommand::from_argv(
+        ["se", "--home", &value.home, "config", "set", &setting, "true"].map(str::to_owned).to_vec(),
+    )
+    .map(|c| if value.next.text.starts_with("In cmd.exe, ") { c.for_cmd().unwrap_or(c) } else { c }.command);
+    let action = cmd.map_or_else(
+        || format!("set {setting} = true for this home"),
+        |c| format!("run: {c}"),
+    );
     writeln!(
         out,
-        "To let {} delegate temporary agents, run: se config set agent.{}.can-create true and configure [delegation].allow in config.toml",
-        value.agent.name, value.agent.name
+        "To let {} delegate temporary agents, {action} and configure [delegation].allow in config.toml",
+        value.agent.name
     )?;
     Ok(())
 }

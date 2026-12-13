@@ -6,7 +6,12 @@ use se_core::ops::AnyOutput;
 use se_types::Read;
 use std::io::{self, Write};
 
-pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> {
+pub(crate) fn render_at(
+    value: &AnyOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let se = super::se_prefix(home);
     match value {
         AnyOutput::ChiefInit(value) => {
             let value = &value.value;
@@ -20,7 +25,7 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
                 connect(&value.home, out)?;
                 writeln!(
                     out,
-                    "Next: attach a project with se chief attach <project>, then se chief launch."
+                    "Next: attach a project with {se} chief attach <project>, then {se} chief launch."
                 )
             } else {
                 writeln!(
@@ -28,7 +33,7 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
                     "This data home already has a Chief of Staff{}; nothing changed.",
                     agent(&value.home)
                 )?;
-                writeln!(out, "See it and its projects with se chief show.")
+                writeln!(out, "See it and its projects with {se} chief show.")
             }
         }
         AnyOutput::ChiefShow(value) => {
@@ -36,7 +41,7 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
             let Some(home) = &value.home else {
                 return writeln!(
                     out,
-                    "No Chief of Staff is set up. Create one with se chief init."
+                    "No Chief of Staff is set up. Create one with {se} chief init."
                 );
             };
             writeln!(out, "Chief of Staff:{}", agent(home))?;
@@ -45,7 +50,7 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
             if value.attachments.is_empty() {
                 return writeln!(
                     out,
-                    "No projects are attached. Attach one with se chief attach <project>."
+                    "No projects are attached. Attach one with {se} chief attach <project>."
                 );
             }
             writeln!(out, "Projects:")?;
@@ -64,13 +69,13 @@ pub(crate) fn render(value: &AnyOutput, out: &mut impl Write) -> io::Result<()> 
             "Revoked the Chief of Staff's access to {} ({}); it applies to its next action.",
             value.value.name, value.value.project
         ),
-        AnyOutput::ChiefStatus(value) => status(&value.value, out),
-        AnyOutput::ChiefInbox(value) => inbox(&value.value, out),
+        AnyOutput::ChiefStatus(value) => status(&value.value, &se, out),
+        AnyOutput::ChiefInbox(value) => inbox(&value.value, &se, out),
         _ => Err(super::renderer_disagreement()),
     }
 }
 
-fn inbox(value: &ChiefInboxOutput, out: &mut impl Write) -> io::Result<()> {
+fn inbox(value: &ChiefInboxOutput, se: &str, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "Chief of Staff: {} ({})",
@@ -79,7 +84,7 @@ fn inbox(value: &ChiefInboxOutput, out: &mut impl Write) -> io::Result<()> {
     if value.projects.is_empty() {
         return writeln!(
             out,
-            "No projects are attached. The Owner attaches one with se chief attach <project>."
+            "No projects are attached. The Owner attaches one with {se} chief attach <project>."
         );
     }
     for project in &value.projects {
@@ -93,22 +98,22 @@ fn inbox(value: &ChiefInboxOutput, out: &mut impl Write) -> io::Result<()> {
     }
     writeln!(
         out,
-        "Mark one read with se chief read <project> <message>, or set it aside with se chief dismiss <project> <message>."
+        "Mark one read with {se} chief read <project> <message>, or set it aside with {se} chief dismiss <project> <message>."
     )
 }
 
-fn status(value: &ChiefStatusOutput, out: &mut impl Write) -> io::Result<()> {
+fn status(value: &ChiefStatusOutput, se: &str, out: &mut impl Write) -> io::Result<()> {
     let Some(chief) = &value.chief else {
         return writeln!(
             out,
-            "No Chief of Staff is set up. The Owner creates one with se chief init."
+            "No Chief of Staff is set up. The Owner creates one with {se} chief init."
         );
     };
     writeln!(out, "Chief of Staff: {} ({})", chief.name, chief.id)?;
     if value.projects.is_empty() {
         return writeln!(
             out,
-            "No projects are attached. The Owner attaches one with se chief attach <project>."
+            "No projects are attached. The Owner attaches one with {se} chief attach <project>."
         );
     }
     for project in &value.projects {
