@@ -132,9 +132,13 @@ impl Connection {
 
     /// Clear any live stderr warning once a turn completes cleanly.
     pub(super) fn clear_live_stderr(&self) {
-        if let Ok(mut diag) = self.diagnostics.lock() {
-            diag.live_stderr_issue = None;
+        let cleared = self.diagnostics.lock().is_ok_and(|mut diag| {
+            let had = diag.live_stderr_issue.take().is_some();
             diag.stderr_tail.clear();
+            had
+        });
+        if cleared {
+            self.changed.send_modify(|v| *v = v.wrapping_add(1));
         }
     }
 

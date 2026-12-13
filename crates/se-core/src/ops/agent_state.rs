@@ -207,7 +207,8 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
                 | "failed"
                 | "authentication-required"
                 | "usage-limit"
-                | "context-limit",
+                | "context-limit"
+                | "service-unavailable",
             ) => ("attention", phase),
             _ if waiting_on.is_some() => ("blocked", None),
             // Local work still running outranks waiting on a reviewer.

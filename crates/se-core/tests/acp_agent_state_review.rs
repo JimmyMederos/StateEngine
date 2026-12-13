@@ -259,3 +259,32 @@ fn provider_turn_activity_keeps_precedence_over_protocol_facts() -> Check {
     assert_eq!(state["elapsed_seconds"], 7);
     Ok(())
 }
+
+#[test]
+fn service_unavailable_failure_is_attention_while_transient_warning_stays_working() -> Check {
+    // 1. A failed session with activity "service-unavailable" must surface as attention.
+    let failed = settled(&Facts::acp(
+        "running",
+        Some(observed("service-unavailable", true)),
+    ))?;
+    assert_eq!(failed["state"], "attention");
+
+    // 2. A transient service-unavailable warning during an active turn stays working.
+    let mut retrying_acp = observed("working", true);
+    retrying_acp["value"]["stderr_warning"] = json!({
+        "category": "service-unavailable",
+        "summary": "provider service is unavailable or unreachable"
+    });
+    let retrying = settled(&Facts::acp("running", Some(retrying_acp)))?;
+    assert_eq!(retrying["state"], "working");
+
+    // 3. A usage-limit warning during an active turn escalates to attention.
+    let mut quota_acp = observed("working", true);
+    quota_acp["value"]["stderr_warning"] = json!({
+        "category": "usage-limit",
+        "summary": "usage, quota, or rate limit reached"
+    });
+    let quota = settled(&Facts::acp("running", Some(quota_acp)))?;
+    assert_eq!(quota["state"], "attention");
+    Ok(())
+}
