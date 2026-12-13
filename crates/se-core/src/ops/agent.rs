@@ -48,11 +48,16 @@ pub fn create<R: Snapshot>(
             "original owner registration is unavailable",
         ));
     };
-    let delegated = match &cx.admission.actor {
-        Actor::Human(human) if human == owner => None,
-        Actor::Agent(_) => {
+    let (delegated, parent) = match &cx.admission.actor {
+        Actor::Human(human) if human == owner => (None, None),
+        Actor::Agent(caller) => {
+            let caller = caller.clone();
             super::delegate::require_delegate_authority("agent.create", cx)?;
-            Some(delegated_write(configuration, None))
+            let (parent, parent_rev) = caller_profile(&caller, cx)?;
+            (
+                Some(delegated_write(configuration, None, Some(parent_rev))),
+                Some(parent),
+            )
         }
         Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
             return Err(SeError::new(Detail::OwnerRequired(
@@ -65,8 +70,14 @@ pub fn create<R: Snapshot>(
     let normalized = serde_json::to_value(&input)
         .map_err(|error| scope::unreadable("agent creation intent", &error.to_string()))?;
     let profile = new_profile(configuration, &input)?;
-    if delegated.is_some() {
+    if let Some(parent) = &parent {
         require_delegated_profile(configuration, &profile, false)?;
+        require_within_parent_preset(
+            configuration,
+            parent,
+            profile.provider.into(),
+            &profile.named_profile,
+        )?;
     }
     let facts = kernel.facts()?;
     let agent = facts.agent.clone();
@@ -163,15 +174,75 @@ pub(super) fn require_delegated_profile(
     }
 }
 
+/// Load the calling agent's current saved profile and its revision.
+pub(crate) fn caller_profile<R: Snapshot>(
+    caller: &AgentId,
+    cx: &mut Cx<'_, R>,
+) -> Result<(Profile, se_store::Revision)> {
+    let saved = scope::require_present(
+        cx.read
+            .profile(caller.clone())
+            .map_err(|error| store_error(&error))?,
+        "calling agent profile",
+        "Save a profile for the calling agent before delegating.",
+    )?;
+    let revision = saved.revision;
+    let EventBody::ProfileSaved { profile, .. } = saved.current.body else {
+        return Err(scope::unreadable(
+            "calling agent profile",
+            "profile projection has the wrong event kind",
+        ));
+    };
+    Ok((profile, revision))
+}
+
+/// Fail closed: a delegated agent may never receive a wider preset than its parent.
+pub fn require_within_parent_preset(
+    configuration: &ConfigFile,
+    parent: &Profile,
+    child_provider: Provider,
+    child_named_profile: &str,
+) -> Result<()> {
+    let parent_preset = if parent.permission == PermissionProfile::ReadOnly {
+        se_config::config_policy::Preset::Locked
+    } else {
+        configuration
+            .resolve_profile(&parent.named_profile, parent.provider.into(), true)?
+            .preset
+    };
+    let child_preset = configuration
+        .resolve_profile(child_named_profile, child_provider, true)?
+        .preset;
+    if child_preset > parent_preset {
+        return Err(SeError::new(Detail::CapabilityInvalid(
+            details::CapabilityInvalid {
+                subject: "delegation".into(),
+                reason: format!(
+                    "delegated agent cannot use preset '{}' because parent agent is limited to preset '{}'",
+                    child_preset.name(),
+                    parent_preset.name()
+                ),
+                next_step: format!(
+                    "Choose a profile at or below preset '{}', or widen the parent's preset as Owner.",
+                    parent_preset.name()
+                ),
+            },
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn delegated_write(
     configuration: &ConfigFile,
     launch_profile: Option<se_store::Revision>,
+    parent_profile: Option<se_store::Revision>,
 ) -> se_store::DelegatedWrite {
     se_store::DelegatedWrite {
         max_active_children: configuration.delegation.max_active_per_parent(),
         ttl_seconds: configuration.delegation.ttl_seconds(),
         max_depth: configuration.delegation.max_depth(),
         launch_profile,
+        parent_profile,
         allow_captain_owner_profiles: configuration.delegation.allow_captain_owner_profiles,
     }
 }

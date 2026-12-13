@@ -10,7 +10,7 @@ use std::{
 pub use se_types::{DEFAULT_BLOCKING_JOBS, MAX_BLOCKING_JOBS, MIN_BLOCKING_JOBS};
 
 pub use crate::config_keys::{ConfigKeyAuthority, ConfigKeyMeta, key_metadata};
-pub use crate::permission_preset::{LaunchPermissions, Preset, TestCommands};
+pub use crate::permission_preset::{LaunchPermissions, Preset};
 pub use se_types::Provider;
 mod acp;
 pub mod delegation;
@@ -480,17 +480,11 @@ impl ConfigFile {
         })
     }
     /// The permissions a headless launch of this saved profile enforces.
-    pub fn launch_permissions(
-        &self,
-        name: &str,
-        provider: Provider,
-        tests: TestCommands,
-    ) -> Result<LaunchPermissions> {
+    pub fn launch_permissions(&self, name: &str, provider: Provider) -> Result<LaunchPermissions> {
         let resolved = self.resolve_profile(name, provider, true)?;
         Ok(LaunchPermissions {
             preset: resolved.preset,
             network: resolved.network,
-            tests,
         })
     }
 }

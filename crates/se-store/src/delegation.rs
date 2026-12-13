@@ -44,21 +44,49 @@ pub(crate) fn validate(
     let project = project_id(c, &batch.admission.scope, false)?;
     let scope = scope_key(c, &batch.admission.scope, false)?;
     let parent = key(c, "agent", actor.as_str(), &scope, false)?;
-    let agent = match change {
-        Change::Reserve(agent) => agent,
+    match change {
+        Change::Reserve(agent) => {
+            reserve(
+                c,
+                info,
+                (&project, &scope, parent),
+                (actor, agent),
+                recorded,
+                policy,
+            )?;
+            Ok(false)
+        }
         Change::Delegate => {
             let chain =
                 lineage::authorize(c, &project, &scope, &parent, recorded, policy.max_depth)?;
-            check_creation(batch, chain.ttl_limit(policy.ttl_seconds))?;
+            let child_profile = check_creation(batch, chain.ttl_limit(policy.ttl_seconds))?;
+            check_parent_ceiling(
+                c,
+                info,
+                &project,
+                &parent,
+                child_profile.permission,
+                policy.parent_profile,
+            )?;
             chain.enforce_cap(c, &project, None, policy.max_active_children)?;
-            return Ok(true);
+            Ok(true)
         }
         Change::Create => {
-            create(c, (&project, &scope, parent), actor, batch, policy)?;
-            return Ok(true);
+            create(c, info, (&project, &scope, parent), actor, batch, policy)?;
+            Ok(true)
         }
-    };
-    let target = key(c, "agent", agent.as_str(), &scope, false)?;
+    }
+}
+
+fn reserve(
+    c: &Connection,
+    info: &StoreInfo,
+    (project, scope, parent): (&[u8], &[u8], Vec<u8>),
+    (actor, agent): (&se_types::AgentId, &se_types::AgentId),
+    recorded: i64,
+    policy: DelegatedWrite,
+) -> StoreResult<()> {
+    let target = key(c, "agent", agent.as_str(), scope, false)?;
     let row: Option<(i64, Option<i64>, i64, bool, i64)> = c
         .query_row(
             "SELECT s.last_seq, p.ephemeral_ttl_seconds, e.recorded_at_us,
@@ -105,36 +133,43 @@ pub(crate) fn validate(
         && !profile.external
         && ttl.is_none()
         && !agent_created
-        && crate::captain::active(c, &project, &scope)? == Some(Actor::Agent(actor.clone()))
-        && owner_authored(c, info, &project, (agent, registered), &event)?;
+        && crate::captain::active(c, project, scope)? == Some(Actor::Agent(actor.clone()))
+        && owner_authored(c, info, project, (agent, registered), &event)?;
     // An Owner-authored permanent seat launched by the current captain keeps
     // the profile the Owner saved and is not one of the captain's children.
     if !owner_seat {
         check_profile(profile)?;
         if target != parent {
+            check_parent_ceiling(
+                c,
+                info,
+                project,
+                &parent,
+                profile.permission,
+                policy.parent_profile,
+            )?;
             // A temporary launcher's helpers count against its whole tree.
-            let chain = match crate::captain::agent_flags(c, &project, &parent)? {
+            let chain = match crate::captain::agent_flags(c, project, &parent)? {
                 Some((_, true)) => walk(
                     c,
-                    (&project, &scope),
+                    (project, scope),
                     &parent,
                     Some(recorded),
                     MAX_DELEGATION_DEPTH,
                 )?,
                 Some((_, false)) | None => lineage::Chain::root(parent),
             };
-            chain.enforce_cap(c, &project, Some(&target), policy.max_active_children)?;
+            chain.enforce_cap(c, project, Some(&target), policy.max_active_children)?;
         }
     }
-    // Session preparation separately checks the current creator/captain
-    // control (or exact self authority) before committing any credentials.
-    Ok(false)
+    Ok(())
 }
 
 /// `agent.create` from an agent: only a saved, unretired agent holding its
 /// current create grant creates, never a temporary one.
 fn create(
     c: &Connection,
+    info: &StoreInfo,
     (project, scope, parent): (&[u8], &[u8], Vec<u8>),
     actor: &se_types::AgentId,
     batch: &AtomicBatch,
@@ -156,8 +191,66 @@ fn create(
             "creation requires a current grant held by a saved, active agent",
         ));
     }
-    check_creation(batch, policy.ttl_seconds)?;
+    let child_profile = check_creation(batch, policy.ttl_seconds)?;
+    check_parent_ceiling(
+        c,
+        info,
+        project,
+        &parent,
+        child_profile.permission,
+        policy.parent_profile,
+    )?;
     lineage::Chain::root(parent).enforce_cap(c, project, None, policy.max_active_children)
+}
+
+/// Fail closed in the write transaction: verify the parent's profile revision
+/// did not change after planning and the child's permission profile does not
+/// exceed the parent's.
+fn check_parent_ceiling(
+    c: &Connection,
+    info: &StoreInfo,
+    project: &[u8],
+    parent: &[u8],
+    child_permission: PermissionProfile,
+    expected_parent: Option<Revision>,
+) -> StoreResult<()> {
+    let seq: Option<i64> = c
+        .query_row(
+            "SELECT last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+            params![project, parent],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(seq) = seq else {
+        return Err(refused("the parent agent's saved profile is unavailable"));
+    };
+    let Some(expected) = expected_parent else {
+        return Err(fail(
+            StoreErrorCode::RevisionConflict,
+            "parent profile revision is required for delegated writes; re-plan and retry",
+        ));
+    };
+    let parent_event = crate::read::load_event(c, seq, info)?;
+    if parent_event.revision != expected {
+        return Err(fail(
+            StoreErrorCode::RevisionConflict,
+            "the parent agent's profile changed before delegation",
+        ));
+    }
+    let EventBody::ProfileSaved {
+        profile: parent_profile,
+        ..
+    } = &parent_event.body
+    else {
+        return Err(refused("the parent agent's saved profile is unavailable"));
+    };
+    if child_permission > parent_profile.permission {
+        return Err(refused(
+            "a delegated agent cannot exceed its parent's permission profile",
+        ));
+    }
+    Ok(())
 }
 
 /// The project's Owner registered `agent` (at `seq`) as a permanent seat and
@@ -233,8 +326,8 @@ fn change(batch: &AtomicBatch) -> StoreResult<Option<Change<'_>>> {
 /// One child and its profile, with a lifetime within `limit` seconds: the
 /// configured TTL, lowered to the shortest remaining lifetime of any
 /// temporary agent above it.
-fn check_creation(batch: &AtomicBatch, limit: u32) -> StoreResult<()> {
-    let (mut child, mut saved) = (None, None);
+fn check_creation(batch: &AtomicBatch, limit: u32) -> StoreResult<&Profile> {
+    let (mut child, mut saved, mut child_profile) = (None, None, None);
     for event in &batch.events {
         if let EventBody::PrincipalRegistered {
             principal: Actor::Agent(agent),
@@ -253,14 +346,15 @@ fn check_creation(batch: &AtomicBatch, limit: u32) -> StoreResult<()> {
             if saved.replace(agent).is_some() {
                 return Err(refused("delegated creation requires one child profile"));
             }
+            child_profile = Some(profile);
         }
     }
-    if child.is_none() || saved != child {
-        return Err(refused(
+    match (child, saved, child_profile) {
+        (Some(c), Some(s), Some(profile)) if c == s => Ok(profile),
+        _ => Err(refused(
             "delegated creation must save the new child's profile atomically",
-        ));
+        )),
     }
-    Ok(())
 }
 
 fn check_profile(profile: &Profile) -> StoreResult<()> {

@@ -62,36 +62,59 @@ pub fn launch_at(
     )
 }
 
-/// Summarize what the active preset allows headless Claude to run, matching `se init`.
-fn headless_approval_note(
+/// Summarize what the active preset allows this headless agent to run.
+fn headless_preset_note(
     value: &LaunchResult,
     home: Option<&std::path::Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     use se_config::config_policy::Preset;
-    if value.provider != se_types::Provider::Claude
-        || value.surface != "headless"
-        || value.permission_profile.bypass
-    {
+    use se_types::Provider;
+    if value.surface != "headless" {
         return Ok(());
     }
+    if value.permission_profile.bypass {
+        return writeln!(
+            out,
+            "Profile {}: this named bypass profile runs without sandbox restrictions and approves all protocol requests automatically (no interactive approval in headless mode).",
+            value.permission_profile.name
+        );
+    }
     let se = super::se_prefix(home);
-    let (label, rules, change) = match value.permission_profile.preset {
-        Preset::Locked => (
-            "locked",
-            "reads and searches only; file edits and shell commands are refused",
-            "default|full or set preset",
-        ),
-        Preset::Default => (
-            "default",
-            "edits files and runs only detected project test commands; other shell commands are refused",
-            "full or set preset = \"full\"",
-        ),
-        Preset::Full => (
-            "full",
-            "edits files and runs shell commands",
-            "default|locked or set preset",
-        ),
+    let (label, change) = match value.permission_profile.preset {
+        Preset::Locked => ("locked", "default|full or set preset"),
+        Preset::Default => ("default", "full|locked or set preset"),
+        Preset::Full => ("full", "default|locked or set preset"),
+    };
+    let rules = match (value.provider, value.permission_profile.preset) {
+        (Provider::Claude, Preset::Locked) => {
+            "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
+        }
+        (Provider::Claude, Preset::Default) => {
+            "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; network off blocks WebFetch/WebSearch only, not shell commands; no interactive approval in headless mode)"
+        }
+        (Provider::Claude, Preset::Full) => {
+            "edits files and runs any shell command without prompting (network off blocks WebFetch/WebSearch only; no sandbox bypass)"
+        }
+        (Provider::Codex, Preset::Locked) => {
+            "runs in Codex's read-only OS sandbox (network follows the profile) with no interactive prompts"
+        }
+        (Provider::Codex, Preset::Default | Preset::Full) => {
+            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts"
+        }
+        (Provider::Acp, Preset::Locked) => {
+            "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
+        }
+        (Provider::Acp, Preset::Default) => {
+            "edits files and runs workspace commands automatically; third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
+        }
+        (Provider::Acp, Preset::Full) => {
+            "edits files, runs shell commands, and approves tool calls automatically; network off blocks protocol fetch calls only (no OS shell firewall; no sandbox bypass)"
+        }
+        (Provider::Grapt, Preset::Locked) => "reads and searches only with no interactive prompts",
+        (Provider::Grapt, Preset::Default | Preset::Full) => {
+            "edits files and runs workspace commands in Grapt with no interactive prompts"
+        }
     };
     writeln!(
         out,
@@ -129,8 +152,8 @@ fn running(
             se_core::ops::containment_cause_description(reason)
         )?;
     }
-    write::profile(&value.permission_profile, out)?;
-    headless_approval_note(value, home, out)?;
+    write::profile(&value.permission_profile, value.surface == "headless", out)?;
+    headless_preset_note(value, home, out)?;
     writeln!(
         out,
         "Model: {}",

@@ -2,6 +2,9 @@
 //! not claim native launch custody, provider execution or host authentication.
 #![cfg(any(target_os = "linux", windows))]
 use se_store::*;
+const REV1: Option<Revision> = Some(Revision {
+    value: std::num::NonZeroU64::MIN,
+});
 use se_types::{AgentId, LifecycleId, MessageId, Read, SessionId};
 #[path = "support/store_fixture.rs"]
 mod fixture;
@@ -99,7 +102,11 @@ fn delegated_creation_rechecks_grants_and_capacity_in_the_writer() -> Check {
         )?)?)??;
         Ok(())
     };
-    change_grant(true, Expected::Absent)?;
+    wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request("delegated-grant-setup")?),
+        vec![grant(&f.a, true, Expected::Absent), default_profile(&f.a)],
+    )?)?)??;
     let first = agent()?;
     wait(client.submit(delegated_creation(&f, &first, 1)?)?)??;
     let extra = agent()?;
@@ -157,6 +164,7 @@ fn delegated_creation(
         ttl_seconds: 60,
         max_depth: 2,
         launch_profile: None,
+        parent_profile: REV1,
         allow_captain_owner_profiles: false,
     });
     Ok(batch)
@@ -286,6 +294,7 @@ fn delegated_reservation(
         ttl_seconds,
         max_depth: 2,
         launch_profile: Some(revision),
+        parent_profile: REV1,
         allow_captain_owner_profiles: false,
     });
     Ok((session, batch))

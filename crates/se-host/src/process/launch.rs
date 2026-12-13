@@ -480,21 +480,10 @@ impl LaunchCoordinator {
             session: Sha256::digest(pin.expose()).into(),
             http: Sha256::digest(bearer.expose()).into(),
         };
-        let cwd = plan.cwd.to_local()?;
-        let tests = self
-            .store
-            .pool
-            .run_owned(deadline, move || {
-                crate::launch_permissions::test_commands(&cwd)
-            })
-            .await?;
         let live_configuration = self.live_configuration();
         let request = HarnessRequest {
-            permissions: live_configuration.launch_permissions(
-                &plan.profile.named_profile,
-                plan.profile.provider.into(),
-                tests,
-            )?,
+            permissions: live_configuration
+                .launch_permissions(&plan.profile.named_profile, plan.profile.provider.into())?,
             identity: SessionIdentity {
                 project: plan.project.id.clone(),
                 agent: plan.agent.id.clone(),

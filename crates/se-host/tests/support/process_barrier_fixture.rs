@@ -71,6 +71,20 @@ impl Harness {
             control::helper(&h.f, &h.target, Some(&h.f.a)),
             control::grant(&h.f.a, true, Expected::Absent),
             EventBody::ProfileSaved {
+                agent: h.f.a.clone(),
+                profile: Profile {
+                    provider_settings: Default::default(),
+                    provider: Provider::Claude,
+                    model: None,
+                    permission: PermissionProfile::WorkspaceWrite,
+                    harness: None,
+                    named_profile: "default".into(),
+                    effort: None,
+                    external: false,
+                },
+                expected: Expected::Absent,
+            },
+            EventBody::ProfileSaved {
                 agent: h.target.clone(),
                 profile: Profile {
                     provider_settings: Default::default(),

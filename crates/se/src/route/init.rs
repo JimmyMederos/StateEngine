@@ -282,11 +282,6 @@ fn configure_provider_mcp(
     let alternate_home = (crate::bootstrap::default_home().ok().as_ref() != Some(&cx.home))
         .then_some(cx.home.as_path());
     let provider = output.value.agent.provider;
-    output.value.agent.test_commands =
-        se_host::launch_permissions::test_commands(&repository.path)?
-            .commands()
-            .map(str::to_owned)
-            .collect();
     output.value.changed.extend(
         se_host::provider_mcp::configure(&repository.path, configuration, provider, alternate_home)
             .map_err(mcp_setup_error)?,

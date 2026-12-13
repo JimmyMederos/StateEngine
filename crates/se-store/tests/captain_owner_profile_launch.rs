@@ -88,6 +88,7 @@ fn reservation(
         launch_profile: Some(Revision {
             value: std::num::NonZeroU64::MIN,
         }),
+        parent_profile: None,
         allow_captain_owner_profiles: opt_in,
     });
     Ok((session, batch))
@@ -229,6 +230,7 @@ fn the_opt_in_never_admits_a_bypassed_delegated_child() -> Check {
             ttl_seconds: 3_600,
             max_depth: 2,
             launch_profile: None,
+            parent_profile: None,
             allow_captain_owner_profiles: true,
         });
         refused(&client, batch, operation)?;

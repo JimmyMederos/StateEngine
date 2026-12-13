@@ -78,7 +78,6 @@ impl PermissionPolicy {
         {
             return Ok(());
         }
-        let tests = || execute_command(tool).is_some_and(|c| permissions.tests.allows(&c));
         match (permissions.preset, kind) {
             (Preset::Locked | Preset::Default | Preset::Full, "read" | "search" | "think") => {
                 Ok(())
@@ -89,12 +88,8 @@ impl PermissionPolicy {
             (Preset::Default | Preset::Full, "fetch") if !permissions.network => {
                 Err("Network is off for this profile; this tool call was refused.")
             }
-            (Preset::Default | Preset::Full, "fetch" | "edit" | "delete" | "move")
+            (Preset::Default | Preset::Full, "fetch" | "edit" | "delete" | "move" | "execute")
             | (Preset::Full, _) => Ok(()),
-            (Preset::Default, "execute") if tests() => Ok(()),
-            (Preset::Default, "execute") => Err(
-                "The default preset runs only the project's detected test commands; this command was refused.",
-            ),
             (Preset::Default, _) => {
                 Err("The default preset does not allow this kind of tool call; it was refused.")
             }
@@ -110,7 +105,7 @@ impl PermissionPolicy {
                 "StateEngine adds no execution sandbox. The selected harness owns permissions and sandboxing. Protocol permission requests are refused because this headless session cannot collect approval."
             }
             Self::Preset(_) => {
-                "StateEngine adds no execution sandbox. Protocol permission requests are answered by the saved preset: reads always, edits unless locked, test commands under default, any command under full, web access only with network on."
+                "StateEngine adds no execution sandbox or shell network firewall. Protocol permission requests are answered by the saved preset: reads always, edits and workspace commands under default, all tool calls under full, protocol fetch only with network on."
             }
         }
     }
@@ -252,17 +247,17 @@ fn has_raw_command_key(tool: &Value) -> bool {
 
 fn parse_command_value(value: &Value) -> Option<String> {
     match value {
-        Value::String(command) => Some(unwrap_shell_string(command)),
+        Value::String(command) => Some(command.trim().to_owned()),
         Value::Array(words) => {
             let words: Vec<&str> = words.iter().map(Value::as_str).collect::<Option<_>>()?;
-            Some(unwrap_shell_argv(&words))
+            Some(words.join(" "))
         }
         _ => None,
     }
 }
 
-/// The shell command carried in `rawInput`, when an adapter populates it.
-/// Refuses (`None`) if multiple command keys are present and disagree.
+/// Extract a single unambiguous command string from `rawInput` for refusal
+/// diagnostics; returns `None` if multiple command keys disagree.
 fn raw_command(tool: &Value) -> Option<String> {
     let raw = tool.get("rawInput").and_then(Value::as_object)?;
     let mut found: Option<String> = None;
@@ -282,9 +277,8 @@ fn raw_command(tool: &Value) -> Option<String> {
     found
 }
 
-/// The shell command an `execute` call runs. Prefers `rawInput` when present;
-/// falls back to adapter `title` only when `rawInput` is absent or empty
-/// (as in Gemini CLI's `session/request_permission` payload).
+/// Command text for refusal diagnostics: prefers `rawInput`, falling back to
+/// adapter `title` when `rawInput` is absent or empty (Gemini CLI shape).
 fn execute_command(tool: &Value) -> Option<String> {
     if let Some(command) = raw_command(tool) {
         return Some(command);
@@ -305,111 +299,7 @@ fn execute_command(tool: &Value) -> Option<String> {
     if candidate.is_empty() {
         return None;
     }
-    Some(unwrap_shell_string(candidate))
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ShellKind {
-    Posix,
-    Cmd,
-    PowerShell,
-}
-
-/// Only bare shell names or standard system shell paths may unwrap; relative or
-/// workspace paths like `./bash` or `/work/bash` are never unwrapped.
-fn allowed_shell(word: &str) -> Option<ShellKind> {
-    if !word.contains(['/', '\\']) {
-        let bare = word
-            .strip_suffix(".exe")
-            .or_else(|| word.strip_suffix(".EXE"))
-            .unwrap_or(word);
-        if matches!(bare, "sh" | "bash" | "zsh" | "dash") {
-            return Some(ShellKind::Posix);
-        }
-        if bare.eq_ignore_ascii_case("cmd") {
-            return Some(ShellKind::Cmd);
-        }
-        if bare.eq_ignore_ascii_case("powershell") || bare.eq_ignore_ascii_case("pwsh") {
-            return Some(ShellKind::PowerShell);
-        }
-        return None;
-    }
-    if matches!(
-        word,
-        "/bin/sh"
-            | "/bin/bash"
-            | "/bin/zsh"
-            | "/bin/dash"
-            | "/usr/bin/sh"
-            | "/usr/bin/bash"
-            | "/usr/bin/zsh"
-            | "/usr/bin/dash"
-            | "/usr/local/bin/bash"
-            | "/usr/local/bin/zsh"
-            | "/opt/homebrew/bin/bash"
-            | "/opt/homebrew/bin/zsh"
-    ) {
-        return Some(ShellKind::Posix);
-    }
-    let win = word.replace('/', "\\");
-    if win.eq_ignore_ascii_case(r"C:\Windows\System32\cmd.exe") {
-        return Some(ShellKind::Cmd);
-    }
-    if win.eq_ignore_ascii_case(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        || win.eq_ignore_ascii_case(r"C:\Program Files\PowerShell\7\pwsh.exe")
-    {
-        return Some(ShellKind::PowerShell);
-    }
-    None
-}
-
-fn is_shell_wrapper(shell: &str, flag: &str) -> bool {
-    match allowed_shell(shell) {
-        Some(ShellKind::Posix) => matches!(flag, "-c" | "-lc"),
-        Some(ShellKind::Cmd) => flag.eq_ignore_ascii_case("/c"),
-        Some(ShellKind::PowerShell) => {
-            flag.eq_ignore_ascii_case("-Command") || flag.eq_ignore_ascii_case("-c")
-        }
-        None => false,
-    }
-}
-
-fn unwrap_shell_argv(words: &[&str]) -> String {
-    match words {
-        [shell, flag, inner] if is_shell_wrapper(shell, flag) => (*inner).to_owned(),
-        [shell, opt, flag, inner]
-            if allowed_shell(shell) == Some(ShellKind::PowerShell)
-                && opt.eq_ignore_ascii_case("-NoProfile")
-                && is_shell_wrapper(shell, flag) =>
-        {
-            (*inner).to_owned()
-        }
-        _ => words.join(" "),
-    }
-}
-
-/// Unwrap an unquoted single-command shell wrapper string (e.g. `cmd /c pytest`)
-/// without stripping quotes or allowing shell metacharacters past `TestCommands::allows`.
-fn unwrap_shell_string(command: &str) -> String {
-    let trimmed = command.trim();
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || "'\"`;&|$<>()".contains(c))
-    {
-        return trimmed.to_owned();
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    if words.len() >= 3 && is_shell_wrapper(words[0], words[1]) {
-        return words[2..].join(" ");
-    }
-    if words.len() >= 4
-        && allowed_shell(words[0]) == Some(ShellKind::PowerShell)
-        && words[1].eq_ignore_ascii_case("-NoProfile")
-        && is_shell_wrapper(words[0], words[2])
-    {
-        return words[3..].join(" ");
-    }
-    trimmed.to_owned()
+    Some(candidate.to_owned())
 }
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a refused tool call.

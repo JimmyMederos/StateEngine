@@ -35,6 +35,9 @@ pub struct DelegatedWrite {
     /// `[delegation].max_depth`: temporary levels a tree may hold below its root.
     pub max_depth: u32,
     pub launch_profile: Option<Revision>,
+    /// The calling agent's profile revision verified during planning; checked
+    /// in the write transaction so a concurrent downgrade cannot be raced.
+    pub parent_profile: Option<Revision>,
     /// `[delegation].allow_captain_owner_profiles`: the store still proves
     /// captaincy and Owner authorship in the write transaction.
     pub allow_captain_owner_profiles: bool,

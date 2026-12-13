@@ -59,6 +59,23 @@ fn configuration(max_depth: Option<u32>) -> ConfigFile {
     config
 }
 
+fn default_profile(id: &AgentId) -> EventBody<InputText> {
+    EventBody::ProfileSaved {
+        agent: id.clone(),
+        profile: Profile {
+            provider: Provider::Claude,
+            named_profile: "default".into(),
+            permission: PermissionProfile::WorkspaceWrite,
+            provider_settings: Default::default(),
+            harness: None,
+            model: None,
+            effort: None,
+            external: false,
+        },
+        expected: Expected::Absent,
+    }
+}
+
 fn temporary(f: &Fixture, id: &AgentId, by: &AgentId, ttl: u32) -> EventBody<InputText> {
     EventBody::PrincipalRegistered {
         principal: Actor::Agent(id.clone()),
@@ -154,7 +171,9 @@ fn nested_delegation_plans_follow_depth_grant_and_lifetime() -> Boxed<()> {
             vec![
                 grant(&f, true, Expected::Absent),
                 temporary(&f, &child, &f.a, 600),
+                default_profile(&child),
                 temporary(&f, &grandchild, &child, 300),
+                default_profile(&grandchild),
             ],
         )?,
         &*lease,

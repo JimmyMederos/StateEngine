@@ -151,6 +151,8 @@ pub struct DelegateStartPlan {
     pub max_active_per_parent: u32,
     /// `[delegation].max_depth` when planned; the writer rechecks the chain.
     pub max_depth: u32,
+    /// Calling agent's profile revision verified during planning, fenced in SQLite.
+    pub parent_profile: Option<se_store::Revision>,
     pub composed_task: String,
     pub handoff_included: bool,
     pub idempotency_key: IdempotencyKey,

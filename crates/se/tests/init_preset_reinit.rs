@@ -107,8 +107,12 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
     let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
     assert!(initial.contains("Preset default:"), "initial={initial}");
     assert!(
-        initial.contains("pytest, python -m pytest, python3 -m pytest, py -m pytest"),
-        "expected pytest commands in {initial}"
+        initial.contains("native workspace/auto mode"),
+        "expected native workspace/auto mode note in {initial}"
+    );
+    assert!(
+        !initial.contains("on-request"),
+        "headless init must never print on-request in {initial}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
 

@@ -31,7 +31,7 @@ macro_rules! with_harness_registry {
                 id: "claude", title: "Claude Code", selection_title: "Claude Code",
                 driver: "claude-stream-json", command: "claude",
                 selectable: true, seed_profile: false,
-                detached_no_approval: false
+                detached_no_approval: true
             };
             Codex codex [] [] [] {
                 id: "codex", title: "Codex", selection_title: "Codex",
@@ -49,7 +49,7 @@ macro_rules! with_harness_registry {
                 id: "acp", title: "ACP harness", selection_title: "Configured protocol agent",
                 driver: "acp-stdio", command: "",
                 selectable: false, seed_profile: false,
-                detached_no_approval: false
+                detached_no_approval: true
             };
         }
     };

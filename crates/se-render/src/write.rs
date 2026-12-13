@@ -27,7 +27,7 @@ pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
         value.agent.name,
         labels::harness(value.agent.provider, value.agent.harness.as_deref())
     )?;
-    profile(&value.agent.permission_profile, out)?;
+    profile(&value.agent.permission_profile, true, out)?;
     preset(&value.agent, out)?;
     for integration in &value.integrations {
         writeln!(
@@ -75,37 +75,47 @@ pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
 /// Exactly what headless agents may do unattended under the saved preset.
 fn preset(agent: &InitialAgent, out: &mut impl Write) -> io::Result<()> {
     use se_config::config_policy::Preset;
-    let tests = agent.test_commands.join(", ");
     match agent.permission_profile.preset {
         Preset::Locked => writeln!(
             out,
             "Preset locked: headless agents read and search only; no file edits and no shell commands."
         ),
-        Preset::Default if tests.is_empty() => writeln!(
-            out,
-            "Preset default: headless agents edit files; no test command was detected, so they run no shell commands. Choose --preset full to allow every command."
-        ),
         Preset::Default => writeln!(
             out,
-            "Preset default: headless agents edit files and run only these test commands: {tests}. Any other shell command is refused."
+            "Preset default: headless agents use each harness's native workspace/auto mode to edit files and run workspace commands without interactive prompts."
         ),
         Preset::Full => writeln!(
             out,
-            "Preset full: headless agents edit files and run any shell command."
+            "Preset full: headless agents edit files and run any shell command without prompting (ACP also approves third-party tool calls; never a sandbox bypass)."
         ),
     }
 }
 
-pub(super) fn profile(value: &ResolvedProfile, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn profile(
+    value: &ResolvedProfile,
+    headless: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let sandbox = labels::permission(value.sandbox);
-    let approval = labels::approval(value.approval);
-    writeln!(
-        out,
-        "Permission profile {}: {sandbox}, approval {approval}, network {}, bypass {}",
-        value.name,
-        labels::network(value.network),
-        value.bypass
-    )?;
+    if headless {
+        writeln!(
+            out,
+            "Permission profile {}: {sandbox}, preset {}, network {}, bypass {}",
+            value.name,
+            value.preset.name(),
+            labels::network(value.network),
+            value.bypass
+        )?;
+    } else {
+        let approval = labels::approval(value.approval);
+        writeln!(
+            out,
+            "Permission profile {}: {sandbox}, approval {approval}, network {}, bypass {}",
+            value.name,
+            labels::network(value.network),
+            value.bypass
+        )?;
+    }
     if !value.network {
         writeln!(
             out,
@@ -116,7 +126,7 @@ pub(super) fn profile(value: &ResolvedProfile, out: &mut impl Write) -> io::Resu
     Ok(())
 }
 
-pub fn launch(value: &LaunchOutput, out: &mut impl Write) -> io::Result<()> {
+fn launch(value: &LaunchOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "{} launched with {} (PID {})",
@@ -124,7 +134,7 @@ pub fn launch(value: &LaunchOutput, out: &mut impl Write) -> io::Result<()> {
         labels::provider(value.provider),
         value.process.pid
     )?;
-    profile(&value.permission_profile, out)?;
+    profile(&value.permission_profile, true, out)?;
     writeln!(out, "Conversation: {}", value.conversation_id)
 }
 
