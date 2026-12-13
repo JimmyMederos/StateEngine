@@ -111,6 +111,8 @@ const TEXT_RULES: &[(FailureCategory, &[&str])] = &[
             "hit your limit",
             "exceeded your current",
             "out of usage",
+            "resource_exhausted",
+            "resource exhausted",
         ],
     ),
     (
@@ -205,7 +207,12 @@ pub fn classify_text(text: &str) -> Option<FailureCategory> {
 
 fn classify_error_info_key(key: &str) -> Option<FailureCategory> {
     let lower = key.to_ascii_lowercase();
-    if lower.contains("usagelimit") || lower.contains("ratelimit") || lower.contains("quota") {
+    if lower.contains("usagelimit")
+        || lower.contains("ratelimit")
+        || lower.contains("quota")
+        || lower.contains("resourceexhausted")
+        || lower.contains("resource_exhausted")
+    {
         return Some(FailureCategory::UsageLimit);
     }
     if lower.contains("unauthorized") || lower.contains("auth") {
@@ -344,6 +351,28 @@ pub fn classify_se_error(error: &se_types::SeError) -> FailureCategory {
         se_types::Detail::ProviderIncompatible(detail) => {
             classify_text(&detail.reason).unwrap_or(FailureCategory::ProtocolError)
         }
+        se_types::Detail::SourceUnreadable(detail) => {
+            classify_text(&detail.reason).unwrap_or(FailureCategory::General)
+        }
         _ => FailureCategory::General,
+    }
+}
+
+/// Classify a retained `ErrorBody` (e.g. an ACP protocol failure) into its
+/// fixed category so status can report `usage-limit` / `authentication-required`
+/// / `context-limit` instead of a generic failure.
+pub fn classify_error_body(body: &se_types::ErrorBody) -> FailureCategory {
+    match body.detail() {
+        se_types::Detail::ProviderCliNotFound(_) => FailureCategory::MissingBinary,
+        se_types::Detail::LaunchFailed(detail) => {
+            classify_text(&detail.reason).unwrap_or(FailureCategory::General)
+        }
+        se_types::Detail::ProviderIncompatible(detail) => {
+            classify_text(&detail.reason).unwrap_or(FailureCategory::ProtocolError)
+        }
+        se_types::Detail::SourceUnreadable(detail) => {
+            classify_text(&detail.reason).unwrap_or(FailureCategory::General)
+        }
+        _ => classify_text(&body.message()).unwrap_or(FailureCategory::General),
     }
 }

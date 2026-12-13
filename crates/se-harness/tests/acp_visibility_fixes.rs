@@ -1,0 +1,488 @@
+//! Focused tests for ACP refusal descriptions, quota/rate-limit surfacing,
+//! incremental active-turn capture, refused tool settlement, and resume replay.
+#![cfg(feature = "listener")]
+use se_config::config_policy::{
+    Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile, TestCommands,
+};
+use se_harness::{
+    CallContext, HostFuture, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
+    SessionIdentity, StreamRead, StreamWrite,
+    acp::{CapturedMessage, Connection, PermissionPolicy, Session, TurnItem, WorkspaceAccess},
+    failure_class::{FailureCategory, classify_error_body},
+};
+use se_types::{Generation, Result};
+use serde_json::{Value, json};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct Io {
+    output: mpsc::UnboundedSender<StreamRead>,
+    error: mpsc::UnboundedSender<StreamRead>,
+    output_read: tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamRead>>,
+    error_read: tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamRead>>,
+    writes: Mutex<Vec<Value>>,
+}
+
+fn fault(reason: &str) -> se_types::SeError {
+    se_core::scope::unreadable("synthetic ACP test I/O", reason)
+}
+
+impl ProviderIoPlatform for Io {
+    fn open(&self, _: &se_proc::OwnedProcess, _: &SessionIdentity) -> Result<ProviderIo> {
+        Err(fault("synthetic transport"))
+    }
+    fn read<'a>(
+        &'a self,
+        _: &'a ProviderTransport,
+        stream: ProviderStream,
+        _: NonZeroU32,
+        _: CallContext,
+    ) -> HostFuture<'a, StreamRead> {
+        Box::pin(async move {
+            let rx = match stream {
+                ProviderStream::Output => &self.output_read,
+                ProviderStream::Error => &self.error_read,
+                ProviderStream::Input => return Err(fault("input cannot be read")),
+            };
+            rx.lock()
+                .await
+                .recv()
+                .await
+                .ok_or_else(|| fault("missing EOF"))
+        })
+    }
+    fn write<'a>(
+        &'a self,
+        _: &'a ProviderTransport,
+        bytes: Vec<u8>,
+        _: CallContext,
+    ) -> HostFuture<'a, StreamWrite> {
+        Box::pin(async move {
+            let len = u32::try_from(bytes.len()).map_err(|_| fault("frame too large"))?;
+            let val = serde_json::from_slice(&bytes).map_err(|_| fault("invalid frame"))?;
+            self.writes.lock().map_err(|_| fault("poisoned"))?.push(val);
+            Ok(StreamWrite {
+                completed_bytes: len,
+                failure: None,
+            })
+        })
+    }
+    fn finish_input<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn close<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.output.send(StreamRead::Eof);
+            let _ = self.error.send(StreamRead::Eof);
+            Ok(())
+        })
+    }
+}
+
+fn cx() -> Check<CallContext> {
+    Ok(CallContext::new(
+        Generation::new(1)?,
+        Duration::from_secs(5),
+    ))
+}
+
+struct Fixture {
+    io: Arc<Io>,
+    session: Arc<Session>,
+}
+
+impl Fixture {
+    async fn new(policy: PermissionPolicy) -> Check<Self> {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let (err_tx, err_rx) = mpsc::unbounded_channel();
+        let io = Arc::new(Io {
+            output: out_tx,
+            error: err_tx,
+            output_read: tokio::sync::Mutex::new(out_rx),
+            error_read: tokio::sync::Mutex::new(err_rx),
+            writes: Mutex::new(Vec::new()),
+        });
+        let (conn, incoming) = Connection::open(
+            io.clone(),
+            ProviderTransport::console(),
+            Generation::new(1)?,
+        )
+        .await;
+        let session = Session::retain(
+            conn,
+            incoming,
+            policy,
+            WorkspaceAccess::ReadWrite,
+            Arc::new(|| Box::pin(async { false })),
+        )
+        .await;
+        Ok(Self { io, session })
+    }
+
+    fn emit(&self, value: Value) -> Check {
+        let mut line = serde_json::to_vec(&value)?;
+        line.push(b'\n');
+        self.io
+            .output
+            .send(StreamRead::Bytes(line))
+            .map_err(|_| "output closed")?;
+        Ok(())
+    }
+
+    fn emit_stderr(&self, text: &str) -> Check {
+        self.io
+            .error
+            .send(StreamRead::Bytes(text.as_bytes().to_vec()))
+            .map_err(|_| "error closed")?;
+        Ok(())
+    }
+
+    fn update(&self, update: Value) -> Check {
+        self.emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "conv-1", "update": update}
+        }))
+    }
+
+    async fn wait_write(&self, index: usize) -> Check<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(val) = self
+                .io
+                .writes
+                .lock()
+                .map_err(|_| "poisoned")?
+                .get(index)
+                .cloned()
+            {
+                return Ok(val);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!("timed out waiting for write #{index}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn initialize(&self, load_session: bool) -> Check {
+        let session = self.session.clone();
+        let call = cx()?;
+        let task = tokio::spawn(async move { session.initialize(call).await });
+        let req = self.wait_write(0).await?;
+        self.emit(json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": load_session}}
+        }))?;
+        task.await??;
+        Ok(())
+    }
+
+    async fn open(
+        &self,
+        previous: Option<Vec<CapturedMessage>>,
+        replay: Vec<Value>,
+    ) -> Check<bool> {
+        let session = self.session.clone();
+        let call = cx()?;
+        let idx = self.io.writes.lock().map_err(|_| "poisoned")?.len();
+        let task = tokio::spawn(async move {
+            session
+                .open(
+                    "/synthetic/workspace",
+                    vec![],
+                    previous.map(|h| ("conv-1", h)),
+                    "",
+                    false,
+                    call,
+                )
+                .await
+        });
+        let req = self.wait_write(idx).await?;
+        for u in replay {
+            self.update(u)?;
+        }
+        self.emit(json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"sessionId": "conv-1"}
+        }))?;
+        Ok(task.await?.is_ok())
+    }
+
+    async fn ready(policy: PermissionPolicy) -> Check<Self> {
+        let f = Self::new(policy).await?;
+        f.initialize(true).await?;
+        assert!(f.open(None, vec![]).await?);
+        Ok(f)
+    }
+
+    async fn wait_for(&self, pred: impl Fn(&se_harness::acp::Observation) -> bool) -> Check {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut sub = self.session.subscribe();
+        loop {
+            if pred(&self.session.observe()?) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for session state".into());
+            }
+            let _ = tokio::time::timeout(remaining, sub.changed()).await;
+        }
+    }
+
+    async fn stop(self) -> Check {
+        let _ = self.io.output.send(StreamRead::Eof);
+        let _ = self.io.error.send(StreamRead::Eof);
+        self.session.close(cx()?).await?;
+        Ok(())
+    }
+}
+
+fn default_python_policy() -> PermissionPolicy {
+    let resolved = ResolvedProfile {
+        name: "default".into(),
+        sandbox: EffectiveSandbox::WorkspaceWrite,
+        approval: Approval::Never,
+        network: false,
+        bypass: false,
+        preset: Preset::Default,
+    };
+    PermissionPolicy::from_saved(
+        &resolved,
+        LaunchPermissions {
+            preset: Preset::Default,
+            network: false,
+            tests: TestCommands::detect(|m| m == "pyproject.toml"),
+        },
+    )
+}
+
+#[tokio::test]
+async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> Check {
+    let f = Fixture::ready(default_python_policy()).await?;
+    let req = f
+        .session
+        .prompt("k1".into(), "Remove helper and run tests".into(), cx()?)
+        .await?;
+    f.update(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "I will run a diagnostic script."}
+    }))?;
+    f.update(json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "shell-1",
+        "kind": "execute",
+        "status": "pending",
+        "title": "python -c 'print(1)'"
+    }))?;
+    f.emit(json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "conv-1",
+            "toolCall": {
+                "toolCallId": "shell-1",
+                "kind": "execute",
+                "status": "pending",
+                "title": "python -c 'print(1)'"
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"}
+            ]
+        }
+    }))?;
+    f.wait_for(|obs| obs.permission_refusal.is_some()).await?;
+    let refusal = f
+        .session
+        .observe()?
+        .permission_refusal
+        .ok_or("missing refusal")?;
+    assert!(
+        refusal
+            .reason
+            .contains("Refused command: python -c 'print(1)'"),
+        "refusal should name refused command: {}",
+        refusal.reason
+    );
+
+    // Mid-turn active progress should already be flushable for `se history` before end_turn!
+    f.wait_for(|obs| obs.active_flushable >= 2).await?;
+    let progress = f
+        .session
+        .active_progress("k1", 0)?
+        .ok_or("expected flushable active progress")?;
+    assert_eq!(progress.input, "Remove helper and run tests");
+    assert_eq!(progress.messages.len(), 1);
+    assert_eq!(progress.messages[0].text, "I will run a diagnostic script.");
+    assert!(matches!(progress.order[0], TurnItem::Message { index: 0 }));
+    assert!(matches!(progress.order[1], TurnItem::Tool { index: 0 }));
+
+    // Agent finishes turn without emitting a final tool_call_update for the refused tool.
+    f.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req,
+        "result": {"stopReason": "end_turn"}
+    }))?;
+    f.wait_for(|obs| obs.completed.contains(&req)).await?;
+    let completed = f.session.completed(req)?;
+    assert_eq!(completed.stop_reason, "end_turn");
+    f.stop().await
+}
+
+#[tokio::test]
+async fn quota_rpc_error_and_stderr_failures_surface_immediately() -> Check {
+    // 1. JSON-RPC RESOURCE_EXHAUSTED error classifies as UsageLimit immediately.
+    let f = Fixture::ready(default_python_policy()).await?;
+    let req = f
+        .session
+        .prompt("k1".into(), "Do work".into(), cx()?)
+        .await?;
+    f.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req,
+        "error": {"code": -32603, "message": "RESOURCE_EXHAUSTED: quota exceeded"}
+    }))?;
+    f.wait_for(|obs| obs.failure.is_some()).await?;
+    let failure = f.session.observe()?.failure.ok_or("missing failure")?;
+    assert!(
+        failure
+            .message()
+            .contains("usage, quota, or rate limit reached")
+    );
+    assert_eq!(classify_error_body(&failure), FailureCategory::UsageLimit);
+    f.stop().await?;
+
+    // 2. Empty end_turn after stderr 429/quota fails instead of silently going idle.
+    let f2 = Fixture::ready(default_python_policy()).await?;
+    let req2 = f2
+        .session
+        .prompt("k2".into(), "Do work".into(), cx()?)
+        .await?;
+    f2.emit_stderr("Error: 429 Too Many Requests - quota exceeded\n")?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    f2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2,
+        "result": {"stopReason": "end_turn"}
+    }))?;
+    f2.wait_for(|obs| obs.failure.is_some()).await?;
+    let failure2 = f2
+        .session
+        .observe()?
+        .failure
+        .ok_or("missing stderr failure")?;
+    assert_eq!(classify_error_body(&failure2), FailureCategory::UsageLimit);
+    f2.stop().await?;
+
+    // 3. Unexpected stdout EOF with pending prompt uses stderr classification.
+    let f3 = Fixture::ready(default_python_policy()).await?;
+    let _req3 = f3
+        .session
+        .prompt("k3".into(), "Do work".into(), cx()?)
+        .await?;
+    f3.emit_stderr("RESOURCE_EXHAUSTED: daily quota reached\n")?;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    f3.io
+        .output
+        .send(StreamRead::Eof)
+        .map_err(|_| "output closed")?;
+    f3.wait_for(|obs| obs.failure.is_some()).await?;
+    let failure3 = f3.session.observe()?.failure.ok_or("missing eof failure")?;
+    assert!(
+        failure3
+            .message()
+            .contains("usage, quota, or rate limit reached")
+    );
+    assert_eq!(classify_error_body(&failure3), FailureCategory::UsageLimit);
+    f3.stop().await
+}
+
+#[tokio::test]
+async fn resume_load_matches_tool_split_segments_and_crlf_while_rejecting_tampering() -> Check {
+    let chunk = |kind: &str, text: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": text}});
+    let committed = vec![
+        CapturedMessage {
+            role: "user".into(),
+            text: "Line 1\r\nLine 2\r\n".into(),
+        },
+        CapturedMessage {
+            role: "assistant".into(),
+            text: "Checking the file.".into(),
+        },
+        CapturedMessage {
+            role: "assistant".into(),
+            text: "Editing foo.py.".into(),
+        },
+        CapturedMessage {
+            role: "assistant".into(),
+            text: "All done.".into(),
+        },
+    ];
+
+    // Positive: Gemini replays LF newlines, newline separators between tool-split chunks,
+    // and interleaved thoughts/tool calls + whitespace-only chunks.
+    let f = Fixture::new(PermissionPolicy::Refuse).await?;
+    f.initialize(true).await?;
+    let accepted = f
+        .open(
+            Some(committed.clone()),
+            vec![
+                chunk("user_message_chunk", "Line 1\nLine 2"),
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "thinking"}}),
+                chunk("agent_message_chunk", "Checking the file.\n"),
+                chunk("agent_message_chunk", "   \n"),
+                json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "status": "completed", "title": "edit"}),
+                chunk("agent_message_chunk", "Editing foo.py.\n\nAll done."),
+            ],
+        )
+        .await?;
+    assert!(
+        accepted,
+        "valid Gemini replay with LF and segment newlines must succeed"
+    );
+    f.stop().await?;
+
+    // Adversarial: truncated segment must still be refused.
+    let f_trunc = Fixture::new(PermissionPolicy::Refuse).await?;
+    f_trunc.initialize(true).await?;
+    let accepted_trunc = f_trunc
+        .open(
+            Some(committed.clone()),
+            vec![
+                chunk("user_message_chunk", "Line 1\nLine 2"),
+                chunk("agent_message_chunk", "Checking the file.\nEditing foo.py."),
+            ],
+        )
+        .await?;
+    assert!(!accepted_trunc, "truncated replay must be refused");
+    f_trunc.stop().await?;
+
+    // Adversarial: altered content must still be refused.
+    let f_tamper = Fixture::new(PermissionPolicy::Refuse).await?;
+    f_tamper.initialize(true).await?;
+    let accepted_tamper = f_tamper
+        .open(
+            Some(committed),
+            vec![
+                chunk("user_message_chunk", "Line 1\nLine 2"),
+                chunk(
+                    "agent_message_chunk",
+                    "Checking the file.\nTAMPERED.\nAll done.",
+                ),
+            ],
+        )
+        .await?;
+    assert!(!accepted_tamper, "tampered replay must be refused");
+    f_tamper.stop().await
+}

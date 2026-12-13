@@ -157,7 +157,7 @@ fn identity(principal: ProjectionRecord, profile: Read<ProjectionRecord>) -> Res
     let profile = scope::require_present(
         profile,
         "remote saved provider",
-        "Save a supported Claude or Codex agent profile locally.",
+        "Save a supported agent profile locally.",
     )?;
     let EventBody::ProfileSaved { profile, .. } = profile.current.body else {
         return Err(scope::unreadable(
@@ -168,12 +168,8 @@ fn identity(principal: ProjectionRecord, profile: Read<ProjectionRecord>) -> Res
     let provider = match profile.provider {
         se_store::Provider::Claude => se_types::Provider::Claude,
         se_store::Provider::Codex => se_types::Provider::Codex,
-        _ => {
-            return Err(scope::unreadable(
-                "remote metadata",
-                "provider is unsupported in R0",
-            ));
-        }
+        se_store::Provider::Acp => se_types::Provider::Acp,
+        se_store::Provider::Grapt => se_types::Provider::Grapt,
     };
     Ok(Identity {
         name,
@@ -343,7 +339,7 @@ fn observe(
         state: None,
         working_note: None,
         background: None,
-        // This view's provider filter admits Claude/Codex, not managed services.
+        // Remote watch/list rows expose status and pending count, not Grapt bindings.
         grapt_binding: None,
         grapt_runtime: None,
         external_seat: None,

@@ -27,6 +27,19 @@ pub enum TurnItem {
         index: usize,
     },
 }
+/// Permanently sealed items from an active turn (preceding a tool call or
+/// unrecognized update) ready for incremental durable capture.
+#[derive(Clone, Debug)]
+pub struct ActiveProgress {
+    pub request: u64,
+    pub input_key: String,
+    pub input: String,
+    pub messages: Vec<CapturedMessage>,
+    pub tools: Vec<Value>,
+    pub unrecognized: Vec<Value>,
+    pub order: Vec<TurnItem>,
+    pub flushed_to: usize,
+}
 /// A complete protocol turn, still awaiting host-owned durable capture.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CompletedTurn {
@@ -57,6 +70,7 @@ pub(super) struct Turn {
     order: Vec<TurnItem>,
     statuses: BTreeMap<String, String>,
     permission_tools: BTreeSet<String>,
+    refused_tools: BTreeSet<String>,
     bytes: usize,
     echo: String,
     last_message: Option<(String, Option<String>)>,
@@ -80,6 +94,7 @@ impl Turn {
             order: Vec::new(),
             statuses: BTreeMap::new(),
             permission_tools: BTreeSet::new(),
+            refused_tools: BTreeSet::new(),
             bytes,
             echo: String::new(),
             last_message: None,
@@ -91,6 +106,42 @@ impl Turn {
         self.count(id.len())?;
         self.permission_tools.insert(id.into());
         Ok(())
+    }
+    /// Remember a tool call whose permission StateEngine refused, so an agent
+    /// that omits a final `tool_call_update` after refusal still seals cleanly.
+    pub(super) fn refused_tool(&mut self, id: &str) -> Result<()> {
+        self.count(id.len())?;
+        self.refused_tools.insert(id.into());
+        Ok(())
+    }
+    /// Number of leading `order` entries that can never receive further chunks
+    /// (every item up to and including the latest tool or unrecognized update).
+    pub(super) fn flushable_order_len(&self) -> usize {
+        if self.request.is_none() {
+            return 0;
+        }
+        self.order
+            .iter()
+            .rposition(|item| matches!(item, TurnItem::Tool { .. } | TurnItem::Unrecognized { .. }))
+            .map_or(0, |last| last + 1)
+    }
+    /// Snapshot permanently sealed prefix items after `from_order` for live capture.
+    pub(super) fn active_progress(&self, from_order: usize) -> Option<ActiveProgress> {
+        let request = self.request?;
+        let flushed_to = self.flushable_order_len();
+        if flushed_to <= from_order {
+            return None;
+        }
+        Some(ActiveProgress {
+            request,
+            input_key: self.input_key.clone(),
+            input: self.input.clone(),
+            messages: self.messages.clone(),
+            tools: self.tools.clone(),
+            unrecognized: self.unrecognized.clone(),
+            order: self.order[..flushed_to].to_vec(),
+            flushed_to,
+        })
     }
     pub fn preview(&self) -> ProvisionalText {
         let total = self.messages.iter().map(|m| m.text.len()).sum::<usize>();
@@ -275,15 +326,20 @@ impl Turn {
             .filter(|(_, s)| !matches!(s.as_str(), "completed" | "failed" | "cancelled"));
         let (mut tools, mut order) = (self.tools.clone(), self.order.clone());
         for (id, _) in unsettled {
-            // A cancelled prompt ends its tool calls even when the agent never
-            // sent their final update; record that settlement explicitly.
-            if reason != "cancelled" {
+            // A cancelled prompt or a permission StateEngine refused ends the
+            // tool call even if the agent omitted its final update; record that
+            // settlement explicitly instead of dropping the completed turn.
+            let settled_by = if reason == "cancelled" {
+                "cancellation"
+            } else if self.refused_tools.contains(id) {
+                "permission_refusal"
+            } else {
                 return Err(failure("ACP completion", "a tool call remains unsettled"));
-            }
+            };
             order.push(TurnItem::Tool { index: tools.len() });
             tools.push(
                 serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":id,
-                "status":"cancelled","_meta":{"stateengine.dev/settled_by":"cancellation"}}),
+                "status":"cancelled","_meta":{"stateengine.dev/settled_by":settled_by}}),
             );
         }
         if !self.echo.is_empty() && self.echo != self.input {

@@ -213,6 +213,7 @@ fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> 
     if let Some(agents) = &value.agents {
         for (indent, agent) in order_with_children(agents.items()) {
             render_agent_header(indent, agent, out)?;
+            super::acp::unread_attention_note(agent, out)?;
             if let Some(question) = agent.state.as_ref().and_then(|s| s.waiting_on.as_ref()) {
                 writeln!(
                     out,

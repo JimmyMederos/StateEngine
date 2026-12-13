@@ -187,6 +187,14 @@ pub(super) fn agents(
         if let Some(activity) = &agent.provider_activity {
             super::read::provider::activity(activity, &format!("{indent}  "), out)?;
         }
+        if let Some(runtime) = agent.acp_runtime.as_ref().filter(|runtime| {
+            matches!(
+                runtime,
+                se_types::Read::Present { .. } | se_types::Read::Unreadable { .. }
+            )
+        }) {
+            super::acp::runtime(runtime, &format!("{indent}  "), out)?;
+        }
         if let Some(runtime) = &agent.grapt_runtime {
             super::read::grapt::runtime(runtime, &format!("{indent}  "), out)?;
         }

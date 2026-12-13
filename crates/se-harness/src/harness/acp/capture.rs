@@ -1,6 +1,6 @@
 //! A sealed turn is still retained until its canonical messages are read back.
 use super::*;
-use crate::acp::{CompletedTurn, TurnItem};
+use crate::acp::TurnItem;
 use crate::harness::tool_capture::{self, Fact};
 use se_core::ops::transcript::{Position, Record};
 use se_store::{Role, TRANSCRIPT_EVENT_PREFIX as EVENT};
@@ -128,89 +128,201 @@ impl Binding {
     pub fn offset(&self) -> u64 {
         self.capture_offset.load(Ordering::Acquire)
     }
+    pub fn mark_failure_reported(&self) {
+        self.failure_reported.store(true, Ordering::Release);
+    }
+    pub(super) fn has_unflushed_active(&self, observed: &crate::acp::Observation) -> bool {
+        let Some(input_key) = observed.active_input.as_deref() else {
+            return false;
+        };
+        if observed.active_flushable == 0 {
+            return false;
+        }
+        let flushed = self
+            .flushed_active
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|(key, _)| key == input_key)
+                    .map(|(_, count)| *count)
+            })
+            .unwrap_or(0);
+        observed.active_flushable > flushed
+    }
+    /// Permanently sealed items from the active turn that have not yet been
+    /// committed to canonical capture.
+    pub fn active_items(&self) -> Result<Option<(String, usize, Vec<Item>)>> {
+        let observed = self.session.observe()?;
+        let Some(input_key) = observed.active_input else {
+            return Ok(None);
+        };
+        let from_order = self
+            .flushed_active
+            .lock()
+            .map_err(|_| error("active capture state poisoned"))?
+            .as_ref()
+            .filter(|(key, _)| key == &input_key)
+            .map_or(0, |(_, count)| *count);
+        let Some(progress) = self.session.active_progress(&input_key, from_order)? else {
+            return Ok(None);
+        };
+        let items = collect_items(TurnSlice {
+            request: progress.request,
+            input_key: &progress.input_key,
+            input: &progress.input,
+            messages: &progress.messages,
+            tools: &progress.tools,
+            unrecognized: &progress.unrecognized,
+            order: &progress.order,
+            from_order,
+            cwd: &self.cwd,
+        })?;
+        Ok(Some((progress.input_key, progress.flushed_to, items)))
+    }
+    pub fn acknowledge_active(&self, input_key: String, flushed_to: usize, end: u64) -> Result<()> {
+        *self
+            .flushed_active
+            .lock()
+            .map_err(|_| error("active capture state poisoned"))? = Some((input_key, flushed_to));
+        self.capture_offset.store(end, Ordering::Release);
+        Ok(())
+    }
     pub fn acknowledge(&self, request: u64, end: u64) -> Result<()> {
+        let input_key = self.session.completed(request).ok().map(|t| t.input_key);
         self.session.acknowledge(request)?;
+        if let Ok(mut guard) = self.flushed_active.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|(key, _)| input_key.as_deref() == Some(key.as_str()))
+        {
+            *guard = None;
+        }
         self.capture_offset.store(end, Ordering::Release);
         Ok(())
     }
     pub fn items(&self, request: u64) -> Result<Vec<Item>> {
         let turn = self.session.completed(request)?;
-        let mut items = vec![text(&turn, "input", Role::User, &turn.input)?];
-        for item in &turn.order {
-            match *item {
-                TurnItem::Message { index } => {
-                    let message = turn
-                        .messages
-                        .get(index)
-                        .ok_or_else(|| error("sealed message index differs"))?;
-                    items.push(text(
-                        &turn,
-                        &format!("message/{index}"),
-                        Role::Assistant,
-                        &message.text,
-                    )?);
-                }
-                TurnItem::Tool { index } => {
-                    let update = turn
-                        .tools
-                        .get(index)
-                        .ok_or_else(|| error("sealed tool index differs"))?;
-                    items.push(Item {
-                        vendor: vendor(EVENT, &turn.input_key, &format!("tool/{index}")),
-                        role: Role::System,
-                        bytes: serde_json::to_vec(update).map_err(error)?,
-                        facts: tool_capture::acp::facts(update, turn.request, &self.cwd)?,
-                        content: Content::Tool,
-                    });
-                }
-                TurnItem::Unrecognized { index } => {
-                    let update = turn
-                        .unrecognized
-                        .get(index)
-                        .ok_or_else(|| error("sealed update index differs"))?;
-                    let variant = update
-                        .get("sessionUpdate")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unnamed")
-                        .to_owned();
-                    let bytes = serde_json::to_vec(update).map_err(error)?;
-                    // Bounded for history. A larger update is not kept anywhere once
-                    // the turn ends, so the record says so and keeps its size and digest.
-                    let message = if bytes.len() <= UNRECOGNIZED_HISTORY_BYTES {
-                        json!({"interpreted": false, "update": update})
-                    } else {
-                        json!({
-                            "interpreted": false,
-                            "update_bytes": bytes.len(),
-                            "update_sha256": se_types::hex_lower(&Sha256::digest(&bytes)),
-                            "update_omitted": format!("larger than {UNRECOGNIZED_HISTORY_BYTES} bytes; its content was not saved and cannot be recovered"),
-                        })
-                    };
-                    items.push(Item {
-                        vendor: vendor(EVENT, &turn.input_key, &format!("unrecognized/{index}")),
-                        role: Role::System,
-                        bytes,
-                        facts: Vec::new(),
-                        content: Content::Unrecognized {
-                            variant,
-                            message: serde_json::to_string(&message).map_err(error)?,
-                        },
-                    });
-                }
+        let from_order = self
+            .flushed_active
+            .lock()
+            .map_err(|_| error("active capture state poisoned"))?
+            .as_ref()
+            .filter(|(key, _)| key == &turn.input_key)
+            .map_or(0, |(_, count)| *count);
+        collect_items(TurnSlice {
+            request: turn.request,
+            input_key: &turn.input_key,
+            input: &turn.input,
+            messages: &turn.messages,
+            tools: &turn.tools,
+            unrecognized: &turn.unrecognized,
+            order: &turn.order,
+            from_order,
+            cwd: &self.cwd,
+        })
+    }
+}
+struct TurnSlice<'a> {
+    request: u64,
+    input_key: &'a str,
+    input: &'a str,
+    messages: &'a [CapturedMessage],
+    tools: &'a [serde_json::Value],
+    unrecognized: &'a [serde_json::Value],
+    order: &'a [TurnItem],
+    from_order: usize,
+    cwd: &'a str,
+}
+
+fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
+    let TurnSlice {
+        request,
+        input_key,
+        input,
+        messages,
+        tools,
+        unrecognized,
+        order,
+        from_order,
+        cwd,
+    } = slice;
+    let mut items = Vec::new();
+    if from_order == 0 {
+        items.push(text_item(input_key, "input", Role::User, input)?);
+    }
+    for item in order.get(from_order..).unwrap_or(&[]) {
+        match *item {
+            TurnItem::Message { index } => {
+                let message = messages
+                    .get(index)
+                    .ok_or_else(|| error("sealed message index differs"))?;
+                items.push(text_item(
+                    input_key,
+                    &format!("message/{index}"),
+                    Role::Assistant,
+                    &message.text,
+                )?);
+            }
+            TurnItem::Tool { index } => {
+                let update = tools
+                    .get(index)
+                    .ok_or_else(|| error("sealed tool index differs"))?;
+                items.push(Item {
+                    vendor: vendor(EVENT, input_key, &format!("tool/{index}")),
+                    role: Role::System,
+                    bytes: serde_json::to_vec(update).map_err(error)?,
+                    facts: tool_capture::acp::facts(update, request, cwd)?,
+                    content: Content::Tool,
+                });
+            }
+            TurnItem::Unrecognized { index } => {
+                let update = unrecognized
+                    .get(index)
+                    .ok_or_else(|| error("sealed update index differs"))?;
+                let variant = update
+                    .get("sessionUpdate")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unnamed")
+                    .to_owned();
+                let bytes = serde_json::to_vec(update).map_err(error)?;
+                // Bounded for history. A larger update is not kept anywhere once
+                // the turn ends, so the record says so and keeps its size and digest.
+                let message = if bytes.len() <= UNRECOGNIZED_HISTORY_BYTES {
+                    json!({"interpreted": false, "update": update})
+                } else {
+                    json!({
+                        "interpreted": false,
+                        "update_bytes": bytes.len(),
+                        "update_sha256": se_types::hex_lower(&Sha256::digest(&bytes)),
+                        "update_omitted": format!("larger than {UNRECOGNIZED_HISTORY_BYTES} bytes; its content was not saved and cannot be recovered"),
+                    })
+                };
+                items.push(Item {
+                    vendor: vendor(EVENT, input_key, &format!("unrecognized/{index}")),
+                    role: Role::System,
+                    bytes,
+                    facts: Vec::new(),
+                    content: Content::Unrecognized {
+                        variant,
+                        message: serde_json::to_string(&message).map_err(error)?,
+                    },
+                });
             }
         }
-        Ok(items)
     }
+    Ok(items)
 }
 fn vendor(prefix: &str, input_key: &str, label: &str) -> String {
     let key = se_types::hex_lower(&Sha256::digest(input_key.as_bytes()));
     format!("{prefix}acp/{key}/{label}")
 }
-fn text(turn: &CompletedTurn, label: &str, role: Role, text: &str) -> Result<Item> {
-    let bytes = serde_json::to_vec(&json!({"input":turn.input_key,"item":label,"text":text}))
-        .map_err(error)?;
+fn text_item(input_key: &str, label: &str, role: Role, text: &str) -> Result<Item> {
+    let bytes =
+        serde_json::to_vec(&json!({"input":input_key,"item":label,"text":text})).map_err(error)?;
     Ok(Item {
-        vendor: vendor("", &turn.input_key, label),
+        vendor: vendor("", input_key, label),
         role,
         bytes,
         facts: Vec::new(),

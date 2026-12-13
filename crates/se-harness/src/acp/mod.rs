@@ -13,9 +13,10 @@ pub use connection::{Connection, Diagnostics, Incoming, Message};
 pub use offer::OfferFailure;
 pub use permission::{
     PermissionOption, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
+    describe_refused_tool,
 };
 pub use session::{Observation, Session};
-pub use turn::{CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
+pub use turn::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
 
 pub use crate::network_env::{NETWORK_ENVIRONMENT, network_environment};
 
