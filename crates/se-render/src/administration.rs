@@ -250,17 +250,20 @@ pub fn harness_list(
         return Ok(());
     }
     for entry in &value.harnesses {
-        let kind = match entry.kind {
-            se_core::ops::HarnessEntryKind::Builtin => "built-in",
-            se_core::ops::HarnessEntryKind::Configured => "configured",
-            se_core::ops::HarnessEntryKind::Preset => "preset",
+        use se_core::ops::{HarnessAvailability as Avail, HarnessEntryKind as Kind};
+        let (kind, configured) = match entry.kind {
+            Kind::Builtin => (
+                "built-in",
+                if entry.configured { ", configured" } else { "" },
+            ),
+            Kind::Configured => ("configured", ""),
+            Kind::Preset => ("preset", if entry.configured { ", configured" } else { "" }),
         };
         let status = match entry.status {
-            se_core::ops::HarnessAvailability::Available => "available",
-            se_core::ops::HarnessAvailability::NotFound => "not-found",
-            se_core::ops::HarnessAvailability::Unavailable => "unavailable",
+            Avail::Available => "available",
+            Avail::NotFound => "not-found",
+            Avail::Unavailable => "unavailable",
         };
-        let configured = if entry.configured { ", configured" } else { "" };
         writeln!(
             out,
             "  {} ({}) — [{kind}{configured}] {status}",

@@ -12,10 +12,34 @@ use std::path::{Path, PathBuf};
 struct Entry {
     command: Option<String>,
     args: Vec<String>,
+    env_home: Option<String>,
     url: bool,
     enabled: bool,
     /// Fields present but not checked here, in name order.
     unchecked: Vec<String>,
+}
+
+/// What the user Codex configuration file says about `[mcp_servers.stateengine]`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UserEntryStatus {
+    Absent {
+        path: PathBuf,
+    },
+    Unreadable {
+        path: PathBuf,
+        reason: String,
+    },
+    Malformed {
+        path: PathBuf,
+        reason: String,
+    },
+    NoEntry {
+        path: PathBuf,
+    },
+    Present {
+        path: PathBuf,
+        home: Option<PathBuf>,
+    },
 }
 
 /// What one file says about the server.
@@ -57,6 +81,27 @@ pub struct Observation {
 }
 
 impl Observation {
+    /// What the user Codex configuration file says about `[mcp_servers.stateengine]`.
+    pub fn user_status(&self) -> UserEntryStatus {
+        let (path, state) = &self.user;
+        match state {
+            State::Absent => UserEntryStatus::Absent { path: path.clone() },
+            State::Unreadable(reason) => UserEntryStatus::Unreadable {
+                path: path.clone(),
+                reason: reason.clone(),
+            },
+            State::Malformed(reason) => UserEntryStatus::Malformed {
+                path: path.clone(),
+                reason: reason.clone(),
+            },
+            State::NoEntry => UserEntryStatus::NoEntry { path: path.clone() },
+            State::Entry(entry) => UserEntryStatus::Present {
+                path: path.clone(),
+                home: configured_home(entry),
+            },
+        }
+    }
+
     /// The files that exist, user file first.
     pub fn files(&self) -> Vec<&Path> {
         std::iter::once(&self.user)
@@ -204,28 +249,33 @@ fn project(file: &Path, state: &State) -> Option<Finding> {
     })
 }
 
-/// A `--home DIR` or `--home=DIR` argument whose directory no longer exists.
-fn missing_home(entry: &Entry) -> Option<PathBuf> {
+/// The StateEngine home targeted by `--home DIR`, `--home=DIR`, or `env.SE_HOME`.
+fn configured_home(entry: &Entry) -> Option<PathBuf> {
     let mut args = entry.args.iter();
-    let mut home = None;
     while let Some(arg) = args.next() {
         if arg == "--home" {
-            home = args.next().map(PathBuf::from);
-        } else if let Some(value) = arg.strip_prefix("--home=") {
-            home = Some(PathBuf::from(value));
+            return args.next().map(PathBuf::from);
         }
-        if home.is_some() {
-            break;
+        if let Some(value) = arg.strip_prefix("--home=") {
+            return Some(PathBuf::from(value));
         }
     }
-    home.filter(|home| !home.is_dir())
+    entry
+        .env_home
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
-/// Reads the user file under the Codex home and each project `.codex/config.toml` from
+/// A `--home DIR`, `--home=DIR`, or `env.SE_HOME` whose directory no longer exists.
+fn missing_home(entry: &Entry) -> Option<PathBuf> {
+    configured_home(entry).filter(|home| !home.is_dir())
+}
+
+/// Reads the user file under `codex_home` and each project `.codex/config.toml` from
 /// `start` up to its Git repository root.
-pub fn observe(start: &Path) -> Result<Observation> {
-    let home = crate::process::codex_server::mcp_codex_home()?;
-    let user = home.join("config.toml");
+pub fn observe_in(codex_home: &Path, start: &Path) -> Observation {
+    let user = codex_home.join("config.toml");
     let projects = projects(start)
         .into_iter()
         .filter(|file| *file != user)
@@ -235,10 +285,17 @@ pub fn observe(start: &Path) -> Result<Observation> {
         })
         .collect();
     let state = inspect(&user);
-    Ok(Observation {
+    Observation {
         user: (user, state),
         projects,
-    })
+    }
+}
+
+/// Reads the user file under the Codex home and each project `.codex/config.toml` from
+/// `start` up to its Git repository root.
+pub fn observe(start: &Path) -> Result<Observation> {
+    let home = crate::process::codex_server::mcp_codex_home()?;
+    Ok(observe_in(&home, start))
 }
 
 /// Configuration files are small; a larger one is refused rather than read in part.
@@ -261,10 +318,13 @@ fn inspect(file: &Path) -> State {
         Ok(table) => table,
         Err(error) => return State::Unreadable(format!("invalid TOML: {}", error.message())),
     };
-    let Some(server) = table
-        .get("mcp_servers")
-        .and_then(|servers| servers.get("stateengine"))
-    else {
+    let Some(servers) = table.get("mcp_servers") else {
+        return State::NoEntry;
+    };
+    let Some(servers_table) = servers.as_table() else {
+        return State::Malformed("`mcp_servers` is not a table".into());
+    };
+    let Some(server) = servers_table.get("stateengine") else {
         return State::NoEntry;
     };
     match entry(server) {
@@ -288,6 +348,7 @@ fn entry(server: &toml::Value) -> std::result::Result<Entry, String> {
     let mut entry = Entry {
         command: None,
         args: Vec::new(),
+        env_home: None,
         url: false,
         enabled: true,
         unchecked: Vec::new(),
@@ -304,7 +365,12 @@ fn entry(server: &toml::Value) -> std::result::Result<Entry, String> {
             ("env_vars", value) => {
                 strings(value).ok_or("`env_vars` is not an array of strings")?;
             }
-            ("env", Table(env)) if env.values().all(toml::Value::is_str) => {}
+            ("env", Table(env)) if env.values().all(toml::Value::is_str) => {
+                entry.env_home = env
+                    .get("SE_HOME")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned);
+            }
             ("command" | "url" | "cwd", _) => return Err(format!("`{key}` is not a string")),
             ("enabled", _) => return Err("`enabled` is not true or false".into()),
             ("env", _) => return Err("`env` is not a table of strings".into()),

@@ -29,13 +29,16 @@ use std::{
 
 #[cfg(feature = "listener")]
 pub(crate) fn needs_reload(input: &HostedInput, admission: &Admission) -> bool {
-    matches!(
-        input,
-        HostedInput::Operation(se_core::ops::AnyOp::AgentCreate(op))
-            if op.harness.is_some()
-                && matches!(admission.actor, Actor::Human(_))
-                && admission.session.is_none()
-    )
+    let owner = matches!(admission.actor, Actor::Human(_)) && admission.session.is_none();
+    match input {
+        HostedInput::Operation(se_core::ops::AnyOp::AgentCreate(op)) => {
+            owner && op.harness.is_some()
+        }
+        HostedInput::Operation(se_core::ops::AnyOp::DelegateStart(op)) => {
+            op.harness.is_some() && (owner || matches!(admission.actor, Actor::Agent(_)))
+        }
+        _ => false,
+    }
 }
 
 #[cfg(feature = "listener")]
@@ -54,6 +57,16 @@ pub fn prepare_preset(
     name: &str,
     provider: Option<Provider>,
     config_file: Option<&Path>,
+) -> Result<Option<(ConfigFile, HarnessDescriptor, bool)>> {
+    prepare_preset_with_profile(base, name, provider, config_file, None)
+}
+
+fn prepare_preset_with_profile(
+    base: &ConfigFile,
+    name: &str,
+    provider: Option<Provider>,
+    config_file: Option<&Path>,
+    fixed_profile: Option<&str>,
 ) -> Result<Option<(ConfigFile, HarnessDescriptor, bool)>> {
     if base.harnesses.contains_key(name) {
         return Ok(None);
@@ -75,7 +88,10 @@ pub fn prepare_preset(
             "an announced native permission default",
         )
     })?;
-    let (profile, profile_changed) = protocol_profile(&mut updated)?;
+    let (profile, profile_changed) = match fixed_profile {
+        Some(existing) => (existing.to_owned(), false),
+        None => protocol_profile(&mut updated)?,
+    };
     descriptor.permissions.insert(profile, native);
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
@@ -286,7 +302,47 @@ pub(crate) async fn ensure_harness_for_owner(
     context
         .blocking
         .run(BlockingClass::Foreground, deadline, move || {
-            ensure_harness_blocking(&state_dir, &live, custody.as_deref(), provider, &name)
+            ensure_harness_blocking(&state_dir, &live, custody.as_deref(), provider, &name, None)
+        })
+        .await
+}
+
+/// Prepare a catalog harness for an agent whose create grant and `[delegation].allow`
+/// entry were verified. Never alters `providers.acp.profile` or creates `approval = "never"`.
+#[cfg(feature = "listener")]
+pub(crate) async fn ensure_harness_for_agent(
+    context: &ExecutionContext,
+    admission: &Admission,
+    provider: Option<Provider>,
+    harness: &str,
+    target_profile: &str,
+    deadline: &Deadline,
+) -> Result<ConfigFile> {
+    if !matches!(admission.actor, Actor::Agent(_)) {
+        return Err(SeError::new(Detail::OwnerRequired(
+            se_types::details::OwnerRequired {
+                op: "delegate.start".into(),
+            },
+        )));
+    }
+    let (state_dir, live, custody, name, profile) = (
+        context.state_directory.clone(),
+        context.live_config.clone(),
+        context.custody.get().cloned(),
+        harness.to_owned(),
+        target_profile.to_owned(),
+    );
+    context
+        .blocking
+        .run(BlockingClass::Foreground, deadline, move || {
+            ensure_harness_blocking(
+                &state_dir,
+                &live,
+                custody.as_deref(),
+                provider,
+                &name,
+                Some(&profile),
+            )
         })
         .await
 }
@@ -384,6 +440,7 @@ fn ensure_harness_blocking(
     custody: Option<&dyn crate::runtime::CustodyExecutor>,
     provider: Option<Provider>,
     harness: &str,
+    agent_profile: Option<&str>,
 ) -> Result<ConfigFile> {
     let _guard = live.lock_write()?;
     if let Some(current) = live.snapshot()?
@@ -404,10 +461,25 @@ fn ensure_harness_blocking(
         live.replace(observed.clone())?;
         return Ok(observed);
     }
+    if let Some(profile) = agent_profile {
+        let allowed = observed
+            .delegation
+            .is_allowed(se_config::config_policy::Provider::Acp, profile);
+        let non_bypass = observed
+            .resolve_profile(profile, se_config::config_policy::Provider::Acp, true)
+            .is_ok_and(|resolved| {
+                resolved.sandbox != se_config::config_policy::EffectiveSandbox::Bypass
+            });
+        if !allowed || !non_bypass {
+            return Ok(observed);
+        }
+    }
     let Some((updated, descriptor, profile_changed)) =
-        prepare_preset(&observed, harness, provider, Some(&path))?
+        prepare_preset_with_profile(&observed, harness, provider, Some(&path), agent_profile)?
     else {
-        se_core::harness_selection::resolve(&observed, provider, Some(harness))?;
+        if agent_profile.is_none() {
+            se_core::harness_selection::resolve(&observed, provider, Some(harness))?;
+        }
         return Ok(observed);
     };
     let bytes = encode_preset_update(&prior, &updated, harness, &descriptor, profile_changed)?;

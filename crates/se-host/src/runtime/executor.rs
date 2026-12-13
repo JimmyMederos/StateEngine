@@ -82,24 +82,10 @@ pub fn execute(
             .await;
         }
         let mut admitted = admitted;
-        if let HostedInput::Operation(se_core::ops::AnyOp::AgentCreate(input)) = &admitted.input
-            && let Some(harness) = input.harness.as_deref()
-            && matches!(admitted.admission.actor, se_store::Actor::Human(_))
-            && admitted.admission.session.is_none()
-            && !se_types::Provider::from_id(harness).is_some_and(|p| p.registration().selectable)
-            && !admitted
-                .kernel
-                .configuration()
-                .is_some_and(|cfg| cfg.harnesses.contains_key(harness))
+        if let Some(updated) =
+            crate::harness_setup::delegate_prep::prepare_for_call(&context, &admitted, &deadline)
+                .await?
         {
-            let updated = crate::harness_setup::live::ensure_harness_for_owner(
-                &context,
-                &admitted.admission,
-                input.provider,
-                harness,
-                &deadline,
-            )
-            .await?;
             admitted.kernel = admitted.kernel.with_configuration(updated)?;
         }
         run(context, admitted, deadline).await

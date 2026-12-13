@@ -4,6 +4,8 @@ use se_types::{Result, SeError};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "listener")]
 pub(crate) mod config_reload;
+#[cfg(feature = "listener")]
+pub(crate) mod delegate_prep;
 pub mod live;
 
 fn unreadable(error: impl std::fmt::Display) -> SeError {

@@ -8,11 +8,15 @@ use se_core::harness_selection::catalog;
 use se_host::{
     adoption::Kind,
     provider_cli::{self, CliState, HarnessState},
-    provider_mcp::codex_transport::{self, Observation, Severity},
+    provider_mcp::codex_transport::{self, Observation, Severity, UserEntryStatus},
 };
 use se_types::RenderCx;
 
-pub(super) fn checks(config: &Loaded<ConfigFile>, at: &str) -> Vec<DiagnosisCheck> {
+pub(super) fn checks(
+    config: &Loaded<ConfigFile>,
+    expected_home: &std::path::Path,
+    at: &str,
+) -> Vec<DiagnosisCheck> {
     let config_file = match &config.origin {
         Origin::File(path) => Some(path.as_path()),
         Origin::BuiltIn => None,
@@ -39,6 +43,9 @@ pub(super) fn checks(config: &Loaded<ConfigFile>, at: &str) -> Vec<DiagnosisChec
         .command
         .as_ref()
         .map(|_| provider_cli::observe_harness(&config.value, None, config_file));
+    let codex_ready = states
+        .iter()
+        .any(|(kind, state)| *kind == Kind::Codex && matches!(state, CliState::Ready { .. }));
     let any_ready = states
         .iter()
         .any(|(_, state)| matches!(state, CliState::Ready { .. }))
@@ -60,7 +67,7 @@ pub(super) fn checks(config: &Loaded<ConfigFile>, at: &str) -> Vec<DiagnosisChec
     if let Some(state) = legacy_acp {
         checks.push(harness("acp", state, None, at));
     }
-    checks.push(codex_mcp(at));
+    checks.push(codex_mcp(codex_ready, expected_home, at));
     checks
 }
 
@@ -160,7 +167,7 @@ fn cli(kind: Kind, state: CliState, any_ready: bool, at: &str) -> DiagnosisCheck
     value
 }
 
-fn codex_mcp(at: &str) -> DiagnosisCheck {
+fn codex_mcp(codex_ready: bool, expected_home: &std::path::Path, at: &str) -> DiagnosisCheck {
     let mut value = super::check(
         "provider.codex_mcp",
         "Codex MCP entry",
@@ -169,14 +176,14 @@ fn codex_mcp(at: &str) -> DiagnosisCheck {
         at,
     );
     value.expected = Some(
-        "The Codex user configuration file is readable and its `stateengine` MCP server sets one transport, with a home and executable that exist; no project configuration file defines that server"
+        "The Codex user configuration file is readable and its `[mcp_servers.stateengine]` table sets one transport for this home with a runnable executable; no project configuration file overrides that server"
             .into(),
     );
     let observed = std::env::current_dir()
         .map_err(|error| error.to_string())
         .and_then(|cwd| codex_transport::observe(&cwd).map_err(|error| error.body.message()));
     match observed {
-        Ok(observation) => codex_findings(&mut value, &observation),
+        Ok(observation) => codex_findings(&mut value, &observation, codex_ready, expected_home),
         Err(reason) => {
             value.state = CheckState::Unmeasured;
             value.observed = Some(format!("Codex configuration was not located: {reason}"));
@@ -185,41 +192,129 @@ fn codex_mcp(at: &str) -> DiagnosisCheck {
     value
 }
 
-/// Broken user entry: failed. Unreadable file: unmeasured. Project-file entry: warning.
-fn codex_findings(value: &mut DiagnosisCheck, observation: &Observation) {
-    let files = observation.files();
-    value.observed = Some(if files.is_empty() {
-        "No Codex configuration file exists yet".into()
-    } else {
-        format!(
-            "Found {}",
-            files
-                .iter()
-                .map(|file| file.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    });
-    let findings = observation.findings();
-    let rank = |severity: Severity| match severity {
-        Severity::Blocking | Severity::Problem => (3, CheckState::Failed),
-        Severity::UnreadableUser | Severity::Unmeasured => (2, CheckState::Unmeasured),
-        Severity::Advisory => (1, CheckState::Warning),
-    };
-    if let Some((_, state)) = findings
-        .iter()
-        .map(|finding| rank(finding.severity))
-        .max_by_key(|(order, _)| *order)
-    {
-        value.state = state;
-        value.fix = Some(text(
-            findings
-                .into_iter()
-                .map(|finding| finding.text)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ));
+fn state_rank(state: CheckState) -> u8 {
+    match state {
+        CheckState::Failed => 3,
+        CheckState::Unmeasured => 2,
+        CheckState::Warning => 1,
+        CheckState::Ok | CheckState::Skipped | CheckState::NotApplicable => 0,
     }
+}
+
+fn same_home(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm =
+        |p: &std::path::Path| se_proc::canonicalize_path(p).unwrap_or_else(|_| p.to_path_buf());
+    norm(a) == norm(b)
+}
+
+const CODEX_REGISTER_FIX: &str = "Run `se init --harness codex` (or `codex mcp add stateengine -- se mcp`) to register StateEngine with Codex.";
+
+/// Only a valid `[mcp_servers.stateengine]` entry targeting this home is `ok`.
+fn codex_findings(
+    value: &mut DiagnosisCheck,
+    observation: &Observation,
+    codex_ready: bool,
+    expected_home: &std::path::Path,
+) {
+    let findings = observation.findings();
+    let finding_state = findings
+        .iter()
+        .map(|f| match f.severity {
+            Severity::Blocking | Severity::Problem => CheckState::Failed,
+            Severity::UnreadableUser | Severity::Unmeasured => CheckState::Unmeasured,
+            Severity::Advisory => CheckState::Warning,
+        })
+        .max_by_key(|state| state_rank(*state));
+    let mut fixes: Vec<String> = findings.into_iter().map(|f| f.text).collect();
+
+    let (base_state, observed, extra_fix) = match observation.user_status() {
+        UserEntryStatus::Absent { path } => (
+            if codex_ready {
+                CheckState::Warning
+            } else {
+                CheckState::NotApplicable
+            },
+            format!(
+                "No Codex configuration file exists at {} (no `[mcp_servers.stateengine]` entry)",
+                path.display()
+            ),
+            codex_ready.then(|| CODEX_REGISTER_FIX.to_owned()),
+        ),
+        UserEntryStatus::NoEntry { path } => (
+            CheckState::Warning,
+            format!(
+                "{} exists, but has no `[mcp_servers.stateengine]` entry",
+                path.display()
+            ),
+            Some(CODEX_REGISTER_FIX.to_owned()),
+        ),
+        UserEntryStatus::Unreadable { path, reason } => (
+            CheckState::Unmeasured,
+            format!("{} could not be read ({reason})", path.display()),
+            None,
+        ),
+        UserEntryStatus::Malformed { path, reason } => (
+            CheckState::Failed,
+            format!(
+                "{} has a malformed `[mcp_servers.stateengine]` entry ({reason})",
+                path.display()
+            ),
+            None,
+        ),
+        UserEntryStatus::Present { path, home } => {
+            codex_present_status(&path, home.as_deref(), expected_home)
+        }
+    };
+
+    value.observed = Some(observed);
+    if let Some(fix) = extra_fix {
+        fixes.insert(0, fix);
+    }
+    value.state = match finding_state {
+        Some(found) if state_rank(found) >= state_rank(base_state) => found,
+        _ => base_state,
+    };
+    if !fixes.is_empty() {
+        value.fix = Some(text(fixes.join(" ")));
+    }
+}
+
+fn codex_present_status(
+    path: &std::path::Path,
+    home: Option<&std::path::Path>,
+    expected_home: &std::path::Path,
+) -> (CheckState, String, Option<String>) {
+    let mismatch = match home {
+        Some(configured) if configured.is_dir() && !same_home(configured, expected_home) => {
+            Some(format!("--home {}", configured.display()))
+        }
+        None if crate::bootstrap::default_home()
+            .ok()
+            .is_some_and(|default| !same_home(&default, expected_home)) =>
+        {
+            Some("the default home".into())
+        }
+        _ => None,
+    };
+    if let Some(target) = mismatch {
+        return (
+            CheckState::Warning,
+            format!(
+                "{} registers `[mcp_servers.stateengine]` for {target}, not this home ({})",
+                path.display(),
+                expected_home.display()
+            ),
+            Some(format!(
+                "To use Codex with this home, run `codex mcp remove stateengine` and then `se --home {} init --harness codex`.",
+                expected_home.display()
+            )),
+        );
+    }
+    (
+        CheckState::Ok,
+        format!("{} configures `[mcp_servers.stateengine]`", path.display()),
+        None,
+    )
 }
 
 fn text(text: String) -> CheckFix {

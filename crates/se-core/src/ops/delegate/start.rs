@@ -178,8 +178,34 @@ fn new_launch(
     configuration: &ConfigFile,
     allowlist: Option<AllowCheck>,
 ) -> Result<Launch> {
-    let binding =
-        crate::harness_selection::resolve(configuration, input.provider, input.harness.as_deref())?;
+    let binding = match crate::harness_selection::resolve(
+        configuration,
+        input.provider,
+        input.harness.as_deref(),
+    ) {
+        Ok(binding) => binding,
+        Err(err) => {
+            if let Some(allowed) = allowlist
+                && let Some(harness) = input.harness.as_deref()
+                && !configuration.harnesses.contains_key(harness)
+                && crate::harness_selection::catalog::presets()?.contains_key(harness)
+                && input
+                    .provider
+                    .is_none_or(|explicit| explicit == se_types::Provider::Acp)
+            {
+                let named_profile = input
+                    .profile
+                    .as_deref()
+                    .unwrap_or(&configuration.providers.acp.profile);
+                allowed(
+                    &configuration.delegation,
+                    se_config::config_policy::Provider::Acp,
+                    named_profile,
+                )?;
+            }
+            return Err(err);
+        }
+    };
     let provider = binding.provider;
     let defaults = configuration.provider(provider);
     let named_profile = input
