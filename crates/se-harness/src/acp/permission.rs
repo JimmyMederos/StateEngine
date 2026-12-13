@@ -323,7 +323,7 @@ fn allowed_shell(word: &str) -> Option<ShellKind> {
             .strip_suffix(".exe")
             .or_else(|| word.strip_suffix(".EXE"))
             .unwrap_or(word);
-        if matches!(word, "sh" | "bash" | "zsh" | "dash") {
+        if matches!(bare, "sh" | "bash" | "zsh" | "dash") {
             return Some(ShellKind::Posix);
         }
         if bare.eq_ignore_ascii_case("cmd") {

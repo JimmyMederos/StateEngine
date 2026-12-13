@@ -1,6 +1,9 @@
 //! Real-binary verification for `se doctor`'s `provider.codex_mcp` check.
 #![cfg(target_os = "linux")]
 
+#[path = "../../test-support/provider_home.rs"]
+mod provider_home;
+
 use serde_json::Value;
 use std::{
     fs,
@@ -80,7 +83,9 @@ fn setup_fixture(label: &str) -> Result<Fixture, Box<dyn std::error::Error>> {
     fs::create_dir_all(&codex_home)?;
     fs::create_dir_all(&empty_bin)?;
 
-    let init = Command::new(env!("CARGO_BIN_EXE_se"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+    provider_home::for_state(&mut cmd, &home);
+    let init = cmd
         .current_dir(&repo)
         .env_remove("SE_SESSION")
         .env_remove("SE_HOME")

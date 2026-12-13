@@ -41,6 +41,10 @@ fn unoffered_wake_hints_include_custom_home_for_stop_and_launch() -> Check {
                 !detail.contains("middle of a turn"),
                 "failed binding wake hint must not claim middle of a turn: {detail}"
             );
+            assert!(
+                !remedy.contains("`se status`"),
+                "failed binding wake hint omitted --home from status check: {remedy}"
+            );
         }
         assert!(
             remedy.contains(&expected_stop),

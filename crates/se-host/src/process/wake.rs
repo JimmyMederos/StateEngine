@@ -317,6 +317,20 @@ pub fn unoffered_wake_hint(
     idle: bool,
     binding_failed: bool,
 ) -> Option<(String, String)> {
+    let status_check = match AgentCommand::home_argument(home) {
+        Some("") => "Check `se status` for the failure".to_owned(),
+        Some(value) => match AgentCommand::quoted_word(value) {
+            Some(quoted) => format!("Check `se --home {quoted} status` for the failure"),
+            None => format!(
+                "Check status for this home ({}) for the failure",
+                AgentCommand::HOME_UNAVAILABLE
+            ),
+        },
+        None => format!(
+            "Check status for this home ({}) for the failure",
+            AgentCommand::HOME_UNAVAILABLE
+        ),
+    };
     let (detail, wait_msg, tail) = match flight_offered {
         Some(true) => (
             "an earlier mail notice was offered and neither its receipt nor a read of that mail is recorded yet; newer mail is offered after that",
@@ -325,7 +339,7 @@ pub fn unoffered_wake_hint(
         ),
         None if binding_failed => (
             "the running session recorded a failure and cannot receive mail",
-            "Check `se status` for the failure",
+            status_check.as_str(),
             "to start a fresh session and offer pending mail.",
         ),
         None if !idle => (
