@@ -13,8 +13,15 @@ impl SqliteSnapshot {
             .transpose()?;
         // The common inbox count is a maintained projection, so it remains O(1).
         // Filtered counts traverse matching index entries, never mail bodies/events.
+        let home_owner = query
+            .recipient
+            .as_ref()
+            .map(|actor| crate::chief::is_home_owner(&self.db, &project, actor))
+            .transpose()?
+            .unwrap_or(false);
         if query.unread_only
             && !matches!(query.recipient, Some(Actor::Remote(_) | Actor::Chief(_)))
+            && !home_owner
             && query.kind.is_none()
             && from.is_none()
             && let Some(recipient) = to.as_ref()

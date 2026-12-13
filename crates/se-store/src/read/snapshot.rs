@@ -634,6 +634,17 @@ impl Snapshot for SqliteSnapshot {
     ) -> StoreResult<Read<ProjectionRecord>> {
         self.read_control_process(target, lifecycle)
     }
+    fn coordination_home_owner(&mut self) -> StoreResult<Option<se_types::HumanId>> {
+        crate::chief::coordination_home_owner(&self.db, self.info.schema_version, &self.scope)
+    }
+    fn matches_attached_chief(&mut self, selector: &str) -> StoreResult<bool> {
+        crate::chief::matches_attached_chief(
+            &self.db,
+            self.info.schema_version,
+            &self.scope,
+            selector,
+        )
+    }
     fn credential_head(&self, id: RecordId) -> StoreResult<Read<CredentialHead>> {
         self.read_credential_head(id)
     }

@@ -345,6 +345,11 @@ fn append_history_kind_filters(
     match query.transcript {
         TranscriptFilter::All => {}
         TranscriptFilter::Chat => sql.push_str(&format!(" AND NOT EXISTS(SELECT 1 FROM turn_data t WHERE t.event_seq=e.seq AND {})", crate::NOTICE_ROW_SQL)),
+        TranscriptFilter::ChatAndRefusals => sql.push_str(&format!(
+            " AND NOT EXISTS(SELECT 1 FROM turn_data t WHERE t.event_seq=e.seq AND ({}) AND NOT ({}))",
+            crate::NOTICE_ROW_SQL,
+            crate::REFUSAL_NOTICE_SQL
+        )),
         TranscriptFilter::Metadata => sql.push_str(&format!(" AND (e.kind<>'session.turn' OR EXISTS(SELECT 1 FROM turn_data t WHERE t.event_seq=e.seq AND {}))", crate::NOTICE_ROW_SQL)),
     }
     if !query.kinds.is_empty() && !exact_session {

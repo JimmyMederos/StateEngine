@@ -10,6 +10,77 @@ use se_types::Read;
 /// Attachments read in one pass; more is reported, never truncated.
 const ATTACHMENT_LIMIT: usize = 1024;
 
+/// The coordination home's Owner when `scope` is the coordination home itself.
+pub(crate) fn coordination_home_owner(
+    db: &Connection,
+    schema: u32,
+    scope: &ReadScope,
+) -> StoreResult<Option<se_types::HumanId>> {
+    if schema < super::SCHEMA {
+        return Ok(None);
+    }
+    let Scope::Project(project) = &scope.admission.scope else {
+        return Ok(None);
+    };
+    let project_key = identity::key(db, "project", project.as_str(), &[0], false)?;
+    if !super::is_home(db, &project_key)? {
+        return Ok(None);
+    }
+    crate::apply::project::owner(db, &project_key)?
+        .map(|owner| owner.parse().map_err(invalid))
+        .transpose()
+}
+
+/// Whether `selector` names the Chief of Staff currently attached to `scope`'s project.
+pub(crate) fn matches_attached_chief(
+    db: &Connection,
+    schema: u32,
+    scope: &ReadScope,
+    selector: &str,
+) -> StoreResult<bool> {
+    if schema < super::SCHEMA {
+        return Ok(false);
+    }
+    let Scope::Project(project) = &scope.admission.scope else {
+        return Ok(false);
+    };
+    let project_key = identity::key(db, "project", project.as_str(), &[0], false)?;
+    let Some((home, Some(chief_bytes))) = super::home(db)? else {
+        return Ok(false);
+    };
+    if project_key == home {
+        return Ok(false);
+    }
+    let attached: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM coordination_attachments WHERE project_id=? AND home_id=? AND state='attached')",
+            rusqlite::params![project_key, home],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if !attached {
+        return Ok(false);
+    }
+    if selector.eq_ignore_ascii_case("chief") || selector.eq_ignore_ascii_case("chief of staff") {
+        return Ok(true);
+    }
+    let mut home_scope = vec![1];
+    home_scope.extend_from_slice(&home);
+    let wire = identity::wire(db, "agent", &chief_bytes, &home_scope)?;
+    if selector == wire {
+        return Ok(true);
+    }
+    let name: Option<String> = db
+        .query_row(
+            "SELECT display_name FROM principals WHERE project_id=? AND principal_id=?",
+            rusqlite::params![home, chief_bytes],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    Ok(name.is_some_and(|name| name.eq_ignore_ascii_case(selector)))
+}
+
 /// A Chief of Staff snapshot opens only on a project attached right now.
 pub(crate) fn require_reader(db: &Connection, scope: &ReadScope) -> StoreResult<()> {
     let Visibility::Chief(chief) = &scope.visibility else {

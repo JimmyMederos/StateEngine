@@ -195,9 +195,14 @@ fn render_agent_header(
         _ => agent.session.state.clone(),
     };
     let state = terminal::line(&state);
+    let refusal = if super::acp::latest_refusal(agent).is_some() {
+        " — tool request refused"
+    } else {
+        ""
+    };
     writeln!(
         out,
-        "  {indent}Agent {}{}: {state} — unread messages {}",
+        "  {indent}Agent {}{}: {state} — unread messages {}{refusal}",
         terminal::line(&agent.name),
         agent_badge(agent),
         count(agent.unread)
@@ -288,6 +293,13 @@ fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> 
             }
             if let Some(runtime) = &agent.acp_runtime {
                 super::acp::runtime(runtime, "    ", out)?;
+            }
+            let live_refusal_shown = matches!(
+                &agent.acp_runtime,
+                Some(Read::Present { value }) if value.last_permission_refusal.is_some()
+            );
+            if !live_refusal_shown && let Some(reason) = super::acp::latest_refusal(agent) {
+                writeln!(out, "    Tool request refused: {}", terminal::line(reason))?;
             }
             if let Some(runtime) = &agent.grapt_runtime {
                 grapt::runtime(runtime, "    ", out)?;

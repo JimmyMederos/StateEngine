@@ -62,7 +62,22 @@ fn resolve_recipient<R: Snapshot>(
     match remote {
         Some(actor) => Ok(Some(actor)),
         None => {
-            let actor = scope::selected_actor(cx, selector)?;
+            let actor = match scope::selected_actor(cx, selector) {
+                Ok(actor) => actor,
+                Err(error)
+                    if matches!(error.body.detail(), se_types::Detail::TargetUnknown(_))
+                        && targets_chief_of_staff(cx, input.reply_to.as_ref(), selector)? =>
+                {
+                    return Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                        se_types::details::CapabilityInvalid {
+                            subject: "message to Chief of Staff".into(),
+                            reason: "the Chief of Staff lives in its own coordination home, not as a principal in this project".into(),
+                            next_step: "Send mail to the Chief of Staff from this project with se chief escalate (MCP: stateengine_chief_escalate).".into(),
+                        },
+                    )));
+                }
+                Err(error) => return Err(error),
+            };
             if let Actor::Agent(agent) = &actor
                 && cx
                     .read
@@ -74,6 +89,28 @@ fn resolve_recipient<R: Snapshot>(
             Ok(Some(actor))
         }
     }
+}
+/// Whether an unresolved direct-mail recipient in this project is aiming at
+/// the Chief of Staff (either by replying to a Chief message or by naming the
+/// Chief attached to this project).
+fn targets_chief_of_staff<R: Snapshot>(
+    cx: &mut Cx<'_, R>,
+    reply_to: Option<&MessageId>,
+    selector: &str,
+) -> Result<bool> {
+    if let Some(original) = reply_to {
+        match cx.read.message(original.clone()) {
+            Ok(Read::Present { value }) if matches!(value.sender, Actor::Chief(_)) => {
+                return Ok(true);
+            }
+            Ok(_) => {}
+            Err(error) if error.code == StoreErrorCode::ScopeMismatch => {}
+            Err(error) => return Err(store_error(&error)),
+        }
+    }
+    cx.read
+        .matches_attached_chief(selector)
+        .map_err(|error| store_error(&error))
 }
 /// Checks a replacement target through the sender's own read port: it must be
 /// a direct message the sender wrote to the same recipient, not yet replaced.

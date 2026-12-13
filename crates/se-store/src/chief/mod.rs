@@ -6,7 +6,9 @@ mod read;
 mod rollup;
 mod write;
 use crate::{error::*, identity::key, *};
-pub(crate) use read::{coordination, require_reader};
+pub(crate) use read::{
+    coordination, coordination_home_owner, matches_attached_chief, require_reader,
+};
 pub use rollup::ChiefSnapshot;
 use rusqlite::{Connection, OptionalExtension};
 pub(crate) use write::require_write;
@@ -57,6 +59,17 @@ pub(crate) fn home(c: &Connection) -> StoreResult<Option<HomeKeys>> {
 /// Whether `project` is the coordination home.
 pub(crate) fn is_home(c: &Connection, project: &[u8]) -> StoreResult<bool> {
     Ok(home(c)?.is_some_and(|(home, _)| home == project))
+}
+
+/// Whether `project` is the coordination home and `actor` is its Owner.
+pub(crate) fn is_home_owner(c: &Connection, project: &[u8], actor: &Actor) -> StoreResult<bool> {
+    let Actor::Human(human) = actor else {
+        return Ok(false);
+    };
+    if !is_home(c, project)? {
+        return Ok(false);
+    }
+    Ok(crate::apply::project::owner(c, project)?.as_deref() == Some(human.as_str()))
 }
 
 /// Refuse a repository change to the coordination home: it has no roots and

@@ -93,6 +93,7 @@ fn removed_project_keeps_exact_and_paged_message_history_readable() -> Check {
             limit: 100,
             cursor: None,
             newest: false,
+            include_refusals: false,
             owner_agent: None,
         },
         &mut Cx {

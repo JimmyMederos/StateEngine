@@ -125,8 +125,10 @@ pub(super) fn mark(
     let project = project_id(c, &header.scope, false)?;
     let message_id = message.clone();
     let message = key(c, "message", message.as_str(), &scope, false)?;
-    // The Chief of Staff keeps no unread count in an attached project.
-    let counted = !matches!(recipient, Actor::Chief(_));
+    // The Chief of Staff in an attached project and the Owner in the
+    // coordination home are not `principals` rows and keep no `resume_heads` row.
+    let counted = !matches!(recipient, Actor::Chief(_))
+        && !crate::chief::is_home_owner(c, &project, &recipient)?;
     let recipient = actor_key(c, &recipient, &scope, false)?;
     let current = connection::mail_table(c)? == "message_deliveries";
     let selection = if current {

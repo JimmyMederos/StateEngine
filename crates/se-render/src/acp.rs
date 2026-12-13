@@ -91,6 +91,23 @@ fn format_silence(seconds: u64) -> String {
     }
 }
 
+/// Latest permission refusal for this agent, preferring live ACP runtime state
+/// and falling back to recorded refusals in the latest session's transcript.
+pub(super) fn latest_refusal(agent: &se_core::ops::AgentRow) -> Option<&str> {
+    if let Some(Read::Present { value }) = &agent.acp_runtime
+        && let Some(reason) = value.last_permission_refusal.as_deref()
+    {
+        return Some(reason);
+    }
+    if let Read::Present { value: events } = &agent.session.transcript.transcript_events {
+        return events
+            .iter()
+            .find(|event| event.record.kind == "acp-permission-refusal")
+            .and_then(|event| event.record.message.as_deref());
+    }
+    None
+}
+
 /// Surface a factual note when a launched agent is idle, stopped, or needs
 /// attention while unread messages are still sitting in its inbox.
 pub(super) fn unread_attention_note(

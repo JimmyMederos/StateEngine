@@ -36,6 +36,8 @@ pub enum TranscriptFilter {
     #[default]
     All,
     Chat,
+    /// Conversation turns plus permission-refusal notices (plain `se history`).
+    ChatAndRefusals,
     Metadata,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
