@@ -304,10 +304,16 @@ fn codex_present_status(
                 path.display(),
                 expected_home.display()
             ),
-            Some(format!(
-                "To use Codex with this home, run `codex mcp remove stateengine` and then `se --home {} init --harness codex`.",
-                expected_home.display()
-            )),
+            Some({
+                let home_arg = se_core::ops::AgentCommand::home_argument(expected_home)
+                    .and_then(se_core::ops::AgentCommand::quoted_word)
+                    .unwrap_or_else(|| {
+                        format!("<{}>", se_core::ops::AgentCommand::HOME_UNAVAILABLE)
+                    });
+                format!(
+                    "To use Codex with this home, run `codex mcp remove stateengine` and then `se --home {home_arg} init --harness codex`."
+                )
+            }),
         );
     }
     (

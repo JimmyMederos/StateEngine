@@ -301,12 +301,7 @@ impl Turn {
             .bytes
             .checked_add(bytes)
             .filter(|n| *n <= MAX_TURN)
-            .ok_or_else(|| {
-                failure(
-                    "ACP capture",
-                    "eight-MiB turn bound exceeded; no prefix accepted",
-                )
-            })?;
+            .ok_or_else(|| failure("ACP capture", "eight-MiB turn bound exceeded"))?;
         Ok(())
     }
     pub fn seal(&self, request: u64, result: &Value) -> Result<CompletedTurn> {

@@ -22,12 +22,26 @@ fn unoffered_wake_hints_include_custom_home_for_stop_and_launch() -> Check {
     assert!(expected_stop.contains("--home"));
     assert!(expected_launch.contains("--home"));
 
-    for (flight_offered, idle) in [(Some(true), true), (None, false)] {
-        let Some((_, remedy)) =
-            se_host::unoffered_wake_hint(&agent, &project, home, flight_offered, idle)
+    for (flight_offered, idle, failed) in [
+        (Some(true), true, false),
+        (None, false, false),
+        (None, false, true),
+    ] {
+        let Some((detail, remedy)) =
+            se_host::unoffered_wake_hint(&agent, &project, home, flight_offered, idle, failed)
         else {
             return Err("expected wake recovery hint".into());
         };
+        if failed {
+            assert!(
+                detail.contains("failure"),
+                "failed binding wake hint must report failure, not mid-turn: {detail}"
+            );
+            assert!(
+                !detail.contains("middle of a turn"),
+                "failed binding wake hint must not claim middle of a turn: {detail}"
+            );
+        }
         assert!(
             remedy.contains(&expected_stop),
             "wake remedy missing stop with --home ({expected_stop}): {remedy}"

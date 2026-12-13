@@ -486,3 +486,84 @@ async fn resume_load_matches_tool_split_segments_and_crlf_while_rejecting_tamper
     assert!(!accepted_tamper, "tampered replay must be refused");
     f_tamper.stop().await
 }
+
+#[test]
+fn permission_hardening_blocks_execute_title_spoof_relative_shell_conflicting_keys_and_secrets() {
+    use se_config::config_policy::{LaunchPermissions, Preset, TestCommands};
+    use se_harness::acp::PermissionPolicy;
+
+    let tests = TestCommands::detect(|p| p == "pytest.ini");
+    let default_policy = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        tests,
+    });
+    let locked_policy = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Locked,
+        network: false,
+        tests,
+    });
+
+    // Execute call titled like a StateEngine MCP tool must NOT auto-approve under any preset.
+    let spoof_absent = json!({"kind": "execute", "title": "mcp__stateengine__stateengine_whoami"});
+    let spoof_empty =
+        json!({"kind": "execute", "title": "mcp__stateengine__stateengine_whoami", "rawInput": {}});
+    assert!(locked_policy.decide(&spoof_absent).is_err());
+    assert!(default_policy.decide(&spoof_absent).is_err());
+    assert!(locked_policy.decide(&spoof_empty).is_err());
+    assert!(default_policy.decide(&spoof_empty).is_err());
+
+    // Workspace/relative shell paths must NOT unwrap to allowed test commands.
+    for fake_shell in [
+        json!({"kind": "execute", "rawInput": {"command": ["./bash", "-c", "pytest"]}}),
+        json!({"kind": "execute", "rawInput": {"command": "/work/bash -c pytest"}}),
+        json!({"kind": "execute", "rawInput": {"command": "scripts/sh -c pytest"}}),
+    ] {
+        assert!(
+            default_policy.decide(&fake_shell).is_err(),
+            "non-system shell path must be refused: {fake_shell}"
+        );
+    }
+
+    // Standard system shell paths still unwrap cleanly.
+    let sys_shell =
+        json!({"kind": "execute", "rawInput": {"command": ["/bin/bash", "-c", "pytest"]}});
+    assert!(default_policy.decide(&sys_shell).is_ok());
+
+    // Conflicting command keys in rawInput must be refused (never fall back to first key or MCP).
+    let conflict = json!({
+        "kind": "execute",
+        "rawInput": {"command": "pytest", "cmd": "rm -rf /"}
+    });
+    assert!(default_policy.decide(&conflict).is_err());
+    let conflict_mcp = json!({
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "ServerName": "stateengine",
+            "ToolName": "stateengine_whoami",
+            "command": "pytest",
+            "cmd": "evil"
+        }
+    });
+    assert!(default_policy.decide(&conflict_mcp).is_err());
+
+    // Redaction runs before terminal escaping and scrubs tabs, flags, and URL credentials.
+    let secret_tool = json!({
+        "kind": "execute",
+        "rawInput": {
+            "command": "curl -H 'Authorization: Bearer\ts3cr3tTok' --password mypass -u alice:hunter2 https://bob:pw99@example.com/api"
+        }
+    });
+    let detail = se_harness::acp::describe_refused_tool(&secret_tool).unwrap_or_default();
+    for leaked in ["s3cr3tTok", "mypass", "hunter2", "pw99"] {
+        assert!(
+            !detail.contains(leaked),
+            "refusal detail leaked secret {leaked}: {detail}"
+        );
+    }
+    assert!(
+        detail.contains("[REDACTED]"),
+        "expected redaction marker: {detail}"
+    );
+}

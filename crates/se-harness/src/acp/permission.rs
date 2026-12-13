@@ -73,8 +73,8 @@ impl PermissionPolicy {
         };
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         if matches!(kind, "other" | "execute")
-            && raw_command(tool).is_none()
-            && is_stateengine_mcp_tool(tool)
+            && !has_raw_command_key(tool)
+            && is_stateengine_mcp_tool(tool, kind == "other")
         {
             return Ok(());
         }
@@ -242,12 +242,15 @@ fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| failure("ACP permission", "bounded option fields required"))
 }
-/// The shell command carried in `rawInput`, when an adapter populates it.
-fn raw_command(tool: &Value) -> Option<String> {
-    let raw = tool.get("rawInput").and_then(Value::as_object)?;
-    let value = ["command", "CommandLine", "cmd"]
-        .into_iter()
-        .find_map(|key| raw.get(key))?;
+const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
+
+fn has_raw_command_key(tool: &Value) -> bool {
+    tool.get("rawInput")
+        .and_then(Value::as_object)
+        .is_some_and(|raw| RAW_COMMAND_KEYS.iter().any(|k| raw.contains_key(*k)))
+}
+
+fn parse_command_value(value: &Value) -> Option<String> {
     match value {
         Value::String(command) => Some(unwrap_shell_string(command)),
         Value::Array(words) => {
@@ -256,6 +259,27 @@ fn raw_command(tool: &Value) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The shell command carried in `rawInput`, when an adapter populates it.
+/// Refuses (`None`) if multiple command keys are present and disagree.
+fn raw_command(tool: &Value) -> Option<String> {
+    let raw = tool.get("rawInput").and_then(Value::as_object)?;
+    let mut found: Option<String> = None;
+    for key in RAW_COMMAND_KEYS {
+        let Some(value) = raw.get(key) else {
+            continue;
+        };
+        let parsed = parse_command_value(value)?;
+        if let Some(prev) = &found {
+            if prev != &parsed {
+                return None;
+            }
+        } else {
+            found = Some(parsed);
+        }
+    }
+    found
 }
 
 /// The shell command an `execute` call runs. Prefers `rawInput` when present;
@@ -284,23 +308,69 @@ fn execute_command(tool: &Value) -> Option<String> {
     Some(unwrap_shell_string(candidate))
 }
 
-fn shell_basename(word: &str) -> &str {
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-    base.strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".EXE"))
-        .unwrap_or(base)
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ShellKind {
+    Posix,
+    Cmd,
+    PowerShell,
+}
+
+/// Only bare shell names or standard system shell paths may unwrap; relative or
+/// workspace paths like `./bash` or `/work/bash` are never unwrapped.
+fn allowed_shell(word: &str) -> Option<ShellKind> {
+    if !word.contains(['/', '\\']) {
+        let bare = word
+            .strip_suffix(".exe")
+            .or_else(|| word.strip_suffix(".EXE"))
+            .unwrap_or(word);
+        if matches!(word, "sh" | "bash" | "zsh" | "dash") {
+            return Some(ShellKind::Posix);
+        }
+        if bare.eq_ignore_ascii_case("cmd") {
+            return Some(ShellKind::Cmd);
+        }
+        if bare.eq_ignore_ascii_case("powershell") || bare.eq_ignore_ascii_case("pwsh") {
+            return Some(ShellKind::PowerShell);
+        }
+        return None;
+    }
+    if matches!(
+        word,
+        "/bin/sh"
+            | "/bin/bash"
+            | "/bin/zsh"
+            | "/bin/dash"
+            | "/usr/bin/sh"
+            | "/usr/bin/bash"
+            | "/usr/bin/zsh"
+            | "/usr/bin/dash"
+            | "/usr/local/bin/bash"
+            | "/usr/local/bin/zsh"
+            | "/opt/homebrew/bin/bash"
+            | "/opt/homebrew/bin/zsh"
+    ) {
+        return Some(ShellKind::Posix);
+    }
+    let win = word.replace('/', "\\");
+    if win.eq_ignore_ascii_case(r"C:\Windows\System32\cmd.exe") {
+        return Some(ShellKind::Cmd);
+    }
+    if win.eq_ignore_ascii_case(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        || win.eq_ignore_ascii_case(r"C:\Program Files\PowerShell\7\pwsh.exe")
+    {
+        return Some(ShellKind::PowerShell);
+    }
+    None
 }
 
 fn is_shell_wrapper(shell: &str, flag: &str) -> bool {
-    let name = shell_basename(shell);
-    if matches!(name, "sh" | "bash" | "zsh" | "dash") {
-        matches!(flag, "-c" | "-lc")
-    } else if name.eq_ignore_ascii_case("cmd") {
-        flag.eq_ignore_ascii_case("/c")
-    } else if name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh") {
-        flag.eq_ignore_ascii_case("-Command") || flag.eq_ignore_ascii_case("-c")
-    } else {
-        false
+    match allowed_shell(shell) {
+        Some(ShellKind::Posix) => matches!(flag, "-c" | "-lc"),
+        Some(ShellKind::Cmd) => flag.eq_ignore_ascii_case("/c"),
+        Some(ShellKind::PowerShell) => {
+            flag.eq_ignore_ascii_case("-Command") || flag.eq_ignore_ascii_case("-c")
+        }
+        None => false,
     }
 }
 
@@ -308,8 +378,7 @@ fn unwrap_shell_argv(words: &[&str]) -> String {
     match words {
         [shell, flag, inner] if is_shell_wrapper(shell, flag) => (*inner).to_owned(),
         [shell, opt, flag, inner]
-            if (shell_basename(shell).eq_ignore_ascii_case("powershell")
-                || shell_basename(shell).eq_ignore_ascii_case("pwsh"))
+            if allowed_shell(shell) == Some(ShellKind::PowerShell)
                 && opt.eq_ignore_ascii_case("-NoProfile")
                 && is_shell_wrapper(shell, flag) =>
         {
@@ -334,8 +403,7 @@ fn unwrap_shell_string(command: &str) -> String {
         return words[2..].join(" ");
     }
     if words.len() >= 4
-        && (shell_basename(words[0]).eq_ignore_ascii_case("powershell")
-            || shell_basename(words[0]).eq_ignore_ascii_case("pwsh"))
+        && allowed_shell(words[0]) == Some(ShellKind::PowerShell)
         && words[1].eq_ignore_ascii_case("-NoProfile")
         && is_shell_wrapper(words[0], words[2])
     {
@@ -382,16 +450,37 @@ pub fn describe_refused_tool(tool: &Value) -> Option<String> {
 
 fn sanitize_refusal_detail(raw: &str) -> String {
     const MAX_BYTES: usize = 160;
-    let escaped = se_types::terminal::line(raw.trim());
-    let redacted = redact_inline_secrets(&escaped);
-    if redacted.len() <= MAX_BYTES {
-        return redacted;
+    // Redact before terminal escaping so tabs/newlines split tokens like `Bearer\tsecret`.
+    let redacted = redact_inline_secrets(raw.trim());
+    let escaped = se_types::terminal::line(&redacted);
+    if escaped.len() <= MAX_BYTES {
+        return escaped.into_owned();
     }
     let mut end = MAX_BYTES.saturating_sub(3);
-    while end > 0 && !redacted.is_char_boundary(end) {
+    while end > 0 && !escaped.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...", &redacted[..end])
+    format!("{}...", &escaped[..end])
+}
+
+fn redact_url_userinfo(word: &str) -> Option<String> {
+    let scheme_end = word.find("://")?;
+    let rest = &word[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let at = authority.rfind('@')?;
+    Some(format!(
+        "{}://[REDACTED]{}",
+        &word[..scheme_end],
+        &rest[at..]
+    ))
+}
+
+fn is_secret_flag(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "bearer" | "--password" | "--token" | "--api-key" | "--secret" | "--user" | "-u"
+    )
 }
 
 fn redact_inline_secrets(text: &str) -> String {
@@ -403,9 +492,13 @@ fn redact_inline_secrets(text: &str) -> String {
             redact_next = false;
             continue;
         }
-        if word.eq_ignore_ascii_case("bearer") {
+        if is_secret_flag(word) {
             out.push(word.to_owned());
             redact_next = true;
+            continue;
+        }
+        if let Some(scrubbed) = redact_url_userinfo(word) {
+            out.push(scrubbed);
             continue;
         }
         if let Some((key, _)) = word.split_once('=') {
@@ -414,9 +507,11 @@ fn redact_inline_secrets(text: &str) -> String {
                 || upper.contains("SECRET")
                 || upper.contains("PASSWORD")
                 || upper.contains("API_KEY")
+                || upper.contains("API-KEY")
                 || upper.ends_with("_KEY")
                 || upper == "KEY"
                 || upper == "AUTHORIZATION"
+                || upper == "--USER"
             {
                 out.push(format!("{key}=[REDACTED]"));
                 continue;
@@ -442,7 +537,7 @@ fn cancelled() -> Value {
 /// never consulted for arbitrary tools; it is inspected only when the adapter's
 /// own `title` proves the call is the built-in `call_mcp_tool` dispatcher and
 /// `ServerName` names `"stateengine"` explicitly.
-fn is_stateengine_mcp_tool(tool: &Value) -> bool {
+fn is_stateengine_mcp_tool(tool: &Value, allow_qualified_label: bool) -> bool {
     if let Some(meta) = tool.get("_meta").and_then(Value::as_object) {
         if let Some(matched) = meta
             .get("mcp")
@@ -455,7 +550,6 @@ fn is_stateengine_mcp_tool(tool: &Value) -> bool {
                     .and_then(Value::as_object)
                     .and_then(match_meta_mcp_server)
             })
-            .or_else(|| match_meta_mcp_server(meta))
         {
             return matched;
         }
@@ -473,7 +567,7 @@ fn is_stateengine_mcp_tool(tool: &Value) -> bool {
             .filter_map(|k| tool.get(k).and_then(Value::as_str))
             .any(pred)
     };
-    if label(is_qualified_stateengine_tool) {
+    if allow_qualified_label && label(is_qualified_stateengine_tool) {
         return true;
     }
     if label(|v| v.trim().eq_ignore_ascii_case("call_mcp_tool"))
@@ -487,15 +581,11 @@ fn is_stateengine_mcp_tool(tool: &Value) -> bool {
 }
 
 fn match_meta_mcp_server(obj: &serde_json::Map<String, Value>) -> Option<bool> {
-    let server = ["server", "serverName", "server_name", "ServerName"]
-        .into_iter()
-        .find_map(|k| obj.get(k))?;
+    let server = obj.get("server").or_else(|| obj.get("server_name"))?;
     if !server.as_str().is_some_and(is_stateengine_server_name) {
         return Some(false);
     }
-    let tool = ["tool", "toolName", "tool_name", "ToolName", "name"]
-        .into_iter()
-        .find_map(|k| obj.get(k));
+    let tool = obj.get("tool").or_else(|| obj.get("tool_name"));
     Some(tool.is_none_or(|v| {
         v.as_str()
             .is_some_and(|s| is_bare_stateengine_tool(s) || is_qualified_stateengine_tool(s))

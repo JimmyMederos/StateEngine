@@ -45,10 +45,23 @@ impl<W: Write> Write for TerminalWriter<'_, W> {
 }
 
 pub(crate) fn se_prefix(home: Option<&std::path::Path>) -> String {
-    home.and_then(se_core::ops::AgentCommand::home_argument)
-        .filter(|value| !value.is_empty())
-        .and_then(se_core::ops::AgentCommand::quoted_word)
-        .map_or_else(|| "se".into(), |quoted| format!("se --home {quoted}"))
+    let Some(path) = home else {
+        return "se".into();
+    };
+    match se_core::ops::AgentCommand::home_argument(path) {
+        Some("") => "se".into(),
+        Some(value) => match se_core::ops::AgentCommand::quoted_word(value) {
+            Some(quoted) => format!("se --home {quoted}"),
+            None => format!(
+                "se --home <{}>",
+                se_core::ops::AgentCommand::HOME_UNAVAILABLE
+            ),
+        },
+        None => format!(
+            "se --home <{}>",
+            se_core::ops::AgentCommand::HOME_UNAVAILABLE
+        ),
+    }
 }
 
 /// Commands printed by a local consumer retain its resolved state home.

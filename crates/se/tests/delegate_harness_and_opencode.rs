@@ -557,3 +557,97 @@ fn agent_delegate_uninitialized_opencode_enforces_allowlist_and_works_when_allow
     assert_eq!(git_status_porcelain(&repo)?, "");
     Ok(())
 }
+
+fn write_acp_quota_stub(dir: &Path, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let script = dir.join(name);
+    let body = r#"#!/usr/bin/env python3
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": False},
+                "agentInfo": {"name": "quota-stub", "version": "0.1.0"},
+            },
+        }
+        print(json.dumps(resp), flush=True)
+    elif method == "session/new":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "quota-stub-sess-1"}}
+        print(json.dumps(resp), flush=True)
+    elif method == "session/prompt":
+        print("API error: RESOURCE_EXHAUSTED quota exceeded", file=sys.stderr, flush=True)
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}}
+        print(json.dumps(resp), flush=True)
+"#;
+    fs::write(&script, body)?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    Ok(script)
+}
+
+#[test]
+fn one_shot_acp_delegate_settles_and_notifies_owner_after_quota_failure() -> Check {
+    let root = TempRoot::new("quota-oneshot")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let fake_bin = root.path().join("bin");
+    fs::create_dir_all(&fake_bin)?;
+    init_git_repo(&repo)?;
+    let _opencode = write_acp_quota_stub(&fake_bin, "opencode")?;
+
+    let (ok, stdout, stderr) = run_se_with_path(
+        &home,
+        &repo,
+        Some(&fake_bin),
+        &["init", "--harness", "opencode"],
+    )?;
+    assert!(ok, "init failed:\nstdout={stdout}\nstderr={stderr}");
+
+    let (ok, stdout, stderr) = run_se_with_path(&home, &repo, Some(&fake_bin), &["up"])?;
+    assert!(ok, "se up failed:\nstdout={stdout}\nstderr={stderr}");
+
+    let delegated = run_se_json_with_path(
+        &home,
+        &repo,
+        Some(&fake_bin),
+        &[
+            "delegate",
+            "--harness",
+            "opencode",
+            "--task",
+            "Trigger quota failure on turn 1",
+        ],
+    )?;
+    let agent_name = delegated
+        .pointer("/name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing delegate agent name: {delegated}"))?
+        .to_owned();
+
+    // Must settle and retire automatically (not hang waiting on stdin) and notify owner.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut noticed = false;
+    while Instant::now() < deadline {
+        let inbox = run_se_json_with_path(&home, &repo, Some(&fake_bin), &["msg", "inbox"])?;
+        let text = inbox.to_string();
+        if text.contains(&agent_name) {
+            noticed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        noticed,
+        "one-shot ACP delegate failed on quota without settling and notifying owner ({agent_name})"
+    );
+    Ok(())
+}

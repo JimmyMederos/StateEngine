@@ -286,7 +286,8 @@ impl LaunchCoordinator {
                         &wait.plan.project.id,
                         &self.options.home,
                         state.mail.flight.as_ref().map(super::mail::Flight::offered),
-                        state.mail.idle,
+                        state.mail.turn.is_idle(),
+                        state.mail.turn.is_failed(),
                     )
                 {
                     result.detail = Some(detail);
@@ -314,12 +315,18 @@ pub fn unoffered_wake_hint(
     home: &std::path::Path,
     flight_offered: Option<bool>,
     idle: bool,
+    binding_failed: bool,
 ) -> Option<(String, String)> {
     let (detail, wait_msg, tail) = match flight_offered {
         Some(true) => (
             "an earlier mail notice was offered and neither its receipt nor a read of that mail is recorded yet; newer mail is offered after that",
             "Wait for the agent to read its inbox",
             "to offer all unread mail again.",
+        ),
+        None if binding_failed => (
+            "the running session recorded a failure and cannot receive mail",
+            "Check `se status` for the failure",
+            "to start a fresh session and offer pending mail.",
         ),
         None if !idle => (
             "the provider is in the middle of a turn; mail is offered when that turn ends",
