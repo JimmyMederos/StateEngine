@@ -131,7 +131,9 @@ impl Store {
             ttl_seconds: policy.ttl,
             max_depth: policy.max_depth,
             launch_profile: None,
-            parent_profile: None,
+            parent_profile: Some(Revision {
+                value: std::num::NonZeroU64::MIN,
+            }),
             allow_captain_owner_profiles: false,
         });
         Ok(host_fixture::wait(self.client.submit(batch)?)?.map(|_| child))

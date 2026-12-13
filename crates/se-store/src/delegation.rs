@@ -225,10 +225,14 @@ fn check_parent_ceiling(
     let Some(seq) = seq else {
         return Err(refused("the parent agent's saved profile is unavailable"));
     };
+    let Some(expected) = expected_parent else {
+        return Err(fail(
+            StoreErrorCode::RevisionConflict,
+            "parent profile revision is required for delegated writes; re-plan and retry",
+        ));
+    };
     let parent_event = crate::read::load_event(c, seq, info)?;
-    if let Some(expected) = expected_parent
-        && parent_event.revision != expected
-    {
+    if parent_event.revision != expected {
         return Err(fail(
             StoreErrorCode::RevisionConflict,
             "the parent agent's profile changed before delegation",

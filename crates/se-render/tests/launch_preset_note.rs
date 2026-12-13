@@ -125,6 +125,7 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         false,
     )?;
     assert!(claude_default.contains("Claude Code's native auto mode"));
+    assert!(claude_default.contains("blocks WebFetch/WebSearch only"));
     assert!(!claude_default.contains("detected project test commands"));
 
     let codex_default = render_launch(
@@ -134,7 +135,7 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         Approval::Never,
         false,
     )?;
-    assert!(codex_default.contains("Codex's workspace-write sandbox"));
+    assert!(codex_default.contains("Codex's workspace-write OS sandbox"));
 
     let acp_default = render_launch(
         Provider::Acp,
@@ -143,7 +144,7 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         Approval::Never,
         false,
     )?;
-    assert!(acp_default.contains("third-party MCP tools and off-network fetches are refused"));
+    assert!(acp_default.contains("blocks protocol fetch calls only (no OS shell firewall"));
 
     let grapt_default = render_launch(
         Provider::Grapt,

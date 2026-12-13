@@ -104,28 +104,25 @@ pub(crate) fn plan_worker<R: Snapshot>(
         &normalized_intent,
         cx,
     )?;
+    let parent = if remote.is_none()
+        && let Actor::Agent(caller) = cx.admission.actor.clone()
+    {
+        Some(crate::ops::agent::caller_profile(&caller, cx)?)
+    } else {
+        None
+    };
     // A retry continues from what its worker committed; only a new worker
     // takes this machine's current defaults and allowlist.
     let mut launch = match &existing_agent {
         Some((agent, _)) => committed_launch(agent, cx)?,
-        None => new_launch(&input, configuration, allowlist)?,
+        None => new_launch(
+            &input,
+            configuration,
+            allowlist,
+            parent.as_ref().map(|(p, _)| p),
+        )?,
     };
-    let parent_profile = if remote.is_none()
-        && let Actor::Agent(caller) = cx.admission.actor.clone()
-    {
-        let (parent, parent_rev) = crate::ops::agent::caller_profile(&caller, cx)?;
-        if existing_agent.is_none() {
-            crate::ops::agent::require_within_parent_preset(
-                configuration,
-                &parent,
-                launch.provider,
-                &launch.named_profile,
-            )?;
-        }
-        Some(parent_rev)
-    } else {
-        None
-    };
+    let parent_profile = parent.map(|(_, rev)| rev);
     let max_active_per_parent = configuration.delegation.max_active_per_parent();
     let max_depth = configuration.delegation.max_depth();
     if existing_agent.is_none()
@@ -194,6 +191,7 @@ fn new_launch(
     input: &DelegateStart,
     configuration: &ConfigFile,
     allowlist: Option<AllowCheck>,
+    parent: Option<&Profile>,
 ) -> Result<Launch> {
     let binding = match crate::harness_selection::resolve(
         configuration,
@@ -219,6 +217,14 @@ fn new_launch(
                     se_config::config_policy::Provider::Acp,
                     named_profile,
                 )?;
+                if let Some(parent) = parent {
+                    crate::ops::agent::require_within_parent_preset(
+                        configuration,
+                        parent,
+                        se_config::config_policy::Provider::Acp,
+                        named_profile,
+                    )?;
+                }
             }
             return Err(err);
         }
@@ -231,6 +237,14 @@ fn new_launch(
         .unwrap_or_else(|| defaults.profile.clone());
     if let Some(allowed) = allowlist {
         allowed(&configuration.delegation, provider, &named_profile)?;
+    }
+    if let Some(parent) = parent {
+        crate::ops::agent::require_within_parent_preset(
+            configuration,
+            parent,
+            provider,
+            &named_profile,
+        )?;
     }
     let resolved = configuration.resolve_profile(&named_profile, provider, true)?;
     let configured_ttl = configuration.delegation.ttl_seconds();

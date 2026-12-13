@@ -138,20 +138,27 @@ pub fn plan_delegate<R: Snapshot>(
     )?;
     // A retry continues its committed worker; the store rechecks that worker
     // against the anchor's current ceiling at its first launch.
-    if plan.existing_agent.is_none()
-        && (plan.permission == PermissionProfile::NamedFullBypass
-            || rank(plan.permission) > rank(saved.permission))
-    {
-        return Err(SeError::new(Detail::ConfigurationInvalid(
-            details::ConfigurationInvalid {
-                subject: "remote delegate profile".into(),
-                reason: format!(
-                    "'{}' grants more than the anchor's saved profile, or full bypass",
-                    plan.named_profile
-                ),
-                next_step: "Choose a profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
-            },
-        )));
+    if plan.existing_agent.is_none() {
+        if plan.permission == PermissionProfile::NamedFullBypass
+            || plan.permission > saved.permission
+        {
+            return Err(SeError::new(Detail::ConfigurationInvalid(
+                details::ConfigurationInvalid {
+                    subject: "remote delegate profile".into(),
+                    reason: format!(
+                        "'{}' grants more than the anchor's saved profile, or full bypass",
+                        plan.named_profile
+                    ),
+                    next_step: "Choose a profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
+                },
+            )));
+        }
+        crate::ops::agent::require_within_parent_preset(
+            configuration,
+            &saved,
+            plan.provider,
+            &plan.named_profile,
+        )?;
     }
     Ok(plan)
 }
@@ -212,13 +219,5 @@ fn saved_profile<R: Snapshot>(cx: &mut Cx<'_, R>, agent: &AgentId) -> Result<se_
             "remote delegate saved profile",
             "wrong immutable profile event",
         )),
-    }
-}
-
-fn rank(permission: PermissionProfile) -> u8 {
-    match permission {
-        PermissionProfile::ReadOnly => 0,
-        PermissionProfile::WorkspaceWrite => 1,
-        PermissionProfile::NamedFullBypass => 2,
     }
 }

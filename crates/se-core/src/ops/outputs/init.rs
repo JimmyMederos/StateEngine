@@ -67,9 +67,6 @@ pub struct InitialAgent {
     pub provider: Provider,
     pub model: Option<String>,
     pub permission_profile: ResolvedProfile,
-    /// Legacy wire-compatibility field; headless defaults now use each harness's native mode.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub test_commands: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InitProfile {

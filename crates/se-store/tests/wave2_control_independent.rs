@@ -2,6 +2,9 @@
 //! not claim native launch custody, provider execution or host authentication.
 #![cfg(any(target_os = "linux", windows))]
 use se_store::*;
+const REV1: Option<Revision> = Some(Revision {
+    value: std::num::NonZeroU64::MIN,
+});
 use se_types::{AgentId, LifecycleId, MessageId, Read, SessionId};
 #[path = "support/store_fixture.rs"]
 mod fixture;
@@ -161,7 +164,7 @@ fn delegated_creation(
         ttl_seconds: 60,
         max_depth: 2,
         launch_profile: None,
-        parent_profile: None,
+        parent_profile: REV1,
         allow_captain_owner_profiles: false,
     });
     Ok(batch)
@@ -291,7 +294,7 @@ fn delegated_reservation(
         ttl_seconds,
         max_depth: 2,
         launch_profile: Some(revision),
-        parent_profile: None,
+        parent_profile: REV1,
         allow_captain_owner_profiles: false,
     });
     Ok((session, batch))

@@ -267,5 +267,23 @@ fn sqlite_enforces_parent_permission_ceiling_and_revision_fence() -> Boxed<()> {
         Some(locked_parent_rev),
     )??;
 
+    // Missing parent revision must fail closed (e.g. captaincy changed after plan).
+    let missing_on_launch = store
+        .reserve_child(&parent, &locked_child, locked_child_rev, None)?
+        .err()
+        .ok_or("missing parent revision on launch must fail closed")?;
+    assert_eq!(missing_on_launch.code, StoreErrorCode::RevisionConflict);
+    let missing_on_delegate = store
+        .create_child(
+            "delegate.start",
+            &parent,
+            PermissionProfile::ReadOnly,
+            "locked",
+            None,
+        )?
+        .err()
+        .ok_or("missing parent revision on delegate must fail closed")?;
+    assert_eq!(missing_on_delegate.code, StoreErrorCode::RevisionConflict);
+
     store.close()
 }

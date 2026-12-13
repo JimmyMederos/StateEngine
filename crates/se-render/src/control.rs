@@ -76,7 +76,7 @@ fn headless_preset_note(
     if value.permission_profile.bypass {
         return writeln!(
             out,
-            "Profile {}: this named bypass profile runs without sandbox restrictions (no interactive approval in headless mode).",
+            "Profile {}: this named bypass profile runs without sandbox restrictions and approves all protocol requests automatically (no interactive approval in headless mode).",
             value.permission_profile.name
         );
     }
@@ -91,25 +91,25 @@ fn headless_preset_note(
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
         (Provider::Claude, Preset::Default) => {
-            "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; no interactive approval in headless mode)"
+            "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; network off blocks WebFetch/WebSearch only, not shell commands; no interactive approval in headless mode)"
         }
         (Provider::Claude, Preset::Full) => {
-            "edits files and runs any shell command without prompting (no sandbox bypass)"
+            "edits files and runs any shell command without prompting (network off blocks WebFetch/WebSearch only; no sandbox bypass)"
         }
         (Provider::Codex, Preset::Locked) => {
-            "runs in Codex's read-only sandbox with no interactive prompts"
+            "runs in Codex's read-only OS sandbox (network follows the profile) with no interactive prompts"
         }
         (Provider::Codex, Preset::Default | Preset::Full) => {
-            "runs in Codex's workspace-write sandbox with no interactive prompts"
+            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts"
         }
         (Provider::Acp, Preset::Locked) => {
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
         (Provider::Acp, Preset::Default) => {
-            "edits files and runs workspace commands automatically; third-party MCP tools and off-network fetches are refused (no interactive approval in headless mode)"
+            "edits files and runs workspace commands automatically; third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
         }
         (Provider::Acp, Preset::Full) => {
-            "edits files, runs shell commands, and approves tool calls automatically; network follows the profile (no sandbox bypass)"
+            "edits files, runs shell commands, and approves tool calls automatically; network off blocks protocol fetch calls only (no OS shell firewall; no sandbox bypass)"
         }
         (Provider::Grapt, Preset::Locked) => "reads and searches only with no interactive prompts",
         (Provider::Grapt, Preset::Default | Preset::Full) => {

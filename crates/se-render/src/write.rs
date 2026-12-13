@@ -86,7 +86,7 @@ fn preset(agent: &InitialAgent, out: &mut impl Write) -> io::Result<()> {
         ),
         Preset::Full => writeln!(
             out,
-            "Preset full: headless agents edit files, run any shell command, and approve tool calls automatically (never a sandbox bypass)."
+            "Preset full: headless agents edit files and run any shell command without prompting (ACP also approves third-party tool calls; never a sandbox bypass)."
         ),
     }
 }
@@ -126,7 +126,7 @@ pub(super) fn profile(
     Ok(())
 }
 
-pub fn launch(value: &LaunchOutput, out: &mut impl Write) -> io::Result<()> {
+fn launch(value: &LaunchOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "{} launched with {} (PID {})",

@@ -111,6 +111,8 @@ fn headless_claude_follows_the_saved_preset() -> Check {
     assert!(has(&full, ["--permission-mode", "acceptEdits"]));
     assert!(full.iter().any(|a| a == "Bash"));
     assert!(full.iter().any(|a| a == "PowerShell"));
+    assert!(full.iter().any(|a| a == "WebFetch"));
+    assert!(full.iter().any(|a| a == "WebSearch"));
     assert!(!full.iter().any(|a| a == "--disallowedTools"));
 
     let locked = arguments(&request(ReadOnly, permissions(Preset::Locked, false))?)?;

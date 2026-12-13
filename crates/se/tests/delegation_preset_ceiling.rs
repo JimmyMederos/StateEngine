@@ -412,6 +412,19 @@ fn configure_test_home(
     Ok(config_path)
 }
 
+fn assert_probe_refused(probe: &Value, parent_preset: &str, label: &str) {
+    assert_ne!(probe["returncode"], 0, "{label} must refuse: {probe:?}");
+    let combined = format!(
+        "{}{}",
+        probe["stdout"].as_str().unwrap_or_default(),
+        probe["stderr"].as_str().unwrap_or_default()
+    );
+    assert!(
+        combined.contains("cannot use preset") && combined.contains(parent_preset),
+        "{label} failed for unexpected reason: {combined}"
+    );
+}
+
 #[test]
 fn real_binary_enforces_delegation_preset_ceiling_and_allows_owner_full() -> Check {
     let root = TempRoot::new("delegation-preset-ceiling")?;
@@ -460,10 +473,10 @@ fn real_binary_enforces_delegation_preset_ceiling_and_allows_owner_full() -> Che
     )?;
     assert_eq!(locked_results.len(), 5, "results={locked_results:?}");
     for idx in [0, 1, 2, 4] {
-        assert_ne!(
-            locked_results[idx]["returncode"], 0,
-            "locked probe {idx} must refuse: {:?}",
-            locked_results[idx]
+        assert_probe_refused(
+            &locked_results[idx],
+            "locked",
+            &format!("locked probe {idx}"),
         );
     }
     assert_eq!(
@@ -486,10 +499,10 @@ fn real_binary_enforces_delegation_preset_ceiling_and_allows_owner_full() -> Che
     )?;
     assert_eq!(default_results.len(), 4, "results={default_results:?}");
     for idx in [0, 1] {
-        assert_ne!(
-            default_results[idx]["returncode"], 0,
-            "default probe {idx} must refuse: {:?}",
-            default_results[idx]
+        assert_probe_refused(
+            &default_results[idx],
+            "default",
+            &format!("default probe {idx}"),
         );
     }
     for idx in [2, 3] {

@@ -194,6 +194,9 @@ fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsS
         && request.profile.permission != se_store::PermissionProfile::ReadOnly
     {
         arguments.extend(["Bash".into(), "PowerShell".into()]);
+        if permissions.network {
+            arguments.extend(["WebFetch".into(), "WebSearch".into()]);
+        }
     }
     if !permissions.network {
         arguments.extend([

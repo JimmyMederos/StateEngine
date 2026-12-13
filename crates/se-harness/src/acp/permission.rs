@@ -105,7 +105,7 @@ impl PermissionPolicy {
                 "StateEngine adds no execution sandbox. The selected harness owns permissions and sandboxing. Protocol permission requests are refused because this headless session cannot collect approval."
             }
             Self::Preset(_) => {
-                "StateEngine adds no execution sandbox. Protocol permission requests are answered by the saved preset: reads always, edits and workspace commands under default, all tool calls under full, web access only with network on."
+                "StateEngine adds no execution sandbox or shell network firewall. Protocol permission requests are answered by the saved preset: reads always, edits and workspace commands under default, all tool calls under full, protocol fetch only with network on."
             }
         }
     }
@@ -256,8 +256,8 @@ fn parse_command_value(value: &Value) -> Option<String> {
     }
 }
 
-/// The shell command carried in `rawInput`, when an adapter populates it.
-/// Refuses (`None`) if multiple command keys are present and disagree.
+/// Extract a single unambiguous command string from `rawInput` for refusal
+/// diagnostics; returns `None` if multiple command keys disagree.
 fn raw_command(tool: &Value) -> Option<String> {
     let raw = tool.get("rawInput").and_then(Value::as_object)?;
     let mut found: Option<String> = None;
@@ -277,9 +277,8 @@ fn raw_command(tool: &Value) -> Option<String> {
     found
 }
 
-/// The shell command an `execute` call runs. Prefers `rawInput` when present;
-/// falls back to adapter `title` only when `rawInput` is absent or empty
-/// (as in Gemini CLI's `session/request_permission` payload).
+/// Command text for refusal diagnostics: prefers `rawInput`, falling back to
+/// adapter `title` when `rawInput` is absent or empty (Gemini CLI shape).
 fn execute_command(tool: &Value) -> Option<String> {
     if let Some(command) = raw_command(tool) {
         return Some(command);

@@ -436,3 +436,187 @@ fn nested_delegation_and_downgraded_parent_launch_obey_preset_ceiling() -> Boxed
     )?;
     Ok(())
 }
+
+fn make_remote_grant(
+    direct: &mut SqliteDirect,
+    lease: &dyn RuntimeLease,
+    f: &Fixture,
+    target: &se_types::remote::RemoteTarget,
+    now: i64,
+) -> Boxed<(
+    se_store::remote::GrantRecord,
+    se_store::remote::LaunchPermission,
+    se_types::remote::RemoteAttribution,
+)> {
+    use se_store::remote::{GRANT_INACTIVITY_US, GrantRecord, GrantState, LaunchPermission};
+    use se_types::{
+        RemoteDeviceId, RemoteGrantId, RemotePrincipalId,
+        remote::{
+            CredentialDigest, RemoteAttribution, RemoteHostId, RemoteScope, RemoteSubject,
+            RemoteVerb,
+        },
+    };
+    let grant = GrantRecord {
+        grant: RemoteGrantId::from_parts(1_700_000_000_000, [31; 10])?,
+        principal: RemotePrincipalId::from_parts(1_700_000_000_000, [32; 10])?,
+        device: RemoteDeviceId::from_parts(1_700_000_000_000, [33; 10])?,
+        credential_sha256: CredentialDigest([34; 32]),
+        host: RemoteHostId(se_types::Sha256::from_bytes([35; 32])),
+        store: f.store.clone(),
+        subject: RemoteSubject::Machine {
+            host: RemoteHostId(se_types::Sha256::from_bytes([36; 32])),
+        },
+        scope: RemoteScope {
+            targets: vec![target.clone()],
+            verbs: vec![RemoteVerb::List, RemoteVerb::Watch, RemoteVerb::Send],
+        },
+        issued_at_us: now,
+        last_use_at_us: now,
+        expires_at_us: now + GRANT_INACTIVITY_US,
+        authority_revision: Revision {
+            value: std::num::NonZeroU64::MIN,
+        },
+        lease_revision: Revision {
+            value: std::num::NonZeroU64::MIN,
+        },
+        state: GrantState::Active,
+    };
+    let permission = LaunchPermission {
+        grant: grant.grant.clone(),
+        target: target.clone(),
+        allowed: true,
+        revision: Revision {
+            value: std::num::NonZeroU64::MIN,
+        },
+    };
+    let attribution = RemoteAttribution {
+        host: grant.host,
+        store: grant.store.clone(),
+        principal: grant.principal.clone(),
+        grant: grant.grant.clone(),
+        device: grant.device.clone(),
+        authority_revision: grant.authority_revision.value.get(),
+        source: None,
+    };
+    direct.append(
+        f.batch(
+            f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
+            Some(request("remote-ceiling-grant")?),
+            vec![
+                EventBody::RemoteSecurity {
+                    transition: se_store::remote::SecurityTransition::Connect {
+                        grant: Box::new(grant.clone()),
+                    },
+                },
+                EventBody::RemoteSecurity {
+                    transition: se_store::remote::SecurityTransition::LaunchPermission {
+                        change: se_store::remote::LaunchPermissionChange {
+                            grant: grant.grant.clone(),
+                            target: target.clone(),
+                            allowed: true,
+                            expected: None,
+                        },
+                    },
+                },
+            ],
+        )?,
+        lease,
+    )?;
+    Ok((grant, permission, attribution))
+}
+
+#[test]
+fn remote_delegate_refuses_wider_preset_than_default_anchor() -> Check {
+    use se_core::remote::{authorize_launch, plan_delegate};
+    use se_types::{
+        IdempotencyKey,
+        remote::{RemoteDelegate, RemoteTarget},
+    };
+
+    let (f, mut direct, lease) = init_rooted_fixture()?;
+    let mut config = config_allowing_all_presets();
+    config.delegation.remote_allow = config.delegation.allow.clone();
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "default",
+        PermissionProfile::WorkspaceWrite,
+    )?;
+
+    let now = now_us()?;
+    let target = RemoteTarget {
+        project: f.project.clone(),
+        agent: f.a.clone(),
+    };
+    let (grant, permission, attribution) =
+        make_remote_grant(&mut direct, &*lease, &f, &target, now)?;
+    let admission = f.admission(
+        Scope::Project(f.project.clone()),
+        Actor::Remote(grant.principal.clone()),
+    );
+    let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+
+    // Requesting `full` under a `default` anchor must be refused even when `remote_allow` permits `full`.
+    let admitted = authorize_launch(grant.clone(), &target, permission.clone(), now)?;
+    let mut read = reader
+        .read_phase()?
+        .into_remote_launch_snapshot(admission.clone())?;
+    let full_input = RemoteDelegate {
+        target: target.clone(),
+        task: "escalate remotely".into(),
+        role: None,
+        provider: Some(se_types::Provider::Claude),
+        profile: Some("full".into()),
+        ttl_seconds: Some(300),
+        idempotency_key: IdempotencyKey::new(format!("remote-full-{}", serial()))?,
+    };
+    assert_preset_refused(
+        plan_delegate(
+            admitted,
+            full_input,
+            attribution.clone(),
+            &kernel()?,
+            &config,
+            &mut Cx {
+                read: &mut read,
+                admission: &admission,
+            },
+        ),
+        "full",
+        "default",
+    )?;
+    read.close()?;
+
+    // Requesting `default` or `locked` under a `default` anchor succeeds.
+    for allowed in ["default", "locked"] {
+        let admitted = authorize_launch(grant.clone(), &target, permission.clone(), now)?;
+        let mut read = reader
+            .read_phase()?
+            .into_remote_launch_snapshot(admission.clone())?;
+        let input = RemoteDelegate {
+            target: target.clone(),
+            task: "valid remote task".into(),
+            role: None,
+            provider: Some(se_types::Provider::Claude),
+            profile: Some(allowed.into()),
+            ttl_seconds: Some(300),
+            idempotency_key: IdempotencyKey::new(format!("remote-{allowed}-{}", serial()))?,
+        };
+        let plan = plan_delegate(
+            admitted,
+            input,
+            attribution.clone(),
+            &kernel()?,
+            &config,
+            &mut Cx {
+                read: &mut read,
+                admission: &admission,
+            },
+        )?;
+        read.close()?;
+        assert_eq!(plan.named_profile, allowed);
+    }
+    Ok(())
+}

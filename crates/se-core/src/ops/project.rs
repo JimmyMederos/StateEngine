@@ -646,7 +646,6 @@ pub fn build_init_output(
             provider: row.provider,
             model: row.model.clone(),
             permission_profile: saved_profile(configuration, &row)?,
-            test_commands: Vec::new(),
         },
         profile: super::InitProfile {
             schema: "stateengine-init/v1".into(),
