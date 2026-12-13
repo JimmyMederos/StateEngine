@@ -7,7 +7,7 @@
     "command": "claude",
     "omit_default_config": false,
     "seed_profile": false,
-    "detached_no_approval": false,
+    "detached_no_approval": true,
     "selection": "default"
   },
   {
@@ -41,7 +41,7 @@
     "command": "",
     "omit_default_config": true,
     "seed_profile": false,
-    "detached_no_approval": false,
+    "detached_no_approval": true,
     "selection": "configured",
     "selection_title": "Configured protocol agent"
   }

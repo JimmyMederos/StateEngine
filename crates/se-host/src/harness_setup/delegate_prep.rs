@@ -76,14 +76,16 @@ pub(crate) async fn prepare_for_call(
     if !allowed || !non_bypass {
         return Ok(None);
     }
-    let max_depth = cfg.delegation.max_depth();
     let now_us = crate::runtime::start::now_unix_micros()?;
     if !agent_can_delegate(
         context,
         &admitted.admission,
-        creator,
-        max_depth,
-        now_us,
+        AgentDelegationCheck {
+            creator,
+            cfg: cfg.clone(),
+            target_profile: target_profile.clone(),
+            now_us,
+        },
         deadline,
     )
     .await?
@@ -102,14 +104,26 @@ pub(crate) async fn prepare_for_call(
     .map(Some)
 }
 
+struct AgentDelegationCheck {
+    creator: se_types::AgentId,
+    cfg: ConfigFile,
+    target_profile: String,
+    now_us: i64,
+}
+
 async fn agent_can_delegate(
     context: &ExecutionContext,
     admission: &Admission,
-    creator: se_types::AgentId,
-    max_depth: u32,
-    now_us: i64,
+    check: AgentDelegationCheck,
     deadline: &Deadline,
 ) -> Result<bool> {
+    let AgentDelegationCheck {
+        creator,
+        cfg,
+        target_profile,
+        now_us,
+    } = check;
+    let max_depth = cfg.delegation.max_depth();
     let reader = context.reads.clone();
     let generation = context.generation;
     let admission = admission.clone();
@@ -137,22 +151,45 @@ async fn agent_can_delegate(
                     }
                     _ => return Ok(false),
                 };
-                if ephemeral {
-                    return Ok(snapshot.delegation_lineage(max_depth, now_us).is_ok());
+                let can_delegate = if ephemeral {
+                    snapshot.delegation_lineage(max_depth, now_us).is_ok()
+                } else {
+                    matches!(
+                        snapshot
+                            .grant(
+                                Actor::Agent(creator.clone()),
+                                GrantKey::AgentCanCreate(creator.clone()),
+                            )
+                            .map_err(|e| store_error(&e))?,
+                        Read::Present { value }
+                            if matches!(
+                                value.current.body,
+                                EventBody::GrantRecorded { active: true, .. }
+                            )
+                    )
+                };
+                if !can_delegate {
+                    return Ok(false);
                 }
-                Ok(matches!(
-                    snapshot
-                        .grant(
-                            Actor::Agent(creator.clone()),
-                            GrantKey::AgentCanCreate(creator),
-                        )
-                        .map_err(|e| store_error(&e))?,
-                    Read::Present { value }
-                        if matches!(
-                            value.current.body,
-                            EventBody::GrantRecorded { active: true, .. }
-                        )
-                ))
+                let Read::Present { value: saved } =
+                    snapshot.profile(creator).map_err(|e| store_error(&e))?
+                else {
+                    return Ok(false);
+                };
+                let EventBody::ProfileSaved {
+                    profile: parent_profile,
+                    ..
+                } = saved.current.body
+                else {
+                    return Ok(false);
+                };
+                Ok(se_core::ops::agent::require_within_parent_preset(
+                    &cfg,
+                    &parent_profile,
+                    se_config::config_policy::Provider::Acp,
+                    &target_profile,
+                )
+                .is_ok())
             })();
             crate::runtime::executor::close_read(authorized, snapshot.close())
         })

@@ -40,8 +40,9 @@ resume starts fresh. Remote launch uses the same selection. A missing or
 incompatible resume reference is reported rather than silently replaced.
 The runtime starts if needed. --task TEXT supplies work; --detach runs headless.
 --provider and --model override a launch only when compatible with its conversation.
-Headless launches enforce the agent's saved preset (locked, default for edits +
-detected project tests, or full); change via se init --preset or config.toml.
+Headless launches run with no interactive approval and enforce the agent's saved
+preset (locked, default using each harness's native workspace/auto mode, or
+full); change via se init --preset or config.toml.
 
 A live agent is not a completed task. Check se status and se history for observed
 process, provider and capture facts. A default launch refuses a conflicting live
@@ -155,21 +156,21 @@ General file-setting writes are not supported by these commands. Permission
 profiles live in your data home's config.toml; a saved named profile is required
 to opt into full bypass. Never put credentials in command arguments or messages.
 
-Permission presets and test detection:
-Headless launches enforce locked (read/search only), default (file edits and
-detected project tests), or full (edits and any shell command, never bypass).
-Test detection scans repo-root markers: Cargo.toml, Python markers
-(pyproject.toml, pytest.ini, setup.cfg, tox.ini, conftest.py, tests, or root
-test_*.py / *_test.py -> pytest, python/python3/py -m pytest), uv.lock,
-package.json/pnpm-lock.yaml/yarn.lock/vitest/jest, and go.mod. Switch presets
-with se init --preset locked|default|full or preset = "full" under
-[profiles.default] (or [profiles.NAME]) in config.toml, then relaunch.
+Permission presets:
+Headless launches have no interactive approval and enforce locked (read and
+search only), default (each harness's native workspace/auto mode for edits and
+workspace commands), or full (edits, any shell command, and automatic tool
+approval, never a sandbox bypass). Switch presets with se init --preset
+locked|default|full or preset = "full" under [profiles.default] (or
+[profiles.NAME]) in config.toml, then relaunch.
 
 Delegation ([delegation] in config.toml):
 Grant se config set agent.AGENT.can-create true and configure [delegation]:
 allow accepts shorthand names (allow = ["claude", "antigravity"], where a named ACP harness allows provider = "acp" with its ACP profile) or explicit
-tables (allow = [{ provider = "acp", profile = "protocol" }]). max_depth caps
-nested delegation levels (default 2, max 4); remote_allow governs remote peers.
+tables (allow = [{ provider = "acp", profile = "protocol" }]). A delegated
+agent never receives a wider preset than its parent (locked < default < full).
+max_depth caps nested delegation levels (default 2, max 4); remote_allow
+governs remote peers.
 
 Owner-only setup, credential changes and destructive administration are not
 agent tools. A request key or an identity label is not permission to run them.

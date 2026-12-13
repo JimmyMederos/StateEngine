@@ -2,7 +2,7 @@
 //! incremental active-turn capture, refused tool settlement, and resume replay.
 #![cfg(feature = "listener")]
 use se_config::config_policy::{
-    Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile, TestCommands,
+    Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile,
 };
 use se_harness::{
     CallContext, HostFuture, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
@@ -247,7 +247,7 @@ impl Fixture {
     }
 }
 
-fn default_python_policy() -> PermissionPolicy {
+fn default_policy() -> PermissionPolicy {
     let resolved = ResolvedProfile {
         name: "default".into(),
         sandbox: EffectiveSandbox::WorkspaceWrite,
@@ -261,14 +261,31 @@ fn default_python_policy() -> PermissionPolicy {
         LaunchPermissions {
             preset: Preset::Default,
             network: false,
-            tests: TestCommands::detect(|m| m == "pyproject.toml"),
+        },
+    )
+}
+
+fn locked_policy() -> PermissionPolicy {
+    let resolved = ResolvedProfile {
+        name: "locked".into(),
+        sandbox: EffectiveSandbox::ReadOnly,
+        approval: Approval::Never,
+        network: false,
+        bypass: false,
+        preset: Preset::Locked,
+    };
+    PermissionPolicy::from_saved(
+        &resolved,
+        LaunchPermissions {
+            preset: Preset::Locked,
+            network: false,
         },
     )
 }
 
 #[tokio::test]
 async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> Check {
-    let f = Fixture::ready(default_python_policy()).await?;
+    let f = Fixture::ready(locked_policy()).await?;
     let req = f
         .session
         .prompt("k1".into(), "Remove helper and run tests".into(), cx()?)
@@ -343,7 +360,7 @@ async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> 
 #[tokio::test]
 async fn quota_rpc_error_and_stderr_failures_surface_immediately() -> Check {
     // 1. JSON-RPC RESOURCE_EXHAUSTED error classifies as UsageLimit immediately.
-    let f = Fixture::ready(default_python_policy()).await?;
+    let f = Fixture::ready(default_policy()).await?;
     let req = f
         .session
         .prompt("k1".into(), "Do work".into(), cx()?)
@@ -364,7 +381,7 @@ async fn quota_rpc_error_and_stderr_failures_surface_immediately() -> Check {
     f.stop().await?;
 
     // 2. Empty end_turn after stderr 429/quota fails instead of silently going idle.
-    let f2 = Fixture::ready(default_python_policy()).await?;
+    let f2 = Fixture::ready(default_policy()).await?;
     let req2 = f2
         .session
         .prompt("k2".into(), "Do work".into(), cx()?)
@@ -386,7 +403,7 @@ async fn quota_rpc_error_and_stderr_failures_surface_immediately() -> Check {
     f2.stop().await?;
 
     // 3. Unexpected stdout EOF with pending prompt uses stderr classification.
-    let f3 = Fixture::ready(default_python_policy()).await?;
+    let f3 = Fixture::ready(default_policy()).await?;
     let _req3 = f3
         .session
         .prompt("k3".into(), "Do work".into(), cx()?)
@@ -488,54 +505,44 @@ async fn resume_load_matches_tool_split_segments_and_crlf_while_rejecting_tamper
 }
 
 #[test]
-fn permission_hardening_blocks_execute_title_spoof_relative_shell_conflicting_keys_and_secrets() {
-    use se_config::config_policy::{LaunchPermissions, Preset, TestCommands};
+fn permission_hardening_blocks_execute_title_spoof_raw_command_mcp_and_secrets() {
+    use se_config::config_policy::{LaunchPermissions, Preset};
     use se_harness::acp::PermissionPolicy;
 
-    let tests = TestCommands::detect(|p| p == "pytest.ini");
     let default_policy = PermissionPolicy::Preset(LaunchPermissions {
         preset: Preset::Default,
         network: false,
-        tests,
     });
     let locked_policy = PermissionPolicy::Preset(LaunchPermissions {
         preset: Preset::Locked,
         network: false,
-        tests,
     });
 
-    // Execute call titled like a StateEngine MCP tool must NOT auto-approve under any preset.
+    // Under locked, execute calls titled like StateEngine MCP tools must NOT auto-approve.
     let spoof_absent = json!({"kind": "execute", "title": "mcp__stateengine__stateengine_whoami"});
     let spoof_empty =
         json!({"kind": "execute", "title": "mcp__stateengine__stateengine_whoami", "rawInput": {}});
     assert!(locked_policy.decide(&spoof_absent).is_err());
-    assert!(default_policy.decide(&spoof_absent).is_err());
     assert!(locked_policy.decide(&spoof_empty).is_err());
-    assert!(default_policy.decide(&spoof_empty).is_err());
 
-    // Workspace/relative shell paths must NOT unwrap to allowed test commands.
-    for fake_shell in [
-        json!({"kind": "execute", "rawInput": {"command": ["./bash", "-c", "pytest"]}}),
-        json!({"kind": "execute", "rawInput": {"command": "/work/bash -c pytest"}}),
-        json!({"kind": "execute", "rawInput": {"command": "scripts/sh -c pytest"}}),
-    ] {
-        assert!(
-            default_policy.decide(&fake_shell).is_err(),
-            "non-system shell path must be refused: {fake_shell}"
-        );
-    }
+    // Under default, workspace commands are allowed while off-network fetch and third-party other tools stay refused.
+    assert!(
+        default_policy
+            .decide(&json!({"kind": "execute", "rawInput": {"command": "cargo build"}}))
+            .is_ok()
+    );
+    assert!(
+        default_policy
+            .decide(&json!({"kind": "fetch", "title": "web"}))
+            .is_err()
+    );
+    assert!(
+        default_policy
+            .decide(&json!({"kind": "other", "title": "third_party_tool"}))
+            .is_err()
+    );
 
-    // Standard system shell paths still unwrap cleanly.
-    let sys_shell =
-        json!({"kind": "execute", "rawInput": {"command": ["/bin/bash", "-c", "pytest"]}});
-    assert!(default_policy.decide(&sys_shell).is_ok());
-
-    // Conflicting command keys in rawInput must be refused (never fall back to first key or MCP).
-    let conflict = json!({
-        "kind": "execute",
-        "rawInput": {"command": "pytest", "cmd": "rm -rf /"}
-    });
-    assert!(default_policy.decide(&conflict).is_err());
+    // Under locked, an execute call with both MCP fields and a shell command key stays refused.
     let conflict_mcp = json!({
         "kind": "execute",
         "name": "call_mcp_tool",
@@ -546,7 +553,7 @@ fn permission_hardening_blocks_execute_title_spoof_relative_shell_conflicting_ke
             "cmd": "evil"
         }
     });
-    assert!(default_policy.decide(&conflict_mcp).is_err());
+    assert!(locked_policy.decide(&conflict_mcp).is_err());
 
     // Redaction runs before terminal escaping and scrubs tabs, flags, and URL credentials.
     let secret_tool = json!({

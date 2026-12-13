@@ -75,3 +75,20 @@ pub(super) fn helper(f: &Fixture, id: &AgentId, by: Option<&AgentId>) -> EventBo
         expected: Expected::Absent,
     }
 }
+
+pub fn default_profile(agent: &AgentId) -> EventBody<InputText> {
+    EventBody::ProfileSaved {
+        agent: agent.clone(),
+        profile: Profile {
+            provider: Provider::Claude,
+            named_profile: "default".into(),
+            permission: PermissionProfile::WorkspaceWrite,
+            provider_settings: Default::default(),
+            harness: None,
+            model: None,
+            effort: None,
+            external: false,
+        },
+        expected: Expected::Absent,
+    }
+}

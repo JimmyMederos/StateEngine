@@ -87,7 +87,10 @@ impl SessionSurface {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Ordered strictly by breadth: `ReadOnly < WorkspaceWrite < NamedFullBypass`.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum PermissionProfile {
     ReadOnly,
     WorkspaceWrite,

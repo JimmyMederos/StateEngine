@@ -49,7 +49,23 @@ impl Store {
             writer: Some(writer),
             client,
         };
-        store.owner_writes(vec![control::grant(&store.f.a, true, Expected::Absent)])?;
+        store.owner_writes(vec![
+            control::grant(&store.f.a, true, Expected::Absent),
+            EventBody::ProfileSaved {
+                agent: store.f.a.clone(),
+                profile: Profile {
+                    provider: Provider::Claude,
+                    named_profile: "default".into(),
+                    permission: PermissionProfile::WorkspaceWrite,
+                    provider_settings: Default::default(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    external: false,
+                },
+                expected: Expected::Absent,
+            },
+        ])?;
         Ok(store)
     }
 
@@ -115,6 +131,7 @@ impl Store {
             ttl_seconds: policy.ttl,
             max_depth: policy.max_depth,
             launch_profile: None,
+            parent_profile: None,
             allow_captain_owner_profiles: false,
         });
         Ok(host_fixture::wait(self.client.submit(batch)?)?.map(|_| child))

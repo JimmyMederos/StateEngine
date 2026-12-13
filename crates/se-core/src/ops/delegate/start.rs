@@ -110,6 +110,22 @@ pub(crate) fn plan_worker<R: Snapshot>(
         Some((agent, _)) => committed_launch(agent, cx)?,
         None => new_launch(&input, configuration, allowlist)?,
     };
+    let parent_profile = if remote.is_none()
+        && let Actor::Agent(caller) = cx.admission.actor.clone()
+    {
+        let (parent, parent_rev) = crate::ops::agent::caller_profile(&caller, cx)?;
+        if existing_agent.is_none() {
+            crate::ops::agent::require_within_parent_preset(
+                configuration,
+                &parent,
+                launch.provider,
+                &launch.named_profile,
+            )?;
+        }
+        Some(parent_rev)
+    } else {
+        None
+    };
     let max_active_per_parent = configuration.delegation.max_active_per_parent();
     let max_depth = configuration.delegation.max_depth();
     if existing_agent.is_none()
@@ -153,6 +169,7 @@ pub(crate) fn plan_worker<R: Snapshot>(
         },
         max_active_per_parent,
         max_depth,
+        parent_profile,
         composed_task,
         handoff_included,
         idempotency_key: input.idempotency_key,
@@ -354,6 +371,7 @@ pub fn create_ephemeral_batch<R: Snapshot>(
             ttl_seconds: plan.ephemeral.ttl_seconds,
             max_depth: plan.max_depth,
             launch_profile: None,
+            parent_profile: plan.parent_profile,
             // Creation never takes the captain launch exception.
             allow_captain_owner_profiles: false,
         });

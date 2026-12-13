@@ -133,6 +133,29 @@ fn recheck_delegated_launch(
     }
 }
 
+fn check_launch_parent_ceiling<R: Snapshot>(
+    agent: &AgentId,
+    profile: &se_store::Profile,
+    provider: Provider,
+    configuration: &ConfigFile,
+    cx: &mut Cx<'_, R>,
+) -> Result<Option<se_store::Revision>> {
+    let Actor::Agent(caller) = cx.admission.actor.clone() else {
+        return Ok(None);
+    };
+    if &caller == agent {
+        return Ok(None);
+    }
+    let (parent, parent_rev) = super::agent::caller_profile(&caller, cx)?;
+    super::agent::require_within_parent_preset(
+        configuration,
+        &parent,
+        provider,
+        &profile.named_profile,
+    )?;
+    Ok(Some(parent_rev))
+}
+
 pub fn launch<R: Snapshot>(
     kernel: &Kernel,
     mut input: AgentLaunch,
@@ -179,9 +202,12 @@ pub fn launch<R: Snapshot>(
     let (id, owner, project_name, cwd, workspace) = project_facts(kernel, cx)?;
     let owner_seat = launches_owner_seat(configuration, &control, &saved, &owner, cx)?;
     let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
-    if !owner_seat {
+    let parent_profile = if !owner_seat {
         recheck_delegated_launch(&cx.admission.actor, ephemeral, &profile, configuration)?;
-    }
+        check_launch_parent_ceiling(&agent, &profile, provider, configuration, cx)?
+    } else {
+        None
+    };
     let resolved = configuration.resolve_profile(&profile.named_profile, provider, input.detach)?;
     let permission = match resolved.sandbox {
         EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
@@ -210,8 +236,9 @@ pub fn launch<R: Snapshot>(
         .ok_or_else(|| SeError::invalid("launch allocation", "canonical UUIDv7 event identity"))?;
     Ok(LaunchPlan {
         remote: None,
-        delegated: matches!(cx.admission.actor, Actor::Agent(_))
-            .then(|| super::agent::delegated_write(configuration, Some(profile_revision))),
+        delegated: matches!(cx.admission.actor, Actor::Agent(_)).then(|| {
+            super::agent::delegated_write(configuration, Some(profile_revision), parent_profile)
+        }),
         delegated_from: None,
         input,
         owner,

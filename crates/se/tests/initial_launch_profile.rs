@@ -105,14 +105,15 @@ fn init_policy_matches_its_first_launch_for_both_providers_and_explicit_approval
                     );
                 } else {
                     let expected = config.resolve_profile("default", provider, true)?;
-                    let label = match expected.approval {
-                        Approval::OnRequest => "on-request",
-                        Approval::Never => "never",
-                        Approval::Untrusted => "untrusted",
-                    };
-                    assert!(String::from_utf8(result.stdout)?.contains(&format!(
-                        "workspace-write, approval {label}, network false, bypass false"
-                    )));
+                    let rendered = String::from_utf8(result.stdout)?;
+                    let line = format!(
+                        "workspace-write, preset {}, network false, bypass false",
+                        expected.preset.name()
+                    );
+                    assert!(
+                        rendered.contains(&line) && !rendered.contains("on-request"),
+                        "{rendered}"
+                    );
                 }
             }
         }

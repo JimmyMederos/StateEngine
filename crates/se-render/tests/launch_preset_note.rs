@@ -8,7 +8,13 @@ use se_types::{
     ProviderSessionId, Read, SessionId,
 };
 
-fn render_headless(preset: Preset, bypass: bool) -> Result<String, Box<dyn std::error::Error>> {
+fn render_launch(
+    provider: Provider,
+    surface: &str,
+    preset: Preset,
+    approval: Approval,
+    bypass: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
     let sandbox = if bypass {
         EffectiveSandbox::Bypass
     } else if preset == Preset::Locked {
@@ -35,12 +41,12 @@ fn render_headless(preset: Preset, bypass: bool) -> Result<String, Box<dyn std::
             name: "main".into(),
         },
         session_id: SessionId::from_parts(1_700_000_000_000, [2; 10])?,
-        provider: Provider::Claude,
+        provider,
         model: None,
         permission_profile: ResolvedProfile {
             name: preset.name().into(),
             sandbox,
-            approval: Approval::Never,
+            approval,
             network: false,
             bypass,
             preset,
@@ -51,11 +57,11 @@ fn render_headless(preset: Preset, bypass: bool) -> Result<String, Box<dyn std::
             checked: "fresh".into(),
         },
         state: "running".into(),
-        surface: "headless".into(),
+        surface: surface.into(),
         process: ProcessView {
             pid: 4242,
             started_at: "2026-01-01T00:00:00Z".into(),
-            exe: "claude".into(),
+            exe: provider.id().into(),
             machine_id: "mch_test".into(),
         },
         containment: "contained".into(),
@@ -77,25 +83,86 @@ fn render_headless(preset: Preset, bypass: bool) -> Result<String, Box<dyn std::
 }
 
 #[test]
-fn headless_claude_launch_note_matches_active_preset() -> Result<(), Box<dyn std::error::Error>> {
-    let default = render_headless(Preset::Default, false)?;
-    assert!(default.contains(
-        "Preset default: this headless agent edits files and runs only detected project test commands"
-    ));
-    assert!(default.contains("se init --preset full"));
-    assert!(default.contains("[profiles.default]"));
-    assert!(!default.contains(".claude/settings.json"));
-    assert!(!default.contains("cargo test"));
+fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    for provider in [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Acp,
+        Provider::Grapt,
+    ] {
+        for preset in [Preset::Locked, Preset::Default, Preset::Full] {
+            // Even if a profile explicitly stored Approval::OnRequest, headless
+            // surfaces must never print "on-request" where nothing can approve.
+            let rendered = render_launch(provider, "headless", preset, Approval::OnRequest, false)?;
+            assert!(
+                !rendered.contains("on-request"),
+                "{provider:?}/{preset:?} leaked on-request:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("preset {}", preset.name())),
+                "{provider:?}/{preset:?} missing preset in profile line:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("Preset {}:", preset.name())),
+                "{provider:?}/{preset:?} missing launch note:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("[profiles.{}]", preset.name())),
+                "{provider:?}/{preset:?} missing profile config hint:\n{rendered}"
+            );
+        }
+        let bypass = render_launch(provider, "headless", Preset::Full, Approval::Never, true)?;
+        assert!(!bypass.contains("on-request"));
+        assert!(bypass.contains("without sandbox restrictions"));
+    }
 
-    let locked = render_headless(Preset::Locked, false)?;
-    assert!(locked.contains("Preset locked: this headless agent reads and searches only"));
-    assert!(locked.contains("[profiles.locked]"));
+    let claude_default = render_launch(
+        Provider::Claude,
+        "headless",
+        Preset::Default,
+        Approval::Never,
+        false,
+    )?;
+    assert!(claude_default.contains("Claude Code's native auto mode"));
+    assert!(!claude_default.contains("detected project test commands"));
 
-    let full = render_headless(Preset::Full, false)?;
-    assert!(full.contains("Preset full: this headless agent edits files and runs shell commands"));
-    assert!(full.contains("[profiles.full]"));
+    let codex_default = render_launch(
+        Provider::Codex,
+        "headless",
+        Preset::Default,
+        Approval::Never,
+        false,
+    )?;
+    assert!(codex_default.contains("Codex's workspace-write sandbox"));
 
-    let bypass = render_headless(Preset::Full, true)?;
-    assert!(!bypass.contains("Preset full:"));
+    let acp_default = render_launch(
+        Provider::Acp,
+        "headless",
+        Preset::Default,
+        Approval::Never,
+        false,
+    )?;
+    assert!(acp_default.contains("third-party MCP tools and off-network fetches are refused"));
+
+    let grapt_default = render_launch(
+        Provider::Grapt,
+        "headless",
+        Preset::Default,
+        Approval::Never,
+        false,
+    )?;
+    assert!(grapt_default.contains("Grapt with no interactive prompts"));
+
+    // Attended (windowed) launches still display their interactive approval mode.
+    let window = render_launch(
+        Provider::Claude,
+        "window",
+        Preset::Default,
+        Approval::OnRequest,
+        false,
+    )?;
+    assert!(window.contains("approval on-request"));
+    assert!(!window.contains("Preset default:"));
     Ok(())
 }

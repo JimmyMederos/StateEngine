@@ -176,25 +176,24 @@ pub fn invocation(
 fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsString>) {
     use se_config::config_policy::Preset;
     let permissions = &request.permissions;
+    let mode = match (request.profile.permission, permissions.preset) {
+        (se_store::PermissionProfile::NamedFullBypass, _) => "bypassPermissions",
+        (se_store::PermissionProfile::ReadOnly, _) | (_, Preset::Locked) => "default",
+        (se_store::PermissionProfile::WorkspaceWrite, Preset::Default) => "auto",
+        (se_store::PermissionProfile::WorkspaceWrite, Preset::Full) => "acceptEdits",
+    };
     arguments.extend([
         "--setting-sources".into(),
         "project,local".into(),
         "--permission-mode".into(),
-        permission_mode(request.profile.permission).into(),
+        mode.into(),
         "--allowedTools".into(),
         format!("mcp__{MCP_SERVER}").into(),
     ]);
-    match permissions.preset {
-        Preset::Locked => {}
-        Preset::Default => {
-            for cmd in permissions.tests.commands() {
-                arguments.extend([
-                    format!("Bash({cmd}:*)").into(),
-                    format!("PowerShell({cmd}:*)").into(),
-                ]);
-            }
-        }
-        Preset::Full => arguments.extend(["Bash".into(), "PowerShell".into()]),
+    if permissions.preset == Preset::Full
+        && request.profile.permission != se_store::PermissionProfile::ReadOnly
+    {
+        arguments.extend(["Bash".into(), "PowerShell".into()]);
     }
     if !permissions.network {
         arguments.extend([
