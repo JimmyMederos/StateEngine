@@ -254,8 +254,9 @@ pub(super) fn page(value: &se_core::ops::HistoryPage, out: &mut impl Write) -> i
     Ok(())
 }
 
-pub(super) fn search_page(
+pub(super) fn search_page_at(
     value: &se_core::ops::SearchPage,
+    home: Option<&std::path::Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     for hit in value.page.items() {
@@ -278,9 +279,10 @@ pub(super) fn search_page(
             "This search page is incomplete; its JSON window describes the remaining omissions."
         )?;
     }
+    let se = super::se_prefix(home);
     writeln!(
         out,
-        "Use se history --event ID to read a full event, or --json for structured hits."
+        "Use {se} history --event ID to read a full event, or --json for structured hits."
     )?;
     Ok(())
 }

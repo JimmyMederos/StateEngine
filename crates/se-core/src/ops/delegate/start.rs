@@ -28,12 +28,8 @@ pub fn plan_start<R: Snapshot>(
     configuration: Option<&ConfigFile>,
     cx: &mut Cx<'_, R>,
 ) -> Result<DelegateStartPlan> {
-    let configuration = configuration.ok_or_else(|| {
-        scope::unreadable(
-            "delegation configuration",
-            "adapter-resolved ConfigFile is not bound",
-        )
-    })?;
+    let configuration =
+        configuration.ok_or_else(|| scope::missing_configuration("delegation configuration"))?;
     input.validate()?;
     configuration.validate()?;
     admitted(cx)?;
@@ -182,8 +178,34 @@ fn new_launch(
     configuration: &ConfigFile,
     allowlist: Option<AllowCheck>,
 ) -> Result<Launch> {
-    let binding =
-        crate::harness_selection::resolve(configuration, input.provider, input.harness.as_deref())?;
+    let binding = match crate::harness_selection::resolve(
+        configuration,
+        input.provider,
+        input.harness.as_deref(),
+    ) {
+        Ok(binding) => binding,
+        Err(err) => {
+            if let Some(allowed) = allowlist
+                && let Some(harness) = input.harness.as_deref()
+                && !configuration.harnesses.contains_key(harness)
+                && crate::harness_selection::catalog::presets()?.contains_key(harness)
+                && input
+                    .provider
+                    .is_none_or(|explicit| explicit == se_types::Provider::Acp)
+            {
+                let named_profile = input
+                    .profile
+                    .as_deref()
+                    .unwrap_or(&configuration.providers.acp.profile);
+                allowed(
+                    &configuration.delegation,
+                    se_config::config_policy::Provider::Acp,
+                    named_profile,
+                )?;
+            }
+            return Err(err);
+        }
+    };
     let provider = binding.provider;
     let defaults = configuration.provider(provider);
     let named_profile = input
@@ -594,7 +616,7 @@ fn project_facts<R: Snapshot>(
     };
     let cwd = roots
         .first()
-        .ok_or_else(|| scope::unreadable("delegation project", "project has no registered root"))?
+        .ok_or_else(|| scope::missing_project_root("delegation project"))?
         .path
         .clone();
     Ok((id, owner, name, cwd))

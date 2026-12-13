@@ -13,7 +13,11 @@ pub(super) fn runtime(
                 writeln!(out, "{prefix}Harness mode: {mode}")?;
             }
             if let Some(reason) = &value.last_permission_refusal {
-                writeln!(out, "{prefix}Tool request refused: {reason}")?;
+                writeln!(
+                    out,
+                    "{prefix}Tool request refused: {}",
+                    se_types::terminal::line(reason)
+                )?;
             }
             if let Some(reply) = &value.provisional_reply
                 && !reply.text.is_empty()
@@ -21,11 +25,25 @@ pub(super) fn runtime(
                 writeln!(
                     out,
                     "{prefix}Provisional reply ({} earlier bytes omitted): {}",
-                    reply.omitted_bytes, reply.text
+                    reply.omitted_bytes,
+                    se_types::terminal::line(&reply.text)
                 )?;
             }
             if let Some(failure) = &value.failure {
-                writeln!(out, "{prefix}Protocol failed: {}", failure.message())?;
+                writeln!(
+                    out,
+                    "{prefix}Protocol failed: {}",
+                    se_types::terminal::line(&failure.message())
+                )?;
+                if let Ok(remedy) = failure.remedy(&se_types::RenderCx::default())
+                    && !remedy.text.is_empty()
+                {
+                    writeln!(
+                        out,
+                        "{prefix}Recovery: {}",
+                        se_types::terminal::line(&remedy.text)
+                    )?;
+                }
             }
         }
         Read::Absent { checked } => {
@@ -37,4 +55,34 @@ pub(super) fn runtime(
         }
     }
     Ok(())
+}
+
+/// Surface a factual note when a launched agent is idle, stopped, or needs
+/// attention while unread messages are still sitting in its inbox.
+pub(super) fn unread_attention_note(
+    agent: &se_core::ops::AgentRow,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if agent.session.state == "never-launched" {
+        return Ok(());
+    }
+    let Some(unread) = agent.unread.filter(|n| *n > 0) else {
+        return Ok(());
+    };
+    let state = agent.state.as_ref().map(|s| s.state.as_str());
+    let label = match state {
+        Some("idle") => "idle",
+        Some("stopped") => "stopped",
+        Some("attention") => "needing attention",
+        _ => return Ok(()),
+    };
+    let noun = if unread == 1 {
+        "message remains"
+    } else {
+        "messages remain"
+    };
+    writeln!(
+        out,
+        "    Unread inbox: {unread} {noun} unread while {label}; this agent has not read them yet."
+    )
 }

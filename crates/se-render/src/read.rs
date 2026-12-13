@@ -31,6 +31,10 @@ pub fn status(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     next_lines(value, out)
 }
 fn not_set_up(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
+    let se = (!value.setup.home.is_empty())
+        .then(|| se_core::ops::AgentCommand::quoted_word(&value.setup.home))
+        .flatten()
+        .map_or_else(|| "se".into(), |quoted| format!("se --home {quoted}"));
     writeln!(out, "StateEngine {} — no project here yet.", value.version)?;
     writeln!(
         out,
@@ -40,11 +44,11 @@ fn not_set_up(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "  Start: se init            (registers this folder; your files and Git history stay as they are)"
+        "  Start: {se} init            (registers this folder; your files and Git history stay as they are)"
     )?;
     writeln!(
         out,
-        "  Then:  se status          (inspect the saved project and agent)"
+        "  Then:  {se} status          (inspect the saved project and agent)"
     )
 }
 fn healthy_stopped_runtime(value: &StatusOutput) -> bool {
@@ -209,6 +213,7 @@ fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> 
     if let Some(agents) = &value.agents {
         for (indent, agent) in order_with_children(agents.items()) {
             render_agent_header(indent, agent, out)?;
+            super::acp::unread_attention_note(agent, out)?;
             if let Some(question) = agent.state.as_ref().and_then(|s| s.waiting_on.as_ref()) {
                 writeln!(
                     out,

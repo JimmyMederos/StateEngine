@@ -29,7 +29,15 @@ impl Session {
                     },
                 },
             };
-            let notify = !matches!(&value.message, Message::Update(_));
+            let mut notify = !matches!(&value.message, Message::Update(_));
+            let before_flushable = if notify {
+                0
+            } else {
+                self.lock()
+                    .ok()
+                    .and_then(|s| s.active.as_ref().map(Turn::flushable_order_len))
+                    .unwrap_or(0)
+            };
             let handling = self.handle(value.message);
             tokio::pin!(handling);
             let handled = loop {
@@ -50,6 +58,14 @@ impl Session {
             }
             if let Ok(mut state) = self.lock() {
                 state.processed = value.sequence;
+                if !notify
+                    && state
+                        .active
+                        .as_ref()
+                        .is_some_and(|turn| turn.flushable_order_len() > before_flushable)
+                {
+                    notify = true;
+                }
             }
             self.signal();
             if notify {
@@ -186,8 +202,12 @@ impl Session {
                         .and_then(Value::as_str);
                     let mut response = permission.select(option)?;
                     if let Some(reason) = reason {
+                        if let (Some(tool), Some(active)) = (tool, state.active.as_mut()) {
+                            active.refused_tool(tool)?;
+                        }
+                        let reason = permission.describe_refusal(reason);
+                        response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
                         state.permission_refusal = Some(PermissionRefusal { request, reason });
-                        response["_meta"] = json!({"stateengine.dev/refusal_reason":reason});
                     }
                     let automatic = (permission.id.clone(), response);
                     state.permissions.insert(request, permission);
@@ -255,7 +275,10 @@ impl Session {
         match method {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
-            "session/prompt" => response_prompt(&mut state, id, result)?,
+            "session/prompt" => {
+                check_empty_prompt_stderr(&state, &self.connection, &result)?;
+                response_prompt(&mut state, id, result)?;
+            }
             _ => {}
         }
         Ok(())
@@ -478,4 +501,48 @@ fn response_prompt(state: &mut State, id: u64, result: Value) -> Result<()> {
     state.completed.push(completed);
 
     Ok(())
+}
+
+/// If an agent ends a prompt with zero messages and zero tools while stderr
+/// recorded a classified quota/auth/context/service failure, surface that
+/// failure instead of reporting a silent idle turn.
+fn check_empty_prompt_stderr(state: &State, connection: &Connection, result: &Value) -> Result<()> {
+    if result.get("stopReason").and_then(Value::as_str) != Some("end_turn") {
+        return Ok(());
+    }
+    let Some(turn) = state.active.as_ref() else {
+        return Ok(());
+    };
+    if !turn.messages.is_empty() || !turn.tools.is_empty() {
+        return Ok(());
+    }
+    let diagnostics = connection.diagnostics()?;
+    if diagnostics.stderr_prefix.is_empty() {
+        return Ok(());
+    }
+    let stderr_text = String::from_utf8_lossy(&diagnostics.stderr_prefix);
+    let Some(category) = crate::harness::failure_class::classify_text(&stderr_text) else {
+        return Ok(());
+    };
+    if !matches!(
+        category,
+        crate::harness::failure_class::FailureCategory::UsageLimit
+            | crate::harness::failure_class::FailureCategory::Authentication
+            | crate::harness::failure_class::FailureCategory::ContextWindow
+            | crate::harness::failure_class::FailureCategory::ServiceUnavailable
+    ) {
+        return Ok(());
+    }
+    let mut err = failure(
+        "ACP operation",
+        format!(
+            "{} (agent ended turn without output after reporting an error; original request is not replayed)",
+            category.summary()
+        ),
+    );
+    err.body = err.body.with_remedy(se_types::Remedy {
+        text: category.next_step("ACP"),
+        command: Some(se_types::Cmd::Manual),
+    });
+    Err(err)
 }

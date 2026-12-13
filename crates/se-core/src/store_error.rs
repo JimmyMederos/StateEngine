@@ -10,11 +10,15 @@ pub fn store_error(error: &StoreError) -> SeError {
     {
         return principal_name_conflict(error, project, name, existing);
     }
-    let subject = format!("store {:?}", error.code);
-    let reason = error.cause.clone();
-    let next_step = error.remedy.text.clone();
-    let mut mapped =
-        SeError::new(mapped_detail(error, subject, reason, next_step)).with_cause(error.clone());
+    let ctx = Fallback {
+        subject: format!("store {:?}", error.code),
+        reason: error.cause.clone(),
+        next_step: error.remedy.text.clone(),
+    };
+    let mut mapped = SeError::new(mapped_detail(error, ctx)).with_cause(error.clone());
+    if matches!(error.code, C::EventInvalid | C::BodyTooLarge) && !error.remedy.text.is_empty() {
+        mapped.body = mapped.body.with_remedy(error.remedy.clone());
+    }
     if matches!(
         error.detail,
         se_store::StoreDetail::NativeContention { .. } | se_store::StoreDetail::BusyWait { .. }
@@ -56,60 +60,71 @@ fn principal_name_conflict(
     .with_cause(error.clone())
 }
 
-fn mapped_detail(error: &StoreError, subject: String, reason: String, next_step: String) -> Detail {
+struct Fallback {
+    subject: String,
+    reason: String,
+    next_step: String,
+}
+
+fn mapped_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match error.code {
         C::Absent | C::ReferenceMissing => Detail::TargetUnknown(details::TargetUnknown {
-            subject,
-            reason,
-            next_step,
+            subject: ctx.subject,
+            reason: ctx.reason,
+            next_step: ctx.next_step,
         }),
-        C::Corrupt => corrupt_detail(error, subject, reason),
-        C::Busy | C::Backpressure => busy_detail(error, reason, next_step),
+        C::Corrupt => corrupt_detail(error, ctx.subject, ctx.reason),
+        C::Busy | C::Backpressure => busy_detail(error, ctx.reason, ctx.next_step),
         C::WriterClosed | C::NotReady | C::GenerationChanged => {
             Detail::RuntimeNotRunning(details::RuntimeNotRunning {
-                op: subject,
-                reason,
+                op: ctx.subject,
+                reason: ctx.reason,
             })
         }
         C::CursorInvalid | C::CursorStale => Detail::CursorInvalid(details::CursorInvalid {
-            reason,
+            reason: ctx.reason,
             next_step: "Remove or replace the invalid cursor used by this read.".into(),
         }),
-        C::LocationUnsafe => Detail::StateConflict(details::StateConflict {
-            subject,
-            reason,
-            next_step,
-        }),
-        C::DiskFull => disk_full_detail(error, reason),
-        C::TooNew | C::VersionUnsupported => {
-            version_too_new_detail(error, subject, reason, next_step)
-        }
-        C::MigrationRequired => migration_required_detail(error, subject, reason, next_step),
-        C::RevisionConflict => revision_conflict_detail(error, subject, reason, next_step),
-        C::ProjectRemoved => project_removed_detail(error, subject, reason, next_step),
-        C::MessageRateOverCap => message_rate_detail(error, subject, reason, next_step),
+        C::LocationUnsafe => conflict(ctx),
+        C::DiskFull => disk_full_detail(error, ctx.reason),
+        C::TooNew | C::VersionUnsupported => version_too_new_detail(error, ctx),
+        C::MigrationRequired => migration_required_detail(error, ctx),
+        C::RevisionConflict => revision_conflict_detail(error, ctx),
+        C::ProjectRemoved => project_removed_detail(error, ctx),
+        C::MessageRateOverCap => message_rate_detail(error, ctx),
         C::ScopeMismatch | C::CreatorControlRefused => {
+            let subject = match error.code {
+                C::ScopeMismatch => "project scope",
+                _ if ctx.reason.contains("delegat")
+                    || ctx.reason.contains("depth limit")
+                    || ctx.reason.contains("temporary") =>
+                {
+                    "delegation"
+                }
+                _ => "agent authority",
+            };
             Detail::CapabilityInvalid(details::CapabilityInvalid {
-                subject,
-                reason,
-                next_step,
+                subject: subject.into(),
+                reason: ctx.reason,
+                next_step: ctx.next_step,
             })
         }
         C::EventInvalid | C::BodyTooLarge => {
             Detail::UsageInvalidValue(details::UsageInvalidValue {
-                argument: subject,
-                got: reason,
-                expected: next_step,
+                argument: if error.code == C::EventInvalid {
+                    "event input"
+                } else {
+                    "request payload"
+                }
+                .into(),
+                got: "[redacted]".into(),
+                expected: ctx.reason,
             })
         }
-        C::CommitOutcomeUnknown => commit_outcome_detail(error, subject),
-        C::IdempotencyKeyReused => idempotency_reused_detail(error, subject, reason, next_step),
+        C::CommitOutcomeUnknown => commit_outcome_detail(error, ctx.subject),
+        C::IdempotencyKeyReused => idempotency_reused_detail(error, ctx),
         C::AlreadyExists | C::EventIdConflict | C::NaturalKeyConflict | C::InvalidTransition => {
-            Detail::StateConflict(details::StateConflict {
-                subject,
-                reason,
-                next_step,
-            })
+            conflict(ctx)
         }
         C::Unreadable
         | C::ApplicationMismatch
@@ -127,12 +142,20 @@ fn mapped_detail(error: &StoreError, subject: String, reason: String, next_step:
         | C::ErasurePlanChanged
         | C::ErasurePhysicalGuaranteeUnavailable => {
             Detail::SourceUnreadable(details::SourceUnreadable {
-                subject,
-                reason,
-                next_step,
+                subject: ctx.subject,
+                reason: ctx.reason,
+                next_step: ctx.next_step,
             })
         }
     }
+}
+
+fn conflict(ctx: Fallback) -> Detail {
+    Detail::StateConflict(details::StateConflict {
+        subject: ctx.subject,
+        reason: ctx.reason,
+        next_step: ctx.next_step,
+    })
 }
 
 fn corrupt_detail(error: &StoreError, subject: String, reason: String) -> Detail {
@@ -168,12 +191,7 @@ fn disk_full_detail(error: &StoreError, reason: String) -> Detail {
     })
 }
 
-fn version_too_new_detail(
-    error: &StoreError,
-    subject: String,
-    reason: String,
-    next_step: String,
-) -> Detail {
+fn version_too_new_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match &error.detail {
         se_store::StoreDetail::Version { found, maximum, .. } => {
             Detail::StoreTooNew(details::StoreTooNew {
@@ -181,20 +199,11 @@ fn version_too_new_detail(
                 supported: u64::from(*maximum),
             })
         }
-        _ => Detail::StateConflict(details::StateConflict {
-            subject,
-            reason,
-            next_step,
-        }),
+        _ => conflict(ctx),
     }
 }
 
-fn migration_required_detail(
-    error: &StoreError,
-    subject: String,
-    reason: String,
-    next_step: String,
-) -> Detail {
+fn migration_required_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match &error.detail {
         se_store::StoreDetail::Version { found, minimum, .. } => {
             Detail::StoreMigrationRequired(details::StoreMigrationRequired {
@@ -202,44 +211,26 @@ fn migration_required_detail(
                 to: u64::from(*minimum),
             })
         }
-        _ => Detail::StateConflict(details::StateConflict {
-            subject,
-            reason,
-            next_step,
-        }),
+        _ => conflict(ctx),
     }
 }
 
-fn revision_conflict_detail(
-    error: &StoreError,
-    subject: String,
-    reason: String,
-    next_step: String,
-) -> Detail {
+fn revision_conflict_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match &error.detail {
         se_store::StoreDetail::Conflict { expected, observed } => {
             Detail::RevisionConflict(details::RevisionConflict {
-                entity: subject,
+                entity: ctx.subject,
                 expected: format!("{expected:?}"),
                 current: observed
                     .map(|r| r.value.to_string())
                     .unwrap_or_else(|| "absent".into()),
             })
         }
-        _ => Detail::StateConflict(details::StateConflict {
-            subject,
-            reason,
-            next_step,
-        }),
+        _ => conflict(ctx),
     }
 }
 
-fn project_removed_detail(
-    error: &StoreError,
-    subject: String,
-    reason: String,
-    next_step: String,
-) -> Detail {
+fn project_removed_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match &error.detail {
         se_store::StoreDetail::ProjectRemoved { project, at } => {
             Detail::ProjectRemoved(details::ProjectRemoved {
@@ -247,20 +238,11 @@ fn project_removed_detail(
                 at: *at,
             })
         }
-        _ => Detail::StateConflict(details::StateConflict {
-            subject,
-            reason,
-            next_step,
-        }),
+        _ => conflict(ctx),
     }
 }
 
-fn message_rate_detail(
-    error: &StoreError,
-    subject: String,
-    reason: String,
-    next_step: String,
-) -> Detail {
+fn message_rate_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match &error.detail {
         se_store::StoreDetail::MessageRateOverCap {
             from,
@@ -275,11 +257,7 @@ fn message_rate_detail(
             limit: *limit,
             window_minutes: *window_minutes,
         }),
-        _ => Detail::StateConflict(details::StateConflict {
-            subject,
-            reason,
-            next_step,
-        }),
+        _ => conflict(ctx),
     }
 }
 
@@ -294,12 +272,7 @@ fn commit_outcome_detail(error: &StoreError, subject: String) -> Detail {
     })
 }
 
-fn idempotency_reused_detail(
-    error: &StoreError,
-    subject: String,
-    reason: String,
-    next_step: String,
-) -> Detail {
+fn idempotency_reused_detail(error: &StoreError, ctx: Fallback) -> Detail {
     match &error.detail {
         se_store::StoreDetail::Request {
             key,
@@ -310,9 +283,12 @@ fn idempotency_reused_detail(
             original_event: original_event.clone(),
         }),
         _ => Detail::SourceUnreadable(details::SourceUnreadable {
-            subject,
-            reason: format!("{reason}; retained key conflict has no original event"),
-            next_step,
+            subject: ctx.subject,
+            reason: format!(
+                "{}; retained key conflict has no original event",
+                ctx.reason
+            ),
+            next_step: ctx.next_step,
         }),
     }
 }

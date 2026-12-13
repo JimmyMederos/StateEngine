@@ -1,6 +1,7 @@
 //! One retained ACP conversation with a serialized input boundary and an owned
 //! update pump. Replayed history never enters the new-turn capture queue.
 mod events;
+mod replay;
 use super::{
     Connection, Incoming, Message, OfferFailure,
     client::{Client, Refusal},
@@ -8,9 +9,10 @@ use super::{
     permission::{
         Permission, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
     },
-    turn::{CapturedMessage, CompletedTurn, Turn, text},
+    turn::{ActiveProgress, CapturedMessage, CompletedTurn, Turn, text},
 };
 use crate::CallContext;
+use replay::{ExpectedTurn, append, normalize_expected, same_history};
 use se_types::{ErrorBody, Result, SeError};
 use serde_json::{Value, json};
 use std::{
@@ -42,6 +44,7 @@ pub struct Observation {
     pub permission_refusal: Option<PermissionRefusal>,
     pub conversation: Option<String>,
     pub active_input: Option<String>,
+    pub active_flushable: usize,
     pub cancelling: bool,
     pub phase_started: Option<std::time::Instant>,
     pub current_mode: Option<String>,
@@ -75,7 +78,7 @@ struct State {
     capabilities: Value,
     conversation: Option<String>,
     opening: bool,
-    loading: Option<Vec<CapturedMessage>>,
+    loading: Option<Vec<ExpectedTurn>>,
     replay: Vec<CapturedMessage>,
     replay_bytes: usize,
     provisional_conversation: Option<String>,
@@ -172,6 +175,7 @@ impl Session {
             permission_refusal: state.permission_refusal.clone(),
             conversation: state.conversation.clone(),
             active_input: state.active.as_ref().map(|v| v.input_key.clone()),
+            active_flushable: state.active.as_ref().map_or(0, Turn::flushable_order_len),
             cancelling: state.cancelling != Cancellation::None,
             phase_started: state.phase_started,
             current_mode: state.current_mode.clone(),
@@ -278,7 +282,7 @@ impl Session {
                     }
                     valid_id(id)?;
                     state.provisional_conversation = Some(id.into());
-                    state.loading = Some(normalize(expected));
+                    state.loading = Some(normalize_expected(expected));
                     (
                         "session/load",
                         json!({"sessionId":id,"cwd":cwd,"mcpServers":mcp_servers}),
@@ -498,6 +502,19 @@ impl Session {
         self.signal();
         Ok(())
     }
+    /// Snapshot permanently sealed items from the active turn after `from_order`.
+    pub fn active_progress(
+        &self,
+        input_key: &str,
+        from_order: usize,
+    ) -> Result<Option<ActiveProgress>> {
+        let state = self.lock()?;
+        Ok(state
+            .active
+            .as_ref()
+            .filter(|turn| turn.input_key == input_key)
+            .and_then(|turn| turn.active_progress(from_order)))
+    }
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
         self.lock()?
             .completed
@@ -714,51 +731,6 @@ fn session_matches(state: &State, params: &Value) -> Result<()> {
         ));
     }
     Ok(())
-}
-fn append(messages: &mut Vec<CapturedMessage>, role: &str, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    if let Some(last) = messages.last_mut()
-        && last.role == role
-    {
-        last.text.push_str(text);
-    } else {
-        messages.push(CapturedMessage {
-            role: role.into(),
-            text: text.into(),
-        });
-    }
-}
-fn normalize(messages: Vec<CapturedMessage>) -> Vec<CapturedMessage> {
-    let mut result = Vec::new();
-    for message in messages {
-        append(&mut result, &message.role, &message.text);
-    }
-    result
-}
-/// A loaded conversation must end with the latest captured exchange: the last
-/// user message and every reply after it, in order and with nothing after it.
-/// Roles must match exactly; text is compared after trimming surrounding
-/// whitespace, which providers add or drop when they replay a conversation.
-/// The match is anchored at the replay's own last user message, so a different
-/// conversation that once contained the same exchange earlier does not match.
-/// Messages before that boundary, such as a banner or a compaction summary that
-/// replaced older turns, are not compared.
-fn same_history(expected: &[CapturedMessage], replay: &[CapturedMessage]) -> bool {
-    let latest = expected.iter().rposition(|message| message.role == "user");
-    // Nothing the user said was captured, so the replay must not invent any.
-    if latest.is_none() && replay.iter().any(|message| message.role == "user") {
-        return false;
-    }
-    let tail = &expected[latest.unwrap_or(0)..];
-    replay.len() >= tail.len()
-        && replay[replay.len() - tail.len()..]
-            .iter()
-            .zip(tail)
-            .all(|(seen, wanted)| {
-                seen.role == wanted.role && seen.text.trim() == wanted.text.trim()
-            })
 }
 
 fn http_mcp_allowed(state: &State, unadvertised: bool) -> bool {

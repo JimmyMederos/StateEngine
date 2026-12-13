@@ -33,53 +33,45 @@ impl CommonArgs {
         if act_as.is_some() && !name.starts_with("meta.") {
             se_core::external_seat::check_operation(name)?;
         }
-        let mut selections = match name {
-            "continuity.resume" => CliSelections {
-                preview: text(m, "preview"),
-                resume_agent: text(m, "agent"),
-                ..CliSelections::default()
-            },
-            "project.status" => CliSelections {
-                status_all: !path.is_empty() && flag(m, "all"),
-                ..CliSelections::default()
-            },
-            "working_state.get" | "working_state.set" | "agent.show" | "history.list"
-            | "history.search" => CliSelections {
-                agent: text(m, "agent"),
-                ..CliSelections::default()
-            },
-            "agent.launch" => CliSelections {
-                agent: text(m, "agent"),
-                launch_provider: text(m, "provider")
+        let mut selections = CliSelections::default();
+        match name {
+            "continuity.resume" => {
+                selections.preview = text(m, "preview");
+                selections.resume_agent = text(m, "agent");
+            }
+            "project.status" => selections.status_all = !path.is_empty() && flag(m, "all"),
+            "working_state.get" => {
+                selections.agent = text(m, "agent").or_else(|| {
+                    m.try_get_one::<String>("agent_flag")
+                        .ok()
+                        .flatten()
+                        .cloned()
+                });
+            }
+            "working_state.set" | "agent.show" | "agent.wake" | "history.list"
+            | "history.search" => selections.agent = text(m, "agent"),
+            "agent.launch" => {
+                selections.agent = text(m, "agent");
+                selections.launch_provider = text(m, "provider")
                     .map(|value| {
                         serde_json::from_value(serde_json::Value::String(value))
                             .map_err(|_| SeError::invalid("provider", provider_list()))
                     })
-                    .transpose()?,
-                ..CliSelections::default()
-            },
-            "agent.stop" => CliSelections {
-                agent: text(m, "agent"),
-                control_all: flag(m, "all"),
-                stop_release: flag(m, "release"),
-                ..CliSelections::default()
-            },
-            "agent.wake" => CliSelections {
-                agent: text(m, "agent"),
-                ..CliSelections::default()
-            },
-            "project.remove" => CliSelections {
-                control_all: flag(m, "all"),
-                ..CliSelections::default()
-            },
-            "message.list" => CliSelections {
-                mail_to: text(m, "to"),
-                mail_list: true,
-                mail_follow: flag(m, "follow"),
-                ..CliSelections::default()
-            },
-            _ => CliSelections::default(),
-        };
+                    .transpose()?;
+            }
+            "agent.stop" => {
+                selections.agent = text(m, "agent");
+                selections.control_all = flag(m, "all");
+                selections.stop_release = flag(m, "release");
+            }
+            "project.remove" => selections.control_all = flag(m, "all"),
+            "message.list" => {
+                selections.mail_to = text(m, "to");
+                selections.mail_list = true;
+                selections.mail_follow = flag(m, "follow");
+            }
+            _ => {}
+        }
         selections.act_as = act_as;
         selections.validate()?;
         Ok(Self {
@@ -114,18 +106,25 @@ fn many(m: &ArgMatches, id: &str) -> Vec<String> {
         .map(|v| v.cloned().collect())
         .unwrap_or_default()
 }
-fn value(id: &'static str) -> Arg {
+pub(crate) fn value(id: &'static str) -> Arg {
     Arg::new(id)
         .long(id)
         .num_args(1)
         .allow_negative_numbers(true)
         .value_parser(clap::builder::NonEmptyStringValueParser::new())
 }
-fn toggle(id: &'static str) -> Arg {
+pub(crate) fn toggle(id: &'static str) -> Arg {
     Arg::new(id).long(id).action(ArgAction::SetTrue)
 }
-fn positional(id: &'static str, index: usize, required: bool) -> Arg {
+pub(crate) fn positional(id: &'static str, index: usize, required: bool) -> Arg {
     Arg::new(id).index(index).required(required)
+}
+pub(crate) fn bare_command(name: &'static str, about: &'static str) -> Command {
+    Command::new(name)
+        .about(about)
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .disable_help_subcommand(true)
 }
 /// Provider set phrasing for help text and invalid-value errors. The
 /// `--provider` value parsers keep grapt accepted in every build because the
@@ -204,11 +203,7 @@ pub fn output_global_args() -> [Arg; 6] {
 }
 
 pub fn cli_command() -> Command {
-    let mut root = Command::new("se")
-        .about("StateEngine — durable agent work and context")
-        .disable_help_flag(true)
-        .disable_version_flag(true)
-        .disable_help_subcommand(true)
+    let mut root = bare_command("se", "StateEngine — durable agent work and context")
         .arg(
             Arg::new("version")
                 .long("version")
@@ -238,79 +233,7 @@ pub fn cli_command() -> Command {
     }
     // MCP, external-seat lifecycle, blocking mail wait and external turn state
     // are dedicated host transports rather than store catalogue operations.
-    transport_commands(root)
-}
-fn transport_commands(root: Command) -> Command {
-    let root = root.mut_subcommand("msg", |msg| {
-        msg.subcommand(
-            Command::new("wait")
-                .about("Block on the host's recipient-scoped mail registry until mail arrives or the seat closes")
-                .disable_help_flag(true)
-                .disable_version_flag(true)
-                .disable_help_subcommand(true)
-                .arg(value("after").help("Cursor returned by a previous wait"))
-                .arg(value("timeout").help("Wait timeout in seconds (1..=300; default 25)")),
-        )
-        .subcommand(
-            Command::new("activity")
-                .about("Report an external seat's turn state so `se msg wait` holds mail while it is busy")
-                .disable_help_flag(true)
-                .disable_version_flag(true)
-                .disable_help_subcommand(true)
-                .arg(
-                    Arg::new("state")
-                        .required(true)
-                        .value_parser(["busy", "idle"])
-                        .help("busy when a turn starts, idle when it ends"),
-                ),
-        )
-    });
-    root.subcommand(
-        Command::new("external")
-            .about("Manage owner-approved external seats (Owner authority outside StateEngine agent trees)")
-            .disable_help_flag(true)
-            .disable_version_flag(true)
-            .disable_help_subcommand(true)
-            .subcommand(
-                Command::new("list")
-                    .about("List pending external seat claims and active external leases")
-                    .disable_help_flag(true)
-                    .disable_version_flag(true)
-                    .disable_help_subcommand(true),
-            )
-            .subcommand(
-                Command::new("approve")
-                    .about("Approve a pending external seat claim once")
-                    .disable_help_flag(true)
-                    .disable_version_flag(true)
-                    .disable_help_subcommand(true)
-                    .arg(positional("target", 1, true).help(
-                        "Pending claim ID, or the agent name or ID whose one pending claim to approve (use the agent ID if its name looks like a claim ID)",
-                    )),
-            )
-            .subcommand(
-                Command::new("revoke")
-                    .about("Revoke an active external seat")
-                    .disable_help_flag(true)
-                    .disable_version_flag(true)
-                    .disable_help_subcommand(true)
-                    .arg(
-                        positional("agent", 1, true)
-                            .help("Agent name or ID whose active external seat to revoke"),
-                    ),
-            ),
-    )
-    .subcommand(
-        Command::new("mcp")
-            .about("Serve session tools over newline-delimited JSON-RPC on stdin/stdout")
-            .disable_help_flag(true)
-            .disable_version_flag(true)
-            .disable_help_subcommand(true)
-            .arg(toggle("stdio").help("Read JSON-RPC on stdin and write replies on stdout"))
-            .arg(toggle("require-approval").help(
-                "With --as, wait for `se external approve` even when this bridge is the verified Owner",
-            )),
-    )
+    crate::transport::commands(root)
 }
 fn insert(command: Command, path: &[&'static str], name: &str, hidden: bool) -> Command {
     let Some((head, tail)) = path.split_first() else {
@@ -326,11 +249,7 @@ fn insert(command: Command, path: &[&'static str], name: &str, hidden: bool) -> 
     if command.find_subcommand(head).is_some() {
         command.mut_subcommand(*head, update)
     } else {
-        let mut child = Command::new(*head)
-            .hide(hidden)
-            .disable_help_flag(true)
-            .disable_version_flag(true)
-            .disable_help_subcommand(true);
+        let mut child = bare_command(head, "").hide(hidden);
         if let Some(summary) = help::group(head) {
             child = child.about(summary);
         }
@@ -696,9 +615,7 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
                     .default_value("20")
                     .help("Maximum recent entries per context section"),
             ),
-        "working_state.get" => {
-            c.arg(value("agent").help("Saved agent name or ID whose working state the owner reads"))
-        }
+        "working_state.get" => working_state_get_command(c),
         "session.publish_turn" => c.arg(positional("turn", 1, true).help(
             "The turn as one JSON object with the stateengine_session_publish_turn fields; --key supplies idempotency_key, and \"body_text\":\"-\" reads the body from stdin",
         )),
@@ -730,6 +647,23 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
         _ => c,
     }
 }
+fn working_state_get_command(c: Command) -> Command {
+    let help = "Saved agent name or ID whose working state the owner reads";
+    c.arg(value("agent").help(help)).subcommand(
+        bare_command("get", "Read an agent's saved working notes")
+            .arg(
+                positional("agent", 1, false)
+                    .conflicts_with("agent_flag")
+                    .help(help),
+            )
+            .arg(
+                value("agent_flag")
+                    .long("agent")
+                    .value_name("AGENT")
+                    .help(help),
+            ),
+    )
+}
 pub fn selected_meta(matches: &ArgMatches) -> Result<&'static se_core::registry::OpMeta> {
     let (path, m) = deepest(matches);
     if flag(m, "version") {
@@ -743,6 +677,9 @@ pub fn selected_meta(matches: &ArgMatches) -> Result<&'static se_core::registry:
     }
     if is_group(&path) {
         return Ok(&MetaHelp::META);
+    }
+    if path.len() == 2 && path[0] == "working-state" && path[1] == "get" {
+        return Ok(&WorkingStateGet::META);
     }
     let same_path = |meta: &se_core::registry::OpMeta| {
         matches!(meta.cli,

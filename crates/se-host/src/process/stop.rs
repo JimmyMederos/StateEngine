@@ -685,7 +685,7 @@ fn one_shot_outcome_detail(work: &Work, base: &str) -> String {
             push_unique("protocol failure", &failure.message());
         }
         if let Some(refusal) = observed.permission_refusal {
-            push_unique("permission refused", refusal.reason);
+            push_unique("permission refused", &refusal.reason);
         }
     }
     if let Some(binding) = &work.binding

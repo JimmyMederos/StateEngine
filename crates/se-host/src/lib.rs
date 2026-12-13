@@ -73,6 +73,11 @@ pub mod launch_permissions;
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 mod process;
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+pub use process::unoffered_wake_hint;
 pub mod project_instructions;
 #[cfg(all(
     feature = "listener",

@@ -49,10 +49,8 @@ pub(super) fn list(value: &RemoteListOutput, out: &mut impl Write) -> io::Result
     super::read::omissions(&value.agents, out)
 }
 pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Result<()> {
-    writeln!(
-        out,
-        "Watch: durable = committed history; provisional/live = uncommitted observation."
-    )?;
+    let header = "Watch: durable = committed history; provisional/live = uncommitted observation.";
+    writeln!(out, "{header}")?;
     for record in &value.records {
         match record {
             RemoteWatchRecord::Snapshot { view } => list(&view.body, out)?,
@@ -105,11 +103,12 @@ pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Resu
         omission(&value.omitted_records),
         value.reset_required
     )?;
-    writeln!(
-        out,
-        "  Continue with --cursors {} (disconnect leaves agents working)",
-        encode_watch_cursors(&value.cursors).map_err(io::Error::other)?
-    )
+    let tail = match value.cursors.len() {
+        0 => "Disconnect leaves agents working.".into(),
+        1 => "Watch cursor retained (1 target; use --json to inspect).".into(),
+        n => format!("Watch cursors retained ({n} targets; use --json to inspect)."),
+    };
+    writeln!(out, "  {tail}")
 }
 pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(

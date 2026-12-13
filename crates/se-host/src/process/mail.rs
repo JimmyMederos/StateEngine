@@ -12,9 +12,28 @@ pub(super) mod diagnostic;
 mod notice;
 mod reconcile;
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum TurnState {
+    #[default]
+    Busy,
+    Idle,
+    Failed,
+}
+impl TurnState {
+    pub(super) fn is_idle(self) -> bool {
+        self == Self::Idle
+    }
+    pub(super) fn is_failed(self) -> bool {
+        self == Self::Failed
+    }
+    pub(super) fn settled_for_one_shot(self) -> bool {
+        matches!(self, Self::Idle | Self::Failed)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    pub idle: bool,
+    pub turn: TurnState,
     pub flight: Option<Flight>,
     pub seen: Vec<se_types::MessageId>,
     pub backlog: bool,
@@ -139,7 +158,7 @@ impl LaunchCoordinator {
             // Attended mode consumes the same durable unread view.
             return Ok(());
         }
-        if (!grapt && !work.mail.idle) || work.mail.flight.is_some() {
+        if (!grapt && !work.mail.turn.is_idle()) || work.mail.flight.is_some() {
             return Ok(());
         }
         if let Some(managed) = &work.grapt
@@ -369,7 +388,11 @@ impl LaunchCoordinator {
         });
         // A proved zero-byte failure did not start a turn; retain eligibility
         // for an explicit same-key retry wake.
-        work.mail.idle = no_input;
+        work.mail.turn = if no_input {
+            TurnState::Idle
+        } else {
+            TurnState::Busy
+        };
         let observed = self.reconcile_mail(work, target, deadline).await;
         match (observed, failure) {
             (Err(record), Some(original)) => Err(record.with_cause(original)),

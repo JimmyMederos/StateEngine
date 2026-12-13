@@ -6,9 +6,13 @@ use se_core::ops::{
 };
 use std::io::{self, Write};
 
-pub fn launch(value: &LaunchReply, out: &mut impl Write) -> io::Result<()> {
+pub fn launch_at(
+    value: &LaunchReply,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let value = match value {
-        LaunchReply::Running(value) => return running(value, out),
+        LaunchReply::Running(value) => return running(value, home, out),
         LaunchReply::Pending(value) => value,
     };
     let state = match value.state {
@@ -59,7 +63,11 @@ pub fn launch(value: &LaunchReply, out: &mut impl Write) -> io::Result<()> {
 }
 
 /// Summarize what the active preset allows headless Claude to run, matching `se init`.
-fn headless_approval_note(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
+fn headless_approval_note(
+    value: &LaunchResult,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     use se_config::config_policy::Preset;
     if value.provider != se_types::Provider::Claude
         || value.surface != "headless"
@@ -67,25 +75,36 @@ fn headless_approval_note(value: &LaunchResult, out: &mut impl Write) -> io::Res
     {
         return Ok(());
     }
-    let summary = match value.permission_profile.preset {
-        Preset::Locked => {
-            "Preset locked: this headless agent reads and searches only; file edits and shell commands are refused. Change it with se init --preset default|full or set preset under"
-        }
-        Preset::Default => {
-            "Preset default: this headless agent edits files and runs only detected project test commands; other shell commands are refused. Change it with se init --preset full or set preset = \"full\" under"
-        }
-        Preset::Full => {
-            "Preset full: this headless agent edits files and runs shell commands. Change it with se init --preset default|locked or set preset under"
-        }
+    let se = super::se_prefix(home);
+    let (label, rules, change) = match value.permission_profile.preset {
+        Preset::Locked => (
+            "locked",
+            "reads and searches only; file edits and shell commands are refused",
+            "default|full or set preset",
+        ),
+        Preset::Default => (
+            "default",
+            "edits files and runs only detected project test commands; other shell commands are refused",
+            "full or set preset = \"full\"",
+        ),
+        Preset::Full => (
+            "full",
+            "edits files and runs shell commands",
+            "default|locked or set preset",
+        ),
     };
     writeln!(
         out,
-        "{summary} [profiles.{}] in config.toml.",
+        "Preset {label}: this headless agent {rules}. Change it with {se} init --preset {change} under [profiles.{}] in config.toml.",
         value.permission_profile.name
     )
 }
 
-fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
+fn running(
+    value: &LaunchResult,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(
         out,
         "Agent {}: {} ({}, {})",
@@ -111,7 +130,7 @@ fn running(value: &LaunchResult, out: &mut impl Write) -> io::Result<()> {
         )?;
     }
     write::profile(&value.permission_profile, out)?;
-    headless_approval_note(value, out)?;
+    headless_approval_note(value, home, out)?;
     writeln!(
         out,
         "Model: {}",

@@ -177,8 +177,8 @@ impl SqliteSnapshot {
         if matches!(state, "open" | "working" | "blocked") {
             return self.is_assignment_captain(agent);
         }
-        let recorded: Actor = codec::field(&codec::facts(&self.db, last_seq)?, "captain")?;
-        Ok(recorded == Actor::Agent(agent.clone()))
+        let recorded: Option<Actor> = codec::field(&codec::facts(&self.db, last_seq)?, "captain")?;
+        Ok(recorded.as_ref() == Some(&Actor::Agent(agent.clone())))
     }
 
     pub(super) fn assignment_visible(&self, id: &EventId, agent: &AgentId) -> StoreResult<bool> {

@@ -466,6 +466,24 @@ impl Connection {
                         .map_err(|_| failure("ACP requests", "poisoned state"))?
                         .is_empty()
                     {
+                        let stderr_category = self.diagnostics.lock().ok().and_then(|d| {
+                            let text = String::from_utf8_lossy(&d.stderr_prefix);
+                            crate::harness::failure_class::classify_text(&text)
+                        });
+                        if let Some(category) = stderr_category {
+                            let mut err = failure(
+                                "ACP connection",
+                                format!(
+                                    "{} (provider exited before answering; original request is not replayed)",
+                                    category.summary()
+                                ),
+                            );
+                            err.body = err.body.with_remedy(se_types::Remedy {
+                                text: category.next_step("ACP"),
+                                command: Some(se_types::Cmd::Manual),
+                            });
+                            return Err(err);
+                        }
                         return Err(failure(
                             "ACP connection",
                             "protocol EOF; unsettled requests retain uncertain input",

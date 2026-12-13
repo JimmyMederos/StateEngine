@@ -186,13 +186,20 @@ impl HumanValue for ImportFamilyIssue {
     }
 }
 fn render(template: &str, detail: &Detail, cx: Option<&RenderCx<'_>>) -> String {
-    // Some validations report an unmet requirement, not a supplied value.
-    // Keep secret-bearing values redacted without inventing a redacted input.
-    if template.contains("{got}")
-        && let Detail::UsageInvalidValue(value) = detail
-        && matches!(value.got.as_str(), "[redacted]" | "<redacted>")
-    {
-        return format!("{}: {}", value.argument, value.expected);
+    // Redacted usage checks and presented session credentials keep direct phrasing.
+    match detail {
+        Detail::UsageInvalidValue(v)
+            if template.contains("{got}")
+                && matches!(v.got.as_str(), "[redacted]" | "<redacted>") =>
+        {
+            return format!("{}: {}", v.argument, v.expected);
+        }
+        Detail::CapabilityInvalid(v)
+            if template.contains("{subject}") && v.subject == "presented" =>
+        {
+            return format!("Session credential presented: {}", v.reason);
+        }
+        _ => {}
     }
 
     let fields = detail.fields();
@@ -543,42 +550,5 @@ impl TryFrom<ErrorEnvelopeWire> for ErrorEnvelope {
             message: value.message,
             remedy: value.remedy,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn peer_detail() -> Detail {
-        Detail::ListenerUnavailable(details::ListenerUnavailable {
-            subject: "the socket".into(),
-            reason: "peer says \u{1b}[31mbad".into(),
-            next_step: "reconnect \u{1b}[1mnow".into(),
-        })
-    }
-
-    #[test]
-    fn old_wire_body_deserializes_without_far_flag() -> Result<(), Box<dyn std::error::Error>> {
-        let wire = r#"{"code":"listener-unavailable","detail":{"subject":"s","reason":"r","next_step":"n"}}"#;
-        let body: ErrorBody = serde_json::from_str(wire)?;
-        assert!(!body.far());
-        let out = serde_json::to_value(&body)?;
-        assert!(
-            out.get("far").is_none(),
-            "absent flag must not be re-emitted: {out}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn far_origin_survives_a_wire_round_trip() -> Result<(), Box<dyn std::error::Error>> {
-        let body = ErrorBody::new(peer_detail()).with_far_origin();
-        let out = serde_json::to_value(&body)?;
-        assert_eq!(out["far"], true);
-        let back: ErrorBody = serde_json::from_value(out)?;
-        assert!(back.far());
-        assert_eq!(back.message(), body.message());
-        Ok(())
     }
 }

@@ -187,6 +187,14 @@ pub(super) fn agents(
         if let Some(activity) = &agent.provider_activity {
             super::read::provider::activity(activity, &format!("{indent}  "), out)?;
         }
+        if let Some(runtime) = agent.acp_runtime.as_ref().filter(|runtime| {
+            matches!(
+                runtime,
+                se_types::Read::Present { .. } | se_types::Read::Unreadable { .. }
+            )
+        }) {
+            super::acp::runtime(runtime, &format!("{indent}  "), out)?;
+        }
         if let Some(runtime) = &agent.grapt_runtime {
             super::read::grapt::runtime(runtime, &format!("{indent}  "), out)?;
         }
@@ -212,7 +220,11 @@ pub(super) fn agents(
     Ok(())
 }
 
-pub fn harness(value: &se_core::ops::HarnessAddOutput, out: &mut impl Write) -> io::Result<()> {
+pub fn harness_at(
+    value: &se_core::ops::HarnessAddOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(
         out,
         "Harness {} saved in {}",
@@ -229,9 +241,10 @@ pub fn harness(value: &se_core::ops::HarnessAddOutput, out: &mut impl Write) -> 
         "Launch profile {} is mapped to the agent's native default; launch checks that the agent speaks ACP and reports its permissions.",
         value.profile
     )?;
+    let se = super::se_prefix(home);
     writeln!(
         out,
-        "Next: se init --harness {name} for a new project, or se agent add NAME --harness {name}",
+        "Next: {se} init --harness {name} for a new project, or {se} agent add NAME --harness {name}",
         name = value.name
     )
 }
@@ -250,17 +263,20 @@ pub fn harness_list(
         return Ok(());
     }
     for entry in &value.harnesses {
-        let kind = match entry.kind {
-            se_core::ops::HarnessEntryKind::Builtin => "built-in",
-            se_core::ops::HarnessEntryKind::Configured => "configured",
-            se_core::ops::HarnessEntryKind::Preset => "preset",
+        use se_core::ops::{HarnessAvailability as Avail, HarnessEntryKind as Kind};
+        let (kind, configured) = match entry.kind {
+            Kind::Builtin => (
+                "built-in",
+                if entry.configured { ", configured" } else { "" },
+            ),
+            Kind::Configured => ("configured", ""),
+            Kind::Preset => ("preset", if entry.configured { ", configured" } else { "" }),
         };
         let status = match entry.status {
-            se_core::ops::HarnessAvailability::Available => "available",
-            se_core::ops::HarnessAvailability::NotFound => "not-found",
-            se_core::ops::HarnessAvailability::Unavailable => "unavailable",
+            Avail::Available => "available",
+            Avail::NotFound => "not-found",
+            Avail::Unavailable => "unavailable",
         };
-        let configured = if entry.configured { ", configured" } else { "" };
         writeln!(
             out,
             "  {} ({}) — [{kind}{configured}] {status}",

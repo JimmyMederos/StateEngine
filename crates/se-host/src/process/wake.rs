@@ -49,7 +49,7 @@ fn offers_for<R: Snapshot>(
         result.extend(
             page.items()
                 .iter()
-                .filter(|event| matches!(event.body, EventBody::EffectOffered { .. }))
+                .filter(|e| matches!(e.body, EventBody::EffectOffered { .. }))
                 .cloned(),
         );
         if let Some(next) = page.next() {
@@ -92,10 +92,8 @@ impl LaunchCoordinator {
             session: Some(job.session.clone()),
             generation: self.store.generation.get(),
         };
-        let agent = plan.agent.id.clone();
-        let session = job.session.clone();
-        let base_agent = agent.clone();
-        let base_session = session.clone();
+        let (agent, session) = (plan.agent.id.clone(), job.session.clone());
+        let (base_agent, base_session) = (agent.clone(), session.clone());
         let baseline: Vec<se_store::StorePosition> = self
             .store
             .read(admission.clone(), deadline, move |cx| {
@@ -180,9 +178,9 @@ impl LaunchCoordinator {
             .read(admission, deadline, |cx| {
                 use se_store::ChiefSnapshot;
                 let attached = cx.read.project_chief().map_err(|e| store_error(&e))?;
-                let captain = cx.read.active_captain().map_err(|e| store_error(&e))?;
+                let raw = cx.read.active_captain().map_err(|e| store_error(&e))?;
                 let captain = scope::require_present(
-                    captain,
+                    raw,
                     "captain",
                     "Run se up or restore access to the project store, then retry.",
                 )?;
@@ -217,8 +215,7 @@ impl LaunchCoordinator {
     async fn await_offer(&self, wait: &WakeWait<'_>) -> Result<WakeResult> {
         let mut latest_negative: Option<OfferReport> = None;
         loop {
-            let loop_agent = wait.agent.clone();
-            let loop_session = wait.session.clone();
+            let (loop_agent, loop_session) = (wait.agent.clone(), wait.session.clone());
             let newest: Option<StoredEvent> = match self
                 .store
                 .read(wait.admission.clone(), &wait.stage, move |cx| {
@@ -234,19 +231,19 @@ impl LaunchCoordinator {
             }
             .filter(|event| !wait.baseline.contains(&event.position));
             if let Some(event) = newest {
-                let offer = classify_offer(&event);
-                if let Some(offer) = offer.positive {
-                    return Ok(WakeResult {
-                        outcome: WakeOutcome::Offered,
-                        agent: wait.plan.agent.clone(),
-                        lifecycle: wait.lifecycle.clone(),
-                        offer: Some(offer),
-                        detail: None,
-                        remedy: None,
-                    });
-                }
-                if let Some(report) = offer.negative {
-                    latest_negative = Some(report);
+                match classify_offer(&event) {
+                    Some(Ok(offer)) => {
+                        return Ok(WakeResult {
+                            outcome: WakeOutcome::Offered,
+                            agent: wait.plan.agent.clone(),
+                            lifecycle: wait.lifecycle.clone(),
+                            offer: Some(offer),
+                            detail: None,
+                            remedy: None,
+                        });
+                    }
+                    Some(Err(report)) => latest_negative = Some(report),
+                    None => {}
                 }
             }
             if wait.job.settled.load(Ordering::Acquire) {
@@ -278,7 +275,20 @@ impl LaunchCoordinator {
                 );
                 if explain
                     && let Ok(state) = wait.job.state.try_lock()
-                    && let Some((detail, remedy)) = unoffered_reason(&state, wait.plan)
+                    && state.grapt.is_none()
+                    && !state
+                        .binding
+                        .as_ref()
+                        .and_then(|b| b.get::<crate::harness::ClaudeBinding>())
+                        .is_some_and(|b| b.attended)
+                    && let Some((detail, remedy)) = unoffered_wake_hint(
+                        &wait.plan.agent.id,
+                        &wait.plan.project.id,
+                        &self.options.home,
+                        state.mail.flight.as_ref().map(super::mail::Flight::offered),
+                        state.mail.turn.is_idle(),
+                        state.mail.turn.is_failed(),
+                    )
                 {
                     result.detail = Some(detail);
                     result.remedy = Some(remedy);
@@ -298,36 +308,58 @@ impl LaunchCoordinator {
         ))
     }
 }
-/// Why the finished delivery pass left headless provider mail unoffered,
-/// read from the supervisor's own delivery state.
-fn unoffered_reason(state: &owned::Work, plan: &WakePlan) -> Option<(String, String)> {
-    let attended = state
-        .binding
-        .as_ref()
-        .and_then(|binding| binding.get::<crate::harness::ClaudeBinding>())
-        .is_some_and(|binding| binding.attended);
-    if state.grapt.is_some() || attended {
-        return None;
-    }
-    let (agent, project) = (&plan.agent.id, &plan.project.id);
-    let stop = AgentCommand::stop(agent, None, Some(project)).command;
-    let launch = AgentCommand::launch(agent, None, Some(project), false).command;
-    match &state.mail.flight {
-        Some(flight) if flight.offered() => Some((
-            "an earlier mail notice was offered and neither its receipt nor a read of that mail is recorded yet; newer mail is offered after that".into(),
-            format!(
-                "Wait for the agent to read its inbox, or run `{stop}` then `{launch}` to offer all unread mail again."
+/// Why the finished delivery pass left headless provider mail unoffered.
+pub fn unoffered_wake_hint(
+    agent: &se_types::AgentId,
+    project: &se_types::ProjectId,
+    home: &std::path::Path,
+    flight_offered: Option<bool>,
+    idle: bool,
+    binding_failed: bool,
+) -> Option<(String, String)> {
+    let status_check = match AgentCommand::home_argument(home) {
+        Some("") => "Check `se status` for the failure".to_owned(),
+        Some(value) => match AgentCommand::quoted_word(value) {
+            Some(quoted) => format!("Check `se --home {quoted} status` for the failure"),
+            None => format!(
+                "Check status for this home ({}) for the failure",
+                AgentCommand::HOME_UNAVAILABLE
             ),
-        )),
-        Some(_) => None,
-        None if !state.mail.idle => Some((
-            "the provider is in the middle of a turn; mail is offered when that turn ends".into(),
-            format!(
-                "Wait for the turn to end, or run `{stop}` then `{launch}` to end the turn and offer the mail; the stop interrupts its current work."
-            ),
-        )),
-        None => None,
-    }
+        },
+        None => format!(
+            "Check status for this home ({}) for the failure",
+            AgentCommand::HOME_UNAVAILABLE
+        ),
+    };
+    let (detail, wait_msg, tail) = match flight_offered {
+        Some(true) => (
+            "an earlier mail notice was offered and neither its receipt nor a read of that mail is recorded yet; newer mail is offered after that",
+            "Wait for the agent to read its inbox",
+            "to offer all unread mail again.",
+        ),
+        None if binding_failed => (
+            "the running session recorded a failure and cannot receive mail",
+            status_check.as_str(),
+            "to start a fresh session and offer pending mail.",
+        ),
+        None if !idle => (
+            "the provider is in the middle of a turn; mail is offered when that turn ends",
+            "Wait for the turn to end",
+            "to end the turn and offer the mail; the stop interrupts its current work.",
+        ),
+        _ => return None,
+    };
+    let restart = match (
+        AgentCommand::stop_in_home(agent, home, project),
+        AgentCommand::launch_in_home(agent, home, project, false),
+    ) {
+        (Some(stop), Some(launch)) => format!("run `{}` then `{}`", stop.command, launch.command),
+        _ => format!(
+            "stop and relaunch {agent} for this home ({})",
+            AgentCommand::HOME_UNAVAILABLE
+        ),
+    };
+    Some((detail.into(), format!("{wait_msg}, or {restart} {tail}")))
 }
 struct WakeWait<'a> {
     plan: &'a WakePlan,
@@ -341,7 +373,6 @@ struct WakeWait<'a> {
     notified: std::time::Instant,
 }
 fn wake_refused(agent: &se_types::Named<se_types::AgentId>) -> WakeResult {
-    let name = agent.name.clone();
     WakeResult {
         outcome: WakeOutcome::Refused,
         agent: agent.clone(),
@@ -351,74 +382,58 @@ fn wake_refused(agent: &se_types::Named<se_types::AgentId>) -> WakeResult {
             lifecycle: None,
         },
         offer: None,
-        detail: Some(format!("agent {name} has no running process on this host")),
-        remedy: Some(format!("Launch {name} so it can read its pending mail.")),
+        detail: Some(format!(
+            "agent {} has no running process on this host",
+            agent.name
+        )),
+        remedy: Some(format!(
+            "Launch {} so it can read its pending mail.",
+            agent.name
+        )),
     }
 }
-struct Classified {
-    positive: Option<WakeOffer>,
-    negative: Option<OfferReport>,
+fn offer(kind: &str, transport: Option<&str>, bytes: Option<u64>, at: Option<i64>) -> WakeOffer {
+    WakeOffer {
+        kind: kind.into(),
+        transport: transport.map(str::to_owned),
+        bytes,
+        observed_at_us: at,
+    }
 }
-/// A positive report is an accepted offer; held, failed and unknown reports
-/// are committed attempts without acceptance, reported as pending.
-fn classify_offer(event: &StoredEvent) -> Classified {
+/// A positive report is an accepted offer (`Ok`); held, failed and unknown
+/// reports are committed attempts without acceptance (`Err`), reported pending.
+fn classify_offer(event: &StoredEvent) -> Option<std::result::Result<WakeOffer, OfferReport>> {
     let EventBody::EffectOffered { evidence, .. } = &event.body else {
-        return Classified {
-            positive: None,
-            negative: None,
-        };
+        return None;
     };
-    match evidence {
-        OfferEvidence::Committed(_) => Classified {
-            positive: Some(WakeOffer {
-                kind: "committed-event".into(),
-                transport: None,
-                bytes: None,
-                observed_at_us: None,
-            }),
-            negative: None,
+    Some(match evidence {
+        OfferEvidence::Committed(_) => Ok(offer("committed-event", None, None, None)),
+        OfferEvidence::Observed(o) => match &o.report {
+            OfferReport::TransportWritten { transport, bytes } => Ok(offer(
+                "transport-written",
+                Some(transport_name(transport)),
+                Some(*bytes),
+                Some(o.observed_at_us),
+            )),
+            OfferReport::VendorReported { provider, .. } => Ok(offer(
+                "vendor-reported",
+                Some(provider.id()),
+                None,
+                Some(o.observed_at_us),
+            )),
+            OfferReport::NativeAdmitted { .. } => {
+                Ok(offer("native-admitted", None, None, Some(o.observed_at_us)))
+            }
+            negative => Err(negative.clone()),
         },
-        OfferEvidence::Observed(observed) => match &observed.report {
-            OfferReport::TransportWritten { transport, bytes } => Classified {
-                positive: Some(WakeOffer {
-                    kind: "transport-written".into(),
-                    transport: Some(transport_name(transport)),
-                    bytes: Some(*bytes),
-                    observed_at_us: Some(observed.observed_at_us),
-                }),
-                negative: None,
-            },
-            OfferReport::VendorReported { provider, .. } => Classified {
-                positive: Some(WakeOffer {
-                    kind: "vendor-reported".into(),
-                    transport: Some(provider.id().into()),
-                    bytes: None,
-                    observed_at_us: Some(observed.observed_at_us),
-                }),
-                negative: None,
-            },
-            OfferReport::NativeAdmitted { .. } => Classified {
-                positive: Some(WakeOffer {
-                    kind: "native-admitted".into(),
-                    transport: None,
-                    bytes: None,
-                    observed_at_us: Some(observed.observed_at_us),
-                }),
-                negative: None,
-            },
-            negative => Classified {
-                positive: None,
-                negative: Some(negative.clone()),
-            },
-        },
-    }
+    })
 }
-fn transport_name(transport: &MailTransport) -> String {
+fn transport_name(transport: &MailTransport) -> &'static str {
     match transport {
-        MailTransport::ClaudeMod => "claude_mod".into(),
-        MailTransport::CodexAppServer => "codex_app_server".into(),
-        MailTransport::LocalHttp => "local_http".into(),
-        MailTransport::Stdio => "stdio".into(),
+        MailTransport::ClaudeMod => "claude_mod",
+        MailTransport::CodexAppServer => "codex_app_server",
+        MailTransport::LocalHttp => "local_http",
+        MailTransport::Stdio => "stdio",
     }
 }
 fn pending(
@@ -427,15 +442,14 @@ fn pending(
     negative: Option<OfferReport>,
     fallback: &str,
 ) -> WakeResult {
+    const QUEUED: &str = "; the mail stays queued for the agent's next read";
     let detail = match negative {
-        Some(OfferReport::Held) => {
-            "the native target explicitly held the offer; the mail stays queued for the agent's next read".into()
-        }
+        Some(OfferReport::Held) => format!("the native target explicitly held the offer{QUEUED}"),
         Some(OfferReport::Failed { code }) => {
-            format!("the transport proved no bytes were accepted ({code}); the mail stays queued for the agent's next read")
+            format!("the transport proved no bytes were accepted ({code}){QUEUED}")
         }
         Some(OfferReport::Unknown { code }) => {
-            format!("the offer acceptance is unknown ({code}); the mail stays queued for the agent's next read")
+            format!("the offer acceptance is unknown ({code}){QUEUED}")
         }
         _ => fallback.into(),
     };

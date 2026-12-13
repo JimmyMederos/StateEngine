@@ -9,6 +9,41 @@ use se_store::{EventBody, RecordIdentity, Snapshot, StoredText};
 use se_types::Read;
 use sha2::{Digest, Sha256};
 
+enum CaptureGroup {
+    Completed(u64),
+    Active(String, usize),
+    Interrupted,
+}
+struct CaptureTarget<'a> {
+    conversation: &'a se_types::ProviderSessionId,
+    incarnation: &'a [u8],
+    source: se_store::RecordId,
+    admission: &'a se_store::Admission,
+    final_capture: bool,
+}
+fn collect_acp_groups(
+    phase: usize,
+    completed: &[u64],
+    binding: &crate::harness::acp::Binding,
+    ended: &str,
+    incomplete: &mut bool,
+) -> Result<Vec<(CaptureGroup, Vec<crate::harness::acp::Item>)>> {
+    if phase == 0 {
+        let mut groups: Vec<(CaptureGroup, Vec<crate::harness::acp::Item>)> = completed
+            .iter()
+            .map(|request| Ok((CaptureGroup::Completed(*request), binding.items(*request)?)))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((input_key, flushed_to, items)) = binding.active_items()? {
+            groups.push((CaptureGroup::Active(input_key, flushed_to), items));
+        }
+        Ok(groups)
+    } else if let Some(items) = binding.interrupted_items(ended)? {
+        *incomplete = true;
+        Ok(vec![(CaptureGroup::Interrupted, items)])
+    } else {
+        Ok(Vec::new())
+    }
+}
 fn identity() -> Result<(se_store::RecordId, se_types::EventId, i64)> {
     let facts = crate::runtime::start::allocate_facts()?;
     let mut entropy = [0; 10];
@@ -57,64 +92,30 @@ impl LaunchCoordinator {
         let incarnation = binding.source()?;
         let admission = self.session_admission(work);
         let mut incomplete = false;
-        // Phase 0 commits completed turns before phase 1 reads the interrupted prefix.
+        let target = CaptureTarget {
+            conversation: &conversation,
+            incarnation: &incarnation,
+            source,
+            admission: &admission,
+            final_capture,
+        };
+        // Phase 0 commits completed turns and permanently sealed active-turn
+        // items before phase 1 reads any interrupted prefix.
         for phase in 0..=usize::from(final_capture) {
-            let groups = if phase == 0 {
-                observation
-                    .completed
-                    .iter()
-                    .map(|request| Ok((Some(*request), binding.items(*request)?)))
-                    .collect::<Result<Vec<_>>>()?
-            } else if let Some(items) = binding.interrupted_items(ended)? {
-                incomplete = true;
-                vec![(None, items)]
-            } else {
-                Vec::new()
-            };
-            for (request, items) in groups {
-                let mut offset = binding.offset();
-                for item in items {
-                    let length = item.bytes.len() as u64;
-                    let end = offset
-                        .checked_add(length)
-                        .ok_or_else(|| error("ACP capture", "source range overflow"))?;
-                    let position = Position { offset, length };
-                    let capture = ItemCapture {
-                        text: item.body(position.clone())?,
-                        digest: Sha256::digest(&item.bytes).into(),
-                        session: work.meta.session.clone(),
-                        native_identity: binding.identity.clone(),
-                        conversation: conversation.clone(),
-                        incarnation: incarnation.clone(),
-                        recovery_owner: final_capture.then(|| work.meta.owner.clone()),
-                        source,
-                        position,
-                        end,
-                        vendor: item.vendor,
-                        role: item.role,
-                        facts: item.facts,
-                    };
-                    let result = super::super::mail::commit::step(
-                        &self.store,
-                        admission.clone(),
-                        deadline,
-                        move |_, cx| capture.plan(cx),
-                        read_captured,
-                    )
+            let groups = collect_acp_groups(
+                phase,
+                &observation.completed,
+                &binding,
+                ended,
+                &mut incomplete,
+            )?;
+            for (group, items) in groups {
+                self.commit_acp_group(work, &binding, &target, group, items, deadline)
                     .await?;
-                    if let Some(event) = result {
-                        work.capture.last_event = Some(event);
-                    }
-                    offset = end;
-                }
-                // The canonical writer continuation has read back every exact item.
-                match request {
-                    Some(request) => binding.acknowledge(request, offset)?,
-                    None => binding.acknowledge_interrupted(offset),
-                }
             }
         }
         if let Some(failure) = observation.failure {
+            binding.mark_failure_reported();
             return Err(failure.into());
         }
         if final_capture {
@@ -123,6 +124,60 @@ impl LaunchCoordinator {
                 incomplete,
                 observation.active_input.is_some() || observation.cancelling,
             )?;
+        }
+        Ok(())
+    }
+    async fn commit_acp_group(
+        &self,
+        work: &mut owned::Work,
+        binding: &crate::harness::acp::Binding,
+        target: &CaptureTarget<'_>,
+        group: CaptureGroup,
+        items: Vec<crate::harness::acp::Item>,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let mut offset = binding.offset();
+        for item in items {
+            let length = item.bytes.len() as u64;
+            let end = offset
+                .checked_add(length)
+                .ok_or_else(|| error("ACP capture", "source range overflow"))?;
+            let position = Position { offset, length };
+            let capture = ItemCapture {
+                text: item.body(position.clone())?,
+                digest: Sha256::digest(&item.bytes).into(),
+                session: work.meta.session.clone(),
+                native_identity: binding.identity.clone(),
+                conversation: target.conversation.clone(),
+                incarnation: target.incarnation.to_vec(),
+                recovery_owner: target.final_capture.then(|| work.meta.owner.clone()),
+                source: target.source,
+                position,
+                end,
+                vendor: item.vendor,
+                role: item.role,
+                facts: item.facts,
+            };
+            let result = super::super::mail::commit::step(
+                &self.store,
+                target.admission.clone(),
+                deadline,
+                move |_, cx| capture.plan(cx),
+                read_captured,
+            )
+            .await?;
+            if let Some(event) = result {
+                work.capture.last_event = Some(event);
+            }
+            offset = end;
+        }
+        // The canonical writer continuation has read back every exact item.
+        match group {
+            CaptureGroup::Completed(request) => binding.acknowledge(request, offset)?,
+            CaptureGroup::Active(input_key, flushed_to) => {
+                binding.acknowledge_active(input_key, flushed_to, offset)?
+            }
+            CaptureGroup::Interrupted => binding.acknowledge_interrupted(offset),
         }
         Ok(())
     }

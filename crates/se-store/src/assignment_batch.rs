@@ -143,7 +143,7 @@ fn validate_assignment(batch: &AtomicBatch, index: usize, event: &NewEvent) -> S
     // captain in the same transaction before any batch can commit.
     let captain = match &event.body {
         EventBody::AssignmentOpened { captain, .. }
-        | EventBody::AssignmentTransitioned { captain, .. } => Some(captain),
+        | EventBody::AssignmentTransitioned { captain, .. } => captain.as_ref(),
         _ => None,
     };
     validate_human_report(batch, event, captain, kind, body)?;

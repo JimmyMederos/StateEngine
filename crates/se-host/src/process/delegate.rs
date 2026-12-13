@@ -372,7 +372,7 @@ impl LaunchCoordinator {
             || !work.session.activated
             || work.retirement.session_retired
             || work.custody.key.is_some()
-            || !work.mail.idle
+            || !work.mail.turn.settled_for_one_shot()
             || work.mail.flight.is_some()
         {
             return super::monitor::StopOutcome::NotNeeded;

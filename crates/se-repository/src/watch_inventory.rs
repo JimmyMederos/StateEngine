@@ -32,7 +32,7 @@ pub(super) fn check(
                 .to_str()
                 .ok_or("working-tree path is not UTF-8")?;
             if !name.is_ascii() {
-                return Err("non-ASCII paths require a fresh observation".into());
+                return Err("working tree contains non-ASCII paths".into());
             }
             if directory.is_empty() && name.eq_ignore_ascii_case(".git") {
                 continue;
@@ -73,9 +73,7 @@ pub(super) fn check(
                 }
                 NativeSourceKind::File => (),
                 _ => {
-                    return Err(
-                        "linked or special working-tree paths require a fresh observation".into(),
-                    );
+                    return Err("working tree contains symbolic links or special files".into());
                 }
             }
         }

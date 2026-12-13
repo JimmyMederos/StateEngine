@@ -92,6 +92,7 @@ fn observe<R: se_store::ReadStore>(
     checks.extend(installation::checks(cx, &at));
     checks.extend(providers::checks(
         loaded_config.as_ref().unwrap_or(&cx.config),
+        &cx.home,
         &at,
     ));
     Ok(Observed {

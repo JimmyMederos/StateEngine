@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 mod capture;
+pub use capture::Item;
 mod environment;
 mod mail;
 
@@ -26,6 +27,8 @@ pub struct Binding {
     initial: Mutex<Option<(String, String)>>,
     incarnation: Mutex<Option<Vec<u8>>>,
     capture_offset: AtomicU64,
+    flushed_active: Mutex<Option<(String, usize)>>,
+    failure_reported: AtomicBool,
     interrupted_captured: AtomicBool,
     interrupted_prefix: Mutex<Option<(String, String, String)>>,
     cwd: String,
@@ -38,21 +41,27 @@ impl Binding {
             let micros = wall.duration_since(std::time::UNIX_EPOCH).ok()?.as_micros();
             se_types::format_timestamp(i64::try_from(micros).ok()?).ok()
         });
-        Ok(se_core::ops::AcpRuntimeView {
-            activity: if observed.failure.is_some() {
-                "failed"
-            } else if observed.cancelling {
-                "cancelling"
-            } else if observed.active_input.is_some() {
-                "working"
-            } else {
-                "idle"
+        let activity = if let Some(failure) = observed.failure.as_ref() {
+            use crate::harness::failure_class::{FailureCategory, classify_error_body};
+            match classify_error_body(failure) {
+                FailureCategory::UsageLimit => "usage-limit",
+                FailureCategory::Authentication => "authentication-required",
+                FailureCategory::ContextWindow => "context-limit",
+                _ => "failed",
             }
-            .into(),
+        } else if observed.cancelling {
+            "cancelling"
+        } else if observed.active_input.is_some() {
+            "working"
+        } else {
+            "idle"
+        };
+        Ok(se_core::ops::AcpRuntimeView {
+            activity: activity.into(),
             phase_started_at,
             phase_seconds: observed.phase_started.map(|at| at.elapsed().as_secs()),
             mode: observed.current_mode,
-            last_permission_refusal: observed.permission_refusal.map(|v| v.reason.into()),
+            last_permission_refusal: observed.permission_refusal.map(|v| v.reason),
             provisional_reply: observed
                 .provisional_text
                 .map(|v| se_core::ops::AcpReplyPreview {
@@ -369,6 +378,8 @@ impl Harness for AcpHarness {
                 ))),
                 incarnation: Mutex::new(None),
                 capture_offset: AtomicU64::new(0),
+                flushed_active: Mutex::new(None),
+                failure_reported: AtomicBool::new(false),
                 interrupted_captured: AtomicBool::new(false),
                 interrupted_prefix: Mutex::new(None),
                 cwd: request
@@ -513,10 +524,17 @@ impl AdapterBinding for Arc<Binding> {
             }
         };
         let completed = !observed.completed.is_empty();
+        let active_pending = capture && self.has_unflushed_active(&observed);
+        let failure_pending =
+            capture && observed.failure.is_some() && !self.failure_reported.load(Ordering::Acquire);
         let mut result = Observation {
-            idle: Some(observed.active_input.is_none() && !observed.cancelling),
+            idle: Some(
+                observed.active_input.is_none()
+                    && !observed.cancelling
+                    && observed.failure.is_none(),
+            ),
             mail_pending: completed,
-            capture_pending: completed && capture,
+            capture_pending: (completed && capture) || active_pending || failure_pending,
             ..Default::default()
         };
         if !capture {

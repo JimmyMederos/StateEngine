@@ -12,8 +12,8 @@ pub fn from_matches_with_key(
     let (path, m) = deepest(matches);
     let meta = selected_meta(matches)?;
     let common = CommonArgs::from_matches(matches)?;
-    // Help and guide text is the same in every home, so a habitual --home is harmless.
-    if !matches!(meta.name, "meta.help" | "meta.guide")
+    // Help, guide and version output are the same in every home, so a habitual --home is harmless.
+    if !matches!(meta.name, "meta.help" | "meta.guide" | "meta.version")
         && meta.scope == Scope::None
         && common.home.is_some()
     {
@@ -52,12 +52,10 @@ pub fn from_matches_with_key(
             "bound session project and the existing natural capture identity; no --project or --key; --json selects the explicit receipt",
         ));
     }
-    if meta.name == "meta.version"
-        && (!path.is_empty() || common.quiet || common.no_color || flag(m, "help"))
-    {
+    if meta.name == "meta.version" && (!path.is_empty() || common.quiet || flag(m, "help")) {
         return Err(SeError::invalid(
             "--version",
-            "only --json alongside the version flag",
+            "no subcommand, --quiet, or --help alongside --version (global --home, --json, and --no-color are allowed)",
         ));
     }
     let key = || {

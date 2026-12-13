@@ -1,5 +1,6 @@
 //! Decode persisted event bodies using the shared codec helpers.
 use super::*;
+use serde_json::Value;
 
 pub(crate) fn body(
     c: &Connection,
@@ -203,9 +204,7 @@ fn other_body(
     Ok(match kind {
         "project.captain_changed" => ProjectCaptainChanged {
             project: project()?,
-            captain: field::<Option<serde_json::Value>>(&v, "captain")?
-                .map(|value| actor_value(c, &value, &scope_key(c, scope, false)?))
-                .transpose()?,
+            captain: optional_actor_field(c, &v, "captain", scope)?,
             expected: field(&v, "expected")?,
         },
         "captain.message_routed" => CaptainMessageRouted {
@@ -216,14 +215,14 @@ fn other_body(
             project: project()?,
             assignment: field(&v, "assignment")?,
             assignee: decode_agent(c, field(&v, "assignee")?, &scope_key(c, scope, false)?)?,
-            captain: actor_field(c, &v, "captain", scope)?,
+            captain: optional_actor_field(c, &v, "captain", scope)?,
             floor_event: field(&v, "floor_event")?,
             expected: field(&v, "expected")?,
         },
         "assignment.transitioned" => AssignmentTransitioned {
             assignment: field(&v, "assignment")?,
             action: field(&v, "action")?,
-            captain: actor_field(c, &v, "captain", scope)?,
+            captain: optional_actor_field(c, &v, "captain", scope)?,
             floor_event: field(&v, "floor_event")?,
             expected: field(&v, "expected")?,
         },
@@ -304,13 +303,19 @@ fn decode_session(c: &Connection, scope: &Scope, text: String) -> StoreResult<se
     se_types::SessionId::from_registered_legacy(text, &registered_ids(c, &scope)).map_err(invalid)
 }
 
-fn actor_field(
+fn actor_field(c: &Connection, v: &Value, name: &str, scope: &Scope) -> StoreResult<Actor> {
+    actor_value(c, &field(v, name)?, &scope_key(c, scope, false)?)
+}
+fn optional_actor_field(
     c: &Connection,
-    v: &serde_json::Value,
+    v: &Value,
     name: &str,
     scope: &Scope,
-) -> StoreResult<Actor> {
-    actor_value(c, &field(v, name)?, &scope_key(c, scope, false)?)
+) -> StoreResult<Option<Actor>> {
+    v.get(name)
+        .filter(|value| !value.is_null())
+        .map(|value| actor_value(c, value, &scope_key(c, scope, false)?))
+        .transpose()
 }
 
 fn principal_registered(
@@ -323,11 +328,7 @@ fn principal_registered(
         principal: actor_field(c, &v, "principal", scope)?,
         kind: field(&v, "kind")?,
         owner: field(&v, "owner")?,
-        created_by: v
-            .get("created_by")
-            .filter(|v| !v.is_null())
-            .map(|v| actor_value(c, v, &scope_key(c, scope, false)?))
-            .transpose()?,
+        created_by: optional_actor_field(c, &v, "created_by", scope)?,
         name: field(&v, "name")?,
         role: field(&v, "role")?,
         ephemeral: v
@@ -483,11 +484,7 @@ fn effect_requested(
         })?;
     }
     Ok(EffectRequested {
-        principal: v
-            .get("principal")
-            .filter(|v| !v.is_null())
-            .map(|v| actor_value(c, v, &scope_key(c, scope, false)?))
-            .transpose()?,
+        principal: optional_actor_field(c, &v, "principal", scope)?,
         effect: field(&v, "effect")?,
         kind: field(&v, "kind")?,
         intent,

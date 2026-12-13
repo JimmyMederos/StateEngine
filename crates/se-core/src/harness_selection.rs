@@ -124,7 +124,7 @@ pub fn resolve(
                         subject: format!("harness {name}"),
                         reason: "installed harness is not configured in this home".into(),
                         next_step: format!(
-                            "Run se init --harness {name} for a new agent from the project owner's terminal with the same --home, then retry this operation."
+                            "Run `se init --harness {name}` from the project owner's terminal with the same --home (safe on an existing home; preserves existing config and agents), then retry this operation."
                         ),
                     },
                 )));

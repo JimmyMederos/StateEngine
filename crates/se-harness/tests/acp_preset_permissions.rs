@@ -243,3 +243,144 @@ fn spoofed_and_third_party_mcp_tools_stay_refused() {
         assert!(locked.decide(call).is_err(), "locked must refuse {call}");
     }
 }
+
+fn python_default_policy() -> PermissionPolicy {
+    let resolved = ResolvedProfile {
+        name: "default".into(),
+        sandbox: EffectiveSandbox::WorkspaceWrite,
+        approval: Approval::Never,
+        network: false,
+        bypass: false,
+        preset: Preset::Default,
+    };
+    PermissionPolicy::from_saved(
+        &resolved,
+        LaunchPermissions {
+            preset: Preset::Default,
+            network: false,
+            tests: TestCommands::detect(|marker| marker == "pyproject.toml"),
+        },
+    )
+}
+
+#[test]
+fn gemini_title_and_shell_wrapper_test_commands_are_allowed_without_bypassing_chaining() {
+    let default = python_default_policy();
+    let allowed = [
+        // Gemini CLI requestPermission shape: no rawInput, command in title.
+        json!({
+            "toolCallId": "gemini-pytest-1",
+            "kind": "execute",
+            "status": "pending",
+            "title": "python -m pytest"
+        }),
+        json!({
+            "toolCallId": "gemini-pytest-args",
+            "kind": "execute",
+            "status": "pending",
+            "title": "python -m pytest tests/test_math.py -q",
+            "rawInput": {}
+        }),
+        json!({
+            "toolCallId": "gemini-prefix-title",
+            "kind": "execute",
+            "title": "Run shell command: python -m pytest"
+        }),
+        json!({
+            "toolCallId": "raw-cmdline",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "python -m pytest"}
+        }),
+        json!({
+            "toolCallId": "raw-cmd",
+            "kind": "execute",
+            "rawInput": {"cmd": "pytest -q"}
+        }),
+        json!({
+            "toolCallId": "argv-sh-wrapper",
+            "kind": "execute",
+            "rawInput": {"command": ["sh", "-c", "python -m pytest"]}
+        }),
+        json!({
+            "toolCallId": "argv-cmd-wrapper",
+            "kind": "execute",
+            "rawInput": {"command": ["cmd", "/c", "python -m pytest"]}
+        }),
+        json!({
+            "toolCallId": "argv-ps-wrapper",
+            "kind": "execute",
+            "rawInput": {"command": ["powershell", "-NoProfile", "-Command", "python -m pytest"]}
+        }),
+        json!({
+            "toolCallId": "str-cmd-wrapper",
+            "kind": "execute",
+            "rawInput": {"command": "cmd /c python -m pytest"}
+        }),
+    ];
+    for call in &allowed {
+        assert!(default.decide(call).is_ok(), "default must allow {call}");
+    }
+
+    let refused = [
+        json!({"toolCallId": "chain-and", "kind": "execute", "title": "python -m pytest && whoami"}),
+        json!({"toolCallId": "chain-semi", "kind": "execute", "title": "python -m pytest; rm -rf /"}),
+        json!({"toolCallId": "chain-or", "kind": "execute", "title": "python -m pytest || id"}),
+        json!({"toolCallId": "chain-pipe", "kind": "execute", "title": "python -m pytest | cat"}),
+        json!({"toolCallId": "chain-subshell", "kind": "execute", "title": "python -m pytest $(id)"}),
+        json!({"toolCallId": "chain-ps-expr", "kind": "execute", "title": "python -m pytest (whoami)"}),
+        json!({"toolCallId": "chain-redir", "kind": "execute", "title": "python -m pytest > /tmp/out"}),
+        json!({"toolCallId": "chain-backtick", "kind": "execute", "title": "python -m pytest `id`"}),
+        json!({"toolCallId": "argv-sh-chain", "kind": "execute", "rawInput": {"command": ["sh", "-c", "python -m pytest && evil"]}}),
+        json!({"toolCallId": "str-cmd-quoted", "kind": "execute", "rawInput": {"command": "cmd /c 'python -m pytest; evil'"}}),
+        json!({"toolCallId": "spoof-title-over-raw", "kind": "execute", "title": "python -m pytest", "rawInput": {"command": "rm -rf /"}}),
+        json!({"toolCallId": "spoof-title-over-unknown-raw", "kind": "execute", "title": "python -m pytest", "rawInput": {"script": "rm -rf /"}}),
+        json!({"toolCallId": "python-c", "kind": "execute", "title": "python -c 'import os'"}),
+    ];
+    for call in &refused {
+        assert!(default.decide(call).is_err(), "default must refuse {call}");
+    }
+}
+
+#[test]
+fn gemini_meta_mcp_stateengine_allowed_and_third_party_refused() {
+    let default = python_default_policy();
+    let allowed = json!({
+        "toolCallId": "gemini-mcp-se",
+        "kind": "other",
+        "title": "stateengine_msg_read",
+        "_meta": {"gemini-cli": {"mcp": {"server_name": "stateengine", "tool_name": "stateengine_msg_read"}}}
+    });
+    let refused = json!({
+        "toolCallId": "gemini-mcp-other",
+        "kind": "other",
+        "title": "stateengine_msg_read",
+        "_meta": {"gemini-cli": {"mcp": {"server_name": "github", "tool_name": "stateengine_msg_read"}}}
+    });
+    assert!(default.decide(&allowed).is_ok());
+    assert!(default.decide(&refused).is_err());
+}
+
+#[test]
+fn describe_refused_tool_sanitizes_redacts_and_truncates_utf8_safely() {
+    use se_harness::acp::describe_refused_tool;
+
+    let cmd = json!({
+        "toolCallId": "c1",
+        "kind": "execute",
+        "rawInput": {"command": "curl -H Bearer secret123 API_KEY=topsecret \u{1b}[31mred\u{202e}bidi"}
+    });
+    let summary = describe_refused_tool(&cmd).unwrap_or_default();
+    assert!(summary.starts_with("Refused command: "), "{summary}");
+    assert!(!summary.contains("secret123"), "bearer leaked: {summary}");
+    assert!(!summary.contains("topsecret"), "key leaked: {summary}");
+    assert!(summary.contains("[REDACTED]"), "{summary}");
+    assert!(!summary.contains('\u{1b}'), "raw ANSI leaked: {summary}");
+    assert!(!summary.contains('\u{202e}'), "raw BiDi leaked: {summary}");
+
+    let long_utf8 = "python -c ".to_owned() + &"é".repeat(120);
+    let long_call = json!({"toolCallId": "c2", "kind": "execute", "title": long_utf8});
+    let truncated = describe_refused_tool(&long_call).unwrap_or_default();
+    assert!(truncated.starts_with("Refused command: python -c "));
+    assert!(truncated.ends_with("..."), "{truncated}");
+    assert!(truncated.len() <= "Refused command: ".len() + 160);
+}

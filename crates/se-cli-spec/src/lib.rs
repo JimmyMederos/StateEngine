@@ -3,6 +3,7 @@
 pub mod cli;
 pub mod guide;
 mod meta;
+mod transport;
 
 pub use cli::{
     CommonArgs, cli_command, from_matches, from_matches_with_key, output_global_args,

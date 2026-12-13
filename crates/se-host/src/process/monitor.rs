@@ -236,8 +236,14 @@ impl LaunchCoordinator {
             if let Some(at) = observed.observed_at {
                 *deadline = deadline.clone().observed_since(at);
             }
-            if let Some(idle) = observed.idle {
-                state.mail.idle = idle;
+            if observed.failure.is_some() {
+                state.mail.turn = mail::TurnState::Failed;
+            } else if let Some(idle) = observed.idle {
+                state.mail.turn = if idle {
+                    mail::TurnState::Idle
+                } else {
+                    mail::TurnState::Busy
+                };
             }
             if observed.mail_pending {
                 job.mail_pending.store(true, Ordering::Release);
@@ -368,12 +374,13 @@ impl LaunchCoordinator {
                 {
                     state.mail.directed = Some(chief);
                 }
-                let reoffer =
-                    if (state.mail.idle || state.grapt.is_some()) && state.mail.flight.is_none() {
-                        job.mail_reoffer.swap(false, Ordering::AcqRel)
-                    } else {
-                        false
-                    };
+                let reoffer = if (state.mail.turn.is_idle() || state.grapt.is_some())
+                    && state.mail.flight.is_none()
+                {
+                    job.mail_reoffer.swap(false, Ordering::AcqRel)
+                } else {
+                    false
+                };
                 let result = self.deliver_mail(state, reoffer, &bound).await;
                 held = state.mail.held_until.take();
                 if held.is_some() {
