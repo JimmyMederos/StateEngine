@@ -287,3 +287,90 @@ fn stuck_warning_silence_and_resume_fallback_render_cleanly() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn permission_refusal_shows_on_agent_line_while_live_and_after_stop() -> Check {
+    let project_id = ProjectId::from_parts(1, [10; 10])?;
+    let window: Window = serde_json::from_value(json!({
+        "from": null,
+        "to": null,
+        "limit": 20,
+        "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let reason = "The locked preset allows reads and searches only. Refused command: rm -rf /tmp/x";
+    let live = acp_row("idle", Some(reason), None, "idle", 0)?;
+    let mut stopped = acp_row("idle", None, None, "stopped", 0)?;
+    stopped.name = "finished".into();
+    stopped.acp_runtime = None;
+    stopped.session.state = "stopped".into();
+    let mut rec = se_core::ops::transcript::Record::new("acp-permission-refusal", None);
+    rec.message = Some(reason.into());
+    stopped.session.transcript.transcript_events = Read::Present {
+        value: vec![se_core::ops::transcript::TranscriptEvent {
+            event_id: se_types::EventId::from_parts(1_700_000_000_000, [11; 10])?,
+            session_id: se_types::SessionId::from_parts(1_700_000_000_000, [12; 10])?,
+            record: rec,
+        }],
+    };
+    let mut clean = acp_row("idle", None, None, "idle", 0)?;
+    clean.name = "clean".into();
+    // Simulate a live agent that had a refusal on an earlier turn and then
+    // moved on to a clean turn (so `last_permission_refusal` was cleared).
+    let mut moved_on = acp_row("idle", None, None, "idle", 0)?;
+    moved_on.name = "moved-on".into();
+    let mut old_rec = se_core::ops::transcript::Record::new("acp-permission-refusal", None);
+    old_rec.message = Some("old turn refusal".into());
+    moved_on.session.transcript.transcript_events = Read::Present {
+        value: vec![se_core::ops::transcript::TranscriptEvent {
+            event_id: se_types::EventId::from_parts(1_700_000_000_000, [13; 10])?,
+            session_id: se_types::SessionId::from_parts(1_700_000_000_000, [14; 10])?,
+            record: old_rec,
+        }],
+    };
+
+    let mut status =
+        se_core::ops::status::missing("/home".into(), "2026-12-13T00:00:00Z".into(), "ok".into());
+    status.setup.state = se_core::ops::SetupState::Configured;
+    status.scope = "project".into();
+    status.project = Read::Present {
+        value: ProjectView {
+            id: project_id,
+            name: "demo".into(),
+            root: "/repo".into(),
+            registered_at: "2026-12-13T00:00:00Z".into(),
+            git: None,
+        },
+    };
+    status.agents = Some(Page::new(
+        vec![live, stopped, clean, moved_on],
+        window,
+        None,
+    )?);
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(status), false, false, &mut buf)?;
+    let text = String::from_utf8(buf)?;
+    assert!(
+        text.contains("Agent remover: idle for 12s — unread messages 0 — tool request refused"),
+        "live agent header must show refusal tag:\n{text}"
+    );
+    assert!(
+        text.contains("Agent finished: stopped for 12s — unread messages 0 — tool request refused"),
+        "stopped agent header must retain refusal tag:\n{text}"
+    );
+    assert!(
+        text.contains("Agent clean: idle for 12s — unread messages 0\n"),
+        "clean agent header must not show refusal tag:\n{text}"
+    );
+    assert!(
+        text.contains("Agent moved-on: idle for 12s — unread messages 0\n")
+            && !text.contains("old turn refusal"),
+        "live agent after a clean turn must not show stale refusal:\n{text}"
+    );
+    assert_eq!(
+        text.matches("Tool request refused:").count(),
+        2,
+        "expected exactly one detail line per refusing agent (no duplicate for live):\n{text}"
+    );
+    Ok(())
+}

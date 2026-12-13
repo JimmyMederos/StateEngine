@@ -529,6 +529,17 @@ pub trait Snapshot {
             what: "exact process control selection is not implemented by this snapshot".into(),
         })
     }
+    /// The coordination home's Owner when this snapshot is scoped to the coordination home.
+    fn coordination_home_owner(&mut self) -> StoreResult<Option<se_types::HumanId>> {
+        Ok(None)
+    }
+    /// Check whether `selector` aims at the Chief of Staff currently attached to this project.
+    fn matches_attached_chief(
+        &mut self,
+        _selector: &str,
+    ) -> StoreResult<crate::AttachedChiefMatch> {
+        Ok(crate::AttachedChiefMatch::NoMatch { attached: false })
+    }
     /// Exact credential head for host-owned rotation and cleanup; owner-only.
     fn credential_head(&self, _id: RecordId) -> StoreResult<Read<CredentialHead>> {
         Ok(Read::Unknown {

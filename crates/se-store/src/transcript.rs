@@ -22,6 +22,9 @@ pub(crate) const NOTICE_ROW_SQL: &str =
 /// The compaction notices among [`NOTICE_ROW_SQL`] rows.
 pub(crate) const COMPACTION_NOTICE_SQL: &str =
     "t.vendor_ref>='se.notice.v1/compact/' AND t.vendor_ref<'se.notice.v1/compact0'";
+/// The permission-refusal notices among [`NOTICE_ROW_SQL`] rows.
+pub(crate) const REFUSAL_NOTICE_SQL: &str =
+    "t.vendor_ref>='se.notice.v1/refusal/' AND t.vendor_ref<'se.notice.v1/refusal0'";
 pub struct TranscriptRecords {
     pub events: Vec<StoredEvent>,
     pub last_compaction: Read<StoredEvent>,

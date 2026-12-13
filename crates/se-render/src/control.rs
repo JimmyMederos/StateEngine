@@ -100,7 +100,7 @@ fn headless_preset_note(
             "runs in Codex's read-only OS sandbox (network follows the profile) with no interactive prompts"
         }
         (Provider::Codex, Preset::Default | Preset::Full) => {
-            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts"
+            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit on default or full — commit from your terminal or another agent"
         }
         (Provider::Acp, Preset::Locked) => {
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"

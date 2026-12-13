@@ -62,7 +62,18 @@ fn resolve_recipient<R: Snapshot>(
     match remote {
         Some(actor) => Ok(Some(actor)),
         None => {
-            let actor = scope::selected_actor(cx, selector)?;
+            let actor = match scope::selected_actor(cx, selector) {
+                Ok(actor) => actor,
+                Err(error) if matches!(error.body.detail(), se_types::Detail::TargetUnknown(_)) => {
+                    if let Some(refusal) =
+                        chief_mail_refusal(cx, input.reply_to.as_ref(), selector)?
+                    {
+                        return Err(refusal);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             if let Actor::Agent(agent) = &actor
                 && cx
                     .read
@@ -74,6 +85,65 @@ fn resolve_recipient<R: Snapshot>(
             Ok(Some(actor))
         }
     }
+}
+/// Build a caller-specific refusal when an unresolved project mail recipient
+/// aims at the Chief of Staff (by selector or by replying to a Chief message).
+fn chief_mail_refusal<R: Snapshot>(
+    cx: &mut Cx<'_, R>,
+    reply_to: Option<&MessageId>,
+    selector: &str,
+) -> Result<Option<SeError>> {
+    let reply_to_chief = match reply_to {
+        Some(original) => match cx.read.message(original.clone()) {
+            Ok(Read::Present { value }) => matches!(value.sender, Actor::Chief(_)),
+            Ok(_) => false,
+            Err(error) if error.code == StoreErrorCode::ScopeMismatch => false,
+            Err(error) => return Err(store_error(&error)),
+        },
+        None => false,
+    };
+    let chief_match = cx
+        .read
+        .matches_attached_chief(selector)
+        .map_err(|error| store_error(&error))?;
+    let (attached, owner_target) = match chief_match {
+        se_store::AttachedChiefMatch::Matched { owner_target } => (true, owner_target),
+        se_store::AttachedChiefMatch::NoMatch { attached } if reply_to_chief => (attached, None),
+        se_store::AttachedChiefMatch::NoMatch { .. } => return Ok(None),
+    };
+    let next_step = match &cx.admission.actor {
+        Actor::Human(_) => match owner_target {
+            Some((home, chief)) => format!(
+                "Mail the Chief of Staff in its coordination home instead: se --project {home} msg send {chief} (or direct this project's captain with se chief send)."
+            ),
+            None => "Mail the Chief of Staff in its coordination home (see se chief show for the home ID), or attach this project with se chief attach <project>.".into(),
+        },
+        Actor::Agent(_) => {
+            let active =
+                super::captain::active_captain(cx, scope::COMMITTED_READ_RECOVERY)?;
+            if active.as_ref() == Some(&cx.admission.actor) {
+                if attached {
+                    "Send mail to the Chief of Staff from this project with se chief escalate (MCP: stateengine_chief_escalate).".into()
+                } else {
+                    "This project is not attached to a Chief of Staff. Ask the Owner to run se chief attach <project> from their own terminal, then use se chief escalate (MCP: stateengine_chief_escalate).".into()
+                }
+            } else if active.is_some() {
+                "Only the project's active captain escalates to the Chief of Staff (se chief escalate / stateengine_chief_escalate). Tell your captain instead: se msg send --kind blocker with no recipient (stateengine_msg_send with kind \"blocker\" and no to).".into()
+            } else {
+                "Only the project's active captain escalates to the Chief of Staff (se chief escalate / stateengine_chief_escalate). This project has no active captain, so tell the Owner instead: se msg send owner --kind blocker (stateengine_msg_send with to \"owner\" and kind \"blocker\").".into()
+            }
+        }
+        Actor::Chief(_) | Actor::Remote(_) | Actor::Guest => {
+            "Use se chief escalate (MCP: stateengine_chief_escalate) from the project's active captain.".into()
+        }
+    };
+    Ok(Some(SeError::new(se_types::Detail::CapabilityInvalid(
+        se_types::details::CapabilityInvalid {
+            subject: "message to Chief of Staff".into(),
+            reason: "the Chief of Staff lives in its own coordination home, not as a principal in this project".into(),
+            next_step,
+        },
+    ))))
 }
 /// Checks a replacement target through the sender's own read port: it must be
 /// a direct message the sender wrote to the same recipient, not yet replaced.

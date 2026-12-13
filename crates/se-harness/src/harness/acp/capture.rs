@@ -288,8 +288,9 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                 let reason = refusals
                     .get(index)
                     .ok_or_else(|| error("sealed refusal index differs"))?;
+                let key = se_types::hex_lower(&Sha256::digest(input_key.as_bytes()));
                 items.push(Item {
-                    vendor: vendor(EVENT, input_key, &format!("refusal/{index}")),
+                    vendor: format!("{EVENT}refusal/{key}/{index}"),
                     role: Role::System,
                     bytes: reason.as_bytes().to_vec(),
                     facts: Vec::new(),

@@ -30,6 +30,9 @@ pub struct HistoryList {
     /// Read the page newest-first; the cursor continues toward the oldest event.
     #[serde(default)]
     pub newest: bool,
+    /// Include permission-refusal notices alongside conversation turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_refusals: bool,
     #[serde(skip)]
     #[schemars(skip)]
     pub owner_agent: Option<AgentId>,
@@ -147,6 +150,7 @@ struct HistoryFilter {
     kinds: Vec<String>,
     since: Option<Cursor>,
     newest: bool,
+    include_refusals: bool,
 }
 fn build_query<R: Snapshot>(
     filter: HistoryFilter,
@@ -178,6 +182,7 @@ fn build_query<R: Snapshot>(
             filter.kinds.iter().any(|k| k == "transcript.event"),
         ) {
             _ if filter.kinds.is_empty() => se_store::TranscriptFilter::All,
+            (true, false) if filter.include_refusals => se_store::TranscriptFilter::ChatAndRefusals,
             (true, false) => se_store::TranscriptFilter::Chat,
             (false, true) => se_store::TranscriptFilter::Metadata,
             _ => se_store::TranscriptFilter::All,
@@ -204,6 +209,7 @@ pub fn list<R: Snapshot>(input: HistoryList, cx: &mut Cx<'_, R>) -> Result<Histo
             kinds: input.kinds,
             since: input.since,
             newest: input.newest,
+            include_refusals: input.include_refusals,
         },
         "history.list",
         cx,
@@ -264,6 +270,7 @@ pub fn search<R: Snapshot>(input: HistorySearch, cx: &mut Cx<'_, R>) -> Result<S
             kinds: input.kinds,
             since: input.since,
             newest: input.newest,
+            include_refusals: false,
         },
         "history.search",
         cx,

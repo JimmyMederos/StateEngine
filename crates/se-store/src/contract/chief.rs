@@ -11,6 +11,21 @@ pub struct ChiefRef {
     pub agent: AgentId,
 }
 
+/// Result of checking whether a project mail selector targets the attached
+/// Chief of Staff. Non-owner snapshots never probe the Chief's private display
+/// name or ID in the coordination home.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AttachedChiefMatch {
+    /// The selector did not match an attached Chief of Staff.
+    NoMatch { attached: bool },
+    /// The selector aimed at the attached Chief of Staff. `owner_target` is
+    /// populated only for an Owner snapshot so the refusal can name the exact
+    /// coordination-home mail command.
+    Matched {
+        owner_target: Option<(ProjectId, String)>,
+    },
+}
+
 /// Whether the Owner currently grants the Chief of Staff one project.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

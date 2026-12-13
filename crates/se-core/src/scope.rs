@@ -128,6 +128,14 @@ pub fn actor_selector<R: Snapshot>(read: &mut R, selector: &str) -> Result<Actor
                 "the finite principal read was incomplete",
             ));
         }
+        if matches.is_empty()
+            && let Some(owner) = read
+                .coordination_home_owner()
+                .map_err(|e| store_error(&e))?
+            && (selector == "owner" || owner.as_str() == selector)
+        {
+            matches.push(Actor::Human(owner));
+        }
         return resolve_actor_matches(selector, matches);
     }
     Err(unreadable(

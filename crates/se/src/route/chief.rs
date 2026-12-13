@@ -92,6 +92,17 @@ fn is_history(op: &AnyOp) -> bool {
     matches!(op, AnyOp::HistoryList(_) | AnyOp::HistorySearch(_))
 }
 
+fn is_owner_home_mail(op: &AnyOp) -> bool {
+    matches!(
+        op,
+        AnyOp::MessageInbox(_)
+            | AnyOp::MessageList(_)
+            | AnyOp::MessageRead(_)
+            | AnyOp::MessageDismiss(_)
+            | AnyOp::MessageSend(_)
+    )
+}
+
 fn coordination_home_id(snapshot: &mut SqliteSnapshot) -> Result<Option<ProjectId>> {
     match snapshot.coordination().map_err(|e| store_error(&e))? {
         Read::Present { value } => Ok(value.home.map(|home| home.project)),
@@ -139,7 +150,7 @@ pub(super) fn select_scope(
                 .filter(|(home, _)| home.as_str() == project)
                 .map(|(home, _)| home)
         }
-        (Some(project), None) if is_history(op) => {
+        (Some(project), None) if is_history(op) || is_owner_home_mail(op) => {
             coordination_home_id(snapshot)?.filter(|home| home.as_str() == project)
         }
         (None, Some(agent)) if is_history(op) => {

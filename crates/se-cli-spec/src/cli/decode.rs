@@ -444,7 +444,8 @@ fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
     let op = match name {
         "history.list" => {
             let mut kinds = many(m, "kind");
-            if kinds.is_empty() && !flag(m, "all") {
+            let include_refusals = kinds.is_empty() && !flag(m, "all");
+            if include_refusals {
                 kinds.push("session.turn".into());
             }
             AnyOp::HistoryList(HistoryList {
@@ -462,6 +463,7 @@ fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
                 limit: number(m, "limit")?,
                 cursor: text(m, "cursor").map(Cursor::new).transpose()?,
                 newest: flag(m, "newest"),
+                include_refusals,
                 owner_agent: None,
             })
         }

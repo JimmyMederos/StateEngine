@@ -182,3 +182,16 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
     assert!(!window.contains("Preset default:"));
     Ok(())
 }
+
+#[test]
+fn codex_default_and_full_launch_notes_disclose_git_readonly()
+-> Result<(), Box<dyn std::error::Error>> {
+    for preset in [Preset::Default, Preset::Full] {
+        let rendered = render_launch(Provider::Codex, "headless", preset, Approval::Never, false)?;
+        assert!(
+            rendered.contains(".git read-only") && rendered.contains("cannot commit"),
+            "codex {preset:?} note must disclose .git read-only:\n{rendered}"
+        );
+    }
+    Ok(())
+}

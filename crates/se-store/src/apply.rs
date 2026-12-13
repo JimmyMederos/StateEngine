@@ -584,9 +584,10 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
         ));
     }
     mail_rate::direct(c, header, x.project()?, s, &header.actor, &recipient)?;
-    // The Chief of Staff is never a principal here: coordination checked its
-    // attachment, and it keeps no unread count in this project.
+    // The Chief of Staff is never a principal in an attached project, and the
+    // coordination home registers no Owner principal row for its Owner.
     let to_chief = matches!(recipient, Actor::Chief(_));
+    let to_home_owner = crate::chief::is_home_owner(c, x.project()?, &recipient)?;
     let recipient = x.actor(&recipient)?;
     let sender = x.actor(&header.actor)?;
     let exists: bool = !to_chief
@@ -596,7 +597,7 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
             |r| crate::sql_value::value(r, 0),
         )
         .map_err(sql)?;
-    if !exists && !to_chief && remote_reply.is_none() {
+    if !exists && !to_chief && !to_home_owner && remote_reply.is_none() {
         return Err(fail(
             StoreErrorCode::ReferenceMissing,
             "message recipient is not registered in this project",
@@ -632,16 +633,16 @@ fn send_message(x: Ctx<'_>, body: EventBody<InputText>) -> StoreResult<()> {
     message_rows(x, schema_version, &m, &sender, &recipient, &kind)?;
     let is_remote_reply = remote_reply.is_some();
     crate::remote::enqueue_reply(c, remote_reply, x.project()?, &m, seq)?;
-    if to_chief {
+    if to_chief || to_home_owner {
         notification::sent_elsewhere(c, seq, &recipient, quiet)?;
     } else {
         notification::sent(c, seq, &recipient, quiet)?;
     }
-    if !is_remote_reply && !to_chief {
+    if !is_remote_reply && !to_chief && !to_home_owner {
         count(c, x.project()?, &recipient, 1, seq)?;
     }
     if let Some(old) = &header.supersedes {
-        let counted = !is_remote_reply && !to_chief;
+        let counted = !is_remote_reply && !to_chief && !to_home_owner;
         message::supersede_from_header(c, header, old, &message, seq, counted)?;
     }
     Ok(())
