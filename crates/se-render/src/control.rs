@@ -99,7 +99,7 @@ fn headless_preset_note_for(
     };
     let rules = match (provider, profile.preset, profile.bypass) {
         (Provider::Claude, Preset::Locked, _) => {
-            "reads and searches only; file edits and shell commands pause for Owner approval via se approve / se deny"
+            "reads and searches only; built-in file-edit and shell tools are disabled, and any out-of-preset tool prompt pauses for Owner approval via se approve / se deny"
         }
         (Provider::Claude, Preset::Default, _) => {
             "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; network off blocks WebFetch/WebSearch only, not shell commands; escalations go to Owner approval via se approve / se deny)"

@@ -468,25 +468,15 @@ impl AdapterBinding for Arc<Binding> {
                 self.completion
                     .begin_approval_response(harness_request_id, decision, reason)?;
             let expected = frame.len();
-            let written = match self.io.write(&self.transport, frame, cx).await {
-                Ok(written) => written,
-                Err(error) => {
-                    let _ = self
-                        .completion
-                        .rollback_approval_response(harness_request_id);
-                    return Err(error);
-                }
-            };
-            if written.completed_bytes == 0 {
+            let written = self.io.write(&self.transport, frame, cx).await?;
+            if written.completed_bytes == 0 && written.failure.is_none() {
                 let _ = self
                     .completion
                     .rollback_approval_response(harness_request_id);
-                return Err(written.failure.map(SeError::from).unwrap_or_else(|| {
-                    se_core::scope::unreadable(
-                        "Claude approval response",
-                        "no bytes of control_response were written; the approval remains open to retry",
-                    )
-                }));
+                return Err(se_core::scope::unreadable(
+                    "Claude approval response",
+                    "no bytes of control_response were written; the approval remains open to retry",
+                ));
             }
             if written.failure.is_some() || written.completed_bytes as usize != expected {
                 return Err(se_core::scope::unreadable(

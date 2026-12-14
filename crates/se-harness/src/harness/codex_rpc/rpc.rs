@@ -224,6 +224,9 @@ async fn handle_server_request(
 ) -> Result<()> {
     let parked = {
         let mut state = binding.state.lock().map_err(|_| poisoned())?;
+        if state.conversation.is_none() {
+            return Ok(());
+        }
         match approval::classify_conversation(state.conversation.as_ref(), &params) {
             approval::ConversationMatch::Foreign => return Ok(()),
             approval::ConversationMatch::Matches if approval::is_approval_method(&method) => {

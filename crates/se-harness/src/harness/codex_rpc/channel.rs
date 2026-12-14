@@ -120,9 +120,9 @@ impl Sender {
                 let expected = bytes.len();
                 let written = match io.write(port, bytes, cx).await {
                     Ok(w) => w,
-                    Err(e) => return Err((e, true)),
+                    Err(e) => return Err((e, false)),
                 };
-                if written.completed_bytes == 0 {
+                if written.completed_bytes == 0 && written.failure.is_none() {
                     return Err((
                         se_core::scope::unreadable(
                             "Codex approval response",

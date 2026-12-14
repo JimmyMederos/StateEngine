@@ -51,16 +51,22 @@ impl PermissionPolicy {
         resolved: &se_config::config_policy::ResolvedProfile,
         permissions: se_config::config_policy::LaunchPermissions,
     ) -> Self {
-        use se_config::config_policy::{Approval, EffectiveSandbox as Sandbox};
-        match (resolved.sandbox, resolved.approval) {
-            (Sandbox::Bypass, Approval::Never) => Self::NeverAsk,
-            (Sandbox::ReadOnly | Sandbox::WorkspaceWrite, Approval::Never) => {
+        use se_config::config_policy::{Approval, ApprovalMode, EffectiveSandbox as Sandbox};
+        match (resolved.sandbox, resolved.approval, permissions.approval) {
+            (Sandbox::Bypass, Approval::Never, _) => Self::NeverAsk,
+            (Sandbox::ReadOnly | Sandbox::WorkspaceWrite, Approval::Never, _) => {
                 Self::Preset(permissions)
             }
             (
                 Sandbox::Bypass | Sandbox::ReadOnly | Sandbox::WorkspaceWrite,
                 Approval::OnRequest | Approval::Untrusted,
+                ApprovalMode::OwnerQueue,
             ) => Self::PresetWithApproval(permissions),
+            (
+                Sandbox::Bypass | Sandbox::ReadOnly | Sandbox::WorkspaceWrite,
+                Approval::OnRequest | Approval::Untrusted,
+                ApprovalMode::NonInteractive,
+            ) => Self::Preset(permissions),
         }
     }
     /// Whether this policy approves the tool call, or why it refuses it.

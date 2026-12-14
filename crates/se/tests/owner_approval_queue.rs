@@ -1,4 +1,4 @@
-//! End-to-end Journey 5 verification for the Owner approval queue:
+//! End-to-end verification for the Owner approval queue:
 //! - A stricter-level helper's tool call pauses for Owner approval.
 //! - Owner `se status` shows "needs your approval" with `se approve`/`se deny`.
 //! - Owner `se msg inbox` receives an automated approval notice with exact commands.
@@ -617,8 +617,7 @@ fn claude_headless_control_request_routes_to_owner_approve_and_deny() -> Check {
     let updated = updated.replacen("command = \"claude\"\n", "", 1);
     fs::write(&cfg_path, updated)?;
 
-    let log_env = log_file.display().to_string();
-    let (ok_up, _, err_up) = run_se_env(&home, &repo, &["up"], &[("FAKE_CLAUDE_LOG", &log_env)])?;
+    let (ok_up, _, err_up) = run_se_env(&home, &repo, &["up"], &[])?;
     assert!(ok_up, "se up failed: {err_up}");
 
     let (ok_l, _, err_l) = run_se_env(

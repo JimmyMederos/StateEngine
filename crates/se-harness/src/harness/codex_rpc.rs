@@ -702,7 +702,8 @@ impl AdapterBinding for Arc<Binding> {
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
-            let mut sender = tokio::time::timeout(cx.timeout, self.sender.lock())
+            let deadline = tokio::time::Instant::now() + cx.timeout;
+            let mut sender = tokio::time::timeout_at(deadline, self.sender.lock())
                 .await
                 .map_err(|_| {
                     incompatible(
@@ -732,7 +733,9 @@ impl AdapterBinding for Arc<Binding> {
                 entry.responded = true;
                 frame
             };
-            if let Err((error, zero_bytes)) = sender.send_approval(frame, cx).await {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let write_cx = CallContext::new(cx.generation, remaining);
+            if let Err((error, zero_bytes)) = sender.send_approval(frame, write_cx).await {
                 if zero_bytes
                     && let Ok(mut state) = self.state.lock()
                     && let Some(entry) = state.pending_approvals.get_mut(harness_request_id)

@@ -483,7 +483,10 @@ impl LaunchCoordinator {
         let live_configuration = self.live_configuration();
         let mut permissions = live_configuration
             .launch_permissions(&plan.profile.named_profile, plan.profile.provider.into())?;
-        if plan.resolved.approval == se_config::config_policy::Approval::Never {
+        if plan.remote.is_some()
+            || matches!(work.admission.actor, se_store::Actor::Remote(_))
+            || plan.resolved.approval == se_config::config_policy::Approval::Never
+        {
             permissions.approval = se_config::config_policy::ApprovalMode::NonInteractive;
         }
         let request = HarnessRequest {

@@ -49,7 +49,7 @@ pub(super) fn classify_conversation(
         .and_then(Value::as_str);
     match (conversation, thread) {
         (Some(bound), Some(actual)) if bound.as_str() == actual => ConversationMatch::Matches,
-        (Some(_), Some(_)) => ConversationMatch::Foreign,
+        (_, Some(_)) => ConversationMatch::Foreign,
         _ => ConversationMatch::Missing,
     }
 }
@@ -181,9 +181,9 @@ fn summarize_permissions(perms: &Value) -> String {
     if let Some(fs) = obj.get("fileSystem").and_then(Value::as_object) {
         for key in ["write", "read"] {
             if let Some(paths) = fs.get(key).and_then(Value::as_array) {
-                let names: Vec<&str> = paths.iter().filter_map(Value::as_str).take(4).collect();
-                if !names.is_empty() {
-                    items.push(format!("fs.{key}=[{}]", names.join(", ")));
+                let all: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+                if !all.is_empty() {
+                    items.push(format!("fs.{key}=[{}]", join_capped(&all, 4)));
                 }
             }
         }
@@ -196,27 +196,38 @@ fn summarize_permissions(perms: &Value) -> String {
     items.join("; ")
 }
 
+fn join_capped(items: &[&str], limit: usize) -> String {
+    if items.len() <= limit {
+        return items.join(", ");
+    }
+    format!(
+        "{} (+{} more)",
+        items[..limit].join(", "),
+        items.len() - limit
+    )
+}
+
 fn summarize_file_paths(params: &Value) -> String {
     let mut paths = Vec::new();
     for key in ["fileChanges", "changes"] {
         if let Some(map) = params.get(key).and_then(Value::as_object) {
-            paths.extend(map.keys().take(4).cloned());
+            paths.extend(map.keys().map(String::as_str));
         } else if let Some(arr) = params.get(key).and_then(Value::as_array) {
-            for item in arr.iter().take(4) {
+            for item in arr {
                 if let Some(p) = item.get("path").and_then(Value::as_str) {
-                    paths.push(p.to_owned());
+                    paths.push(p);
                 }
             }
         }
     }
     if let Some(arr) = params.get("paths").and_then(Value::as_array) {
-        for item in arr.iter().take(4) {
+        for item in arr {
             if let Some(p) = item.as_str() {
-                paths.push(p.to_owned());
+                paths.push(p);
             }
         }
     }
-    paths.join(", ")
+    join_capped(&paths, 4)
 }
 
 #[cfg(test)]
@@ -282,6 +293,12 @@ mod tests {
         assert_eq!(
             classify_conversation(Some(&bound), &missing),
             ConversationMatch::Missing
+        );
+        // Before a connection binds its own conversation, any thread-scoped request
+        // belongs to another session on the shared app-server and must be Foreign.
+        assert_eq!(
+            classify_conversation(None, &json!({"threadId": "thread-2"})),
+            ConversationMatch::Foreign
         );
         let perm = parse(
             wire::RequestId::Number(7),

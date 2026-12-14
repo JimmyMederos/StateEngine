@@ -135,16 +135,12 @@ impl AcpHarness {
     }
     fn resolved(&self, request: &HarnessRequest) -> Result<ResolvedProfile> {
         let configuration = self.snapshot_configuration()?;
-        let mut profile = Self::validate_launch(
+        Self::validate_launch(
             &configuration,
             &request.profile.named_profile,
             request.profile.model.as_deref(),
             request.profile.harness.as_deref(),
-        )?;
-        if request.permissions.approval == se_config::config_policy::ApprovalMode::NonInteractive {
-            profile.approval = se_config::config_policy::Approval::Never;
-        }
-        Ok(profile)
+        )
     }
     pub fn validate_launch(
         configuration: &ConfigFile,

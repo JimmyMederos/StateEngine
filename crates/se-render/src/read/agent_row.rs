@@ -1,0 +1,127 @@
+//! Shared agent row ordering, badges, header, external-seat, and crew-state formatting.
+use se_core::ops::{AgentRow, AgentStateView, ExternalSeatView};
+use se_types::terminal;
+use std::io::{self, Write};
+
+pub(crate) fn order_with_children(items: &[AgentRow]) -> Vec<(&'static str, &AgentRow)> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut emitted = vec![false; items.len()];
+    for (idx, row) in items.iter().enumerate() {
+        if row.ephemeral
+            && let Some(parent) = row.created_by.as_deref()
+            && items
+                .iter()
+                .any(|candidate| candidate.id.as_str() == parent)
+        {
+            continue;
+        }
+        emitted[idx] = true;
+        out.push(("", row));
+        for (child_idx, child) in items.iter().enumerate() {
+            if !emitted[child_idx]
+                && child.ephemeral
+                && child.created_by.as_deref() == Some(row.id.as_str())
+            {
+                emitted[child_idx] = true;
+                out.push(("  ", child));
+            }
+        }
+    }
+    for (idx, row) in items.iter().enumerate() {
+        if !emitted[idx] {
+            out.push(("", row));
+        }
+    }
+    out
+}
+
+pub(crate) fn agent_badge(agent: &AgentRow) -> &'static str {
+    match (agent.ephemeral, agent.retired) {
+        (true, true) => " [temp, retired]",
+        (true, false) => " [temp]",
+        (false, true) => " [retired]",
+        (false, false) => "",
+    }
+}
+
+pub(crate) fn render_external_seat(
+    indent: &str,
+    ext: &ExternalSeatView,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    write!(out, "    {indent}External seat: {}", ext.state)?;
+    if let Some(session_id) = &ext.session_id {
+        write!(out, " (session {session_id}")?;
+        if let Some(expires_at) = &ext.expires_at {
+            write!(out, ", expires {expires_at}")?;
+        }
+        write!(out, ")")?;
+    }
+    if let Some(reason) = &ext.revocation_reason {
+        write!(out, " — {reason}")?;
+    }
+    writeln!(out)
+}
+
+pub(crate) fn render_agent_header(
+    indent: &str,
+    agent: &AgentRow,
+    unread_label: &str,
+    has_refusal: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let state = match &agent.state {
+        Some(state) if agent.session.state != "never-launched" => {
+            if agent.pending_approvals.is_empty() {
+                peer_crew_state(state)
+            } else {
+                crew_state(state)
+            }
+        }
+        _ if agent.session.state == "never-launched" => "not started yet".into(),
+        _ => agent.session.state.clone(),
+    };
+    let state = terminal::line(&state);
+    let refusal = if has_refusal {
+        " — tool request refused"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "  {indent}Agent {}{}: {state} — unread messages {unread_label}{refusal}",
+        terminal::line(&agent.name),
+        agent_badge(agent),
+    )?;
+    if let Some(ext) = &agent.external_seat {
+        render_external_seat(indent, ext, out)?;
+    }
+    Ok(())
+}
+
+/// "working for 4m", "idle for 2h 5m", or the bare state when its start is unknown.
+pub(crate) fn peer_crew_state(state: &AgentStateView) -> String {
+    crew_state_with(state, "waiting for owner approval")
+}
+
+pub(crate) fn crew_state(state: &AgentStateView) -> String {
+    crew_state_with(state, "needs your approval")
+}
+
+fn crew_state_with(state: &AgentStateView, approval_label: &str) -> String {
+    let label = match state.state.as_str() {
+        "approval-needed" => approval_label,
+        "attention" => "needs attention",
+        "running" => "running (turns not observed)",
+        "turn-unreadable" => "running (turn state unreadable)",
+        "review" => "waiting on review",
+        "background" => "idle, background process running",
+        other => other,
+    };
+    match state.elapsed_seconds {
+        Some(s) if s >= 3_600 => format!("{label} for {}h {}m", s / 3_600, s % 3_600 / 60),
+        Some(s) if s >= 60 => format!("{label} for {}m", s / 60),
+        Some(s) => format!("{label} for {s}s"),
+        None => label.into(),
+    }
+}
