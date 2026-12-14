@@ -45,7 +45,7 @@ fn delegation_and_network_need_the_owner_and_bypass_keeps_the_terminal() -> Chec
 }
 
 #[test]
-fn presets_resolve_from_profiles_and_never_combine_with_bypass() -> Check {
+fn presets_resolve_from_profiles_and_enforce_bypass_and_max_preset() -> Check {
     let mut config = ConfigFile::default();
     for preset in [Preset::Locked, Preset::Full] {
         config
@@ -63,7 +63,7 @@ fn presets_resolve_from_profiles_and_never_combine_with_bypass() -> Check {
     for (name, preset, sandbox) in [
         ("default", Preset::Default, EffectiveSandbox::WorkspaceWrite),
         ("locked", Preset::Locked, EffectiveSandbox::ReadOnly),
-        ("full", Preset::Full, EffectiveSandbox::WorkspaceWrite),
+        ("full", Preset::Full, EffectiveSandbox::Bypass),
         ("readonly", Preset::Locked, EffectiveSandbox::ReadOnly),
     ] {
         for provider in [
@@ -87,15 +87,21 @@ fn presets_resolve_from_profiles_and_never_combine_with_bypass() -> Check {
         }
     }
     let launch = config.launch_permissions("full", Provider::Claude)?;
-    assert_eq!((launch.preset, launch.network), (Preset::Full, false));
+    assert_eq!((launch.preset, launch.network), (Preset::Full, true));
     for profile in [
         Profile {
             preset: Some(Preset::Locked),
             ..Default::default()
         },
         Profile {
+            sandbox: Sandbox::ReadOnly,
             bypass: true,
-            preset: Some(Preset::Full),
+            preset: Some(Preset::Locked),
+            ..Default::default()
+        },
+        Profile {
+            bypass: true,
+            preset: Some(Preset::Default),
             ..Default::default()
         },
     ] {
@@ -103,5 +109,106 @@ fn presets_resolve_from_profiles_and_never_combine_with_bypass() -> Check {
         bad.profiles.insert("bad".into(), profile);
         assert!(bad.validate().is_err());
     }
+    // Legacy configs with [profiles.default] preset = "full" (non-bypass) stay valid on upgrade.
+    let mut legacy_default = ConfigFile::default();
+    legacy_default.profiles.insert(
+        "default".into(),
+        Profile {
+            preset: Some(Preset::Full),
+            ..Default::default()
+        },
+    );
+    legacy_default.validate()?;
+    let mut bad_default_bypass = ConfigFile::default();
+    bad_default_bypass.profiles.insert(
+        "default".into(),
+        Profile {
+            bypass: true,
+            preset: Some(Preset::Full),
+            ..Default::default()
+        },
+    );
+    assert!(bad_default_bypass.validate().is_err());
+
+    Ok(())
+}
+
+#[test]
+fn max_preset_and_stricter_delegation_allowlist() -> Check {
+    let mut config = ConfigFile::default();
+    for preset in [Preset::Locked, Preset::Full] {
+        config
+            .profiles
+            .insert(preset.name().into(), Profile::for_preset(preset));
+    }
+    config.delegation.max_preset = Some(Preset::Default);
+    config.validate()?;
+    assert!(
+        config
+            .require_within_max_preset(Preset::Locked, "test")
+            .is_ok()
+    );
+    assert!(
+        config
+            .require_within_max_preset(Preset::Default, "test")
+            .is_ok()
+    );
+    assert!(
+        config
+            .require_within_max_preset(Preset::Full, "test")
+            .is_err()
+    );
+    let encoded = serde_json::to_value(&config)?;
+    assert_eq!(encoded["delegation"]["max_preset"], "default");
+    let decoded: ConfigFile = serde_json::from_value(encoded)?;
+    assert_eq!(decoded.delegation.max_preset, Some(Preset::Default));
+
+    // Stricter profiles are admitted under a broader allowlisted entry; wider ones refuse.
+    config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
+        provider: Provider::Codex,
+        profile: "full".into(),
+    }];
+    assert!(config.is_delegation_allowed(Provider::Codex, "full", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Claude, "locked", false));
+    config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
+        provider: Provider::Codex,
+        profile: "default".into(),
+    }];
+    assert!(config.is_delegation_allowed(Provider::Codex, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Codex, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Codex, "full", false));
+    // Custom ACP profile names must be listed explicitly rather than matching non-exact presets.
+    config.profiles.insert(
+        "custom-acp".into(),
+        Profile {
+            sandbox: Sandbox::ReadOnly,
+            preset: Some(Preset::Locked),
+            ..Default::default()
+        },
+    );
+    config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
+        provider: Provider::Acp,
+        profile: "full".into(),
+    }];
+    assert!(config.is_delegation_allowed(Provider::Acp, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Acp, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Acp, "custom-acp", false));
+    // Custom non-exact profiles on non-ACP providers must also be listed explicitly.
+    config.profiles.insert(
+        "net-ws".into(),
+        Profile {
+            sandbox: Sandbox::WorkspaceWrite,
+            network: true,
+            preset: Some(Preset::Default),
+            ..Default::default()
+        },
+    );
+    config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
+        provider: Provider::Codex,
+        profile: "full".into(),
+    }];
+    assert!(!config.is_delegation_allowed(Provider::Codex, "net-ws", false));
     Ok(())
 }

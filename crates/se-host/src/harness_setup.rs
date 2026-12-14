@@ -9,6 +9,8 @@ pub(crate) mod delegate_prep;
 pub mod live;
 #[cfg(feature = "listener")]
 pub(crate) mod preset;
+#[cfg(feature = "listener")]
+mod publish;
 
 fn unreadable(error: impl std::fmt::Display) -> SeError {
     se_core::scope::unreadable("installed harness package", &error.to_string())

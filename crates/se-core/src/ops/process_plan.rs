@@ -6,8 +6,8 @@ use super::{
     inputs::Validate,
 };
 use crate::{commit::Cx, dispatch::Kernel, scope, store_error::store_error};
-use se_config::config_policy::{ConfigFile, EffectiveSandbox, Provider};
-use se_store::{Actor, EventBody, PermissionProfile, Snapshot};
+use se_config::config_policy::{ConfigFile, Provider};
+use se_store::{Actor, EventBody, Snapshot};
 use se_types::{
     AgentId, Detail, Named, ProviderSessionId, Read, Result, ResumeSelection, SeError,
     details::{CapabilityInvalid, LaunchFailed},
@@ -208,18 +208,7 @@ pub fn launch<R: Snapshot>(
     } else {
         None
     };
-    let resolved = configuration.resolve_profile(&profile.named_profile, provider, input.detach)?;
-    let permission = match resolved.sandbox {
-        EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
-        EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,
-        EffectiveSandbox::Bypass => PermissionProfile::NamedFullBypass,
-    };
-    if permission != profile.permission {
-        return Err(SeError::invalid(
-            "saved launch permissions",
-            "save the changed named profile explicitly before launching",
-        ));
-    }
+    let resolved = resolve_launch_profile(configuration, &profile, provider, input.detach)?;
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
     }
@@ -268,6 +257,22 @@ struct LaunchIdentity {
     project: se_types::ProjectId,
     agent: AgentId,
     name: String,
+}
+fn resolve_launch_profile(
+    configuration: &ConfigFile,
+    profile: &se_store::Profile,
+    provider: Provider,
+    detach: bool,
+) -> Result<se_config::config_policy::ResolvedProfile> {
+    let resolved = configuration.resolve_profile(&profile.named_profile, provider, detach)?;
+    configuration.require_within_max_preset(resolved.preset, "agent.launch")?;
+    if super::agent::permission_of(&resolved) != profile.permission {
+        return Err(SeError::invalid(
+            "saved launch permissions",
+            "save the changed named profile explicitly before launching",
+        ));
+    }
+    Ok(resolved)
 }
 fn saved_profile(
     input: &mut AgentLaunch,
@@ -664,7 +669,7 @@ mod tests {
 mod delegation_tests {
     use super::*;
     use se_config::config_policy::DelegationAllowEntry;
-    use se_store::{EphemeralSpec, Profile};
+    use se_store::{EphemeralSpec, PermissionProfile, Profile};
 
     #[test]
     fn agent_create_and_launch_require_a_safe_allowed_profile() -> Result<()> {

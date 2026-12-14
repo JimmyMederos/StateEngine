@@ -13,7 +13,7 @@ use crate::{
     scope,
     store_error::store_error,
 };
-use se_config::config_policy::{ConfigFile, DelegationConfig, EffectiveSandbox};
+use se_config::config_policy::ConfigFile;
 use se_store::{
     Actor, AtomicBatch, EphemeralSpec, EventBody, Expected, GrantKey, PermissionProfile,
     PrincipalKind, Profile, Snapshot,
@@ -66,7 +66,27 @@ pub(crate) struct RemoteRequest {
     pub supplied: serde_json::Value,
 }
 
-type AllowCheck = fn(&DelegationConfig, se_config::config_policy::Provider, &str) -> Result<()>;
+#[derive(Clone, Copy)]
+enum AllowScope {
+    Owner,
+    Agent,
+    Remote,
+}
+
+impl AllowScope {
+    fn check(
+        self,
+        configuration: &ConfigFile,
+        provider: se_config::config_policy::Provider,
+        profile: &str,
+    ) -> Result<()> {
+        match self {
+            Self::Owner => Ok(()),
+            Self::Agent => configuration.require_delegation_allowed(provider, profile, false),
+            Self::Remote => configuration.require_delegation_allowed(provider, profile, true),
+        }
+    }
+}
 
 /// Plan one temporary worker once its caller's authority is checked.
 pub(crate) fn plan_worker<R: Snapshot>(
@@ -77,10 +97,10 @@ pub(crate) fn plan_worker<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<DelegateStartPlan> {
     let (project_id, owner, project_name, cwd) = project_facts(cx)?;
-    let allowlist = match &requester {
-        Requester::Owner => None,
-        Requester::Agent => Some(DelegationConfig::require_allowed as AllowCheck),
-        Requester::Remote(_) => Some(DelegationConfig::require_remote_allowed as AllowCheck),
+    let allow_scope = match &requester {
+        Requester::Owner => AllowScope::Owner,
+        Requester::Agent => AllowScope::Agent,
+        Requester::Remote(_) => AllowScope::Remote,
     };
     // The exact earlier request is found first: a retry continues its committed
     // worker, whose pair the first launch rechecks, even if the defaults this
@@ -118,7 +138,7 @@ pub(crate) fn plan_worker<R: Snapshot>(
         None => new_launch(
             &input,
             configuration,
-            allowlist,
+            allow_scope,
             parent.as_ref().map(|(p, _)| p),
         )?,
     };
@@ -190,7 +210,7 @@ struct Launch {
 fn new_launch(
     input: &DelegateStart,
     configuration: &ConfigFile,
-    allowlist: Option<AllowCheck>,
+    allow_scope: AllowScope,
     parent: Option<&Profile>,
 ) -> Result<Launch> {
     let binding = match crate::harness_selection::resolve(
@@ -200,53 +220,42 @@ fn new_launch(
     ) {
         Ok(binding) => binding,
         Err(err) => {
-            if let Some(allowed) = allowlist
+            if !matches!(allow_scope, AllowScope::Owner)
                 && let Some(harness) = input.harness.as_deref()
-                && !configuration.harnesses.contains_key(harness)
-                && crate::harness_selection::catalog::presets()?.contains_key(harness)
                 && input
                     .provider
                     .is_none_or(|explicit| explicit == se_types::Provider::Acp)
+                && let Some(preview) =
+                    crate::ops::agent::preview_catalog_harness(configuration, harness)?
             {
-                let named_profile = input
-                    .profile
-                    .as_deref()
-                    .unwrap_or(&configuration.providers.acp.profile);
-                allowed(
-                    &configuration.delegation,
+                let (named_profile, _) = crate::ops::agent::resolve_child_profile(
+                    &preview,
+                    parent,
                     se_config::config_policy::Provider::Acp,
-                    named_profile,
+                    Some(harness),
+                    input.profile.as_deref(),
+                    "delegate.start",
                 )?;
-                if let Some(parent) = parent {
-                    crate::ops::agent::require_within_parent_preset(
-                        configuration,
-                        parent,
-                        se_config::config_policy::Provider::Acp,
-                        named_profile,
-                    )?;
-                }
+                allow_scope.check(
+                    &preview,
+                    se_config::config_policy::Provider::Acp,
+                    &named_profile,
+                )?;
             }
             return Err(err);
         }
     };
     let provider = binding.provider;
     let defaults = configuration.provider(provider);
-    let named_profile = input
-        .profile
-        .clone()
-        .unwrap_or_else(|| defaults.profile.clone());
-    if let Some(allowed) = allowlist {
-        allowed(&configuration.delegation, provider, &named_profile)?;
-    }
-    if let Some(parent) = parent {
-        crate::ops::agent::require_within_parent_preset(
-            configuration,
-            parent,
-            provider,
-            &named_profile,
-        )?;
-    }
-    let resolved = configuration.resolve_profile(&named_profile, provider, true)?;
+    let (named_profile, resolved) = crate::ops::agent::resolve_child_profile(
+        configuration,
+        parent,
+        provider,
+        binding.harness.as_deref(),
+        input.profile.as_deref(),
+        "delegate.start",
+    )?;
+    allow_scope.check(configuration, provider, &named_profile)?;
     let configured_ttl = configuration.delegation.ttl_seconds();
     Ok(Launch {
         provider,
@@ -256,11 +265,7 @@ fn new_launch(
             .clone()
             .or_else(|| (!defaults.model.is_empty()).then(|| defaults.model.clone())),
         named_profile,
-        permission: match resolved.sandbox {
-            EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
-            EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,
-            EffectiveSandbox::Bypass => PermissionProfile::NamedFullBypass,
-        },
+        permission: crate::ops::agent::permission_of(&resolved),
         ttl_seconds: input
             .ttl_seconds
             .map_or(configured_ttl, |requested| requested.min(configured_ttl)),

@@ -139,13 +139,15 @@ pub struct Profile {
     pub preset: Option<Preset>,
 }
 impl Profile {
-    /// The saved profile `se init --preset` writes for a non-default preset.
+    /// The saved profile `se init --preset` writes for a preset.
     pub fn for_preset(preset: Preset) -> Self {
         Self {
             sandbox: match preset {
                 Preset::Locked => Sandbox::ReadOnly,
                 Preset::Default | Preset::Full => Sandbox::WorkspaceWrite,
             },
+            network: preset == Preset::Full,
+            bypass: preset == Preset::Full,
             preset: Some(preset),
             ..Self::default()
         }
@@ -290,12 +292,12 @@ impl ConfigFile {
             }
             if match profile.preset {
                 Some(Preset::Locked) => profile.sandbox != Sandbox::ReadOnly || profile.bypass,
-                Some(Preset::Full) => profile.bypass,
-                Some(Preset::Default) | None => false,
+                Some(Preset::Default) => profile.bypass,
+                Some(Preset::Full) | None => false,
             } {
                 return Err(invalid(
                     "profiles.preset",
-                    "locked needs sandbox = \"read-only\"; locked and full never combine with bypass",
+                    "locked needs sandbox = \"read-only\" without bypass; default never combines with bypass",
                 ));
             }
         }

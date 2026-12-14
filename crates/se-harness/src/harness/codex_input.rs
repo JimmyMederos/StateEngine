@@ -203,9 +203,8 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     }
     // Developer instructions persist across the thread's turns and are
     // restated on every start, resume and fork, so they never duplicate.
-    let project = launch.request.project_instructions.as_deref();
-    if let Some(section) = se_mcp::prompt::project_instructions_section(project) {
-        params["developerInstructions"] = json!(section);
+    if let Some(instructions) = thread_developer_instructions(launch) {
+        params["developerInstructions"] = json!(instructions);
     }
     match &launch.request.resume {
         Read::Absent { .. } => Ok(("thread/start", params)),
@@ -227,6 +226,27 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
 /// `developerInstructions` replaces the configured value. `effective` is
 /// `None` when this Codex cannot report its configuration; a request without
 /// a project section is never touched.
+fn thread_developer_instructions(launch: &CodexLaunch<'_>) -> Option<String> {
+    let project = launch.request.project_instructions.as_deref();
+    let git_writable = matches!(
+        &launch.request.policy.writes,
+        WritePolicy::Workspace { roots, .. }
+            if roots.iter().any(|r| r.file_name().is_some_and(|n| n == ".git"))
+    );
+    let git_readonly = (launch.resolved.sandbox != EffectiveSandbox::Bypass && !git_writable)
+        .then_some(
+            "Sandbox note: Codex keeps .git read-only in this mode, so git add and git commit will fail with permission denied. Leave your edits in the workspace for the owner to commit, and never clone the repo elsewhere or report a commit SHA you did not create.",
+        );
+    match (
+        se_mcp::prompt::project_instructions_section(project),
+        git_readonly,
+    ) {
+        (Some(section), Some(note)) => Some(format!("{section}\n\n{note}")),
+        (Some(section), None) => Some(section),
+        (None, Some(note)) => Some(note.to_owned()),
+        (None, None) => None,
+    }
+}
 pub fn developer_instructions(effective: Option<&Value>, params: &mut Value) -> Result<()> {
     let Some(section) = params.get("developerInstructions").and_then(Value::as_str) else {
         return Ok(());

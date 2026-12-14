@@ -84,9 +84,13 @@ fn preset(agent: &InitialAgent, out: &mut impl Write) -> io::Result<()> {
             out,
             "Preset default: headless agents use each harness's native workspace/auto mode to edit files and run workspace commands without interactive prompts."
         ),
+        Preset::Full if agent.permission_profile.bypass => writeln!(
+            out,
+            "Preset full: headless agents run in each harness's full-access mode (Codex danger-full-access, Claude bypassPermissions, ACP approve-all). Use --preset default|locked for stricter limits."
+        ),
         Preset::Full => writeln!(
             out,
-            "Preset full: headless agents edit files and run any shell command without prompting (ACP also approves third-party tool calls; never a sandbox bypass)."
+            "Preset full: headless agents edit files and run shell commands in workspace-write mode (legacy non-bypass full profile). Run se init --preset full to upgrade to native full access."
         ),
     }
 }

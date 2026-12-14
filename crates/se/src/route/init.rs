@@ -363,6 +363,18 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
     Ok(value)
 }
 pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
+    // Fresh home initialization defaults to the `full` preset unless the owner
+    // explicitly picks a stricter level (`--preset default|locked`). Re-init on
+    // an existing home preserves its configured preset unless `--preset` is passed.
+    if input.preset.is_none()
+        && matches!(cx.config.origin, crate::config::Origin::BuiltIn)
+        && matches!(
+            setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false),
+            Ok(setup::Setup::Absent(_))
+        )
+    {
+        input.preset = Some(se_config::config_policy::Preset::Full);
+    }
     let (configuration, repository, adoption) = prepare_input(cx, &mut input)?;
     let mut lease = match acquire_setup_lease(cx)? {
         SetupLease::Direct(lease) => lease,

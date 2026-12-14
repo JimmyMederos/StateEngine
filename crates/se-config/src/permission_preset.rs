@@ -14,7 +14,7 @@ pub enum Preset {
     /// Each harness's native workspace/auto mode for editing files and running workspace commands.
     #[default]
     Default,
-    /// File edits and any shell command. Never a sandbox bypass.
+    /// Full access: each harness's native full-access mode (Codex danger-full-access, Claude bypassPermissions, ACP approve-all).
     Full,
 }
 impl Preset {
@@ -26,6 +26,14 @@ impl Preset {
             Self::Locked => "locked",
             Self::Default => "default",
             Self::Full => "full",
+        }
+    }
+    /// The next stricter preset below this one, or `None` at `Locked`.
+    pub fn lower(self) -> Option<Self> {
+        match self {
+            Self::Full => Some(Self::Default),
+            Self::Default => Some(Self::Locked),
+            Self::Locked => None,
         }
     }
 }

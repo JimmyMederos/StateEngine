@@ -10,7 +10,7 @@ use crate::{
     scope,
     store_error::store_error,
 };
-use se_config::config_policy::{ConfigFile, EffectiveSandbox, Provider};
+use se_config::config_policy::{ConfigFile, EffectiveSandbox, Preset, Provider, ResolvedProfile};
 use se_store::{
     Actor, AtomicBatch, EphemeralSpec, EventBody, Expected, PermissionProfile, PrincipalKind,
     Profile, Snapshot,
@@ -69,15 +69,9 @@ pub fn create<R: Snapshot>(
     };
     let normalized = serde_json::to_value(&input)
         .map_err(|error| scope::unreadable("agent creation intent", &error.to_string()))?;
-    let profile = new_profile(configuration, &input)?;
-    if let Some(parent) = &parent {
+    let profile = new_profile_for(configuration, &input, parent.as_ref())?;
+    if parent.is_some() {
         require_delegated_profile(configuration, &profile, false)?;
-        require_within_parent_preset(
-            configuration,
-            parent,
-            profile.provider.into(),
-            &profile.named_profile,
-        )?;
     }
     let facts = kernel.facts()?;
     let agent = facts.agent.clone();
@@ -113,24 +107,40 @@ pub fn create<R: Snapshot>(
     Ok((batch, AgentCreateThen { request: key }))
 }
 
+pub(crate) fn permission_of(resolved: &ResolvedProfile) -> PermissionProfile {
+    match resolved.sandbox {
+        EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
+        EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,
+        EffectiveSandbox::Bypass => PermissionProfile::NamedFullBypass,
+    }
+}
+
 /// The saved launch profile for a new agent: its provider or harness, the
-/// named permission profile resolved against this machine's configuration,
-/// and the configured default model when none is named.
+/// named permission profile resolved against this machine's configuration
+/// (inheriting from `parent` when an agent creates a child), and the
+/// configured default model when none is named.
 pub(crate) fn new_profile(configuration: &ConfigFile, input: &AgentCreate) -> Result<Profile> {
+    new_profile_for(configuration, input, None)
+}
+
+fn new_profile_for(
+    configuration: &ConfigFile,
+    input: &AgentCreate,
+    parent: Option<&Profile>,
+) -> Result<Profile> {
     let binding =
         crate::harness_selection::resolve(configuration, input.provider, input.harness.as_deref())?;
     let provider = binding.provider;
     input.provider_settings.validate(provider)?;
     let defaults = configuration.provider(provider);
-    let named_profile = input.profile.as_deref().unwrap_or(&defaults.profile);
-    let permission = match configuration
-        .resolve_profile(named_profile, provider, false)?
-        .sandbox
-    {
-        EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
-        EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,
-        EffectiveSandbox::Bypass => PermissionProfile::NamedFullBypass,
-    };
+    let (named_profile, resolved) = resolve_child_profile(
+        configuration,
+        parent,
+        provider,
+        binding.harness.as_deref(),
+        input.profile.as_deref(),
+        "agent.create",
+    )?;
     Ok(Profile {
         provider_settings: *input.provider_settings.clone(),
         provider: provider.into(),
@@ -138,9 +148,9 @@ pub(crate) fn new_profile(configuration: &ConfigFile, input: &AgentCreate) -> Re
             .model
             .clone()
             .or_else(|| (!defaults.model.is_empty()).then(|| defaults.model.clone())),
-        permission,
+        permission: permission_of(&resolved),
         harness: binding.harness,
-        named_profile: named_profile.to_owned(),
+        named_profile,
         effort: None,
         external: input.external,
     })
@@ -151,10 +161,10 @@ pub(super) fn require_delegated_profile(
     profile: &Profile,
     remote: bool,
 ) -> Result<()> {
-    if profile.external || profile.permission == PermissionProfile::NamedFullBypass {
+    if profile.external {
         return Err(SeError::invalid(
             "delegated profile",
-            "a non-external profile without full bypass",
+            "a non-external profile",
         ));
     }
     if !profile.provider_settings.is_empty() {
@@ -163,15 +173,16 @@ pub(super) fn require_delegated_profile(
             "delegated agents cannot use custom provider settings or base_url",
         ));
     }
-    if remote {
-        configuration
-            .delegation
-            .require_remote_allowed(profile.provider.into(), &profile.named_profile)
-    } else {
-        configuration
-            .delegation
-            .require_allowed(profile.provider.into(), &profile.named_profile)
+    let provider: Provider = profile.provider.into();
+    let resolved = configuration.resolve_profile(&profile.named_profile, provider, true)?;
+    if permission_of(&resolved) < profile.permission {
+        return Err(SeError::invalid(
+            "delegated profile",
+            "a profile whose saved permission does not exceed its resolved config profile",
+        ));
     }
+    configuration.require_within_max_preset(resolved.preset, "delegation")?;
+    configuration.require_delegation_allowed(provider, &profile.named_profile, remote)
 }
 
 /// Load the calling agent's current saved profile and its revision.
@@ -196,40 +207,240 @@ pub(crate) fn caller_profile<R: Snapshot>(
     Ok((profile, revision))
 }
 
-/// Fail closed: a delegated agent may never receive a wider preset than its parent.
+pub(crate) fn parent_preset(configuration: &ConfigFile, parent: &Profile) -> Result<Preset> {
+    match parent.permission {
+        PermissionProfile::ReadOnly => Ok(Preset::Locked),
+        PermissionProfile::NamedFullBypass => Ok(Preset::Full),
+        PermissionProfile::WorkspaceWrite => Ok(configuration
+            .resolve_profile(&parent.named_profile, parent.provider.into(), true)?
+            .preset),
+    }
+}
+
+/// Fail closed: a delegated agent may never receive a wider preset or
+/// permission level than its parent.
 pub fn require_within_parent_preset(
     configuration: &ConfigFile,
     parent: &Profile,
     child_provider: Provider,
     child_named_profile: &str,
 ) -> Result<()> {
-    let parent_preset = if parent.permission == PermissionProfile::ReadOnly {
-        se_config::config_policy::Preset::Locked
-    } else {
-        configuration
-            .resolve_profile(&parent.named_profile, parent.provider.into(), true)?
-            .preset
-    };
-    let child_preset = configuration
-        .resolve_profile(child_named_profile, child_provider, true)?
-        .preset;
-    if child_preset > parent_preset {
+    let ceiling = parent_preset(configuration, parent)?;
+    let child = configuration.resolve_profile(child_named_profile, child_provider, true)?;
+    if child.preset > ceiling {
         return Err(SeError::new(Detail::CapabilityInvalid(
             details::CapabilityInvalid {
                 subject: "delegation".into(),
                 reason: format!(
                     "delegated agent cannot use preset '{}' because parent agent is limited to preset '{}'",
-                    child_preset.name(),
-                    parent_preset.name()
+                    child.preset.name(),
+                    ceiling.name()
                 ),
                 next_step: format!(
                     "Choose a profile at or below preset '{}', or widen the parent's preset as Owner.",
-                    parent_preset.name()
+                    ceiling.name()
                 ),
             },
         )));
     }
+    if permission_of(&child) > parent.permission {
+        return Err(SeError::new(Detail::CapabilityInvalid(
+            details::CapabilityInvalid {
+                subject: "delegation".into(),
+                reason: format!(
+                    "delegated agent profile '{}' exceeds parent agent's permission level",
+                    child_named_profile
+                ),
+                next_step:
+                    "Choose a profile no broader than the parent's, or widen the parent as Owner."
+                        .into(),
+            },
+        )));
+    }
+    if parent.permission != PermissionProfile::NamedFullBypass {
+        let parent_resolved = configuration
+            .resolve_profile(&parent.named_profile, parent.provider.into(), true)
+            .ok()
+            .filter(|resolved| permission_of(resolved) <= parent.permission);
+        let parent_network = parent_resolved.as_ref().is_some_and(|p| p.network);
+        let parent_git = parent_resolved.is_some()
+            && configuration
+                .profiles
+                .get(&parent.named_profile)
+                .is_some_and(|p| p.git_write);
+        let child_git = configuration
+            .profiles
+            .get(child_named_profile)
+            .is_some_and(|p| p.git_write);
+        if (child.network && !parent_network) || (child_git && !parent_git) {
+            return Err(SeError::new(Detail::CapabilityInvalid(
+                details::CapabilityInvalid {
+                    subject: "delegation".into(),
+                    reason: format!(
+                        "delegated agent profile '{}' enables network or git write beyond parent agent's profile",
+                        child_named_profile
+                    ),
+                    next_step: "Choose a profile no broader than the parent's, or widen the parent as Owner.".into(),
+                },
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Resolve the launch profile for a new or delegated agent.
+/// - Explicit `requested` profiles refuse if above `max_preset`, above `parent`,
+///   or unmapped on the selected ACP harness (no silent step-down).
+/// - Omitted profiles inherit from `parent` when present, stepping down to the
+///   closest lower preset supported by the ACP harness and failing closed when
+///   no safe lower level exists (for example Antigravity or Gemini on `locked`).
+pub fn resolve_child_profile(
+    configuration: &ConfigFile,
+    parent: Option<&Profile>,
+    child_provider: Provider,
+    child_harness: Option<&str>,
+    requested: Option<&str>,
+    subject: &str,
+) -> Result<(String, ResolvedProfile)> {
+    let effective_harness = child_harness.or(configuration.acp.harness.as_deref());
+    if let Some(name) = requested {
+        let resolved = configuration.resolve_profile(name, child_provider, true)?;
+        configuration.require_within_max_preset(resolved.preset, subject)?;
+        if let Some(parent) = parent {
+            require_within_parent_preset(configuration, parent, child_provider, name)?;
+            if child_provider == Provider::Acp && effective_harness.is_some() {
+                configuration.acp_settings(effective_harness, name)?;
+            }
+        }
+        return Ok((name.to_owned(), resolved));
+    }
+    let Some(parent) = parent else {
+        let name = configuration.provider(child_provider).profile.clone();
+        let resolved = configuration.resolve_profile(&name, child_provider, true)?;
+        configuration.require_within_max_preset(resolved.preset, subject)?;
+        return Ok((name, resolved));
+    };
+    inherit_from_parent(
+        configuration,
+        parent,
+        child_provider,
+        effective_harness,
+        subject,
+    )
+}
+
+/// Build a temporary config with an unconfigured catalog ACP harness inserted,
+/// or `None` if `harness` is already configured or not in the built-in catalog.
+pub fn preview_catalog_harness(
+    configuration: &ConfigFile,
+    harness: &str,
+) -> Result<Option<ConfigFile>> {
+    if configuration.harnesses.contains_key(harness) {
+        return Ok(None);
+    }
+    let Some(entry) = crate::harness_selection::catalog::presets()?.get(harness) else {
+        return Ok(None);
+    };
+    let mut preview = configuration.clone();
+    preview
+        .harnesses
+        .insert(harness.to_owned(), entry.descriptor.clone());
+    Ok(Some(preview))
+}
+
+/// Resolve and authorize the child profile an agent may use to prepare an
+/// unconfigured catalog ACP harness. Returns `None` if refused.
+pub fn authorized_agent_catalog_profile(
+    configuration: &ConfigFile,
+    parent: &Profile,
+    harness: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(preview) = preview_catalog_harness(configuration, harness)? else {
+        return Ok(None);
+    };
+    let Ok((profile, resolved)) = resolve_child_profile(
+        &preview,
+        Some(parent),
+        Provider::Acp,
+        Some(harness),
+        requested,
+        "delegate.start",
+    ) else {
+        return Ok(None);
+    };
+    let allows_bypass = parent.permission == PermissionProfile::NamedFullBypass;
+    if !preview.is_delegation_allowed(Provider::Acp, &profile, false)
+        || (!allows_bypass && resolved.sandbox == EffectiveSandbox::Bypass)
+    {
+        return Ok(None);
+    }
+    Ok(Some(profile))
+}
+
+fn inherit_from_parent(
+    configuration: &ConfigFile,
+    parent: &Profile,
+    child_provider: Provider,
+    effective_harness: Option<&str>,
+    subject: &str,
+) -> Result<(String, ResolvedProfile)> {
+    let cap = configuration.delegation.max_preset.unwrap_or(Preset::Full);
+    let start = parent_preset(configuration, parent)?.min(cap);
+    let mut first_err = None;
+    let mut level = Some(start);
+    while let Some(cur) = level {
+        let mut candidates: Vec<&str> = Vec::with_capacity(3);
+        if cur == start && !parent.named_profile.is_empty() {
+            candidates.push(parent.named_profile.as_str());
+        }
+        if !candidates.contains(&cur.name()) {
+            candidates.push(cur.name());
+        }
+        if child_provider == Provider::Acp {
+            let acp_default = configuration.providers.acp.profile.as_str();
+            if !candidates.contains(&acp_default) {
+                candidates.push(acp_default);
+            }
+        }
+        for candidate in candidates {
+            let Ok(resolved) = configuration.resolve_profile(candidate, child_provider, true)
+            else {
+                continue;
+            };
+            if resolved.preset != cur
+                || require_within_parent_preset(configuration, parent, child_provider, candidate)
+                    .is_err()
+            {
+                continue;
+            }
+            configuration.require_within_max_preset(resolved.preset, subject)?;
+            if child_provider == Provider::Acp && effective_harness.is_some() {
+                match configuration.acp_settings(effective_harness, candidate) {
+                    Ok(_) => return Ok((candidate.to_owned(), resolved)),
+                    Err(err) => {
+                        first_err = first_err.or(Some(err));
+                        continue;
+                    }
+                }
+            }
+            return Ok((candidate.to_owned(), resolved));
+        }
+        level = cur.lower();
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Err(SeError::new(Detail::CapabilityInvalid(
+        details::CapabilityInvalid {
+            subject: subject.into(),
+            reason: format!(
+                "no configured profile matches parent agent's permission level (preset '{}' or lower)",
+                start.name()
+            ),
+            next_step: "Save a matching profile in config.toml or specify an explicit --profile within the parent's level.".into(),
+        },
+    )))
 }
 
 pub(crate) fn delegated_write(

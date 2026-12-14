@@ -1,8 +1,8 @@
 //! Owner-authored `[delegation]` allowlist and bounds for temporary agent delegation.
 use super::{
-    AcpConfig, AtlasConfig, CaptureConfig, ConfigFile, LaunchConfig, Profile, ProjectConfig,
-    Provider, Providers, RuntimeConfig, default_profiles, harness, harness::HarnessDescriptor,
-    invalid,
+    AcpConfig, Approval, AtlasConfig, CaptureConfig, ConfigFile, EffectiveSandbox, LaunchConfig,
+    Preset, Profile, ProjectConfig, Provider, Providers, RuntimeConfig, default_profiles, harness,
+    harness::HarnessDescriptor, invalid,
 };
 use schemars::JsonSchema;
 use se_types::{Detail, Result, SeError, details};
@@ -77,6 +77,7 @@ struct RawDelegationConfig {
     max_active_per_parent: Option<u32>,
     ttl_seconds: Option<u32>,
     max_depth: Option<u32>,
+    max_preset: Option<Preset>,
     allow: Vec<AllowItem>,
     remote_allow: Vec<AllowItem>,
     allow_captain_owner_profiles: bool,
@@ -95,6 +96,10 @@ pub struct DelegationConfig {
     /// more level of temporary helpers, which may not start any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_depth: Option<u32>,
+    /// Optional admin ceiling on the highest permission preset any caller
+    /// (Owner included) may configure, launch, or delegate in this home.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_preset: Option<Preset>,
     /// Owner-authored `(provider, profile)` allowlist for agent-initiated delegation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allow: Vec<DelegationAllowEntry>,
@@ -125,7 +130,7 @@ pub struct DelegationConfig {
 
 impl Serialize for DelegationConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("DelegationConfig", 6)?;
+        let mut state = serializer.serialize_struct("DelegationConfig", 7)?;
         if let Some(v) = &self.max_active_per_parent {
             state.serialize_field("max_active_per_parent", v)?;
         }
@@ -134,6 +139,9 @@ impl Serialize for DelegationConfig {
         }
         if let Some(v) = &self.max_depth {
             state.serialize_field("max_depth", v)?;
+        }
+        if let Some(v) = &self.max_preset {
+            state.serialize_field("max_preset", v)?;
         }
         if !self.allow_source.is_empty() {
             state.serialize_field("allow", &self.allow_source)?;
@@ -163,6 +171,7 @@ impl<'de> Deserialize<'de> for DelegationConfig {
             max_active_per_parent: raw.max_active_per_parent,
             ttl_seconds: raw.ttl_seconds,
             max_depth: raw.max_depth,
+            max_preset: raw.max_preset,
             allow,
             remote_allow,
             allow_captain_owner_profiles: raw.allow_captain_owner_profiles,
@@ -191,6 +200,7 @@ impl DelegationConfig {
         self.max_active_per_parent.is_none()
             && self.ttl_seconds.is_none()
             && self.max_depth.is_none()
+            && self.max_preset.is_none()
             && self.allow.is_empty()
             && self.remote_allow.is_empty()
             && self.allow_shorthands.is_empty()
@@ -498,11 +508,104 @@ impl<'de> Deserialize<'de> for ConfigFile {
     }
 }
 
+fn sandbox_rank(sandbox: EffectiveSandbox) -> u8 {
+    match sandbox {
+        EffectiveSandbox::ReadOnly => 0,
+        EffectiveSandbox::WorkspaceWrite => 1,
+        EffectiveSandbox::Bypass => 2,
+    }
+}
+
+fn approval_rank(approval: Approval) -> u8 {
+    match approval {
+        Approval::Untrusted => 0,
+        Approval::OnRequest => 1,
+        Approval::Never => 2,
+    }
+}
+
 impl ConfigFile {
     /// Re-resolve any shorthand entries in `[delegation].allow` and `remote_allow`
     /// after updating provider default profiles or harness descriptors.
     pub fn refresh_delegation_shorthands(&mut self) {
         self.delegation
             .refresh_shorthands(&self.providers, &self.harnesses, &self.profiles);
+    }
+
+    /// Enforce `[delegation].max_preset` (if configured) for any caller.
+    pub fn require_within_max_preset(&self, preset: Preset, subject: &str) -> Result<()> {
+        if let Some(cap) = self.delegation.max_preset
+            && preset > cap
+        {
+            return Err(SeError::new(Detail::CapabilityInvalid(
+                details::CapabilityInvalid {
+                    subject: subject.into(),
+                    reason: format!(
+                        "preset '{}' exceeds [delegation].max_preset = '{}'",
+                        preset.name(),
+                        cap.name()
+                    ),
+                    next_step: format!(
+                        "Choose a preset at or below '{}', or raise [delegation].max_preset in config.toml.",
+                        cap.name()
+                    ),
+                },
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `(provider, profile)` is admitted by `[delegation].allow` (or
+    /// `remote_allow` when `remote` is true): either listed directly or no
+    /// broader than a listed entry for the same provider.
+    pub fn is_delegation_allowed(&self, provider: Provider, profile: &str, remote: bool) -> bool {
+        let list = if remote {
+            &self.delegation.remote_allow
+        } else {
+            &self.delegation.allow
+        };
+        if listed(list, provider, profile) {
+            return true;
+        }
+        if !matches!(profile, "locked" | "default") {
+            return false;
+        }
+        let Ok(candidate) = self.resolve_profile(profile, provider, true) else {
+            return false;
+        };
+        let cand_git_write = self.profiles.get(profile).is_some_and(|p| p.git_write);
+        list.iter().filter(|e| e.provider == provider).any(|entry| {
+            let Ok(allowed) = self.resolve_profile(&entry.profile, provider, true) else {
+                return false;
+            };
+            let allowed_git_write = self
+                .profiles
+                .get(&entry.profile)
+                .is_some_and(|p| p.git_write);
+            candidate.preset <= allowed.preset
+                && sandbox_rank(candidate.sandbox) <= sandbox_rank(allowed.sandbox)
+                && approval_rank(candidate.approval) <= approval_rank(allowed.approval)
+                && (!candidate.bypass || allowed.bypass)
+                && (!candidate.network || allowed.network)
+                && (!cand_git_write || allowed_git_write)
+        })
+    }
+
+    /// Enforce `[delegation].allow` (or `remote_allow`), admitting exact entries
+    /// and stricter profiles at or below a listed entry for the same provider.
+    pub fn require_delegation_allowed(
+        &self,
+        provider: Provider,
+        profile: &str,
+        remote: bool,
+    ) -> Result<()> {
+        if self.is_delegation_allowed(provider, profile, remote) {
+            return Ok(());
+        }
+        if remote {
+            self.delegation.require_remote_allowed(provider, profile)
+        } else {
+            self.delegation.require_allowed(provider, profile)
+        }
     }
 }

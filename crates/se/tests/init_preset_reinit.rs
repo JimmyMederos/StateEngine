@@ -110,14 +110,34 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
     )?;
 
     let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
-    assert!(initial.contains("Preset default:"), "initial={initial}");
+    assert!(initial.contains("Preset full:"), "initial={initial}");
     assert!(
-        initial.contains("native workspace/auto mode"),
-        "expected native workspace/auto mode note in {initial}"
+        initial.contains("full-access mode"),
+        "expected full-access mode note in {initial}"
     );
     assert!(
         !initial.contains("on-request"),
         "headless init must never print on-request in {initial}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+
+    let to_default = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    assert!(
+        to_default.contains("Preset default:"),
+        "to_default={to_default}"
+    );
+    assert!(
+        to_default.contains("native workspace/auto mode"),
+        "expected native workspace/auto mode note in {to_default}"
+    );
+    assert!(
+        to_default.contains("updated main permission profile to default"),
+        "to_default={to_default}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
 
@@ -159,50 +179,54 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "full"
     );
 
+    verify_direct_locked_and_default_transitions(root.path(), &home, &repo)?;
+    Ok(())
+}
+
+fn verify_direct_locked_and_default_transitions(root: &Path, home: &Path, repo: &Path) -> Check {
     let to_locked = run_se_ok(
-        root.path(),
-        &home,
-        &repo,
+        root,
+        home,
+        repo,
         &["init", "--provider", "claude", "--preset", "locked"],
     )?;
     assert!(
         to_locked.contains("Preset locked:"),
         "to_locked={to_locked}"
     );
-    assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+    assert!(
+        to_locked.contains("after-refused: full"),
+        "re-init --preset locked must warn about other saved agents left on full:\n{to_locked}"
+    );
+    assert_eq!(saved_profile(root, home, repo)?, "locked");
     for (name, provider) in [("claude-later", "claude"), ("codex-later", "codex")] {
         run_se_ok(
-            root.path(),
-            &home,
-            &repo,
+            root,
+            home,
+            repo,
             &["agent", "add", name, "--provider", provider],
         )?;
-        assert_eq!(
-            saved_agent_profile(root.path(), &home, &repo, name)?,
-            "locked",
-            "{name} must inherit home locked preset"
-        );
+        assert_eq!(saved_agent_profile(root, home, repo, name)?, "locked");
     }
-
     let back_default = run_se_ok(
-        root.path(),
-        &home,
-        &repo,
+        root,
+        home,
+        repo,
         &["init", "--provider", "claude", "--preset", "default"],
     )?;
     assert!(
         back_default.contains("Preset default:"),
         "back_default={back_default}"
     );
-    assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    assert_eq!(saved_profile(root, home, repo)?, "default");
     run_se_ok(
-        root.path(),
-        &home,
-        &repo,
+        root,
+        home,
+        repo,
         &["agent", "add", "after-default", "--provider", "claude"],
     )?;
     assert_eq!(
-        saved_agent_profile(root.path(), &home, &repo, "after-default")?,
+        saved_agent_profile(root, home, repo, "after-default")?,
         "default"
     );
     Ok(())
@@ -216,7 +240,12 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
 
-    let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    let initial = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
     assert!(initial.contains("Preset default:"), "initial={initial}");
     run_se_ok(root.path(), &home, &repo, &["up"])?;
 
@@ -263,6 +292,10 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
     assert!(
         to_locked.contains("Preset locked:"),
         "to_locked={to_locked}"
+    );
+    assert!(
+        to_locked.contains("live-full: full"),
+        "live re-init --preset locked must warn about other saved agents left on full:\n{to_locked}"
     );
     run_se_ok(
         root.path(),
@@ -360,7 +393,7 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
             .providers
             .get(se_config::config_policy::Provider::Claude)
             .profile,
-        "default"
+        "full"
     );
 
     // Now switch the existing repo to locked on the live host and verify shorthand stays live.
@@ -386,6 +419,103 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
         "shorthand remote_allow = [\"claude\"] must resolve to locked:\n{after_locked}"
     );
 
+    run_se_ok(root.path(), &home, &repo, &["down"])?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check {
+    let root = TempRoot::new("init-legacy-full-live")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    // Start from default, then simulate a pre-upgrade config with non-bypass [profiles.full]
+    // and all provider defaults already pointing at "full".
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    let cfg_path = home.join("config.toml");
+    let mut cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    cfg.profiles.insert(
+        "full".into(),
+        se_config::config_policy::Profile {
+            sandbox: se_config::config_policy::Sandbox::WorkspaceWrite,
+            network: false,
+            approval: None,
+            bypass: false,
+            git_write: false,
+            preset: Some(se_config::config_policy::Preset::Full),
+        },
+    );
+    cfg.providers.set_default_profile_for("full", None);
+    fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["config", "set", "agent.main.profile", "full"],
+    )?;
+
+    let repo2 = root.path().join("repo2");
+    fs::create_dir_all(&repo2)?;
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude"],
+    )?;
+
+    run_se_ok(root.path(), &home, &repo, &["up"])?;
+    let upgraded = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(upgraded.contains("full-access mode"), "upgraded={upgraded}");
+    assert!(
+        upgraded.contains("updated main permission profile to full"),
+        "expected repo1 main resync: {upgraded}"
+    );
+    let after: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    let full = after
+        .profiles
+        .get("full")
+        .ok_or("missing [profiles.full]")?;
+    assert!(
+        full.bypass && full.network,
+        "expected upgraded full bypass profile: {full:?}"
+    );
+
+    // Second project in the same home: config.toml is already upgraded (config_changed == false),
+    // yet repo2's main still holds legacy WorkspaceWrite and must be resynced on explicit --preset full.
+    let upgraded2 = run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(
+        upgraded2.contains("updated main permission profile to full"),
+        "expected repo2 main resync even when config.toml already upgraded: {upgraded2}"
+    );
+    let second_reinit = run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(
+        !second_reinit.contains("updated main permission profile to full"),
+        "already-synced main should not re-update on repeat init: {second_reinit}"
+    );
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())
 }

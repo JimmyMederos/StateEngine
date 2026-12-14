@@ -36,7 +36,10 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         &self,
         configuration: se_config::config_policy::ConfigFile,
     ) -> se_types::Result<()> {
-        self.acp.update_configuration(configuration)
+        let codex = self.codex.update_configuration(configuration.clone());
+        let acp = self.acp.update_configuration(configuration);
+        codex?;
+        acp
     }
     fn notify_capture(&self, session: &crate::SessionIdentity) -> se_types::Result<()> {
         use std::sync::atomic::Ordering;

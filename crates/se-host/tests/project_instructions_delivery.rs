@@ -79,23 +79,58 @@ fn thread(
     })
 }
 
+const SANDBOX_NOTE: &str = "Sandbox note: Codex keeps .git read-only in this mode, so git add and git commit will fail with permission denied. Leave your edits in the workspace for the owner to commit, and never clone the repo elsewhere or report a commit SHA you did not create.";
+
 #[test]
 fn codex_restates_project_instructions_as_developer_instructions_on_start_and_resume() -> Check {
     let mut configured = request(Some("\nRun the full gate before review.\n"))?;
+    let expected = format!("{SECTION}\n\n{SANDBOX_NOTE}");
     let (method, params) = thread(&configured)?;
     assert_eq!(method, "thread/start");
-    assert_eq!(params["developerInstructions"], SECTION);
+    assert_eq!(params["developerInstructions"], expected);
     configured.resume = Read::Present {
         value: ProviderSessionId::new("019a0000-0000-7000-8000-000000000001")?,
     };
     let (method, params) = thread(&configured)?;
     assert_eq!(method, "thread/resume");
-    assert_eq!(params["developerInstructions"], SECTION);
+    assert_eq!(params["developerInstructions"], expected);
 
     for absent in [None, Some(" \n")] {
         let (_, params) = thread(&request(absent)?)?;
-        assert!(params.get("developerInstructions").is_none());
+        assert_eq!(params["developerInstructions"], SANDBOX_NOTE);
     }
+
+    // Full-bypass mode omits the read-only .git sandbox note on start and resume.
+    let mut full = request(Some("\nRun the full gate before review.\n"))?;
+    full.profile.named_profile = "full".into();
+    full.profile.permission = se_store::PermissionProfile::NamedFullBypass;
+    full.policy.writes = WritePolicy::NamedUnrestricted {
+        profile: "full".into(),
+    };
+    full.policy.network = NetworkPolicy::Allow;
+    let resolved_full = ResolvedProfile {
+        name: "full".into(),
+        sandbox: EffectiveSandbox::Bypass,
+        approval: Approval::Never,
+        network: true,
+        bypass: true,
+        preset: se_config::config_policy::Preset::Full,
+    };
+    let (_, full_params) = codex_input::thread(&codex_input::CodexLaunch {
+        request: &full,
+        resolved: &resolved_full,
+        mcp_port: 21345,
+        socket: None,
+    })?;
+    assert_eq!(full_params["developerInstructions"], SECTION);
+    full.project_instructions = None;
+    let (_, full_absent) = codex_input::thread(&codex_input::CodexLaunch {
+        request: &full,
+        resolved: &resolved_full,
+        mcp_port: 21345,
+        socket: None,
+    })?;
+    assert!(full_absent.get("developerInstructions").is_none());
     Ok(())
 }
 

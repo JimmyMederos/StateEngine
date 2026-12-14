@@ -35,9 +35,23 @@ pub(super) fn initial_agent(
     let mut row = read_saved_agent(store, admission, &agent)?;
     project::verify_saved_agent(&row, input)?;
     let mut profile_updated = false;
-    if !created
-        && let Some(preset) = input.preset
-        && row.profile != preset.name()
+    let needs_sync = if !created && let Some(preset) = input.preset {
+        let mut snap = super::super::select::open_snapshot(store, admission)?;
+        let res = project::agent_profile_needs_sync(
+            &mut Cx {
+                read: &mut snap,
+                admission,
+            },
+            configuration,
+            &row,
+            preset,
+        );
+        execute::finish_read(res, snap.close().map_err(|e| store_error(&e)))?
+    } else {
+        false
+    };
+    if let Some(preset) = input.preset
+        && needs_sync
     {
         match run_direct(
             project::initial_agent_profile_op(&agent, input, preset)?,

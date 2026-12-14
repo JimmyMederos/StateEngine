@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 
@@ -54,7 +54,7 @@ pub struct CodexHarness {
     state_home: PathBuf,
     socket_root: PathBuf,
     mcp_port: u16,
-    configuration: ConfigFile,
+    configuration: RwLock<ConfigFile>,
     atlas_helper: Option<(PathBuf, crate::AtlasHookConfigFn)>,
     /// This host's own executable, which runs as each agent's forwarder.
     forwarder: Option<PathBuf>,
@@ -95,7 +95,7 @@ impl CodexHarness {
             state_home,
             socket_root,
             mcp_port,
-            configuration,
+            configuration: RwLock::new(configuration),
             atlas_helper: None,
             forwarder: None,
             probed: Mutex::new(None),
@@ -201,12 +201,25 @@ impl CodexHarness {
         self.forwarder = Some(executable);
         self
     }
+    /// Replace the live host configuration in-place without restarting Codex sessions.
+    pub fn update_configuration(&self, configuration: ConfigFile) -> Result<()> {
+        configuration.validate()?;
+        *self.configuration.write().map_err(|_| poisoned())? = configuration;
+        Ok(())
+    }
+    fn config(&self) -> Result<ConfigFile> {
+        Ok(self.configuration.read().map_err(|_| poisoned())?.clone())
+    }
     pub fn with_atlas_helper(
         mut self,
         executable: PathBuf,
         hook_config: crate::AtlasHookConfigFn,
     ) -> Self {
-        if self.configuration.atlas.enabled && self.configuration.atlas.hooks {
+        if self
+            .configuration
+            .read()
+            .is_ok_and(|cfg| cfg.atlas.enabled && cfg.atlas.hooks)
+        {
             self.atlas_helper = Some((executable, hook_config));
         }
         self
@@ -264,7 +277,7 @@ impl CodexHarness {
         ))
     }
     fn resolved(&self, request: &HarnessRequest) -> Result<ResolvedProfile> {
-        self.configuration.resolve_profile(
+        self.config()?.resolve_profile(
             &request.profile.named_profile,
             Provider::Codex,
             request.mode.is_headless(),

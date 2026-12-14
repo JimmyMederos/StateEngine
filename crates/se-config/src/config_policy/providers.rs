@@ -60,6 +60,21 @@ macro_rules! define_providers {
             pub fn all_default_profile(&self, profile: &str) -> bool {
                 true $(&& self.$field.profile == profile)*
             }
+            pub fn set_default_profile_for(&mut self, profile: &str, selected: Option<Provider>) -> bool {
+                let mut changed = false;
+                $(
+                    let optional = matches!(Provider::$variant, Provider::Grapt);
+                    let include = !optional
+                        || selected == Some(Provider::$variant)
+                        || !is_default_provider(&self.$field);
+                    if include && self.$field.profile != profile {
+                        self.$field.profile = profile.into();
+                        changed = true;
+                    }
+                )*
+                changed
+            }
+
         }
     };
 }

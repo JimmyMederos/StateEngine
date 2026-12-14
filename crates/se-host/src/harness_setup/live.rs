@@ -1,27 +1,25 @@
 //! Shared harness preset preparation, listing, and owner-only live config reload.
 #[cfg(feature = "listener")]
-pub(crate) use super::config_reload::{CONFIG_LIMIT, LiveConfig};
+pub(crate) use super::config_reload::LiveConfig;
+#[cfg(feature = "listener")]
+use super::publish::{load_observed_config, publish_bytes};
+#[cfg(feature = "listener")]
+use crate::client::lease::Deadline;
 #[cfg(feature = "listener")]
 use crate::runtime::{BlockingClass, ExecutedCall, ExecutionContext, HostedInput};
-#[cfg(feature = "listener")]
-use crate::{client::lease::Deadline, state_files::Files};
 #[cfg(feature = "listener")]
 use se_config::config_policy::harness::{Driver, PermissionChoice};
 use se_config::config_policy::{Approval, ConfigFile, Profile, harness::HarnessDescriptor};
 #[cfg(feature = "listener")]
 use se_core::ops::{HarnessAdd, HarnessAddOutput, inputs::Validate};
-#[cfg(feature = "listener")]
-use se_core::store_error::store_error;
 use se_core::{
     harness_selection::catalog,
     ops::{HarnessAvailability, HarnessEntryKind, HarnessListEntry, HarnessListOutput},
     scope,
 };
 #[cfg(feature = "listener")]
-use se_store::{Actor, Admission, Scope, StateFiles};
+use se_store::{Actor, Admission, Scope};
 use se_types::{Detail, Provider, Result, SeError};
-#[cfg(feature = "listener")]
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -320,12 +318,18 @@ pub(crate) async fn ensure_harness_for_owner(
 /// Prepare a catalog harness for an agent whose create grant and `[delegation].allow`
 /// entry were verified. Never alters `providers.acp.profile` or creates `approval = "never"`.
 #[cfg(feature = "listener")]
+pub(crate) struct AgentHarnessTarget<'a> {
+    pub parent_profile: &'a se_store::Profile,
+    pub requested_profile: Option<&'a str>,
+}
+
+#[cfg(feature = "listener")]
 pub(crate) async fn ensure_harness_for_agent(
     context: &ExecutionContext,
     admission: &Admission,
     provider: Option<Provider>,
     harness: &str,
-    target_profile: &str,
+    target: AgentHarnessTarget<'_>,
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
     if !matches!(admission.actor, Actor::Agent(_)) {
@@ -335,12 +339,13 @@ pub(crate) async fn ensure_harness_for_agent(
             },
         )));
     }
-    let (state_dir, live, custody, name, profile) = (
+    let (state_dir, live, custody, name, parent, requested) = (
         context.state_directory.clone(),
         context.live_config.clone(),
         context.custody.get().cloned(),
         harness.to_owned(),
-        target_profile.to_owned(),
+        target.parent_profile.clone(),
+        target.requested_profile.map(str::to_owned),
     );
     context
         .blocking
@@ -351,7 +356,10 @@ pub(crate) async fn ensure_harness_for_agent(
                 custody.as_deref(),
                 provider,
                 &name,
-                HarnessCaller::Agent { profile: &profile },
+                HarnessCaller::Agent {
+                    parent: &parent,
+                    requested: requested.as_deref(),
+                },
             )
         })
         .await
@@ -448,8 +456,13 @@ fn add_harness_blocking(
 
 #[cfg(feature = "listener")]
 enum HarnessCaller<'a> {
-    Owner { fixed_profile: Option<&'a str> },
-    Agent { profile: &'a str },
+    Owner {
+        fixed_profile: Option<&'a str>,
+    },
+    Agent {
+        parent: &'a se_store::Profile,
+        requested: Option<&'a str>,
+    },
 }
 
 #[cfg(feature = "listener")]
@@ -480,21 +493,18 @@ fn ensure_harness_blocking(
         live.replace(observed.clone())?;
         return Ok(observed);
     }
+    let resolved_agent_profile;
     let fixed_profile = match caller {
         HarnessCaller::Owner { fixed_profile } => fixed_profile,
-        HarnessCaller::Agent { profile } => {
-            let allowed = observed
-                .delegation
-                .is_allowed(se_config::config_policy::Provider::Acp, profile);
-            let non_bypass = observed
-                .resolve_profile(profile, se_config::config_policy::Provider::Acp, true)
-                .is_ok_and(|resolved| {
-                    resolved.sandbox != se_config::config_policy::EffectiveSandbox::Bypass
-                });
-            if !allowed || !non_bypass {
+        HarnessCaller::Agent { parent, requested } => {
+            let Some(profile) = se_core::ops::agent::authorized_agent_catalog_profile(
+                &observed, parent, harness, requested,
+            )?
+            else {
                 return Ok(observed);
-            }
-            Some(profile)
+            };
+            resolved_agent_profile = profile;
+            Some(resolved_agent_profile.as_str())
         }
     };
     let Some((updated, descriptor, profile_changed)) =
@@ -735,82 +745,4 @@ fn probe_preset(
 fn descriptor_identity(descriptor: &HarnessDescriptor) -> Result<serde_json::Value> {
     serde_json::to_value(descriptor)
         .map_err(|e| scope::unreadable("harness identity", &e.to_string()))
-}
-
-#[cfg(feature = "listener")]
-pub(super) fn load_observed_config(
-    pin: &mut Option<se_proc::OwnedFile>,
-) -> Result<(ConfigFile, Option<Vec<u8>>)> {
-    let prior = pin
-        .as_mut()
-        .map(|p| p.read(CONFIG_LIMIT))
-        .transpose()
-        .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let observed = match &prior {
-        Some(bytes) => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| SeError::invalid("configuration", "UTF-8 TOML"))?;
-            toml::from_str::<ConfigFile>(text)
-                .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?
-        }
-        None => ConfigFile::default(),
-    };
-    observed.validate()?;
-    Ok((observed, prior))
-}
-
-#[cfg(feature = "listener")]
-pub(super) fn publish_bytes(
-    state_dir: &Path,
-    path: &Path,
-    pin: Option<se_proc::OwnedFile>,
-    prior: Option<&[u8]>,
-    bytes: &[u8],
-) -> Result<()> {
-    if bytes.len() > CONFIG_LIMIT {
-        return Err(SeError::invalid(
-            "configuration size",
-            &format!(
-                "at most {CONFIG_LIMIT} bytes; the edited file would be {} bytes, so {} was not changed. Remove unused entries from it, then retry",
-                bytes.len(),
-                path.display()
-            ),
-        ));
-    }
-    match pin {
-        Some(pin) => pin
-            .replace(
-                Sha256::digest(prior.ok_or_else(|| {
-                    SeError::invalid("configuration identity", "the retained prior bytes")
-                })?)
-                .into(),
-                bytes,
-            )
-            .map_err(|e| scope::unreadable("harness configuration publication", &e.to_string()))?,
-        None => {
-            let files = Files::open(state_dir).map_err(|e| store_error(&e))?;
-            files
-                .replace_owned(path, None, bytes)
-                .map_err(|e| store_error(&e))?;
-        }
-    }
-    let mut readback = se_proc::OwnedFile::open(path)
-        .map_err(|e| scope::unreadable("harness configuration readback", &e.to_string()))?
-        .ok_or_else(|| {
-            scope::unreadable(
-                "harness configuration readback",
-                "published configuration is absent",
-            )
-        })?;
-    if readback
-        .read(CONFIG_LIMIT)
-        .map_err(|e| scope::unreadable("harness configuration readback", &e.to_string()))?
-        != bytes
-    {
-        return Err(scope::unreadable(
-            "harness configuration readback",
-            "the independently reopened bytes differ",
-        ));
-    }
-    Ok(())
 }

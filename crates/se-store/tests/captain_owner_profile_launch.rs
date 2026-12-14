@@ -33,6 +33,23 @@ fn seat(f: &Fixture, id: &AgentId, by: Option<&AgentId>, ttl: Option<u32>) -> Ev
     }
 }
 
+fn workspace_profile(target: &AgentId) -> EventBody<InputText> {
+    EventBody::ProfileSaved {
+        agent: target.clone(),
+        profile: Profile {
+            provider: Provider::Claude,
+            named_profile: "default".into(),
+            permission: PermissionProfile::WorkspaceWrite,
+            provider_settings: Default::default(),
+            harness: None,
+            model: None,
+            effort: None,
+            external: false,
+        },
+        expected: Expected::Absent,
+    }
+}
+
 fn bypass(target: &AgentId, external: bool) -> EventBody<InputText> {
     EventBody::ProfileSaved {
         agent: target.clone(),
@@ -88,7 +105,9 @@ fn reservation(
         launch_profile: Some(Revision {
             value: std::num::NonZeroU64::MIN,
         }),
-        parent_profile: None,
+        parent_profile: Some(Revision {
+            value: std::num::NonZeroU64::MIN,
+        }),
         allow_captain_owner_profiles: opt_in,
     });
     Ok((session, batch))
@@ -99,8 +118,14 @@ fn refused(client: &SqliteClient, batch: AtomicBatch, what: &str) -> Result<(), 
         .err()
         .ok_or_else(|| format!("{what} was reserved"))?;
     assert_eq!(error.code, StoreErrorCode::CreatorControlRefused, "{what}");
-    // The ordinary delegated-profile rule refused, not an unrelated check.
-    assert!(error.cause.contains("bypassed"), "{what}: {}", error.cause);
+    assert!(
+        error
+            .cause
+            .contains("exceed its parent's permission profile")
+            || error.cause.contains("external"),
+        "{what}: unexpected refusal cause: {}",
+        error.cause
+    );
     Ok(())
 }
 
@@ -127,6 +152,8 @@ fn only_the_current_captain_launches_owner_authored_permanent_bypass_seats() -> 
             bypass(&temporary, false),
             bypass(&agent_made, false),
             bypass(&external, true),
+            workspace_profile(&f.a),
+            workspace_profile(&f.b),
             captain(&f, Some(&f.a), Expected::Absent),
         ],
     )?)?)??;
@@ -210,6 +237,7 @@ fn the_opt_in_never_admits_a_bypassed_delegated_child() -> Check {
                 active: true,
                 expected: Expected::Absent,
             },
+            workspace_profile(&f.a),
             captain(&f, Some(&f.a), Expected::Absent),
         ],
     )?)?)??;
@@ -230,7 +258,9 @@ fn the_opt_in_never_admits_a_bypassed_delegated_child() -> Check {
             ttl_seconds: 3_600,
             max_depth: 2,
             launch_profile: None,
-            parent_profile: None,
+            parent_profile: Some(Revision {
+                value: std::num::NonZeroU64::MIN,
+            }),
             allow_captain_owner_profiles: true,
         });
         refused(&client, batch, operation)?;

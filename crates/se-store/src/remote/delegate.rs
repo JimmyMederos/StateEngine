@@ -83,12 +83,13 @@ pub(crate) fn validate_create(
     {
         return Err(denied());
     }
-    if rank(saved.permission) > rank(saved_permission(c, info, &record.anchor)?)
+    if !saved.provider_settings.is_empty()
         || saved.permission == PermissionProfile::NamedFullBypass
+        || rank(saved.permission) > rank(saved_permission(c, info, &record.anchor)?)
     {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
-            "a remote worker cannot hold more permission than its anchor's saved profile, and never full bypass; choose a narrower profile listed in the destination's [delegation].remote_allow",
+            "a remote worker cannot hold more permission than its anchor's saved profile, full bypass, or custom provider settings; choose a narrower profile listed in the destination's [delegation].remote_allow",
         ));
     }
     Ok(true)

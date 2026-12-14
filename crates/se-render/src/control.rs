@@ -82,7 +82,9 @@ fn headless_preset_note_for(
 ) -> io::Result<()> {
     use se_config::config_policy::Preset;
     use se_types::Provider;
-    if profile.bypass {
+    // ResolvedProfile always sets preset = Full for bypass profiles, so custom
+    // named bypass profiles keep the generic profile note while `full` uses the preset note.
+    if profile.bypass && profile.name != "full" {
         return writeln!(
             out,
             "Profile {}: this named bypass profile runs without sandbox restrictions and approves all protocol requests automatically (no interactive approval in headless mode).",
@@ -90,42 +92,55 @@ fn headless_preset_note_for(
         );
     }
     let se = super::se_prefix(home);
-    let (label, change) = match (provider, profile.preset) {
-        (_, Preset::Locked) => ("locked", "default|full or set preset"),
-        (Provider::Codex, Preset::Default) => (
-            "default",
-            "locked|full (neither unlocks .git commits) or set preset",
-        ),
-        (_, Preset::Default) => ("default", "full|locked or set preset"),
-        (_, Preset::Full) => ("full", "default|locked or set preset"),
+    let (label, change) = match profile.preset {
+        Preset::Locked => ("locked", "default|full or set preset"),
+        Preset::Default => ("default", "full|locked or set preset"),
+        Preset::Full => ("full", "default|locked or set preset"),
     };
-    let rules = match (provider, profile.preset) {
-        (Provider::Claude, Preset::Locked) => {
+    let rules = match (provider, profile.preset, profile.bypass) {
+        (Provider::Claude, Preset::Locked, _) => {
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
-        (Provider::Claude, Preset::Default) => {
+        (Provider::Claude, Preset::Default, _) => {
             "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; network off blocks WebFetch/WebSearch only, not shell commands; no interactive approval in headless mode)"
         }
-        (Provider::Claude, Preset::Full) => {
+        (Provider::Claude, Preset::Full, true) => {
+            "runs in Claude Code's full-access mode (bypassPermissions, without sandbox restrictions) and edits files and runs shell commands without prompting"
+        }
+        (Provider::Claude, Preset::Full, false) => {
             "edits files and runs any shell command without prompting (network off blocks WebFetch/WebSearch only; no sandbox bypass)"
         }
-        (Provider::Codex, Preset::Locked) => {
-            "runs in Codex's read-only OS sandbox (network follows the profile) with no interactive prompts"
+        (Provider::Codex, Preset::Locked, _) => {
+            "runs in Codex's read-only OS sandbox (network follows the profile) with no interactive prompts; .git is read-only so Codex cannot commit on locked"
         }
-        (Provider::Codex, Preset::Default | Preset::Full) => {
-            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit on default or full — commit from your terminal or another agent"
+        (Provider::Codex, Preset::Default, _) => {
+            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit on default — use --preset full or commit from your terminal"
         }
-        (Provider::Acp, Preset::Locked) => {
+        (Provider::Codex, Preset::Full, false) => {
+            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — run se init --preset full for full access or commit from your terminal"
+        }
+        (Provider::Codex, Preset::Full, true) => {
+            "runs in Codex's full-access mode (danger-full-access, without sandbox restrictions, network enabled) and can edit files, run commands, and commit to git without prompting"
+        }
+        (Provider::Acp, Preset::Locked, _) => {
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
-        (Provider::Acp, Preset::Default) => {
+        (Provider::Acp, Preset::Default, _) => {
             "edits files and runs workspace commands automatically; when the harness asks permission, third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
         }
-        (Provider::Acp, Preset::Full) => {
+        (Provider::Acp, Preset::Full, true) => {
+            "runs in full-access mode (without sandbox restrictions) and approves all protocol tool calls automatically"
+        }
+        (Provider::Acp, Preset::Full, false) => {
             "edits files, runs shell commands, and approves tool calls automatically; network off blocks protocol fetch calls only (no OS shell firewall; no sandbox bypass)"
         }
-        (Provider::Grapt, Preset::Locked) => "reads and searches only with no interactive prompts",
-        (Provider::Grapt, Preset::Default | Preset::Full) => {
+        (Provider::Grapt, Preset::Locked, _) => {
+            "reads and searches only with no interactive prompts"
+        }
+        (Provider::Grapt, Preset::Full, true) => {
+            "runs in Grapt's full-access mode (without sandbox restrictions) with no interactive prompts"
+        }
+        (Provider::Grapt, Preset::Default, _) | (Provider::Grapt, Preset::Full, false) => {
             "edits files and runs workspace commands in Grapt with no interactive prompts"
         }
     };

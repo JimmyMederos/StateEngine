@@ -54,3 +54,107 @@ fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
     admit(&direct, f.scoped(Visibility::Owner))??;
     Ok(())
 }
+
+fn admit_omitted_remote(
+    direct: &SqliteDirect,
+    f: &Fixture,
+    config: &se_config::config_policy::ConfigFile,
+    key: &str,
+) -> Result<se_types::remote::RemoteDelegate, Box<dyn std::error::Error>> {
+    use se_core::remote::admit_source_delegate;
+    use se_types::{
+        IdempotencyKey,
+        remote::{RemoteDelegate, RemoteTarget},
+    };
+    let mut scope = f.self_scope(&f.a);
+    scope.admission.session = Some(se_types::SessionId::from_parts(
+        1_700_000_000_000 + serial(),
+        [9; 10],
+    )?);
+    let mut read = direct.snapshot(scope.clone())?;
+    let mut req = RemoteDelegate {
+        target: RemoteTarget {
+            project: f.project.clone(),
+            agent: f.a.clone(),
+        },
+        task: "remote omitted".into(),
+        role: None,
+        provider: None,
+        profile: None,
+        ttl_seconds: Some(300),
+        idempotency_key: IdempotencyKey::new(format!("{key}-{}", serial()))?,
+    };
+    admit_source_delegate(
+        Some(config),
+        &mut req,
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    )?;
+    read.close()?;
+    Ok(req)
+}
+
+#[test]
+fn remote_delegate_omitted_profile_steps_down_below_bypass_and_obeys_max_preset() -> Check {
+    use se_config::config_policy::{
+        ConfigFile, DelegationAllowEntry, Preset, Profile as ConfigProfile,
+        Provider as ConfigProvider,
+    };
+
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("remote-omit-setup")?),
+            vec![
+                EventBody::GrantRecorded {
+                    principal: Actor::Agent(f.a.clone()),
+                    key: GrantKey::AgentCanCreate(f.a.clone()),
+                    active: true,
+                    expected: Expected::Absent,
+                },
+                EventBody::ProfileSaved {
+                    agent: f.a.clone(),
+                    profile: Profile {
+                        provider: Provider::Claude,
+                        named_profile: "full".into(),
+                        permission: PermissionProfile::NamedFullBypass,
+                        provider_settings: Default::default(),
+                        harness: None,
+                        model: None,
+                        effort: None,
+                        external: false,
+                    },
+                    expected: Expected::Absent,
+                },
+            ],
+        )?,
+        &*lease,
+    )?;
+
+    let mut config = ConfigFile::default();
+    for preset in [Preset::Locked, Preset::Full] {
+        config
+            .profiles
+            .insert(preset.name().into(), ConfigProfile::for_preset(preset));
+    }
+    config.delegation.allow = ["locked", "default", "full"]
+        .into_iter()
+        .map(|profile| DelegationAllowEntry {
+            provider: ConfigProvider::Claude,
+            profile: profile.into(),
+        })
+        .collect();
+
+    let req = admit_omitted_remote(&direct, &f, &config, "rem-omit-default")?;
+    assert_eq!(req.provider, Some(se_types::Provider::Claude));
+    assert_eq!(req.profile.as_deref(), Some("default"));
+
+    config.delegation.max_preset = Some(Preset::Locked);
+    let capped = admit_omitted_remote(&direct, &f, &config, "rem-omit-locked")?;
+    assert_eq!(capped.profile.as_deref(), Some("locked"));
+    Ok(())
+}

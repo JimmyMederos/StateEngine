@@ -1,5 +1,8 @@
 //! Persist and reload `se init --preset` profiles and provider defaults on a live host.
-use super::live::{LiveConfig, load_observed_config, publish_bytes};
+use super::{
+    live::LiveConfig,
+    publish::{load_observed_config, publish_bytes},
+};
 use crate::{
     client::lease::Deadline,
     runtime::{BlockingClass, CustodyExecutor, ExecutionContext},
@@ -16,11 +19,8 @@ pub(crate) async fn ensure_preset_for_owner(
     current: &ConfigFile,
     deadline: &Deadline,
 ) -> Result<(ConfigFile, bool)> {
-    if (preset.is_default() || current.profiles.contains_key(preset.name()))
-        && current.providers.all_default_profile(preset.name())
-    {
-        let mut check = current.clone();
-        project::ensure_preset_profile(&mut check, provider, preset)?;
+    let mut check = current.clone();
+    if !project::ensure_preset_profile(&mut check, provider, preset)? {
         return Ok((current.clone(), false));
     }
     let (state_dir, live, custody) = (
@@ -68,4 +68,35 @@ fn ensure_preset_blocking(
         live.replace(observed.clone())?;
     }
     Ok((observed, changed))
+}
+
+pub(crate) fn preview_preset_and_harness(
+    configuration: &ConfigFile,
+    input: &se_core::ops::ProjectInit,
+) -> Result<()> {
+    let Some(preset) = input.preset else {
+        return Ok(());
+    };
+    let mut preview = configuration.clone();
+    project::ensure_preset_profile(&mut preview, input.provider, preset)?;
+    if let Some(name) = input.harness.as_deref() {
+        let is_builtin = Provider::from_id(name).is_some_and(|p| p.registration().selectable);
+        if !is_builtin
+            && let Some(with_harness) =
+                se_core::ops::agent::preview_catalog_harness(&preview, name)?
+        {
+            preview = with_harness;
+        }
+        let binding = se_core::harness_selection::resolve(&preview, input.provider, Some(name))?;
+        if binding.provider == Provider::Acp {
+            let harness = binding
+                .harness
+                .as_deref()
+                .or(preview.acp.harness.as_deref());
+            preview.acp_settings(harness, preset.name())?;
+        }
+    } else if input.provider == Some(Provider::Acp) {
+        preview.acp_settings(preview.acp.harness.as_deref(), preset.name())?;
+    }
+    Ok(())
 }

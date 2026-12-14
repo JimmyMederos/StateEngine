@@ -71,20 +71,23 @@ pub(super) fn finish(
         observed.os_owner(),
         configuration,
     )?;
-    let (agent, agent_created, profile_updated) =
-        agent_setup::initial_agent(input, store, lease, &admission, configuration)?;
-    if agent_created {
-        changed.push("created the initial saved agent".into());
-    }
-    if profile_updated {
-        changed.push(format!(
-            "updated {} permission profile to {}",
-            agent.name, agent.profile
-        ));
-    }
-    if config_changed {
-        changed.push("persisted the setup configuration".into());
-    }
+    let (agent, agent_created) = setup_initial_agent(
+        input,
+        configuration,
+        config_changed,
+        store,
+        lease,
+        &admission,
+        &mut changed,
+    )?;
+    warn_other_agent_profiles(
+        store,
+        &admission,
+        configuration,
+        &agent.id,
+        input.preset,
+        &mut changed,
+    )?;
     let mut snap = super::super::select::open_snapshot(store, &admission)?;
     let meta = project::read_project_metadata(&mut snap, &id);
     let (metadata, project_name) =
@@ -286,4 +289,58 @@ fn verify_existing_agent(
     );
     let row = execute::finish_read(row, snap.close().map_err(|e| store_error(&e)))?;
     project::verify_saved_agent(&row, input)
+}
+
+fn warn_other_agent_profiles(
+    store: &mut SqliteDirect,
+    admission: &Admission,
+    configuration: &se_config::config_policy::ConfigFile,
+    agent_id: &AgentId,
+    preset: Option<se_config::config_policy::Preset>,
+    changed: &mut Vec<String>,
+) -> Result<()> {
+    let Some(preset) = preset else {
+        return Ok(());
+    };
+    let mut snap = super::super::select::open_snapshot(store, admission)?;
+    let warning = project::other_agent_profile_warning(
+        &mut Cx {
+            read: &mut snap,
+            admission,
+        },
+        configuration,
+        agent_id,
+        preset,
+    );
+    if let Some(warning) = execute::finish_read(warning, snap.close().map_err(|e| store_error(&e)))?
+    {
+        changed.push(warning);
+    }
+    Ok(())
+}
+
+fn setup_initial_agent(
+    input: &ProjectInit,
+    configuration: &se_config::config_policy::ConfigFile,
+    config_changed: bool,
+    store: &mut SqliteDirect,
+    lease: &DirectLease,
+    admission: &Admission,
+    changed: &mut Vec<String>,
+) -> Result<(AgentRow, bool)> {
+    let (agent, agent_created, profile_updated) =
+        agent_setup::initial_agent(input, store, lease, admission, configuration)?;
+    if agent_created {
+        changed.push("created the initial saved agent".into());
+    }
+    if profile_updated {
+        changed.push(format!(
+            "updated {} permission profile to {}",
+            agent.name, agent.profile
+        ));
+    }
+    if config_changed {
+        changed.push("persisted the setup configuration".into());
+    }
+    Ok((agent, agent_created))
 }
