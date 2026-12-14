@@ -68,25 +68,38 @@ fn headless_preset_note(
     home: Option<&std::path::Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    use se_config::config_policy::Preset;
-    use se_types::Provider;
     if value.surface != "headless" {
         return Ok(());
     }
-    if value.permission_profile.bypass {
+    headless_preset_note_for(value.provider, &value.permission_profile, home, out)
+}
+
+fn headless_preset_note_for(
+    provider: se_types::Provider,
+    profile: &se_config::config_policy::ResolvedProfile,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    use se_config::config_policy::Preset;
+    use se_types::Provider;
+    if profile.bypass {
         return writeln!(
             out,
             "Profile {}: this named bypass profile runs without sandbox restrictions and approves all protocol requests automatically (no interactive approval in headless mode).",
-            value.permission_profile.name
+            profile.name
         );
     }
     let se = super::se_prefix(home);
-    let (label, change) = match value.permission_profile.preset {
-        Preset::Locked => ("locked", "default|full or set preset"),
-        Preset::Default => ("default", "full|locked or set preset"),
-        Preset::Full => ("full", "default|locked or set preset"),
+    let (label, change) = match (provider, profile.preset) {
+        (_, Preset::Locked) => ("locked", "default|full or set preset"),
+        (Provider::Codex, Preset::Default) => (
+            "default",
+            "locked|full (neither unlocks .git commits) or set preset",
+        ),
+        (_, Preset::Default) => ("default", "full|locked or set preset"),
+        (_, Preset::Full) => ("full", "default|locked or set preset"),
     };
-    let rules = match (value.provider, value.permission_profile.preset) {
+    let rules = match (provider, profile.preset) {
         (Provider::Claude, Preset::Locked) => {
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
@@ -106,7 +119,7 @@ fn headless_preset_note(
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
         (Provider::Acp, Preset::Default) => {
-            "edits files and runs workspace commands automatically; third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
+            "edits files and runs workspace commands automatically; when the harness asks permission, third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
         }
         (Provider::Acp, Preset::Full) => {
             "edits files, runs shell commands, and approves tool calls automatically; network off blocks protocol fetch calls only (no OS shell firewall; no sandbox bypass)"
@@ -119,8 +132,40 @@ fn headless_preset_note(
     writeln!(
         out,
         "Preset {label}: this headless agent {rules}. Change it with {se} init --preset {change} under [profiles.{}] in config.toml.",
-        value.permission_profile.name
+        profile.name
     )
+}
+
+fn codex_home_note(provider: se_types::Provider, out: &mut impl Write) -> io::Result<()> {
+    if provider == se_types::Provider::Codex {
+        writeln!(
+            out,
+            "Codex home note: Codex CLI shares your Codex home and may add [projects.<dir>] trust_level entries to your Codex config.toml."
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn delegate_start(
+    value: &se_core::ops::DelegateStartOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "Delegated {} ({}) on {} [profile {}, ttl {}s]
+Session: {}",
+        value.name,
+        value.agent_id,
+        super::labels::provider(value.provider),
+        value.profile,
+        value.ttl_seconds,
+        value.session_id
+    )?;
+    if let Some(profile) = &value.permission_profile {
+        headless_preset_note_for(value.provider, profile, home, out)?;
+    }
+    codex_home_note(value.provider, out)
 }
 
 fn running(
@@ -159,12 +204,7 @@ fn running(
     }
     write::profile(&value.permission_profile, value.surface == "headless", out)?;
     headless_preset_note(value, home, out)?;
-    if value.provider == se_types::Provider::Codex {
-        writeln!(
-            out,
-            "Codex home note: Codex CLI shares your Codex home and may add [projects.<dir>] trust_level entries to your Codex config.toml."
-        )?;
-    }
+    codex_home_note(value.provider, out)?;
     writeln!(
         out,
         "Model: {}",

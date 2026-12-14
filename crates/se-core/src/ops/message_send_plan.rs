@@ -15,6 +15,7 @@ use se_types::{EventId, MessageId, Read, Result, SeError};
 fn resolve_recipient<R: Snapshot>(
     cx: &mut Cx<'_, R>,
     input: &MessageSend,
+    command_home: Option<&std::path::Path>,
 ) -> Result<Option<Actor>> {
     if let Some(work) = &input.work {
         for agent in &work.addressees {
@@ -66,7 +67,7 @@ fn resolve_recipient<R: Snapshot>(
                 Ok(actor) => actor,
                 Err(error) if matches!(error.body.detail(), se_types::Detail::TargetUnknown(_)) => {
                     if let Some(refusal) =
-                        chief_mail_refusal(cx, input.reply_to.as_ref(), selector)?
+                        chief_mail_refusal(cx, input.reply_to.as_ref(), selector, command_home)?
                     {
                         return Err(refusal);
                     }
@@ -92,6 +93,7 @@ fn chief_mail_refusal<R: Snapshot>(
     cx: &mut Cx<'_, R>,
     reply_to: Option<&MessageId>,
     selector: &str,
+    command_home: Option<&std::path::Path>,
 ) -> Result<Option<SeError>> {
     let reply_to_chief = match reply_to {
         Some(original) => match cx.read.message(original.clone()) {
@@ -112,12 +114,41 @@ fn chief_mail_refusal<R: Snapshot>(
         se_store::AttachedChiefMatch::NoMatch { .. } => return Ok(None),
     };
     let next_step = match &cx.admission.actor {
-        Actor::Human(_) => match owner_target {
-            Some((home, chief)) => format!(
-                "Mail the Chief of Staff in its coordination home instead: se --project {home} msg send {chief} (or direct this project's captain with se chief send)."
-            ),
-            None => "Mail the Chief of Staff in its coordination home (see se chief show for the home ID), or attach this project with se chief attach <project>.".into(),
-        },
+        Actor::Human(_) => {
+            const FALLBACK: &str = "Mail the Chief of Staff in its coordination home (see se chief show for the home ID), or attach this project with se chief attach <project>.";
+            match owner_target {
+                Some((home, chief)) => {
+                    let home_arg = match command_home {
+                        Some(path) => {
+                            super::AgentCommand::home_argument(path).map(|arg| Some(arg.to_owned()))
+                        }
+                        None => Some(None),
+                    };
+                    home_arg
+                        .and_then(|opt_home| {
+                            let mut argv = vec!["se".to_owned()];
+                            if let Some(arg) = opt_home {
+                                argv.extend(["--home".to_owned(), arg]);
+                            }
+                            argv.extend([
+                                "--project".to_owned(),
+                                home.to_string(),
+                                "msg".to_owned(),
+                                "send".to_owned(),
+                                chief.clone(),
+                            ]);
+                            super::AgentCommand::from_argv(argv).map(|c| {
+                                format!(
+                                    "Mail the Chief of Staff in its coordination home instead: {} (or direct this project's captain with se chief send).",
+                                    c.command
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| FALLBACK.into())
+                }
+                None => FALLBACK.into(),
+            }
+        }
         Actor::Agent(_) => {
             let active =
                 super::captain::active_captain(cx, scope::COMMITTED_READ_RECOVERY)?;
@@ -326,7 +357,7 @@ pub(crate) fn send<R: Snapshot>(
     let mut recipient = if implicit_captain {
         None
     } else {
-        resolve_recipient(cx, &input)?
+        resolve_recipient(cx, &input, kernel.command_home())?
     };
     let (refs, kind, identity) =
         message_identity(kernel, &input, recipient.as_ref(), implicit_captain, cx)?;

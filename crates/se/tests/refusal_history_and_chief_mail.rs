@@ -344,40 +344,21 @@ fn setup_refusal_worker(root: &Path, home: &Path, repo: &Path) -> Check {
         ],
     )?;
     let cfg_path = home.join("config.toml");
-    let cfg = fs::read_to_string(&cfg_path)?;
-    let mut in_default = false;
-    let mut updated = false;
-    let mut out = String::with_capacity(cfg.len() + 32);
-    for line in cfg.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_default = trimmed == "[profiles.default]";
-        }
-        if in_default && trimmed.starts_with("preset =") {
-            out.push_str("preset = \"locked\"\n");
-            updated = true;
-            continue;
-        }
-        if in_default && trimmed.starts_with("sandbox =") {
-            out.push_str("sandbox = \"read-only\"\n");
-            if !updated {
-                out.push_str("preset = \"locked\"\n");
-                updated = true;
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    assert!(
-        updated,
-        "expected [profiles.default] in config.toml:\n{cfg}"
-    );
-    fs::write(&cfg_path, out)?;
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str("\n[harnesses.refuse-acp.permissions.locked]\narguments = []\nmode = \"\"\n");
+    fs::write(&cfg_path, cfg)?;
     let _agent = run_se_json(
         home,
         repo,
-        &["agent", "add", "locked-worker", "--harness", "refuse-acp"],
+        &[
+            "agent",
+            "add",
+            "locked-worker",
+            "--harness",
+            "refuse-acp",
+            "--profile",
+            "locked",
+        ],
     )?;
     let _up = run_se_json(home, repo, &["up"])?;
     let _launch = run_se_json(
@@ -628,11 +609,12 @@ fn assert_project_chief_mail_refusals(
     let (ok_owner, out_owner, err_owner) = run_se(home, repo, &["msg", "send", "chief", "hello"])?;
     assert!(!ok_owner, "owner project msg send chief should be refused");
     let combined_owner = format!("{out_owner}{err_owner}");
-    let expected_owner_cmd = format!("se --project {} msg send boss", fx.coord_home_id);
     assert!(
-        combined_owner.contains(&expected_owner_cmd)
+        combined_owner.contains("--home")
+            && combined_owner.contains(&home.display().to_string())
+            && combined_owner.contains(&format!("--project {} msg send boss", fx.coord_home_id))
             && !combined_owner.contains("se chief escalate"),
-        "owner refusal must name working coordination-home command:\n{combined_owner}"
+        "owner refusal must preserve --home and name working coordination-home command:\n{combined_owner}"
     );
     Ok(())
 }

@@ -82,17 +82,16 @@ fn prepare_preset_with_profile(
     }
     let mut updated = base.clone();
     let mut descriptor = preset.descriptor.clone();
-    let native = descriptor.permissions.remove("default").ok_or_else(|| {
-        SeError::invalid(
+    if !descriptor.permissions.contains_key("default") {
+        return Err(SeError::invalid(
             "harness catalogue",
             "an announced native permission default",
-        )
-    })?;
-    let (profile, profile_changed) = match fixed_profile {
-        Some(existing) => (existing.to_owned(), false),
-        None => protocol_profile(&mut updated)?,
+        ));
+    }
+    let profile_changed = match fixed_profile {
+        Some(_) => false,
+        None => protocol_profile(&mut updated)?.1,
     };
-    descriptor.permissions.insert(profile, native);
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
     let (executable, script) = resolve_preset(&updated, name, preset, config_file)?;
@@ -381,7 +380,10 @@ fn add_harness_blocking(
         environment: input.environment.clone(),
         model_environment: None,
         unadvertised_http_mcp: false,
-        permissions: BTreeMap::from([(profile.clone(), PermissionChoice::default())]),
+        permissions: BTreeMap::from([
+            ("default".into(), PermissionChoice::default()),
+            ("full".into(), PermissionChoice::default()),
+        ]),
     };
     let mut proposed = observed.clone();
     proposed
@@ -690,12 +692,8 @@ fn probe_preset(
     preset: &catalog::Preset,
 ) -> (HarnessAvailability, Option<String>, Option<String>) {
     let mut temp = base.clone();
-    let mut descriptor = preset.descriptor.clone();
-    if let Some(native) = descriptor.permissions.remove("default") {
-        let profile = temp.providers.acp.profile.clone();
-        descriptor.permissions.insert(profile, native);
-    }
-    temp.harnesses.insert(name.into(), descriptor);
+    temp.harnesses
+        .insert(name.into(), preset.descriptor.clone());
     match resolve_preset(&temp, name, preset, None) {
         Ok((exe, _)) => (
             HarnessAvailability::Available,

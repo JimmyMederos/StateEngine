@@ -1,6 +1,6 @@
 use se_config::config_policy::{Approval, EffectiveSandbox, Preset, ResolvedProfile};
 use se_core::ops::{
-    AnyOutput, LaunchReply, LaunchResult,
+    AnyOutput, DelegateStartOutput, LaunchReply, LaunchResult,
     outputs::{Named, ProcessView, ResumeCommand},
 };
 use se_types::{
@@ -191,6 +191,43 @@ fn codex_default_and_full_launch_notes_disclose_git_readonly()
         assert!(
             rendered.contains(".git read-only") && rendered.contains("cannot commit"),
             "codex {preset:?} note must disclose .git read-only:\n{rendered}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_delegate_start_renders_git_readonly_and_codex_home_notes()
+-> Result<(), Box<dyn std::error::Error>> {
+    for preset in [Preset::Default, Preset::Full] {
+        let output: AnyOutput = DelegateStartOutput {
+            agent_id: AgentId::from_parts(1_700_000_000_000, [7; 10])?,
+            name: "helper".into(),
+            session_id: SessionId::from_parts(1_700_000_000_000, [8; 10])?,
+            provider: Provider::Codex,
+            model: None,
+            profile: preset.name().into(),
+            permission_profile: Some(ResolvedProfile {
+                name: preset.name().into(),
+                sandbox: EffectiveSandbox::WorkspaceWrite,
+                approval: Approval::Never,
+                network: false,
+                bypass: false,
+                preset,
+            }),
+            ttl_seconds: 1800,
+            handoff_included: false,
+        }
+        .into();
+        let mut buf = Vec::new();
+        se_render::output(&output, false, false, &mut buf)?;
+        let rendered = String::from_utf8(buf)?;
+        assert!(
+            rendered.contains(".git read-only")
+                && rendered.contains("cannot commit")
+                && rendered.contains("Codex home note:")
+                && rendered.contains("trust_level"),
+            "codex delegate {preset:?} must show .git and Codex home notes:\n{rendered}"
         );
     }
     Ok(())

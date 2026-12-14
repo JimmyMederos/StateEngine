@@ -60,9 +60,11 @@ impl LaunchCoordinator {
         let reply = self
             .settle_delegate(reply, newly_created, &plan, &agent_id, &admission, deadline)
             .await?;
-        let session_id = match reply {
-            LaunchReply::Running(launched) => launched.session_id,
-            LaunchReply::Pending(pending) => pending.session_id,
+        let (session_id, permission_profile) = match reply {
+            LaunchReply::Running(launched) => {
+                (launched.session_id, Some(launched.permission_profile))
+            }
+            LaunchReply::Pending(pending) => (pending.session_id, None),
         };
         Ok(DelegateStartOutput {
             agent_id,
@@ -71,6 +73,7 @@ impl LaunchCoordinator {
             provider: plan.provider,
             model: plan.model,
             profile: plan.named_profile,
+            permission_profile,
             ttl_seconds: plan.ephemeral.ttl_seconds,
             handoff_included: plan.handoff_included,
         })
