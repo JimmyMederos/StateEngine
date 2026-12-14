@@ -6,7 +6,7 @@ use super::{
 };
 use schemars::JsonSchema;
 use se_types::{Detail, Result, SeError, details};
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeStruct};
 use std::{collections::BTreeMap, fmt};
 
 pub const DEFAULT_MAX_ACTIVE_PER_PARENT: u32 = 4;
@@ -39,7 +39,8 @@ pub struct DelegationAllowEntry {
     pub profile: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
 enum AllowItem {
     Explicit(DelegationAllowEntry),
     Shorthand(String),
@@ -81,7 +82,7 @@ struct RawDelegationConfig {
     allow_captain_owner_profiles: bool,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, JsonSchema)]
 pub struct DelegationConfig {
     /// Maximum concurrent active temporary children per parent (default 4, max 16).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,11 +115,48 @@ pub struct DelegationConfig {
     #[serde(skip)]
     #[schemars(skip)]
     remote_allow_shorthands: Vec<String>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    allow_source: Vec<AllowItem>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    remote_allow_source: Vec<AllowItem>,
+}
+
+impl Serialize for DelegationConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("DelegationConfig", 6)?;
+        if let Some(v) = &self.max_active_per_parent {
+            state.serialize_field("max_active_per_parent", v)?;
+        }
+        if let Some(v) = &self.ttl_seconds {
+            state.serialize_field("ttl_seconds", v)?;
+        }
+        if let Some(v) = &self.max_depth {
+            state.serialize_field("max_depth", v)?;
+        }
+        if !self.allow_source.is_empty() {
+            state.serialize_field("allow", &self.allow_source)?;
+        } else if !self.allow.is_empty() {
+            state.serialize_field("allow", &self.allow)?;
+        }
+        if !self.remote_allow_source.is_empty() {
+            state.serialize_field("remote_allow", &self.remote_allow_source)?;
+        } else if !self.remote_allow.is_empty() {
+            state.serialize_field("remote_allow", &self.remote_allow)?;
+        }
+        if self.allow_captain_owner_profiles {
+            state.serialize_field("allow_captain_owner_profiles", &true)?;
+        }
+        state.end()
+    }
 }
 
 impl<'de> Deserialize<'de> for DelegationConfig {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         let raw = RawDelegationConfig::deserialize(deserializer)?;
+        let allow_source = raw.allow.clone();
+        let remote_allow_source = raw.remote_allow.clone();
         let (allow, allow_shorthands) = split_items(raw.allow);
         let (remote_allow, remote_allow_shorthands) = split_items(raw.remote_allow);
         Ok(Self {
@@ -130,6 +168,8 @@ impl<'de> Deserialize<'de> for DelegationConfig {
             allow_captain_owner_profiles: raw.allow_captain_owner_profiles,
             allow_shorthands,
             remote_allow_shorthands,
+            allow_source,
+            remote_allow_source,
         })
     }
 }
@@ -155,6 +195,8 @@ impl DelegationConfig {
             && self.remote_allow.is_empty()
             && self.allow_shorthands.is_empty()
             && self.remote_allow_shorthands.is_empty()
+            && self.allow_source.is_empty()
+            && self.remote_allow_source.is_empty()
             && !self.allow_captain_owner_profiles
     }
 
@@ -194,6 +236,25 @@ impl DelegationConfig {
             harnesses,
             profiles,
         );
+    }
+
+    pub(super) fn refresh_shorthands(
+        &mut self,
+        providers: &Providers,
+        harnesses: &BTreeMap<String, HarnessDescriptor>,
+        profiles: &BTreeMap<String, Profile>,
+    ) {
+        if !self.allow_source.is_empty() {
+            let (allow, shorthands) = split_items(self.allow_source.clone());
+            self.allow = allow;
+            self.allow_shorthands = shorthands;
+        }
+        if !self.remote_allow_source.is_empty() {
+            let (remote, shorthands) = split_items(self.remote_allow_source.clone());
+            self.remote_allow = remote;
+            self.remote_allow_shorthands = shorthands;
+        }
+        self.resolve_shorthands(providers, harnesses, profiles);
     }
 
     pub(super) fn validate(&self, profiles: &BTreeMap<String, Profile>) -> Result<()> {
@@ -434,5 +495,14 @@ impl<'de> Deserialize<'de> for ConfigFile {
             delegation: raw.delegation,
             projects: raw.projects,
         })
+    }
+}
+
+impl ConfigFile {
+    /// Re-resolve any shorthand entries in `[delegation].allow` and `remote_allow`
+    /// after updating provider default profiles or harness descriptors.
+    pub fn refresh_delegation_shorthands(&mut self) {
+        self.delegation
+            .refresh_shorthands(&self.providers, &self.harnesses, &self.profiles);
     }
 }

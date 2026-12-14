@@ -48,6 +48,7 @@ pub(crate) async fn prepare_for_call(
             &admitted.admission,
             provider,
             &harness,
+            None,
             deadline,
         )
         .await

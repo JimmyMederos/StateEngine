@@ -527,6 +527,28 @@ fn custom_locked_profile_via_setup_keeps_opencode_lock_and_harness_add_refuses_l
     Ok(())
 }
 
+fn add_agent_expect_profile(
+    home: &Path,
+    repo: &Path,
+    bin_dir: &Path,
+    agent: &str,
+    harness: &str,
+    expected: &str,
+) -> Check {
+    let added = run_se_json_with_path(
+        home,
+        repo,
+        bin_dir,
+        &["agent", "add", agent, "--harness", harness],
+        None,
+    )?;
+    assert_eq!(added["agent"]["profile"], expected);
+    let key = format!("agent.{agent}.profile");
+    let prof = run_se_json_with_path(home, repo, bin_dir, &["config", "get", &key], None)?;
+    assert_eq!(prof["value"]["value"], expected);
+    Ok(())
+}
+
 #[test]
 fn init_preset_locked_carries_over_to_later_opencode_and_fails_closed_on_goose() -> Check {
     let root = TempRoot::new("locked-carryover")?;
@@ -555,16 +577,7 @@ fn init_preset_locked_carries_over_to_later_opencode_and_fails_closed_on_goose()
 
     let dump = root.path().join("oc_carryover.txt");
     for (agent, harness) in [("oc-later", "opencode"), ("goose-later", "goose")] {
-        let _ = run_se_json_with_path(
-            &home,
-            &repo,
-            &bin_dir,
-            &["agent", "add", agent, "--harness", harness],
-            None,
-        )?;
-        let key = format!("agent.{agent}.profile");
-        let prof = run_se_json_with_path(&home, &repo, &bin_dir, &["config", "get", &key], None)?;
-        assert_eq!(prof["value"]["value"], "locked");
+        add_agent_expect_profile(&home, &repo, &bin_dir, agent, harness, "locked")?;
     }
 
     let cfg_path = home.join("config.toml");
@@ -617,6 +630,8 @@ fn init_preset_locked_carries_over_to_later_opencode_and_fails_closed_on_goose()
         format!("{out_g}{err_g}").contains("[harnesses.goose.permissions.locked]"),
         "unexpected goose-later error:\n{out_g}\n{err_g}"
     );
+
+    add_agent_expect_profile(&home, &repo, &bin_dir, "oc-live", "opencode", "locked")?;
 
     let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
     Ok(())

@@ -300,3 +300,92 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_live() -> Check {
+    let root = TempRoot::new("init-preset-atomic")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    let cfg_path = home.join("config.toml");
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str("\n[delegation]\nallow = [\"claude\"]\nremote_allow = [\"claude\"]\n");
+    fs::write(&cfg_path, &cfg)?;
+
+    // Start live host with an empty PATH so `opencode` is guaranteed missing.
+    let mut up = Command::new(env!("CARGO_BIN_EXE_se"));
+    up.current_dir(&repo)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .env("PATH", "")
+        .arg("--home")
+        .arg(&home)
+        .args(["up", "--json"]);
+    provider_home::isolate(&mut up, root.path());
+    let up_out = up.output()?;
+    assert!(
+        up_out.status.success(),
+        "se up failed: {}",
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+
+    let repo2 = root.path().join("repo2");
+    fs::create_dir_all(&repo2)?;
+    let mut missing = Command::new(env!("CARGO_BIN_EXE_se"));
+    missing
+        .current_dir(&repo2)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .env("PATH", "")
+        .arg("--home")
+        .arg(&home)
+        .args(["init", "--harness", "opencode", "--preset", "locked"]);
+    provider_home::isolate(&mut missing, root.path());
+    let missing_out = missing.output()?;
+    assert!(
+        !missing_out.status.success(),
+        "missing opencode executable must refuse on live host"
+    );
+    let after_refused = fs::read_to_string(&cfg_path)?;
+    assert!(
+        !after_refused.contains("[profiles.locked]"),
+        "refused live init must not publish [profiles.locked]:\n{after_refused}"
+    );
+    let parsed_refused: se_config::config_policy::ConfigFile = toml::from_str(&after_refused)?;
+    assert_eq!(
+        parsed_refused
+            .providers
+            .get(se_config::config_policy::Provider::Claude)
+            .profile,
+        "default"
+    );
+
+    // Now switch the existing repo to locked on the live host and verify shorthand stays live.
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "locked"],
+    )?;
+    let after_locked = fs::read_to_string(&cfg_path)?;
+    let parsed_locked: se_config::config_policy::ConfigFile = toml::from_str(&after_locked)?;
+    assert!(
+        parsed_locked
+            .delegation
+            .is_allowed(se_config::config_policy::Provider::Claude, "locked"),
+        "shorthand allow = [\"claude\"] must resolve to locked after preset update:\n{after_locked}"
+    );
+    assert!(
+        parsed_locked
+            .delegation
+            .require_remote_allowed(se_config::config_policy::Provider::Claude, "locked")
+            .is_ok(),
+        "shorthand remote_allow = [\"claude\"] must resolve to locked:\n{after_locked}"
+    );
+
+    run_se_ok(root.path(), &home, &repo, &["down"])?;
+    Ok(())
+}

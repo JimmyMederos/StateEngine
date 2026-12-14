@@ -289,18 +289,6 @@ pub(crate) async fn ensure_harness_for_owner(
     admission: &Admission,
     provider: Option<Provider>,
     harness: &str,
-    deadline: &Deadline,
-) -> Result<ConfigFile> {
-    ensure_harness_for_owner_with_profile(context, admission, provider, harness, None, deadline)
-        .await
-}
-
-#[cfg(feature = "listener")]
-pub(crate) async fn ensure_harness_for_owner_with_profile(
-    context: &ExecutionContext,
-    admission: &Admission,
-    provider: Option<Provider>,
-    harness: &str,
     fixed_profile: Option<&str>,
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
@@ -321,8 +309,9 @@ pub(crate) async fn ensure_harness_for_owner_with_profile(
                 custody.as_deref(),
                 provider,
                 &name,
-                None,
-                fixed.as_deref(),
+                HarnessCaller::Owner {
+                    fixed_profile: fixed.as_deref(),
+                },
             )
         })
         .await
@@ -362,8 +351,7 @@ pub(crate) async fn ensure_harness_for_agent(
                 custody.as_deref(),
                 provider,
                 &name,
-                Some(&profile),
-                Some(&profile),
+                HarnessCaller::Agent { profile: &profile },
             )
         })
         .await
@@ -459,14 +447,19 @@ fn add_harness_blocking(
 }
 
 #[cfg(feature = "listener")]
+enum HarnessCaller<'a> {
+    Owner { fixed_profile: Option<&'a str> },
+    Agent { profile: &'a str },
+}
+
+#[cfg(feature = "listener")]
 fn ensure_harness_blocking(
     state_dir: &Path,
     live: &LiveConfig,
     custody: Option<&dyn crate::runtime::CustodyExecutor>,
     provider: Option<Provider>,
     harness: &str,
-    agent_profile: Option<&str>,
-    fixed_profile: Option<&str>,
+    caller: HarnessCaller<'_>,
 ) -> Result<ConfigFile> {
     let _guard = live.lock_write()?;
     if let Some(current) = live.snapshot()?
@@ -487,23 +480,27 @@ fn ensure_harness_blocking(
         live.replace(observed.clone())?;
         return Ok(observed);
     }
-    if let Some(profile) = agent_profile {
-        let allowed = observed
-            .delegation
-            .is_allowed(se_config::config_policy::Provider::Acp, profile);
-        let non_bypass = observed
-            .resolve_profile(profile, se_config::config_policy::Provider::Acp, true)
-            .is_ok_and(|resolved| {
-                resolved.sandbox != se_config::config_policy::EffectiveSandbox::Bypass
-            });
-        if !allowed || !non_bypass {
-            return Ok(observed);
+    let fixed_profile = match caller {
+        HarnessCaller::Owner { fixed_profile } => fixed_profile,
+        HarnessCaller::Agent { profile } => {
+            let allowed = observed
+                .delegation
+                .is_allowed(se_config::config_policy::Provider::Acp, profile);
+            let non_bypass = observed
+                .resolve_profile(profile, se_config::config_policy::Provider::Acp, true)
+                .is_ok_and(|resolved| {
+                    resolved.sandbox != se_config::config_policy::EffectiveSandbox::Bypass
+                });
+            if !allowed || !non_bypass {
+                return Ok(observed);
+            }
+            Some(profile)
         }
-    }
+    };
     let Some((updated, descriptor, profile_changed)) =
         prepare_preset_with_profile(&observed, harness, provider, Some(&path), fixed_profile)?
     else {
-        if agent_profile.is_none() {
+        if matches!(caller, HarnessCaller::Owner { .. }) {
             se_core::harness_selection::resolve(&observed, provider, Some(harness))?;
         }
         return Ok(observed);

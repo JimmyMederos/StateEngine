@@ -560,6 +560,21 @@ async fn prepare_configuration(
     verify_existing_agent_before_config(context, admission, target, deadline).await?;
     let mut configuration = kernel.configuration().cloned().unwrap_or_default();
     preview_preset_and_harness(&configuration, input)?;
+    if let Some(name) = input.harness.as_deref() {
+        let is_selectable_builtin = se_types::Provider::from_id(name)
+            .is_some_and(|provider| provider.registration().selectable);
+        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+            configuration = crate::harness_setup::live::ensure_harness_for_owner(
+                context,
+                admission,
+                input.provider,
+                name,
+                input.preset.map(Preset::name),
+                deadline,
+            )
+            .await?;
+        }
+    }
     if let Some(preset) = input.preset {
         let (updated, changed) = crate::harness_setup::preset::ensure_preset_for_owner(
             context,
@@ -575,21 +590,6 @@ async fn prepare_configuration(
                 .push("persisted the setup configuration".into());
         }
         configuration = updated;
-    }
-    if let Some(name) = input.harness.as_deref() {
-        let is_selectable_builtin = se_types::Provider::from_id(name)
-            .is_some_and(|provider| provider.registration().selectable);
-        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
-            configuration = crate::harness_setup::live::ensure_harness_for_owner_with_profile(
-                context,
-                admission,
-                input.provider,
-                name,
-                input.preset.map(Preset::name),
-                deadline,
-            )
-            .await?;
-        }
     }
     validate_harness(&configuration, input)?;
     Ok(configuration)
