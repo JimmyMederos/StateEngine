@@ -61,7 +61,7 @@ pub fn prepare_preset(
     prepare_preset_with_profile(base, name, provider, config_file, None)
 }
 
-fn prepare_preset_with_profile(
+pub fn prepare_preset_with_profile(
     base: &ConfigFile,
     name: &str,
     provider: Option<Provider>,
@@ -291,17 +291,39 @@ pub(crate) async fn ensure_harness_for_owner(
     harness: &str,
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
+    ensure_harness_for_owner_with_profile(context, admission, provider, harness, None, deadline)
+        .await
+}
+
+#[cfg(feature = "listener")]
+pub(crate) async fn ensure_harness_for_owner_with_profile(
+    context: &ExecutionContext,
+    admission: &Admission,
+    provider: Option<Provider>,
+    harness: &str,
+    fixed_profile: Option<&str>,
+    deadline: &Deadline,
+) -> Result<ConfigFile> {
     require_owner(admission, "harness.reload")?;
-    let (state_dir, live, custody, name) = (
+    let (state_dir, live, custody, name, fixed) = (
         context.state_directory.clone(),
         context.live_config.clone(),
         context.custody.get().cloned(),
         harness.to_owned(),
+        fixed_profile.map(str::to_owned),
     );
     context
         .blocking
         .run(BlockingClass::Foreground, deadline, move || {
-            ensure_harness_blocking(&state_dir, &live, custody.as_deref(), provider, &name, None)
+            ensure_harness_blocking(
+                &state_dir,
+                &live,
+                custody.as_deref(),
+                provider,
+                &name,
+                None,
+                fixed.as_deref(),
+            )
         })
         .await
 }
@@ -340,6 +362,7 @@ pub(crate) async fn ensure_harness_for_agent(
                 custody.as_deref(),
                 provider,
                 &name,
+                Some(&profile),
                 Some(&profile),
             )
         })
@@ -443,6 +466,7 @@ fn ensure_harness_blocking(
     provider: Option<Provider>,
     harness: &str,
     agent_profile: Option<&str>,
+    fixed_profile: Option<&str>,
 ) -> Result<ConfigFile> {
     let _guard = live.lock_write()?;
     if let Some(current) = live.snapshot()?
@@ -477,7 +501,7 @@ fn ensure_harness_blocking(
         }
     }
     let Some((updated, descriptor, profile_changed)) =
-        prepare_preset_with_profile(&observed, harness, provider, Some(&path), agent_profile)?
+        prepare_preset_with_profile(&observed, harness, provider, Some(&path), fixed_profile)?
     else {
         if agent_profile.is_none() {
             se_core::harness_selection::resolve(&observed, provider, Some(harness))?;
@@ -717,7 +741,7 @@ fn descriptor_identity(descriptor: &HarnessDescriptor) -> Result<serde_json::Val
 }
 
 #[cfg(feature = "listener")]
-fn load_observed_config(
+pub(super) fn load_observed_config(
     pin: &mut Option<se_proc::OwnedFile>,
 ) -> Result<(ConfigFile, Option<Vec<u8>>)> {
     let prior = pin
@@ -739,7 +763,7 @@ fn load_observed_config(
 }
 
 #[cfg(feature = "listener")]
-fn publish_bytes(
+pub(super) fn publish_bytes(
     state_dir: &Path,
     path: &Path,
     pin: Option<se_proc::OwnedFile>,

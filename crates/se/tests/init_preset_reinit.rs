@@ -75,22 +75,27 @@ fn run_se_ok(
     Ok(stdout)
 }
 
+fn saved_agent_profile(
+    root: &Path,
+    home: &Path,
+    cwd: &Path,
+    agent: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let key = format!("agent.{agent}.profile");
+    let stdout = run_se_ok(root, home, cwd, &["config", "get", &key, "--json"])?;
+    let json: Value = serde_json::from_str(&stdout)?;
+    Ok(json["value"]["value"]
+        .as_str()
+        .ok_or("missing agent profile value")?
+        .to_owned())
+}
+
 fn saved_profile(
     root: &Path,
     home: &Path,
     cwd: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let stdout = run_se_ok(
-        root,
-        home,
-        cwd,
-        &["config", "get", "agent.main.profile", "--json"],
-    )?;
-    let json: Value = serde_json::from_str(&stdout)?;
-    Ok(json["value"]["value"]
-        .as_str()
-        .ok_or("missing agent.main.profile value")?
-        .to_owned())
+    saved_agent_profile(root, home, cwd, "main")
 }
 
 #[test]
@@ -143,6 +148,16 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
     )?;
     assert!(!ok, "provider mismatch must refuse");
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "after-refused", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "after-refused")?,
+        "full"
+    );
 
     let to_locked = run_se_ok(
         root.path(),
@@ -155,6 +170,19 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "to_locked={to_locked}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+    for (name, provider) in [("claude-later", "claude"), ("codex-later", "codex")] {
+        run_se_ok(
+            root.path(),
+            &home,
+            &repo,
+            &["agent", "add", name, "--provider", provider],
+        )?;
+        assert_eq!(
+            saved_agent_profile(root.path(), &home, &repo, name)?,
+            "locked",
+            "{name} must inherit home locked preset"
+        );
+    }
 
     let back_default = run_se_ok(
         root.path(),
@@ -167,6 +195,16 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "back_default={back_default}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "after-default", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "after-default")?,
+        "default"
+    );
     Ok(())
 }
 
@@ -197,6 +235,46 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
         "expected [profiles.full] in config.toml:\n{config_text}"
     );
 
+    // Refused live re-init must not mutate config.toml provider defaults.
+    let (ok_mismatch, _, _) = run_se(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "codex", "--preset", "locked"],
+    )?;
+    assert!(!ok_mismatch, "live provider mismatch must refuse");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "live-full", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "live-full")?,
+        "full"
+    );
+
+    let to_locked = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "locked"],
+    )?;
+    assert!(
+        to_locked.contains("Preset locked:"),
+        "to_locked={to_locked}"
+    );
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "live-locked", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "live-locked")?,
+        "locked"
+    );
+
     let back_default = run_se_ok(
         root.path(),
         &home,
@@ -208,6 +286,16 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
         "back_default={back_default}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "live-default", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "live-default")?,
+        "default"
+    );
 
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())

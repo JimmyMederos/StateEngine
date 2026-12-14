@@ -1,8 +1,8 @@
 //! Live project registration through a running host's authoritative writer.
 //! Shares setup policy with direct CLI setup via `se_core::ops::project`.
 use super::{
-    BlockingClass, CommittedWrite, CustodyExecutor, ExecutionContext, executor,
-    failure::WriteIdentity, start::allocate_facts, submit,
+    CommittedWrite, ExecutionContext, executor, failure::WriteIdentity, start::allocate_facts,
+    submit,
 };
 use crate::client::lease::Deadline;
 use se_config::config_policy::{ConfigFile, Preset};
@@ -17,15 +17,12 @@ use se_core::{
     scope,
     store_error::store_error,
 };
-use se_store::{Actor, Admission, CommitState, Root, Scope, Snapshot, StateFiles};
+use se_store::{Actor, Admission, CommitState, Root, Scope, Snapshot};
 use se_types::{
     AgentId, EventId, HumanId, IdempotencyKey, NativePath, ProjectId, Provider, Read, Result,
     SeError,
 };
-use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
-
-const CONFIG_LIMIT: usize = 1024 * 1024;
+use std::path::PathBuf;
 
 fn write_identity(batch: &se_store::AtomicBatch, operation: &'static str) -> WriteIdentity {
     WriteIdentity {
@@ -119,7 +116,7 @@ async fn run_kernel_op(
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InitProgress {
     changed: Vec<String>,
     events: Vec<EventId>,
@@ -382,133 +379,6 @@ async fn read_final_state(
     .await
 }
 
-async fn ensure_preset_for_owner(
-    context: &ExecutionContext,
-    provider: Option<Provider>,
-    preset: Preset,
-    current: &ConfigFile,
-    deadline: &Deadline,
-    progress: &mut InitProgress,
-) -> Result<ConfigFile> {
-    if preset.is_default() || current.profiles.contains_key(preset.name()) {
-        let mut check = current.clone();
-        project::ensure_preset_profile(&mut check, provider, preset)?;
-        return Ok(current.clone());
-    }
-    let (state_dir, live, custody) = (
-        context.state_directory.clone(),
-        context.live_config.clone(),
-        context.custody.get().cloned(),
-    );
-    let (updated, changed) = context
-        .blocking
-        .run(BlockingClass::Foreground, deadline, move || {
-            ensure_preset_blocking(&state_dir, &live, custody.as_deref(), provider, preset)
-        })
-        .await?;
-    if changed {
-        progress
-            .changed
-            .push("persisted the setup configuration".into());
-    }
-    Ok(updated)
-}
-
-fn ensure_preset_blocking(
-    state_dir: &Path,
-    live: &crate::harness_setup::live::LiveConfig,
-    custody: Option<&dyn CustodyExecutor>,
-    provider: Option<Provider>,
-    preset: Preset,
-) -> Result<(ConfigFile, bool)> {
-    let _write_guard = live.lock_write()?;
-    let path = live
-        .file()?
-        .unwrap_or_else(|| state_dir.join("config.toml"));
-    let mut pin = se_proc::OwnedFile::open(&path)
-        .map_err(|e| scope::unreadable("preset configuration", &e.to_string()))?;
-    let prior = pin
-        .as_mut()
-        .map(|file| file.read(CONFIG_LIMIT))
-        .transpose()
-        .map_err(|e| scope::unreadable("preset configuration", &e.to_string()))?;
-    let mut observed = match &prior {
-        Some(bytes) => {
-            let text = std::str::from_utf8(bytes)
-                .map_err(|_| SeError::invalid("configuration", "UTF-8 TOML"))?;
-            toml::from_str::<ConfigFile>(text)
-                .map_err(|e| scope::unreadable("preset configuration", &e.to_string()))?
-        }
-        None => ConfigFile::default(),
-    };
-    observed.validate()?;
-    let changed = project::ensure_preset_profile(&mut observed, provider, preset)?;
-    let published = if changed {
-        let encoded = toml::to_string_pretty(&observed)
-            .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?;
-        publish_config_bytes(state_dir, &path, pin, prior.as_deref(), encoded.as_bytes())?;
-        Some(encoded.into_bytes())
-    } else {
-        None
-    };
-    if let Some(custody) = custody {
-        custody.reload_configuration(observed.clone())?;
-    }
-    if let Some(bytes) = published {
-        live.replace_published(observed.clone(), path, &bytes)?;
-    } else {
-        live.replace(observed.clone())?;
-    }
-    Ok((observed, changed))
-}
-
-fn publish_config_bytes(
-    state_dir: &Path,
-    path: &Path,
-    pin: Option<se_proc::OwnedFile>,
-    prior: Option<&[u8]>,
-    bytes: &[u8],
-) -> Result<()> {
-    if bytes.len() > CONFIG_LIMIT {
-        return Err(SeError::invalid(
-            "configuration size",
-            &format!(
-                "at most {CONFIG_LIMIT} bytes; {} was not changed",
-                path.display()
-            ),
-        ));
-    }
-    match pin {
-        Some(pin) => pin
-            .replace(
-                Sha256::digest(prior.ok_or_else(|| {
-                    SeError::invalid("configuration identity", "the retained prior bytes")
-                })?)
-                .into(),
-                bytes,
-            )
-            .map_err(|e| scope::unreadable("preset configuration publication", &e.to_string()))?,
-        None => crate::state_files::Files::open(state_dir)
-            .map_err(|e| store_error(&e))?
-            .replace_owned(path, None, bytes)
-            .map_err(|e| store_error(&e))?,
-    }
-    let mut readback = se_proc::OwnedFile::open(path)
-        .map_err(|e| scope::unreadable("preset configuration readback", &e.to_string()))?
-        .ok_or_else(|| scope::unreadable("preset configuration readback", "absent after write"))?;
-    if readback
-        .read(CONFIG_LIMIT)
-        .map_err(|e| scope::unreadable("preset configuration readback", &e.to_string()))?
-        != bytes
-    {
-        return Err(scope::unreadable(
-            "preset configuration readback",
-            "the independently reopened bytes differ",
-        ));
-    }
-    Ok(())
-}
-
 struct FinalizeArgs {
     id: ProjectId,
     created: bool,
@@ -590,39 +460,136 @@ fn validate_harness(configuration: &ConfigFile, input: &ProjectInit) -> Result<(
     Ok(())
 }
 
+fn preview_preset_and_harness(configuration: &ConfigFile, input: &ProjectInit) -> Result<()> {
+    let Some(preset) = input.preset else {
+        return Ok(());
+    };
+    let mut preview = configuration.clone();
+    project::ensure_preset_profile(&mut preview, input.provider, preset)?;
+    if let Some(name) = input.harness.as_deref() {
+        let is_builtin = se_types::Provider::from_id(name)
+            .is_some_and(|provider| provider.registration().selectable);
+        if !is_builtin
+            && !preview.harnesses.contains_key(name)
+            && let Some(entry) = se_core::harness_selection::catalog::presets()?.get(name)
+        {
+            preview
+                .harnesses
+                .insert(name.into(), entry.descriptor.clone());
+        }
+        let binding = se_core::harness_selection::resolve(&preview, input.provider, Some(name))?;
+        if binding.provider == Provider::Acp {
+            let harness = binding
+                .harness
+                .as_deref()
+                .or(preview.acp.harness.as_deref());
+            preview.acp_settings(harness, preset.name())?;
+        }
+    } else if input.provider == Some(Provider::Acp) {
+        preview.acp_settings(preview.acp.harness.as_deref(), preset.name())?;
+    }
+    Ok(())
+}
+
+struct InitTarget<'a> {
+    human: &'a HumanId,
+    input: &'a ProjectInit,
+    project_name: &'a str,
+    root: &'a NativePath,
+}
+
+async fn verify_existing_agent_before_config(
+    context: &ExecutionContext,
+    admission: &Admission,
+    target: &InitTarget<'_>,
+    deadline: &Deadline,
+) -> Result<()> {
+    let (reg_input, reg_name, reg_root) = (
+        target.input.clone(),
+        target.project_name.to_owned(),
+        target.root.clone(),
+    );
+    let existing_project = with_snapshot(context, admission, deadline, move |snap, _| {
+        project::find_registered_project(snap, &reg_input, &reg_name, &reg_root)
+    })
+    .await?;
+    let Some(project_id) = existing_project else {
+        return Ok(());
+    };
+    let project_admission = Admission {
+        actor: Actor::Human(target.human.clone()),
+        scope: Scope::Project(project_id),
+        session: None,
+        generation: admission.generation,
+    };
+    let agent_name = target.input.agent.clone();
+    let existing_agent = with_snapshot(context, &project_admission, deadline, move |snap, _| {
+        project::find_saved_agent(snap, &agent_name)
+    })
+    .await?;
+    let Some(agent_id) = existing_agent else {
+        return Ok(());
+    };
+    let row = with_snapshot(
+        context,
+        &project_admission,
+        deadline,
+        move |snap, admission| {
+            project::read_saved_agent(
+                &mut Cx {
+                    read: snap,
+                    admission,
+                },
+                &agent_id,
+            )
+        },
+    )
+    .await?;
+    project::verify_saved_agent(&row, target.input)
+}
+
 async fn prepare_configuration(
     context: &ExecutionContext,
     admission: &Admission,
-    input: &ProjectInit,
+    target: &InitTarget<'_>,
     kernel: &Kernel,
     deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<ConfigFile> {
+    let input = target.input;
+    verify_existing_agent_before_config(context, admission, target, deadline).await?;
     let mut configuration = kernel.configuration().cloned().unwrap_or_default();
-    if let Some(name) = input.harness.as_deref() {
-        let is_selectable_builtin = se_types::Provider::from_id(name)
-            .is_some_and(|provider| provider.registration().selectable);
-        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
-            configuration = crate::harness_setup::live::ensure_harness_for_owner(
-                context,
-                admission,
-                input.provider,
-                name,
-                deadline,
-            )
-            .await?;
-        }
-    }
+    preview_preset_and_harness(&configuration, input)?;
     if let Some(preset) = input.preset {
-        configuration = ensure_preset_for_owner(
+        let (updated, changed) = crate::harness_setup::preset::ensure_preset_for_owner(
             context,
             input.provider,
             preset,
             &configuration,
             deadline,
-            progress,
         )
         .await?;
+        if changed {
+            progress
+                .changed
+                .push("persisted the setup configuration".into());
+        }
+        configuration = updated;
+    }
+    if let Some(name) = input.harness.as_deref() {
+        let is_selectable_builtin = se_types::Provider::from_id(name)
+            .is_some_and(|provider| provider.registration().selectable);
+        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+            configuration = crate::harness_setup::live::ensure_harness_for_owner_with_profile(
+                context,
+                admission,
+                input.provider,
+                name,
+                input.preset.map(Preset::name),
+                deadline,
+            )
+            .await?;
+        }
     }
     validate_harness(&configuration, input)?;
     Ok(configuration)
@@ -684,6 +651,15 @@ async fn sync_initial_agent_profile(
     .await
 }
 
+fn project_scope(human: &HumanId, id: &ProjectId, generation: u64) -> Admission {
+    Admission {
+        actor: Actor::Human(human.clone()),
+        scope: Scope::Project(id.clone()),
+        session: None,
+        generation,
+    }
+}
+
 fn require_registry_owner(admission: &Admission) -> Result<HumanId> {
     match (&admission.actor, admission.session.is_none()) {
         (Actor::Human(owner), true) if admission.scope == Scope::Registry => Ok(owner.clone()),
@@ -706,10 +682,16 @@ pub(super) async fn execute(
     input.validate()?;
     let (root, repo_path, project_name) = resolve_root_and_name(&input)?;
     let mut progress = InitProgress::default();
+    let target = InitTarget {
+        human: &human,
+        input: &input,
+        project_name: &project_name,
+        root: &root,
+    };
     let configuration = prepare_configuration(
         &context,
         &admission,
-        &input,
+        &target,
         &kernel,
         deadline,
         &mut progress,
@@ -726,12 +708,7 @@ pub(super) async fn execute(
     )
     .await
     .map_err(|err| progress.wrap_error(err, None, &input.idempotency_key))?;
-    let project_admission = Admission {
-        actor: Actor::Human(human.clone()),
-        scope: Scope::Project(id.clone()),
-        session: None,
-        generation: admission.generation,
-    };
+    let project_admission = project_scope(&human, &id, admission.generation);
     ensure_project_owner(
         &context,
         &project_admission,
@@ -787,10 +764,7 @@ pub(super) async fn execute(
             home: context.state_directory,
             repo_path,
             key: key.clone(),
-            progress: InitProgress {
-                changed: progress.changed.clone(),
-                events: progress.events.clone(),
-            },
+            progress: progress.clone(),
         },
         &configuration,
     )

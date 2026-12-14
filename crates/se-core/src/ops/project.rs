@@ -495,6 +495,9 @@ pub fn ensure_preset_profile(
             ),
         ));
     }
+    if configuration.providers.set_default_profile(preset.name()) {
+        changed = true;
+    }
     Ok(changed)
 }
 

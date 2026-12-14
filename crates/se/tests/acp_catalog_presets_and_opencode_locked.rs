@@ -526,3 +526,98 @@ fn custom_locked_profile_via_setup_keeps_opencode_lock_and_harness_add_refuses_l
     let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
     Ok(())
 }
+
+#[test]
+fn init_preset_locked_carries_over_to_later_opencode_and_fails_closed_on_goose() -> Check {
+    let root = TempRoot::new("locked-carryover")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let bin_dir = root.path().join("bin");
+    fs::create_dir_all(&repo)?;
+    install_fake_opencode(&bin_dir)?;
+    install_fake_bin(&bin_dir, "goose")?;
+
+    let _init = run_se_json_with_path(
+        &home,
+        &repo,
+        &bin_dir,
+        &[
+            "init",
+            "--repo",
+            &repo.display().to_string(),
+            "--provider",
+            "claude",
+            "--preset",
+            "locked",
+        ],
+        None,
+    )?;
+
+    let dump = root.path().join("oc_carryover.txt");
+    for (agent, harness) in [("oc-later", "opencode"), ("goose-later", "goose")] {
+        let _ = run_se_json_with_path(
+            &home,
+            &repo,
+            &bin_dir,
+            &["agent", "add", agent, "--harness", harness],
+            None,
+        )?;
+        let key = format!("agent.{agent}.profile");
+        let prof = run_se_json_with_path(&home, &repo, &bin_dir, &["config", "get", &key], None)?;
+        assert_eq!(prof["value"]["value"], "locked");
+    }
+
+    let cfg_path = home.join("config.toml");
+    let before = fs::read_to_string(&cfg_path)?;
+    assert!(
+        !before.contains("[profiles.protocol]"),
+        "locked home must not create a default protocol profile:\n{before}"
+    );
+    let after = before.replace(
+        "\"OPENCODE_CONFIG_DIR\"",
+        "\"OPENCODE_CONFIG_DIR\", \"TEST_OPENCODE_ENV_DUMP\"",
+    );
+    assert_ne!(before, after, "config.toml must include opencode entry");
+    fs::write(&cfg_path, after)?;
+
+    let _up = run_se_json_with_path(
+        &home,
+        &repo,
+        &bin_dir,
+        &["up"],
+        Some(("TEST_OPENCODE_ENV_DUMP", &dump)),
+    )?;
+    let _launch = run_se_json_with_path(
+        &home,
+        &repo,
+        &bin_dir,
+        &["launch", "oc-later", "--detach"],
+        None,
+    )?;
+    let observed: Value = serde_json::from_str(&wait_file(&dump, Duration::from_secs(15))?)?;
+    assert_eq!(observed["project_disable"], "1");
+    assert_eq!(observed["disable_project"], "1");
+    assert_eq!(
+        observed["content"],
+        r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
+    );
+
+    let (ok_g, out_g, err_g) = run_se_with_path(
+        &home,
+        &repo,
+        &bin_dir,
+        &["launch", "goose-later", "--detach"],
+        None,
+    )?;
+    assert!(
+        !ok_g,
+        "goose-later in locked home must fail closed:\n{out_g}\n{err_g}"
+    );
+    assert!(
+        format!("{out_g}{err_g}").contains("[harnesses.goose.permissions.locked]"),
+        "unexpected goose-later error:\n{out_g}\n{err_g}"
+    );
+
+    let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
+    Ok(())
+}
