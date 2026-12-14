@@ -495,6 +495,10 @@ pub fn ensure_preset_profile(
             ),
         ));
     }
+    if configuration.providers.set_default_profile(preset.name()) {
+        configuration.refresh_delegation_shorthands();
+        changed = true;
+    }
     Ok(changed)
 }
 

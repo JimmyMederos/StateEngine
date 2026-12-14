@@ -75,22 +75,27 @@ fn run_se_ok(
     Ok(stdout)
 }
 
+fn saved_agent_profile(
+    root: &Path,
+    home: &Path,
+    cwd: &Path,
+    agent: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let key = format!("agent.{agent}.profile");
+    let stdout = run_se_ok(root, home, cwd, &["config", "get", &key, "--json"])?;
+    let json: Value = serde_json::from_str(&stdout)?;
+    Ok(json["value"]["value"]
+        .as_str()
+        .ok_or("missing agent profile value")?
+        .to_owned())
+}
+
 fn saved_profile(
     root: &Path,
     home: &Path,
     cwd: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let stdout = run_se_ok(
-        root,
-        home,
-        cwd,
-        &["config", "get", "agent.main.profile", "--json"],
-    )?;
-    let json: Value = serde_json::from_str(&stdout)?;
-    Ok(json["value"]["value"]
-        .as_str()
-        .ok_or("missing agent.main.profile value")?
-        .to_owned())
+    saved_agent_profile(root, home, cwd, "main")
 }
 
 #[test]
@@ -143,6 +148,16 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
     )?;
     assert!(!ok, "provider mismatch must refuse");
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "after-refused", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "after-refused")?,
+        "full"
+    );
 
     let to_locked = run_se_ok(
         root.path(),
@@ -155,6 +170,19 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "to_locked={to_locked}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+    for (name, provider) in [("claude-later", "claude"), ("codex-later", "codex")] {
+        run_se_ok(
+            root.path(),
+            &home,
+            &repo,
+            &["agent", "add", name, "--provider", provider],
+        )?;
+        assert_eq!(
+            saved_agent_profile(root.path(), &home, &repo, name)?,
+            "locked",
+            "{name} must inherit home locked preset"
+        );
+    }
 
     let back_default = run_se_ok(
         root.path(),
@@ -167,6 +195,16 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "back_default={back_default}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "after-default", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "after-default")?,
+        "default"
+    );
     Ok(())
 }
 
@@ -197,6 +235,46 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
         "expected [profiles.full] in config.toml:\n{config_text}"
     );
 
+    // Refused live re-init must not mutate config.toml provider defaults.
+    let (ok_mismatch, _, _) = run_se(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "codex", "--preset", "locked"],
+    )?;
+    assert!(!ok_mismatch, "live provider mismatch must refuse");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "live-full", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "live-full")?,
+        "full"
+    );
+
+    let to_locked = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "locked"],
+    )?;
+    assert!(
+        to_locked.contains("Preset locked:"),
+        "to_locked={to_locked}"
+    );
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "live-locked", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "live-locked")?,
+        "locked"
+    );
+
     let back_default = run_se_ok(
         root.path(),
         &home,
@@ -208,6 +286,105 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
         "back_default={back_default}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "live-default", "--provider", "claude"],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home, &repo, "live-default")?,
+        "default"
+    );
+
+    run_se_ok(root.path(), &home, &repo, &["down"])?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_live() -> Check {
+    let root = TempRoot::new("init-preset-atomic")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    let cfg_path = home.join("config.toml");
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str("\n[delegation]\nallow = [\"claude\"]\nremote_allow = [\"claude\"]\n");
+    fs::write(&cfg_path, &cfg)?;
+
+    // Start live host with an empty PATH so `opencode` is guaranteed missing.
+    let mut up = Command::new(env!("CARGO_BIN_EXE_se"));
+    up.current_dir(&repo)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .env("PATH", "")
+        .arg("--home")
+        .arg(&home)
+        .args(["up", "--json"]);
+    provider_home::isolate(&mut up, root.path());
+    let up_out = up.output()?;
+    assert!(
+        up_out.status.success(),
+        "se up failed: {}",
+        String::from_utf8_lossy(&up_out.stderr)
+    );
+
+    let repo2 = root.path().join("repo2");
+    fs::create_dir_all(&repo2)?;
+    let mut missing = Command::new(env!("CARGO_BIN_EXE_se"));
+    missing
+        .current_dir(&repo2)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .env("PATH", "")
+        .arg("--home")
+        .arg(&home)
+        .args(["init", "--harness", "opencode", "--preset", "locked"]);
+    provider_home::isolate(&mut missing, root.path());
+    let missing_out = missing.output()?;
+    assert!(
+        !missing_out.status.success(),
+        "missing opencode executable must refuse on live host"
+    );
+    let after_refused = fs::read_to_string(&cfg_path)?;
+    assert!(
+        !after_refused.contains("[profiles.locked]"),
+        "refused live init must not publish [profiles.locked]:\n{after_refused}"
+    );
+    let parsed_refused: se_config::config_policy::ConfigFile = toml::from_str(&after_refused)?;
+    assert_eq!(
+        parsed_refused
+            .providers
+            .get(se_config::config_policy::Provider::Claude)
+            .profile,
+        "default"
+    );
+
+    // Now switch the existing repo to locked on the live host and verify shorthand stays live.
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "locked"],
+    )?;
+    let after_locked = fs::read_to_string(&cfg_path)?;
+    let parsed_locked: se_config::config_policy::ConfigFile = toml::from_str(&after_locked)?;
+    assert!(
+        parsed_locked
+            .delegation
+            .is_allowed(se_config::config_policy::Provider::Claude, "locked"),
+        "shorthand allow = [\"claude\"] must resolve to locked after preset update:\n{after_locked}"
+    );
+    assert!(
+        parsed_locked
+            .delegation
+            .require_remote_allowed(se_config::config_policy::Provider::Claude, "locked")
+            .is_ok(),
+        "shorthand remote_allow = [\"claude\"] must resolve to locked:\n{after_locked}"
+    );
 
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())

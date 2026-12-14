@@ -62,6 +62,9 @@ pub(super) fn finish(
     if ensure_owner(store, lease, &admission, input, &phase, &mut changed)? {
         changed.push("registered the project owner".into());
     }
+    if !created {
+        verify_existing_agent(store, &admission, input)?;
+    }
     let (port, config_changed) = crate::route::init_config::listener_port(
         cx,
         &lease.files,
@@ -260,4 +263,27 @@ fn outcome(created: bool, repository: &repository::Repository) -> InitOutcome {
     } else {
         InitOutcome::AlreadyPresent
     }
+}
+
+fn verify_existing_agent(
+    store: &mut SqliteDirect,
+    admission: &Admission,
+    input: &ProjectInit,
+) -> Result<()> {
+    let mut snap = super::super::select::open_snapshot(store, admission)?;
+    let existing = project::find_saved_agent(&mut snap, &input.agent);
+    let existing = execute::finish_read(existing, snap.close().map_err(|e| store_error(&e)))?;
+    let Some(agent_id) = existing else {
+        return Ok(());
+    };
+    let mut snap = super::super::select::open_snapshot(store, admission)?;
+    let row = project::read_saved_agent(
+        &mut Cx {
+            read: &mut snap,
+            admission,
+        },
+        &agent_id,
+    );
+    let row = execute::finish_read(row, snap.close().map_err(|e| store_error(&e)))?;
+    project::verify_saved_agent(&row, input)
 }

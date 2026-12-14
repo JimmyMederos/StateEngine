@@ -47,6 +47,19 @@ macro_rules! define_providers {
             pub fn get(&self, provider: Provider) -> &ProviderConfig {
                 match provider { $(Provider::$variant => &self.$field,)* }
             }
+            pub fn set_default_profile(&mut self, profile: &str) -> bool {
+                let mut changed = false;
+                $(
+                    if self.$field.profile != profile {
+                        self.$field.profile = profile.into();
+                        changed = true;
+                    }
+                )*
+                changed
+            }
+            pub fn all_default_profile(&self, profile: &str) -> bool {
+                true $(&& self.$field.profile == profile)*
+            }
         }
     };
 }

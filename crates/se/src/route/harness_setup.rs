@@ -31,11 +31,13 @@ pub(super) fn prepare(cx: &Bootstrap, input: &ProjectInit) -> Result<ConfigFile>
         Origin::File(path) => Some(path.as_path()),
         Origin::BuiltIn => None,
     };
-    Ok(se_host::harness_setup::live::prepare_preset(
+    let fixed = input.preset.map(se_config::config_policy::Preset::name);
+    Ok(se_host::harness_setup::live::prepare_preset_with_profile(
         &cx.config.value,
         name,
         input.provider,
         config_file,
+        fixed,
     )?
     .map_or_else(|| cx.config.value.clone(), |(updated, _, _)| updated))
 }

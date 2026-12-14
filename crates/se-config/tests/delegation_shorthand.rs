@@ -168,3 +168,84 @@ fn delegation_parse_error_names_key_line_and_valid_example() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn shorthands_survive_roundtrip_and_track_all_provider_default_changes() -> Check {
+    let mut cfg: ConfigFile = serde_json::from_value(json!({
+        "version": 1,
+        "profiles": {
+            "default": { "sandbox": "workspace-write" },
+            "locked": { "preset": "locked", "sandbox": "read-only" }
+        },
+        "delegation": {
+            "allow": [
+                "claude",
+                "opencode",
+                { "provider": "codex", "profile": "default" }
+            ],
+            "remote_allow": ["claude", "grapt"]
+        }
+    }))?;
+    cfg.validate()?;
+    assert!(cfg.delegation.is_allowed(Provider::Claude, "default"));
+    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(cfg.delegation.is_allowed(Provider::Codex, "default"));
+    assert!(
+        cfg.delegation
+            .require_remote_allowed(Provider::Grapt, "default")
+            .is_ok()
+    );
+
+    assert!(cfg.providers.set_default_profile("locked"));
+    assert!(cfg.providers.all_default_profile("locked"));
+    for provider in [
+        Provider::Claude,
+        Provider::Codex,
+        Provider::Grapt,
+        Provider::Acp,
+    ] {
+        assert_eq!(cfg.providers.get(provider).profile, "locked");
+    }
+    cfg.refresh_delegation_shorthands();
+    cfg.validate()?;
+    assert!(cfg.delegation.is_allowed(Provider::Claude, "locked"));
+    assert!(!cfg.delegation.is_allowed(Provider::Claude, "default"));
+    assert!(cfg.delegation.is_allowed(Provider::Acp, "locked"));
+    assert!(cfg.delegation.is_allowed(Provider::Codex, "default"));
+    assert!(
+        cfg.delegation
+            .require_remote_allowed(Provider::Claude, "locked")
+            .is_ok()
+    );
+    assert!(
+        cfg.delegation
+            .require_remote_allowed(Provider::Grapt, "locked")
+            .is_ok()
+    );
+
+    let encoded = serde_json::to_value(&cfg)?;
+    let allow = encoded["delegation"]["allow"]
+        .as_array()
+        .ok_or("missing serialized delegation.allow")?;
+    assert!(allow.contains(&json!("claude")));
+    assert!(allow.contains(&json!("opencode")));
+    let reloaded: ConfigFile = serde_json::from_value(encoded)?;
+    reloaded.validate()?;
+    assert!(reloaded.delegation.is_allowed(Provider::Claude, "locked"));
+    assert!(!reloaded.delegation.is_allowed(Provider::Claude, "default"));
+    assert!(reloaded.delegation.is_allowed(Provider::Acp, "locked"));
+    assert!(reloaded.delegation.is_allowed(Provider::Codex, "default"));
+    assert!(
+        reloaded
+            .delegation
+            .require_remote_allowed(Provider::Claude, "locked")
+            .is_ok()
+    );
+    assert!(
+        reloaded
+            .delegation
+            .require_remote_allowed(Provider::Grapt, "locked")
+            .is_ok()
+    );
+    Ok(())
+}

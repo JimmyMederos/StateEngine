@@ -1,0 +1,71 @@
+//! Persist and reload `se init --preset` profiles and provider defaults on a live host.
+use super::live::{LiveConfig, load_observed_config, publish_bytes};
+use crate::{
+    client::lease::Deadline,
+    runtime::{BlockingClass, CustodyExecutor, ExecutionContext},
+};
+use se_config::config_policy::{ConfigFile, Preset};
+use se_core::{ops::project, scope};
+use se_types::{Provider, Result};
+use std::path::Path;
+
+pub(crate) async fn ensure_preset_for_owner(
+    context: &ExecutionContext,
+    provider: Option<Provider>,
+    preset: Preset,
+    current: &ConfigFile,
+    deadline: &Deadline,
+) -> Result<(ConfigFile, bool)> {
+    if (preset.is_default() || current.profiles.contains_key(preset.name()))
+        && current.providers.all_default_profile(preset.name())
+    {
+        let mut check = current.clone();
+        project::ensure_preset_profile(&mut check, provider, preset)?;
+        return Ok((current.clone(), false));
+    }
+    let (state_dir, live, custody) = (
+        context.state_directory.clone(),
+        context.live_config.clone(),
+        context.custody.get().cloned(),
+    );
+    context
+        .blocking
+        .run(BlockingClass::Foreground, deadline, move || {
+            ensure_preset_blocking(&state_dir, &live, custody.as_deref(), provider, preset)
+        })
+        .await
+}
+
+fn ensure_preset_blocking(
+    state_dir: &Path,
+    live: &LiveConfig,
+    custody: Option<&dyn CustodyExecutor>,
+    provider: Option<Provider>,
+    preset: Preset,
+) -> Result<(ConfigFile, bool)> {
+    let _write_guard = live.lock_write()?;
+    let path = live
+        .file()?
+        .unwrap_or_else(|| state_dir.join("config.toml"));
+    let mut pin = se_proc::OwnedFile::open(&path)
+        .map_err(|e| scope::unreadable("preset configuration", &e.to_string()))?;
+    let (mut observed, prior) = load_observed_config(&mut pin)?;
+    let changed = project::ensure_preset_profile(&mut observed, provider, preset)?;
+    let published = if changed {
+        let encoded = toml::to_string_pretty(&observed)
+            .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?;
+        publish_bytes(state_dir, &path, pin, prior.as_deref(), encoded.as_bytes())?;
+        Some(encoded.into_bytes())
+    } else {
+        None
+    };
+    if let Some(custody) = custody {
+        custody.reload_configuration(observed.clone())?;
+    }
+    if let Some(bytes) = published {
+        live.replace_published(observed.clone(), path, &bytes)?;
+    } else {
+        live.replace(observed.clone())?;
+    }
+    Ok((observed, changed))
+}
