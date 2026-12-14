@@ -19,8 +19,7 @@ use se_core::{
 };
 use se_store::{Actor, Admission, CommitState, Root, Scope, Snapshot};
 use se_types::{
-    AgentId, EventId, HumanId, IdempotencyKey, NativePath, ProjectId, Provider, Read, Result,
-    SeError,
+    AgentId, EventId, HumanId, IdempotencyKey, NativePath, ProjectId, Read, Result, SeError,
 };
 use std::path::PathBuf;
 
@@ -460,37 +459,6 @@ fn validate_harness(configuration: &ConfigFile, input: &ProjectInit) -> Result<(
     Ok(())
 }
 
-fn preview_preset_and_harness(configuration: &ConfigFile, input: &ProjectInit) -> Result<()> {
-    let Some(preset) = input.preset else {
-        return Ok(());
-    };
-    let mut preview = configuration.clone();
-    project::ensure_preset_profile(&mut preview, input.provider, preset)?;
-    if let Some(name) = input.harness.as_deref() {
-        let is_builtin = se_types::Provider::from_id(name)
-            .is_some_and(|provider| provider.registration().selectable);
-        if !is_builtin
-            && !preview.harnesses.contains_key(name)
-            && let Some(entry) = se_core::harness_selection::catalog::presets()?.get(name)
-        {
-            preview
-                .harnesses
-                .insert(name.into(), entry.descriptor.clone());
-        }
-        let binding = se_core::harness_selection::resolve(&preview, input.provider, Some(name))?;
-        if binding.provider == Provider::Acp {
-            let harness = binding
-                .harness
-                .as_deref()
-                .or(preview.acp.harness.as_deref());
-            preview.acp_settings(harness, preset.name())?;
-        }
-    } else if input.provider == Some(Provider::Acp) {
-        preview.acp_settings(preview.acp.harness.as_deref(), preset.name())?;
-    }
-    Ok(())
-}
-
 struct InitTarget<'a> {
     human: &'a HumanId,
     input: &'a ProjectInit,
@@ -559,7 +527,7 @@ async fn prepare_configuration(
     let input = target.input;
     verify_existing_agent_before_config(context, admission, target, deadline).await?;
     let mut configuration = kernel.configuration().cloned().unwrap_or_default();
-    preview_preset_and_harness(&configuration, input)?;
+    crate::harness_setup::preset::preview_preset_and_harness(&configuration, input)?;
     if let Some(name) = input.harness.as_deref() {
         let is_selectable_builtin = se_types::Provider::from_id(name)
             .is_some_and(|provider| provider.registration().selectable);
@@ -604,7 +572,14 @@ async fn sync_initial_agent_profile(
     deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<se_core::ops::AgentRow> {
-    let Some(preset) = input.preset.filter(|preset| row.profile != preset.name()) else {
+    let config_changed = progress
+        .changed
+        .iter()
+        .any(|item| item == "persisted the setup configuration");
+    let Some(preset) = input
+        .preset
+        .filter(|preset| row.profile != preset.name() || config_changed)
+    else {
         return Ok(row);
     };
     let op = project::initial_agent_profile_op(&row.id, input, preset)?;

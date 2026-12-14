@@ -422,3 +422,64 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check {
+    let root = TempRoot::new("init-legacy-full-live")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    // Start from default, then simulate a pre-upgrade config with non-bypass [profiles.full]
+    // and all provider defaults already pointing at "full".
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    let cfg_path = home.join("config.toml");
+    let mut cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    cfg.profiles.insert(
+        "full".into(),
+        se_config::config_policy::Profile {
+            sandbox: se_config::config_policy::Sandbox::WorkspaceWrite,
+            network: false,
+            approval: None,
+            bypass: false,
+            git_write: false,
+            preset: Some(se_config::config_policy::Preset::Full),
+        },
+    );
+    cfg.providers.set_default_profile_for("full", None);
+    fs::write(&cfg_path, toml::to_string_pretty(&cfg)?)?;
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["config", "set", "agent.main.profile", "full"],
+    )?;
+
+    run_se_ok(root.path(), &home, &repo, &["up"])?;
+    let upgraded = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(upgraded.contains("full-access mode"), "upgraded={upgraded}");
+    let after: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    let full = after
+        .profiles
+        .get("full")
+        .ok_or("missing [profiles.full]")?;
+    assert!(
+        full.bypass && full.network,
+        "expected upgraded full bypass profile: {full:?}"
+    );
+    run_se_ok(root.path(), &home, &repo, &["down"])?;
+    Ok(())
+}

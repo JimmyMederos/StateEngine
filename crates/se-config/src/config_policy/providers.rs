@@ -74,15 +74,7 @@ macro_rules! define_providers {
                 )*
                 changed
             }
-            pub fn all_default_profile_for(&self, profile: &str, selected: Option<Provider>) -> bool {
-                true $(&& {
-                    let optional = matches!(Provider::$variant, Provider::Grapt);
-                    let include = !optional
-                        || selected == Some(Provider::$variant)
-                        || !is_default_provider(&self.$field);
-                    !include || self.$field.profile == profile
-                })*
-            }
+
         }
     };
 }

@@ -6,6 +6,7 @@ pub(super) fn initial_agent(
     lease: &DirectLease,
     admission: &Admission,
     configuration: &se_config::config_policy::ConfigFile,
+    force_profile_sync: bool,
 ) -> Result<(AgentRow, bool, bool)> {
     let mut snap = super::super::select::open_snapshot(store, admission)?;
     let found = project::find_saved_agent(&mut snap, &input.agent);
@@ -37,7 +38,7 @@ pub(super) fn initial_agent(
     let mut profile_updated = false;
     if !created
         && let Some(preset) = input.preset
-        && row.profile != preset.name()
+        && (row.profile != preset.name() || force_profile_sync)
     {
         match run_direct(
             project::initial_agent_profile_op(&agent, input, preset)?,
