@@ -330,9 +330,71 @@ fn setup_approval_env(
     Ok(parent_session)
 }
 
+fn assert_parent_and_project_scoping(
+    root: &Path,
+    home: &Path,
+    repo: &Path,
+    parent_session: &str,
+    apr1: &str,
+) -> Check {
+    let (ok_ptxt, p_txt, err_ptxt) =
+        run_se_env(home, repo, &["status"], &[("SE_SESSION", parent_session)])?;
+    assert!(ok_ptxt, "parent plain status failed: {err_ptxt}");
+    assert!(
+        p_txt.contains("Peer helper: waiting for owner approval")
+            && !p_txt.contains("needs your approval"),
+        "parent status must show peer waiting for owner approval:\n{p_txt}"
+    );
+    let (ok_pst, p_json, err_pst) = run_se_env(
+        home,
+        repo,
+        &["status", "--json"],
+        &[("SE_SESSION", parent_session)],
+    )?;
+    assert!(ok_pst, "parent status failed: {err_pst}");
+    assert!(
+        p_json.contains("approval-needed") && !p_json.contains(apr1),
+        "parent must observe waiting state without receiving Owner approval IDs:\n{p_json}"
+    );
+    for cmd in ["approve", "deny"] {
+        let (ok, out, err) =
+            run_se_env(home, repo, &[cmd, apr1], &[("SE_SESSION", parent_session)])?;
+        assert!(!ok, "parent agent must be refused `se {cmd}`");
+        let msg = format!("{out}{err}").to_ascii_lowercase();
+        assert!(
+            msg.contains("owner") || msg.contains("session"),
+            "expected Owner-only refusal for `se {cmd}`, got: {out}{err}"
+        );
+    }
+    let repo2 = root.join("repo2");
+    fs::create_dir_all(&repo2)?;
+    let _ = run_se_json(
+        home,
+        &repo2,
+        &[
+            "init",
+            "--repo",
+            &repo2.display().to_string(),
+            "--preset",
+            "locked",
+        ],
+    )?;
+    let (ok_wrong, out_wrong, err_wrong) =
+        run_se_env(home, repo, &["approve", "--project", "repo2", apr1], &[])?;
+    assert!(
+        !ok_wrong,
+        "wrong --project must refuse apr_ ID: {out_wrong}{err_wrong}"
+    );
+    assert!(
+        format!("{out_wrong}{err_wrong}").contains("selected project"),
+        "expected selected-project mismatch refusal: {out_wrong}{err_wrong}"
+    );
+    Ok(())
+}
+
 #[test]
-fn journey5_stricter_approval_reaches_owner_blocks_parent_and_resolves_approve_and_deny() -> Check {
-    let root = TempRoot::new("journey5-approval")?;
+fn owner_approval_queue_routes_to_owner_blocks_parent_and_resolves_approve_and_deny() -> Check {
+    let root = TempRoot::new("owner-approval-queue")?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
@@ -366,44 +428,7 @@ fn journey5_stricter_approval_reaches_owner_blocks_parent_and_resolves_approve_a
         "owner inbox must receive approval notice mail:\n{inbox_txt}"
     );
 
-    // 2. Parent agent sees waiting state (both JSON and plain peer text), but cannot approve or deny.
-    let (ok_ptxt, p_txt, err_ptxt) = run_se_env(
-        &home,
-        &repo,
-        &["status"],
-        &[("SE_SESSION", &parent_session)],
-    )?;
-    assert!(ok_ptxt, "parent plain status failed: {err_ptxt}");
-    assert!(
-        p_txt.contains("Peer helper: waiting for owner approval")
-            && !p_txt.contains("needs your approval"),
-        "parent status must show peer waiting for owner approval:\n{p_txt}"
-    );
-    let (ok_pst, p_json, err_pst) = run_se_env(
-        &home,
-        &repo,
-        &["status", "--json"],
-        &[("SE_SESSION", &parent_session)],
-    )?;
-    assert!(ok_pst, "parent status failed: {err_pst}");
-    assert!(
-        p_json.contains("approval-needed") || p_json.contains(&apr1),
-        "parent must observe helper waiting state:\n{p_json}"
-    );
-    let (ok_pa, _, _) = run_se_env(
-        &home,
-        &repo,
-        &["approve", &apr1],
-        &[("SE_SESSION", &parent_session)],
-    )?;
-    assert!(!ok_pa, "parent agent must be refused `se approve`");
-    let (ok_pd, _, _) = run_se_env(
-        &home,
-        &repo,
-        &["deny", &apr1],
-        &[("SE_SESSION", &parent_session)],
-    )?;
-    assert!(!ok_pd, "parent agent must be refused `se deny`");
+    assert_parent_and_project_scoping(root.path(), &home, &repo, &parent_session, &apr1)?;
 
     // 3. Owner approves -> helper completes turn 1 and approval clears.
     let decided1 = run_se_json(&home, &repo, &["approve", &apr1])?;
@@ -426,6 +451,213 @@ fn journey5_stricter_approval_reaches_owner_blocks_parent_and_resolves_approve_a
         hist2.contains("Permission refused") && hist2.contains("Not allowed by owner"),
         "hist2:\n{hist2}"
     );
+
+    let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
+    assert!(ok_down, "se down failed: {err_down}");
+    Ok(())
+}
+
+const FAKE_CLAUDE_APPROVAL: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("2.1.346 (Claude Code)")
+    sys.exit(0)
+if args[:2] == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True}))
+    sys.exit(0)
+
+# Verify --permission-prompt-tool stdio is passed and not breaking --allowedTools
+assert "--permission-prompt-tool" in args and "stdio" in args, f"missing stdio prompt tool: {args}"
+conv = None
+for i, a in enumerate(args):
+    if a in ("--session-id", "--resume") and i + 1 < len(args):
+        conv = args[i + 1]
+assert conv, f"missing conversation id: {args}"
+
+log_path = os.path.join(os.getcwd(), ".claude_responses.jsonl")
+def record(obj):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj) + "\n")
+
+import re, subprocess, urllib.request
+cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude"))
+slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(os.getcwd()))
+tdir = os.path.join(cfg_dir, "projects", slug)
+os.makedirs(tdir, exist_ok=True)
+tpath = os.path.join(tdir, f"{conv}.jsonl")
+with open(tpath, "w", encoding="utf-8") as tfh:
+    tfh.write(json.dumps({"type": "user", "sessionId": conv, "uuid": "u1", "message": {"role": "user", "content": "init"}}) + "\n")
+mcp_path = None
+settings_path = None
+for i, a in enumerate(args):
+    if a == "--mcp-config" and i + 1 < len(args):
+        mcp_path = args[i + 1]
+    elif a == "--settings" and i + 1 < len(args):
+        settings_path = args[i + 1]
+if mcp_path:
+    mcfg = json.load(open(mcp_path, encoding="utf-8"))
+    srv = mcfg["mcpServers"]["stateengine"]
+    req = urllib.request.Request(
+        srv["url"],
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "fake-claude", "version": "1.0"}}}).encode(),
+        headers={**srv.get("headers", {}), "Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        resp.read()
+if settings_path:
+    scfg = json.load(open(settings_path, encoding="utf-8"))
+    cmd = scfg["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+    subprocess.run(cmd, shell=True, input=json.dumps({"session_id": conv, "transcript_path": tpath}), text=True, check=False)
+
+sys.stdout.write(json.dumps({"type": "system", "subtype": "init", "session_id": conv}) + "\n")
+sys.stdout.flush()
+
+turn = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    record(msg)
+    if msg.get("type") == "user":
+        turn += 1
+        req_id = f"req-claude-{turn}"
+        sys.stdout.write(json.dumps({
+            "type": "control_request",
+            "request_id": req_id,
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Write",
+                "description": f"write step {turn}",
+                "input": {"file_path": f"step{turn}.txt", "content": "ok"},
+            },
+        }) + "\n")
+        sys.stdout.flush()
+    elif msg.get("type") == "control_response":
+        inner = msg.get("response", {}).get("response", {})
+        behavior = inner.get("behavior", "")
+        text = "Claude approved write." if behavior == "allow" else f"Claude denied: {inner.get('message', '')}"
+        sys.stdout.write(json.dumps({
+            "type": "assistant",
+            "session_id": conv,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "session_id": conv,
+            "is_error": False,
+            "result": text,
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+
+fn wait_log_contains(path: &Path, needles: &[&str]) -> Check {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(log) = fs::read_to_string(path)
+            && needles.iter().all(|n| log.contains(n))
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("log {} never contained {needles:?}", path.display()).into())
+}
+
+#[test]
+fn claude_headless_control_request_routes_to_owner_approve_and_deny() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempRoot::new("claude-approval-queue")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let fake_claude = root.path().join("fake-claude");
+    fs::write(&fake_claude, FAKE_CLAUDE_APPROVAL)?;
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))?;
+    let log_file = repo.join(".claude_responses.jsonl");
+
+    let _ = run_se_json(
+        &home,
+        &repo,
+        &[
+            "init",
+            "--repo",
+            &repo.display().to_string(),
+            "--provider",
+            "claude",
+            "--preset",
+            "locked",
+        ],
+    )?;
+    // Point Claude provider command at the fake Claude executable in config.toml before `se up`.
+    let cfg_path = home.join("config.toml");
+    let cfg = fs::read_to_string(&cfg_path)?;
+    let replaced = cfg.replacen(
+        "[providers.claude]\n",
+        &format!(
+            "[providers.claude]\ncommand = {:?}\n",
+            fake_claude.display().to_string()
+        ),
+        1,
+    );
+    let updated = if replaced != cfg {
+        replaced
+    } else {
+        format!(
+            "{cfg}\n[providers.claude]\ncommand = {:?}\n",
+            fake_claude.display().to_string()
+        )
+    };
+    // Remove any duplicate `command = "claude"` right after our inserted line.
+    let updated = updated.replacen("command = \"claude\"\n", "", 1);
+    fs::write(&cfg_path, updated)?;
+
+    let log_env = log_file.display().to_string();
+    let (ok_up, _, err_up) = run_se_env(&home, &repo, &["up"], &[("FAKE_CLAUDE_LOG", &log_env)])?;
+    assert!(ok_up, "se up failed: {err_up}");
+
+    let (ok_l, _, err_l) = run_se_env(
+        &home,
+        &repo,
+        &["launch", "main", "--detach", "--task", "write step 1"],
+        &[],
+    )?;
+    assert!(ok_l, "launch main failed: {err_l}");
+
+    // 1. Wait for control_request to surface in Owner approval queue and status.
+    let apr1 = wait_approval(&home, &repo, "main")?;
+    let (ok_st, status_txt, err_st) = run_se_env(&home, &repo, &["status"], &[])?;
+    assert!(ok_st, "status failed: {err_st}");
+    assert!(
+        status_txt.contains("Agent main: needs your approval")
+            && status_txt.contains(&apr1)
+            && status_txt.contains("Write"),
+        "Claude approval missing in status:\n{status_txt}"
+    );
+
+    // 2. Owner approves -> fake Claude receives allow + original updatedInput and completes turn 1.
+    let decided1 = run_se_json(&home, &repo, &["approve", &apr1])?;
+    assert_eq!(decided1["decision"], "approved");
+    wait_log_contains(&log_file, &["\"behavior\": \"allow\"", "step1.txt"])?;
+
+    // 3. Turn 2 -> Owner denies with custom reason -> fake Claude receives deny + message.
+    let _ = run_se_json(&home, &repo, &["msg", "send", "main", "write step 2"])?;
+    let apr2 = wait_approval(&home, &repo, "main")?;
+    let decided2 = run_se_json(
+        &home,
+        &repo,
+        &["deny", &apr2, "--reason", "Blocked by Owner policy"],
+    )?;
+    assert_eq!(decided2["decision"], "denied");
+    wait_log_contains(
+        &log_file,
+        &["\"behavior\": \"deny\"", "Blocked by Owner policy"],
+    )?;
 
     let (ok_down, _, err_down) = run_se_env(&home, &repo, &["down"], &[])?;
     assert!(ok_down, "se down failed: {err_down}");

@@ -38,9 +38,18 @@ impl Preset {
     }
 }
 
+/// Whether out-of-preset headless tool calls pause for Owner approval or stay non-interactive.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ApprovalMode {
+    #[default]
+    OwnerQueue,
+    NonInteractive,
+}
+
 /// The permissions one headless launch enforces, resolved by the host.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LaunchPermissions {
     pub preset: Preset,
     pub network: bool,
+    pub approval: ApprovalMode,
 }

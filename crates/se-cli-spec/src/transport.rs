@@ -68,7 +68,7 @@ pub(crate) fn commands(root: Command) -> Command {
                 "Pending approval ID (`apr_...`), or the agent name or ID with one pending request",
             ),
         )
-        .arg(value("reason").help("Optional short reason sent back to the agent")),
+        .arg(value("reason").help("Optional denial reason (forwarded to harnesses that accept denial text, such as Claude, and recorded on ACP)")),
     )
     .subcommand(
         bare_command(

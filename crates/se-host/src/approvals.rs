@@ -48,10 +48,6 @@ fn poisoned() -> SeError {
     se_core::scope::unreadable("approval registry", "approval queue lock poisoned")
 }
 
-fn format_timestamp(us: i64) -> String {
-    se_core::ops::receipt::timestamp(us).unwrap_or_else(|_| "unknown".into())
-}
-
 impl ApprovalRegistry {
     pub(crate) fn sync_binding(
         &self,
@@ -64,7 +60,8 @@ impl ApprovalRegistry {
             .map(|p| p.harness_request_id.as_str())
             .collect();
         guard.entries.retain(|_, entry| {
-            &entry.session_id != scope.session_id
+            entry.in_flight
+                || &entry.session_id != scope.session_id
                 || &entry.view.agent_id != scope.agent_id
                 || active_keys.contains(entry.harness_request_id.as_str())
         });
@@ -85,7 +82,7 @@ impl ApprovalRegistry {
                     provider: scope.provider,
                     tool: pending.tool.clone(),
                     summary: pending.summary.clone(),
-                    requested_at: format_timestamp(pending.requested_at_us),
+                    requested_at: se_core::ops::receipt::timestamp(pending.requested_at_us)?,
                     requested_at_us: pending.requested_at_us,
                 };
                 guard.entries.insert(
@@ -156,12 +153,20 @@ impl ApprovalRegistry {
         Ok(out)
     }
 
-    pub(crate) fn list(&self, project: Option<&ProjectId>) -> Result<Vec<PendingApprovalView>> {
+    pub(crate) fn list(
+        &self,
+        project: Option<&ProjectId>,
+        chief_home: Option<&ProjectId>,
+    ) -> Result<Vec<PendingApprovalView>> {
         let guard = self.state.lock().map_err(|_| poisoned())?;
         let mut out: Vec<PendingApprovalView> = guard
             .entries
             .values()
-            .filter(|e| !e.in_flight && project.is_none_or(|p| p == &e.view.project_id))
+            .filter(|e| {
+                !e.in_flight
+                    && (project.is_none_or(|p| p == &e.view.project_id)
+                        || chief_home.is_some_and(|c| c == &e.view.project_id))
+            })
             .map(|e| e.view.clone())
             .collect();
         out.sort_by_key(|v| v.requested_at_us);
@@ -171,6 +176,7 @@ impl ApprovalRegistry {
     pub(crate) fn begin_decision(
         &self,
         project: Option<&ProjectId>,
+        chief_home: Option<&ProjectId>,
         target: &str,
     ) -> Result<InFlightApproval> {
         let mut guard = self.state.lock().map_err(|_| poisoned())?;
@@ -181,6 +187,14 @@ impl ApprovalRegistry {
                     "an open pending approval ID from `se approve` or `se status`",
                 )
             })?;
+            if let Some(project) = project
+                && &entry.view.project_id != project
+            {
+                return Err(SeError::invalid(
+                    "approval ID",
+                    "a pending approval belonging to the selected project",
+                ));
+            }
             if entry.in_flight {
                 return Err(SeError::invalid(
                     "approval ID",
@@ -194,7 +208,8 @@ impl ApprovalRegistry {
                 .values()
                 .filter(|e| {
                     !e.in_flight
-                        && project.is_none_or(|p| p == &e.view.project_id)
+                        && (project.is_none_or(|p| p == &e.view.project_id)
+                            || chief_home.is_some_and(|c| c == &e.view.project_id))
                         && (e.view.agent_id.as_str() == target || e.view.agent_name == target)
                 })
                 .map(|e| e.view.approval_id.clone())
@@ -219,7 +234,12 @@ impl ApprovalRegistry {
                 }
             }
         };
-        let entry = guard.entries.get_mut(&id).ok_or_else(poisoned)?;
+        let entry = guard.entries.get_mut(&id).ok_or_else(|| {
+            SeError::invalid(
+                "approval ID",
+                "an open pending approval ID from `se approve` or `se status`",
+            )
+        })?;
         entry.in_flight = true;
         Ok(InFlightApproval {
             approval_id: id,
@@ -243,5 +263,57 @@ impl ApprovalRegistry {
         if let Ok(mut guard) = self.state.lock() {
             guard.entries.remove(approval_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn begin_decision_enforces_project_on_explicit_id_and_sync_preserves_in_flight() -> Result<()> {
+        let reg = ApprovalRegistry::default();
+        let p1 = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+        let p2 = ProjectId::from_parts(1_700_000_000_000, [2; 10])?;
+        let ag = AgentId::from_parts(1_700_000_000_000, [3; 10])?;
+        let ses = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
+        let scope = BindingScope {
+            project_id: &p1,
+            agent_id: &ag,
+            agent_name: "helper",
+            session_id: &ses,
+            provider: Provider::Acp,
+        };
+        let pending = vec![PendingApproval {
+            harness_request_id: "acp:1".into(),
+            tool: "execute".into(),
+            summary: "command: echo hi".into(),
+            requested_at_us: 1_700_000_000_000_000,
+        }];
+        let created = reg.sync_binding(&scope, &pending)?;
+        assert_eq!(created.len(), 1);
+        let id = created[0].approval_id.clone();
+
+        // Wrong explicit project must refuse even for an explicit apr_... ID.
+        let err = reg
+            .begin_decision(Some(&p2), None, &id)
+            .err()
+            .ok_or_else(|| SeError::invalid("test", "expected project mismatch error"))?;
+        assert!(err.to_string().contains("selected project"), "{err}");
+
+        // Matching project claims it in-flight.
+        let claimed = reg.begin_decision(Some(&p1), None, &id)?;
+        assert_eq!(claimed.approval_id, id);
+
+        // A concurrent sync_binding seeing an empty harness list (while responded=true)
+        // must NOT evict the in_flight entry.
+        let unnotified = reg.sync_binding(&scope, &[])?;
+        assert!(unnotified.is_empty());
+        // Canceling restores the same ID without minting a duplicate.
+        reg.cancel_decision(&id);
+        let listed = reg.list(Some(&p1), None)?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].approval_id, id);
+        Ok(())
     }
 }

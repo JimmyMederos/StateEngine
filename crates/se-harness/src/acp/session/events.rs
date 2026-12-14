@@ -196,7 +196,7 @@ impl Session {
             }
             permission.tool_call_id = tool.map(str::to_owned);
             let should_park = state.cancelling == Cancellation::None
-                && matches!(self.policy, PermissionPolicy::Preset(_))
+                && matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
                 && permission.has_allow_once()
                 && match self.policy.decide(&permission.view.tool) {
                     Ok(()) => false,
@@ -588,6 +588,12 @@ impl Session {
             .ok_or_else(|| {
                 SeError::invalid("ACP approval ID", "a pending `acp:<number>` request")
             })?;
+        if cx.timeout.is_zero() {
+            return Err(failure(
+                "ACP permission",
+                "approval response deadline already expired before sending",
+            ));
+        }
         let (rpc_id, response) = {
             let mut state = self.lock()?;
             let permission = state.permissions.get_mut(&req_num).ok_or_else(|| {
@@ -634,7 +640,14 @@ impl Session {
             (rpc_id, response)
         };
         self.signal();
-        self.connection.respond(rpc_id, response, cx).await?;
+        if let Err(error) = self.connection.respond(rpc_id, response, cx).await {
+            if let Ok(mut state) = self.lock() {
+                state.permissions.remove(&req_num);
+            }
+            let _ = self.fail(error.body.clone());
+            self.signal();
+            return Err(error);
+        }
         self.lock()?.permissions.remove(&req_num);
         self.signal();
         Ok(())

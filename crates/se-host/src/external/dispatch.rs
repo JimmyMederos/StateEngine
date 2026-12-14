@@ -105,18 +105,20 @@ pub(crate) async fn execute(
         } => mail_waited(
             wait::wait_seat_mail(router, (project, agent), after, timeout_ms, shutdown).await?,
         ),
-        ExternalCall::ToolApprovalList { project } => {
-            execute_tool_approval_list(router, project.as_ref())
-        }
+        ExternalCall::ToolApprovalList {
+            project,
+            chief_home,
+        } => execute_tool_approval_list(router, project.as_ref(), chief_home.as_ref()),
         ExternalCall::ToolApprovalDecide {
             project,
+            chief_home,
             target,
             approve,
             reason,
         } => {
             execute_tool_approval_decide(
                 router,
-                project.as_ref(),
+                (project.as_ref(), chief_home.as_ref()),
                 &target,
                 approve,
                 reason.as_deref(),
@@ -176,11 +178,12 @@ fn execute_session_activity(
 fn execute_tool_approval_list(
     router: &HostedRouter,
     project: Option<&se_types::ProjectId>,
+    chief_home: Option<&se_types::ProjectId>,
 ) -> Result<DispatchOutput> {
     let custody = router.execution.custody.get().ok_or_else(|| {
         SeError::invalid("approval", "a live host coordinator with an approval queue")
     })?;
-    let approvals = custody.list_approvals(project)?;
+    let approvals = custody.list_approvals(project, chief_home)?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-list/v1",
         &ToolApprovalListOutput { approvals },
@@ -189,7 +192,7 @@ fn execute_tool_approval_list(
 
 async fn execute_tool_approval_decide(
     router: &HostedRouter,
-    project: Option<&se_types::ProjectId>,
+    scope: (Option<&se_types::ProjectId>, Option<&se_types::ProjectId>),
     target: &str,
     approve: bool,
     reason: Option<&str>,
@@ -199,7 +202,7 @@ async fn execute_tool_approval_decide(
         SeError::invalid("approval", "a live host coordinator with an approval queue")
     })?;
     let approval = custody
-        .decide_approval(project, target, approve, reason, deadline)
+        .decide_approval(scope.0, scope.1, target, approve, reason, deadline)
         .await?;
     Ok(DispatchOutput::plain(encode(
         "se.approval-decide/v1",

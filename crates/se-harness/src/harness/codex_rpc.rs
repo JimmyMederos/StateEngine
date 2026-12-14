@@ -278,11 +278,15 @@ impl CodexHarness {
         ))
     }
     fn resolved(&self, request: &HarnessRequest) -> Result<ResolvedProfile> {
-        self.config()?.resolve_profile(
+        let mut profile = self.config()?.resolve_profile(
             &request.profile.named_profile,
             Provider::Codex,
             request.mode.is_headless(),
-        )
+        )?;
+        if request.permissions.approval == se_config::config_policy::ApprovalMode::NonInteractive {
+            profile.approval = se_config::config_policy::Approval::Never;
+        }
+        Ok(profile)
     }
     fn plan<'a>(
         &self,
@@ -698,6 +702,20 @@ impl AdapterBinding for Arc<Binding> {
         cx: CallContext,
     ) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            let mut sender = tokio::time::timeout(cx.timeout, self.sender.lock())
+                .await
+                .map_err(|_| {
+                    incompatible(
+                        "Codex approval write lock timed out",
+                        "Retry `se approve` or `se deny`; nothing was written.",
+                    )
+                })?;
+            if sender.is_closed() {
+                return Err(SeError::invalid(
+                    "Codex transport",
+                    "the retained open connection",
+                ));
+            }
             let frame = {
                 let mut state = self.state.lock().map_err(|_| poisoned())?;
                 let entry = state
@@ -714,7 +732,15 @@ impl AdapterBinding for Arc<Binding> {
                 entry.responded = true;
                 frame
             };
-            self.sender.lock().await.send(frame, cx).await?;
+            if let Err((error, zero_bytes)) = sender.send_approval(frame, cx).await {
+                if zero_bytes
+                    && let Ok(mut state) = self.state.lock()
+                    && let Some(entry) = state.pending_approvals.get_mut(harness_request_id)
+                {
+                    entry.responded = false;
+                }
+                return Err(error);
+            }
             self.state
                 .lock()
                 .map_err(|_| poisoned())?

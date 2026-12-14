@@ -257,10 +257,23 @@ impl LaunchCoordinator {
                 state.cleanup.failure = Some(failure);
             }
         }
-        if let Err(error) = self.sync_approvals(state, deadline).await {
-            state.cleanup.failure = Some(error.body);
-            return Some(tokio::time::Instant::now() + Duration::from_secs(1));
-        }
+        let approval_retry = match self.sync_approvals(state, deadline).await {
+            Ok(()) => {
+                state.cleanup.approval_sync_failures = 0;
+                None
+            }
+            Err(error) => {
+                state.cleanup.failure = Some(error.body);
+                state.cleanup.approval_sync_failures =
+                    state.cleanup.approval_sync_failures.saturating_add(1);
+                if state.cleanup.approval_sync_failures <= 6 {
+                    let shift = (state.cleanup.approval_sync_failures - 1).min(5);
+                    Some(tokio::time::Instant::now() + Duration::from_secs(1u64 << shift))
+                } else {
+                    None
+                }
+            }
+        };
         // Hook retries and native completions share one capture window.
         if capture_pending {
             let result = match deadline.stage(Duration::from_secs(10)) {
@@ -271,7 +284,7 @@ impl LaunchCoordinator {
                 state.cleanup.failure = Some(error.body);
             }
         }
-        None
+        approval_retry
     }
     /// Single shared owned-scope stop + finish teardown helper used by both
     /// one-shot completion and attended PTY viewer disconnect.

@@ -1,6 +1,6 @@
 //! Headless Claude launches carry the saved preset as their whole policy and
 //! leave the user's personal settings, plugins and skills out.
-use se_config::config_policy::{LaunchPermissions, Preset};
+use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
 use se_host::{HarnessRequest, SessionIdentity, claude};
 use se_proc::{
     ContainmentRequirement, LaunchMode, LaunchPolicy, NetworkPolicy, OptionalHardening, WritePolicy,
@@ -85,7 +85,11 @@ fn has(args: &[String], pair: [&str; 2]) -> bool {
 #[test]
 fn headless_claude_follows_the_saved_preset() -> Check {
     use se_store::PermissionProfile::{NamedFullBypass, ReadOnly, WorkspaceWrite};
-    let permissions = |preset, network| LaunchPermissions { preset, network };
+    let permissions = |preset, network| LaunchPermissions {
+        preset,
+        network,
+        approval: ApprovalMode::OwnerQueue,
+    };
 
     let default = arguments(&request(
         WorkspaceWrite,
@@ -107,13 +111,44 @@ fn headless_claude_follows_the_saved_preset() -> Check {
         "default must use native auto mode, not a shell allowlist: {default:?}"
     );
 
+    let allowed_values = |args: &[String]| -> Vec<String> {
+        let Some(pos) = args.iter().position(|a| a == "--allowedTools") else {
+            return Vec::new();
+        };
+        args[pos + 1..]
+            .iter()
+            .take_while(|a| !a.starts_with("--"))
+            .cloned()
+            .collect()
+    };
     let full = arguments(&request(WorkspaceWrite, permissions(Preset::Full, true))?)?;
     assert!(has(&full, ["--permission-mode", "acceptEdits"]));
-    assert!(full.iter().any(|a| a == "Bash"));
-    assert!(full.iter().any(|a| a == "PowerShell"));
-    assert!(full.iter().any(|a| a == "WebFetch"));
-    assert!(full.iter().any(|a| a == "WebSearch"));
+    assert!(has(&full, ["--permission-prompts", "host"]));
+    assert!(has(&full, ["--permission-prompt-tool", "stdio"]));
+    let full_allowed = allowed_values(&full);
+    assert_eq!(
+        full_allowed,
+        vec![
+            "mcp__stateengine".to_owned(),
+            "Bash".to_owned(),
+            "PowerShell".to_owned(),
+            "WebFetch".to_owned(),
+            "WebSearch".to_owned(),
+        ],
+        "tools must remain contiguous values of --allowedTools: {full:?}"
+    );
     assert!(!full.iter().any(|a| a == "--disallowedTools"));
+
+    // Non-interactive (e.g. remote) launches omit stdio approval prompting.
+    let remote_default = arguments(&request(
+        WorkspaceWrite,
+        LaunchPermissions {
+            preset: Preset::Default,
+            network: false,
+            approval: ApprovalMode::NonInteractive,
+        },
+    )?)?;
+    assert!(!has(&remote_default, ["--permission-prompt-tool", "stdio"]));
 
     let locked = arguments(&request(ReadOnly, permissions(Preset::Locked, false))?)?;
     assert!(has(&locked, ["--permission-mode", "default"]));
@@ -127,6 +162,7 @@ fn headless_claude_follows_the_saved_preset() -> Check {
 
     let bypass = arguments(&request(NamedFullBypass, permissions(Preset::Full, true))?)?;
     assert!(has(&bypass, ["--permission-mode", "bypassPermissions"]));
+    assert!(!has(&bypass, ["--permission-prompt-tool", "stdio"]));
     assert!(!bypass.iter().any(|a| a == "--disallowedTools"));
     Ok(())
 }

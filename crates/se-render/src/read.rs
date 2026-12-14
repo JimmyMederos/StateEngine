@@ -165,24 +165,6 @@ pub(super) fn agent_badge(agent: &se_core::ops::AgentRow) -> &'static str {
         (false, false) => "",
     }
 }
-fn render_external_seat(
-    indent: &str,
-    ext: &se_core::ops::ExternalSeatView,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    write!(out, "    {indent}External seat: {}", ext.state)?;
-    if let Some(session_id) = &ext.session_id {
-        write!(out, " (session {session_id}")?;
-        if let Some(expires_at) = &ext.expires_at {
-            write!(out, ", expires {expires_at}")?;
-        }
-        write!(out, ")")?;
-    }
-    if let Some(reason) = &ext.revocation_reason {
-        write!(out, " — {reason}")?;
-    }
-    writeln!(out)
-}
 
 fn render_agent_header(
     indent: &str,
@@ -190,7 +172,13 @@ fn render_agent_header(
     out: &mut impl Write,
 ) -> io::Result<()> {
     let state = match &agent.state {
-        Some(state) if agent.session.state != "never-launched" => crew_state(state),
+        Some(state) if agent.session.state != "never-launched" => {
+            if agent.pending_approvals.is_empty() {
+                peer_crew_state(state)
+            } else {
+                crew_state(state)
+            }
+        }
         _ if agent.session.state == "never-launched" => "not started yet".into(),
         _ => agent.session.state.clone(),
     };
@@ -208,7 +196,7 @@ fn render_agent_header(
         count(agent.unread)
     )?;
     if let Some(ext) = &agent.external_seat {
-        render_external_seat(indent, ext, out)?;
+        super::acp::render_external_seat(indent, ext, out)?;
     }
     Ok(())
 }

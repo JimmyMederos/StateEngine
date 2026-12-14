@@ -127,6 +127,7 @@ pub(super) struct Cleanup {
     pub pin_file_hash: Option<[u8; 32]>,
     pub known: bool,
     pub files: Vec<(PathBuf, [u8; 32])>,
+    pub approval_sync_failures: u32,
 }
 
 pub(super) struct Work {

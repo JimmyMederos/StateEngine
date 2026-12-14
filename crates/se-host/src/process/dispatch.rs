@@ -108,19 +108,21 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
     fn list_approvals(
         &self,
         project: Option<&se_types::ProjectId>,
+        chief_home: Option<&se_types::ProjectId>,
     ) -> se_types::Result<Vec<se_core::ops::PendingApprovalView>> {
-        self.list_pending_approvals(project)
+        self.list_pending_approvals(project, chief_home)
     }
     fn decide_approval<'a>(
         &'a self,
         project: Option<&'a se_types::ProjectId>,
+        chief_home: Option<&'a se_types::ProjectId>,
         target: &'a str,
         approve: bool,
         reason: Option<&'a str>,
         deadline: &'a Deadline,
     ) -> HostFuture<'a, se_core::ops::PendingApprovalView> {
         Box::pin(async move {
-            self.resolve_pending_approval(project, target, approve, reason, deadline)
+            self.resolve_pending_approval(project, chief_home, target, approve, reason, deadline)
                 .await
         })
     }
@@ -399,13 +401,15 @@ impl LaunchCoordinator {
     pub(super) fn list_pending_approvals(
         &self,
         project: Option<&se_types::ProjectId>,
+        chief_home: Option<&se_types::ProjectId>,
     ) -> Result<Vec<se_core::ops::PendingApprovalView>> {
-        self.approvals.list(project)
+        self.approvals.list(project, chief_home)
     }
 
     pub(super) async fn resolve_pending_approval(
         &self,
         project: Option<&se_types::ProjectId>,
+        chief_home: Option<&se_types::ProjectId>,
         target: &str,
         approve: bool,
         reason: Option<&str>,
@@ -430,7 +434,7 @@ impl LaunchCoordinator {
                 }
             }
         }
-        let chosen = self.approvals.begin_decision(project, target)?;
+        let chosen = self.approvals.begin_decision(project, chief_home, target)?;
         let guard = InFlightGuard {
             registry: &self.approvals,
             id: chosen.approval_id.clone(),

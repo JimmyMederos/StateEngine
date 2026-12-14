@@ -19,29 +19,38 @@ pub(super) struct ClaudeApprovals {
 }
 
 impl ClaudeApprovals {
-    pub(super) fn observe_control_request(&mut self, line: &[u8]) -> bool {
+    pub(super) fn observe_control_request(&mut self, line: &[u8]) -> Result<bool> {
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
-            return false;
+            return Ok(false);
         };
         if value.get("type").and_then(Value::as_str) != Some("control_request") {
-            return false;
+            return Ok(false);
         }
         let Some(request_id) = value
             .get("request_id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 256)
         else {
-            return false;
+            return Ok(false);
         };
         let Some(req) = value.get("request").and_then(Value::as_object) else {
-            return false;
+            return Ok(false);
         };
         if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
-            return false;
+            return Ok(false);
         }
         let key = format!("claude:{request_id}");
-        if self.entries.len() >= MAX_PENDING_APPROVALS || self.entries.contains_key(&key) {
-            return false;
+        if self.entries.contains_key(&key) {
+            return Err(SeError::invalid(
+                "Claude approval queue",
+                "a unique control_request ID; duplicate request cannot be silently dropped",
+            ));
+        }
+        if self.entries.len() >= MAX_PENDING_APPROVALS {
+            return Err(SeError::invalid(
+                "Claude approval queue",
+                "at most 32 simultaneous pending approvals; answer open approvals before continuing",
+            ));
         }
         let raw_tool = req
             .get("tool_name")
@@ -77,7 +86,21 @@ impl ClaudeApprovals {
                 responded: false,
             },
         );
-        true
+        Ok(true)
+    }
+    pub(super) fn observe_control_cancel(&mut self, line: &[u8]) -> bool {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("control_cancel_request") {
+            return false;
+        }
+        let Some(request_id) = value.get("request_id").and_then(Value::as_str) else {
+            return false;
+        };
+        self.entries
+            .remove(&format!("claude:{request_id}"))
+            .is_some()
     }
     pub(super) fn list(&self) -> Vec<PendingApproval> {
         self.entries
@@ -135,6 +158,11 @@ impl ClaudeApprovals {
         entry.responded = true;
         Ok(bytes)
     }
+    pub(super) fn rollback(&mut self, harness_request_id: &str) {
+        if let Some(entry) = self.entries.get_mut(harness_request_id) {
+            entry.responded = false;
+        }
+    }
     pub(super) fn finish(&mut self, harness_request_id: &str) {
         self.entries.remove(harness_request_id);
     }
@@ -171,7 +199,7 @@ mod tests {
                 "input": {"file_path": "/tmp/hello.txt", "content": "hi"}
             }
         });
-        assert!(queue.observe_control_request(&serde_json::to_vec(&req).unwrap_or_default()));
+        assert!(queue.observe_control_request(&serde_json::to_vec(&req).unwrap_or_default())?);
         let list = queue.list();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].harness_request_id, "claude:req-abc");
@@ -208,7 +236,7 @@ mod tests {
                 "input": {"command": "rm -rf /tmp/nope"}
             }
         });
-        assert!(queue.observe_control_request(&serde_json::to_vec(&req2).unwrap_or_default()));
+        assert!(queue.observe_control_request(&serde_json::to_vec(&req2).unwrap_or_default())?);
         let deny_bytes =
             queue.begin_response("claude:req-def", ApprovalDecision::Deny, Some("Nope"))?;
         let deny: Value =
@@ -217,6 +245,47 @@ mod tests {
         assert_eq!(deny["response"]["response"]["message"], "Nope");
         queue.clear();
         assert!(!queue.has_pending());
+        Ok(())
+    }
+
+    #[test]
+    fn claude_approval_cancel_rollback_and_overflow_are_handled_explicitly() -> Result<()> {
+        let mut queue = ClaudeApprovals::default();
+        let req = |id: &str| {
+            serde_json::to_vec(&json!({
+                "type": "control_request",
+                "request_id": id,
+                "request": {
+                    "subtype": "can_use_tool",
+                    "tool_name": "Bash",
+                    "input": {"command": "echo hi"}
+                }
+            }))
+            .unwrap_or_default()
+        };
+        assert!(queue.observe_control_request(&req("r1"))?);
+        assert!(queue.observe_control_request(&req("r1")).is_err());
+
+        // Rollback restores a zero-byte failed write so it can be retried.
+        let _ = queue.begin_response("claude:r1", ApprovalDecision::Approve, None)?;
+        assert!(queue.list().is_empty());
+        queue.rollback("claude:r1");
+        assert_eq!(queue.list().len(), 1);
+
+        // control_cancel_request removes the open request.
+        let cancel = serde_json::to_vec(&json!({
+            "type": "control_cancel_request",
+            "request_id": "r1"
+        }))
+        .unwrap_or_default();
+        assert!(queue.observe_control_cancel(&cancel));
+        assert!(!queue.has_pending());
+
+        // Hitting MAX_PENDING_APPROVALS returns an error instead of silently dropping.
+        for i in 0..MAX_PENDING_APPROVALS {
+            assert!(queue.observe_control_request(&req(&format!("cap-{i}")))?);
+        }
+        assert!(queue.observe_control_request(&req("cap-overflow")).is_err());
         Ok(())
     }
 }

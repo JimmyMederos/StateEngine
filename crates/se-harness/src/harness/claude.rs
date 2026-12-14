@@ -170,11 +170,12 @@ pub fn invocation(
     })
 }
 
-/// No person answers a headless prompt, so the preset is the whole policy:
-/// the user's personal settings, plugins and skills stay out, as do web tools
-/// unless the profile allows network. Project settings still apply.
+/// Headless launches carry the saved preset as their policy: personal settings,
+/// plugins and skills stay out, web tools follow network, and non-bypass
+/// profiles with on-request approval bridge permission prompts over stdio to
+/// the Owner queue.
 fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsString>) {
-    use se_config::config_policy::Preset;
+    use se_config::config_policy::{ApprovalMode, Preset};
     let permissions = &request.permissions;
     let mode = match (request.profile.permission, permissions.preset) {
         (se_store::PermissionProfile::NamedFullBypass, _) => "bypassPermissions",
@@ -182,6 +183,16 @@ fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsS
         (se_store::PermissionProfile::WorkspaceWrite, Preset::Default) => "auto",
         (se_store::PermissionProfile::WorkspaceWrite, Preset::Full) => "acceptEdits",
     };
+    if request.profile.permission != se_store::PermissionProfile::NamedFullBypass
+        && permissions.approval == ApprovalMode::OwnerQueue
+    {
+        arguments.extend([
+            "--permission-prompts".into(),
+            "host".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+        ]);
+    }
     arguments.extend([
         "--setting-sources".into(),
         "project,local".into(),
@@ -190,14 +201,6 @@ fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsS
         "--allowedTools".into(),
         format!("mcp__{MCP_SERVER}").into(),
     ]);
-    if request.profile.permission != se_store::PermissionProfile::NamedFullBypass {
-        arguments.extend([
-            "--permission-prompts".into(),
-            "host".into(),
-            "--permission-prompt-tool".into(),
-            "stdio".into(),
-        ]);
-    }
     if permissions.preset == Preset::Full
         && request.profile.permission != se_store::PermissionProfile::ReadOnly
     {

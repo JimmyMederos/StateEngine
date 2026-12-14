@@ -32,17 +32,25 @@ pub(super) fn request_key(id: &wire::RequestId) -> String {
     }
 }
 
-pub(super) fn matches_conversation(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ConversationMatch {
+    Matches,
+    Foreign,
+    Missing,
+}
+
+pub(super) fn classify_conversation(
     conversation: Option<&ProviderSessionId>,
     params: &Value,
-) -> bool {
+) -> ConversationMatch {
     let thread = params
         .get("threadId")
         .or_else(|| params.get("conversationId"))
         .and_then(Value::as_str);
     match (conversation, thread) {
-        (Some(bound), Some(actual)) => bound.as_str() == actual,
-        _ => false,
+        (Some(bound), Some(actual)) if bound.as_str() == actual => ConversationMatch::Matches,
+        (Some(_), Some(_)) => ConversationMatch::Foreign,
+        _ => ConversationMatch::Missing,
     }
 }
 
@@ -129,6 +137,16 @@ fn describe(method: &str, params: &Value) -> (String, String) {
             }
         }
     }
+    if let Some(perms) = params.get("permissions") {
+        let perm_summary = summarize_permissions(perms);
+        if !perm_summary.is_empty() {
+            parts.push(perm_summary);
+        }
+    }
+    let files = summarize_file_paths(params);
+    if !files.is_empty() {
+        parts.push(format!("files: {files}"));
+    }
     if let Some(root) = params.get("grantRoot").and_then(Value::as_str) {
         parts.push(format!("root: {root}"));
     }
@@ -146,6 +164,61 @@ fn describe(method: &str, params: &Value) -> (String, String) {
     (tool.to_owned(), summary)
 }
 
+fn summarize_permissions(perms: &Value) -> String {
+    let Some(obj) = perms.as_object() else {
+        return String::new();
+    };
+    let mut items = Vec::new();
+    if let Some(net) = obj.get("network")
+        && !net.is_null()
+    {
+        if net.get("enabled").and_then(Value::as_bool) == Some(true) {
+            items.push("network=enabled".to_owned());
+        } else {
+            items.push(format!("network={net}"));
+        }
+    }
+    if let Some(fs) = obj.get("fileSystem").and_then(Value::as_object) {
+        for key in ["write", "read"] {
+            if let Some(paths) = fs.get(key).and_then(Value::as_array) {
+                let names: Vec<&str> = paths.iter().filter_map(Value::as_str).take(4).collect();
+                if !names.is_empty() {
+                    items.push(format!("fs.{key}=[{}]", names.join(", ")));
+                }
+            }
+        }
+    }
+    for (k, v) in obj {
+        if !matches!(k.as_str(), "network" | "fileSystem") && !v.is_null() {
+            items.push(format!("{k}={v}"));
+        }
+    }
+    items.join("; ")
+}
+
+fn summarize_file_paths(params: &Value) -> String {
+    let mut paths = Vec::new();
+    for key in ["fileChanges", "changes"] {
+        if let Some(map) = params.get(key).and_then(Value::as_object) {
+            paths.extend(map.keys().take(4).cloned());
+        } else if let Some(arr) = params.get(key).and_then(Value::as_array) {
+            for item in arr.iter().take(4) {
+                if let Some(p) = item.get("path").and_then(Value::as_str) {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(arr) = params.get("paths").and_then(Value::as_array) {
+        for item in arr.iter().take(4) {
+            if let Some(p) = item.as_str() {
+                paths.push(p.to_owned());
+            }
+        }
+    }
+    paths.join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,13 +227,19 @@ mod tests {
     fn codex_approval_wire_formats_and_thread_scoping() -> Result<()> {
         let bound = ProviderSessionId::new("thread-1")?;
         let other_params = json!({"threadId": "thread-2", "command": "git status"});
-        assert!(!matches_conversation(Some(&bound), &other_params));
+        assert_eq!(
+            classify_conversation(Some(&bound), &other_params),
+            ConversationMatch::Foreign
+        );
         let own_params = json!({
             "threadId": "thread-1",
             "command": ["git", "commit", "-m", "hi"],
             "reason": "needs .git write"
         });
-        assert!(matches_conversation(Some(&bound), &own_params));
+        assert_eq!(
+            classify_conversation(Some(&bound), &own_params),
+            ConversationMatch::Matches
+        );
         assert!(is_approval_method("item/commandExecution/requestApproval"));
 
         let cmd = parse(
@@ -193,6 +272,59 @@ mod tests {
             serde_json::from_slice(&encode_response(&perm, ApprovalDecision::Deny)?)
                 .map_err(|_| SeError::invalid("json", "valid"))?;
         assert_eq!(p_deny["result"]["permissions"], json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn codex_permissions_and_file_change_summaries_include_requested_details() -> Result<()> {
+        let bound = ProviderSessionId::new("thread-1")?;
+        let missing = json!({"command": "echo hi"});
+        assert_eq!(
+            classify_conversation(Some(&bound), &missing),
+            ConversationMatch::Missing
+        );
+        let perm = parse(
+            wire::RequestId::Number(7),
+            "item/permissions/requestApproval".into(),
+            json!({
+                "threadId": "thread-1",
+                "permissions": {
+                    "network": {"enabled": true},
+                    "fileSystem": {"write": ["/workspace/out.txt"]}
+                },
+                "reason": "Need network and write"
+            }),
+        )?;
+        assert!(
+            perm.view.summary.contains("network=enabled"),
+            "{}",
+            perm.view.summary
+        );
+        assert!(
+            perm.view.summary.contains("fs.write=[/workspace/out.txt]"),
+            "{}",
+            perm.view.summary
+        );
+
+        let fc = parse(
+            wire::RequestId::Number(8),
+            "item/fileChange/requestApproval".into(),
+            json!({
+                "threadId": "thread-1",
+                "fileChanges": {"src/main.rs": {"kind": "update"}},
+                "grantRoot": "/workspace"
+            }),
+        )?;
+        assert!(
+            fc.view.summary.contains("src/main.rs"),
+            "{}",
+            fc.view.summary
+        );
+        assert!(
+            fc.view.summary.contains("root: /workspace"),
+            "{}",
+            fc.view.summary
+        );
         Ok(())
     }
 }

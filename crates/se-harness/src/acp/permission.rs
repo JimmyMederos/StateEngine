@@ -34,8 +34,10 @@ impl WorkspaceAccess {
 pub enum PermissionPolicy {
     NeverAsk,
     Refuse,
-    /// The saved preset decides each tool call, as it does for every harness.
+    /// The saved preset decides each tool call and refuses calls outside it.
     Preset(se_config::config_policy::LaunchPermissions),
+    /// The saved preset allows in-preset calls and routes out-of-preset calls to Owner approval.
+    PresetWithApproval(se_config::config_policy::LaunchPermissions),
 }
 impl PermissionPolicy {
     pub fn from_saved_approval(approval: se_config::config_policy::Approval) -> Self {
@@ -52,11 +54,13 @@ impl PermissionPolicy {
         use se_config::config_policy::{Approval, EffectiveSandbox as Sandbox};
         match (resolved.sandbox, resolved.approval) {
             (Sandbox::Bypass, Approval::Never) => Self::NeverAsk,
-            (Sandbox::Bypass, Approval::OnRequest | Approval::Untrusted)
-            | (
-                Sandbox::ReadOnly | Sandbox::WorkspaceWrite,
-                Approval::Never | Approval::OnRequest | Approval::Untrusted,
-            ) => Self::Preset(permissions),
+            (Sandbox::ReadOnly | Sandbox::WorkspaceWrite, Approval::Never) => {
+                Self::Preset(permissions)
+            }
+            (
+                Sandbox::Bypass | Sandbox::ReadOnly | Sandbox::WorkspaceWrite,
+                Approval::OnRequest | Approval::Untrusted,
+            ) => Self::PresetWithApproval(permissions),
         }
     }
     /// Whether this policy approves the tool call, or why it refuses it.
@@ -69,7 +73,7 @@ impl PermissionPolicy {
                     "The saved profile requires approval; no approval path is available. This tool call was refused.",
                 );
             }
-            Self::Preset(permissions) => permissions,
+            Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
         };
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         if matches!(kind, "other" | "execute")
@@ -104,7 +108,7 @@ impl PermissionPolicy {
             Self::Refuse => {
                 "StateEngine adds no execution sandbox. The selected harness owns permissions and sandboxing. Protocol permission requests are refused because this headless session cannot collect approval."
             }
-            Self::Preset(_) => {
+            Self::Preset(_) | Self::PresetWithApproval(_) => {
                 "StateEngine adds no execution sandbox or shell network firewall. Protocol permission requests are answered by the saved preset: reads always, edits and workspace commands under default, all tool calls under full, protocol fetch only with network on."
             }
         }

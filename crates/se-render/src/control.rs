@@ -99,7 +99,7 @@ fn headless_preset_note_for(
     };
     let rules = match (provider, profile.preset, profile.bypass) {
         (Provider::Claude, Preset::Locked, _) => {
-            "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
+            "reads and searches only; file edits and shell commands pause for Owner approval via se approve / se deny"
         }
         (Provider::Claude, Preset::Default, _) => {
             "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; network off blocks WebFetch/WebSearch only, not shell commands; escalations go to Owner approval via se approve / se deny)"
@@ -117,7 +117,7 @@ fn headless_preset_note_for(
             "runs in Codex's workspace-write OS sandbox (network follows the profile); actions needing escalation go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit on default — use --preset full or commit from your terminal"
         }
         (Provider::Codex, Preset::Full, false) => {
-            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — run se init --preset full for full access or commit from your terminal"
+            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions outside the sandbox go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — run se init --preset full for full access or commit from your terminal"
         }
         (Provider::Codex, Preset::Full, true) => {
             "runs in Codex's full-access mode (danger-full-access, without sandbox restrictions, network enabled) and can edit files, run commands, and commit to git without prompting"

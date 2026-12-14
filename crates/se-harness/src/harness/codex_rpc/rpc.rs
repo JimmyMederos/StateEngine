@@ -222,25 +222,27 @@ async fn handle_server_request(
     method: String,
     params: Value,
 ) -> Result<()> {
-    let parked = if approval::is_approval_method(&method) {
+    let parked = {
         let mut state = binding.state.lock().map_err(|_| poisoned())?;
-        let key = approval::request_key(&id);
-        if approval::matches_conversation(state.conversation.as_ref(), &params)
-            && state.pending_approvals.len() < approval::MAX_PENDING_APPROVALS
-            && !state.pending_approvals.contains_key(&key)
-        {
-            let entry = approval::parse(id.clone(), method, params)?;
-            state.pending_approvals.insert(key, entry);
-            drop(state);
-            binding.completion.nudge();
-            true
-        } else {
-            false
+        match approval::classify_conversation(state.conversation.as_ref(), &params) {
+            approval::ConversationMatch::Foreign => return Ok(()),
+            approval::ConversationMatch::Matches if approval::is_approval_method(&method) => {
+                let key = approval::request_key(&id);
+                if state.pending_approvals.len() < approval::MAX_PENDING_APPROVALS
+                    && !state.pending_approvals.contains_key(&key)
+                {
+                    let entry = approval::parse(id.clone(), method, params)?;
+                    state.pending_approvals.insert(key, entry);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
-    } else {
-        false
     };
     if parked {
+        binding.completion.nudge();
         return Ok(());
     }
     let frame = wire::refusal(

@@ -55,9 +55,11 @@ pub(crate) enum ExternalCall {
     },
     ToolApprovalList {
         project: Option<ProjectId>,
+        chief_home: Option<ProjectId>,
     },
     ToolApprovalDecide {
         project: Option<ProjectId>,
+        chief_home: Option<ProjectId>,
         target: String,
         approve: bool,
         reason: Option<String>,
@@ -377,7 +379,14 @@ impl AdmissionContext {
                     .map(|lease| ExternalCall::SessionActivity { lease, state }),
                 ExternalRequest::ToolApprovalList { project } => {
                     require_owner("approval.list")?;
-                    Ok(ExternalCall::ToolApprovalList { project })
+                    let chief_home = match project {
+                        Some(_) => self.coordination_home(&mut pin)?,
+                        None => None,
+                    };
+                    Ok(ExternalCall::ToolApprovalList {
+                        project,
+                        chief_home,
+                    })
                 }
                 ExternalRequest::ToolApprovalDecide {
                     project,
@@ -390,8 +399,15 @@ impl AdmissionContext {
                     } else {
                         "approval.deny"
                     })?;
+                    let chief_home = match project {
+                        Some(_) if !target.starts_with("apr_") => {
+                            self.coordination_home(&mut pin)?
+                        }
+                        _ => None,
+                    };
                     Ok(ExternalCall::ToolApprovalDecide {
                         project,
+                        chief_home,
                         target,
                         approve,
                         reason,

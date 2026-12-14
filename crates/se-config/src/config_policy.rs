@@ -10,7 +10,7 @@ use std::{
 pub use se_types::{DEFAULT_BLOCKING_JOBS, MAX_BLOCKING_JOBS, MIN_BLOCKING_JOBS};
 
 pub use crate::config_keys::{ConfigKeyAuthority, ConfigKeyMeta, key_metadata};
-pub use crate::permission_preset::{LaunchPermissions, Preset};
+pub use crate::permission_preset::{ApprovalMode, LaunchPermissions, Preset};
 pub use se_types::Provider;
 mod acp;
 pub mod delegation;
@@ -487,6 +487,11 @@ impl ConfigFile {
         Ok(LaunchPermissions {
             preset: resolved.preset,
             network: resolved.network,
+            approval: if resolved.approval == Approval::Never {
+                ApprovalMode::NonInteractive
+            } else {
+                ApprovalMode::OwnerQueue
+            },
         })
     }
 }

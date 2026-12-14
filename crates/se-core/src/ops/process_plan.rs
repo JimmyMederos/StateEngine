@@ -208,7 +208,12 @@ pub fn launch<R: Snapshot>(
     } else {
         None
     };
-    let resolved = resolve_launch_profile(configuration, &profile, provider, input.detach)?;
+    let mut resolved = resolve_launch_profile(configuration, &profile, provider, input.detach)?;
+    // Remote launches do not yet bridge live Owner approvals back to the caller's
+    // machine, so keep them non-interactive rather than pausing invisibly.
+    if matches!(cx.admission.actor, Actor::Remote(_)) {
+        resolved.approval = se_config::config_policy::Approval::Never;
+    }
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
     }

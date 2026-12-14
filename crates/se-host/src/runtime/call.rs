@@ -136,12 +136,14 @@ pub trait CustodyExecutor: Send + Sync {
     fn list_approvals(
         &self,
         _project: Option<&se_types::ProjectId>,
+        _chief_home: Option<&se_types::ProjectId>,
     ) -> se_types::Result<Vec<se_core::ops::PendingApprovalView>> {
         Ok(Vec::new())
     }
     fn decide_approval<'a>(
         &'a self,
         _project: Option<&'a se_types::ProjectId>,
+        _chief_home: Option<&'a se_types::ProjectId>,
         _target: &'a str,
         _approve: bool,
         _reason: Option<&'a str>,

@@ -163,3 +163,22 @@ pub(super) fn pending_approvals(
     }
     Ok(())
 }
+
+pub(super) fn render_external_seat(
+    indent: &str,
+    ext: &se_core::ops::ExternalSeatView,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    write!(out, "    {indent}External seat: {}", ext.state)?;
+    if let Some(session_id) = &ext.session_id {
+        write!(out, " (session {session_id}")?;
+        if let Some(expires_at) = &ext.expires_at {
+            write!(out, ", expires {expires_at}")?;
+        }
+        write!(out, ")")?;
+    }
+    if let Some(reason) = &ext.revocation_reason {
+        write!(out, " — {reason}")?;
+    }
+    writeln!(out)
+}
