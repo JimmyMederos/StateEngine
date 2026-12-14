@@ -43,7 +43,10 @@ import json, os, sys
 dump = os.environ.get("TEST_OPENCODE_ENV_DUMP")
 if dump:
     with open(dump, "w", encoding="utf-8") as fh:
-        fh.write(os.environ.get("OPENCODE_CONFIG_CONTENT", "<UNSET>"))
+        fh.write(json.dumps({
+            "content": os.environ.get("OPENCODE_CONFIG_CONTENT"),
+            "disable_project": os.environ.get("OPENCODE_DISABLE_PROJECT_CONFIG"),
+        }))
 
 for line in sys.stdin:
     line = line.strip()
@@ -159,7 +162,7 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
         let perms = &preset.descriptor.permissions;
         assert!(perms.contains_key("default"), "{name} missing default");
         assert!(perms.contains_key("full"), "{name} missing full");
-        if matches!(name.as_str(), "opencode" | "gemini") {
+        if name == "opencode" {
             assert!(perms.contains_key("locked"), "{name} missing locked");
         } else {
             assert!(
@@ -178,18 +181,19 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
     assert_eq!(
         oc_locked
             .environment
+            .get("OPENCODE_DISABLE_PROJECT_CONFIG")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        oc_locked
+            .environment
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
-        Some(r#"{"permission":"ask"}"#)
+        Some(
+            r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
+        )
     );
-    let gemini = presets.get("gemini").ok_or("gemini preset missing")?;
-    let gem_locked = gemini
-        .descriptor
-        .permissions
-        .get("locked")
-        .ok_or("locked")?;
-    assert_eq!(gem_locked.arguments, vec!["--approval-mode", "default"]);
-    assert_eq!(gem_locked.mode, "default");
 
     Ok(())
 }
@@ -219,7 +223,9 @@ fn acp_settings_resolves_custom_and_edited_locked_profiles_and_fails_closed() ->
             .values
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
-        Some(r#"{"permission":"ask"}"#),
+        Some(
+            r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
+        ),
         "custom locked profile must inherit opencode locked env"
     );
     assert!(
@@ -251,7 +257,9 @@ fn acp_settings_resolves_custom_and_edited_locked_profiles_and_fails_closed() ->
             .values
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
-        Some(r#"{"permission":"ask"}"#)
+        Some(
+            r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
+        )
     );
     assert!(cfg.acp_settings(Some("goose"), "default").is_err());
 
@@ -331,11 +339,16 @@ fn run_opencode_preset_launch(preset_name: &str) -> Check {
         &["launch", "main", "--detach"],
         None,
     )?;
-    let observed_env = wait_file(&dump, Duration::from_secs(15))?;
+    let observed: Value = serde_json::from_str(&wait_file(&dump, Duration::from_secs(15))?)?;
     if preset_name == "locked" {
-        assert_eq!(observed_env, r#"{"permission":"ask"}"#);
+        assert_eq!(observed["disable_project"], "1");
+        assert_eq!(
+            observed["content"],
+            r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
+        );
     } else {
-        assert_eq!(observed_env, "<UNSET>");
+        assert!(observed["disable_project"].is_null());
+        assert!(observed["content"].is_null());
     }
     let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
     Ok(())
@@ -493,9 +506,11 @@ fn custom_locked_profile_via_setup_keeps_opencode_lock_and_harness_add_refuses_l
 
     let _launch =
         run_se_json_with_path(&home, &repo, &bin_dir, &["launch", "rev", "--detach"], None)?;
+    let rev_env: Value = serde_json::from_str(&wait_file(&dump, Duration::from_secs(15))?)?;
+    assert_eq!(rev_env["disable_project"], "1");
     assert_eq!(
-        wait_file(&dump, Duration::from_secs(15))?,
-        r#"{"permission":"ask"}"#
+        rev_env["content"],
+        r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
     );
     let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
     Ok(())

@@ -149,7 +149,8 @@
         "locked": {
           "arguments": [],
           "environment": {
-            "OPENCODE_CONFIG_CONTENT": "{\"permission\":\"ask\"}"
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+            "OPENCODE_CONFIG_CONTENT": "{\"permission\":\"ask\",\"default_agent\":\"build\",\"agent\":{\"build\":{\"permission\":\"ask\"}}}"
           },
           "mode": ""
         }
@@ -188,14 +189,6 @@
           "arguments": [],
           "environment": {},
           "mode": ""
-        },
-        "locked": {
-          "arguments": [
-            "--approval-mode",
-            "default"
-          ],
-          "environment": {},
-          "mode": "default"
         }
       },
       "model_arguments": [

@@ -64,12 +64,7 @@ impl LaunchCoordinator {
             LaunchReply::Running(launched) => {
                 (launched.session_id, Some(launched.permission_profile))
             }
-            LaunchReply::Pending(pending) => (
-                pending.session_id,
-                self.live_configuration()
-                    .resolve_profile(&plan.named_profile, plan.provider, true)
-                    .ok(),
-            ),
+            LaunchReply::Pending(pending) => (pending.session_id, None),
         };
         Ok(DelegateStartOutput {
             agent_id,

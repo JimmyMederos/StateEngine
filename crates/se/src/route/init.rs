@@ -94,7 +94,11 @@ fn prepare_input(
     if input.provider == Some(se_types::Provider::Acp)
         && let Some(preset) = input.preset
     {
-        configuration.acp_settings(input.harness.as_deref(), preset.name())?;
+        let harness = input
+            .harness
+            .as_deref()
+            .or(configuration.acp.harness.as_deref());
+        configuration.acp_settings(harness, preset.name())?;
     }
     if input.adopt && input.harness.is_some() {
         return Err(SeError::invalid(
