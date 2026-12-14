@@ -103,6 +103,52 @@ pub(super) async fn open(
     ))
 }
 impl Sender {
+    pub(super) fn is_closed(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+    pub(super) async fn send_approval(
+        &mut self,
+        bytes: Vec<u8>,
+        cx: CallContext,
+    ) -> std::result::Result<(), (SeError, bool)> {
+        match self {
+            Self::Closed => Err((
+                SeError::invalid("Codex transport", "the retained open connection"),
+                true,
+            )),
+            Self::Stdio { io, port } => {
+                let expected = bytes.len();
+                let written = match io.write(port, bytes, cx).await {
+                    Ok(w) => w,
+                    Err(e) => return Err((e, false)),
+                };
+                if written.completed_bytes == 0 && written.failure.is_none() {
+                    return Err((
+                        se_core::scope::unreadable(
+                            "Codex approval response",
+                            "no bytes were written; the approval remains open to retry",
+                        ),
+                        true,
+                    ));
+                }
+                if written.failure.is_some() || written.completed_bytes as usize != expected {
+                    return Err((
+                        se_core::scope::unreadable(
+                            "Codex approval response",
+                            &format!(
+                                "partial write ({} of {expected} bytes); acceptance is uncertain",
+                                written.completed_bytes
+                            ),
+                        ),
+                        false,
+                    ));
+                }
+                Ok(())
+            }
+            #[cfg(any(unix, windows))]
+            Self::Socket(_) => self.send(bytes, cx).await.map_err(|e| (e, false)),
+        }
+    }
     pub(super) async fn send(&mut self, bytes: Vec<u8>, cx: CallContext) -> Result<()> {
         match self {
             Self::Closed => Err(SeError::invalid(

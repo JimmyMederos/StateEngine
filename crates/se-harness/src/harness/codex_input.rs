@@ -63,12 +63,8 @@ fn validate(launch: &CodexLaunch<'_>) -> Result<()> {
             "the exact resolved saved Codex profile",
         ));
     }
-    if request.mode.is_headless() && resolved.approval != Approval::Never {
-        return Err(incompatible(
-            "the saved approval policy needs an attended decision UI",
-            "Launch in a supported window or select a named profile with approval='never'.",
-        ));
-    }
+    // Headless Codex routes Approval::OnRequest and Approval::Untrusted prompts
+    // through StateEngine's Owner approval queue.
     let matches = match (&resolved.sandbox, &request.policy.writes) {
         (EffectiveSandbox::ReadOnly, WritePolicy::ReadOnly { .. }) => {
             request.profile.permission == se_store::PermissionProfile::ReadOnly && !resolved.bypass

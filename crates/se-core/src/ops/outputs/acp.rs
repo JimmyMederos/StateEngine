@@ -28,3 +28,16 @@ pub struct AcpReplyPreview {
     pub total_bytes: u64,
     pub omitted_bytes: u64,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingApprovalView {
+    pub approval_id: String,
+    pub project_id: se_types::ProjectId,
+    pub agent_id: se_types::AgentId,
+    pub agent_name: String,
+    pub provider: se_types::Provider,
+    pub tool: String,
+    pub summary: String,
+    pub requested_at: String,
+    pub requested_at_us: i64,
+}

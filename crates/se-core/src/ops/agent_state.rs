@@ -194,6 +194,18 @@ fn derive(row: &AgentRow, now_us: i64) -> Result<AgentStateView> {
         "stopped" | "never-launched" => ("stopped", None),
         "starting" => ("starting", None),
         "stopping" => ("stopping", None),
+        "running" if !row.pending_approvals.is_empty() => {
+            let oldest = row
+                .pending_approvals
+                .iter()
+                .min_by_key(|a| a.requested_at_us);
+            let elapsed = oldest.and_then(|a| {
+                u64::try_from((now_us - a.requested_at_us).max(0) / 1_000_000)
+                    .ok()
+                    .map(|secs| (a.requested_at.clone(), secs))
+            });
+            ("approval-needed", elapsed)
+        }
         "running" => match activity {
             Some(
                 "awaiting-provider"
@@ -353,7 +365,11 @@ pub fn peer_rows(owner: &AnyOutput, caller: &AgentId) -> Read<Vec<PeerRow>> {
         value: agents
             .items()
             .iter()
-            .filter(|row| &row.id != caller)
+            .filter(|row| {
+                &row.id != caller
+                    && (!row.ephemeral
+                        || (!row.retired && row.created_by.as_deref() == Some(caller.as_str())))
+            })
             .map(|row| PeerRow {
                 id: row.id.clone(),
                 name: row.name.clone(),

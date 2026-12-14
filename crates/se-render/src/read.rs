@@ -123,101 +123,16 @@ fn runtime_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     }
     Ok(())
 }
-pub(super) fn order_with_children(
-    items: &[se_core::ops::AgentRow],
-) -> Vec<(&'static str, &se_core::ops::AgentRow)> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut emitted = vec![false; items.len()];
-    for (idx, row) in items.iter().enumerate() {
-        if row.ephemeral
-            && let Some(parent) = row.created_by.as_deref()
-            && items
-                .iter()
-                .any(|candidate| candidate.id.as_str() == parent)
-        {
-            continue;
-        }
-        emitted[idx] = true;
-        out.push(("", row));
-        for (child_idx, child) in items.iter().enumerate() {
-            if !emitted[child_idx]
-                && child.ephemeral
-                && child.created_by.as_deref() == Some(row.id.as_str())
-            {
-                emitted[child_idx] = true;
-                out.push(("  ", child));
-            }
-        }
-    }
-    for (idx, row) in items.iter().enumerate() {
-        if !emitted[idx] {
-            out.push(("", row));
-        }
-    }
-    out
-}
-
-pub(super) fn agent_badge(agent: &se_core::ops::AgentRow) -> &'static str {
-    match (agent.ephemeral, agent.retired) {
-        (true, true) => " [temp, retired]",
-        (true, false) => " [temp]",
-        (false, true) => " [retired]",
-        (false, false) => "",
-    }
-}
-fn render_external_seat(
-    indent: &str,
-    ext: &se_core::ops::ExternalSeatView,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    write!(out, "    {indent}External seat: {}", ext.state)?;
-    if let Some(session_id) = &ext.session_id {
-        write!(out, " (session {session_id}")?;
-        if let Some(expires_at) = &ext.expires_at {
-            write!(out, ", expires {expires_at}")?;
-        }
-        write!(out, ")")?;
-    }
-    if let Some(reason) = &ext.revocation_reason {
-        write!(out, " — {reason}")?;
-    }
-    writeln!(out)
-}
-
-fn render_agent_header(
-    indent: &str,
-    agent: &se_core::ops::AgentRow,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    let state = match &agent.state {
-        Some(state) if agent.session.state != "never-launched" => crew_state(state),
-        _ if agent.session.state == "never-launched" => "not started yet".into(),
-        _ => agent.session.state.clone(),
-    };
-    let state = terminal::line(&state);
-    let refusal = if super::acp::latest_refusal(agent).is_some() {
-        " — tool request refused"
-    } else {
-        ""
-    };
-    writeln!(
-        out,
-        "  {indent}Agent {}{}: {state} — unread messages {}{refusal}",
-        terminal::line(&agent.name),
-        agent_badge(agent),
-        count(agent.unread)
-    )?;
-    if let Some(ext) = &agent.external_seat {
-        render_external_seat(indent, ext, out)?;
-    }
-    Ok(())
-}
+mod agent_row;
+pub(super) use agent_row::{agent_badge, order_with_children};
 
 fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     let names = named::Names::of(value);
     if let Some(agents) = &value.agents {
         for (indent, agent) in order_with_children(agents.items()) {
-            render_agent_header(indent, agent, out)?;
+            let refused = super::acp::latest_refusal(agent).is_some();
+            agent_row::render_agent_header(indent, agent, &count(agent.unread), refused, out)?;
+            super::acp::pending_approvals(&agent.pending_approvals, indent, out)?;
             super::acp::unread_attention_note(agent, out)?;
             if let Some(question) = agent.state.as_ref().and_then(|s| s.waiting_on.as_ref()) {
                 writeln!(
@@ -322,7 +237,7 @@ fn peers_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
                 let state = peer
                     .state
                     .as_ref()
-                    .map_or_else(|| "state unknown".into(), crew_state);
+                    .map_or_else(|| "state unknown".into(), agent_row::peer_crew_state);
                 writeln!(
                     out,
                     "  Peer {}: {}",
@@ -352,23 +267,7 @@ fn peers_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
         }
     }
 }
-/// "working for 4m", "idle for 2h 5m", or the bare state when its start is unknown.
-fn crew_state(state: &se_core::ops::AgentStateView) -> String {
-    let label = match state.state.as_str() {
-        "attention" => "needs attention",
-        "running" => "running (turns not observed)",
-        "turn-unreadable" => "running (turn state unreadable)",
-        "review" => "waiting on review",
-        "background" => "idle, background process running",
-        other => other,
-    };
-    match state.elapsed_seconds {
-        Some(s) if s >= 3_600 => format!("{label} for {}h {}m", s / 3_600, s % 3_600 / 60),
-        Some(s) if s >= 60 => format!("{label} for {}m", s / 60),
-        Some(s) => format!("{label} for {s}s"),
-        None => label.into(),
-    }
-}
+
 fn projects_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     if let Some(projects) = &value.projects {
         for project in projects.items() {

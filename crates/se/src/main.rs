@@ -1,6 +1,7 @@
 #[macro_use]
 mod diagnostic;
 mod adoption;
+mod approval;
 mod atlas_hook;
 mod bootstrap;
 mod compat;

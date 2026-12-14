@@ -22,7 +22,14 @@ fn policy(
         bypass: sandbox == EffectiveSandbox::Bypass,
         preset,
     };
-    PermissionPolicy::from_saved(&resolved, LaunchPermissions { preset, network })
+    PermissionPolicy::from_saved(
+        &resolved,
+        LaunchPermissions {
+            preset,
+            network,
+            ..Default::default()
+        },
+    )
 }
 
 fn execute(command: Value) -> Value {

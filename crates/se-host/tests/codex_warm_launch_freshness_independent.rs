@@ -209,7 +209,7 @@ fn warm_version_is_not_an_acknowledgment_of_thread_or_effective_policy() -> Chec
     assert_eq!(method, "thread/resume");
     assert_eq!(params["threadId"], "fixture-thread-1");
     let reply = json!({"thread":{"id":"fixture-thread-1"}, "cwd":f.root,
-        "approvalPolicy":"never", "sandbox":{"type":"workspaceWrite", "writableRoots":[],
+        "approvalPolicy":"on-request", "sandbox":{"type":"workspaceWrite", "writableRoots":[],
             "networkAccess":false, "excludeTmpdirEnvVar":true, "excludeSlashTmp":true}});
     assert_eq!(
         codex_input::verify_thread(&plan, &reply, None)?.as_str(),
@@ -228,7 +228,7 @@ fn warm_version_is_not_an_acknowledgment_of_thread_or_effective_policy() -> Chec
     }
     for (field, changed) in [
         ("thread", json!({"id":"fixture-thread-2"})),
-        ("approvalPolicy", json!("on-request")),
+        ("approvalPolicy", json!("never")),
         ("sandbox", json!({"type":"dangerFullAccess"})),
     ] {
         let mut mismatch = reply.clone();

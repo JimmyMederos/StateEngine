@@ -252,6 +252,9 @@ async fn finish_complete(
         output = custody.observe_output(output, &deadline).await?;
         output = custody.observe_peers(output, &admission, &deadline).await?;
     }
+    if !matches!(admission.actor, se_store::Actor::Human(_)) {
+        strip_owner_approvals(&mut output);
+    }
     enrich_external_seats(&context, &admission, &mut output);
     Ok(ExecutedCall {
         host_phases,
@@ -261,6 +264,29 @@ async fn finish_complete(
         capture_commits: Vec::new(),
         capture_keys: Vec::new(),
     })
+}
+
+fn strip_owner_approvals(output: &mut AnyOutput) {
+    match output {
+        AnyOutput::ProjectStatus(status) => {
+            if let Some(agents) = &mut status.value.agents {
+                for row in agents.items_mut() {
+                    row.pending_approvals.clear();
+                }
+            }
+        }
+        AnyOutput::AgentList(list) => {
+            for row in list.value.page.items_mut() {
+                row.pending_approvals.clear();
+            }
+        }
+        AnyOutput::AgentShow(show) => {
+            if let Read::Present { value } = &mut show.value.agent {
+                value.pending_approvals.clear();
+            }
+        }
+        _ => {}
+    }
 }
 
 fn enrich_external_seats(
@@ -442,14 +468,21 @@ async fn finish_custody(
     host_phases: se_core::ops::HostPhaseTimings,
 ) -> Result<ExecutedCall> {
     match context.custody.get() {
-        Some(custody) => Ok(ExecutedCall {
-            host_phases,
-            output: custody.execute(plan, admission, &deadline).await?,
-            write_timings: None,
-            committed: None,
-            capture_commits: Vec::new(),
-            capture_keys: Vec::new(),
-        }),
+        Some(custody) => {
+            let is_human = matches!(admission.actor, se_store::Actor::Human(_));
+            let mut output = custody.execute(plan, admission, &deadline).await?;
+            if !is_human {
+                strip_owner_approvals(&mut output);
+            }
+            Ok(ExecutedCall {
+                host_phases,
+                output,
+                write_timings: None,
+                committed: None,
+                capture_commits: Vec::new(),
+                capture_keys: Vec::new(),
+            })
+        }
         None => Err(se_core::scope::unreadable(
             "host native custody",
             "the typed native coordinator must resolve this plan before store execution; no transaction or synthetic receipt was produced",

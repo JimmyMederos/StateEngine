@@ -260,6 +260,7 @@ fn from_principal<R: Snapshot>(
                 grapt_binding,
                 grapt_runtime,
                 external_seat,
+                pending_approvals: Vec::new(),
                 id: agent,
                 name,
                 role,

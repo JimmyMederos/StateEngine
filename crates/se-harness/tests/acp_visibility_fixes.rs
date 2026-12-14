@@ -261,6 +261,7 @@ fn default_policy() -> PermissionPolicy {
         LaunchPermissions {
             preset: Preset::Default,
             network: false,
+            ..Default::default()
         },
     )
 }
@@ -269,7 +270,7 @@ fn locked_policy() -> PermissionPolicy {
     let resolved = ResolvedProfile {
         name: "locked".into(),
         sandbox: EffectiveSandbox::ReadOnly,
-        approval: Approval::Never,
+        approval: Approval::OnRequest,
         network: false,
         bypass: false,
         preset: Preset::Locked,
@@ -279,6 +280,7 @@ fn locked_policy() -> PermissionPolicy {
         LaunchPermissions {
             preset: Preset::Locked,
             network: false,
+            ..Default::default()
         },
     )
 }
@@ -319,6 +321,17 @@ async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> 
             ]
         }
     }))?;
+    f.wait_for(|obs| !obs.permissions.is_empty()).await?;
+    let pending = f.session.pending_approvals()?;
+    assert_eq!(pending.len(), 1);
+    f.session
+        .resolve_approval(
+            &pending[0].harness_request_id,
+            se_harness::harness::binding::ApprovalDecision::Deny,
+            None,
+            cx()?,
+        )
+        .await?;
     f.wait_for(|obs| obs.permission_refusal.is_some()).await?;
     let refusal = f
         .session
@@ -518,10 +531,12 @@ fn permission_hardening_blocks_execute_title_spoof_raw_command_mcp_and_secrets()
     let default_policy = PermissionPolicy::Preset(LaunchPermissions {
         preset: Preset::Default,
         network: false,
+        ..Default::default()
     });
     let locked_policy = PermissionPolicy::Preset(LaunchPermissions {
         preset: Preset::Locked,
         network: false,
+        ..Default::default()
     });
 
     // Under locked, execute calls titled like StateEngine MCP tools must NOT auto-approve.

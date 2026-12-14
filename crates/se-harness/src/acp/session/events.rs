@@ -163,76 +163,96 @@ impl Session {
                         )
                         .await;
                 }
-                let (request, automatic) = {
-                    let mut state = self.lock()?;
-                    ready(&state)?;
-                    session_matches(&state, &params)?;
-                    if state.active.is_none()
-                        || state.permissions.len() >= 32
-                        || state.permissions.values().any(|v| v.id == id)
-                    {
-                        return Err(failure(
-                            "ACP permission",
-                            "no active prompt, duplicate request or permission bound exceeded",
-                        ));
-                    }
-                    state.next_permission = state
-                        .next_permission
-                        .checked_add(1)
-                        .ok_or_else(|| failure("ACP permission", "identity space exhausted"))?;
-                    let request = state.next_permission;
-                    let mut permission = Permission::parse(request, id, &params)?;
-                    let tool = params
-                        .pointer("/toolCall/toolCallId")
-                        .and_then(Value::as_str)
-                        .filter(|v| !v.is_empty() && v.len() <= 512);
-                    if let (Some(tool), Some(active)) = (tool, state.active.as_mut()) {
-                        active.permission_tool(tool)?;
-                    }
-                    let (response, reason) = if state.cancelling != Cancellation::None {
-                        (
-                            json!({"outcome":{"outcome":"cancelled"}}),
-                            Some("Cancellation owns this prompt; this tool call was refused."),
-                        )
-                    } else {
-                        permission.automatic(self.policy)
-                    };
-                    let option = response
-                        .pointer("/outcome/optionId")
-                        .and_then(Value::as_str);
-                    let mut response = permission.select(option)?;
-                    if let Some(reason) = reason {
-                        let reason = permission.describe_refusal(reason);
-                        if let Some(active) = state.active.as_mut() {
-                            if let Some(tool) = tool {
-                                active.refused_tool(tool)?;
-                            }
-                            active.record_refusal(reason.clone())?;
-                        }
-                        response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
-                        state.permission_refusal = Some(PermissionRefusal { request, reason });
-                    }
-                    let automatic = (permission.id.clone(), response);
-                    state.permissions.insert(request, permission);
-                    (request, automatic)
-                };
-                self.signal();
-                let (id, response) = automatic;
-                self.connection
-                    .respond(
-                        id,
-                        response,
-                        CallContext::new(
-                            self.connection.generation(),
-                            std::time::Duration::from_secs(10),
-                        ),
-                    )
-                    .await?;
-                self.lock()?.permissions.remove(&request);
-                self.signal();
-                Ok(())
+                self.handle_permission_request(id, params).await
             }
         }
+    }
+    async fn handle_permission_request(&self, id: Value, params: Value) -> Result<()> {
+        let immediate = {
+            let mut state = self.lock()?;
+            ready(&state)?;
+            session_matches(&state, &params)?;
+            if state.active.is_none()
+                || state.permissions.len() >= 32
+                || state.permissions.values().any(|v| v.id == id)
+            {
+                return Err(failure(
+                    "ACP permission",
+                    "no active prompt, duplicate request or permission bound exceeded",
+                ));
+            }
+            state.next_permission = state
+                .next_permission
+                .checked_add(1)
+                .ok_or_else(|| failure("ACP permission", "identity space exhausted"))?;
+            let request = state.next_permission;
+            let mut permission = Permission::parse(request, id, &params)?;
+            let tool = params
+                .pointer("/toolCall/toolCallId")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty() && v.len() <= 512);
+            if let (Some(tool), Some(active)) = (tool, state.active.as_mut()) {
+                active.permission_tool(tool)?;
+            }
+            permission.tool_call_id = tool.map(str::to_owned);
+            let should_park = state.cancelling == Cancellation::None
+                && matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
+                && permission.has_allow_once()
+                && match self.policy.decide(&permission.view.tool) {
+                    Ok(()) => false,
+                    Err(reason) => {
+                        permission.policy_reason = Some(reason);
+                        true
+                    }
+                };
+            if should_park {
+                state.permissions.insert(request, permission);
+                None
+            } else {
+                let (response, reason) = if state.cancelling != Cancellation::None {
+                    (
+                        json!({"outcome":{"outcome":"cancelled"}}),
+                        Some("Cancellation owns this prompt; this tool call was refused."),
+                    )
+                } else {
+                    permission.automatic(self.policy)
+                };
+                let option = response
+                    .pointer("/outcome/optionId")
+                    .and_then(Value::as_str);
+                let mut response = permission.select(option)?;
+                if let Some(reason) = reason {
+                    let reason = permission.describe_refusal(reason);
+                    if let Some(active) = state.active.as_mut() {
+                        if let Some(tool) = tool {
+                            active.refused_tool(tool)?;
+                        }
+                        active.record_refusal(reason.clone())?;
+                    }
+                    response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
+                    state.permission_refusal = Some(PermissionRefusal { request, reason });
+                }
+                let automatic = (permission.id.clone(), response);
+                state.permissions.insert(request, permission);
+                Some((request, automatic))
+            }
+        };
+        self.signal();
+        if let Some((request, (id, response))) = immediate {
+            self.connection
+                .respond(
+                    id,
+                    response,
+                    CallContext::new(
+                        self.connection.generation(),
+                        std::time::Duration::from_secs(10),
+                    ),
+                )
+                .await?;
+            self.lock()?.permissions.remove(&request);
+            self.signal();
+        }
+        Ok(())
     }
     fn update(&self, params: Value) -> Result<()> {
         let mut state = self.lock()?;
@@ -538,4 +558,98 @@ fn check_empty_prompt_stderr(state: &State, connection: &Connection, result: &Va
         command: Some(se_types::Cmd::Manual),
     });
     Err(err)
+}
+
+impl Session {
+    pub fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
+        let state = self.lock()?;
+        Ok(state
+            .permissions
+            .values()
+            .filter(|p| !p.view.response_uncertain)
+            .map(|p| crate::harness::binding::PendingApproval {
+                harness_request_id: format!("acp:{}", p.view.request),
+                tool: p.tool_label(),
+                summary: p.summary(),
+                requested_at_us: p.requested_at_us,
+            })
+            .collect())
+    }
+    pub async fn resolve_approval(
+        &self,
+        harness_request_id: &str,
+        decision: crate::harness::binding::ApprovalDecision,
+        custom_reason: Option<&str>,
+        cx: CallContext,
+    ) -> Result<()> {
+        let req_num: u64 = harness_request_id
+            .strip_prefix("acp:")
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| {
+                SeError::invalid("ACP approval ID", "a pending `acp:<number>` request")
+            })?;
+        if cx.timeout.is_zero() {
+            return Err(failure(
+                "ACP permission",
+                "approval response deadline already expired before sending",
+            ));
+        }
+        let (rpc_id, response) = {
+            let mut state = self.lock()?;
+            let permission = state.permissions.get_mut(&req_num).ok_or_else(|| {
+                SeError::invalid(
+                    "ACP approval",
+                    "an active pending permission request on this session",
+                )
+            })?;
+            let (option, denial_reason) = match decision {
+                crate::harness::binding::ApprovalDecision::Approve => {
+                    let allow = permission
+                        .allow_once_id()
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            failure("ACP permission", "no allow_once option offered by harness")
+                        })?;
+                    (Some(allow), None)
+                }
+                crate::harness::binding::ApprovalDecision::Deny => {
+                    let reject = permission.reject_id().map(str::to_owned);
+                    let base = custom_reason
+                        .filter(|s| !s.trim().is_empty())
+                        .or(permission.policy_reason)
+                        .unwrap_or("Denied by Owner.");
+                    (reject, Some(permission.describe_refusal(base)))
+                }
+            };
+            let mut response = permission.select(option.as_deref())?;
+            let rpc_id = permission.id.clone();
+            let tool_call_id = permission.tool_call_id.clone();
+            if let Some(reason) = denial_reason {
+                if let Some(active) = state.active.as_mut() {
+                    if let Some(tool) = tool_call_id.as_deref() {
+                        active.refused_tool(tool)?;
+                    }
+                    active.record_refusal(reason.clone())?;
+                }
+                response["_meta"] = json!({"stateengine.dev/refusal_reason": &reason});
+                state.permission_refusal = Some(PermissionRefusal {
+                    request: req_num,
+                    reason,
+                });
+            }
+            (rpc_id, response)
+        };
+        self.signal();
+        if let Err(error) = self.connection.respond(rpc_id, response, cx).await {
+            if let Ok(mut state) = self.lock() {
+                state.permissions.remove(&req_num);
+            }
+            let _ = self.fail(error.body.clone());
+            self.signal();
+            return Err(error);
+        }
+        self.lock()?.permissions.remove(&req_num);
+        self.signal();
+        Ok(())
+    }
 }

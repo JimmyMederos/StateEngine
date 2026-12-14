@@ -34,6 +34,7 @@ pub(super) struct State {
     pub canonical_bytes: usize,
     pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
+    pub(super) pending_approvals: BTreeMap<String, super::approval::PendingCodexApproval>,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -136,6 +137,7 @@ impl Binding {
             let category = crate::harness::failure_class::classify_se_error(&error);
             state.progress.terminal_with("failed", category);
             state.failure.get_or_insert_with(|| error.body.clone());
+            state.pending_approvals.clear();
             for (_, reply) in std::mem::take(&mut state.pending) {
                 let _ = reply.send(Err(SeError::from(error.body.clone()).into()));
             }
@@ -259,6 +261,26 @@ impl State {
         Ok(())
     }
     fn observe(&mut self, method: String, params: Value) -> Result<bool> {
+        if method == "serverRequest/resolved" {
+            if approval::classify_conversation(self.conversation.as_ref(), &params)
+                == approval::ConversationMatch::Foreign
+            {
+                return Ok(false);
+            }
+            if let Some(id_val) = params.get("requestId") {
+                let key = if let Some(n) = id_val.as_i64() {
+                    Some(format!("codex:n:{n}"))
+                } else {
+                    id_val.as_str().map(|s| format!("codex:s:{s}"))
+                };
+                if let Some(key) = key
+                    && self.pending_approvals.remove(&key).is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         self.observe_progress(&method, &params);
         self.observe_context(&method, &params);
         if !matches!(
@@ -391,6 +413,7 @@ impl State {
                 status,
                 crate::harness::progress::classify_codex_error(&params["turn"]["error"]),
             );
+            self.pending_approvals.clear();
             if self.completed.len() >= 64 {
                 self.completed.pop_front();
             }

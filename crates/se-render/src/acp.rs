@@ -138,3 +138,28 @@ pub(super) fn unread_attention_note(
         "    Unread inbox: {unread} {noun} unread while {label}; this agent has not read them yet."
     )
 }
+
+/// Render live pending Owner tool-approval requests with sanitized tool/summary
+/// text and exact copy-paste approve/deny commands.
+pub(super) fn pending_approvals(
+    approvals: &[se_core::ops::PendingApprovalView],
+    indent: &str,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    for item in approvals {
+        writeln!(
+            out,
+            "    {indent}Needs approval ({}): {} — {}",
+            se_types::terminal::line(&item.approval_id),
+            se_types::terminal::line(&item.tool),
+            se_types::terminal::line(&item.summary)
+        )?;
+        writeln!(
+            out,
+            "    {indent}Run: se approve {}  |  se deny {}",
+            se_types::terminal::line(&item.approval_id),
+            se_types::terminal::line(&item.approval_id)
+        )?;
+    }
+    Ok(())
+}

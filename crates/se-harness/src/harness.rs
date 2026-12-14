@@ -25,6 +25,20 @@ pub mod binding {
         Terminate,
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PendingApproval {
+        pub harness_request_id: String,
+        pub tool: String,
+        pub summary: String,
+        pub requested_at_us: i64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ApprovalDecision {
+        Approve,
+        Deny,
+    }
+
     #[derive(Clone, Copy, Default)]
     pub struct StopPolicy {
         pub signal: Option<Signal>,
@@ -42,6 +56,23 @@ pub mod binding {
         }
         fn policy_notice(&self) -> se_types::Result<Option<String>> {
             Ok(None)
+        }
+        fn pending_approvals(&self) -> se_types::Result<Vec<PendingApproval>> {
+            Ok(Vec::new())
+        }
+        fn resolve_approval<'a>(
+            &'a self,
+            _harness_request_id: &'a str,
+            _decision: ApprovalDecision,
+            _reason: Option<&'a str>,
+            _cx: crate::CallContext,
+        ) -> crate::HostFuture<'a, ()> {
+            Box::pin(async {
+                Err(SeError::invalid(
+                    "approval",
+                    "this provider binding has no pending approval queue",
+                ))
+            })
         }
     }
 }
@@ -255,9 +286,10 @@ pub type ProviderExitProof =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 /// One adapter's streams, retained through startup as well as a proven attach.
 /// Only the adapter modules construct it; empty and mixed bindings are impossible.
+#[derive(Clone)]
 pub struct HarnessBinding {
     #[cfg(feature = "listener")]
-    value: Box<dyn binding::AdapterBinding>,
+    value: Arc<dyn binding::AdapterBinding>,
     #[cfg(not(feature = "listener"))]
     _private: (),
 }
@@ -268,7 +300,7 @@ impl HarnessBinding {
         std::sync::Arc<T>: binding::AdapterBinding,
     {
         Self {
-            value: Box::new(binding),
+            value: Arc::new(binding),
         }
     }
 
@@ -305,6 +337,23 @@ impl HarnessBinding {
     #[cfg(feature = "listener")]
     pub fn policy_notice(&self) -> se_types::Result<Option<String>> {
         self.value.policy_notice()
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn pending_approvals(&self) -> se_types::Result<Vec<binding::PendingApproval>> {
+        self.value.pending_approvals()
+    }
+
+    #[cfg(feature = "listener")]
+    pub fn resolve_approval<'a>(
+        &'a self,
+        harness_request_id: &'a str,
+        decision: binding::ApprovalDecision,
+        reason: Option<&'a str>,
+        cx: CallContext,
+    ) -> HostFuture<'a, ()> {
+        self.value
+            .resolve_approval(harness_request_id, decision, reason, cx)
     }
 }
 

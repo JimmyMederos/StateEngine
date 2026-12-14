@@ -90,6 +90,7 @@ fn acp_row(
         ephemeral: false,
         retired: false,
         created_by: None,
+        pending_approvals: Vec::new(),
         resume_after: None,
     })
 }

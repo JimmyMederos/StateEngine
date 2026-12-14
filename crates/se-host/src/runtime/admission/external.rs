@@ -53,6 +53,17 @@ pub(crate) enum ExternalCall {
         lease: crate::external::ActiveLease,
         state: crate::external::ActivityState,
     },
+    ToolApprovalList {
+        project: Option<ProjectId>,
+        chief_home: Option<ProjectId>,
+    },
+    ToolApprovalDecide {
+        project: Option<ProjectId>,
+        chief_home: Option<ProjectId>,
+        target: String,
+        approve: bool,
+        reason: Option<String>,
+    },
 }
 
 impl ExternalCall {
@@ -61,7 +72,10 @@ impl ExternalCall {
     pub(crate) fn must_complete(&self) -> bool {
         matches!(
             self,
-            Self::Approve { .. } | Self::ApproveTarget { .. } | Self::Revoke { .. }
+            Self::Approve { .. }
+                | Self::ApproveTarget { .. }
+                | Self::Revoke { .. }
+                | Self::ToolApprovalDecide { .. }
         )
     }
 }
@@ -363,6 +377,42 @@ impl AdmissionContext {
                 } => self
                     .admit_session_activity(&mut pin, caller, project, agent)
                     .map(|lease| ExternalCall::SessionActivity { lease, state }),
+                ExternalRequest::ToolApprovalList { project } => {
+                    require_owner("approval.list")?;
+                    let chief_home = match project {
+                        Some(_) => self.coordination_home(&mut pin)?,
+                        None => None,
+                    };
+                    Ok(ExternalCall::ToolApprovalList {
+                        project,
+                        chief_home,
+                    })
+                }
+                ExternalRequest::ToolApprovalDecide {
+                    project,
+                    target,
+                    approve,
+                    reason,
+                } => {
+                    require_owner(if approve {
+                        "approval.approve"
+                    } else {
+                        "approval.deny"
+                    })?;
+                    let chief_home = match project {
+                        Some(_) if !target.starts_with("apr_") => {
+                            self.coordination_home(&mut pin)?
+                        }
+                        _ => None,
+                    };
+                    Ok(ExternalCall::ToolApprovalDecide {
+                        project,
+                        chief_home,
+                        target,
+                        approve,
+                        reason,
+                    })
+                }
             }
         })();
         crate::runtime::executor::close_read(res, pin.map_or(Ok(()), se_store::ReadPhase::close))

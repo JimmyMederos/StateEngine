@@ -16,6 +16,7 @@ pub struct Completion {
     wake: Mutex<Option<Weak<Notify>>>,
     failure: Mutex<Option<se_types::ErrorBody>>,
     context: Mutex<super::context::Context>,
+    approvals: Mutex<super::approval::ClaudeApprovals>,
 }
 impl Completion {
     pub fn offered(&self) -> Result<()> {
@@ -55,6 +56,28 @@ impl Completion {
                 )
             })
             .and_then(|frame| {
+                if frame.kind == "control_request" || frame.kind == "control_cancel_request" {
+                    if let Some(sid) = frame.session_id.as_deref()
+                        && sid != conversation.as_str()
+                    {
+                        return Err(SeError::invalid(
+                            "Claude approval signal",
+                            "the exact bound provider conversation",
+                        ));
+                    }
+                    let mut approvals = self.approvals.lock().map_err(|_| poisoned())?;
+                    let changed = if frame.kind == "control_request" {
+                        approvals.observe_control_request(line)?
+                    } else {
+                        approvals.observe_control_cancel(line)
+                    };
+                    drop(approvals);
+                    if changed && frame.kind == "control_cancel_request" {
+                        self.wake_only();
+                        return Ok(None);
+                    }
+                    return Ok(changed.then_some(false));
+                }
                 if frame.kind != "result" {
                     if frame.session_id.as_deref() == Some(conversation.as_str()) {
                         let mut progress = self.progress.lock().map_err(|_| poisoned())?;
@@ -73,6 +96,9 @@ impl Completion {
                         "Claude completion signal",
                         "the exact bound provider conversation",
                     ));
+                }
+                if let Ok(mut approvals) = self.approvals.lock() {
+                    approvals.clear();
                 }
                 self.observe_context(line, conversation);
                 let category = if frame.is_error {
@@ -118,6 +144,9 @@ impl Completion {
                 completed,
             });
         }
+        self.wake_only();
+    }
+    pub(super) fn wake_only(&self) {
         if let Ok(wake) = self.wake.lock()
             && let Some(wake) = wake.as_ref().and_then(Weak::upgrade)
         {
@@ -136,7 +165,7 @@ impl Completion {
     }
     pub fn arm(&self, wake: &Arc<Notify>) -> Result<()> {
         *self.wake.lock().map_err(|_| poisoned())? = Some(Arc::downgrade(wake));
-        if self.pending.lock().map_err(|_| poisoned())?.is_some() {
+        if self.pending.lock().map_err(|_| poisoned())?.is_some() || self.has_pending_approvals() {
             wake.notify_one();
         }
         Ok(())
@@ -147,6 +176,39 @@ impl Completion {
             return Err(error.into());
         }
         Ok(pending)
+    }
+    pub fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
+        Ok(self.approvals.lock().map_err(|_| poisoned())?.list())
+    }
+    pub fn has_pending_approvals(&self) -> bool {
+        self.approvals.lock().is_ok_and(|a| a.has_pending())
+    }
+    pub(super) fn begin_approval_response(
+        &self,
+        harness_request_id: &str,
+        decision: crate::harness::binding::ApprovalDecision,
+        reason: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        self.approvals
+            .lock()
+            .map_err(|_| poisoned())?
+            .begin_response(harness_request_id, decision, reason)
+    }
+    pub(super) fn rollback_approval_response(&self, harness_request_id: &str) -> Result<()> {
+        self.approvals
+            .lock()
+            .map_err(|_| poisoned())?
+            .rollback(harness_request_id);
+        self.wake_only();
+        Ok(())
+    }
+    pub(super) fn finish_approval_response(&self, harness_request_id: &str) -> Result<()> {
+        self.approvals
+            .lock()
+            .map_err(|_| poisoned())?
+            .finish(harness_request_id);
+        self.wake_only();
+        Ok(())
     }
 }
 

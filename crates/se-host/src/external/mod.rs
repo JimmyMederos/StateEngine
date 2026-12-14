@@ -114,6 +114,16 @@ pub enum ExternalRequest {
         agent: Option<String>,
         state: ActivityState,
     },
+    /// Owner lists live pending tool-approval requests across running agents.
+    ToolApprovalList { project: Option<ProjectId> },
+    /// Owner approves or denies a pending tool-approval request by `apr_...` ID
+    /// or unambiguous agent name/ID.
+    ToolApprovalDecide {
+        project: Option<ProjectId>,
+        target: String,
+        approve: bool,
+        reason: Option<String>,
+    },
 }
 
 /// Turn state an external seat's runner reports for its agent.
@@ -151,6 +161,24 @@ impl ExternalRequest {
                 Ok(())
             }
             Self::SessionActivity { agent, .. } => validate_seat_selector(agent.as_deref()),
+            Self::ToolApprovalList { .. } => Ok(()),
+            Self::ToolApprovalDecide { target, reason, .. } => {
+                if target.is_empty() || target.len() > 128 || target.chars().any(char::is_control) {
+                    return Err(SeError::invalid(
+                        "approval target",
+                        "a pending `apr_...` ID or an agent name/ID without control characters",
+                    ));
+                }
+                if let Some(reason) = reason
+                    && (reason.len() > 512 || reason.chars().any(char::is_control))
+                {
+                    return Err(SeError::invalid(
+                        "approval reason",
+                        "at most 512 bytes without control characters",
+                    ));
+                }
+                Ok(())
+            }
             Self::MailWait {
                 agent,
                 after,
@@ -323,4 +351,15 @@ pub struct ExternalSessionActivityOutput {
     /// True when an `idle` report ended a busy turn, so the next wait decides
     /// from live unread mail.
     pub turn_ended: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolApprovalListOutput {
+    pub approvals: Vec<se_core::ops::PendingApprovalView>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolApprovalDecideOutput {
+    pub approval: se_core::ops::PendingApprovalView,
+    pub decision: String,
 }

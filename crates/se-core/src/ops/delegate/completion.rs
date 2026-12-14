@@ -180,3 +180,53 @@ fn clip_utf8(text: &str, max_bytes: usize) -> String {
     }
     format!("{}...", &text[..end])
 }
+
+/// Facts needed to notify the Owner that a running agent needs tool approval.
+pub struct ApprovalNoticeInput {
+    pub approval_id: String,
+    pub agent: Named<AgentId>,
+    pub owner: se_types::HumanId,
+    pub provider: se_store::Provider,
+    pub tool: String,
+    pub summary: String,
+}
+
+/// Build one `Door::Host` mail batch notifying the Owner of a pending approval,
+/// keyed deterministically on `approval_id`.
+pub fn approval_notice_batch<R: Snapshot>(
+    kernel: &Kernel,
+    input: ApprovalNoticeInput,
+    cx: &mut Cx<'_, R>,
+) -> Result<AtomicBatch> {
+    let key: IdempotencyKey = format!("approval-request-{}", input.approval_id).parse()?;
+    let text = format!(
+        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}\nApprove: se approve {}\nDeny:    se deny {}",
+        input.agent.name,
+        input.agent.id,
+        input.provider.id(),
+        input.tool,
+        input.summary,
+        input.approval_id,
+        input.approval_id
+    );
+    let notice = EventBody::MessageSent {
+        message: kernel.facts()?.message.clone(),
+        recipient: Actor::Human(input.owner),
+        kind: "blocker".into(),
+        body: InputText::Inline(text),
+        refs: Vec::new(),
+        reply_to: None,
+        quiet: false,
+    };
+    process_commit::batch(
+        kernel,
+        "approval.notify",
+        key,
+        serde_json::json!({
+            "approval_id": input.approval_id,
+            "agent": input.agent.id,
+        }),
+        vec![notice],
+        cx,
+    )
+}

@@ -481,9 +481,16 @@ impl LaunchCoordinator {
             http: Sha256::digest(bearer.expose()).into(),
         };
         let live_configuration = self.live_configuration();
+        let mut permissions = live_configuration
+            .launch_permissions(&plan.profile.named_profile, plan.profile.provider.into())?;
+        if plan.remote.is_some()
+            || matches!(work.admission.actor, se_store::Actor::Remote(_))
+            || plan.resolved.approval == se_config::config_policy::Approval::Never
+        {
+            permissions.approval = se_config::config_policy::ApprovalMode::NonInteractive;
+        }
         let request = HarnessRequest {
-            permissions: live_configuration
-                .launch_permissions(&plan.profile.named_profile, plan.profile.provider.into())?,
+            permissions,
             identity: SessionIdentity {
                 project: plan.project.id.clone(),
                 agent: plan.agent.id.clone(),

@@ -70,19 +70,7 @@ pub(crate) async fn execute(
         ExternalCall::List {
             project,
             chief_home,
-        } => {
-            lifecycle::reconcile_expired_leases(router, project.as_ref()).await?;
-            if chief_home.is_some() {
-                lifecycle::reconcile_expired_leases(router, chief_home.as_ref()).await?;
-            }
-            let now_us = crate::runtime::start::now_unix_micros()?;
-            let scope = (project.as_ref(), chief_home.as_ref());
-            let output = router.execution.external.list(scope, now_us)?;
-            Ok(DispatchOutput::plain(encode(
-                "se.external-list/v1",
-                &output,
-            )?))
-        }
+        } => execute_list(router, project.as_ref(), chief_home.as_ref()).await,
         ExternalCall::Approve { claim_id } => {
             approved(lifecycle::approve_claim(router, &claim_id, deadline, shutdown).await?)
         }
@@ -117,25 +105,112 @@ pub(crate) async fn execute(
         } => mail_waited(
             wait::wait_seat_mail(router, (project, agent), after, timeout_ms, shutdown).await?,
         ),
+        ExternalCall::ToolApprovalList {
+            project,
+            chief_home,
+        } => execute_tool_approval_list(router, project.as_ref(), chief_home.as_ref()),
+        ExternalCall::ToolApprovalDecide {
+            project,
+            chief_home,
+            target,
+            approve,
+            reason,
+        } => {
+            execute_tool_approval_decide(
+                router,
+                (project.as_ref(), chief_home.as_ref()),
+                &target,
+                approve,
+                reason.as_deref(),
+                deadline,
+            )
+            .await
+        }
         ExternalCall::SessionActivity { lease, state } => {
-            let now_us = crate::runtime::start::now_unix_micros()?;
-            let previous = router
-                .execution
-                .external
-                .report_activity(&lease, state, now_us)?
-                .ok_or_else(inactive_seat)?;
-            Ok(DispatchOutput::plain(encode(
-                "se.session-activity/v1",
-                &ExternalSessionActivityOutput {
-                    project_id: lease.project_id,
-                    agent_id: lease.agent_id,
-                    session_id: lease.session_id,
-                    state,
-                    turn_ended: state == ActivityState::Idle && previous == activity::Phase::Busy,
-                },
-            )?))
+            execute_session_activity(router, lease, state)
         }
     }
+}
+
+async fn execute_list(
+    router: &HostedRouter,
+    project: Option<&se_types::ProjectId>,
+    chief_home: Option<&se_types::ProjectId>,
+) -> Result<DispatchOutput> {
+    lifecycle::reconcile_expired_leases(router, project).await?;
+    if chief_home.is_some() {
+        lifecycle::reconcile_expired_leases(router, chief_home).await?;
+    }
+    let now_us = crate::runtime::start::now_unix_micros()?;
+    let output = router
+        .execution
+        .external
+        .list((project, chief_home), now_us)?;
+    Ok(DispatchOutput::plain(encode(
+        "se.external-list/v1",
+        &output,
+    )?))
+}
+
+fn execute_session_activity(
+    router: &HostedRouter,
+    lease: ActiveLease,
+    state: ActivityState,
+) -> Result<DispatchOutput> {
+    let now_us = crate::runtime::start::now_unix_micros()?;
+    let previous = router
+        .execution
+        .external
+        .report_activity(&lease, state, now_us)?
+        .ok_or_else(inactive_seat)?;
+    Ok(DispatchOutput::plain(encode(
+        "se.session-activity/v1",
+        &ExternalSessionActivityOutput {
+            project_id: lease.project_id,
+            agent_id: lease.agent_id,
+            session_id: lease.session_id,
+            state,
+            turn_ended: state == ActivityState::Idle && previous == activity::Phase::Busy,
+        },
+    )?))
+}
+
+fn execute_tool_approval_list(
+    router: &HostedRouter,
+    project: Option<&se_types::ProjectId>,
+    chief_home: Option<&se_types::ProjectId>,
+) -> Result<DispatchOutput> {
+    let custody = router.execution.custody.get().ok_or_else(|| {
+        SeError::invalid("approval", "a live host coordinator with an approval queue")
+    })?;
+    let approvals = custody.list_approvals(project, chief_home)?;
+    Ok(DispatchOutput::plain(encode(
+        "se.approval-list/v1",
+        &ToolApprovalListOutput { approvals },
+    )?))
+}
+
+async fn execute_tool_approval_decide(
+    router: &HostedRouter,
+    scope: (Option<&se_types::ProjectId>, Option<&se_types::ProjectId>),
+    target: &str,
+    approve: bool,
+    reason: Option<&str>,
+    deadline: &Deadline,
+) -> Result<DispatchOutput> {
+    let custody = router.execution.custody.get().ok_or_else(|| {
+        SeError::invalid("approval", "a live host coordinator with an approval queue")
+    })?;
+    let approval = custody
+        .decide_approval(scope.0, scope.1, target, approve, reason, deadline)
+        .await?;
+    Ok(DispatchOutput::plain(encode(
+        "se.approval-decide/v1",
+        &ToolApprovalDecideOutput {
+            approval,
+            decision: if approve { "approved" } else { "denied" }.into(),
+        },
+    )?))
 }
 
 async fn execute_claim_wait(

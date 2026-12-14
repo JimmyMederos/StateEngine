@@ -159,7 +159,7 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         Approval::Never,
         false,
     )?;
-    assert!(acp_default.contains("blocks protocol fetch calls only (no OS shell firewall"));
+    assert!(acp_default.contains("Owner approval via se approve / se deny (no OS shell firewall)"));
 
     let grapt_default = render_launch(
         Provider::Grapt,

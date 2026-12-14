@@ -31,13 +31,13 @@ macro_rules! with_harness_registry {
                 id: "claude", title: "Claude Code", selection_title: "Claude Code",
                 driver: "claude-stream-json", command: "claude",
                 selectable: true, seed_profile: false,
-                detached_no_approval: true
+                detached_no_approval: false
             };
             Codex codex [] [] [] {
                 id: "codex", title: "Codex", selection_title: "Codex",
                 driver: "codex-app-server", command: "codex",
                 selectable: true, seed_profile: false,
-                detached_no_approval: true
+                detached_no_approval: false
             };
             Grapt grapt [] [#[serde(skip_serializing_if = "is_default_provider")]] ["secode" "SeCode"] {
                 id: "grapt", title: "Grapt", selection_title: "Grapt",
@@ -49,7 +49,7 @@ macro_rules! with_harness_registry {
                 id: "acp", title: "ACP harness", selection_title: "Configured protocol agent",
                 driver: "acp-stdio", command: "",
                 selectable: false, seed_profile: false,
-                detached_no_approval: true
+                detached_no_approval: false
             };
         }
     };

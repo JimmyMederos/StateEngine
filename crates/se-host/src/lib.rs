@@ -22,6 +22,8 @@ mod acp_session_independent;
 mod acp_transport_independent;
 pub mod adoption;
 #[cfg(feature = "listener")]
+pub(crate) mod approvals;
+#[cfg(feature = "listener")]
 mod chief;
 pub mod client;
 pub mod events;

@@ -99,9 +99,31 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         deadline: &'a Deadline,
     ) -> HostFuture<'a, AnyOutput> {
         Box::pin(async move {
-            self.observe_provider_output(
-                self.observe_acp_output(self.observe_grapt_output(output, deadline).await?)?,
-            )
+            let output = self.observe_grapt_output(output, deadline).await?;
+            let output = self.observe_acp_output(output)?;
+            let output = self.observe_approvals_output(output)?;
+            self.observe_provider_output(output)
+        })
+    }
+    fn list_approvals(
+        &self,
+        project: Option<&se_types::ProjectId>,
+        chief_home: Option<&se_types::ProjectId>,
+    ) -> se_types::Result<Vec<se_core::ops::PendingApprovalView>> {
+        self.list_pending_approvals(project, chief_home)
+    }
+    fn decide_approval<'a>(
+        &'a self,
+        project: Option<&'a se_types::ProjectId>,
+        chief_home: Option<&'a se_types::ProjectId>,
+        target: &'a str,
+        approve: bool,
+        reason: Option<&'a str>,
+        deadline: &'a Deadline,
+    ) -> HostFuture<'a, se_core::ops::PendingApprovalView> {
+        Box::pin(async move {
+            self.resolve_pending_approval(project, chief_home, target, approve, reason, deadline)
+                .await
         })
     }
 
@@ -254,7 +276,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
             match plan {
                 CustodyPlan::ObserveStatus(input) => {
                     let output = self.status(input, admission, deadline).await?;
-                    self.observe_provider_output(self.observe_grapt_output(output, deadline).await?)
+                    crate::CustodyExecutor::observe_output(self, output, deadline).await
                 }
                 CustodyPlan::Launch(plan) => self
                     .launch(*plan, admission, deadline)
@@ -286,5 +308,191 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
                 )),
             }
         })
+    }
+}
+
+impl LaunchCoordinator {
+    pub(super) async fn sync_approvals(
+        &self,
+        state: &owned::Work,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let Some(binding) = &state.binding else {
+            return Ok(());
+        };
+        let current = binding.pending_approvals()?;
+        let scope = crate::approvals::BindingScope {
+            project_id: &state.meta.project.id,
+            agent_id: &state.meta.agent.id,
+            agent_name: &state.meta.agent.name,
+            session_id: &state.meta.session,
+            provider: se_types::Provider::from(state.meta.provider),
+        };
+        let unnotified = self.approvals.sync_binding(&scope, &current)?;
+        for view in unnotified {
+            let admission = self.owner_project_admission(&state.meta.project.id);
+            let owner = state.meta.owner.clone();
+            let provider = state.meta.provider;
+            let approval_id = view.approval_id.clone();
+            let input = se_core::ops::delegate::ApprovalNoticeInput {
+                approval_id: view.approval_id,
+                agent: se_types::Named {
+                    id: view.agent_id,
+                    name: view.agent_name,
+                },
+                owner,
+                provider,
+                tool: view.tool,
+                summary: view.summary,
+            };
+            let stage = deadline.stage(std::time::Duration::from_secs(5))?;
+            self.store
+                .commit(admission, &stage, None, move |kernel, cx| {
+                    se_core::ops::delegate::approval_notice_batch(kernel, input, cx)
+                })
+                .await?;
+            self.approvals.mark_notified(&approval_id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn observe_approvals_output(&self, mut output: AnyOutput) -> Result<AnyOutput> {
+        match &mut output {
+            AnyOutput::AgentShow(value) => {
+                if let se_types::Read::Present { value } = &mut value.value.agent {
+                    value.pending_approvals = self
+                        .approvals
+                        .for_agent(&value.id, value.session.session_id.as_ref())?;
+                }
+            }
+            AnyOutput::AgentList(value) => {
+                value.value.page = self.attach_approvals_page(&value.value.page)?;
+            }
+            AnyOutput::ProjectStatus(value) => {
+                if let Some(page) = &value.value.agents {
+                    value.value.agents = Some(self.attach_approvals_page(page)?);
+                }
+            }
+            _ => {}
+        }
+        Ok(output)
+    }
+
+    fn attach_approvals_page(
+        &self,
+        page: &se_types::Page<se_core::ops::AgentRow>,
+    ) -> Result<se_types::Page<se_core::ops::AgentRow>> {
+        let mut rows = page.items().to_vec();
+        for row in &mut rows {
+            row.pending_approvals = self
+                .approvals
+                .for_agent(&row.id, row.session.session_id.as_ref())?;
+        }
+        let fields = page
+            .window()
+            .fields()
+            .cloned()
+            .ok_or_else(|| error("approval status page", "page accounting unavailable"))?;
+        se_types::Page::fit(rows, fields, page.next().cloned(), |row| {
+            row.resume_after.clone()
+        })
+    }
+
+    pub(super) fn list_pending_approvals(
+        &self,
+        project: Option<&se_types::ProjectId>,
+        chief_home: Option<&se_types::ProjectId>,
+    ) -> Result<Vec<se_core::ops::PendingApprovalView>> {
+        self.approvals.list(project, chief_home)
+    }
+
+    pub(super) async fn resolve_pending_approval(
+        &self,
+        project: Option<&se_types::ProjectId>,
+        chief_home: Option<&se_types::ProjectId>,
+        target: &str,
+        approve: bool,
+        reason: Option<&str>,
+        deadline: &Deadline,
+    ) -> Result<se_core::ops::PendingApprovalView> {
+        use std::sync::atomic::Ordering;
+        struct InFlightGuard<'a> {
+            registry: &'a crate::approvals::ApprovalRegistry,
+            id: String,
+            committed: bool,
+        }
+        impl InFlightGuard<'_> {
+            fn commit(mut self) {
+                self.committed = true;
+                self.registry.finish_decision(&self.id);
+            }
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.committed {
+                    self.registry.cancel_decision(&self.id);
+                }
+            }
+        }
+        let chosen = self.approvals.begin_decision(project, chief_home, target)?;
+        let guard = InFlightGuard {
+            registry: &self.approvals,
+            id: chosen.approval_id.clone(),
+            committed: false,
+        };
+        let job = {
+            let jobs = self
+                .jobs
+                .0
+                .lock()
+                .map_err(|_| error("approval dispatch", "launch registry is poisoned"))?;
+            jobs.values()
+                .find(|job| {
+                    !job.settled.load(Ordering::Acquire)
+                        && job.session == chosen.session_id
+                        && job.target == (chosen.project_id.clone(), chosen.agent_id.clone())
+                })
+                .cloned()
+        };
+        let Some(job) = job else {
+            guard.commit();
+            return Err(se_types::SeError::invalid(
+                "approval session",
+                "a still-running session for this approval; the agent has already exited",
+            ));
+        };
+        let binding = {
+            let state = crate::runtime::pool::within(deadline, job.state.lock()).await?;
+            state.binding.clone()
+        };
+        let Some(binding) = binding else {
+            guard.commit();
+            return Err(se_types::SeError::invalid(
+                "approval binding",
+                "an active provider binding for this session",
+            ));
+        };
+        let decision = if approve {
+            crate::harness::binding::ApprovalDecision::Approve
+        } else {
+            crate::harness::binding::ApprovalDecision::Deny
+        };
+        let stage = deadline.stage(std::time::Duration::from_secs(15))?;
+        let cx = crate::CallContext::new(self.capability_admission.generation, stage.remaining()?);
+        let result = binding
+            .resolve_approval(&chosen.harness_request_id, decision, reason, cx)
+            .await;
+        let still_pending = result.is_err()
+            && binding.pending_approvals().is_ok_and(|items| {
+                items
+                    .iter()
+                    .any(|p| p.harness_request_id == chosen.harness_request_id)
+            });
+        if !still_pending {
+            guard.commit();
+        }
+        job.wake.event.notify_one();
+        result?;
+        Ok(chosen.view)
     }
 }

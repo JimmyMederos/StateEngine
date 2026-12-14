@@ -543,7 +543,8 @@ impl AdapterBinding for Arc<Binding> {
             idle: Some(
                 observed.active_input.is_none()
                     && !observed.cancelling
-                    && observed.failure.is_none(),
+                    && observed.failure.is_none()
+                    && observed.permissions.is_empty(),
             ),
             mail_pending: completed,
             capture_pending: (completed && capture) || active_pending || failure_pending,
@@ -581,6 +582,22 @@ impl AdapterBinding for Arc<Binding> {
     }
     fn policy_notice(&self) -> Result<Option<String>> {
         Ok(Some(self.session.observe()?.policy_notice.into()))
+    }
+    fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
+        self.session.pending_approvals()
+    }
+    fn resolve_approval<'a>(
+        &'a self,
+        harness_request_id: &'a str,
+        decision: crate::harness::binding::ApprovalDecision,
+        reason: Option<&'a str>,
+        cx: CallContext,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            self.session
+                .resolve_approval(harness_request_id, decision, reason, cx)
+                .await
+        })
     }
 }
 

@@ -36,7 +36,11 @@ fn build_thread(
         },
     };
     let request = HarnessRequest {
-        permissions: LaunchPermissions { preset, network },
+        permissions: LaunchPermissions {
+            preset,
+            network,
+            ..Default::default()
+        },
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -141,6 +145,7 @@ fn codex_git_write_workspace_profile_omits_git_readonly_note() -> Check {
         permissions: LaunchPermissions {
             preset: Preset::Default,
             network: false,
+            ..Default::default()
         },
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,

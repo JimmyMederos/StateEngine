@@ -173,6 +173,11 @@ pub fn notification(method: &str, params: Value) -> Result<Vec<u8>> {
     frame(&json!({"method": method, "params": params}))
 }
 
+/// Answer a server-initiated JSON-RPC request with a typed result object.
+pub fn response(id: &RequestId, result: Value) -> Result<Vec<u8>> {
+    frame(&json!({"id": id, "result": result}))
+}
+
 /// Refuse unsupported approval/input requests explicitly. An RPC error is
 /// protocol completion only; it is neither a turn-completed nor an exit fact.
 pub fn refusal(id: &RequestId, message: &str) -> Result<Vec<u8>> {

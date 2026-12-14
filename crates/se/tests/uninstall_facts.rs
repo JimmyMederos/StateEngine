@@ -1,19 +1,5 @@
-#![allow(
-    dead_code,
-    reason = "The actual human renderer shares other CLI renderers."
-)]
-#[path = "../../se-render/src/acp.rs"]
-mod acp;
 #[path = "../../test-support/directory.rs"]
 mod cleanup_directory;
-#[path = "../../se-render/src/labels.rs"]
-mod labels;
-#[path = "../../se-render/src/read.rs"]
-mod read;
-#[path = "../../se-render/src/write.rs"]
-mod render_write;
-#[path = "../../se-render/src/transcript.rs"]
-mod transcript;
 use se_core::ops::{AnyOutput, installation::*, outputs::*};
 use se_proc::{NativeStateFiles, OwnedFile};
 use se_types::{IdempotencyKey, Read};
@@ -195,7 +181,7 @@ impl Facts {
                     && matches!(entry.outcome, DirectoryOutcome::Pending))
         );
         let mut human = Vec::new();
-        render_write::uninstall(&output, &mut human)?;
+        se_render::output(&AnyOutput::from(output.clone()), false, false, &mut human)?;
         let human = String::from_utf8(human)?;
         for text in [
             "removed-asset: removed",
@@ -327,7 +313,7 @@ fn deferred_report_preserves_facts_and_omits_the_dead_image_retry() -> Check {
         f.effects.clone(),
     )?;
     let mut text = Vec::new();
-    render_write::uninstall_deferred(&output, &mut text)?;
+    se_render::uninstall_deferred(&output, &mut text)?;
     let text = String::from_utf8(text)?;
     for fact in [
         "removed-asset: removed",
