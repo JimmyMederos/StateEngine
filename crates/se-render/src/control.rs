@@ -119,7 +119,7 @@ fn headless_preset_note_for(
             "reads and searches only; file edits and shell commands are refused (no interactive approval in headless mode)"
         }
         (Provider::Acp, Preset::Default) => {
-            "edits files and runs workspace commands automatically; third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
+            "edits files and runs workspace commands automatically; when the harness asks permission, third-party MCP tools are refused and network off blocks protocol fetch calls only (no OS shell firewall; no interactive approval in headless mode)"
         }
         (Provider::Acp, Preset::Full) => {
             "edits files, runs shell commands, and approves tool calls automatically; network off blocks protocol fetch calls only (no OS shell firewall; no sandbox bypass)"

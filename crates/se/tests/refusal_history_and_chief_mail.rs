@@ -343,6 +343,10 @@ fn setup_refusal_worker(root: &Path, home: &Path, repo: &Path) -> Check {
             "--arg=refuse",
         ],
     )?;
+    let cfg_path = home.join("config.toml");
+    let mut cfg = fs::read_to_string(&cfg_path)?;
+    cfg.push_str("\n[harnesses.refuse-acp.permissions.locked]\narguments = []\nmode = \"\"\n");
+    fs::write(&cfg_path, cfg)?;
     let _agent = run_se_json(
         home,
         repo,

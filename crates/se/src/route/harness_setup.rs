@@ -100,8 +100,6 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
         permissions: BTreeMap::from([
             ("default".into(), PermissionChoice::default()),
             ("full".into(), PermissionChoice::default()),
-            ("locked".into(), PermissionChoice::default()),
-            (profile.clone(), PermissionChoice::default()),
         ]),
     };
     if cx.config.value.harnesses.contains_key(&input.name) {

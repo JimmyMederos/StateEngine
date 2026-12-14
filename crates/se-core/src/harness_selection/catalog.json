@@ -25,11 +25,6 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
@@ -76,11 +71,6 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
@@ -111,11 +101,6 @@
       "unadvertised_http_mcp": true,
       "permissions": {
         "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
-        "locked": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -156,16 +141,16 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {
-            "OPENCODE_CONFIG_CONTENT": "{\"permissions\":[{\"action\":\"*\",\"resource\":\"**\",\"effect\":\"ask\"},{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"ask\"}],\"permission\":{\"*\":\"ask\"}}"
-          },
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {
+            "OPENCODE_CONFIG_CONTENT": "{\"permission\":\"ask\"}"
+          },
           "mode": ""
         }
       }
@@ -199,15 +184,18 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [
+            "--approval-mode",
+            "default"
+          ],
+          "environment": {},
+          "mode": "default"
         }
       },
       "model_arguments": [
@@ -244,11 +232,6 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
@@ -272,11 +255,6 @@
       ],
       "permissions": {
         "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
-        "locked": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -308,11 +286,6 @@
       ],
       "permissions": {
         "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
-        "locked": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -352,11 +325,6 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
@@ -381,11 +349,6 @@
       ],
       "permissions": {
         "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
-        "locked": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -419,11 +382,6 @@
       ],
       "permissions": {
         "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
-        "locked": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -464,11 +422,6 @@
           "environment": {},
           "mode": ""
         },
-        "locked": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
@@ -496,11 +449,6 @@
       ],
       "permissions": {
         "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
-        "locked": {
           "arguments": [],
           "environment": {},
           "mode": ""

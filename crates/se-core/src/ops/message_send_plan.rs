@@ -114,28 +114,41 @@ fn chief_mail_refusal<R: Snapshot>(
         se_store::AttachedChiefMatch::NoMatch { .. } => return Ok(None),
     };
     let next_step = match &cx.admission.actor {
-        Actor::Human(_) => match owner_target {
-            Some((home, chief)) => {
-                let mut argv = vec!["se".to_owned()];
-                if let Some(home_arg) = command_home.and_then(super::AgentCommand::home_argument) {
-                    argv.extend(["--home".to_owned(), home_arg.to_owned()]);
+        Actor::Human(_) => {
+            const FALLBACK: &str = "Mail the Chief of Staff in its coordination home (see se chief show for the home ID), or attach this project with se chief attach <project>.";
+            match owner_target {
+                Some((home, chief)) => {
+                    let home_arg = match command_home {
+                        Some(path) => {
+                            super::AgentCommand::home_argument(path).map(|arg| Some(arg.to_owned()))
+                        }
+                        None => Some(None),
+                    };
+                    home_arg
+                        .and_then(|opt_home| {
+                            let mut argv = vec!["se".to_owned()];
+                            if let Some(arg) = opt_home {
+                                argv.extend(["--home".to_owned(), arg]);
+                            }
+                            argv.extend([
+                                "--project".to_owned(),
+                                home.to_string(),
+                                "msg".to_owned(),
+                                "send".to_owned(),
+                                chief.clone(),
+                            ]);
+                            super::AgentCommand::from_argv(argv).map(|c| {
+                                format!(
+                                    "Mail the Chief of Staff in its coordination home instead: {} (or direct this project's captain with se chief send).",
+                                    c.command
+                                )
+                            })
+                        })
+                        .unwrap_or_else(|| FALLBACK.into())
                 }
-                argv.extend([
-                    "--project".to_owned(),
-                    home.to_string(),
-                    "msg".to_owned(),
-                    "send".to_owned(),
-                    chief.clone(),
-                ]);
-                let cmd = super::AgentCommand::from_argv(argv)
-                    .map(|c| c.command)
-                    .unwrap_or_else(|| format!("se --project {home} msg send {chief}"));
-                format!(
-                    "Mail the Chief of Staff in its coordination home instead: {cmd} (or direct this project's captain with se chief send)."
-                )
+                None => FALLBACK.into(),
             }
-            None => "Mail the Chief of Staff in its coordination home (see se chief show for the home ID), or attach this project with se chief attach <project>.".into(),
-        },
+        }
         Actor::Agent(_) => {
             let active =
                 super::captain::active_captain(cx, scope::COMMITTED_READ_RECOVERY)?;
