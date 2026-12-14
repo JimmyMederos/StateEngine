@@ -170,7 +170,21 @@ impl ConfigFile {
             });
         };
         let descriptor = self.harness(name)?;
-        let permission = descriptor.permissions.get(profile).ok_or_else(|| invalid("harness permission", &format!("descriptor {name:?} has no mapping for launch profile {profile:?}; select a mapped profile or add its native harness permission choice")))?;
+        let permission = descriptor
+            .permissions
+            .get(profile)
+            .or_else(|| {
+                let resolved = self.resolve_profile(profile, Provider::Acp, true).ok()?;
+                descriptor.permissions.get(resolved.preset.name())
+            })
+            .ok_or_else(|| {
+                invalid(
+                    "harness permission",
+                    &format!(
+                        "descriptor {name:?} has no mapping for launch profile {profile:?}; add [harnesses.{name}.permissions.{profile}] in config.toml or select a mapped profile"
+                    ),
+                )
+            })?;
         let mut arguments = descriptor.arguments.clone();
         arguments.extend(permission.arguments.clone());
         Ok(InvocationSettings {

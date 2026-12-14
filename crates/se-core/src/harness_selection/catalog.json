@@ -24,6 +24,16 @@
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
         }
       },
       "model_arguments": [
@@ -65,6 +75,16 @@
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
         }
       }
     },
@@ -91,6 +111,16 @@
       "unadvertised_http_mcp": true,
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -125,6 +155,18 @@
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {
+            "OPENCODE_CONFIG_CONTENT": "{\"permissions\":[{\"action\":\"*\",\"resource\":\"**\",\"effect\":\"ask\"},{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"ask\"}],\"permission\":{\"*\":\"ask\"}}"
+          },
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
         }
       }
     },
@@ -153,6 +195,16 @@
       ],
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -191,6 +243,16 @@
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
         }
       }
     },
@@ -210,6 +272,16 @@
       ],
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -236,6 +308,16 @@
       ],
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -269,6 +351,16 @@
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
         }
       }
     },
@@ -289,6 +381,16 @@
       ],
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -317,6 +419,16 @@
       ],
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""
@@ -351,6 +463,16 @@
           "arguments": [],
           "environment": {},
           "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
         }
       }
     },
@@ -374,6 +496,16 @@
       ],
       "permissions": {
         "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
           "arguments": [],
           "environment": {},
           "mode": ""

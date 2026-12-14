@@ -82,17 +82,21 @@ fn prepare_preset_with_profile(
     }
     let mut updated = base.clone();
     let mut descriptor = preset.descriptor.clone();
-    let native = descriptor.permissions.remove("default").ok_or_else(|| {
-        SeError::invalid(
-            "harness catalogue",
-            "an announced native permission default",
-        )
-    })?;
+    let native = descriptor
+        .permissions
+        .get("default")
+        .cloned()
+        .ok_or_else(|| {
+            SeError::invalid(
+                "harness catalogue",
+                "an announced native permission default",
+            )
+        })?;
     let (profile, profile_changed) = match fixed_profile {
         Some(existing) => (existing.to_owned(), false),
         None => protocol_profile(&mut updated)?,
     };
-    descriptor.permissions.insert(profile, native);
+    descriptor.permissions.entry(profile).or_insert(native);
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
     let (executable, script) = resolve_preset(&updated, name, preset, config_file)?;
@@ -381,7 +385,12 @@ fn add_harness_blocking(
         environment: input.environment.clone(),
         model_environment: None,
         unadvertised_http_mcp: false,
-        permissions: BTreeMap::from([(profile.clone(), PermissionChoice::default())]),
+        permissions: BTreeMap::from([
+            ("default".into(), PermissionChoice::default()),
+            ("full".into(), PermissionChoice::default()),
+            ("locked".into(), PermissionChoice::default()),
+            (profile.clone(), PermissionChoice::default()),
+        ]),
     };
     let mut proposed = observed.clone();
     proposed

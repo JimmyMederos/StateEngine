@@ -97,7 +97,12 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
         environment: input.environment.clone(),
         model_environment: None,
         unadvertised_http_mcp: false,
-        permissions: BTreeMap::from([(profile.clone(), PermissionChoice::default())]),
+        permissions: BTreeMap::from([
+            ("default".into(), PermissionChoice::default()),
+            ("full".into(), PermissionChoice::default()),
+            ("locked".into(), PermissionChoice::default()),
+            (profile.clone(), PermissionChoice::default()),
+        ]),
     };
     if cx.config.value.harnesses.contains_key(&input.name) {
         return Err(SeError::invalid(

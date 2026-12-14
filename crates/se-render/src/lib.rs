@@ -230,16 +230,9 @@ fn render_control_and_session(
         (HumanKind::Launch, AnyOutput::AgentLaunch(v)) => control::launch_at(&v.value, home, out),
         (HumanKind::Stop, AnyOutput::AgentStop(v)) => stop::output(&v.value, out),
         (HumanKind::Wake, AnyOutput::AgentWake(v)) => wake::output(&v.value, out),
-        (HumanKind::DelegateStart, AnyOutput::DelegateStart(v)) => writeln!(
-            out,
-            "Delegated {} ({}) on {} [profile {}, ttl {}s]\nSession: {}",
-            v.value.name,
-            v.value.agent_id,
-            labels::provider(v.value.provider),
-            v.value.profile,
-            v.value.ttl_seconds,
-            v.value.session_id
-        ),
+        (HumanKind::DelegateStart, AnyOutput::DelegateStart(v)) => {
+            control::delegate_start(&v.value, home, out)
+        }
         (HumanKind::DelegateCancel, AnyOutput::DelegateCancel(v)) => writeln!(
             out,
             "Cancelled temporary agent {} ({}): retired={}, stopped_lifecycle={}",
