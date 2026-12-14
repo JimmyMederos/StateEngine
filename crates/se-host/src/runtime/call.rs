@@ -133,6 +133,27 @@ pub trait CustodyExecutor: Send + Sync {
     ) -> crate::HostFuture<'a, se_core::ops::AnyOutput> {
         Box::pin(async move { Ok(output) })
     }
+    fn list_approvals(
+        &self,
+        _project: Option<&se_types::ProjectId>,
+    ) -> se_types::Result<Vec<se_core::ops::PendingApprovalView>> {
+        Ok(Vec::new())
+    }
+    fn decide_approval<'a>(
+        &'a self,
+        _project: Option<&'a se_types::ProjectId>,
+        _target: &'a str,
+        _approve: bool,
+        _reason: Option<&'a str>,
+        _deadline: &'a Deadline,
+    ) -> crate::HostFuture<'a, se_core::ops::PendingApprovalView> {
+        Box::pin(async {
+            Err(se_types::SeError::invalid(
+                "approval",
+                "a live host coordinator with an active approval queue",
+            ))
+        })
+    }
 
     #[cfg(feature = "remote")]
     fn refresh_remote<'a>(&'a self, _deadline: &'a Deadline) -> crate::HostFuture<'a, ()> {

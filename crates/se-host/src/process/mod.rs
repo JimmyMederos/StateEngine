@@ -149,6 +149,7 @@ pub struct LaunchCoordinator {
     delegate_create_lock: tokio::sync::Mutex<()>,
     delegation_locks: DelegationLocks,
     agent_launch_locks: AgentLaunchLocks,
+    approvals: Arc<crate::approvals::ApprovalRegistry>,
 }
 struct ProviderHarnesses {
     claude: Arc<ClaudeHarness>,
@@ -177,6 +178,8 @@ impl LaunchCoordinator {
     }
     /// Count a job's lifecycle as over, once.
     fn settle(&self, job: &supervisor::Job) {
+        self.approvals
+            .prune_session(&job.target.0, &job.target.1, &job.session);
         if !job.settled.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.dec_activity();
         }
@@ -297,6 +300,7 @@ impl LaunchCoordinator {
             delegate_create_lock: tokio::sync::Mutex::new(()),
             delegation_locks: std::sync::Mutex::default(),
             agent_launch_locks: std::sync::Mutex::default(),
+            approvals: Arc::new(crate::approvals::ApprovalRegistry::default()),
         }))
     }
 

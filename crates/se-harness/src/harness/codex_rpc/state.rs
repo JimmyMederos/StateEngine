@@ -34,6 +34,7 @@ pub(super) struct State {
     pub canonical_bytes: usize,
     pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
+    pub(super) pending_approvals: BTreeMap<String, super::approval::PendingCodexApproval>,
 }
 #[derive(Default)]
 pub struct Completion {
@@ -259,6 +260,21 @@ impl State {
         Ok(())
     }
     fn observe(&mut self, method: String, params: Value) -> Result<bool> {
+        if method == "serverRequest/resolved" {
+            if let Some(id_val) = params.get("requestId") {
+                let key = if let Some(n) = id_val.as_i64() {
+                    Some(format!("codex:n:{n}"))
+                } else {
+                    id_val.as_str().map(|s| format!("codex:s:{s}"))
+                };
+                if let Some(key) = key
+                    && self.pending_approvals.remove(&key).is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         self.observe_progress(&method, &params);
         self.observe_context(&method, &params);
         if !matches!(

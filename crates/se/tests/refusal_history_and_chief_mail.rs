@@ -373,6 +373,21 @@ fn setup_refusal_worker(root: &Path, home: &Path, repo: &Path) -> Check {
         ],
     )?;
     let _session = wait_file(&session_file, Duration::from_secs(15))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut denied = false;
+    while Instant::now() < deadline {
+        let (ok, out, _) = run_se(home, repo, &["approve", "--json"])?;
+        if ok && out.contains("locked-worker") {
+            let _ = run_se_json(home, repo, &["deny", "locked-worker"])?;
+            denied = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        denied,
+        "locked-worker approval never arrived for Owner deny"
+    );
     Ok(())
 }
 

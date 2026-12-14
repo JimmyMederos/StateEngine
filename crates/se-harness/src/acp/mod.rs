@@ -4,6 +4,7 @@ pub(crate) mod client;
 mod connection;
 mod offer;
 mod permission;
+pub(crate) use permission::sanitize_summary;
 mod session;
 mod turn;
 mod wire;

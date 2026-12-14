@@ -218,6 +218,7 @@ fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> 
     if let Some(agents) = &value.agents {
         for (indent, agent) in order_with_children(agents.items()) {
             render_agent_header(indent, agent, out)?;
+            super::acp::pending_approvals(&agent.pending_approvals, indent, out)?;
             super::acp::unread_attention_note(agent, out)?;
             if let Some(question) = agent.state.as_ref().and_then(|s| s.waiting_on.as_ref()) {
                 writeln!(
@@ -322,7 +323,7 @@ fn peers_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
                 let state = peer
                     .state
                     .as_ref()
-                    .map_or_else(|| "state unknown".into(), crew_state);
+                    .map_or_else(|| "state unknown".into(), peer_crew_state);
                 writeln!(
                     out,
                     "  Peer {}: {}",
@@ -353,8 +354,17 @@ fn peers_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     }
 }
 /// "working for 4m", "idle for 2h 5m", or the bare state when its start is unknown.
+fn peer_crew_state(state: &se_core::ops::AgentStateView) -> String {
+    crew_state_with(state, "waiting for owner approval")
+}
+
 fn crew_state(state: &se_core::ops::AgentStateView) -> String {
+    crew_state_with(state, "needs your approval")
+}
+
+fn crew_state_with(state: &se_core::ops::AgentStateView, approval_label: &str) -> String {
     let label = match state.state.as_str() {
+        "approval-needed" => approval_label,
         "attention" => "needs attention",
         "running" => "running (turns not observed)",
         "turn-unreadable" => "running (turn state unreadable)",

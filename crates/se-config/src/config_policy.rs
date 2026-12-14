@@ -455,7 +455,7 @@ impl ConfigFile {
                 .ok_or_else(|| invalid("profile", "saved named profile is absent"))?
         };
         let approval = profile.approval.unwrap_or(
-            if provider.registration().detached_no_approval && detached {
+            if profile.bypass || (provider.registration().detached_no_approval && detached) {
                 Approval::Never
             } else {
                 Approval::OnRequest

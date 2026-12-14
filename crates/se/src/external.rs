@@ -25,7 +25,11 @@ pub(crate) fn entry(args: &[OsString]) -> Option<io::Result<u8>> {
     // A cheap candidate filter keeps ordinary commands off this grammar; only
     // the parse below selects a transport route.
     let word = |w: &str| args.iter().skip(1).any(|a| a == w);
-    if !(word("external") || (word("msg") && (word("wait") || word("activity")))) {
+    if !(word("external")
+        || word("approve")
+        || word("deny")
+        || (word("msg") && (word("wait") || word("activity"))))
+    {
         return None;
     }
     let command = transport_command();
@@ -37,6 +41,8 @@ pub(crate) fn entry(args: &[OsString]) -> Option<io::Result<u8>> {
             drop((stdout, stderr));
             Some(match route {
                 Route::External => run_external(sub),
+                Route::Approve => crate::approval::run(sub, true),
+                Route::Deny => crate::approval::run(sub, false),
                 Route::Wait => run_msg_wait(sub),
                 Route::Activity => run_msg_activity(sub),
             })
@@ -70,6 +76,8 @@ pub(crate) fn entry(args: &[OsString]) -> Option<io::Result<u8>> {
 
 enum Route {
     External,
+    Approve,
+    Deny,
     Wait,
     Activity,
 }
@@ -77,6 +85,8 @@ enum Route {
 fn route(matches: &clap::ArgMatches) -> Option<(Route, &clap::ArgMatches)> {
     match matches.subcommand()? {
         ("external", sub) => Some((Route::External, sub)),
+        ("approve", sub) => Some((Route::Approve, sub)),
+        ("deny", sub) => Some((Route::Deny, sub)),
         ("msg", msg) => match msg.subcommand()? {
             ("wait", sub) => Some((Route::Wait, sub)),
             ("activity", sub) => Some((Route::Activity, sub)),
@@ -111,6 +121,17 @@ fn transport_command() -> Command {
                 ),
         )
         .subcommand(
+            Command::new("approve")
+                .about("List or approve pending tool-approval requests")
+                .arg(Arg::new("target").required(false)),
+        )
+        .subcommand(
+            Command::new("deny")
+                .about("Deny a pending tool-approval request")
+                .arg(Arg::new("target").required(true))
+                .arg(Arg::new("reason").long("reason")),
+        )
+        .subcommand(
             Command::new("msg")
                 .subcommand(
                     Command::new("wait")
@@ -136,7 +157,7 @@ fn transport_command() -> Command {
         )
 }
 
-fn finish(
+pub(crate) fn finish(
     result: Result<()>,
     json: bool,
     stdout: &mut impl Write,
@@ -350,7 +371,7 @@ pub(crate) fn approve_own_claim(home: &std::path::Path, claim_id: &str) -> Resul
     send_owner_external(&cx, request, Duration::from_secs(30)).map(drop)
 }
 
-fn send_owner_external(
+pub(crate) fn send_owner_external(
     cx: &crate::bootstrap::Bootstrap,
     request: ExternalRequest,
     timeout: Duration,
@@ -436,7 +457,7 @@ fn send_seat_request(
     }
 }
 
-fn resolve_optional_project(
+pub(crate) fn resolve_optional_project(
     cx: &crate::bootstrap::Bootstrap,
     explicit: Option<&str>,
 ) -> Result<Option<ProjectId>> {

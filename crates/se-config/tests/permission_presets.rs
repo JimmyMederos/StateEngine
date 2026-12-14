@@ -72,16 +72,27 @@ fn presets_resolve_from_profiles_and_enforce_bypass_and_max_preset() -> Check {
             Provider::Acp,
             Provider::Grapt,
         ] {
+            let expected_detached =
+                if sandbox == EffectiveSandbox::Bypass || provider == Provider::Grapt {
+                    Approval::Never
+                } else {
+                    Approval::OnRequest
+                };
             let detached = config.resolve_profile(name, provider, true)?;
             assert_eq!(
                 (detached.preset, detached.sandbox, detached.approval),
-                (preset, sandbox, Approval::Never),
+                (preset, sandbox, expected_detached),
                 "{name} detached {provider:?}"
             );
+            let expected_attended = if sandbox == EffectiveSandbox::Bypass {
+                Approval::Never
+            } else {
+                Approval::OnRequest
+            };
             let attended = config.resolve_profile(name, provider, false)?;
             assert_eq!(
                 (attended.preset, attended.sandbox, attended.approval),
-                (preset, sandbox, Approval::OnRequest),
+                (preset, sandbox, expected_attended),
                 "{name} attended {provider:?}"
             );
         }

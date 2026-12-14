@@ -49,6 +49,29 @@ pub(crate) fn commands(root: Command) -> Command {
     )
     .subcommand(
         bare_command(
+            "approve",
+            "List or approve pending tool-approval requests from agents (Owner authority outside StateEngine agent trees)",
+        )
+        .arg(
+            positional("target", 1, false).help(
+                "Pending approval ID (`apr_...`), or the agent name or ID with one pending request; omit to list open approvals",
+            ),
+        ),
+    )
+    .subcommand(
+        bare_command(
+            "deny",
+            "Deny a pending tool-approval request from an agent (Owner authority outside StateEngine agent trees)",
+        )
+        .arg(
+            positional("target", 1, true).help(
+                "Pending approval ID (`apr_...`), or the agent name or ID with one pending request",
+            ),
+        )
+        .arg(value("reason").help("Optional short reason sent back to the agent")),
+    )
+    .subcommand(
+        bare_command(
             "mcp",
             "Serve session tools over newline-delimited JSON-RPC on stdin/stdout",
         )

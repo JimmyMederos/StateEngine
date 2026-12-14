@@ -131,6 +131,9 @@ pub struct PermissionView {
 pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
+    pub tool_call_id: Option<String>,
+    pub policy_reason: Option<&'static str>,
+    pub requested_at_us: i64,
 }
 impl Permission {
     pub fn parse(number: u64, id: Value, params: &Value) -> Result<Self> {
@@ -168,6 +171,11 @@ impl Permission {
             }
             options.push(PermissionOption { id, name, kind });
         }
+        let requested_at_us = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_micros()).ok())
+            .unwrap_or(0);
         Ok(Self {
             id,
             view: PermissionView {
@@ -176,6 +184,9 @@ impl Permission {
                 options,
                 response_uncertain: false,
             },
+            tool_call_id: None,
+            policy_reason: None,
+            requested_at_us,
         })
     }
     pub fn automatic(&self, policy: PermissionPolicy) -> (Value, Option<&'static str>) {
@@ -220,9 +231,49 @@ impl Permission {
         self.view.response_uncertain = true;
         Ok(response)
     }
+    pub fn has_allow_once(&self) -> bool {
+        self.view.options.iter().any(|v| v.kind == "allow_once")
+    }
+    pub fn allow_once_id(&self) -> Option<&str> {
+        self.view
+            .options
+            .iter()
+            .find(|v| v.kind == "allow_once")
+            .map(|v| v.id.as_str())
+    }
+    pub fn reject_id(&self) -> Option<&str> {
+        for kind in ["reject_once", "reject_always"] {
+            if let Some(opt) = self.view.options.iter().find(|v| v.kind == kind) {
+                return Some(opt.id.as_str());
+            }
+        }
+        None
+    }
+    pub fn tool_label(&self) -> String {
+        let kind = self
+            .view
+            .tool
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tool");
+        se_types::terminal::line(kind).chars().take(64).collect()
+    }
+    pub fn summary(&self) -> String {
+        let raw = describe_tool_call(&self.view.tool).unwrap_or_else(|| {
+            let fallback = self
+                .view
+                .tool
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool call");
+            sanitize_refusal_detail(fallback)
+        });
+        se_types::terminal::line(&raw).chars().take(400).collect()
+    }
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.
-    pub fn describe_refusal(&self, reason: &'static str) -> String {
+    pub fn describe_refusal(&self, reason: &str) -> String {
         match describe_refused_tool(&self.view.tool) {
             Some(detail) => format!("{reason} {detail}"),
             None => reason.to_owned(),
@@ -302,8 +353,8 @@ fn execute_command(tool: &Value) -> Option<String> {
     Some(candidate.to_owned())
 }
 
-/// Build a sanitized, secret-scrubbed, bounded summary of a refused tool call.
-pub fn describe_refused_tool(tool: &Value) -> Option<String> {
+/// Build a sanitized, secret-scrubbed, bounded summary of a tool call.
+pub fn describe_tool_call(tool: &Value) -> Option<String> {
     let kind = tool
         .get("kind")
         .and_then(Value::as_str)
@@ -314,7 +365,7 @@ pub fn describe_refused_tool(tool: &Value) -> Option<String> {
     {
         let clean = sanitize_refusal_detail(&cmd);
         if !clean.is_empty() {
-            return Some(format!("Refused command: {clean}"));
+            return Some(format!("command: {clean}"));
         }
     }
     let label = ["title", "name"]
@@ -323,19 +374,28 @@ pub fn describe_refused_tool(tool: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     match (kind, label) {
-        (Some("execute"), Some(label)) => Some(format!(
-            "Refused command: {}",
-            sanitize_refusal_detail(label)
-        )),
+        (Some("execute"), Some(label)) => {
+            Some(format!("command: {}", sanitize_refusal_detail(label)))
+        }
         (Some(k), Some(label)) if k != "other" => Some(format!(
-            "Refused {} tool: {}",
+            "{} tool: {}",
             sanitize_refusal_detail(k),
             sanitize_refusal_detail(label)
         )),
-        (_, Some(label)) => Some(format!("Refused tool: {}", sanitize_refusal_detail(label))),
-        (Some(k), None) => Some(format!("Refused {} tool", sanitize_refusal_detail(k))),
+        (_, Some(label)) => Some(format!("tool: {}", sanitize_refusal_detail(label))),
+        (Some(k), None) => Some(format!("{} tool", sanitize_refusal_detail(k))),
         (None, None) => None,
     }
+}
+
+/// Build a sanitized, secret-scrubbed, bounded summary of a refused tool call.
+pub fn describe_refused_tool(tool: &Value) -> Option<String> {
+    describe_tool_call(tool).map(|detail| format!("Refused {detail}"))
+}
+
+/// Redact inline secrets, strip terminal control/BiDi sequences, and cap byte length.
+pub(crate) fn sanitize_summary(raw: &str) -> String {
+    sanitize_refusal_detail(raw)
 }
 
 fn sanitize_refusal_detail(raw: &str) -> String {

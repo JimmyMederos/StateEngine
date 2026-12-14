@@ -94,7 +94,11 @@ fn rows(output: &AnyOutput) -> Vec<&AgentRow> {
 /// Join the owning runtime's token usage for this exact session, or why it is
 /// missing. Grapt sessions report none, so their rows keep what they had;
 /// usage a harness published stays until the runtime has its own reading.
-fn join_context(row: &mut AgentRow, observed: &std::result::Result<Vec<&AgentRow>, &SeError>) {
+fn join_shared_runtime(
+    row: &mut AgentRow,
+    observed: &std::result::Result<Vec<&AgentRow>, &SeError>,
+) {
+    join_pending_approvals(row, observed);
     if row.provider == se_types::Provider::Grapt {
         return;
     }
@@ -115,6 +119,18 @@ fn join_context(row: &mut AgentRow, observed: &std::result::Result<Vec<&AgentRow
     };
     row.merge_context(live);
 }
+fn join_pending_approvals(
+    row: &mut AgentRow,
+    observed: &std::result::Result<Vec<&AgentRow>, &SeError>,
+) {
+    if let Ok(rows) = observed
+        && let Some(other) = rows
+            .iter()
+            .find(|other| other.id == row.id && other.session.session_id == row.session.session_id)
+    {
+        row.pending_approvals = other.pending_approvals.clone();
+    }
+}
 /// Preserve the CLI's independent native observation and join only the same
 /// session's authenticated runtime facts after its store snapshot has closed.
 pub(super) fn merge_runtime_observation(
@@ -123,7 +139,7 @@ pub(super) fn merge_runtime_observation(
 ) -> Result<AnyOutput> {
     let observed = live.as_ref().map(rows);
     let mut apply = |row: &mut AgentRow| -> Result<()> {
-        join_context(row, &observed);
+        join_shared_runtime(row, &observed);
         if matches!(
             row.provider,
             se_types::Provider::Claude | se_types::Provider::Codex

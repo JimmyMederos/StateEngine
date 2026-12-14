@@ -84,7 +84,7 @@ impl LaunchCoordinator {
             scope: StatusScope::Selected,
             fresh: false,
             watch_only: true,
-            include_temp: false,
+            include_temp: true,
         };
         // The same observation chain every host read gets (Grapt, ACP and
         // provider), so each peer's state settles from the same facts.

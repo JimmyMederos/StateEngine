@@ -6,6 +6,7 @@
 //! a hook claims.
 use super::claude::{self, ClaudeLaunch};
 use crate::harness::binding::{AdapterBinding, Observation, StopPolicy};
+mod approval;
 mod attended;
 mod completion;
 mod context;
@@ -430,11 +431,12 @@ impl AdapterBinding for Arc<Binding> {
         self.completion.arm(wake)
     }
     fn observe(&self, _capture: bool) -> Observation {
+        let has_approvals = self.completion.has_pending_approvals();
         match self.completion.take() {
             Ok(Some(observed)) => Observation {
                 observed_at: Some(observed.observed_at),
-                idle: Some(observed.completed),
-                mail_pending: observed.completed,
+                idle: Some(observed.completed && !has_approvals),
+                mail_pending: observed.completed && !has_approvals,
                 capture_pending: true,
                 ..Default::default()
             },
@@ -450,5 +452,32 @@ impl AdapterBinding for Arc<Binding> {
             native_window: self.attended,
             ..Default::default()
         }
+    }
+    fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
+        self.completion.pending_approvals()
+    }
+    fn resolve_approval<'a>(
+        &'a self,
+        harness_request_id: &'a str,
+        decision: crate::harness::binding::ApprovalDecision,
+        reason: Option<&'a str>,
+        cx: CallContext,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let frame =
+                self.completion
+                    .begin_approval_response(harness_request_id, decision, reason)?;
+            let expected = frame.len();
+            let written = self.io.write(&self.transport, frame, cx).await?;
+            if written.failure.is_some() || written.completed_bytes as usize != expected {
+                return Err(written.failure.map(SeError::from).unwrap_or_else(|| {
+                    SeError::invalid(
+                        "Claude approval response",
+                        "a complete control_response frame written to stdin",
+                    )
+                }));
+            }
+            self.completion.finish_approval_response(harness_request_id)
+        })
     }
 }

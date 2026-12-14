@@ -141,6 +141,7 @@ pub fn agent_status(value: &AgentStatusOutput, out: &mut impl Write) -> io::Resu
             if let Some(notice) = &value.harness_policy_notice {
                 writeln!(out, "{notice}")?;
             }
+            super::acp::pending_approvals(&value.pending_approvals, "", out)?;
             if let Some(activity) = &value.provider_activity {
                 super::read::provider::activity(activity, "", out)?;
             }

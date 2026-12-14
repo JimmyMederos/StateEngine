@@ -319,6 +319,17 @@ async fn live_refusal_records_command_and_refused_tool_settles_on_end_turn() -> 
             ]
         }
     }))?;
+    f.wait_for(|obs| !obs.permissions.is_empty()).await?;
+    let pending = f.session.pending_approvals()?;
+    assert_eq!(pending.len(), 1);
+    f.session
+        .resolve_approval(
+            &pending[0].harness_request_id,
+            se_harness::harness::binding::ApprovalDecision::Deny,
+            None,
+            cx()?,
+        )
+        .await?;
     f.wait_for(|obs| obs.permission_refusal.is_some()).await?;
     let refusal = f
         .session

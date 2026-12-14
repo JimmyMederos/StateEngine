@@ -7,7 +7,7 @@
     "command": "claude",
     "omit_default_config": false,
     "seed_profile": false,
-    "detached_no_approval": true,
+    "detached_no_approval": false,
     "selection": "default"
   },
   {
@@ -18,13 +18,16 @@
     "command": "codex",
     "omit_default_config": false,
     "seed_profile": false,
-    "detached_no_approval": true,
+    "detached_no_approval": false,
     "selection": "builtin"
   },
   {
     "variant": "Grapt",
     "id": "grapt",
-    "legacy": ["secode", "SeCode"],
+    "legacy": [
+      "secode",
+      "SeCode"
+    ],
     "title": "Grapt",
     "driver": "grapt-native",
     "command": "grapt",
@@ -41,7 +44,7 @@
     "command": "",
     "omit_default_config": true,
     "seed_profile": false,
-    "detached_no_approval": true,
+    "detached_no_approval": false,
     "selection": "configured",
     "selection_title": "Configured protocol agent"
   }

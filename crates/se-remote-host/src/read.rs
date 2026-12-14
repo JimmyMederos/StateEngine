@@ -349,24 +349,23 @@ fn observe(
         ephemeral: false,
         retired: false,
         created_by: None,
+        pending_approvals: Vec::new(),
         resume_after: None,
     };
     let recorded_session = match &facts.session {
         Read::Present { value } => Some(value),
         _ => None,
     };
-    let plan = se_harness::observation::AgentObservationPlan::remote(
+    let mut plan = se_harness::observation::AgentObservationPlan::remote(
         facts.target.project.clone(),
         row.clone(),
         process,
         recorded_exit,
         recorded_session,
     );
-    let plan = if let Some((home, read_machine_identity)) = command_home {
-        plan.with_command_home(home, read_machine_identity)
-    } else {
-        plan
-    };
+    if let Some((home, read_machine_identity)) = command_home {
+        plan = plan.with_command_home(home, read_machine_identity);
+    }
     se_harness::observation::observe_agent(plan, deadline)?.apply(&mut row)?;
     let status = status_of(recovering, &row, lifecycle);
     Ok(RemoteAgentView {

@@ -187,22 +187,8 @@ pub(super) async fn read(
             // The remote TUI is subscribed to the same thread and answers its
             // interactive requests. This observer must not race it with a refusal.
             Ok(Some((wire::Message::Request { .. }, _))) if binding.attended => Ok(()),
-            Ok(Some((wire::Message::Request { id, .. }, _))) => {
-                let refused = wire::refusal(
-                    &id,
-                    "This headless connection cannot approve actions or answer interactive requests",
-                );
-                match refused {
-                    Ok(frame) => {
-                        binding
-                            .sender
-                            .lock()
-                            .await
-                            .send(frame, context(generation, Duration::from_secs(5)))
-                            .await
-                    }
-                    Err(error) => Err(error),
-                }
+            Ok(Some((wire::Message::Request { id, method, params }, _))) => {
+                handle_server_request(&binding, generation, id, method, params).await
             }
             Ok(None) => Err(se_core::scope::unreadable(
                 "Codex RPC",
@@ -227,6 +213,46 @@ fn diagnostic(code: i64, message: &str) -> String {
         "provider refused request ({code}): {summary}; raw diagnostic withheld ({} bytes)",
         message.len()
     )
+}
+
+async fn handle_server_request(
+    binding: &Binding,
+    generation: se_types::Generation,
+    id: wire::RequestId,
+    method: String,
+    params: Value,
+) -> Result<()> {
+    let parked = if approval::is_approval_method(&method) {
+        let mut state = binding.state.lock().map_err(|_| poisoned())?;
+        let key = approval::request_key(&id);
+        if approval::matches_conversation(state.conversation.as_ref(), &params)
+            && state.pending_approvals.len() < approval::MAX_PENDING_APPROVALS
+            && !state.pending_approvals.contains_key(&key)
+        {
+            let entry = approval::parse(id.clone(), method, params)?;
+            state.pending_approvals.insert(key, entry);
+            drop(state);
+            binding.completion.nudge();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if parked {
+        return Ok(());
+    }
+    let frame = wire::refusal(
+        &id,
+        "This headless connection cannot answer this interactive request",
+    )?;
+    binding
+        .sender
+        .lock()
+        .await
+        .send(frame, context(generation, Duration::from_secs(5)))
+        .await
 }
 
 #[cfg(test)]

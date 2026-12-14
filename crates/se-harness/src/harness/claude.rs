@@ -190,6 +190,14 @@ fn headless_permissions(request: &crate::HarnessRequest, arguments: &mut Vec<OsS
         "--allowedTools".into(),
         format!("mcp__{MCP_SERVER}").into(),
     ]);
+    if request.profile.permission != se_store::PermissionProfile::NamedFullBypass {
+        arguments.extend([
+            "--permission-prompts".into(),
+            "host".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+        ]);
+    }
     if permissions.preset == Preset::Full
         && request.profile.permission != se_store::PermissionProfile::ReadOnly
     {

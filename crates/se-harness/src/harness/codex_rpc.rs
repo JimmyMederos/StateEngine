@@ -1,6 +1,7 @@
 //! Stock Codex headless launch, one retained RPC connection, and exact-turn
 //! interruption. The coordinator alone publishes activation and native exit.
 use crate::harness::binding::{AdapterBinding, Observation, StopPolicy};
+pub(crate) mod approval;
 mod attach;
 mod channel;
 mod connection;
@@ -670,11 +671,58 @@ impl AdapterBinding for Arc<Binding> {
             capture_pending: changed,
             ..Default::default()
         };
+        let has_approvals = self
+            .state
+            .lock()
+            .is_ok_and(|s| s.pending_approvals.values().any(|a| !a.responded));
         match self.active_turn() {
-            Ok(turn) => observed.idle = Some(turn.is_none()),
+            Ok(turn) => observed.idle = Some(turn.is_none() && !has_approvals),
             Err(error) => observed.failure = Some(error.body),
         }
         observed
+    }
+    fn pending_approvals(&self) -> Result<Vec<crate::harness::binding::PendingApproval>> {
+        let state = self.state.lock().map_err(|_| poisoned())?;
+        Ok(state
+            .pending_approvals
+            .values()
+            .filter(|a| !a.responded)
+            .map(|a| a.view.clone())
+            .collect())
+    }
+    fn resolve_approval<'a>(
+        &'a self,
+        harness_request_id: &'a str,
+        decision: crate::harness::binding::ApprovalDecision,
+        _reason: Option<&'a str>,
+        cx: CallContext,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let frame = {
+                let mut state = self.state.lock().map_err(|_| poisoned())?;
+                let entry = state
+                    .pending_approvals
+                    .get_mut(harness_request_id)
+                    .filter(|a| !a.responded)
+                    .ok_or_else(|| {
+                        SeError::invalid(
+                            "Codex approval",
+                            "an active pending approval request on this session",
+                        )
+                    })?;
+                let frame = approval::encode_response(entry, decision)?;
+                entry.responded = true;
+                frame
+            };
+            self.sender.lock().await.send(frame, cx).await?;
+            self.state
+                .lock()
+                .map_err(|_| poisoned())?
+                .pending_approvals
+                .remove(harness_request_id);
+            self.completion.nudge();
+            Ok(())
+        })
     }
     fn stop_policy(&self) -> StopPolicy {
         // Closing the client transport leaves its persistent listener alive.

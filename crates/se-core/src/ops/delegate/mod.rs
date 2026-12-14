@@ -5,7 +5,10 @@ mod completion;
 mod start;
 
 pub use cancel::plan_cancel;
-pub use completion::{CaptureOutcome, CompletionNoticeInput, completion_notice_batch};
+pub use completion::{
+    ApprovalNoticeInput, CaptureOutcome, CompletionNoticeInput, approval_notice_batch,
+    completion_notice_batch,
+};
 pub(crate) use start::{
     RemoteRequest, Requester, plan_worker, principal_is_ephemeral, require_delegate_authority,
 };

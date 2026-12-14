@@ -257,6 +257,10 @@ impl LaunchCoordinator {
                 state.cleanup.failure = Some(failure);
             }
         }
+        if let Err(error) = self.sync_approvals(state, deadline).await {
+            state.cleanup.failure = Some(error.body);
+            return Some(tokio::time::Instant::now() + Duration::from_secs(1));
+        }
         // Hook retries and native completions share one capture window.
         if capture_pending {
             let result = match deadline.stage(Duration::from_secs(10)) {
