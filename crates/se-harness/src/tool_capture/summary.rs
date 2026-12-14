@@ -1,5 +1,6 @@
 //! Sanitized, secret-scrubbed, bounded summaries for ACP tool calls,
 //! permission approval prompts, and refusal / approval history records.
+use super::redact::{self, cap_utf8, is_sensitive_key};
 use serde_json::{Map, Value};
 
 pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
@@ -101,7 +102,7 @@ pub(crate) fn enrich_tool_call(tool: &Value, prior_tools: &[Value]) -> Value {
         return tool.clone();
     };
     let mut merged = base.clone();
-    for update in prior_tools {
+    for update in prior_tools.iter().rev() {
         let Some(obj) = update.as_object() else {
             continue;
         };
@@ -269,10 +270,7 @@ pub(crate) fn describe_approved_tool(tool: &Value) -> String {
     }
 }
 
-/// Redact inline secrets, strip terminal control/BiDi sequences, and cap byte length.
-pub(crate) fn sanitize_summary(raw: &str) -> String {
-    sanitize_refusal_detail(raw)
-}
+pub(crate) use redact::{sanitize_detail as sanitize_refusal_detail, sanitize_summary};
 
 fn trimmed_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
     obj.get(key)
@@ -345,6 +343,7 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
             .strip_prefix("*** Update File: ")
             .or_else(|| trimmed.strip_prefix("*** Add File: "))
             .or_else(|| trimmed.strip_prefix("*** Delete File: "))
+            .or_else(|| trimmed.strip_prefix("*** Move to: "))
             .or_else(|| trimmed.strip_prefix("+++ b/"))
             .or_else(|| trimmed.strip_prefix("+++ "))
             .map(str::trim)
@@ -470,22 +469,6 @@ fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<String> {
     Some(cap_utf8(&joined, 160))
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.contains("TOKEN")
-        || upper.contains("SECRET")
-        || upper.contains("PASSWORD")
-        || upper.contains("PASSWD")
-        || upper.contains("API_KEY")
-        || upper.contains("API-KEY")
-        || upper.contains("APIKEY")
-        || upper.ends_with("_KEY")
-        || upper == "KEY"
-        || upper.contains("AUTH")
-        || upper.contains("COOKIE")
-        || upper.contains("CREDENTIAL")
-}
-
 fn join_capped(items: &[String], limit: usize) -> String {
     if items.len() <= limit {
         return items.join(", ");
@@ -495,85 +478,6 @@ fn join_capped(items: &[String], limit: usize) -> String {
         items[..limit].join(", "),
         items.len() - limit
     )
-}
-
-pub(crate) fn sanitize_refusal_detail(raw: &str) -> String {
-    const MAX_BYTES: usize = 160;
-    // Redact before terminal escaping so tabs/newlines split tokens like `Bearer\tsecret`.
-    let redacted = redact_inline_secrets(raw.trim());
-    let escaped = se_types::terminal::line(&redacted);
-    cap_utf8(&escaped, MAX_BYTES)
-}
-
-fn cap_utf8(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes.saturating_sub(3);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
-}
-
-fn redact_url_userinfo(word: &str) -> Option<String> {
-    let scheme_end = word.find("://")?;
-    let rest = &word[scheme_end + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let at = authority.rfind('@')?;
-    Some(format!(
-        "{}://[REDACTED]{}",
-        &word[..scheme_end],
-        &rest[at..]
-    ))
-}
-
-fn is_secret_flag(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "bearer" | "--password" | "--token" | "--api-key" | "--secret" | "--user" | "-u"
-    )
-}
-
-fn redact_inline_secrets(text: &str) -> String {
-    let mut out = Vec::new();
-    let mut redact_next = false;
-    for word in text.split_whitespace() {
-        if redact_next {
-            out.push("[REDACTED]".to_owned());
-            redact_next = false;
-            continue;
-        }
-        if is_secret_flag(word) {
-            out.push(word.to_owned());
-            redact_next = true;
-            continue;
-        }
-        if let Some(scrubbed) = redact_url_userinfo(word) {
-            out.push(scrubbed);
-            continue;
-        }
-        if let Some((key, _)) = word.split_once('=') {
-            let clean_key = key.trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '(' | ','));
-            let upper = clean_key.to_ascii_uppercase();
-            if upper.contains("TOKEN")
-                || upper.contains("SECRET")
-                || upper.contains("PASSWORD")
-                || upper.contains("API_KEY")
-                || upper.contains("API-KEY")
-                || upper.ends_with("_KEY")
-                || upper == "KEY"
-                || upper == "AUTHORIZATION"
-                || upper == "--USER"
-            {
-                out.push(format!("{key}=[REDACTED]"));
-                continue;
-            }
-        }
-        out.push(word.to_owned());
-    }
-    out.join(" ")
 }
 
 #[cfg(test)]
@@ -611,5 +515,33 @@ mod tests {
             "{desc}"
         );
         assert!(!desc.contains("wrong-call"), "{desc}");
+    }
+
+    #[test]
+    fn enrich_tool_call_prefers_latest_update_when_raw_input_changes() {
+        let bare_perm = json!({
+            "toolCallId": "call-2",
+            "kind": "other",
+            "title": "execute"
+        });
+        let prior = vec![
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-2",
+                "kind": "other",
+                "rawInput": {"command": "git status"}
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-2",
+                "kind": "other",
+                "rawInput": {"command": "rm -rf /tmp/latest"}
+            }),
+        ];
+        let enriched = enrich_tool_call(&bare_perm, &prior);
+        assert_eq!(
+            describe_tool_call(&enriched).as_deref(),
+            Some("command: rm -rf /tmp/latest")
+        );
     }
 }

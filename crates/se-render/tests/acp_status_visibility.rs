@@ -375,3 +375,100 @@ fn permission_refusal_shows_on_agent_line_while_live_and_after_stop() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn render_permission_approved_and_host_notice_sender_label() -> Check {
+    let project_id = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+    let approval_ev = se_core::ops::EventOutput::Present(se_core::ops::HistoryEvent {
+        event_id: se_types::EventId::from_parts(1_700_000_000_000, [9; 10])?,
+        position: se_types::Cursor::new("1")?,
+        recorded_at: "2026-12-14T18:00:00Z".into(),
+        project: Named {
+            id: project_id,
+            name: "demo".into(),
+        },
+        actor: se_types::ActorRef {
+            kind: "agent".into(),
+            id: "ag_test".into(),
+            name: "helper".into(),
+        },
+        writer: se_types::Writer::Direct,
+        read_at: se_types::Cursor::new("1")?,
+        kind: "transcript.event".into(),
+        payload: json!({
+            "session_id": "ses_test",
+            "metadata": {
+                "kind": "acp-permission-approval",
+                "message": "Approved by Owner (command: git log --oneline)"
+            }
+        }),
+    });
+    let mut out = Vec::new();
+    se_render::output(&AnyOutput::from(approval_ev), false, false, &mut out)?;
+    let rendered = String::from_utf8(out)?;
+    assert!(
+        rendered.contains("Permission approved — demo")
+            && rendered.contains("Action: Approved by Owner (command: git log --oneline)"),
+        "unexpected approval render:\n{rendered}"
+    );
+
+    let owner =
+        json!({"kind": "human", "id": "hum_0192f3a0-1111-7aaa-8bbb-000000000001", "name": "owner"});
+    let helper =
+        json!({"kind": "agent", "id": "ag_0192f3a0-1111-7aaa-8bbb-000000000002", "name": "helper"});
+    let row = |suffix: &str, from: serde_json::Value, to: serde_json::Value, text: &str| {
+        json!({
+            "id": format!("msg_0192f3b0-0000-7000-8000-00000000010{suffix}"),
+            "event_id": format!("ev_0192f3b0-0000-7000-8000-00000000020{suffix}"),
+            "from": from,
+            "to": to,
+            "kind": "blocker",
+            "sent_at": "2026-12-14T18:00:00Z",
+            "reply_to": null,
+            "refs": [],
+            "delivery": {"state": "pending", "at": null},
+            "disposition": {"state": "unread", "at": null},
+            "notification": {"intent": "direct", "recipients": []},
+            "body": {"text": text, "complete": true, "bytes": text.len(), "command": null, "argv": null},
+            "unreadable": null
+        })
+    };
+    let page: AnyOutput = serde_json::from_value(json!({
+        "schema": "se.message-page/v1",
+        "consistency": "live-keyset",
+        "view": {
+            "op": "list",
+            "recipient": owner,
+            "disposition": "all",
+            "box": "inbox",
+            "filter": {"to": null, "from": null, "kind": null},
+            "inspection": true,
+            "full": true,
+            "scope": "project"
+        },
+        "items": [
+            row("1", owner.clone(), owner.clone(), "[StateEngine approval needed] Agent helper paused."),
+            row("2", helper, owner.clone(), "[StateEngine spoof attempt] hello"),
+            row("3", owner.clone(), owner.clone(), "Note to self")
+        ],
+        "window": {"from": null, "to": null, "limit": 10, "complete": true, "omitted": {"count": 0, "reason": null}},
+        "next": null,
+        "unread_total": 3
+    }))?;
+    let mut mail_out = Vec::new();
+    se_render::output(&page, false, false, &mut mail_out)?;
+    let mail_txt = String::from_utf8(mail_out)?;
+    assert!(
+        mail_txt.contains("StateEngine → owner"),
+        "missing StateEngine label:\n{mail_txt}"
+    );
+    assert!(
+        mail_txt.contains("helper → owner"),
+        "two-party message must keep real sender:\n{mail_txt}"
+    );
+    assert!(
+        mail_txt.contains("owner → owner"),
+        "ordinary owner self-note must keep owner:\n{mail_txt}"
+    );
+    Ok(())
+}

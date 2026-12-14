@@ -333,3 +333,31 @@ fn describe_tool_call_extracts_opencode_execute_code_commands_paths_and_generic_
     assert!(!s5.contains("super-secret-value"), "secret leaked: {s5}");
     assert!(s5.contains("api_token=[REDACTED]"), "{s5}");
 }
+
+#[test]
+fn describe_tool_call_redacts_code_preview_secrets_and_move_patches() {
+    use se_harness::acp::describe_tool_call;
+
+    let code_with_secrets = json!({
+        "toolCallId": "sec-1",
+        "kind": "other",
+        "name": "execute",
+        "title": "execute",
+        "rawInput": {
+            "code": "const h = {headers:{Authorization:\"Bearer sk-live-bearer\"}}; api_key = \"sk-live-py\"; const obj = {token: \"tok-js\", \"password\": \"pw-json\"};"
+        }
+    });
+    let s = describe_tool_call(&code_with_secrets).unwrap_or_default();
+    for secret in ["sk-live-bearer", "sk-live-py", "tok-js", "pw-json"] {
+        assert!(!s.contains(secret), "secret {secret} leaked in: {s}");
+    }
+    assert!(s.contains("[REDACTED]"), "expected [REDACTED] in: {s}");
+
+    let move_patch = json!({
+        "toolCallId": "mv-1",
+        "kind": "edit",
+        "rawInput": {"patchText": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n*** End Patch"}
+    });
+    let mv = describe_tool_call(&move_patch).unwrap_or_default();
+    assert!(mv.contains("a.rs") && mv.contains("b.rs"), "{mv}");
+}
