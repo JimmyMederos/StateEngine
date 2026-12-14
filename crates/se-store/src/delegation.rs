@@ -358,12 +358,9 @@ fn check_creation(batch: &AtomicBatch, limit: u32) -> StoreResult<&Profile> {
 }
 
 fn check_profile(profile: &Profile) -> StoreResult<()> {
-    if profile.external
-        || profile.permission == PermissionProfile::NamedFullBypass
-        || !profile.provider_settings.is_empty()
-    {
+    if profile.external || !profile.provider_settings.is_empty() {
         return Err(refused(
-            "delegated profiles cannot be external, bypassed, or use custom provider settings",
+            "delegated profiles cannot be external or use custom provider settings",
         ));
     }
     Ok(())

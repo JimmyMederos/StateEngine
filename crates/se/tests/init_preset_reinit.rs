@@ -110,14 +110,34 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
     )?;
 
     let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
-    assert!(initial.contains("Preset default:"), "initial={initial}");
+    assert!(initial.contains("Preset full:"), "initial={initial}");
     assert!(
-        initial.contains("native workspace/auto mode"),
-        "expected native workspace/auto mode note in {initial}"
+        initial.contains("full-access mode"),
+        "expected full-access mode note in {initial}"
     );
     assert!(
         !initial.contains("on-request"),
         "headless init must never print on-request in {initial}"
+    );
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "full");
+
+    let to_default = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    assert!(
+        to_default.contains("Preset default:"),
+        "to_default={to_default}"
+    );
+    assert!(
+        to_default.contains("native workspace/auto mode"),
+        "expected native workspace/auto mode note in {to_default}"
+    );
+    assert!(
+        to_default.contains("updated main permission profile to default"),
+        "to_default={to_default}"
     );
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
 
@@ -159,50 +179,54 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "full"
     );
 
+    verify_direct_locked_and_default_transitions(root.path(), &home, &repo)?;
+    Ok(())
+}
+
+fn verify_direct_locked_and_default_transitions(root: &Path, home: &Path, repo: &Path) -> Check {
     let to_locked = run_se_ok(
-        root.path(),
-        &home,
-        &repo,
+        root,
+        home,
+        repo,
         &["init", "--provider", "claude", "--preset", "locked"],
     )?;
     assert!(
         to_locked.contains("Preset locked:"),
         "to_locked={to_locked}"
     );
-    assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+    assert!(
+        to_locked.contains("after-refused: full"),
+        "re-init --preset locked must warn about other saved agents left on full:\n{to_locked}"
+    );
+    assert_eq!(saved_profile(root, home, repo)?, "locked");
     for (name, provider) in [("claude-later", "claude"), ("codex-later", "codex")] {
         run_se_ok(
-            root.path(),
-            &home,
-            &repo,
+            root,
+            home,
+            repo,
             &["agent", "add", name, "--provider", provider],
         )?;
-        assert_eq!(
-            saved_agent_profile(root.path(), &home, &repo, name)?,
-            "locked",
-            "{name} must inherit home locked preset"
-        );
+        assert_eq!(saved_agent_profile(root, home, repo, name)?, "locked");
     }
-
     let back_default = run_se_ok(
-        root.path(),
-        &home,
-        &repo,
+        root,
+        home,
+        repo,
         &["init", "--provider", "claude", "--preset", "default"],
     )?;
     assert!(
         back_default.contains("Preset default:"),
         "back_default={back_default}"
     );
-    assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    assert_eq!(saved_profile(root, home, repo)?, "default");
     run_se_ok(
-        root.path(),
-        &home,
-        &repo,
+        root,
+        home,
+        repo,
         &["agent", "add", "after-default", "--provider", "claude"],
     )?;
     assert_eq!(
-        saved_agent_profile(root.path(), &home, &repo, "after-default")?,
+        saved_agent_profile(root, home, repo, "after-default")?,
         "default"
     );
     Ok(())
@@ -216,7 +240,12 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
     let repo = root.path().join("repo");
     fs::create_dir_all(&repo)?;
 
-    let initial = run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    let initial = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
     assert!(initial.contains("Preset default:"), "initial={initial}");
     run_se_ok(root.path(), &home, &repo, &["up"])?;
 
@@ -263,6 +292,10 @@ fn live_host_reinit_persists_and_applies_preset_without_restart() -> Check {
     assert!(
         to_locked.contains("Preset locked:"),
         "to_locked={to_locked}"
+    );
+    assert!(
+        to_locked.contains("live-full: full"),
+        "live re-init --preset locked must warn about other saved agents left on full:\n{to_locked}"
     );
     run_se_ok(
         root.path(),
@@ -360,7 +393,7 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
             .providers
             .get(se_config::config_policy::Provider::Claude)
             .profile,
-        "default"
+        "full"
     );
 
     // Now switch the existing repo to locked on the live host and verify shorthand stays live.

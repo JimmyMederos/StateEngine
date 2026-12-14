@@ -99,8 +99,6 @@ fn refused(client: &SqliteClient, batch: AtomicBatch, what: &str) -> Result<(), 
         .err()
         .ok_or_else(|| format!("{what} was reserved"))?;
     assert_eq!(error.code, StoreErrorCode::CreatorControlRefused, "{what}");
-    // The ordinary delegated-profile rule refused, not an unrelated check.
-    assert!(error.cause.contains("bypassed"), "{what}: {}", error.cause);
     Ok(())
 }
 

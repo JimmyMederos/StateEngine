@@ -60,6 +60,29 @@ macro_rules! define_providers {
             pub fn all_default_profile(&self, profile: &str) -> bool {
                 true $(&& self.$field.profile == profile)*
             }
+            pub fn set_init_default_profile(&mut self, profile: &str, include_grapt: bool) -> bool {
+                let mut changed = false;
+                for slot in [&mut self.claude, &mut self.codex, &mut self.acp] {
+                    if slot.profile != profile {
+                        slot.profile = profile.into();
+                        changed = true;
+                    }
+                }
+                if (include_grapt || !is_default_provider(&self.grapt))
+                    && self.grapt.profile != profile
+                {
+                    self.grapt.profile = profile.into();
+                    changed = true;
+                }
+                changed
+            }
+            pub fn all_init_default_profile(&self, profile: &str, include_grapt: bool) -> bool {
+                self.claude.profile == profile
+                    && self.codex.profile == profile
+                    && self.acp.profile == profile
+                    && (!(include_grapt || !is_default_provider(&self.grapt))
+                        || self.grapt.profile == profile)
+            }
         }
     };
 }

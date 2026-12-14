@@ -651,6 +651,54 @@ async fn sync_initial_agent_profile(
     .await
 }
 
+async fn sync_and_warn_preset(
+    context: &ExecutionContext,
+    project_admission: &Admission,
+    input: &ProjectInit,
+    (row, agent_created): (se_core::ops::AgentRow, bool),
+    configuration: &ConfigFile,
+    deadline: &Deadline,
+    progress: &mut InitProgress,
+) -> Result<se_core::ops::AgentRow> {
+    let row = if agent_created {
+        row
+    } else {
+        sync_initial_agent_profile(
+            context,
+            project_admission,
+            input,
+            row,
+            configuration,
+            deadline,
+            progress,
+        )
+        .await?
+    };
+    if let Some(preset) = input.preset {
+        let updated = row.id.clone();
+        if let Some(warning) = with_snapshot(
+            context,
+            project_admission,
+            deadline,
+            move |snap, admission| {
+                project::other_agent_profile_warning(
+                    &mut Cx {
+                        read: snap,
+                        admission,
+                    },
+                    &updated,
+                    preset,
+                )
+            },
+        )
+        .await?
+        {
+            progress.changed.push(warning);
+        }
+    }
+    Ok(row)
+}
+
 fn project_scope(human: &HumanId, id: &ProjectId, generation: u64) -> Admission {
     Admission {
         actor: Actor::Human(human.clone()),
@@ -735,21 +783,17 @@ pub(super) async fn execute(
             .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
     project::verify_saved_agent(&row, &input)
         .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
-    let row = if agent_created {
-        row
-    } else {
-        sync_initial_agent_profile(
-            &context,
-            &project_admission,
-            &input,
-            row,
-            &configuration,
-            deadline,
-            &mut progress,
-        )
-        .await
-        .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?
-    };
+    let row = sync_and_warn_preset(
+        &context,
+        &project_admission,
+        &input,
+        (row, agent_created),
+        &configuration,
+        deadline,
+        &mut progress,
+    )
+    .await
+    .map_err(|err| progress.wrap_error(err, Some(&id), &input.idempotency_key))?;
     let key = input.idempotency_key.clone();
     let final_id = id.clone();
     finish_output(

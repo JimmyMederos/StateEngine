@@ -84,7 +84,8 @@ def configure(f):
     config.write_text(config.read_text() + "\n[harnesses.double]\ndriver = \"acp-stdio\"\n"
                       f"command = {json.dumps(sys.executable)}\n"
                       f"arguments = [{json.dumps(str(agent))}]\n"
-                      "[harnesses.double.permissions.default]\n")
+                      "[harnesses.double.permissions.default]\n"
+                      "[harnesses.double.permissions.full]\n")
     return agent
 
 

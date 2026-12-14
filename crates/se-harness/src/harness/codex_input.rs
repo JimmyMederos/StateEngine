@@ -204,8 +204,20 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     // Developer instructions persist across the thread's turns and are
     // restated on every start, resume and fork, so they never duplicate.
     let project = launch.request.project_instructions.as_deref();
-    if let Some(section) = se_mcp::prompt::project_instructions_section(project) {
-        params["developerInstructions"] = json!(section);
+    let git_readonly = (launch.resolved.sandbox != EffectiveSandbox::Bypass).then_some(
+        "Sandbox note: Codex keeps .git read-only in this mode, so git add and git commit will fail with permission denied. Leave your edits in the workspace for the owner to commit, and never clone the repo elsewhere or report a commit SHA you did not create.",
+    );
+    let combined = match (
+        se_mcp::prompt::project_instructions_section(project),
+        git_readonly,
+    ) {
+        (Some(section), Some(note)) => Some(format!("{section}\n\n{note}")),
+        (Some(section), None) => Some(section),
+        (None, Some(note)) => Some(note.to_owned()),
+        (None, None) => None,
+    };
+    if let Some(instructions) = combined {
+        params["developerInstructions"] = json!(instructions);
     }
     match &launch.request.resume {
         Read::Absent { .. } => Ok(("thread/start", params)),

@@ -385,13 +385,9 @@ pub(super) fn save_profile(
                 |row| row.get(0),
             )
             .map_err(sql)?;
-        if !creator
-            || !created_here
-            || profile.external
-            || profile.permission == PermissionProfile::NamedFullBypass
-        {
+        if !creator || !created_here || profile.external {
             return Err(scope_mismatch(
-                "only the owner may change a saved profile; creators may set a contained profile during registration",
+                "only the owner may change a saved profile; creators may set a non-external profile within their ceiling during registration",
             ));
         }
     }

@@ -23,7 +23,7 @@ def provider_bootstrap():
 
 
 class Fixture:
-    def __init__(self, se, root, provider_helper=None, log_directory=None, *, allow_agent_launch=False):
+    def __init__(self, se, root, provider_helper=None, log_directory=None, *, allow_agent_launch=False, preset=None):
         self.se, self.root = se.resolve(), root.resolve()
         self.root.mkdir(parents=True, exist_ok=False)
         self.log_root = self.root / log_directory if log_directory else self.root
@@ -37,16 +37,19 @@ class Fixture:
                     if not k.startswith(("SE_", "STATEENGINE_", "CODEX_", "CLAUDE"))}
         isolate(self.env, self.root, self.root / "owner")
         self.calls, self.session, self.processes = 0, None, []
-        init = self.ok("--key", str(uuid.uuid4()), "init", "--repo", str(self.repo),
-                       "--name", "Mail Judge", "--agent", "Recipient", "--provider", "claude",
-                       "--model", "claude-sonnet-5-5")
+        init_args = ["--key", str(uuid.uuid4()), "init", "--repo", str(self.repo),
+                     "--name", "Mail Judge", "--agent", "Recipient", "--provider", "claude",
+                     "--model", "claude-sonnet-5-5"]
+        if preset is not None:
+            init_args.extend(["--preset", preset])
+        init = self.ok(*init_args)
         self.project, self.agent = init["project"]["id"], init["agent"]["id"]
         config = self.home / "config.toml"
         # The actual host owns its OS-selected listener from bind through shutdown.
         text = config.read_text().replace(f'listen_port = {init["profile"]["native_server_port"]}',
                                          "", 1)
         if allow_agent_launch:
-            text += '\n[[delegation.allow]]\nprovider = "claude"\nprofile = "default"\n'
+            text += '\n[delegation]\nallow = ["claude"]\n'
         helper = (provider_helper or Path(__file__).with_name("mail_provider.py")).resolve()
         source = self.root / "provider.rs"
         source.write_text('''fn main(){let a:Vec<String>=std::env::args().collect();

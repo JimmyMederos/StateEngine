@@ -41,7 +41,7 @@ else:
         stream.write(json.dumps({'path':str(scratch),'mode':scratch.stat().st_mode & 0o777}) + '\\n')
     runpy.run_path(PROTOCOL, run_name='__main__')
 '''.replace("PROTOCOL", repr(str(protocol))))
-    fixture = Fixture(image, output / "fixture", provider_helper=helper)
+    fixture = Fixture(image, output / "fixture", provider_helper=helper, preset="default")
     # The shared protocol fixture's native launcher must advertise the version
     # required by the current provider qualification contract.
     wrapper = fixture.root / "provider.rs"

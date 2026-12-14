@@ -157,20 +157,21 @@ profiles live in your data home's config.toml; a saved named profile is required
 to opt into full bypass. Never put credentials in command arguments or messages.
 
 Permission presets:
-Headless launches have no interactive approval and enforce locked (read and
-search only), default (each harness's native workspace/auto mode for edits and
-workspace commands), or full (edits, any shell command, and automatic tool
-approval, never a sandbox bypass). Switch presets with se init --preset
-locked|default|full or preset = "full" under [profiles.default] (or
-[profiles.NAME]) in config.toml, then relaunch.
+Fresh se init defaults to full (each harness's native full-access mode: Codex
+danger-full-access, Claude bypassPermissions, ACP approve-all). Pick a stricter
+level with se init --preset default|locked, or configure preset = "full" under
+[profiles.NAME] (never bypass on [profiles.default]) in config.toml. default
+uses each harness's native workspace/auto mode; locked is read and search only.
 
 Delegation ([delegation] in config.toml):
 Grant se config set agent.AGENT.can-create true and configure [delegation]:
 allow accepts shorthand names (allow = ["claude", "antigravity"], where a named ACP harness allows provider = "acp" with its ACP profile) or explicit
-tables (allow = [{ provider = "acp", profile = "protocol" }]). A delegated
-agent never receives a wider preset than its parent (locked < default < full).
-max_depth caps nested delegation levels (default 2, max 4); remote_allow
-governs remote peers.
+tables (allow = [{ provider = "acp", profile = "protocol" }]). Helpers inherit
+their parent's preset by default, step down if an ACP harness lacks that level
+(failing closed when no safe lower level exists), and never receive a
+wider preset than its parent (locked < default < full). max_preset caps every caller
+(Owner included); max_depth caps nested delegation levels (default 2, max 4);
+remote_allow governs remote peers.
 
 Owner-only setup, credential changes and destructive administration are not
 agent tools. A request key or an identity label is not permission to run them.

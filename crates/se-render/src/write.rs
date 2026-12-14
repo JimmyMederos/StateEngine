@@ -86,7 +86,7 @@ fn preset(agent: &InitialAgent, out: &mut impl Write) -> io::Result<()> {
         ),
         Preset::Full => writeln!(
             out,
-            "Preset full: headless agents edit files and run any shell command without prompting (ACP also approves third-party tool calls; never a sandbox bypass)."
+            "Preset full: headless agents run in each harness's full-access mode (Codex danger-full-access, Claude bypassPermissions, ACP approve-all). Use --preset default|locked for stricter limits."
         ),
     }
 }

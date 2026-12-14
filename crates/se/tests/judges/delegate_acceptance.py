@@ -217,7 +217,7 @@ def run_agent(f):
                      "configuration-invalid")
     assert denied["detail"]["subject"] == "delegation.allow", denied
 
-    append_config(f, '[[delegation.allow]]\nprovider = "claude"\nprofile = "default"\n')
+    append_config(f, '[[delegation.allow]]\nprovider = "claude"\nprofile = "full"\n')
     relaunch_parent(f)
     saved = f.ok("--project", f.project, "--key", str(uuid.uuid4()), "agent", "add", "Saved Child",
                  "--provider", "claude", recipient=True)

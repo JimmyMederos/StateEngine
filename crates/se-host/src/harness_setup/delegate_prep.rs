@@ -1,13 +1,13 @@
 //! Live catalog-harness preparation for owner `agent.create`/`delegate.start`
 //! and authorized agent-initiated `delegate.start`.
-use super::live::{ensure_harness_for_agent, ensure_harness_for_owner};
+use super::live::{AgentHarnessTarget, ensure_harness_for_agent, ensure_harness_for_owner};
 use crate::{
     client::lease::Deadline,
     runtime::{BlockingClass, ExecutionContext, HostedCall, HostedInput},
 };
 use se_config::config_policy::{ConfigFile, EffectiveSandbox};
 use se_core::{harness_selection::catalog, store_error::store_error};
-use se_store::{Actor, Admission, EventBody, GrantKey, Snapshot};
+use se_store::{Actor, Admission, EventBody, GrantKey, PermissionProfile, Snapshot};
 use se_types::{Provider, Read, Result};
 
 pub(crate) async fn prepare_for_call(
@@ -63,42 +63,32 @@ pub(crate) async fn prepare_for_call(
     {
         return Ok(None);
     }
-    let target_profile = requested_profile.unwrap_or_else(|| cfg.providers.acp.profile.clone());
-    let allowed = cfg
-        .delegation
-        .is_allowed(se_config::config_policy::Provider::Acp, &target_profile);
-    let non_bypass = cfg
-        .resolve_profile(
-            &target_profile,
-            se_config::config_policy::Provider::Acp,
-            true,
-        )
-        .is_ok_and(|resolved| resolved.sandbox != EffectiveSandbox::Bypass);
-    if !allowed || !non_bypass {
-        return Ok(None);
-    }
     let now_us = crate::runtime::start::now_unix_micros()?;
-    if !agent_can_delegate(
+    let Some((target_profile, allows_bypass)) = agent_can_delegate(
         context,
         &admitted.admission,
         AgentDelegationCheck {
             creator,
             cfg: cfg.clone(),
-            target_profile: target_profile.clone(),
+            harness: harness.clone(),
+            requested_profile,
             now_us,
         },
         deadline,
     )
     .await?
-    {
+    else {
         return Ok(None);
-    }
+    };
     ensure_harness_for_agent(
         context,
         &admitted.admission,
         provider,
         &harness,
-        &target_profile,
+        AgentHarnessTarget {
+            profile: &target_profile,
+            allows_bypass,
+        },
         deadline,
     )
     .await
@@ -108,7 +98,8 @@ pub(crate) async fn prepare_for_call(
 struct AgentDelegationCheck {
     creator: se_types::AgentId,
     cfg: ConfigFile,
-    target_profile: String,
+    harness: String,
+    requested_profile: Option<String>,
     now_us: i64,
 }
 
@@ -117,11 +108,12 @@ async fn agent_can_delegate(
     admission: &Admission,
     check: AgentDelegationCheck,
     deadline: &Deadline,
-) -> Result<bool> {
+) -> Result<Option<(String, bool)>> {
     let AgentDelegationCheck {
         creator,
         cfg,
-        target_profile,
+        harness,
+        requested_profile,
         now_us,
     } = check;
     let max_depth = cfg.delegation.max_depth();
@@ -135,7 +127,7 @@ async fn agent_can_delegate(
             let mut snapshot = phase
                 .into_snapshot(se_core::admission::read_scope(&admission))
                 .map_err(|error| store_error(&error))?;
-            let authorized = (|| -> Result<bool> {
+            let authorized = (|| -> Result<Option<(String, bool)>> {
                 let ephemeral = match snapshot
                     .principal(Actor::Agent(creator.clone()))
                     .map_err(|e| store_error(&e))?
@@ -150,7 +142,7 @@ async fn agent_can_delegate(
                             }
                         )
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(None),
                 };
                 let can_delegate = if ephemeral {
                     snapshot.delegation_lineage(max_depth, now_us).is_ok()
@@ -170,27 +162,47 @@ async fn agent_can_delegate(
                     )
                 };
                 if !can_delegate {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let Read::Present { value: saved } =
                     snapshot.profile(creator).map_err(|e| store_error(&e))?
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let EventBody::ProfileSaved {
                     profile: parent_profile,
                     ..
                 } = saved.current.body
                 else {
-                    return Ok(false);
+                    return Ok(None);
                 };
-                Ok(se_core::ops::agent::require_within_parent_preset(
-                    &cfg,
-                    &parent_profile,
+                let Some(entry) = catalog::presets()?.get(&harness) else {
+                    return Ok(None);
+                };
+                let mut preview = cfg.clone();
+                preview
+                    .harnesses
+                    .insert(harness.clone(), entry.descriptor.clone());
+                let Ok((target_profile, resolved)) = se_core::ops::agent::resolve_child_profile(
+                    &preview,
+                    Some(&parent_profile),
+                    se_config::config_policy::Provider::Acp,
+                    Some(&harness),
+                    requested_profile.as_deref(),
+                    "delegate.start",
+                ) else {
+                    return Ok(None);
+                };
+                let allows_bypass = parent_profile.permission == PermissionProfile::NamedFullBypass;
+                let allowed = preview.is_delegation_allowed(
                     se_config::config_policy::Provider::Acp,
                     &target_profile,
-                )
-                .is_ok())
+                    false,
+                );
+                if !allowed || (!allows_bypass && resolved.sandbox == EffectiveSandbox::Bypass) {
+                    return Ok(None);
+                }
+                Ok(Some((target_profile, allows_bypass)))
             })();
             crate::runtime::executor::close_read(authorized, snapshot.close())
         })

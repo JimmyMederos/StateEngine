@@ -275,11 +275,15 @@ pub fn set<R: Snapshot>(
     ))
 }
 
-/// Whether this call saves a sandbox-bypassing profile, which needs the owner
-/// at a human terminal whichever caller the key itself admits.
+/// Whether this call saves a custom non-preset sandbox-bypassing profile,
+/// which needs the owner at a human terminal whichever caller the key itself admits.
 pub(crate) fn selects_bypass(input: &ConfigSet, configuration: Option<&ConfigFile>) -> bool {
     input.key.ends_with(".profile")
-        && configuration.is_none_or(|c| c.profiles.get(&input.value).is_some_and(|p| p.bypass))
+        && configuration.is_none_or(|c| {
+            c.profiles.get(&input.value).is_some_and(|p| {
+                p.bypass && p.preset != Some(se_config::config_policy::Preset::Full)
+            })
+        })
 }
 
 fn profile_body(
@@ -335,6 +339,7 @@ fn profile_body(
             se_store::Provider::Acp => se_config::config_policy::Provider::Acp,
         };
         let resolved = configuration.resolve_profile(value, provider, false)?;
+        configuration.require_within_max_preset(resolved.preset, "config.set")?;
         profile.permission = match resolved.sandbox {
             EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
             EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,

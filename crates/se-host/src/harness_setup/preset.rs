@@ -1,5 +1,8 @@
 //! Persist and reload `se init --preset` profiles and provider defaults on a live host.
-use super::live::{LiveConfig, load_observed_config, publish_bytes};
+use super::{
+    live::LiveConfig,
+    publish::{load_observed_config, publish_bytes},
+};
 use crate::{
     client::lease::Deadline,
     runtime::{BlockingClass, CustodyExecutor, ExecutionContext},
@@ -16,8 +19,11 @@ pub(crate) async fn ensure_preset_for_owner(
     current: &ConfigFile,
     deadline: &Deadline,
 ) -> Result<(ConfigFile, bool)> {
+    let include_grapt = provider == Some(Provider::Grapt);
     if (preset.is_default() || current.profiles.contains_key(preset.name()))
-        && current.providers.all_default_profile(preset.name())
+        && current
+            .providers
+            .all_init_default_profile(preset.name(), include_grapt)
     {
         let mut check = current.clone();
         project::ensure_preset_profile(&mut check, provider, preset)?;

@@ -469,13 +469,15 @@ pub fn verify_saved_agent(row: &super::AgentRow, input: &super::ProjectInit) -> 
     Ok(())
 }
 
-/// Ensure `configuration` defines a safe (non-bypass) profile for `preset`.
-/// Returns `true` when `configuration` was modified.
+/// Ensure `configuration` defines a valid profile for `preset` within
+/// `[delegation].max_preset`. Returns `true` when `configuration` was modified.
 pub fn ensure_preset_profile(
     configuration: &mut se_config::config_policy::ConfigFile,
     provider: Option<se_types::Provider>,
     preset: se_config::config_policy::Preset,
 ) -> Result<bool> {
+    use se_config::config_policy::Preset;
+    configuration.require_within_max_preset(preset, "project.init")?;
     let mut changed = false;
     if !preset.is_default() && !configuration.profiles.contains_key(preset.name()) {
         configuration.profiles.insert(
@@ -486,20 +488,63 @@ pub fn ensure_preset_profile(
     }
     let resolved =
         configuration.resolve_profile(preset.name(), provider.unwrap_or_default(), true)?;
-    if resolved.preset != preset || resolved.bypass {
-        return Err(SeError::invalid(
-            "preset",
-            &format!(
+    let bad = match preset {
+        Preset::Full => resolved.preset != Preset::Full || !resolved.bypass,
+        Preset::Default | Preset::Locked => resolved.preset != preset || resolved.bypass,
+    };
+    if bad {
+        let expectation = match preset {
+            Preset::Full => "[profiles.full] in config.toml to give the full preset with bypass = true; update or remove [profiles.full], then retry".to_owned(),
+            _ => format!(
                 "[profiles.{0}] in config.toml to give the {0} preset without bypass; rename or correct that profile, then retry",
                 preset.name()
             ),
-        ));
+        };
+        return Err(SeError::invalid("preset", &expectation));
     }
-    if configuration.providers.set_default_profile(preset.name()) {
+    let include_grapt = provider == Some(se_types::Provider::Grapt);
+    if configuration
+        .providers
+        .set_init_default_profile(preset.name(), include_grapt)
+    {
         configuration.refresh_delegation_shorthands();
         changed = true;
     }
     Ok(changed)
+}
+
+/// One-line warning when `se init --preset` leaves other active saved agents
+/// in the same project on a different profile.
+pub fn other_agent_profile_warning<R: Snapshot>(
+    cx: &mut Cx<'_, R>,
+    updated_agent: &se_types::AgentId,
+    preset: se_config::config_policy::Preset,
+) -> Result<Option<String>> {
+    let budget = se_store::ReadBudget {
+        page: se_types::PageRequest {
+            after: None,
+            limit: std::num::NonZeroU32::new(100)
+                .ok_or_else(|| SeError::invalid("limit", "positive"))?,
+            max_bytes: std::num::NonZeroU32::new(192 * 1024)
+                .ok_or_else(|| SeError::invalid("agent bytes", "positive"))?,
+        },
+        deadline: std::time::Duration::from_secs(5),
+    };
+    let page = super::agent_status::page(budget, cx)?;
+    let others: Vec<String> = page
+        .items()
+        .iter()
+        .filter(|row| &row.id != updated_agent && !row.ephemeral && row.profile != preset.name())
+        .map(|row| format!("{}: {}", row.name, row.profile))
+        .collect();
+    if others.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "warning: other saved agents keep their own profiles ({}); update them with `se config set agent.<name>.profile {}`",
+        others.join(", "),
+        preset.name()
+    )))
 }
 
 /// Build the `AgentCreate` operation for the initial saved agent.

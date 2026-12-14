@@ -620,3 +620,268 @@ fn remote_delegate_refuses_wider_preset_than_default_anchor() -> Check {
     }
     Ok(())
 }
+
+fn plan_delegate_with(
+    direct: &SqliteDirect,
+    f: &Fixture,
+    caller: &AgentId,
+    config: &ConfigFile,
+    provider: Option<ConfigProvider>,
+    harness: Option<&str>,
+    profile: Option<&str>,
+) -> Boxed<se_types::Result<DelegateStartPlan>> {
+    let mut scope = f.self_scope(caller);
+    scope.admission.session = Some(session_id()?);
+    let mut read = direct.snapshot(scope.clone())?;
+    let input = DelegateStart {
+        task: "inspect module".into(),
+        role: None,
+        provider,
+        harness: harness.map(str::to_owned),
+        model: None,
+        profile: profile.map(str::to_owned),
+        handoff: None,
+        ttl_seconds: Some(300),
+        idempotency_key: format!("inherit-plan-{}", serial()).parse()?,
+    };
+    Ok(plan_start(
+        &kernel()?,
+        input,
+        Some(config),
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    ))
+}
+
+fn config_with_harness_gaps() -> ConfigFile {
+    let mut config = config_allowing_all_presets();
+    config.providers.set_default_profile("full");
+    config.delegation.allow.extend([
+        DelegationAllowEntry {
+            provider: ConfigProvider::Codex,
+            profile: "full".into(),
+        },
+        DelegationAllowEntry {
+            provider: ConfigProvider::Acp,
+            profile: "full".into(),
+        },
+    ]);
+    let mut default_only = se_config::config_policy::harness::HarnessDescriptor {
+        driver: se_config::config_policy::harness::Driver::AcpStdio,
+        command: "/usr/bin/env".into(),
+        arguments: vec![],
+        model_arguments: vec![],
+        environment: vec![],
+        model_environment: None,
+        unadvertised_http_mcp: false,
+        permissions: Default::default(),
+    };
+    default_only
+        .permissions
+        .insert("default".into(), Default::default());
+    config.harnesses.insert("default-only".into(), default_only);
+    let mut no_locked = config.harnesses["default-only"].clone();
+    no_locked
+        .permissions
+        .insert("full".into(), Default::default());
+    config.harnesses.insert("no-locked".into(), no_locked);
+    config
+}
+
+#[test]
+fn full_parent_inherits_to_codex_and_steps_down_on_harness_gap() -> Boxed<()> {
+    let (f, mut direct, lease) = init_rooted_fixture()?;
+    let config = config_with_harness_gaps();
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "full",
+        PermissionProfile::NamedFullBypass,
+    )?;
+    let codex_plan = plan_delegate_with(
+        &direct,
+        &f,
+        &f.a,
+        &config,
+        Some(ConfigProvider::Codex),
+        None,
+        None,
+    )??;
+    assert_eq!(codex_plan.named_profile, "full");
+    assert_eq!(codex_plan.permission, PermissionProfile::NamedFullBypass);
+
+    let stepped =
+        plan_delegate_with(&direct, &f, &f.a, &config, None, Some("default-only"), None)??;
+    assert_eq!(stepped.named_profile, "default");
+    assert_eq!(stepped.permission, PermissionProfile::WorkspaceWrite);
+    assert!(
+        plan_delegate_with(
+            &direct,
+            &f,
+            &f.a,
+            &config,
+            None,
+            Some("default-only"),
+            Some("full"),
+        )?
+        .is_err(),
+        "explicit full on default-only harness must refuse"
+    );
+    Ok(())
+}
+
+#[test]
+fn default_and_locked_parents_inherit_and_locked_fails_closed_on_missing_mapping() -> Boxed<()> {
+    let (f, mut direct, lease) = init_rooted_fixture()?;
+    let config = config_with_harness_gaps();
+
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "default",
+        PermissionProfile::WorkspaceWrite,
+    )?;
+    let inherited = plan_delegate_with(
+        &direct,
+        &f,
+        &f.a,
+        &config,
+        Some(ConfigProvider::Codex),
+        None,
+        None,
+    )??;
+    assert_eq!(inherited.named_profile, "default");
+    assert_eq!(inherited.permission, PermissionProfile::WorkspaceWrite);
+    assert_preset_refused(
+        plan_delegate_with(
+            &direct,
+            &f,
+            &f.a,
+            &config,
+            Some(ConfigProvider::Codex),
+            None,
+            Some("full"),
+        )?,
+        "full",
+        "default",
+    )?;
+
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "locked",
+        PermissionProfile::ReadOnly,
+    )?;
+    let locked = plan_delegate_with(
+        &direct,
+        &f,
+        &f.a,
+        &config,
+        Some(ConfigProvider::Codex),
+        None,
+        None,
+    )??;
+    assert_eq!(locked.named_profile, "locked");
+    assert_eq!(locked.permission, PermissionProfile::ReadOnly);
+    assert!(
+        plan_delegate_with(&direct, &f, &f.a, &config, None, Some("no-locked"), None)?.is_err(),
+        "locked parent delegating to harness without locked must fail closed"
+    );
+    Ok(())
+}
+
+#[test]
+fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed<()> {
+    let (f, mut direct, lease) = init_rooted_fixture()?;
+    let mut config = config_allowing_all_presets();
+    config.delegation.max_preset = Some(Preset::Default);
+
+    // Owner agent.create with full refuses under max_preset = default.
+    let mut read = direct.snapshot(f.scoped(Visibility::Owner))?;
+    let create_input: se_core::ops::AgentCreate = serde_json::from_value(serde_json::json!({
+        "name": "capped-worker",
+        "provider": "codex",
+        "profile": "full",
+        "idempotency_key": format!("cap-create-{}", serial()),
+    }))?;
+    let owner_adm = f.owner_project();
+    assert!(
+        agent::create(
+            &kernel()?,
+            create_input,
+            &config,
+            &mut Cx {
+                read: &mut read,
+                admission: &owner_adm
+            }
+        )
+        .is_err(),
+        "Owner agent.create above max_preset must refuse"
+    );
+
+    // Owner delegate.start with full refuses under max_preset = default.
+    let del_input = DelegateStart {
+        task: "capped task".into(),
+        role: None,
+        provider: Some(ConfigProvider::Claude),
+        harness: None,
+        model: None,
+        profile: Some("full".into()),
+        handoff: None,
+        ttl_seconds: Some(300),
+        idempotency_key: format!("cap-del-{}", serial()).parse()?,
+    };
+    assert!(
+        plan_start(
+            &kernel()?,
+            del_input,
+            Some(&config),
+            &mut Cx {
+                read: &mut read,
+                admission: &owner_adm
+            }
+        )
+        .is_err(),
+        "Owner delegate.start above max_preset must refuse"
+    );
+    read.close()?;
+
+    // Owner launch of an already-saved full agent refuses once max_preset is lowered to default.
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "full",
+        PermissionProfile::NamedFullBypass,
+    )?;
+    let mut read = direct.snapshot(f.scoped(Visibility::Owner))?;
+    let launch_input: AgentLaunch = serde_json::from_value(serde_json::json!({
+        "target_agent_id": f.a,
+        "detach": true,
+        "idempotency_key": format!("cap-launch-{}", serial()),
+    }))?;
+    assert!(
+        process_plan::launch(
+            &kernel()?,
+            launch_input,
+            &config,
+            &mut Cx {
+                read: &mut read,
+                admission: &owner_adm
+            }
+        )
+        .is_err(),
+        "Owner agent.launch above max_preset must refuse"
+    );
+    read.close()?;
+    Ok(())
+}

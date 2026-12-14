@@ -85,6 +85,7 @@ pub(super) fn finish(
     if config_changed {
         changed.push("persisted the setup configuration".into());
     }
+    warn_other_agent_profiles(store, &admission, &agent.id, input.preset, &mut changed)?;
     let mut snap = super::super::select::open_snapshot(store, &admission)?;
     let meta = project::read_project_metadata(&mut snap, &id);
     let (metadata, project_name) =
@@ -286,4 +287,30 @@ fn verify_existing_agent(
     );
     let row = execute::finish_read(row, snap.close().map_err(|e| store_error(&e)))?;
     project::verify_saved_agent(&row, input)
+}
+
+fn warn_other_agent_profiles(
+    store: &mut SqliteDirect,
+    admission: &Admission,
+    agent_id: &AgentId,
+    preset: Option<se_config::config_policy::Preset>,
+    changed: &mut Vec<String>,
+) -> Result<()> {
+    let Some(preset) = preset else {
+        return Ok(());
+    };
+    let mut snap = super::super::select::open_snapshot(store, admission)?;
+    let warning = project::other_agent_profile_warning(
+        &mut Cx {
+            read: &mut snap,
+            admission,
+        },
+        agent_id,
+        preset,
+    );
+    if let Some(warning) = execute::finish_read(warning, snap.close().map_err(|e| store_error(&e)))?
+    {
+        changed.push(warning);
+    }
+    Ok(())
 }

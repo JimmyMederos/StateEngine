@@ -287,3 +287,49 @@ fn sqlite_enforces_parent_permission_ceiling_and_revision_fence() -> Boxed<()> {
 
     store.close()
 }
+
+#[test]
+fn sqlite_allows_full_bypass_child_only_when_parent_holds_full_bypass() -> Boxed<()> {
+    let store = Store::new()?;
+    let parent = store.f.a.clone();
+
+    let ws_rev = store.set_profile(&parent, PermissionProfile::WorkspaceWrite, "default")?;
+    for op in ["delegate.start", "agent.create"] {
+        let err = store
+            .create_child(
+                op,
+                &parent,
+                PermissionProfile::NamedFullBypass,
+                "full",
+                Some(ws_rev),
+            )?
+            .err()
+            .ok_or("WorkspaceWrite parent must not create NamedFullBypass child")?;
+        assert_eq!(
+            err.code,
+            StoreErrorCode::CreatorControlRefused,
+            "{op}: {err:?}"
+        );
+    }
+
+    let full_rev = store.set_profile(&parent, PermissionProfile::NamedFullBypass, "full")?;
+    let full_child = store.create_child(
+        "delegate.start",
+        &parent,
+        PermissionProfile::NamedFullBypass,
+        "full",
+        Some(full_rev),
+    )??;
+    let full_child_rev = store.profile_revision(&full_child)?;
+    store.reserve_child(&parent, &full_child, full_child_rev, Some(full_rev))??;
+
+    // Narrowing the parent back to WorkspaceWrite must block launching the full child.
+    let narrowed_rev = store.set_profile(&parent, PermissionProfile::WorkspaceWrite, "default")?;
+    let err = store
+        .reserve_child(&parent, &full_child, full_child_rev, Some(narrowed_rev))?
+        .err()
+        .ok_or("narrowed parent must not launch NamedFullBypass child")?;
+    assert_eq!(err.code, StoreErrorCode::CreatorControlRefused);
+
+    store.close()
+}

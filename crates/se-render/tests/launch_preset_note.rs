@@ -184,15 +184,30 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
 }
 
 #[test]
-fn codex_default_and_full_launch_notes_disclose_git_readonly()
+fn codex_default_and_locked_disclose_git_readonly_while_full_can_commit()
 -> Result<(), Box<dyn std::error::Error>> {
-    for preset in [Preset::Default, Preset::Full] {
+    for preset in [Preset::Default, Preset::Locked] {
         let rendered = render_launch(Provider::Codex, "headless", preset, Approval::Never, false)?;
         assert!(
-            rendered.contains(".git read-only") && rendered.contains("cannot commit"),
+            rendered.contains(".git") && rendered.contains("cannot commit"),
             "codex {preset:?} note must disclose .git read-only:\n{rendered}"
         );
     }
+    let full = render_launch(
+        Provider::Codex,
+        "headless",
+        Preset::Full,
+        Approval::Never,
+        true,
+    )?;
+    assert!(
+        full.contains("danger-full-access") && full.contains("commit to git"),
+        "codex full note must disclose full access and commit ability:\n{full}"
+    );
+    assert!(
+        !full.contains("cannot commit"),
+        "codex full note must not claim Codex cannot commit:\n{full}"
+    );
     Ok(())
 }
 

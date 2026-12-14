@@ -12,7 +12,7 @@ use crate::{
     store_error::store_error,
 };
 use se_config::config_policy::ConfigFile;
-use se_store::{PermissionProfile, Snapshot};
+use se_store::Snapshot;
 use se_types::{
     AgentId, Detail, SeError, details,
     remote::{RemoteDelegate, RemoteDelegateWorker},
@@ -35,7 +35,8 @@ pub fn admit_source_delegate<R: Snapshot>(
         )
     })?;
     match &cx.admission.actor {
-        Actor::Agent(_) => {
+        Actor::Agent(caller) => {
+            let caller = caller.clone();
             require_delegate_authority("remote.delegate", cx)?;
             let (Some(provider), Some(profile)) = (request.provider, request.profile.as_deref())
             else {
@@ -44,11 +45,24 @@ pub fn admit_source_delegate<R: Snapshot>(
                     "both named, so this machine's [delegation].allow can check the pair; ask the Owner which pair is allowed",
                 ));
             };
-            configuration
-                .delegation
-                .require_allowed(provider, profile)?;
+            let resolved = configuration.resolve_profile(profile, provider, true)?;
+            configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
+            let (parent, _) = crate::ops::agent::caller_profile(&caller, cx)?;
+            crate::ops::agent::require_within_parent_preset(
+                configuration,
+                &parent,
+                provider,
+                profile,
+            )?;
+            configuration.require_delegation_allowed(provider, profile, false)?;
         }
-        Actor::Human(_) => (),
+        Actor::Human(_) => {
+            if let (Some(provider), Some(profile)) = (request.provider, request.profile.as_deref())
+            {
+                let resolved = configuration.resolve_profile(profile, provider, true)?;
+                configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
+            }
+        }
         Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
             return Err(SeError::invalid(
                 "remote delegate caller",
@@ -139,26 +153,24 @@ pub fn plan_delegate<R: Snapshot>(
     // A retry continues its committed worker; the store rechecks that worker
     // against the anchor's current ceiling at its first launch.
     if plan.existing_agent.is_none() {
-        if plan.permission == PermissionProfile::NamedFullBypass
-            || plan.permission > saved.permission
-        {
-            return Err(SeError::new(Detail::ConfigurationInvalid(
-                details::ConfigurationInvalid {
-                    subject: "remote delegate profile".into(),
-                    reason: format!(
-                        "'{}' grants more than the anchor's saved profile, or full bypass",
-                        plan.named_profile
-                    ),
-                    next_step: "Choose a profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
-                },
-            )));
-        }
         crate::ops::agent::require_within_parent_preset(
             configuration,
             &saved,
             plan.provider,
             &plan.named_profile,
         )?;
+        if plan.permission > saved.permission {
+            return Err(SeError::new(Detail::ConfigurationInvalid(
+                details::ConfigurationInvalid {
+                    subject: "remote delegate profile".into(),
+                    reason: format!(
+                        "'{}' grants more than the anchor's saved profile",
+                        plan.named_profile
+                    ),
+                    next_step: "Choose a profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
+                },
+            )));
+        }
     }
     Ok(plan)
 }
