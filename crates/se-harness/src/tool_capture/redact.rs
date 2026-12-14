@@ -36,7 +36,6 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
         || upper.contains("APIKEY")
         || upper.ends_with("_KEY")
         || upper == "KEY"
-        || upper == "AUTHORIZATION"
         || upper.contains("AUTH")
         || upper.contains("COOKIE")
         || upper.contains("CREDENTIAL")
@@ -74,29 +73,30 @@ fn is_secret_flag(word: &str) -> bool {
 }
 
 fn redact_colon_assignment(word: &str) -> Option<(String, bool)> {
-    // Do not split URLs (http://...) or Windows drive paths (C:\...).
+    // Do not split URLs (http://...).
     if word.contains("://") {
         return None;
     }
-    let (lhs, rhs) = word.rsplit_once(':')?;
-    if lhs.len() == 1 && rhs.starts_with(['\\', '/']) {
-        return None;
+    // Scan left-to-right so `headers:{Authorization:"Bearer` matches `Authorization`
+    // while `token:"part1:part2"` and `key:"user:pass"` redact the entire RHS.
+    for (idx, _) in word.match_indices(':') {
+        let lhs = &word[..idx];
+        let rhs = &word[idx + 1..];
+        if lhs.len() == 1 && rhs.starts_with(['\\', '/']) {
+            continue;
+        }
+        let key_part = lhs
+            .rsplit_once(['{', '(', ','])
+            .map_or(lhs, |(_, tail)| tail);
+        if !is_sensitive_key(key_part) {
+            continue;
+        }
+        if rhs.is_empty() {
+            return Some((word.to_owned(), true));
+        }
+        return Some((format!("{lhs}:[REDACTED]"), is_secret_flag(rhs)));
     }
-    // Handle nested JS/JSON objects like `headers:{Authorization:"Bearer` or `obj:{token:"abc"}`.
-    let key_part = lhs
-        .rsplit_once(['{', '(', ','])
-        .map_or(lhs, |(_, tail)| tail);
-    if !is_sensitive_key(key_part) {
-        return None;
-    }
-    if rhs.is_empty() {
-        // Key followed by whitespace then value (`"password": "secret"` or `token: "secret"`).
-        return Some((word.to_owned(), true));
-    }
-    // Value is inline (`token:"abc"`, `Authorization:"Bearer`).
-    // If RHS itself ends in a secret flag like `"Bearer`, also redact the following token!
-    let redact_next = is_secret_flag(rhs);
-    Some((format!("{lhs}:[REDACTED]"), redact_next))
+    None
 }
 
 fn redact_inline_secrets(text: &str) -> String {
@@ -134,6 +134,7 @@ fn redact_inline_secrets(text: &str) -> String {
             out.push(word.to_owned());
             out.push(words[i + 1].to_owned());
             out.push("[REDACTED]".to_owned());
+            redact_next = is_secret_flag(words[i + 2]);
             i += 3;
             continue;
         }
@@ -141,7 +142,7 @@ fn redact_inline_secrets(text: &str) -> String {
             && is_sensitive_key(key)
         {
             out.push(format!("{key}=[REDACTED]"));
-            if rhs.is_empty() {
+            if rhs.is_empty() || is_secret_flag(rhs) {
                 redact_next = true;
             }
             i += 1;

@@ -8,7 +8,7 @@
     "se-core": 31593,
     "se-store": 35769,
     "se": 29307,
-    "se-harness": 27768,
+    "se-harness": 27769,
     "se-native-proc": 18206,
     "se-state-files": 10923,
     "se-remote-host": 9048,
@@ -164,6 +164,6 @@
     "crates/se-atlas-host/src/atlas_hooks": 351,
     "crates/se-host/src/remote/client": 342,
     "crates/se-host/src/process/status": 339,
-    "crates/se-harness/src/tool_capture": 1810
+    "crates/se-harness/src/tool_capture": 1811
   }
 }

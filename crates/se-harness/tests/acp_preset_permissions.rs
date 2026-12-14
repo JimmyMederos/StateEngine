@@ -353,6 +353,22 @@ fn describe_tool_call_redacts_code_preview_secrets_and_move_patches() {
     }
     assert!(s.contains("[REDACTED]"), "expected [REDACTED] in: {s}");
 
+    let extra_forms = json!({
+        "toolCallId": "sec-2",
+        "kind": "other",
+        "name": "execute",
+        "rawInput": {
+            "code": "const auth = \"Bearer sk-sp-q\"; auth = Bearer sk-sp-b; AUTH=\"Bearer sk-eq-b\"; const c = {token:\"part1:part2\", key:\"u1:p1\"};"
+        }
+    });
+    let s2 = describe_tool_call(&extra_forms).unwrap_or_default();
+    for secret in [
+        "sk-sp-q", "sk-sp-b", "sk-eq-b", "part1", "part2", "u1", "p1",
+    ] {
+        assert!(!s2.contains(secret), "secret {secret} leaked in: {s2}");
+    }
+    assert!(s2.contains("[REDACTED]"), "expected [REDACTED] in: {s2}");
+
     let move_patch = json!({
         "toolCallId": "mv-1",
         "kind": "edit",
