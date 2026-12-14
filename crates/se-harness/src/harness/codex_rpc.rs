@@ -203,6 +203,7 @@ impl CodexHarness {
     }
     /// Replace the live host configuration in-place without restarting Codex sessions.
     pub fn update_configuration(&self, configuration: ConfigFile) -> Result<()> {
+        configuration.validate()?;
         *self.configuration.write().map_err(|_| poisoned())? = configuration;
         Ok(())
     }

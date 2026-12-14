@@ -38,23 +38,27 @@ pub fn admit_source_delegate<R: Snapshot>(
         Actor::Agent(caller) => {
             let caller = caller.clone();
             require_delegate_authority("remote.delegate", cx)?;
-            let (Some(provider), Some(profile)) = (request.provider, request.profile.as_deref())
-            else {
-                return Err(SeError::invalid(
-                    "remote delegate provider and profile",
-                    "both named, so this machine's [delegation].allow can check the pair; ask the Owner which pair is allowed",
-                ));
-            };
-            let resolved = configuration.resolve_profile(profile, provider, true)?;
-            configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
             let (parent, _) = crate::ops::agent::caller_profile(&caller, cx)?;
+            let provider = request.provider.unwrap_or_else(|| parent.provider.into());
+            request.provider = Some(provider);
+            let profile = match request.profile.as_deref() {
+                Some(profile) => profile.to_owned(),
+                None => {
+                    let inherited = inherited_remote_profile(configuration, &parent)?
+                        .unwrap_or_else(|| "default".to_owned());
+                    request.profile = Some(inherited.clone());
+                    inherited
+                }
+            };
+            let resolved = configuration.resolve_profile(&profile, provider, true)?;
+            configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
             crate::ops::agent::require_within_parent_preset(
                 configuration,
                 &parent,
                 provider,
-                profile,
+                &profile,
             )?;
-            configuration.require_delegation_allowed(provider, profile, false)?;
+            configuration.require_delegation_allowed(provider, &profile, false)?;
         }
         Actor::Human(_) => {
             if let Some(profile) = request.profile.as_deref() {
@@ -126,11 +130,7 @@ pub fn plan_delegate<R: Snapshot>(
         })));
     }
     let saved = saved_profile(cx, &anchor.agent)?;
-    let inherited_profile = if saved.permission == PermissionProfile::NamedFullBypass {
-        Some("default".to_owned())
-    } else {
-        (!saved.named_profile.is_empty()).then(|| saved.named_profile.clone())
-    };
+    let inherited_profile = inherited_remote_profile(configuration, &saved)?;
     let request = DelegateStart {
         task: input.task,
         role: input.role,
@@ -178,6 +178,29 @@ pub fn plan_delegate<R: Snapshot>(
         }
     }
     Ok(plan)
+}
+
+/// Resolve the inherited non-bypass remote profile capped by `[delegation].max_preset`.
+fn inherited_remote_profile(
+    configuration: &ConfigFile,
+    parent: &se_store::Profile,
+) -> Result<Option<String>> {
+    use se_config::config_policy::Preset;
+    let cap = configuration
+        .delegation
+        .max_preset
+        .unwrap_or(Preset::Default)
+        .min(Preset::Default);
+    if parent.permission != PermissionProfile::NamedFullBypass {
+        let parent_level = crate::ops::agent::parent_preset(configuration, parent)?;
+        if parent_level <= cap && !parent.named_profile.is_empty() {
+            return Ok(Some(parent.named_profile.clone()));
+        }
+    }
+    Ok(Some(match cap {
+        Preset::Locked => "locked".to_owned(),
+        Preset::Default | Preset::Full => "default".to_owned(),
+    }))
 }
 
 /// The worker as its store saved it, whichever request created it.

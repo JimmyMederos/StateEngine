@@ -651,6 +651,7 @@ async fn sync_and_warn_preset(
     };
     if let Some(preset) = input.preset {
         let updated = row.id.clone();
+        let config_for_warn = configuration.clone();
         if let Some(warning) = with_snapshot(
             context,
             project_admission,
@@ -661,6 +662,7 @@ async fn sync_and_warn_preset(
                         read: snap,
                         admission,
                     },
+                    &config_for_warn,
                     &updated,
                     preset,
                 )

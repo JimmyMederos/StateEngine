@@ -293,8 +293,7 @@ impl ConfigFile {
             if match profile.preset {
                 Some(Preset::Locked) => profile.sandbox != Sandbox::ReadOnly || profile.bypass,
                 Some(Preset::Default) => profile.bypass,
-                Some(Preset::Full) => name == "default" && profile.bypass,
-                None => false,
+                Some(Preset::Full) | None => false,
             } {
                 return Err(invalid(
                     "profiles.preset",

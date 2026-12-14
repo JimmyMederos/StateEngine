@@ -195,5 +195,20 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
     assert!(config.is_delegation_allowed(Provider::Acp, "default", false));
     assert!(config.is_delegation_allowed(Provider::Acp, "locked", false));
     assert!(!config.is_delegation_allowed(Provider::Acp, "custom-acp", false));
+    // Custom non-exact profiles on non-ACP providers must also be listed explicitly.
+    config.profiles.insert(
+        "net-ws".into(),
+        Profile {
+            sandbox: Sandbox::WorkspaceWrite,
+            network: true,
+            preset: Some(Preset::Default),
+            ..Default::default()
+        },
+    );
+    config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
+        provider: Provider::Codex,
+        profile: "full".into(),
+    }];
+    assert!(!config.is_delegation_allowed(Provider::Codex, "net-ws", false));
     Ok(())
 }

@@ -527,6 +527,7 @@ pub fn ensure_preset_profile(
 /// in the same project on a different profile.
 pub fn other_agent_profile_warning<R: Snapshot>(
     cx: &mut Cx<'_, R>,
+    configuration: &se_config::config_policy::ConfigFile,
     updated_agent: &se_types::AgentId,
     preset: se_config::config_policy::Preset,
 ) -> Result<Option<String>> {
@@ -542,12 +543,23 @@ pub fn other_agent_profile_warning<R: Snapshot>(
     };
     let page = super::agent_status::page(budget, cx)?;
     let has_more = page.next().is_some();
-    let mut others: Vec<String> = page
+    let mut others = Vec::new();
+    for row in page
         .items()
         .iter()
-        .filter(|row| &row.id != updated_agent && !row.ephemeral && row.profile != preset.name())
-        .map(|row| format!("{}: {}", row.name, row.profile))
-        .collect();
+        .filter(|row| &row.id != updated_agent && !row.ephemeral)
+    {
+        if row.profile != preset.name() {
+            others.push(format!("{}: {}", row.name, row.profile));
+        } else if let Ok(resolved) =
+            configuration.resolve_profile(preset.name(), row.provider, true)
+            && let Ok(se_types::Read::Present { value: saved }) = cx.read.profile(row.id.clone())
+            && let EventBody::ProfileSaved { profile, .. } = saved.current.body
+            && profile.permission != super::agent::permission_of(&resolved)
+        {
+            others.push(format!("{}: {} (stale permissions)", row.name, row.profile));
+        }
+    }
     if others.is_empty() && !has_more {
         return Ok(None);
     }

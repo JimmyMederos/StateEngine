@@ -567,7 +567,7 @@ impl ConfigFile {
         if listed(list, provider, profile) {
             return true;
         }
-        if provider == Provider::Acp && !matches!(profile, "locked" | "default") {
+        if !matches!(profile, "locked" | "default") {
             return false;
         }
         let Ok(candidate) = self.resolve_profile(profile, provider, true) else {

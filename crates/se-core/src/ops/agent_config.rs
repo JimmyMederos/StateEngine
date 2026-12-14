@@ -281,7 +281,9 @@ pub(crate) fn selects_bypass(input: &ConfigSet, configuration: Option<&ConfigFil
     input.key.ends_with(".profile")
         && configuration.is_none_or(|c| {
             c.profiles.get(&input.value).is_some_and(|p| {
-                p.bypass && p.preset != Some(se_config::config_policy::Preset::Full)
+                p.bypass
+                    && !(input.value == "full"
+                        && p.preset == Some(se_config::config_policy::Preset::Full))
             })
         })
 }

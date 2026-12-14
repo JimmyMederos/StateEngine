@@ -76,7 +76,14 @@ pub(super) fn finish(
         (store, lease, &admission),
         &mut changed,
     )?;
-    warn_other_agent_profiles(store, &admission, &agent.id, input.preset, &mut changed)?;
+    warn_other_agent_profiles(
+        store,
+        &admission,
+        configuration,
+        &agent.id,
+        input.preset,
+        &mut changed,
+    )?;
     let mut snap = super::super::select::open_snapshot(store, &admission)?;
     let meta = project::read_project_metadata(&mut snap, &id);
     let (metadata, project_name) =
@@ -283,6 +290,7 @@ fn verify_existing_agent(
 fn warn_other_agent_profiles(
     store: &mut SqliteDirect,
     admission: &Admission,
+    configuration: &se_config::config_policy::ConfigFile,
     agent_id: &AgentId,
     preset: Option<se_config::config_policy::Preset>,
     changed: &mut Vec<String>,
@@ -296,6 +304,7 @@ fn warn_other_agent_profiles(
             read: &mut snap,
             admission,
         },
+        configuration,
         agent_id,
         preset,
     );
