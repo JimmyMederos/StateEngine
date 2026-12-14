@@ -319,8 +319,8 @@ pub(crate) async fn ensure_harness_for_owner(
 /// entry were verified. Never alters `providers.acp.profile` or creates `approval = "never"`.
 #[cfg(feature = "listener")]
 pub(crate) struct AgentHarnessTarget<'a> {
-    pub profile: &'a str,
-    pub allows_bypass: bool,
+    pub parent_profile: &'a se_store::Profile,
+    pub requested_profile: Option<&'a str>,
 }
 
 #[cfg(feature = "listener")]
@@ -339,13 +339,13 @@ pub(crate) async fn ensure_harness_for_agent(
             },
         )));
     }
-    let (state_dir, live, custody, name, profile, allows_bypass) = (
+    let (state_dir, live, custody, name, parent, requested) = (
         context.state_directory.clone(),
         context.live_config.clone(),
         context.custody.get().cloned(),
         harness.to_owned(),
-        target.profile.to_owned(),
-        target.allows_bypass,
+        target.parent_profile.clone(),
+        target.requested_profile.map(str::to_owned),
     );
     context
         .blocking
@@ -357,8 +357,8 @@ pub(crate) async fn ensure_harness_for_agent(
                 provider,
                 &name,
                 HarnessCaller::Agent {
-                    profile: &profile,
-                    allows_bypass,
+                    parent: &parent,
+                    requested: requested.as_deref(),
                 },
             )
         })
@@ -460,8 +460,8 @@ enum HarnessCaller<'a> {
         fixed_profile: Option<&'a str>,
     },
     Agent {
-        profile: &'a str,
-        allows_bypass: bool,
+        parent: &'a se_store::Profile,
+        requested: Option<&'a str>,
     },
 }
 
@@ -493,27 +493,18 @@ fn ensure_harness_blocking(
         live.replace(observed.clone())?;
         return Ok(observed);
     }
+    let resolved_agent_profile;
     let fixed_profile = match caller {
         HarnessCaller::Owner { fixed_profile } => fixed_profile,
-        HarnessCaller::Agent {
-            profile,
-            allows_bypass,
-        } => {
-            let allowed = observed.is_delegation_allowed(
-                se_config::config_policy::Provider::Acp,
-                profile,
-                false,
-            );
-            let within_ceiling = observed
-                .resolve_profile(profile, se_config::config_policy::Provider::Acp, true)
-                .is_ok_and(|resolved| {
-                    allows_bypass
-                        || resolved.sandbox != se_config::config_policy::EffectiveSandbox::Bypass
-                });
-            if !allowed || !within_ceiling {
+        HarnessCaller::Agent { parent, requested } => {
+            let Some(profile) = se_core::ops::agent::authorized_agent_catalog_profile(
+                &observed, parent, harness, requested,
+            )?
+            else {
                 return Ok(observed);
-            }
-            Some(profile)
+            };
+            resolved_agent_profile = profile;
+            Some(resolved_agent_profile.as_str())
         }
     };
     let Some((updated, descriptor, profile_changed)) =

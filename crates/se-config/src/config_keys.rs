@@ -50,7 +50,7 @@ pub fn key_metadata(key: &str) -> Result<ConfigKeyMeta> {
         ["profiles", name, "network"] if !name.is_empty() => Owner,
         ["runtime", "listen_port" | "blocking_jobs" | "mail_wake_interval_seconds" | "captain_nudge_idle_seconds" | "captain_nudge_attempts"] | ["capture", "enabled"] => HumanTerminal,
         ["providers", "claude" | "codex" | "grapt" | "secode" | "acp", "command" | "profile"] | ["providers", "grapt" | "secode", "seed_profile"] => HumanTerminal,
-        ["acp", "arguments" | "environment" | "mode"] | ["delegation", "max_preset"] => HumanTerminal,
+        ["acp", "arguments" | "environment" | "mode"] => HumanTerminal,
         ["profiles", name, "sandbox" | "approval" | "bypass" | "git_write" | "preset"] if !name.is_empty() => HumanTerminal,
         _ => return Err(SeError::new(Detail::InputUnknownField(details::InputUnknownField { op: "config".into(), field: key.into(), next_step: "Use se help config for available commands; saved agent fields are model, profile, can-create, model_provider, base_url, wire_api, reasoning_effort and context_window.".into() }))),
     };

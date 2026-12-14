@@ -12,7 +12,7 @@ use crate::{
     store_error::store_error,
 };
 use se_config::config_policy::ConfigFile;
-use se_store::Snapshot;
+use se_store::{PermissionProfile, Snapshot};
 use se_types::{
     AgentId, Detail, SeError, details,
     remote::{RemoteDelegate, RemoteDelegateWorker},
@@ -57,8 +57,8 @@ pub fn admit_source_delegate<R: Snapshot>(
             configuration.require_delegation_allowed(provider, profile, false)?;
         }
         Actor::Human(_) => {
-            if let (Some(provider), Some(profile)) = (request.provider, request.profile.as_deref())
-            {
+            if let Some(profile) = request.profile.as_deref() {
+                let provider = request.provider.unwrap_or_default();
                 let resolved = configuration.resolve_profile(profile, provider, true)?;
                 configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
             }
@@ -126,15 +126,18 @@ pub fn plan_delegate<R: Snapshot>(
         })));
     }
     let saved = saved_profile(cx, &anchor.agent)?;
+    let inherited_profile = if saved.permission == PermissionProfile::NamedFullBypass {
+        Some("default".to_owned())
+    } else {
+        (!saved.named_profile.is_empty()).then(|| saved.named_profile.clone())
+    };
     let request = DelegateStart {
         task: input.task,
         role: input.role,
         provider: Some(input.provider.unwrap_or(saved.provider.into())),
         harness: None,
         model: None,
-        profile: input
-            .profile
-            .or_else(|| (!saved.named_profile.is_empty()).then(|| saved.named_profile.clone())),
+        profile: input.profile.or(inherited_profile),
         handoff: None,
         ttl_seconds: input.ttl_seconds,
         idempotency_key: delegate_key(&attribution, &input.idempotency_key)?,
@@ -159,15 +162,17 @@ pub fn plan_delegate<R: Snapshot>(
             plan.provider,
             &plan.named_profile,
         )?;
-        if plan.permission > saved.permission {
+        if plan.permission == PermissionProfile::NamedFullBypass
+            || plan.permission > saved.permission
+        {
             return Err(SeError::new(Detail::ConfigurationInvalid(
                 details::ConfigurationInvalid {
                     subject: "remote delegate profile".into(),
                     reason: format!(
-                        "'{}' grants more than the anchor's saved profile",
+                        "'{}' grants more than the anchor's saved profile, or full bypass",
                         plan.named_profile
                     ),
-                    next_step: "Choose a profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
+                    next_step: "Choose a non-bypass profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
                 },
             )));
         }

@@ -82,6 +82,8 @@ fn headless_preset_note_for(
 ) -> io::Result<()> {
     use se_config::config_policy::Preset;
     use se_types::Provider;
+    // ResolvedProfile always sets preset = Full for bypass profiles, so custom
+    // named bypass profiles keep the generic profile note while `full` uses the preset note.
     if profile.bypass && profile.name != "full" {
         return writeln!(
             out,
@@ -111,8 +113,11 @@ fn headless_preset_note_for(
         (Provider::Codex, Preset::Locked, _) => {
             "runs in Codex's read-only OS sandbox (network follows the profile) with no interactive prompts; .git is read-only so Codex cannot commit on locked"
         }
-        (Provider::Codex, Preset::Default, _) | (Provider::Codex, Preset::Full, false) => {
+        (Provider::Codex, Preset::Default, _) => {
             "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit on default — use --preset full or commit from your terminal"
+        }
+        (Provider::Codex, Preset::Full, false) => {
+            "runs in Codex's workspace-write OS sandbox (network follows the profile) with no interactive prompts; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — run se init --preset full for full access or commit from your terminal"
         }
         (Provider::Codex, Preset::Full, true) => {
             "runs in Codex's full-access mode (danger-full-access, without sandbox restrictions, network enabled) and can edit files, run commands, and commit to git without prompting"

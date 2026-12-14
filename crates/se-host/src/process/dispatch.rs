@@ -36,6 +36,7 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
         &self,
         configuration: se_config::config_policy::ConfigFile,
     ) -> se_types::Result<()> {
+        self.codex.update_configuration(configuration.clone())?;
         self.acp.update_configuration(configuration)
     }
     fn notify_capture(&self, session: &crate::SessionIdentity) -> se_types::Result<()> {

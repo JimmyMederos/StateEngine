@@ -301,6 +301,55 @@ pub fn resolve_child_profile(
     )
 }
 
+/// Build a temporary config with an unconfigured catalog ACP harness inserted,
+/// or `None` if `harness` is already configured or not in the built-in catalog.
+pub fn preview_catalog_harness(
+    configuration: &ConfigFile,
+    harness: &str,
+) -> Result<Option<ConfigFile>> {
+    if configuration.harnesses.contains_key(harness) {
+        return Ok(None);
+    }
+    let Some(entry) = crate::harness_selection::catalog::presets()?.get(harness) else {
+        return Ok(None);
+    };
+    let mut preview = configuration.clone();
+    preview
+        .harnesses
+        .insert(harness.to_owned(), entry.descriptor.clone());
+    Ok(Some(preview))
+}
+
+/// Resolve and authorize the child profile an agent may use to prepare an
+/// unconfigured catalog ACP harness. Returns `None` if refused.
+pub fn authorized_agent_catalog_profile(
+    configuration: &ConfigFile,
+    parent: &Profile,
+    harness: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(preview) = preview_catalog_harness(configuration, harness)? else {
+        return Ok(None);
+    };
+    let Ok((profile, resolved)) = resolve_child_profile(
+        &preview,
+        Some(parent),
+        Provider::Acp,
+        Some(harness),
+        requested,
+        "delegate.start",
+    ) else {
+        return Ok(None);
+    };
+    let allows_bypass = parent.permission == PermissionProfile::NamedFullBypass;
+    if !preview.is_delegation_allowed(Provider::Acp, &profile, false)
+        || (!allows_bypass && resolved.sandbox == EffectiveSandbox::Bypass)
+    {
+        return Ok(None);
+    }
+    Ok(Some(profile))
+}
+
 fn inherit_from_parent(
     configuration: &ConfigFile,
     parent: &Profile,
@@ -308,7 +357,8 @@ fn inherit_from_parent(
     effective_harness: Option<&str>,
     subject: &str,
 ) -> Result<(String, ResolvedProfile)> {
-    let start = parent_preset(configuration, parent)?;
+    let cap = configuration.delegation.max_preset.unwrap_or(Preset::Full);
+    let start = parent_preset(configuration, parent)?.min(cap);
     let mut first_err = None;
     let mut level = Some(start);
     while let Some(cur) = level {
@@ -350,9 +400,16 @@ fn inherit_from_parent(
     if let Some(err) = first_err {
         return Err(err);
     }
-    let fallback = configuration.resolve_profile(&parent.named_profile, child_provider, true)?;
-    configuration.require_within_max_preset(fallback.preset, subject)?;
-    Ok((parent.named_profile.clone(), fallback))
+    Err(SeError::new(Detail::CapabilityInvalid(
+        details::CapabilityInvalid {
+            subject: subject.into(),
+            reason: format!(
+                "no configured profile matches parent agent's permission level (preset '{}' or lower)",
+                start.name()
+            ),
+            next_step: "Save a matching profile in config.toml or specify an explicit --profile within the parent's level.".into(),
+        },
+    )))
 }
 
 pub(crate) fn delegated_write(

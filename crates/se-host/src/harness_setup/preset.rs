@@ -19,11 +19,10 @@ pub(crate) async fn ensure_preset_for_owner(
     current: &ConfigFile,
     deadline: &Deadline,
 ) -> Result<(ConfigFile, bool)> {
-    let include_grapt = provider == Some(Provider::Grapt);
     if (preset.is_default() || current.profiles.contains_key(preset.name()))
         && current
             .providers
-            .all_init_default_profile(preset.name(), include_grapt)
+            .all_default_profile_for(preset.name(), provider)
     {
         let mut check = current.clone();
         project::ensure_preset_profile(&mut check, provider, preset)?;

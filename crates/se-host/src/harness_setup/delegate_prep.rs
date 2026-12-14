@@ -5,9 +5,9 @@ use crate::{
     client::lease::Deadline,
     runtime::{BlockingClass, ExecutionContext, HostedCall, HostedInput},
 };
-use se_config::config_policy::{ConfigFile, EffectiveSandbox};
+use se_config::config_policy::ConfigFile;
 use se_core::{harness_selection::catalog, store_error::store_error};
-use se_store::{Actor, Admission, EventBody, GrantKey, PermissionProfile, Snapshot};
+use se_store::{Actor, Admission, EventBody, GrantKey, Snapshot};
 use se_types::{Provider, Read, Result};
 
 pub(crate) async fn prepare_for_call(
@@ -64,14 +64,14 @@ pub(crate) async fn prepare_for_call(
         return Ok(None);
     }
     let now_us = crate::runtime::start::now_unix_micros()?;
-    let Some((target_profile, allows_bypass)) = agent_can_delegate(
+    let Some(parent_profile) = agent_can_delegate(
         context,
         &admitted.admission,
         AgentDelegationCheck {
             creator,
             cfg: cfg.clone(),
             harness: harness.clone(),
-            requested_profile,
+            requested_profile: requested_profile.clone(),
             now_us,
         },
         deadline,
@@ -86,8 +86,8 @@ pub(crate) async fn prepare_for_call(
         provider,
         &harness,
         AgentHarnessTarget {
-            profile: &target_profile,
-            allows_bypass,
+            parent_profile: &parent_profile,
+            requested_profile: requested_profile.as_deref(),
         },
         deadline,
     )
@@ -108,7 +108,7 @@ async fn agent_can_delegate(
     admission: &Admission,
     check: AgentDelegationCheck,
     deadline: &Deadline,
-) -> Result<Option<(String, bool)>> {
+) -> Result<Option<se_store::Profile>> {
     let AgentDelegationCheck {
         creator,
         cfg,
@@ -127,7 +127,7 @@ async fn agent_can_delegate(
             let mut snapshot = phase
                 .into_snapshot(se_core::admission::read_scope(&admission))
                 .map_err(|error| store_error(&error))?;
-            let authorized = (|| -> Result<Option<(String, bool)>> {
+            let authorized = (|| -> Result<Option<se_store::Profile>> {
                 let ephemeral = match snapshot
                     .principal(Actor::Agent(creator.clone()))
                     .map_err(|e| store_error(&e))?
@@ -176,33 +176,13 @@ async fn agent_can_delegate(
                 else {
                     return Ok(None);
                 };
-                let Some(entry) = catalog::presets()?.get(&harness) else {
-                    return Ok(None);
-                };
-                let mut preview = cfg.clone();
-                preview
-                    .harnesses
-                    .insert(harness.clone(), entry.descriptor.clone());
-                let Ok((target_profile, resolved)) = se_core::ops::agent::resolve_child_profile(
-                    &preview,
-                    Some(&parent_profile),
-                    se_config::config_policy::Provider::Acp,
-                    Some(&harness),
+                let allowed = se_core::ops::agent::authorized_agent_catalog_profile(
+                    &cfg,
+                    &parent_profile,
+                    &harness,
                     requested_profile.as_deref(),
-                    "delegate.start",
-                ) else {
-                    return Ok(None);
-                };
-                let allows_bypass = parent_profile.permission == PermissionProfile::NamedFullBypass;
-                let allowed = preview.is_delegation_allowed(
-                    se_config::config_policy::Provider::Acp,
-                    &target_profile,
-                    false,
-                );
-                if !allowed || (!allows_bypass && resolved.sandbox == EffectiveSandbox::Bypass) {
-                    return Ok(None);
-                }
-                Ok(Some((target_profile, allows_bypass)))
+                )?;
+                Ok(allowed.map(|_| parent_profile))
             })();
             crate::runtime::executor::close_read(authorized, snapshot.close())
         })

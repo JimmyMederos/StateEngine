@@ -60,28 +60,28 @@ macro_rules! define_providers {
             pub fn all_default_profile(&self, profile: &str) -> bool {
                 true $(&& self.$field.profile == profile)*
             }
-            pub fn set_init_default_profile(&mut self, profile: &str, include_grapt: bool) -> bool {
+            pub fn set_default_profile_for(&mut self, profile: &str, selected: Option<Provider>) -> bool {
                 let mut changed = false;
-                for slot in [&mut self.claude, &mut self.codex, &mut self.acp] {
-                    if slot.profile != profile {
-                        slot.profile = profile.into();
+                $(
+                    let optional = matches!(Provider::$variant, Provider::Grapt);
+                    let include = !optional
+                        || selected == Some(Provider::$variant)
+                        || !is_default_provider(&self.$field);
+                    if include && self.$field.profile != profile {
+                        self.$field.profile = profile.into();
                         changed = true;
                     }
-                }
-                if (include_grapt || !is_default_provider(&self.grapt))
-                    && self.grapt.profile != profile
-                {
-                    self.grapt.profile = profile.into();
-                    changed = true;
-                }
+                )*
                 changed
             }
-            pub fn all_init_default_profile(&self, profile: &str, include_grapt: bool) -> bool {
-                self.claude.profile == profile
-                    && self.codex.profile == profile
-                    && self.acp.profile == profile
-                    && (!(include_grapt || !is_default_provider(&self.grapt))
-                        || self.grapt.profile == profile)
+            pub fn all_default_profile_for(&self, profile: &str, selected: Option<Provider>) -> bool {
+                true $(&& {
+                    let optional = matches!(Provider::$variant, Provider::Grapt);
+                    let include = !optional
+                        || selected == Some(Provider::$variant)
+                        || !is_default_provider(&self.$field);
+                    !include || self.$field.profile == profile
+                })*
             }
         }
     };

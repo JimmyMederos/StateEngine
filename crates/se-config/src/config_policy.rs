@@ -293,12 +293,12 @@ impl ConfigFile {
             if match profile.preset {
                 Some(Preset::Locked) => profile.sandbox != Sandbox::ReadOnly || profile.bypass,
                 Some(Preset::Default) => profile.bypass,
-                Some(Preset::Full) => name == "default",
+                Some(Preset::Full) => name == "default" && profile.bypass,
                 None => false,
             } {
                 return Err(invalid(
                     "profiles.preset",
-                    "locked needs sandbox = \"read-only\" without bypass; default never combines with bypass; full requires a named profile",
+                    "locked needs sandbox = \"read-only\" without bypass; default never combines with bypass",
                 ));
             }
         }

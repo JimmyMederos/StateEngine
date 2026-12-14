@@ -83,10 +83,13 @@ pub(crate) fn validate_create(
     {
         return Err(denied());
     }
-    if rank(saved.permission) > rank(saved_permission(c, info, &record.anchor)?) {
+    if !saved.provider_settings.is_empty()
+        || saved.permission == PermissionProfile::NamedFullBypass
+        || rank(saved.permission) > rank(saved_permission(c, info, &record.anchor)?)
+    {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
-            "a remote worker cannot hold more permission than its anchor's saved profile; choose a profile no broader than the anchor's listed in the destination's [delegation].remote_allow",
+            "a remote worker cannot hold more permission than its anchor's saved profile, full bypass, or custom provider settings; choose a narrower profile listed in the destination's [delegation].remote_allow",
         ));
     }
     Ok(true)
@@ -150,7 +153,7 @@ pub(super) fn require_worker(
     }
     let ceiling = saved_permission(c, info, anchor)?;
     let permission = saved_permission(c, info, worker)?;
-    if rank(permission) > rank(ceiling) {
+    if permission == PermissionProfile::NamedFullBypass || rank(permission) > rank(ceiling) {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
             "the anchor's saved profile is now narrower than this worker's, so the worker cannot start; send a new remote delegate request with a profile no broader than the anchor's",

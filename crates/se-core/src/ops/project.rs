@@ -479,12 +479,23 @@ pub fn ensure_preset_profile(
     use se_config::config_policy::Preset;
     configuration.require_within_max_preset(preset, "project.init")?;
     let mut changed = false;
-    if !preset.is_default() && !configuration.profiles.contains_key(preset.name()) {
-        configuration.profiles.insert(
-            preset.name().into(),
-            se_config::config_policy::Profile::for_preset(preset),
-        );
-        changed = true;
+    if !preset.is_default() {
+        let legacy_full = preset == Preset::Full
+            && configuration.profiles.get("full").is_some_and(|p| {
+                !p.bypass
+                    && !p.network
+                    && !p.git_write
+                    && p.approval.is_none()
+                    && p.sandbox == se_config::config_policy::Sandbox::WorkspaceWrite
+                    && p.preset == Some(Preset::Full)
+            });
+        if !configuration.profiles.contains_key(preset.name()) || legacy_full {
+            configuration.profiles.insert(
+                preset.name().into(),
+                se_config::config_policy::Profile::for_preset(preset),
+            );
+            changed = true;
+        }
     }
     let resolved =
         configuration.resolve_profile(preset.name(), provider.unwrap_or_default(), true)?;
@@ -502,10 +513,9 @@ pub fn ensure_preset_profile(
         };
         return Err(SeError::invalid("preset", &expectation));
     }
-    let include_grapt = provider == Some(se_types::Provider::Grapt);
     if configuration
         .providers
-        .set_init_default_profile(preset.name(), include_grapt)
+        .set_default_profile_for(preset.name(), provider)
     {
         configuration.refresh_delegation_shorthands();
         changed = true;
@@ -531,14 +541,18 @@ pub fn other_agent_profile_warning<R: Snapshot>(
         deadline: std::time::Duration::from_secs(5),
     };
     let page = super::agent_status::page(budget, cx)?;
-    let others: Vec<String> = page
+    let has_more = page.next().is_some();
+    let mut others: Vec<String> = page
         .items()
         .iter()
         .filter(|row| &row.id != updated_agent && !row.ephemeral && row.profile != preset.name())
         .map(|row| format!("{}: {}", row.name, row.profile))
         .collect();
-    if others.is_empty() {
+    if others.is_empty() && !has_more {
         return Ok(None);
+    }
+    if has_more {
+        others.push("and more".into());
     }
     Ok(Some(format!(
         "warning: other saved agents keep their own profiles ({}); update them with `se config set agent.<name>.profile {}`",

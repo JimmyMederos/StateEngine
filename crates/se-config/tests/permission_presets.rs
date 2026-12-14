@@ -109,15 +109,26 @@ fn presets_resolve_from_profiles_and_enforce_bypass_and_max_preset() -> Check {
         bad.profiles.insert("bad".into(), profile);
         assert!(bad.validate().is_err());
     }
-    let mut bad_default = ConfigFile::default();
-    bad_default.profiles.insert(
+    // Legacy configs with [profiles.default] preset = "full" (non-bypass) stay valid on upgrade.
+    let mut legacy_default = ConfigFile::default();
+    legacy_default.profiles.insert(
         "default".into(),
         Profile {
             preset: Some(Preset::Full),
             ..Default::default()
         },
     );
-    assert!(bad_default.validate().is_err());
+    legacy_default.validate()?;
+    let mut bad_default_bypass = ConfigFile::default();
+    bad_default_bypass.profiles.insert(
+        "default".into(),
+        Profile {
+            bypass: true,
+            preset: Some(Preset::Full),
+            ..Default::default()
+        },
+    );
+    assert!(bad_default_bypass.validate().is_err());
 
     Ok(())
 }
@@ -168,5 +179,21 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
     assert!(config.is_delegation_allowed(Provider::Codex, "default", false));
     assert!(config.is_delegation_allowed(Provider::Codex, "locked", false));
     assert!(!config.is_delegation_allowed(Provider::Codex, "full", false));
+    // Custom ACP profile names must be listed explicitly rather than matching non-exact presets.
+    config.profiles.insert(
+        "custom-acp".into(),
+        Profile {
+            sandbox: Sandbox::ReadOnly,
+            preset: Some(Preset::Locked),
+            ..Default::default()
+        },
+    );
+    config.delegation.allow = vec![se_config::config_policy::DelegationAllowEntry {
+        provider: Provider::Acp,
+        profile: "full".into(),
+    }];
+    assert!(config.is_delegation_allowed(Provider::Acp, "default", false));
+    assert!(config.is_delegation_allowed(Provider::Acp, "locked", false));
+    assert!(!config.is_delegation_allowed(Provider::Acp, "custom-acp", false));
     Ok(())
 }

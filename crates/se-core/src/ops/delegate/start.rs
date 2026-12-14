@@ -222,16 +222,12 @@ fn new_launch(
         Err(err) => {
             if !matches!(allow_scope, AllowScope::Owner)
                 && let Some(harness) = input.harness.as_deref()
-                && !configuration.harnesses.contains_key(harness)
-                && let Some(entry) = crate::harness_selection::catalog::presets()?.get(harness)
                 && input
                     .provider
                     .is_none_or(|explicit| explicit == se_types::Provider::Acp)
+                && let Some(preview) =
+                    crate::ops::agent::preview_catalog_harness(configuration, harness)?
             {
-                let mut preview = configuration.clone();
-                preview
-                    .harnesses
-                    .insert(harness.to_owned(), entry.descriptor.clone());
                 let (named_profile, _) = crate::ops::agent::resolve_child_profile(
                     &preview,
                     parent,

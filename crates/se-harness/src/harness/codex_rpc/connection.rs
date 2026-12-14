@@ -19,7 +19,7 @@ impl CodexHarness {
             port: draining.then(|| port.clone()),
             sender: tokio::sync::Mutex::new(sender),
             state: Mutex::new(state::State {
-                capture: self.configuration.capture.enabled,
+                capture: self.config()?.capture.enabled,
                 conversation: recovery,
                 restoring,
                 ..Default::default()

@@ -133,3 +133,72 @@ fn codex_developer_instructions_note_git_readonly_only_when_sandboxed() -> Check
     );
     Ok(())
 }
+
+#[test]
+fn codex_git_write_workspace_profile_omits_git_readonly_note() -> Check {
+    let dir = std::env::current_dir()?;
+    let request = HarnessRequest {
+        permissions: LaunchPermissions {
+            preset: Preset::Default,
+            network: false,
+        },
+        identity: SessionIdentity {
+            project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+            agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
+            session: se_types::SessionId::from_parts(1_700_000_000_000, [3; 10])?,
+        },
+        executable: NativePath::from_local(dir.join("codex"))?,
+        cwd: NativePath::from_local(dir.clone())?,
+        profile: se_store::Profile {
+            provider_settings: Default::default(),
+            provider: se_store::Provider::Codex,
+            model: None,
+            permission: se_store::PermissionProfile::WorkspaceWrite,
+            harness: None,
+            named_profile: "git-workspace".into(),
+            effort: None,
+            external: false,
+        },
+        policy: LaunchPolicy {
+            containment: ContainmentRequirement::BestAvailable,
+            writes: WritePolicy::Workspace {
+                roots: vec![dir.clone(), dir.join(".git")],
+                scratch: dir,
+            },
+            network: NetworkPolicy::Offline,
+            hardening: OptionalHardening::Off,
+        },
+        mode: LaunchMode::Headless,
+        resume: Read::Absent {
+            checked: "fresh".into(),
+        },
+        transcript_roots: Vec::new(),
+        #[cfg(feature = "listener")]
+        replay: None,
+        initial_input: Body::new("work")?,
+        launch_credential: Secret::new(vec![1; 32])?,
+        mcp_bearer: Secret::new(vec![2; 32])?,
+        key: IdempotencyKey::new("codex-git-write")?,
+        sign_in: None,
+        project_instructions: None,
+    };
+    let resolved = ResolvedProfile {
+        name: "git-workspace".into(),
+        sandbox: EffectiveSandbox::WorkspaceWrite,
+        approval: Approval::Never,
+        network: false,
+        bypass: false,
+        preset: Preset::Default,
+    };
+    let (_, params) = thread(&CodexLaunch {
+        request: &request,
+        resolved: &resolved,
+        mcp_port: 21345,
+        socket: None,
+    })?;
+    assert!(
+        params.get("developerInstructions").is_none(),
+        "explicit git-write profile must not get .git read-only note: {params}"
+    );
+    Ok(())
+}

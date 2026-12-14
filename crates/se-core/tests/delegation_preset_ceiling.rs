@@ -798,13 +798,36 @@ fn default_and_locked_parents_inherit_and_locked_fails_closed_on_missing_mapping
     Ok(())
 }
 
+fn assert_max_preset_refused<T>(res: se_types::Result<T>, cap: &str) -> Boxed<()> {
+    let err = res.err().ok_or("expected max_preset refusal, got Ok")?;
+    assert!(
+        matches!(err.body.detail(), Detail::CapabilityInvalid(_)),
+        "expected CapabilityInvalid, got {:?}",
+        err.body.detail()
+    );
+    let msg = err.body.message();
+    assert!(
+        msg.contains("max_preset") && msg.contains(cap),
+        "unexpected max_preset message: {msg}"
+    );
+    Ok(())
+}
+
 #[test]
 fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed<()> {
     let (f, mut direct, lease) = init_rooted_fixture()?;
     let mut config = config_allowing_all_presets();
     config.delegation.max_preset = Some(Preset::Default);
+    let owner_adm = f.owner_project();
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "default",
+        PermissionProfile::WorkspaceWrite,
+    )?;
 
-    // Owner agent.create with full refuses under max_preset = default.
     let mut read = direct.snapshot(f.scoped(Visibility::Owner))?;
     let create_input: se_core::ops::AgentCreate = serde_json::from_value(serde_json::json!({
         "name": "capped-worker",
@@ -812,22 +835,37 @@ fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed
         "profile": "full",
         "idempotency_key": format!("cap-create-{}", serial()),
     }))?;
-    let owner_adm = f.owner_project();
-    assert!(
+    assert_max_preset_refused(
         agent::create(
             &kernel()?,
             create_input,
             &config,
             &mut Cx {
                 read: &mut read,
-                admission: &owner_adm
-            }
-        )
-        .is_err(),
-        "Owner agent.create above max_preset must refuse"
-    );
+                admission: &owner_adm,
+            },
+        ),
+        "default",
+    )?;
 
-    // Owner delegate.start with full refuses under max_preset = default.
+    let set_input: se_core::ops::ConfigSet = serde_json::from_value(serde_json::json!({
+        "key": format!("agent.{}.profile", f.a),
+        "value": "full",
+        "idempotency_key": format!("cap-set-{}", serial()),
+    }))?;
+    assert_max_preset_refused(
+        se_core::ops::agent_config::set(
+            &kernel()?,
+            set_input,
+            &config,
+            &mut Cx {
+                read: &mut read,
+                admission: &owner_adm,
+            },
+        ),
+        "default",
+    )?;
+
     let del_input = DelegateStart {
         task: "capped task".into(),
         role: None,
@@ -839,22 +877,20 @@ fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed
         ttl_seconds: Some(300),
         idempotency_key: format!("cap-del-{}", serial()).parse()?,
     };
-    assert!(
+    assert_max_preset_refused(
         plan_start(
             &kernel()?,
             del_input,
             Some(&config),
             &mut Cx {
                 read: &mut read,
-                admission: &owner_adm
-            }
-        )
-        .is_err(),
-        "Owner delegate.start above max_preset must refuse"
-    );
+                admission: &owner_adm,
+            },
+        ),
+        "default",
+    )?;
     read.close()?;
 
-    // Owner launch of an already-saved full agent refuses once max_preset is lowered to default.
     save_profile(
         &mut direct,
         &lease,
@@ -869,19 +905,78 @@ fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed
         "detach": true,
         "idempotency_key": format!("cap-launch-{}", serial()),
     }))?;
-    assert!(
+    assert_max_preset_refused(
         process_plan::launch(
             &kernel()?,
             launch_input,
             &config,
             &mut Cx {
                 read: &mut read,
-                admission: &owner_adm
-            }
-        )
-        .is_err(),
-        "Owner agent.launch above max_preset must refuse"
-    );
+                admission: &owner_adm,
+            },
+        ),
+        "default",
+    )?;
     read.close()?;
+    Ok(())
+}
+
+#[test]
+fn inherited_delegation_obeys_max_preset_and_refuses_drifted_parent_profile() -> Boxed<()> {
+    let (f, mut direct, lease) = init_rooted_fixture()?;
+    let mut config = config_with_harness_gaps();
+    config.delegation.max_preset = Some(Preset::Default);
+
+    // Full parent inheriting under max_preset = default steps down to default.
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "full",
+        PermissionProfile::NamedFullBypass,
+    )?;
+    let capped = plan_delegate_with(
+        &direct,
+        &f,
+        &f.a,
+        &config,
+        Some(ConfigProvider::Codex),
+        None,
+        None,
+    )??;
+    assert_eq!(capped.named_profile, "default");
+    assert_eq!(capped.permission, PermissionProfile::WorkspaceWrite);
+
+    // Drifted config: parent saved as ReadOnly ("locked") while config removed [profiles.locked]
+    // and only has WorkspaceWrite "default" -> must fail closed instead of falling back unchecked.
+    let mut drifted = ConfigFile::default();
+    drifted.delegation.allow.push(DelegationAllowEntry {
+        provider: ConfigProvider::Codex,
+        profile: "default".into(),
+    });
+    save_profile(
+        &mut direct,
+        &lease,
+        &f,
+        &f.a,
+        "default",
+        PermissionProfile::ReadOnly,
+    )?;
+    let err = plan_delegate_with(
+        &direct,
+        &f,
+        &f.a,
+        &drifted,
+        Some(ConfigProvider::Codex),
+        None,
+        None,
+    )?
+    .err()
+    .ok_or("drifted ReadOnly parent must fail closed when no ReadOnly profile exists")?;
+    assert!(
+        matches!(err.body.detail(), Detail::CapabilityInvalid(_)),
+        "{err:?}"
+    );
     Ok(())
 }

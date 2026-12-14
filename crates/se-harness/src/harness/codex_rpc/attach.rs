@@ -239,7 +239,7 @@ impl CodexHarness {
         }
         // Project instructions persist as the thread's developer instructions.
         let text = crate::harness::with_seat_prompt(
-            self.configuration.atlas.enabled,
+            self.config()?.atlas.enabled,
             None,
             request.initial_input.as_str(),
         );
