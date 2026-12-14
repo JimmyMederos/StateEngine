@@ -20,8 +20,9 @@ use se_types::{
 
 /// The source machine's policy, applied before the request leaves it: a
 /// temporary agent cannot delegate (depth 1), an agent needs its create grant
-/// and an explicit pair from this machine's `[delegation].allow`, and every
-/// lifetime is lowered to this machine's cap.
+/// and a pair admitted by this machine's `[delegation].allow` (inheriting its
+/// own provider and a non-bypass profile within `max_preset` when omitted), and
+/// every lifetime is lowered to this machine's cap.
 pub fn admit_source_delegate<R: Snapshot>(
     configuration: Option<&ConfigFile>,
     request: &mut RemoteDelegate,
@@ -44,13 +45,24 @@ pub fn admit_source_delegate<R: Snapshot>(
             let profile = match request.profile.as_deref() {
                 Some(profile) => profile.to_owned(),
                 None => {
-                    let inherited = inherited_remote_profile(configuration, &parent)?
-                        .unwrap_or_else(|| "default".to_owned());
+                    let inherited = inherited_remote_profile(configuration, &parent)?;
                     request.profile = Some(inherited.clone());
                     inherited
                 }
             };
             let resolved = configuration.resolve_profile(&profile, provider, true)?;
+            if resolved.bypass {
+                return Err(SeError::new(Detail::ConfigurationInvalid(
+                    details::ConfigurationInvalid {
+                        subject: "remote delegate profile".into(),
+                        reason: format!(
+                            "'{}' bypasses the sandbox, which remote delegation never admits",
+                            resolved.name
+                        ),
+                        next_step: "Choose a non-bypass profile such as default or locked for remote delegation.".into(),
+                    },
+                )));
+            }
             configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
             crate::ops::agent::require_within_parent_preset(
                 configuration,
@@ -64,6 +76,18 @@ pub fn admit_source_delegate<R: Snapshot>(
             if let Some(profile) = request.profile.as_deref() {
                 let provider = request.provider.unwrap_or_default();
                 let resolved = configuration.resolve_profile(profile, provider, true)?;
+                if resolved.bypass {
+                    return Err(SeError::new(Detail::ConfigurationInvalid(
+                        details::ConfigurationInvalid {
+                            subject: "remote delegate profile".into(),
+                            reason: format!(
+                                "'{}' bypasses the sandbox, which remote delegation never admits",
+                                resolved.name
+                            ),
+                            next_step: "Choose a non-bypass profile such as default or locked for remote delegation.".into(),
+                        },
+                    )));
+                }
                 configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
             }
         }
@@ -137,7 +161,7 @@ pub fn plan_delegate<R: Snapshot>(
         provider: Some(input.provider.unwrap_or(saved.provider.into())),
         harness: None,
         model: None,
-        profile: input.profile.or(inherited_profile),
+        profile: Some(input.profile.unwrap_or(inherited_profile)),
         handoff: None,
         ttl_seconds: input.ttl_seconds,
         idempotency_key: delegate_key(&attribution, &input.idempotency_key)?,
@@ -184,7 +208,7 @@ pub fn plan_delegate<R: Snapshot>(
 fn inherited_remote_profile(
     configuration: &ConfigFile,
     parent: &se_store::Profile,
-) -> Result<Option<String>> {
+) -> Result<String> {
     use se_config::config_policy::Preset;
     let cap = configuration
         .delegation
@@ -194,13 +218,17 @@ fn inherited_remote_profile(
     if parent.permission != PermissionProfile::NamedFullBypass {
         let parent_level = crate::ops::agent::parent_preset(configuration, parent)?;
         if parent_level <= cap && !parent.named_profile.is_empty() {
-            return Ok(Some(parent.named_profile.clone()));
+            return Ok(parent.named_profile.clone());
         }
+        return Ok(match parent_level.min(cap) {
+            Preset::Locked => "locked".to_owned(),
+            Preset::Default | Preset::Full => "default".to_owned(),
+        });
     }
-    Ok(Some(match cap {
+    Ok(match cap {
         Preset::Locked => "locked".to_owned(),
         Preset::Default | Preset::Full => "default".to_owned(),
-    }))
+    })
 }
 
 /// The worker as its store saved it, whichever request created it.

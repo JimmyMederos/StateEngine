@@ -349,3 +349,116 @@ fn custom_bypass_profile_with_full_preset_still_requires_human_terminal() -> Box
     assert!(custom.requires_human_terminal_with(Some(&config))?);
     Ok(())
 }
+
+fn add_project_root(direct: &mut SqliteDirect, lease: &Lease, f: &Fixture, key: &str) -> Boxed<()> {
+    let path = se_types::NativePath::from_local(f.home.join("workspace"))?;
+    let root = Root {
+        canonical_key: serde_json::to_vec(&path)?,
+        path,
+    };
+    let mut rooted = f.batch(
+        f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
+        Some(request(key)?),
+        vec![EventBody::ProjectUpdated {
+            project: f.project.clone(),
+            name: "Project".into(),
+            roots: vec![root],
+            expected: revision(1)?,
+        }],
+    )?;
+    rooted.events[0].header.door = Door::Import;
+    direct.append(rooted, lease)?;
+    Ok(())
+}
+
+#[test]
+fn omitted_profile_inheritance_from_offline_parent_never_widens_network_or_git_write() -> Boxed<()>
+{
+    use se_config::config_policy::{Preset, Profile as ConfigProfile, Sandbox};
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    add_project_root(&mut direct, &lease, &f, "omit-offline-root")?;
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("omit-offline-setup")?),
+            vec![
+                grant(&f, true, Expected::Absent),
+                EventBody::ProfileSaved {
+                    agent: f.a.clone(),
+                    profile: Profile {
+                        provider: Provider::Codex,
+                        named_profile: "legacy-full".into(),
+                        permission: PermissionProfile::WorkspaceWrite,
+                        provider_settings: Default::default(),
+                        harness: None,
+                        model: None,
+                        effort: None,
+                        external: false,
+                    },
+                    expected: Expected::Absent,
+                },
+            ],
+        )?,
+        &*lease,
+    )?;
+
+    let mut config = ConfigFile::default();
+    config.profiles.insert(
+        "legacy-full".into(),
+        ConfigProfile {
+            sandbox: Sandbox::WorkspaceWrite,
+            network: false,
+            git_write: false,
+            preset: Some(Preset::Full),
+            ..Default::default()
+        },
+    );
+    config.profiles.insert(
+        "default".into(),
+        ConfigProfile {
+            sandbox: Sandbox::WorkspaceWrite,
+            network: true,
+            git_write: false,
+            preset: Some(Preset::Default),
+            ..Default::default()
+        },
+    );
+    config
+        .profiles
+        .insert("locked".into(), ConfigProfile::for_preset(Preset::Locked));
+    config.delegation.max_preset = Some(Preset::Default);
+    config.delegation.allow = ["default", "locked"]
+        .into_iter()
+        .map(|profile| DelegationAllowEntry {
+            provider: ConfigProvider::Codex,
+            profile: profile.into(),
+        })
+        .collect();
+
+    let mut scope = f.self_scope(&f.a);
+    scope.admission.session = Some(session_id()?);
+    let mut read = direct.snapshot(scope.clone())?;
+    let plan = plan_start(
+        &kernel()?,
+        DelegateStart {
+            task: "inherit offline under max_preset".into(),
+            role: None,
+            provider: Some(ConfigProvider::Codex),
+            harness: None,
+            model: None,
+            profile: None,
+            handoff: None,
+            ttl_seconds: Some(300),
+            idempotency_key: format!("omit-offline-{}", serial()).parse()?,
+        },
+        Some(&config),
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    )?;
+    assert_eq!(plan.named_profile, "locked");
+    read.close()?;
+    Ok(())
+}

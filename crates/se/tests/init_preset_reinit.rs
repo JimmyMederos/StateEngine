@@ -462,6 +462,15 @@ fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check
         &["config", "set", "agent.main.profile", "full"],
     )?;
 
+    let repo2 = root.path().join("repo2");
+    fs::create_dir_all(&repo2)?;
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude"],
+    )?;
+
     run_se_ok(root.path(), &home, &repo, &["up"])?;
     let upgraded = run_se_ok(
         root.path(),
@@ -470,6 +479,10 @@ fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check
         &["init", "--provider", "claude", "--preset", "full"],
     )?;
     assert!(upgraded.contains("full-access mode"), "upgraded={upgraded}");
+    assert!(
+        upgraded.contains("updated main permission profile to full"),
+        "expected repo1 main resync: {upgraded}"
+    );
     let after: se_config::config_policy::ConfigFile =
         toml::from_str(&fs::read_to_string(&cfg_path)?)?;
     let full = after
@@ -479,6 +492,29 @@ fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check
     assert!(
         full.bypass && full.network,
         "expected upgraded full bypass profile: {full:?}"
+    );
+
+    // Second project in the same home: config.toml is already upgraded (config_changed == false),
+    // yet repo2's main still holds legacy WorkspaceWrite and must be resynced on explicit --preset full.
+    let upgraded2 = run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(
+        upgraded2.contains("updated main permission profile to full"),
+        "expected repo2 main resync even when config.toml already upgraded: {upgraded2}"
+    );
+    let second_reinit = run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert!(
+        !second_reinit.contains("updated main permission profile to full"),
+        "already-synced main should not re-update on repeat init: {second_reinit}"
     );
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())

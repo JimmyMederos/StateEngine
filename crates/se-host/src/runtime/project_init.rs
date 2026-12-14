@@ -572,16 +572,31 @@ async fn sync_initial_agent_profile(
     deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<se_core::ops::AgentRow> {
-    let config_changed = progress
-        .changed
-        .iter()
-        .any(|item| item == "persisted the setup configuration");
-    let Some(preset) = input
-        .preset
-        .filter(|preset| row.profile != preset.name() || config_changed)
-    else {
+    let Some(preset) = input.preset else {
         return Ok(row);
     };
+    let row_check = row.clone();
+    let config_check = configuration.clone();
+    let needs_sync = with_snapshot(
+        context,
+        project_admission,
+        deadline,
+        move |snap, admission| {
+            project::agent_profile_needs_sync(
+                &mut Cx {
+                    read: snap,
+                    admission,
+                },
+                &config_check,
+                &row_check,
+                preset,
+            )
+        },
+    )
+    .await?;
+    if !needs_sync {
+        return Ok(row);
+    }
     let op = project::initial_agent_profile_op(&row.id, input, preset)?;
     match run_kernel_op(
         context,

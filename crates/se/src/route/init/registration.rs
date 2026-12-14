@@ -72,8 +72,12 @@ pub(super) fn finish(
         configuration,
     )?;
     let (agent, agent_created) = setup_initial_agent(
-        (input, configuration, config_changed),
-        (store, lease, &admission),
+        input,
+        configuration,
+        config_changed,
+        store,
+        lease,
+        &admission,
         &mut changed,
     )?;
     warn_other_agent_profiles(
@@ -316,22 +320,16 @@ fn warn_other_agent_profiles(
 }
 
 fn setup_initial_agent(
-    (input, configuration, config_changed): (
-        &ProjectInit,
-        &se_config::config_policy::ConfigFile,
-        bool,
-    ),
-    (store, lease, admission): (&mut SqliteDirect, &DirectLease, &Admission),
+    input: &ProjectInit,
+    configuration: &se_config::config_policy::ConfigFile,
+    config_changed: bool,
+    store: &mut SqliteDirect,
+    lease: &DirectLease,
+    admission: &Admission,
     changed: &mut Vec<String>,
 ) -> Result<(AgentRow, bool)> {
-    let (agent, agent_created, profile_updated) = agent_setup::initial_agent(
-        input,
-        store,
-        lease,
-        admission,
-        configuration,
-        config_changed,
-    )?;
+    let (agent, agent_created, profile_updated) =
+        agent_setup::initial_agent(input, store, lease, admission, configuration)?;
     if agent_created {
         changed.push("created the initial saved agent".into());
     }

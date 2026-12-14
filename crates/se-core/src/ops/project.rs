@@ -523,8 +523,38 @@ pub fn ensure_preset_profile(
     Ok(changed)
 }
 
+/// Whether a saved agent's stored profile name or permission level disagrees
+/// with the target `preset` in `configuration`.
+pub fn agent_profile_needs_sync<R: Snapshot>(
+    cx: &mut Cx<'_, R>,
+    configuration: &se_config::config_policy::ConfigFile,
+    row: &super::AgentRow,
+    preset: se_config::config_policy::Preset,
+) -> Result<bool> {
+    if row.profile != preset.name() {
+        return Ok(true);
+    }
+    let resolved = configuration.resolve_profile(preset.name(), row.provider, true)?;
+    let expected = super::agent::permission_of(&resolved);
+    let saved = cx
+        .read
+        .profile(row.id.clone())
+        .map_err(|e| crate::store_error::store_error(&e))?;
+    match saved {
+        se_types::Read::Present { value } => match value.current.body {
+            EventBody::ProfileSaved { profile, .. } => Ok(profile.permission != expected),
+            _ => Ok(true),
+        },
+        se_types::Read::Absent { .. } => Ok(true),
+        _ => Err(scope::unreadable(
+            "saved agent profile",
+            "stored agent permission profile is unreadable",
+        )),
+    }
+}
+
 /// One-line warning when `se init --preset` leaves other active saved agents
-/// in the same project on a different profile.
+/// in the same project on a different profile or stale stored permissions.
 pub fn other_agent_profile_warning<R: Snapshot>(
     cx: &mut Cx<'_, R>,
     configuration: &se_config::config_policy::ConfigFile,
@@ -553,11 +583,30 @@ pub fn other_agent_profile_warning<R: Snapshot>(
             others.push(format!("{}: {}", row.name, row.profile));
         } else if let Ok(resolved) =
             configuration.resolve_profile(preset.name(), row.provider, true)
-            && let Ok(se_types::Read::Present { value: saved }) = cx.read.profile(row.id.clone())
-            && let EventBody::ProfileSaved { profile, .. } = saved.current.body
-            && profile.permission != super::agent::permission_of(&resolved)
         {
-            others.push(format!("{}: {} (stale permissions)", row.name, row.profile));
+            let expected = super::agent::permission_of(&resolved);
+            match cx
+                .read
+                .profile(row.id.clone())
+                .map_err(|e| crate::store_error::store_error(&e))?
+            {
+                se_types::Read::Present { value } => {
+                    if let EventBody::ProfileSaved { profile, .. } = value.current.body
+                        && profile.permission != expected
+                    {
+                        others.push(format!("{}: {} (stale permissions)", row.name, row.profile));
+                    }
+                }
+                se_types::Read::Absent { .. } => {
+                    others.push(format!("{}: {} (stale permissions)", row.name, row.profile));
+                }
+                _ => {
+                    others.push(format!(
+                        "{}: {} (unreadable permissions)",
+                        row.name, row.profile
+                    ));
+                }
+            }
         }
     }
     if others.is_empty() && !has_more {

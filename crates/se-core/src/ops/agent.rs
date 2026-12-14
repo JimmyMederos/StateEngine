@@ -408,7 +408,10 @@ fn inherit_from_parent(
             else {
                 continue;
             };
-            if resolved.preset != cur || permission_of(&resolved) > parent.permission {
+            if resolved.preset != cur
+                || require_within_parent_preset(configuration, parent, child_provider, candidate)
+                    .is_err()
+            {
                 continue;
             }
             configuration.require_within_max_preset(resolved.preset, subject)?;
