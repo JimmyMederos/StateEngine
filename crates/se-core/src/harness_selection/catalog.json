@@ -149,6 +149,7 @@
         "locked": {
           "arguments": [],
           "environment": {
+            "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
             "OPENCODE_CONFIG_CONTENT": "{\"permission\":\"ask\",\"default_agent\":\"build\",\"agent\":{\"build\":{\"permission\":\"ask\"}}}"
           },

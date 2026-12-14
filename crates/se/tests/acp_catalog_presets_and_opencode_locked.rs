@@ -46,6 +46,7 @@ if dump:
         fh.write(json.dumps({
             "content": os.environ.get("OPENCODE_CONFIG_CONTENT"),
             "disable_project": os.environ.get("OPENCODE_DISABLE_PROJECT_CONFIG"),
+            "project_disable": os.environ.get("OPENCODE_CONFIG_PROJECT_DISABLE"),
         }))
 
 for line in sys.stdin:
@@ -178,6 +179,13 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
         .permissions
         .get("locked")
         .ok_or("locked")?;
+    assert_eq!(
+        oc_locked
+            .environment
+            .get("OPENCODE_CONFIG_PROJECT_DISABLE")
+            .map(String::as_str),
+        Some("1")
+    );
     assert_eq!(
         oc_locked
             .environment
@@ -341,12 +349,14 @@ fn run_opencode_preset_launch(preset_name: &str) -> Check {
     )?;
     let observed: Value = serde_json::from_str(&wait_file(&dump, Duration::from_secs(15))?)?;
     if preset_name == "locked" {
+        assert_eq!(observed["project_disable"], "1");
         assert_eq!(observed["disable_project"], "1");
         assert_eq!(
             observed["content"],
             r#"{"permission":"ask","default_agent":"build","agent":{"build":{"permission":"ask"}}}"#
         );
     } else {
+        assert!(observed["project_disable"].is_null());
         assert!(observed["disable_project"].is_null());
         assert!(observed["content"].is_null());
     }
@@ -507,6 +517,7 @@ fn custom_locked_profile_via_setup_keeps_opencode_lock_and_harness_add_refuses_l
     let _launch =
         run_se_json_with_path(&home, &repo, &bin_dir, &["launch", "rev", "--detach"], None)?;
     let rev_env: Value = serde_json::from_str(&wait_file(&dump, Duration::from_secs(15))?)?;
+    assert_eq!(rev_env["project_disable"], "1");
     assert_eq!(rev_env["disable_project"], "1");
     assert_eq!(
         rev_env["content"],
