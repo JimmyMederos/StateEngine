@@ -14,7 +14,7 @@ pub use connection::{Connection, Diagnostics, Incoming, Message};
 pub use offer::OfferFailure;
 pub use permission::{
     PermissionOption, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
-    describe_refused_tool,
+    describe_refused_tool, describe_tool_call,
 };
 pub use session::{Observation, Session};
 pub use turn::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};

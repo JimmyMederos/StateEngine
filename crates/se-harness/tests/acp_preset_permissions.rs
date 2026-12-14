@@ -256,3 +256,80 @@ fn describe_refused_tool_sanitizes_redacts_and_truncates_utf8_safely() {
     assert!(truncated.ends_with("..."), "{truncated}");
     assert!(truncated.len() <= "Refused command: ".len() + 160);
 }
+
+#[test]
+fn describe_tool_call_extracts_opencode_execute_code_commands_paths_and_generic_inputs() {
+    use se_harness::acp::describe_tool_call;
+
+    // OpenCode CodeMode `execute` sends kind="other", title="execute", rawInput.code
+    let opencode_code = json!({
+        "toolCallId": "oc-1",
+        "kind": "other",
+        "name": "execute",
+        "title": "execute",
+        "rawInput": {"code": "const res = await shell('git log --oneline -n 5');\nreturn res;"}
+    });
+    let s1 = describe_tool_call(&opencode_code).unwrap_or_default();
+    assert!(
+        s1.starts_with("code: ") && s1.contains("git log --oneline -n 5"),
+        "{s1}"
+    );
+    assert!(!s1.contains('\n'), "code summary must be single-line: {s1}");
+
+    // Non-execute kind with rawInput.command still extracts the command
+    let other_cmd = json!({
+        "toolCallId": "oc-2",
+        "kind": "other",
+        "title": "execute",
+        "rawInput": {"command": "git status --short"}
+    });
+    assert_eq!(
+        describe_tool_call(&other_cmd).as_deref(),
+        Some("command: git status --short")
+    );
+
+    // Edit/write paths from rawInput.filePath, locations, and diff content
+    let write_call = json!({
+        "toolCallId": "oc-3",
+        "kind": "edit",
+        "title": "write",
+        "rawInput": {"filePath": "src/main.rs"},
+        "locations": [{"path": "src/lib.rs"}],
+        "content": [{"type": "diff", "path": "src/extra.rs"}]
+    });
+    let s3 = describe_tool_call(&write_call).unwrap_or_default();
+    assert!(
+        s3.starts_with("edit: ")
+            && s3.contains("src/main.rs")
+            && s3.contains("src/lib.rs")
+            && s3.contains("src/extra.rs"),
+        "{s3}"
+    );
+
+    // Patch text extracts target file paths
+    let patch_call = json!({
+        "toolCallId": "oc-4",
+        "kind": "edit",
+        "title": "apply_patch",
+        "rawInput": {"patchText": "*** Begin Patch\n*** Update File: crates/app/src/lib.rs\n@@\n+ok\n*** End Patch"}
+    });
+    assert_eq!(
+        describe_tool_call(&patch_call).as_deref(),
+        Some("patch: crates/app/src/lib.rs")
+    );
+
+    // Generic rawInput includes non-secret fields and redacts sensitive keys
+    let generic_call = json!({
+        "toolCallId": "oc-5",
+        "kind": "other",
+        "title": "custom_api",
+        "rawInput": {"repo": "demo", "api_token": "super-secret-value"}
+    });
+    let s5 = describe_tool_call(&generic_call).unwrap_or_default();
+    assert!(
+        s5.contains("custom_api") && s5.contains("repo=demo"),
+        "{s5}"
+    );
+    assert!(!s5.contains("super-secret-value"), "secret leaked: {s5}");
+    assert!(s5.contains("api_token=[REDACTED]"), "{s5}");
+}

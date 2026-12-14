@@ -456,6 +456,14 @@ pub(super) fn resume_advice(
     }
 }
 
+pub(crate) fn message_sender_label(message: &MessageRow) -> &str {
+    if message.from.id == message.to.id && message.body.text.starts_with("[StateEngine ") {
+        "StateEngine"
+    } else {
+        &message.from.name
+    }
+}
+
 pub fn messages(value: &MessagePage, out: &mut impl Write) -> io::Result<()> {
     writeln!(out, "Unread messages: {}", count(value.unread_total))?;
     for message in value.page.items() {
@@ -463,7 +471,7 @@ pub fn messages(value: &MessagePage, out: &mut impl Write) -> io::Result<()> {
             out,
             "{}  {} → {}  {}",
             message.id,
-            terminal::line(&message.from.name),
+            terminal::line(message_sender_label(message)),
             terminal::line(&message.to.name),
             message.sent_at
         )?;

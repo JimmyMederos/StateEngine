@@ -424,8 +424,10 @@ fn owner_approval_queue_routes_to_owner_blocks_parent_and_resolves_approve_and_d
     assert!(
         inbox_txt.contains(&apr1)
             && inbox_txt.contains("se approve")
-            && inbox_txt.contains("se deny"),
-        "owner inbox must receive approval notice mail:\n{inbox_txt}"
+            && inbox_txt.contains("se deny")
+            && inbox_txt.contains("StateEngine → owner")
+            && !inbox_txt.contains("owner → owner"),
+        "owner inbox must receive approval notice mail from StateEngine:\n{inbox_txt}"
     );
 
     assert_parent_and_project_scoping(root.path(), &home, &repo, &parent_session, &apr1)?;
@@ -433,7 +435,22 @@ fn owner_approval_queue_routes_to_owner_blocks_parent_and_resolves_approve_and_d
     // 3. Owner approves -> helper completes turn 1 and approval clears.
     let decided1 = run_se_json(&home, &repo, &["approve", &apr1])?;
     assert_eq!(decided1["decision"], "approved");
-    let _ = wait_history(&home, &repo, "helper", "Approved command executed.")?;
+    let hist1 = wait_history(&home, &repo, "helper", "Approved command executed.")?;
+    assert!(
+        hist1.contains("Permission approved") && hist1.contains("git commit -m approved-step"),
+        "plain history must record approved tool action:\n{hist1}"
+    );
+    let (ok_chat, chat_out, err_chat) = run_se_env(
+        &home,
+        &repo,
+        &["history", "--agent", "helper", "--kind", "session.turn"],
+        &[],
+    )?;
+    assert!(ok_chat, "history --kind session.turn failed: {err_chat}");
+    assert!(
+        !chat_out.contains("Permission approved"),
+        "--kind session.turn must omit system permission approval records:\n{chat_out}"
+    );
     let list_after = run_se_json(&home, &repo, &["approve"])?;
     assert_eq!(list_after["approvals"].as_array().map_or(9, Vec::len), 0);
 

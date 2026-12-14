@@ -26,6 +26,10 @@ pub enum TurnItem {
     Refusal {
         index: usize,
     },
+    /// A protocol permission request explicitly approved by the Owner during this turn.
+    Approval {
+        index: usize,
+    },
     /// An update variant this version does not recognise, retained raw.
     Unrecognized {
         index: usize,
@@ -41,6 +45,7 @@ pub struct ActiveProgress {
     pub messages: Vec<CapturedMessage>,
     pub tools: Vec<Value>,
     pub refusals: Vec<String>,
+    pub approvals: Vec<String>,
     pub unrecognized: Vec<Value>,
     pub order: Vec<TurnItem>,
     pub flushed_to: usize,
@@ -55,6 +60,8 @@ pub struct CompletedTurn {
     pub tools: Vec<Value>,
     #[serde(default)]
     pub refusals: Vec<String>,
+    #[serde(default)]
+    pub approvals: Vec<String>,
     /// Raw updates whose variant this version does not recognise.
     #[serde(default)]
     pub unrecognized: Vec<Value>,
@@ -74,6 +81,7 @@ pub(super) struct Turn {
     pub messages: Vec<CapturedMessage>,
     pub tools: Vec<Value>,
     refusals: Vec<String>,
+    approvals: Vec<String>,
     unrecognized: Vec<Value>,
     order: Vec<TurnItem>,
     statuses: BTreeMap<String, String>,
@@ -99,6 +107,7 @@ impl Turn {
             messages: Vec::new(),
             tools: Vec::new(),
             refusals: Vec::new(),
+            approvals: Vec::new(),
             unrecognized: Vec::new(),
             order: Vec::new(),
             statuses: BTreeMap::new(),
@@ -134,6 +143,17 @@ impl Turn {
         self.last_message = None;
         Ok(())
     }
+    /// Record an Owner-approved permission request in turn order so durable
+    /// capture commits an audit trail alongside the active turn.
+    pub(super) fn record_approval(&mut self, detail: String) -> Result<()> {
+        self.count(detail.len() + std::mem::size_of::<TurnItem>())?;
+        self.order.push(TurnItem::Approval {
+            index: self.approvals.len(),
+        });
+        self.approvals.push(detail);
+        self.last_message = None;
+        Ok(())
+    }
     /// Number of leading `order` entries that can never receive further chunks
     /// (every item up to and including the latest tool or unrecognized update).
     pub(super) fn flushable_order_len(&self) -> usize {
@@ -147,6 +167,7 @@ impl Turn {
                     item,
                     TurnItem::Tool { .. }
                         | TurnItem::Refusal { .. }
+                        | TurnItem::Approval { .. }
                         | TurnItem::Unrecognized { .. }
                 )
             })
@@ -166,6 +187,7 @@ impl Turn {
             messages: self.messages.clone(),
             tools: self.tools.clone(),
             refusals: self.refusals.clone(),
+            approvals: self.approvals.clone(),
             unrecognized: self.unrecognized.clone(),
             order: self.order[..flushed_to].to_vec(),
             flushed_to,
@@ -378,6 +400,7 @@ impl Turn {
             messages: self.messages.clone(),
             tools,
             refusals: self.refusals.clone(),
+            approvals: self.approvals.clone(),
             unrecognized: self.unrecognized.clone(),
             order,
             stop_reason: reason.into(),
