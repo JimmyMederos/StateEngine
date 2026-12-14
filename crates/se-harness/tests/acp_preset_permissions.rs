@@ -256,3 +256,124 @@ fn describe_refused_tool_sanitizes_redacts_and_truncates_utf8_safely() {
     assert!(truncated.ends_with("..."), "{truncated}");
     assert!(truncated.len() <= "Refused command: ".len() + 160);
 }
+
+#[test]
+fn describe_tool_call_extracts_opencode_execute_code_commands_paths_and_generic_inputs() {
+    use se_harness::acp::describe_tool_call;
+
+    // OpenCode CodeMode `execute` sends kind="other", title="execute", rawInput.code
+    let opencode_code = json!({
+        "toolCallId": "oc-1",
+        "kind": "other",
+        "name": "execute",
+        "title": "execute",
+        "rawInput": {"code": "const res = await shell('git log --oneline -n 5');\nreturn res;"}
+    });
+    let s1 = describe_tool_call(&opencode_code).unwrap_or_default();
+    assert!(
+        s1.starts_with("code: ") && s1.contains("git log --oneline -n 5"),
+        "{s1}"
+    );
+    assert!(!s1.contains('\n'), "code summary must be single-line: {s1}");
+
+    // Non-execute kind with rawInput.command still extracts the command
+    let other_cmd = json!({
+        "toolCallId": "oc-2",
+        "kind": "other",
+        "title": "execute",
+        "rawInput": {"command": "git status --short"}
+    });
+    assert_eq!(
+        describe_tool_call(&other_cmd).as_deref(),
+        Some("command: git status --short")
+    );
+
+    // Edit/write paths from rawInput.filePath, locations, and diff content
+    let write_call = json!({
+        "toolCallId": "oc-3",
+        "kind": "edit",
+        "title": "write",
+        "rawInput": {"filePath": "src/main.rs"},
+        "locations": [{"path": "src/lib.rs"}],
+        "content": [{"type": "diff", "path": "src/extra.rs"}]
+    });
+    let s3 = describe_tool_call(&write_call).unwrap_or_default();
+    assert!(
+        s3.starts_with("edit: ")
+            && s3.contains("src/main.rs")
+            && s3.contains("src/lib.rs")
+            && s3.contains("src/extra.rs"),
+        "{s3}"
+    );
+
+    // Patch text extracts target file paths
+    let patch_call = json!({
+        "toolCallId": "oc-4",
+        "kind": "edit",
+        "title": "apply_patch",
+        "rawInput": {"patchText": "*** Begin Patch\n*** Update File: crates/app/src/lib.rs\n@@\n+ok\n*** End Patch"}
+    });
+    assert_eq!(
+        describe_tool_call(&patch_call).as_deref(),
+        Some("patch: crates/app/src/lib.rs")
+    );
+
+    // Generic rawInput includes non-secret fields and redacts sensitive keys
+    let generic_call = json!({
+        "toolCallId": "oc-5",
+        "kind": "other",
+        "title": "custom_api",
+        "rawInput": {"repo": "demo", "api_token": "super-secret-value"}
+    });
+    let s5 = describe_tool_call(&generic_call).unwrap_or_default();
+    assert!(
+        s5.contains("custom_api") && s5.contains("repo=demo"),
+        "{s5}"
+    );
+    assert!(!s5.contains("super-secret-value"), "secret leaked: {s5}");
+    assert!(s5.contains("api_token=[REDACTED]"), "{s5}");
+}
+
+#[test]
+fn describe_tool_call_redacts_code_preview_secrets_and_move_patches() {
+    use se_harness::acp::describe_tool_call;
+
+    let code_with_secrets = json!({
+        "toolCallId": "sec-1",
+        "kind": "other",
+        "name": "execute",
+        "title": "execute",
+        "rawInput": {
+            "code": "const h = {headers:{Authorization:\"Bearer sk-live-bearer\"}}; api_key = \"sk-live-py\"; const obj = {token: \"tok-js\", \"password\": \"pw-json\"};"
+        }
+    });
+    let s = describe_tool_call(&code_with_secrets).unwrap_or_default();
+    for secret in ["sk-live-bearer", "sk-live-py", "tok-js", "pw-json"] {
+        assert!(!s.contains(secret), "secret {secret} leaked in: {s}");
+    }
+    assert!(s.contains("[REDACTED]"), "expected [REDACTED] in: {s}");
+
+    let extra_forms = json!({
+        "toolCallId": "sec-2",
+        "kind": "other",
+        "name": "execute",
+        "rawInput": {
+            "code": "const auth = \"Bearer sk-sp-q\"; auth = Bearer sk-sp-b; AUTH=\"Bearer sk-eq-b\"; const c = {token:\"part1:part2\", key:\"u1:p1\"};"
+        }
+    });
+    let s2 = describe_tool_call(&extra_forms).unwrap_or_default();
+    for secret in [
+        "sk-sp-q", "sk-sp-b", "sk-eq-b", "part1", "part2", "u1", "p1",
+    ] {
+        assert!(!s2.contains(secret), "secret {secret} leaked in: {s2}");
+    }
+    assert!(s2.contains("[REDACTED]"), "expected [REDACTED] in: {s2}");
+
+    let move_patch = json!({
+        "toolCallId": "mv-1",
+        "kind": "edit",
+        "rawInput": {"patchText": "*** Begin Patch\n*** Update File: a.rs\n*** Move to: b.rs\n*** End Patch"}
+    });
+    let mv = describe_tool_call(&move_patch).unwrap_or_default();
+    assert!(mv.contains("a.rs") && mv.contains("b.rs"), "{mv}");
+}

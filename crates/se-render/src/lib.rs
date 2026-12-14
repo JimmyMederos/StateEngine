@@ -370,7 +370,7 @@ fn message_read(value: &MessageReadOutput, out: &mut impl Write) -> io::Result<(
     writeln!(
         out,
         "{} → {} [{}]",
-        terminal::line(&value.message.from.name),
+        terminal::line(read::message_sender_label(&value.message)),
         terminal::line(&value.message.to.name),
         value.message.id
     )?;

@@ -21,6 +21,8 @@ enum Content {
     Tool,
     /// A protocol tool permission request refused by the saved preset.
     PermissionRefusal(String),
+    /// A protocol tool permission request explicitly approved by the Owner.
+    PermissionApproval(String),
     /// A session update this client does not interpret, kept by variant name.
     Unrecognized { variant: String, message: String },
 }
@@ -34,6 +36,7 @@ impl Item {
             Content::Text(text) => ("acp-interrupted-prefix", None, Some(text)),
             Content::Tool => ("acp-tool-update", None, None),
             Content::PermissionRefusal(text) => ("acp-permission-refusal", None, Some(text)),
+            Content::PermissionApproval(text) => ("acp-permission-approval", None, Some(text)),
             Content::Unrecognized { variant, message } => (
                 "acp-unrecognized-update",
                 Some(variant.as_str()),
@@ -178,6 +181,7 @@ impl Binding {
             messages: &progress.messages,
             tools: &progress.tools,
             refusals: &progress.refusals,
+            approvals: &progress.approvals,
             unrecognized: &progress.unrecognized,
             order: &progress.order,
             from_order,
@@ -222,6 +226,7 @@ impl Binding {
             messages: &turn.messages,
             tools: &turn.tools,
             refusals: &turn.refusals,
+            approvals: &turn.approvals,
             unrecognized: &turn.unrecognized,
             order: &turn.order,
             from_order,
@@ -236,6 +241,7 @@ struct TurnSlice<'a> {
     messages: &'a [CapturedMessage],
     tools: &'a [serde_json::Value],
     refusals: &'a [String],
+    approvals: &'a [String],
     unrecognized: &'a [serde_json::Value],
     order: &'a [TurnItem],
     from_order: usize,
@@ -250,6 +256,7 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
         messages,
         tools,
         refusals,
+        approvals,
         unrecognized,
         order,
         from_order,
@@ -288,14 +295,25 @@ fn collect_items(slice: TurnSlice<'_>) -> Result<Vec<Item>> {
                 let reason = refusals
                     .get(index)
                     .ok_or_else(|| error("sealed refusal index differs"))?;
-                let key = se_types::hex_lower(&Sha256::digest(input_key.as_bytes()));
-                items.push(Item {
-                    vendor: format!("{EVENT}refusal/{key}/{index}"),
-                    role: Role::System,
-                    bytes: reason.as_bytes().to_vec(),
-                    facts: Vec::new(),
-                    content: Content::PermissionRefusal(reason.clone()),
-                });
+                items.push(permission_item(
+                    input_key,
+                    "refusal",
+                    index,
+                    reason,
+                    Content::PermissionRefusal(reason.clone()),
+                ));
+            }
+            TurnItem::Approval { index } => {
+                let detail = approvals
+                    .get(index)
+                    .ok_or_else(|| error("sealed approval index differs"))?;
+                items.push(permission_item(
+                    input_key,
+                    "approval",
+                    index,
+                    detail,
+                    Content::PermissionApproval(detail.clone()),
+                ));
             }
             TurnItem::Unrecognized { index } => {
                 let update = unrecognized
@@ -348,4 +366,15 @@ fn text_item(input_key: &str, label: &str, role: Role, text: &str) -> Result<Ite
         facts: Vec::new(),
         content: Content::Text(text.into()),
     })
+}
+
+fn permission_item(input_key: &str, tag: &str, index: usize, text: &str, content: Content) -> Item {
+    let key = se_types::hex_lower(&Sha256::digest(input_key.as_bytes()));
+    Item {
+        vendor: format!("{EVENT}{tag}/{key}/{index}"),
+        role: Role::System,
+        bytes: text.as_bytes().to_vec(),
+        facts: Vec::new(),
+        content,
+    }
 }

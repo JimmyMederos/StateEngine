@@ -191,8 +191,12 @@ impl Session {
                 .pointer("/toolCall/toolCallId")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 512);
-            if let (Some(tool), Some(active)) = (tool, state.active.as_mut()) {
-                active.permission_tool(tool)?;
+            if let Some(active) = state.active.as_mut() {
+                permission.display_tool =
+                    crate::acp::permission::enrich_tool_call(&permission.view.tool, &active.tools);
+                if let Some(tool) = tool {
+                    active.permission_tool(tool)?;
+                }
             }
             permission.tool_call_id = tool.map(str::to_owned);
             let should_park = state.cancelling == Cancellation::None
@@ -602,7 +606,7 @@ impl Session {
                     "an active pending permission request on this session",
                 )
             })?;
-            let (option, denial_reason) = match decision {
+            let (option, denial_reason, approval_detail) = match decision {
                 crate::harness::binding::ApprovalDecision::Approve => {
                     let allow = permission
                         .allow_once_id()
@@ -610,7 +614,7 @@ impl Session {
                         .ok_or_else(|| {
                             failure("ACP permission", "no allow_once option offered by harness")
                         })?;
-                    (Some(allow), None)
+                    (Some(allow), None, Some(permission.describe_approval()))
                 }
                 crate::harness::binding::ApprovalDecision::Deny => {
                     let reject = permission.reject_id().map(str::to_owned);
@@ -618,12 +622,17 @@ impl Session {
                         .filter(|s| !s.trim().is_empty())
                         .or(permission.policy_reason)
                         .unwrap_or("Denied by Owner.");
-                    (reject, Some(permission.describe_refusal(base)))
+                    (reject, Some(permission.describe_refusal(base)), None)
                 }
             };
             let mut response = permission.select(option.as_deref())?;
             let rpc_id = permission.id.clone();
             let tool_call_id = permission.tool_call_id.clone();
+            if let Some(detail) = approval_detail
+                && let Some(active) = state.active.as_mut()
+            {
+                active.record_approval(detail)?;
+            }
             if let Some(reason) = denial_reason {
                 if let Some(active) = state.active.as_mut() {
                     if let Some(tool) = tool_call_id.as_deref() {

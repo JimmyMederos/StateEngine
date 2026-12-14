@@ -37,6 +37,7 @@ fn present(value: &HistoryEvent, conversation_page: bool, out: &mut impl Write) 
     let heading = match meta_kind {
         Some("captured-tool") => "Tool action",
         Some("acp-permission-refusal") => "Permission refused",
+        Some("acp-permission-approval") => "Permission approved",
         _ => title(&value.kind),
     };
     writeln!(
@@ -51,13 +52,21 @@ fn present(value: &HistoryEvent, conversation_page: bool, out: &mut impl Write) 
     if meta_kind == Some("captured-tool") {
         return tool::render(value.payload.pointer("/metadata/captured_tool"), out);
     }
-    if meta_kind == Some("acp-permission-refusal") {
-        if let Some(reason) = value
+    if matches!(
+        meta_kind,
+        Some("acp-permission-refusal" | "acp-permission-approval")
+    ) {
+        if let Some(detail) = value
             .payload
             .pointer("/metadata/message")
             .and_then(serde_json::Value::as_str)
         {
-            fact("Reason", &terminal::line(reason), out)?;
+            let label = if meta_kind == Some("acp-permission-approval") {
+                "Action"
+            } else {
+                "Reason"
+            };
+            fact(label, &terminal::line(detail), out)?;
         }
         return Ok(());
     }

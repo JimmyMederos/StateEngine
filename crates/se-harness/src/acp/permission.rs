@@ -1,6 +1,9 @@
 //! Permission choices stay attached to their original request. An uncertain
 //! response is never retried as another approval.
 use super::failure;
+use crate::tool_capture::summary as describe;
+pub use describe::{describe_refused_tool, describe_tool_call};
+pub(crate) use describe::{enrich_tool_call, sanitize_summary};
 use se_types::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -83,7 +86,7 @@ impl PermissionPolicy {
         };
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         if matches!(kind, "other" | "execute")
-            && !has_raw_command_key(tool)
+            && !describe::has_raw_command_key(tool)
             && is_stateengine_mcp_tool(tool, kind == "other")
         {
             return Ok(());
@@ -141,6 +144,7 @@ pub struct PermissionView {
 pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
+    pub display_tool: Value,
     pub tool_call_id: Option<String>,
     pub policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
@@ -188,6 +192,7 @@ impl Permission {
             .unwrap_or(0);
         Ok(Self {
             id,
+            display_tool: tool.clone(),
             view: PermissionView {
                 request: number,
                 tool,
@@ -260,34 +265,30 @@ impl Permission {
         None
     }
     pub fn tool_label(&self) -> String {
-        let kind = self
-            .view
-            .tool
-            .get("kind")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("tool");
-        se_types::terminal::line(kind).chars().take(64).collect()
+        describe::tool_label(&self.display_tool)
     }
     pub fn summary(&self) -> String {
-        let raw = describe_tool_call(&self.view.tool).unwrap_or_else(|| {
+        let raw = describe::describe_tool_call(&self.display_tool).unwrap_or_else(|| {
             let fallback = self
-                .view
-                .tool
+                .display_tool
                 .get("title")
                 .and_then(Value::as_str)
                 .unwrap_or("tool call");
-            sanitize_refusal_detail(fallback)
+            describe::sanitize_refusal_detail(fallback)
         });
         se_types::terminal::line(&raw).chars().take(400).collect()
     }
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.
     pub fn describe_refusal(&self, reason: &str) -> String {
-        match describe_refused_tool(&self.view.tool) {
+        match describe::describe_refused_tool(&self.display_tool) {
             Some(detail) => format!("{reason} {detail}"),
             None => reason.to_owned(),
         }
+    }
+    /// Sanitized, bounded audit summary of an Owner-approved tool call.
+    pub fn describe_approval(&self) -> String {
+        describe::describe_approved_tool(&self.display_tool)
     }
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
@@ -297,189 +298,6 @@ fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
         .filter(|v| !v.is_empty() && v.len() <= cap)
         .map(str::to_owned)
         .ok_or_else(|| failure("ACP permission", "bounded option fields required"))
-}
-const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
-
-fn has_raw_command_key(tool: &Value) -> bool {
-    tool.get("rawInput")
-        .and_then(Value::as_object)
-        .is_some_and(|raw| RAW_COMMAND_KEYS.iter().any(|k| raw.contains_key(*k)))
-}
-
-fn parse_command_value(value: &Value) -> Option<String> {
-    match value {
-        Value::String(command) => Some(command.trim().to_owned()),
-        Value::Array(words) => {
-            let words: Vec<&str> = words.iter().map(Value::as_str).collect::<Option<_>>()?;
-            Some(words.join(" "))
-        }
-        _ => None,
-    }
-}
-
-/// Extract a single unambiguous command string from `rawInput` for refusal
-/// diagnostics; returns `None` if multiple command keys disagree.
-fn raw_command(tool: &Value) -> Option<String> {
-    let raw = tool.get("rawInput").and_then(Value::as_object)?;
-    let mut found: Option<String> = None;
-    for key in RAW_COMMAND_KEYS {
-        let Some(value) = raw.get(key) else {
-            continue;
-        };
-        let parsed = parse_command_value(value)?;
-        if let Some(prev) = &found {
-            if prev != &parsed {
-                return None;
-            }
-        } else {
-            found = Some(parsed);
-        }
-    }
-    found
-}
-
-/// Command text for refusal diagnostics: prefers `rawInput`, falling back to
-/// adapter `title` when `rawInput` is absent or empty (Gemini CLI shape).
-fn execute_command(tool: &Value) -> Option<String> {
-    if let Some(command) = raw_command(tool) {
-        return Some(command);
-    }
-    let raw_absent_or_empty = match tool.get("rawInput") {
-        None | Some(Value::Null) => true,
-        Some(Value::Object(map)) => map.is_empty(),
-        _ => false,
-    };
-    if !raw_absent_or_empty {
-        return None;
-    }
-    let title = tool.get("title").and_then(Value::as_str)?.trim();
-    let candidate = title
-        .strip_prefix("Run shell command: ")
-        .unwrap_or(title)
-        .trim();
-    if candidate.is_empty() {
-        return None;
-    }
-    Some(candidate.to_owned())
-}
-
-/// Build a sanitized, secret-scrubbed, bounded summary of a tool call.
-pub fn describe_tool_call(tool: &Value) -> Option<String> {
-    let kind = tool
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if kind == Some("execute")
-        && let Some(cmd) = execute_command(tool)
-    {
-        let clean = sanitize_refusal_detail(&cmd);
-        if !clean.is_empty() {
-            return Some(format!("command: {clean}"));
-        }
-    }
-    let label = ["title", "name"]
-        .into_iter()
-        .find_map(|key| tool.get(key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match (kind, label) {
-        (Some("execute"), Some(label)) => {
-            Some(format!("command: {}", sanitize_refusal_detail(label)))
-        }
-        (Some(k), Some(label)) if k != "other" => Some(format!(
-            "{} tool: {}",
-            sanitize_refusal_detail(k),
-            sanitize_refusal_detail(label)
-        )),
-        (_, Some(label)) => Some(format!("tool: {}", sanitize_refusal_detail(label))),
-        (Some(k), None) => Some(format!("{} tool", sanitize_refusal_detail(k))),
-        (None, None) => None,
-    }
-}
-
-/// Build a sanitized, secret-scrubbed, bounded summary of a refused tool call.
-pub fn describe_refused_tool(tool: &Value) -> Option<String> {
-    describe_tool_call(tool).map(|detail| format!("Refused {detail}"))
-}
-
-/// Redact inline secrets, strip terminal control/BiDi sequences, and cap byte length.
-pub(crate) fn sanitize_summary(raw: &str) -> String {
-    sanitize_refusal_detail(raw)
-}
-
-fn sanitize_refusal_detail(raw: &str) -> String {
-    const MAX_BYTES: usize = 160;
-    // Redact before terminal escaping so tabs/newlines split tokens like `Bearer\tsecret`.
-    let redacted = redact_inline_secrets(raw.trim());
-    let escaped = se_types::terminal::line(&redacted);
-    if escaped.len() <= MAX_BYTES {
-        return escaped.into_owned();
-    }
-    let mut end = MAX_BYTES.saturating_sub(3);
-    while end > 0 && !escaped.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &escaped[..end])
-}
-
-fn redact_url_userinfo(word: &str) -> Option<String> {
-    let scheme_end = word.find("://")?;
-    let rest = &word[scheme_end + 3..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let at = authority.rfind('@')?;
-    Some(format!(
-        "{}://[REDACTED]{}",
-        &word[..scheme_end],
-        &rest[at..]
-    ))
-}
-
-fn is_secret_flag(word: &str) -> bool {
-    matches!(
-        word.to_ascii_lowercase().as_str(),
-        "bearer" | "--password" | "--token" | "--api-key" | "--secret" | "--user" | "-u"
-    )
-}
-
-fn redact_inline_secrets(text: &str) -> String {
-    let mut out = Vec::new();
-    let mut redact_next = false;
-    for word in text.split_whitespace() {
-        if redact_next {
-            out.push("[REDACTED]".to_owned());
-            redact_next = false;
-            continue;
-        }
-        if is_secret_flag(word) {
-            out.push(word.to_owned());
-            redact_next = true;
-            continue;
-        }
-        if let Some(scrubbed) = redact_url_userinfo(word) {
-            out.push(scrubbed);
-            continue;
-        }
-        if let Some((key, _)) = word.split_once('=') {
-            let upper = key.to_ascii_uppercase();
-            if upper.contains("TOKEN")
-                || upper.contains("SECRET")
-                || upper.contains("PASSWORD")
-                || upper.contains("API_KEY")
-                || upper.contains("API-KEY")
-                || upper.ends_with("_KEY")
-                || upper == "KEY"
-                || upper == "AUTHORIZATION"
-                || upper == "--USER"
-            {
-                out.push(format!("{key}=[REDACTED]"));
-                continue;
-            }
-        }
-        out.push(word.to_owned());
-    }
-    out.join(" ")
 }
 fn selected(id: &str) -> Value {
     json!({"outcome":{"outcome":"selected","optionId":id}})
