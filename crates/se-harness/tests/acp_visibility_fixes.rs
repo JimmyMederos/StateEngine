@@ -190,13 +190,23 @@ impl Fixture {
         previous: Option<Vec<CapturedMessage>>,
         replay: Vec<Value>,
     ) -> Check<bool> {
+        self.open_in("/synthetic/workspace", previous, replay).await
+    }
+
+    async fn open_in(
+        &self,
+        cwd: &str,
+        previous: Option<Vec<CapturedMessage>>,
+        replay: Vec<Value>,
+    ) -> Check<bool> {
         let session = self.session.clone();
         let call = cx()?;
+        let cwd = cwd.to_owned();
         let idx = self.io.writes.lock().map_err(|_| "poisoned")?.len();
         let task = tokio::spawn(async move {
             session
                 .open(
-                    "/synthetic/workspace",
+                    &cwd,
                     vec![],
                     previous.map(|h| ("conv-1", h)),
                     "",
@@ -674,4 +684,155 @@ async fn cancelled_opaque_rpc_and_recovered_stderr_behave_honestly() -> Check {
         "clean cancel after prior recovered stderr must not fail the session"
     );
     f3.stop().await
+}
+
+fn perm_req(id: u64, tool: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "conv-1",
+            "toolCall": tool,
+            "options": [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+            ]
+        }
+    })
+}
+
+async fn assert_parked_and_denied(
+    f: &Fixture,
+    write_idx: &mut usize,
+    id: u64,
+    tool: Value,
+    expect_summary: Option<&str>,
+) -> Check {
+    f.emit(perm_req(id, tool))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pending = loop {
+        let list = f.session.pending_approvals()?;
+        if !list.is_empty() {
+            break list;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for parked approval id={id}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    if let Some(needle) = expect_summary {
+        assert!(pending[0].summary.contains(needle), "{:?}", pending[0]);
+    }
+    f.session
+        .resolve_approval(
+            &pending[0].harness_request_id,
+            se_harness::harness::binding::ApprovalDecision::Deny,
+            None,
+            cx()?,
+        )
+        .await?;
+    let reply = f.wait_write(*write_idx).await?;
+    *write_idx += 1;
+    assert_eq!(reply["id"], id);
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-once");
+    Ok(())
+}
+
+#[tokio::test]
+async fn acp_default_parks_outside_workspace_edit_and_symlink_escape() -> Check {
+    use se_config::config_policy::ApprovalMode;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("se-acp-ws-{}-{nonce}", std::process::id()));
+    let (ws_dir, outside_dir) = (root.join("repo"), root.join("outside"));
+    std::fs::create_dir_all(&ws_dir)?;
+    std::fs::create_dir_all(&outside_dir)?;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let (inside_file, outside_file) = (ws_dir.join("inside.txt"), outside_dir.join("escape.txt"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_dir, ws_dir.join("link_out"))?;
+
+    let policy = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        approval: ApprovalMode::OwnerQueue,
+    });
+    let f = Fixture::new(policy).await?;
+    f.initialize(false).await?;
+    assert!(
+        f.open_in(&ws_dir.display().to_string(), None, Vec::new())
+            .await?
+    );
+
+    let mut write_idx = f.io.writes.lock().map_err(|_| "poisoned")?.len();
+    let (session, call) = (f.session.clone(), cx()?);
+    let mut prompt =
+        tokio::spawn(async move { session.prompt("k1".into(), "edit files".into(), call).await });
+    let prompt_id = f.wait_write(write_idx).await?["id"].clone();
+    write_idx += 1;
+
+    // 1. Inside-workspace edit auto-approves immediately without parking.
+    f.emit(perm_req(
+        101,
+        json!({"toolCallId": "in-1", "kind": "edit", "title": "edit", "rawInput": {"filePath": inside_file.display().to_string()}}),
+    ))?;
+    let reply_in = f.wait_write(write_idx).await?;
+    write_idx += 1;
+    assert_eq!(reply_in["id"], 101);
+    assert_eq!(reply_in["result"]["outcome"]["optionId"], "allow-once");
+    assert!(f.session.pending_approvals()?.is_empty());
+
+    // 2. Outside-workspace edit, symlink escapes, outside patch, and missing path all park.
+    assert_parked_and_denied(
+        &f,
+        &mut write_idx,
+        102,
+        json!({"toolCallId": "out-1", "kind": "edit", "title": "edit", "rawInput": {"filePath": outside_file.display().to_string()}}),
+        Some("escape.txt"),
+    )
+    .await?;
+    #[cfg(unix)]
+    for (idx, rel) in [
+        (103u64, "link_out/evil.txt"),
+        (104u64, "link_out/../escape.txt"),
+    ] {
+        assert_parked_and_denied(
+            &f,
+            &mut write_idx,
+            idx,
+            json!({"toolCallId": format!("sym-{idx}"), "kind": "edit", "title": "edit", "rawInput": {"filePath": rel}}),
+            None,
+        )
+        .await?;
+    }
+    assert_parked_and_denied(
+        &f,
+        &mut write_idx,
+        105,
+        json!({"toolCallId": "patch-out", "kind": "edit", "title": "apply_patch", "rawInput": {"patchText": format!("*** Begin Patch\n*** Add File: {}\n+oops\n*** End Patch", outside_file.display())}}),
+        None,
+    )
+    .await?;
+    assert_parked_and_denied(
+        &f,
+        &mut write_idx,
+        106,
+        json!({"toolCallId": "nopath-1", "kind": "edit", "title": "edit"}),
+        None,
+    )
+    .await?;
+
+    f.emit(json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}}))?;
+    let _ = (&mut prompt).await??;
+    f.stop().await?;
+    Ok(())
 }

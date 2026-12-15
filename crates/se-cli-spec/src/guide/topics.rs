@@ -160,8 +160,7 @@ Permission presets:
 Fresh se init defaults to full (each harness's native full-access mode: Codex
 danger-full-access, Claude bypassPermissions, ACP approve-all). Pick a stricter
 level with se init --preset default|locked, or configure preset = "full" under
-[profiles.NAME] (never bypass on [profiles.default]) in config.toml. default
-uses each harness's native workspace/auto mode; locked is read and search only.
+[profiles.NAME] (never bypass on [profiles.default]) in config.toml. On default, Codex uses its OS workspace-write sandbox, ACP checks file edits/deletes/moves against the workspace (outside paths ask Owner; shell is not OS-confined), and Claude uses native auto mode (no OS workspace boundary); locked is read/search only.
 
 Delegation ([delegation] in config.toml):
 Grant se config set agent.AGENT.can-create true and configure [delegation]:

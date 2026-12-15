@@ -185,6 +185,38 @@ impl Client {
         }
     }
 
+    /// When `policy` requires a workspace check for `params.toolCall`, verify
+    /// off Tokio workers that every target stays inside the bound workspace.
+    pub(super) async fn check_policy_workspace(
+        &self,
+        policy: super::permission::PermissionPolicy,
+        params: &Value,
+    ) -> Option<bool> {
+        let tool = params.get("toolCall")?;
+        if !policy.needs_workspace_check(tool) {
+            return None;
+        }
+        Some(self.workspace_contains_tool(tool).await)
+    }
+
+    async fn workspace_contains_tool(&self, tool: &Value) -> bool {
+        let paths = crate::tool_capture::summary::extract_target_paths(tool);
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(workspace) = self
+            .workspace
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()))
+        else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || paths.iter().all(|p| workspace.contains_target_path(p)))
+            .await
+            .unwrap_or(false)
+    }
+
     /// Answers one admitted call. File I/O blocks, so it runs off the async workers.
     pub(super) async fn call(&self, method: String, params: Value) -> Outcome {
         let workspace = self

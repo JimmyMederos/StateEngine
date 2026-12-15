@@ -1,6 +1,6 @@
 //! Sanitized, secret-scrubbed, bounded summaries for ACP tool calls,
 //! permission approval prompts, and refusal / approval history records.
-use super::redact::{self, cap_utf8, is_sensitive_key};
+use super::redact::{self, MAX_DETAIL_BYTES, cap_utf8, is_sensitive_key};
 use serde_json::{Map, Value};
 
 pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
@@ -346,6 +346,8 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
             .or_else(|| trimmed.strip_prefix("*** Move to: "))
             .or_else(|| trimmed.strip_prefix("+++ b/"))
             .or_else(|| trimmed.strip_prefix("+++ "))
+            .or_else(|| trimmed.strip_prefix("--- a/"))
+            .or_else(|| trimmed.strip_prefix("--- "))
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "/dev/null");
         if let Some(p) = candidate
@@ -357,6 +359,24 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
     paths
 }
 
+const TARGET_MOVE_KEYS: [&str; 7] = [
+    "oldPath",
+    "newPath",
+    "source",
+    "destination",
+    "from",
+    "to",
+    "target",
+];
+
+/// Extract every target file or directory path referenced by an ACP tool call
+/// for workspace-containment policy checks. Unlike display summaries, this
+/// inspects every path, directory, move, array, patch, location, and diff field
+/// without short-circuiting.
+pub(crate) fn extract_target_paths(tool: &Value) -> Vec<String> {
+    collect_paths_inner(tool, true)
+}
+
 fn push_unique(paths: &mut Vec<String>, candidate: &str) {
     let trimmed = candidate.trim();
     if !trimmed.is_empty() && !paths.iter().any(|existing| existing == trimmed) {
@@ -365,6 +385,10 @@ fn push_unique(paths: &mut Vec<String>, candidate: &str) {
 }
 
 fn collect_paths(tool: &Value) -> Vec<String> {
+    collect_paths_inner(tool, false)
+}
+
+fn collect_paths_inner(tool: &Value, all_targets: bool) -> Vec<String> {
     let mut paths = Vec::new();
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
         for key in PATH_KEYS {
@@ -372,28 +396,59 @@ fn collect_paths(tool: &Value) -> Vec<String> {
                 push_unique(&mut paths, val);
             }
         }
-        if paths.is_empty() {
+        if all_targets || paths.is_empty() {
             for key in DIR_KEYS {
                 if let Some(val) = raw.get(key).and_then(Value::as_str) {
                     push_unique(&mut paths, val);
                 }
             }
         }
-    }
-    if let Some(locs) = tool.get("locations").and_then(Value::as_array) {
-        for loc in locs {
-            if let Some(val) = loc.get("path").and_then(Value::as_str) {
-                push_unique(&mut paths, val);
+        if all_targets {
+            for key in TARGET_MOVE_KEYS {
+                if let Some(val) = raw.get(key).and_then(Value::as_str) {
+                    push_unique(&mut paths, val);
+                }
+            }
+            for key in ["paths", "files"] {
+                for item in raw.get(key).and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(val) = item.as_str().or_else(|| {
+                        item.get("path")
+                            .or_else(|| item.get("filePath"))
+                            .and_then(Value::as_str)
+                    }) {
+                        push_unique(&mut paths, val);
+                    }
+                }
+            }
+            for key in ["patchText", "patch"] {
+                if let Some(patch) = raw.get(key).and_then(Value::as_str) {
+                    for p in extract_patch_paths(patch) {
+                        push_unique(&mut paths, &p);
+                    }
+                }
             }
         }
     }
-    if let Some(content) = tool.get("content").and_then(Value::as_array) {
-        for item in content {
-            if item.get("type").and_then(Value::as_str) == Some("diff")
-                && let Some(val) = item.get("path").and_then(Value::as_str)
-            {
-                push_unique(&mut paths, val);
-            }
+    for loc in tool
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(val) = loc.get("path").and_then(Value::as_str) {
+            push_unique(&mut paths, val);
+        }
+    }
+    for item in tool
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) == Some("diff")
+            && let Some(val) = item.get("path").and_then(Value::as_str)
+        {
+            push_unique(&mut paths, val);
         }
     }
     paths
@@ -466,7 +521,7 @@ fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<String> {
         return None;
     }
     let joined = parts.join(", ");
-    Some(cap_utf8(&joined, 160))
+    Some(cap_utf8(&joined, MAX_DETAIL_BYTES))
 }
 
 fn join_capped(items: &[String], limit: usize) -> String {

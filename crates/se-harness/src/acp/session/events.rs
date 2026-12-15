@@ -168,6 +168,10 @@ impl Session {
         }
     }
     async fn handle_permission_request(&self, id: Value, params: Value) -> Result<()> {
+        let workspace_contained = self
+            .client
+            .check_policy_workspace(self.policy, &params)
+            .await;
         let immediate = {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -200,15 +204,7 @@ impl Session {
             }
             permission.tool_call_id = tool.map(str::to_owned);
             let should_park = state.cancelling == Cancellation::None
-                && matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
-                && permission.has_allow_once()
-                && match self.policy.decide(&permission.view.tool) {
-                    Ok(()) => false,
-                    Err(reason) => {
-                        permission.policy_reason = Some(reason);
-                        true
-                    }
-                };
+                && permission.should_park_for_owner(self.policy, workspace_contained);
             if should_park {
                 state.permissions.insert(request, permission);
                 None
@@ -219,7 +215,7 @@ impl Session {
                         Some("Cancellation owns this prompt; this tool call was refused."),
                     )
                 } else {
-                    permission.automatic(self.policy)
+                    permission.automatic_with_workspace(self.policy, workspace_contained)
                 };
                 let option = response
                     .pointer("/outcome/optionId")

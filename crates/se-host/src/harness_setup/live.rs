@@ -9,7 +9,7 @@ use crate::client::lease::Deadline;
 use crate::runtime::{BlockingClass, ExecutedCall, ExecutionContext, HostedInput};
 #[cfg(feature = "listener")]
 use se_config::config_policy::harness::{Driver, PermissionChoice};
-use se_config::config_policy::{Approval, ConfigFile, Profile, harness::HarnessDescriptor};
+use se_config::config_policy::{ConfigFile, harness::HarnessDescriptor};
 #[cfg(feature = "listener")]
 use se_core::ops::{HarnessAdd, HarnessAddOutput, inputs::Validate};
 use se_core::{
@@ -55,17 +55,7 @@ pub fn prepare_preset(
     name: &str,
     provider: Option<Provider>,
     config_file: Option<&Path>,
-) -> Result<Option<(ConfigFile, HarnessDescriptor, bool)>> {
-    prepare_preset_with_profile(base, name, provider, config_file, None)
-}
-
-pub fn prepare_preset_with_profile(
-    base: &ConfigFile,
-    name: &str,
-    provider: Option<Provider>,
-    config_file: Option<&Path>,
-    fixed_profile: Option<&str>,
-) -> Result<Option<(ConfigFile, HarnessDescriptor, bool)>> {
+) -> Result<Option<(ConfigFile, HarnessDescriptor)>> {
     if base.harnesses.contains_key(name) {
         return Ok(None);
     }
@@ -86,10 +76,6 @@ pub fn prepare_preset_with_profile(
             "an announced native permission default",
         ));
     }
-    let profile_changed = match fixed_profile {
-        Some(_) => false,
-        None => protocol_profile(&mut updated)?.1,
-    };
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
     let (executable, script) = resolve_preset(&updated, name, preset, config_file)?;
@@ -108,7 +94,7 @@ pub fn prepare_preset_with_profile(
     }
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
-    Ok(Some((updated, descriptor, profile_changed)))
+    Ok(Some((updated, descriptor)))
 }
 
 /// List built-in providers, configured harnesses, and unconfigured catalog
@@ -225,10 +211,8 @@ pub fn encode_preset_update(
     updated: &ConfigFile,
     harness: &str,
     descriptor: &HarnessDescriptor,
-    profile_changed: bool,
 ) -> Result<String> {
-    if !profile_changed
-        && let Some(bytes) = prior
+    if let Some(bytes) = prior
         && let Ok(text) = std::str::from_utf8(bytes)
         && let Ok(appended) = with_harness(text, harness, descriptor)
         && let Ok(decoded) = toml::from_str::<ConfigFile>(&appended)
@@ -287,16 +271,14 @@ pub(crate) async fn ensure_harness_for_owner(
     admission: &Admission,
     provider: Option<Provider>,
     harness: &str,
-    fixed_profile: Option<&str>,
     deadline: &Deadline,
 ) -> Result<ConfigFile> {
     require_owner(admission, "harness.reload")?;
-    let (state_dir, live, custody, name, fixed) = (
+    let (state_dir, live, custody, name) = (
         context.state_directory.clone(),
         context.live_config.clone(),
         context.custody.get().cloned(),
         harness.to_owned(),
-        fixed_profile.map(str::to_owned),
     );
     context
         .blocking
@@ -307,9 +289,7 @@ pub(crate) async fn ensure_harness_for_owner(
                 custody.as_deref(),
                 provider,
                 &name,
-                HarnessCaller::Owner {
-                    fixed_profile: fixed.as_deref(),
-                },
+                HarnessCaller::Owner,
             )
         })
         .await
@@ -456,9 +436,7 @@ fn add_harness_blocking(
 
 #[cfg(feature = "listener")]
 enum HarnessCaller<'a> {
-    Owner {
-        fixed_profile: Option<&'a str>,
-    },
+    Owner,
     Agent {
         parent: &'a se_store::Profile,
         requested: Option<&'a str>,
@@ -493,29 +471,22 @@ fn ensure_harness_blocking(
         live.replace(observed.clone())?;
         return Ok(observed);
     }
-    let resolved_agent_profile;
-    let fixed_profile = match caller {
-        HarnessCaller::Owner { fixed_profile } => fixed_profile,
-        HarnessCaller::Agent { parent, requested } => {
-            let Some(profile) = se_core::ops::agent::authorized_agent_catalog_profile(
-                &observed, parent, harness, requested,
-            )?
-            else {
-                return Ok(observed);
-            };
-            resolved_agent_profile = profile;
-            Some(resolved_agent_profile.as_str())
-        }
-    };
-    let Some((updated, descriptor, profile_changed)) =
-        prepare_preset_with_profile(&observed, harness, provider, Some(&path), fixed_profile)?
+    if let HarnessCaller::Agent { parent, requested } = caller
+        && se_core::ops::agent::authorized_agent_catalog_profile(
+            &observed, parent, harness, requested,
+        )?
+        .is_none()
+    {
+        return Ok(observed);
+    }
+    let Some((updated, descriptor)) = prepare_preset(&observed, harness, provider, Some(&path))?
     else {
-        if matches!(caller, HarnessCaller::Owner { .. }) {
+        if matches!(caller, HarnessCaller::Owner) {
             se_core::harness_selection::resolve(&observed, provider, Some(harness))?;
         }
         return Ok(observed);
     };
-    let bytes = encode_preset_update(&prior, &updated, harness, &descriptor, profile_changed)?;
+    let bytes = encode_preset_update(&prior, &updated, harness, &descriptor)?;
     let parsed: ConfigFile = toml::from_str(&bytes)
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
     parsed.validate()?;
@@ -525,36 +496,6 @@ fn ensure_harness_blocking(
     }
     live.replace_published(parsed.clone(), path.clone(), bytes.as_bytes())?;
     Ok(parsed)
-}
-
-fn protocol_profile(configuration: &mut ConfigFile) -> Result<(String, bool)> {
-    const PROTOCOL: &str = "protocol";
-    let acp = &configuration.providers.acp;
-    let shipped = |profile: &Profile| -> Result<bool> {
-        let id = |v: &Profile| {
-            serde_json::to_value(v).map_err(|e| SeError::invalid("launch profile", &e.to_string()))
-        };
-        Ok(id(profile)? == id(&Profile::default())?)
-    };
-    let untouched = acp.profile == "default"
-        && acp.command.is_none()
-        && configuration.harnesses.is_empty()
-        && configuration
-            .profiles
-            .get("default")
-            .map_or(Ok(true), shipped)?;
-    if !untouched {
-        return Ok((acp.profile.clone(), false));
-    }
-    configuration.providers.acp.profile = PROTOCOL.into();
-    configuration
-        .profiles
-        .entry(PROTOCOL.into())
-        .or_insert_with(|| Profile {
-            approval: Some(Approval::Never),
-            ..Default::default()
-        });
-    Ok((PROTOCOL.into(), true))
 }
 
 #[cfg(all(

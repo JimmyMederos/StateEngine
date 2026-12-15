@@ -472,3 +472,55 @@ fn render_permission_approved_and_host_notice_sender_label() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn status_compacts_long_pending_approval_summary_with_hint() -> Check {
+    let project_id = ProjectId::from_parts(1_700_000_000_000, [1; 10])?;
+    let window: Window = serde_json::from_value(json!({
+        "from": null,
+        "to": null,
+        "limit": 20,
+        "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let mut row = acp_row("working", None, None, "approval-needed", 0)?;
+    row.name = "codex-agent".into();
+    let long_summary = format!(
+        "powershell.exe -NoProfile -Command \"{}\" --out final-target.txt",
+        "a".repeat(260)
+    );
+    row.pending_approvals = vec![se_core::ops::PendingApprovalView {
+        approval_id: "apr_0123456789abcdef".into(),
+        project_id: project_id.clone(),
+        agent_id: row.id.clone(),
+        agent_name: row.name.clone(),
+        provider: se_types::Provider::Codex,
+        tool: "command".into(),
+        summary: long_summary,
+        requested_at: "2026-12-14T18:00:00Z".into(),
+        requested_at_us: 1_797_271_200_000_000,
+    }];
+    let mut status =
+        se_core::ops::status::missing("/home".into(), "2026-12-14T18:00:00Z".into(), "ok".into());
+    status.setup.state = se_core::ops::SetupState::Configured;
+    status.scope = "project".into();
+    status.project = Read::Present {
+        value: ProjectView {
+            id: project_id,
+            name: "demo".into(),
+            root: "/repo".into(),
+            registered_at: "2026-12-14T18:00:00Z".into(),
+            git: None,
+        },
+    };
+    status.agents = Some(Page::new(vec![row], window, None)?);
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(status), false, false, &mut buf)?;
+    let text = String::from_utf8(buf)?;
+    assert!(
+        text.contains("... (run `se approve` for full details)"),
+        "long pending approval in status should show hint:
+{text}"
+    );
+    Ok(())
+}

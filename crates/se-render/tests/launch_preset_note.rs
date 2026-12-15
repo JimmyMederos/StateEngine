@@ -159,7 +159,8 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
         Approval::Never,
         false,
     )?;
-    assert!(acp_default.contains("Owner approval via se approve / se deny (no OS shell firewall)"));
+    assert!(acp_default.contains("Owner approval via se approve / se deny (shell commands are not OS-confined to the workspace)"));
+    assert!(claude_default.contains("does not enforce a workspace-only file boundary on Claude"));
 
     let grapt_default = render_launch(
         Provider::Grapt,

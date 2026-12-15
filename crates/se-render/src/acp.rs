@@ -146,20 +146,13 @@ pub(super) fn pending_approvals(
     indent: &str,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    let hint = "... (run `se approve` for full details)";
     for item in approvals {
-        writeln!(
-            out,
-            "    {indent}Needs approval ({}): {} — {}",
-            se_types::terminal::line(&item.approval_id),
-            se_types::terminal::line(&item.tool),
-            se_types::terminal::line(&item.summary)
-        )?;
-        writeln!(
-            out,
-            "    {indent}Run: se approve {}  |  se deny {}",
-            se_types::terminal::line(&item.approval_id),
-            se_types::terminal::line(&item.approval_id)
-        )?;
+        let id = se_types::terminal::line(&item.approval_id);
+        let tool = se_types::terminal::line(&item.tool);
+        let preview = se_types::terminal::preview_line(&item.summary, 240, hint);
+        writeln!(out, "    {indent}Needs approval ({id}): {tool} — {preview}")?;
+        writeln!(out, "    {indent}Run: se approve {id}  |  se deny {id}")?;
     }
     Ok(())
 }
