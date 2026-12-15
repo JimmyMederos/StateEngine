@@ -2,7 +2,7 @@
 use serde_json::{Map, Value};
 use std::{collections::BTreeSet, path::Path};
 
-pub(crate) const PATH_KEYS: [&str; 8] = [
+pub(crate) const PATH_KEYS: [&str; 10] = [
     "filePath",
     "file_path",
     "path",
@@ -11,20 +11,24 @@ pub(crate) const PATH_KEYS: [&str; 8] = [
     "filename",
     "old_path",
     "new_path",
+    "notebook_path",
+    "notebookPath",
 ];
 
-const DIR_KEYS: [&str; 10] = [
-    "directory",
-    "parentDir",
+const BASE_DIR_KEYS: [&str; 10] = [
     "cwd",
     "workdir",
+    "working_dir",
     "workingDirectory",
     "working_directory",
-    "dir",
-    "root",
     "baseDir",
     "base_dir",
+    "rootDir",
+    "root_dir",
+    "root",
 ];
+
+const TARGET_DIR_KEYS: [&str; 4] = ["directory", "parentDir", "parent_dir", "dir"];
 
 const TARGET_MOVE_KEYS: [&str; 14] = [
     "oldPath",
@@ -55,6 +59,7 @@ pub(crate) struct UniquePaths {
     pub(crate) list: Vec<String>,
     seen: BTreeSet<String>,
 }
+
 impl UniquePaths {
     pub(crate) fn new() -> Self {
         Self {
@@ -62,10 +67,29 @@ impl UniquePaths {
             seen: BTreeSet::new(),
         }
     }
+
     pub(crate) fn push(&mut self, candidate: &str) {
         let trimmed = candidate.trim();
         if !trimmed.is_empty() && self.seen.insert(trimmed.to_owned()) {
             self.list.push(trimmed.to_owned());
+        }
+    }
+}
+
+struct Extracted {
+    targets: UniquePaths,
+    target_dirs: UniquePaths,
+    bases: UniquePaths,
+    saw_patch: bool,
+}
+
+impl Extracted {
+    fn new() -> Self {
+        Self {
+            targets: UniquePaths::new(),
+            target_dirs: UniquePaths::new(),
+            bases: UniquePaths::new(),
+            saw_patch: false,
         }
     }
 }
@@ -76,63 +100,77 @@ pub(crate) fn extract_patch_paths(patch: &str) -> Vec<String> {
 
 /// Parse a `*** ...` patch header line with flexible internal whitespace
 /// (matching Hermes and apply_patch grammars). Returns `Some(true)` if handled,
-/// `Some(false)` if not a `***` line, or `None` on an unknown/malformed `***`
-/// header in strict mode.
-fn parse_star_header(trimmed: &str, out: &mut UniquePaths, strict: bool) -> Option<bool> {
+/// `Some(false)` if not a `***` line, or `None` on an unknown/malformed
+/// column-0 `***` header in strict mode.
+fn parse_star_header(
+    line: &str,
+    trimmed: &str,
+    out: &mut UniquePaths,
+    strict: bool,
+) -> Option<bool> {
     let Some(after_stars) = trimmed.strip_prefix("***") else {
         return Some(false);
     };
     let rest = after_stars.trim();
-    let lower_words: Vec<String> = rest
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect();
-    if matches!(
-        lower_words.as_slice(),
-        [a, b] if (a == "begin" || a == "end") && b == "patch"
-    ) || matches!(
-        lower_words.as_slice(),
-        [a, b, c] if a == "end" && b == "of" && c == "file"
-    ) {
-        return Some(true);
+    let mut words = rest.split_whitespace();
+    if let (Some(a), Some(b)) = (words.next(), words.next()) {
+        let c = words.next();
+        if c.is_none()
+            && (a.eq_ignore_ascii_case("begin") || a.eq_ignore_ascii_case("end"))
+            && b.eq_ignore_ascii_case("patch")
+        {
+            return Some(true);
+        }
+        if c.is_some_and(|w| w.eq_ignore_ascii_case("file"))
+            && words.next().is_none()
+            && a.eq_ignore_ascii_case("end")
+            && b.eq_ignore_ascii_case("of")
+        {
+            return Some(true);
+        }
     }
-    let Some((label, value)) = rest.split_once(':') else {
-        return (!strict).then_some(true);
-    };
-    let label_words: Vec<String> = label
-        .split_whitespace()
-        .map(str::to_ascii_lowercase)
-        .collect();
-    match label_words.as_slice() {
-        [a, b] if matches!(a.as_str(), "update" | "add" | "delete") && b == "file" => {
-            push_patch_candidate(out, value, strict)?;
-            Some(true)
+    if let Some((label, value)) = rest.split_once(':') {
+        let mut lw = label.split_whitespace();
+        if let (Some(a), Some(b), None) = (lw.next(), lw.next(), lw.next()) {
+            if (a.eq_ignore_ascii_case("update")
+                || a.eq_ignore_ascii_case("add")
+                || a.eq_ignore_ascii_case("delete"))
+                && b.eq_ignore_ascii_case("file")
+            {
+                push_patch_candidate(out, value, strict)?;
+                return Some(true);
+            }
+            if a.eq_ignore_ascii_case("move") && b.eq_ignore_ascii_case("to") {
+                push_patch_candidate(out, value, strict)?;
+                return Some(true);
+            }
+            if a.eq_ignore_ascii_case("move") && b.eq_ignore_ascii_case("file") {
+                let Some((lhs, rhs)) = value.split_once("->") else {
+                    return (!strict).then_some(true);
+                };
+                push_patch_candidate(out, lhs, strict)?;
+                push_patch_candidate(out, rhs, strict)?;
+                return Some(true);
+            }
         }
-        [a, b] if a == "move" && b == "to" => {
-            push_patch_candidate(out, value, strict)?;
-            Some(true)
-        }
-        [a, b] if a == "move" && b == "file" => {
-            let Some((lhs, rhs)) = value.split_once("->") else {
-                return (!strict).then_some(true);
-            };
-            push_patch_candidate(out, lhs, strict)?;
-            push_patch_candidate(out, rhs, strict)?;
-            Some(true)
-        }
-        _ => (!strict).then_some(true),
+    }
+    if strict && line.starts_with("***") {
+        None
+    } else {
+        Some(true)
     }
 }
 
 /// Extract target file paths from apply_patch / unified diff / git rename
-/// headers. When `strict` is true, unknown `***` headers and quoted/unparseable
-/// headers fail closed (`None`), and `a/`/`b/` prefixes preserve both raw and
-/// stripped forms so real `a/` or `b/` directories are never mischecked.
+/// headers. When `strict` is true, unknown column-0 `***` headers and
+/// quoted/unparseable headers fail closed (`None`), and `a/`/`b/` prefixes
+/// preserve both raw and stripped forms so real `a/` or `b/` directories are
+/// never mischecked.
 fn parse_patch_paths(patch: &str, strict: bool) -> Option<Vec<String>> {
     let mut out = UniquePaths::new();
     for line in patch.lines() {
         let trimmed = line.trim();
-        if parse_star_header(trimmed, &mut out, strict)? {
+        if parse_star_header(line, trimmed, &mut out, strict)? {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("diff --git ") {
@@ -156,6 +194,7 @@ fn parse_patch_paths(patch: &str, strict: bool) -> Option<Vec<String>> {
                     .and_then(|r| r.strip_prefix([' ', '\t']).map(|s| ("a/", s)))
             })
         {
+            let rest = rest.trim_start_matches([' ', '\t']);
             let path = rest.split('\t').next().unwrap_or(rest).trim();
             if path.is_empty() || path == "/dev/null" {
                 continue;
@@ -210,16 +249,14 @@ fn push_prefixed_diff(out: &mut UniquePaths, raw: &str, prefix: &str, strict: bo
 /// workspace-containment policy checks. Fails closed (`Unverifiable`) when a
 /// recognized path-bearing field cannot be parsed or no target path is present.
 pub(crate) fn extract_target_paths(tool: &Value) -> TargetExtraction {
-    let mut out = UniquePaths::new();
-    let mut dirs = UniquePaths::new();
-    let mut saw_nested_patch = false;
+    let mut acc = Extracted::new();
     if let Some(raw) = tool.get("rawInput")
         && !raw.is_null()
     {
         let Some(obj) = raw.as_object() else {
             return TargetExtraction::Unverifiable;
         };
-        if !collect_strict_object(obj, &mut out, &mut dirs, &mut saw_nested_patch) {
+        if !collect_strict_object(obj, &mut acc) {
             return TargetExtraction::Unverifiable;
         }
         if let Some(args) = obj.get("arguments")
@@ -228,7 +265,7 @@ pub(crate) fn extract_target_paths(tool: &Value) -> TargetExtraction {
             let Some(args_obj) = args.as_object() else {
                 return TargetExtraction::Unverifiable;
             };
-            if !collect_strict_object(args_obj, &mut out, &mut dirs, &mut saw_nested_patch) {
+            if !collect_strict_object(args_obj, &mut acc) {
                 return TargetExtraction::Unverifiable;
             }
         }
@@ -246,7 +283,7 @@ pub(crate) fn extract_target_paths(tool: &Value) -> TargetExtraction {
             if val.is_empty() {
                 return TargetExtraction::Unverifiable;
             }
-            out.push(val);
+            acc.targets.push(val);
         }
     }
     if let Some(content_val) = tool.get("content")
@@ -263,83 +300,107 @@ pub(crate) fn extract_target_paths(tool: &Value) -> TargetExtraction {
                 if val.is_empty() {
                     return TargetExtraction::Unverifiable;
                 }
-                if saw_nested_patch && val.contains(", ") {
+                if acc.saw_patch && val.contains(", ") {
                     for part in val.split(", ") {
                         let p = part.trim();
                         if p.is_empty() {
                             return TargetExtraction::Unverifiable;
                         }
-                        out.push(p);
+                        acc.targets.push(p);
                     }
                 } else {
-                    out.push(val);
+                    acc.targets.push(val);
                 }
             }
         }
     }
-    combine_dirs_with_relative_targets(&mut out, &dirs);
-    if out.list.is_empty() {
-        TargetExtraction::Unverifiable
-    } else {
-        TargetExtraction::Verified(out.list)
-    }
+    finalize_extracted(acc)
 }
 
-/// When an explicit working/base directory (`cwd`, `directory`, `baseDir`, ...)
-/// is supplied alongside relative targets, also verify each `dir/target` join so
-/// a symlink inside that subdirectory cannot escape unnoticed.
-fn combine_dirs_with_relative_targets(out: &mut UniquePaths, dirs: &UniquePaths) {
-    if dirs.list.is_empty() {
-        return;
+fn is_relative_target(path: &str) -> bool {
+    let tp = Path::new(path);
+    let has_prefix = matches!(
+        tp.components().next(),
+        Some(std::path::Component::Prefix(_))
+    );
+    !tp.has_root() && !has_prefix
+}
+
+fn push_joined(out: &mut UniquePaths, base: &str, rel: &str) -> bool {
+    let joined = Path::new(base).join(rel);
+    let Some(text) = joined.to_str() else {
+        return false;
+    };
+    out.push(text);
+    true
+}
+
+/// Resolve relative target directories against base directories (`cwd`,
+/// `workdir`, ...), then resolve relative targets against both base and target
+/// directories. Base directories alone never satisfy the non-empty target check.
+fn finalize_extracted(acc: Extracted) -> TargetExtraction {
+    if acc.targets.list.is_empty() && acc.target_dirs.list.is_empty() {
+        return TargetExtraction::Unverifiable;
     }
-    let existing = out.list.clone();
-    for dir in &dirs.list {
-        out.push(dir);
-        let dir_path = Path::new(dir);
-        for target in &existing {
-            if target == dir {
-                continue;
-            }
-            let tp = Path::new(target);
-            let has_prefix = matches!(
-                tp.components().next(),
-                Some(std::path::Component::Prefix(_))
-            );
-            if !tp.has_root() && !has_prefix {
-                let joined = dir_path.join(tp);
-                if let Some(s) = joined.to_str() {
-                    out.push(s);
+    let mut out = UniquePaths::new();
+    for base in &acc.bases.list {
+        out.push(base);
+    }
+    let mut resolved_dirs = UniquePaths::new();
+    for td in &acc.target_dirs.list {
+        resolved_dirs.push(td);
+        out.push(td);
+        if is_relative_target(td) {
+            for base in &acc.bases.list {
+                if !push_joined(&mut resolved_dirs, base, td) || !push_joined(&mut out, base, td) {
+                    return TargetExtraction::Unverifiable;
                 }
             }
         }
     }
+    for target in &acc.targets.list {
+        out.push(target);
+        if is_relative_target(target) {
+            for base in &acc.bases.list {
+                if !push_joined(&mut out, base, target) {
+                    return TargetExtraction::Unverifiable;
+                }
+            }
+            for dir in &resolved_dirs.list {
+                if !push_joined(&mut out, dir, target) {
+                    return TargetExtraction::Unverifiable;
+                }
+            }
+        }
+    }
+    TargetExtraction::Verified(out.list)
 }
 
-fn collect_strict_object(
+fn collect_key_group(
     obj: &Map<String, Value>,
-    out: &mut UniquePaths,
-    dirs: &mut UniquePaths,
-    saw_patch: &mut bool,
-) -> bool {
-    for key in PATH_KEYS.iter().chain(TARGET_MOVE_KEYS.iter()) {
+    keys: &[&str],
+    dest: &mut UniquePaths,
+) -> Option<bool> {
+    let mut found = false;
+    for key in keys {
         if let Some(val) = obj.get(*key)
             && !val.is_null()
         {
-            let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            out.push(s);
+            let s = val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            dest.push(s);
+            found = true;
         }
     }
-    for key in DIR_KEYS {
-        if let Some(val) = obj.get(key)
-            && !val.is_null()
-        {
-            let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            dirs.push(s);
-        }
+    Some(found)
+}
+
+fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool {
+    if collect_key_group(obj, &PATH_KEYS, &mut acc.targets).is_none()
+        || collect_key_group(obj, &TARGET_MOVE_KEYS, &mut acc.targets).is_none()
+        || collect_key_group(obj, &TARGET_DIR_KEYS, &mut acc.target_dirs).is_none()
+        || collect_key_group(obj, &BASE_DIR_KEYS, &mut acc.bases).is_none()
+    {
+        return false;
     }
     for key in ["paths", "files"] {
         if let Some(val) = obj.get(key)
@@ -349,7 +410,7 @@ fn collect_strict_object(
                 return false;
             };
             for item in arr {
-                if !collect_array_path_item(item, out, dirs) {
+                if !collect_array_path_item(item, acc) {
                     return false;
                 }
             }
@@ -368,45 +429,34 @@ fn collect_strict_object(
             if parsed.is_empty() {
                 return false;
             }
-            *saw_patch = true;
+            acc.saw_patch = true;
             for p in parsed {
-                out.push(&p);
+                acc.targets.push(&p);
             }
         }
     }
     true
 }
 
-fn collect_array_path_item(item: &Value, out: &mut UniquePaths, dirs: &mut UniquePaths) -> bool {
+fn collect_array_path_item(item: &Value, acc: &mut Extracted) -> bool {
     if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        out.push(s);
+        acc.targets.push(s);
         return true;
     }
     let Some(obj) = item.as_object() else {
         return false;
     };
-    let mut found = false;
-    for key in PATH_KEYS.iter().chain(TARGET_MOVE_KEYS.iter()) {
-        if let Some(val) = obj.get(*key)
-            && !val.is_null()
-        {
-            let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            out.push(s);
-            found = true;
-        }
+    let Some(f_path) = collect_key_group(obj, &PATH_KEYS, &mut acc.targets) else {
+        return false;
+    };
+    let Some(f_move) = collect_key_group(obj, &TARGET_MOVE_KEYS, &mut acc.targets) else {
+        return false;
+    };
+    let Some(f_dir) = collect_key_group(obj, &TARGET_DIR_KEYS, &mut acc.target_dirs) else {
+        return false;
+    };
+    if collect_key_group(obj, &BASE_DIR_KEYS, &mut acc.bases).is_none() {
+        return false;
     }
-    for key in DIR_KEYS {
-        if let Some(val) = obj.get(key)
-            && !val.is_null()
-        {
-            let Some(s) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            dirs.push(s);
-            found = true;
-        }
-    }
-    found
+    f_path || f_move || f_dir
 }
