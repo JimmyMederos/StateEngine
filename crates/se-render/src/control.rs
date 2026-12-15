@@ -93,9 +93,9 @@ fn headless_preset_note_for(
     }
     let se = super::se_prefix(home);
     let (label, change) = match profile.preset {
-        Preset::Locked => ("locked", "default|full or set preset"),
-        Preset::Default => ("default", "full|locked or set preset"),
-        Preset::Full => ("full", "default|locked or set preset"),
+        Preset::Locked => ("locked", "default|full"),
+        Preset::Default => ("default", "full|locked"),
+        Preset::Full => ("full", "default|locked"),
     };
     let rules = match (provider, profile.preset, profile.bypass) {
         (Provider::Claude, Preset::Locked, _) => {
@@ -146,8 +146,7 @@ fn headless_preset_note_for(
     };
     writeln!(
         out,
-        "Preset {label}: this headless agent {rules}. Change it with {se} init --preset {change} under [profiles.{}] in config.toml.",
-        profile.name
+        "Preset {label}: this headless agent {rules}. Change it with `{se} init --preset {change}`."
     )
 }
 

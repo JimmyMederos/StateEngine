@@ -108,8 +108,12 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
                 "{provider:?}/{preset:?} missing launch note:\n{rendered}"
             );
             assert!(
-                rendered.contains(&format!("[profiles.{}]", preset.name())),
-                "{provider:?}/{preset:?} missing profile config hint:\n{rendered}"
+                rendered.contains("init --preset"),
+                "{provider:?}/{preset:?} missing init --preset hint:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("or set preset under [profiles."),
+                "{provider:?}/{preset:?} must not advise editing preset alone under [profiles.*]:\n{rendered}"
             );
         }
         let bypass = render_launch(provider, "headless", Preset::Full, Approval::Never, true)?;

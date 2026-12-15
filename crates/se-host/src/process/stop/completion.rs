@@ -1,6 +1,7 @@
 //! Durable terminal publication, file retirement and native custody release.
 use super::*;
 use crate::state_files::{Acquisition, AcquisitionRetry};
+use se_core::ops::AgentCommand;
 
 #[derive(Clone)]
 enum CleanupFile {
@@ -135,22 +136,17 @@ impl LaunchCoordinator {
         if work.meta.provider == se_store::Provider::Grapt {
             self.settle_grapt(work, &witness, deadline).await?;
         }
+        // ACP has no disk transcript; without its live connection, retire with incomplete capture.
         if work.custody.reconciled
             && !witness.ended_by_reboot()
             && !work.retirement.session_retired
             && !work.capture.service_lost
+            && !(work.meta.provider == se_store::Provider::Acp && work.binding.is_none())
         {
             self.flush_capture(work, deadline).await.map_err(|failure| {
-                let repair = se_core::ops::AgentCommand::stop_in_home(
-                    &work.meta.agent.id,
-                    &self.options.home,
-                    &work.meta.project.id,
-                )
-                .map(|command| command.command)
-                .unwrap_or_else(|| se_core::ops::AgentCommand::HOME_UNAVAILABLE.into());
-                error("recovered final capture", format!(
-                    "{failure}; session and original transcript remain pending, not retired. Restore access to the original transcript and protected binding, then retry: {repair}"
-                ))
+                let repair = AgentCommand::stop_in_home(&work.meta.agent.id, &self.options.home, &work.meta.project.id)
+                    .map_or_else(|| AgentCommand::HOME_UNAVAILABLE.into(), |c| c.command);
+                error("recovered final capture", format!("{failure}; session and original transcript remain pending, not retired. Restore access to the original transcript and protected binding, then retry: {repair}"))
             })?;
         }
         if !work.retirement.process_retired {

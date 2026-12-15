@@ -546,7 +546,7 @@ impl LaunchCoordinator {
                 error.code().as_str()
             ),
             Some(error) if work.meta.provider == se_store::Provider::Acp => format!(
-                "{reason}; protocol capture incomplete ({}); preserve the partial history and use to start a separate conversation without replaying interrupted input",
+                "{reason}; protocol capture incomplete ({}); preserve the partial history and use se launch <agent> to start a separate conversation without replaying interrupted input",
                 error.code().as_str()
             ),
             Some(error) => format!(

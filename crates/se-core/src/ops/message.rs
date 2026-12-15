@@ -49,26 +49,25 @@ pub fn list_at_home<R: Snapshot>(
         .as_deref()
         .map(|name| scope::selected_actor(cx, name))
         .transpose()?;
-    let requested_from = from
-        .clone()
-        .filter(|_| input.cli_list || matches!(input.mailbox, MessageBox::Inbox));
-    let (to, from) = if input.cli_list {
+    let sent = matches!(input.mailbox, MessageBox::Sent);
+    let requested_from = from.clone().filter(|_| !sent);
+    let (to, from) = if sent {
+        if let Some(from) = &from
+            && from != &cx.admission.actor
+        {
+            return Err(scope_denied(
+                cx,
+                &format!("from {} in sent box", from.wire().to_owned()),
+            ));
+        }
+        (
+            selected_to.filter(|_| input.cli_list),
+            Some(cx.admission.actor.clone()),
+        )
+    } else if input.cli_list {
         (selected_to, from)
     } else {
-        match input.mailbox {
-            MessageBox::Inbox => (Some(cx.admission.actor.clone()), from),
-            MessageBox::Sent => {
-                if let Some(from) = &from
-                    && from != &cx.admission.actor
-                {
-                    return Err(scope_denied(
-                        cx,
-                        &format!("from {} in sent box", from.wire().to_owned()),
-                    ));
-                }
-                (None, Some(cx.admission.actor.clone()))
-            }
-        }
+        (Some(cx.admission.actor.clone()), from)
     };
     if matches!(cx.admission.actor, Actor::Agent(_))
         && to.as_ref().is_some_and(|to| to != &cx.admission.actor)
@@ -171,10 +170,18 @@ fn full_command<R: Snapshot>(
         "--limit".into(),
         input.limit.to_string(),
     ]);
+    let sent = matches!(input.mailbox, MessageBox::Sent);
+    if sent {
+        command.extend(["--box".into(), "sent".into()]);
+    }
     let to_selector = input.owner_to.as_deref().filter(|_| input.cli_list);
     for (flag, actor, original) in [
         ("--to", to, to_selector),
-        ("--from", from, input.from.as_deref()),
+        (
+            "--from",
+            if sent { &None } else { from },
+            input.from.as_deref(),
+        ),
     ] {
         if let Some(actor) = actor {
             let selector = match actor {
@@ -430,13 +437,10 @@ fn page_view<R: Snapshot>(
             "all"
         }
         .into(),
-        r#box: if input.cli_list {
-            "any"
-        } else {
-            match input.mailbox {
-                MessageBox::Inbox => "inbox",
-                MessageBox::Sent => "sent",
-            }
+        r#box: match input.mailbox {
+            MessageBox::Sent => "sent",
+            MessageBox::Inbox if input.cli_list => "any",
+            MessageBox::Inbox => "inbox",
         }
         .into(),
         filter: MessageFilter {
