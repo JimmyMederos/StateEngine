@@ -439,3 +439,32 @@ fn default_preset_refuses_outside_workspace_edits_and_keeps_long_command_tail() 
         "long command must still redact inline secrets: {summary}"
     );
 }
+
+#[test]
+fn describe_tool_call_keeps_url_and_generic_args_when_cwd_is_present() {
+    use se_harness::acp::describe_tool_call;
+
+    let fetch = json!({
+        "toolCallId": "f1",
+        "kind": "fetch",
+        "rawInput": {"cwd": "/repo", "url": "https://example.com/docs"}
+    });
+    assert_eq!(
+        describe_tool_call(&fetch).as_deref(),
+        Some("fetch: https://example.com/docs")
+    );
+
+    let generic = json!({
+        "toolCallId": "g1",
+        "kind": "other",
+        "title": "custom_api",
+        "rawInput": {"cwd": "/repo", "repo": "demo", "action": "sync"}
+    });
+    let summary = describe_tool_call(&generic).unwrap_or_default();
+    assert!(
+        summary.contains("repo=demo")
+            && summary.contains("action=sync")
+            && !summary.contains("/repo"),
+        "cwd must not hide generic arguments: {summary}"
+    );
+}

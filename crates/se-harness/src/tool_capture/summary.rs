@@ -5,7 +5,9 @@ use serde_json::{Map, Value};
 
 pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
 
-use super::workspace_targets::{DIR_KEYS, PATH_KEYS, UniquePaths, extract_patch_paths};
+use super::workspace_targets::{PATH_KEYS, UniquePaths, extract_patch_paths};
+
+const DISPLAY_DIR_KEYS: [&str; 2] = ["directory", "parentDir"];
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
@@ -337,7 +339,7 @@ fn collect_paths(tool: &Value) -> Vec<String> {
             }
         }
         if out.list.is_empty() {
-            for key in DIR_KEYS {
+            for key in DISPLAY_DIR_KEYS {
                 if let Some(val) = raw.get(key).and_then(Value::as_str) {
                     out.push(val);
                 }

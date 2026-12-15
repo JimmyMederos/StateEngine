@@ -339,21 +339,18 @@ impl Workspace {
 }
 
 fn is_unverifiable_target_syntax(trimmed: &str) -> bool {
+    let slash_norm = trimmed.replace('\\', "/");
     trimmed.is_empty()
-        || trimmed.contains('\0')
+        || trimmed.contains(['\0', '\n', '\r'])
         || trimmed.starts_with('~')
-        || trimmed.starts_with('"')
-        || trimmed.starts_with('\'')
-        || trimmed.ends_with('"')
-        || trimmed.ends_with('\'')
-        || trimmed.starts_with(r#"\\?\"#)
-        || trimmed.starts_with(r#"\\.\"#)
-        || trimmed.starts_with("//?/")
-        || trimmed.starts_with("//./")
+        || trimmed.starts_with(['"', '\''])
+        || trimmed.ends_with(['"', '\''])
+        || slash_norm.starts_with("//?/")
+        || slash_norm.starts_with("//./")
+        || slash_norm.starts_with("/??/")
         || trimmed.contains("://")
         || trimmed.to_ascii_lowercase().starts_with("file:")
-        || trimmed.contains('$')
-        || trimmed.contains('%')
+        || trimmed.contains(['$', '%'])
 }
 
 fn has_verbatim_or_device_prefix(path: &Path) -> bool {

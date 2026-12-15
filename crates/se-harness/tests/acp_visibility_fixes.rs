@@ -849,15 +849,10 @@ fn adversarial_escape_cases(
                 "toolCallId": "hermes-out",
                 "kind": "edit",
                 "title": "patch",
-                "rawInput": {
-                    "arguments": {
-                        "patch": format!(
-                            "*** Begin Patch\n*** Update File: {}\n+ok\n*** Add File: {}\n+evil\n*** End Patch",
-                            inside_a.display(),
-                            outside_file.display()
-                        )
-                    }
-                },
+                "rawInput": {"arguments": {"patch": format!(
+                    "*** Begin Patch\n*** Update File: {}\n+ok\n*** Add File: {}\n+evil\n*** End Patch",
+                    inside_a.display(), outside_file.display()
+                )}},
                 "content": [{"type": "diff", "path": format!("{}, {}", inside_a.display(), outside_file.display())}]
             }),
         ),
@@ -900,6 +895,41 @@ fn adversarial_escape_cases(
         (
             211,
             json!({"toolCallId": "joined-no-patch", "kind": "edit", "content": [{"type": "diff", "path": format!("{}, {}", inside_a.display(), outside_file.display())}]}),
+        ),
+        (
+            212,
+            json!({
+                "toolCallId": "hermes-loose-header",
+                "kind": "edit",
+                "rawInput": {"arguments": {"patch": format!("*** Begin Patch\n*** Update File: {}\n+ok\n***Add File: {}\n+evil\n*** End Patch", inside_a.display(), outside_file.display())}},
+                "content": [{"type": "diff", "path": format!("{}, {}", inside_a.display(), outside_file.display())}]
+            }),
+        ),
+        (
+            213,
+            json!({
+                "toolCallId": "hermes-unknown-star",
+                "kind": "edit",
+                "rawInput": {"arguments": {"patch": format!("*** Begin Patch\n*** Update File: {}\n*** Custom Target: /outside/x\n*** End Patch", inside_a.display())}}
+            }),
+        ),
+        (
+            214,
+            json!({
+                "toolCallId": "hermes-rel-patch-outside-label",
+                "kind": "edit",
+                "rawInput": {"arguments": {"patch": "*** Begin Patch\n*** Update File: a.rs\n+ok\n*** Update File: b.rs\n+ok\n*** End Patch"}},
+                "content": [{"type": "diff", "path": format!("{}, {}", outside_file.display(), outside_dir.join("other.txt").display())}]
+            }),
+        ),
+        (
+            215,
+            json!({
+                "toolCallId": "tab-diff-header",
+                "kind": "edit",
+                "rawInput": {"arguments": {"patch": format!("--- a/a.rs\n+++\t{}\n+pwned", outside_file.display())}},
+                "content": [{"type": "diff", "path": format!("a.rs, {}", outside_file.display())}]
+            }),
         ),
     ]
 }
@@ -967,6 +997,41 @@ async fn acp_default_blocks_hermes_joined_tilde_uri_quoted_cwd_and_verbatim_esca
     write_idx += 1;
     assert_eq!(reply_ok["id"], 201);
     assert_eq!(reply_ok["result"]["outcome"]["optionId"], "allow-once");
+
+    // Explicit `rawInput: null` must fall through to in-workspace `locations`.
+    f.emit(perm_req(
+        200,
+        json!({
+            "toolCallId": "null-raw-in",
+            "kind": "edit",
+            "rawInput": null,
+            "locations": [{"path": inside_a.display().to_string()}]
+        }),
+    ))?;
+    let reply_null = f.wait_write(write_idx).await?;
+    write_idx += 1;
+    assert_eq!(reply_null["id"], 200);
+    assert_eq!(reply_null["result"]["outcome"]["optionId"], "allow-once");
+
+    // In-workspace `cwd` + relative path traversing a symlink inside `cwd` must park.
+    #[cfg(unix)]
+    {
+        let sub_dir = ws_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir)?;
+        std::os::unix::fs::symlink(&outside_dir, sub_dir.join("escape_link"))?;
+        assert_parked_and_denied(
+            &f,
+            &mut write_idx,
+            216,
+            json!({
+                "toolCallId": "cwd-symlink-escape",
+                "kind": "edit",
+                "rawInput": {"cwd": sub_dir.display().to_string(), "filePath": "escape_link/target.txt"}
+            }),
+            None,
+        )
+        .await?;
+    }
 
     for (id, tool) in adversarial_escape_cases(&inside_a, &outside_dir, &outside_file) {
         assert_parked_and_denied(&f, &mut write_idx, id, tool, None).await?;
