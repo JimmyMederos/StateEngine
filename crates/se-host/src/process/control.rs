@@ -4,7 +4,7 @@ use super::supervisor::Job;
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::ops::{
-    StopResult,
+    AgentCommand, StopResult,
     agent_stop::{AgentStopResult, StopCapture, StopResume, StopWitness},
     stop_plan::{ControlAgent, StopPlan},
 };
@@ -469,7 +469,7 @@ fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
         },
         _ => None,
     };
-    let resume = se_core::ops::AgentCommand::launch_in_home(
+    let resume = AgentCommand::launch_in_home(
         &target.target.agent.id,
         home,
         &target.target.project.id,
@@ -481,9 +481,9 @@ fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
         resume: StopResume {
             state: "unavailable".into(),
             reason: Some(if target.target.provider == se_types::Provider::Grapt {
-                se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE.into()
+                AgentCommand::GRAPT_RESUME_UNAVAILABLE.into()
             } else if resume.is_none() {
-                se_core::ops::AgentCommand::HOME_UNAVAILABLE.into()
+                AgentCommand::HOME_UNAVAILABLE.into()
             } else {
                 "No original conversation has been proven by this stop.".into()
             }),
@@ -652,13 +652,9 @@ fn capture_incomplete(
     row.resume.command.clear();
     if work.capture.service_lost {
         row.resume.state = "service-lost".into();
-        let next = se_core::ops::AgentCommand::launch_in_home(
-            &work.meta.agent.id,
-            home,
-            &work.meta.project.id,
-            true,
-        );
-        row.resume.reason = Some("The original service and client scopes exited. Final capture and uncertain input remain unproved; preserve the original profile and captured history. Use to start a different conversation without replaying the old input; ordinary down can close the lost service.".into());
+        let next =
+            AgentCommand::launch_in_home(&work.meta.agent.id, home, &work.meta.project.id, true);
+        row.resume.reason = Some("The original service and client scopes exited. Final capture and uncertain input remain unproved; preserve the original profile and captured history. Use se launch <agent> to start a different conversation without replaying the old input; ordinary down can close the lost service.".into());
         if let Some(next) = next {
             row.resume.command = next.command;
             row.resume.argv = next.argv;
@@ -669,7 +665,7 @@ fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
     row.resume.model = work.meta.model.clone();
     if work.meta.provider == se_store::Provider::Grapt {
         row.resume.state = "compatible-service-required".into();
-        row.resume.reason = Some(se_core::ops::AgentCommand::GRAPT_RESUME_UNAVAILABLE.into());
+        row.resume.reason = Some(AgentCommand::GRAPT_RESUME_UNAVAILABLE.into());
         row.resume.conversation_id = match &work.meta.conversation {
             se_types::Read::Present { value } => Some(value.to_string()),
             _ => None,
@@ -686,7 +682,7 @@ fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
         }
         _ if row.resume.argv.is_empty() => {
             row.resume.state = "unavailable".into();
-            row.resume.reason = Some(se_core::ops::AgentCommand::HOME_UNAVAILABLE.into());
+            row.resume.reason = Some(AgentCommand::HOME_UNAVAILABLE.into());
             row.resume.conversation_id = None;
         }
         _ => {

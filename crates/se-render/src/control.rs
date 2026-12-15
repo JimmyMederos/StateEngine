@@ -1,16 +1,17 @@
 //! Human output preserves achieved native effects and every named obligation.
 use super::write;
+use se_config::config_policy::{Preset, ResolvedProfile};
 use se_core::ops::{
     LaunchPendingState, LaunchReply, LaunchResult, RemoveResult, agent_launch::TakeoverReport,
     project_remove::RemovalWitness,
 };
-use std::io::{self, Write};
+use se_types::Provider;
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 
-pub fn launch_at(
-    value: &LaunchReply,
-    home: Option<&std::path::Path>,
-    out: &mut impl Write,
-) -> io::Result<()> {
+pub fn launch_at(value: &LaunchReply, home: Option<&Path>, out: &mut impl Write) -> io::Result<()> {
     let value = match value {
         LaunchReply::Running(value) => return running(value, home, out),
         LaunchReply::Pending(value) => value,
@@ -63,25 +64,13 @@ pub fn launch_at(
 }
 
 /// Summarize what the active preset allows this headless agent to run.
-fn headless_preset_note(
-    value: &LaunchResult,
-    home: Option<&std::path::Path>,
-    out: &mut impl Write,
-) -> io::Result<()> {
-    if value.surface != "headless" {
-        return Ok(());
-    }
-    headless_preset_note_for(value.provider, &value.permission_profile, home, out)
-}
-
 fn headless_preset_note_for(
-    provider: se_types::Provider,
-    profile: &se_config::config_policy::ResolvedProfile,
-    home: Option<&std::path::Path>,
+    provider: Provider,
+    profile: &ResolvedProfile,
+    agent: Option<&str>,
+    home: Option<&Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    use se_config::config_policy::Preset;
-    use se_types::Provider;
     // ResolvedProfile always sets preset = Full for bypass profiles, so custom
     // named bypass profiles keep the generic profile note while `full` uses the preset note.
     if profile.bypass && profile.name != "full" {
@@ -92,10 +81,11 @@ fn headless_preset_note_for(
         );
     }
     let se = super::se_prefix(home);
-    let (label, change) = match profile.preset {
-        Preset::Locked => ("locked", "default|full"),
-        Preset::Default => ("default", "full|locked"),
-        Preset::Full => ("full", "default|locked"),
+    let label = profile.preset.name();
+    let change = match profile.preset {
+        Preset::Locked => "default|full",
+        Preset::Default => "full|locked",
+        Preset::Full => "default|locked",
     };
     let rules = match (provider, profile.preset, profile.bypass) {
         (Provider::Claude, Preset::Locked, _) => {
@@ -144,14 +134,26 @@ fn headless_preset_note_for(
             "edits files and runs workspace commands in Grapt with no interactive prompts"
         }
     };
-    writeln!(
-        out,
-        "Preset {label}: this headless agent {rules}. Change it with `{se} init --preset {change}`."
-    )
+    write!(out, "Preset {label}: this headless agent {rules}. ")?;
+    match agent {
+        Some("main") if profile.name == label => writeln!(
+            out,
+            "Change it with `{se} init --preset {change}` or `{se} config set agent.main.profile {change}`."
+        ),
+        Some(name) => writeln!(
+            out,
+            "Profile {}: switch this agent with `{se} config set agent.{name}.profile {change}` (add profiles via `{se} init --preset <level>` or config.toml).",
+            profile.name
+        ),
+        None => writeln!(
+            out,
+            "Choose another profile with `--profile` on `{se} delegate start`."
+        ),
+    }
 }
 
-fn codex_home_note(provider: se_types::Provider, out: &mut impl Write) -> io::Result<()> {
-    if provider == se_types::Provider::Codex {
+fn codex_home_note(provider: Provider, out: &mut impl Write) -> io::Result<()> {
+    if provider == Provider::Codex {
         writeln!(
             out,
             "Codex home note: Codex CLI shares your Codex home and may add [projects.<dir>] trust_level entries to your Codex config.toml."
@@ -162,7 +164,7 @@ fn codex_home_note(provider: se_types::Provider, out: &mut impl Write) -> io::Re
 
 pub(super) fn delegate_start(
     value: &se_core::ops::DelegateStartOutput,
-    home: Option<&std::path::Path>,
+    home: Option<&Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     writeln!(
@@ -177,16 +179,12 @@ Session: {}",
         value.session_id
     )?;
     if let Some(profile) = &value.permission_profile {
-        headless_preset_note_for(value.provider, profile, home, out)?;
+        headless_preset_note_for(value.provider, profile, None, home, out)?;
     }
     codex_home_note(value.provider, out)
 }
 
-fn running(
-    value: &LaunchResult,
-    home: Option<&std::path::Path>,
-    out: &mut impl Write,
-) -> io::Result<()> {
+fn running(value: &LaunchResult, home: Option<&Path>, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,
         "Agent {}: {} ({}, {})",
@@ -217,7 +215,15 @@ fn running(
         )?;
     }
     write::profile(&value.permission_profile, value.surface == "headless", out)?;
-    headless_preset_note(value, home, out)?;
+    if value.surface == "headless" {
+        headless_preset_note_for(
+            value.provider,
+            &value.permission_profile,
+            Some(&value.agent.name),
+            home,
+            out,
+        )?;
+    }
     codex_home_note(value.provider, out)?;
     writeln!(
         out,

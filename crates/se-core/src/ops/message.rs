@@ -467,9 +467,10 @@ fn scope_denied<R: Snapshot>(cx: &Cx<'_, R>, filter: &str) -> SeError {
                 agent: agent.clone(),
             }))
         }
-        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
-            SeError::invalid("mail filters", filter)
-        }
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => SeError::invalid(
+            "--from with --box sent",
+            "your own sent mail only (omit --from or omit --box sent)",
+        ),
     }
 }
 
