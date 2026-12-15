@@ -5,7 +5,7 @@ use super::{
     submit,
 };
 use crate::client::lease::Deadline;
-use se_config::config_policy::{ConfigFile, Preset};
+use se_config::config_policy::ConfigFile;
 use se_core::{
     admission::{HumanTerminal, read_scope},
     commit::{Cx, OpStep},
@@ -537,7 +537,6 @@ async fn prepare_configuration(
                 admission,
                 input.provider,
                 name,
-                input.preset.map(Preset::name),
                 deadline,
             )
             .await?;

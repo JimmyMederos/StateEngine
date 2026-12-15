@@ -5,7 +5,7 @@
 use se_config::config_policy::{
     Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile,
 };
-use se_harness::acp::PermissionPolicy;
+use se_harness::acp::{PermissionPolicy, WorkspaceCheck};
 use serde_json::{Value, json};
 
 fn policy(
@@ -52,9 +52,10 @@ fn presets_answer_protocol_permissions_like_every_harness() {
         (tool("read"), true),
         (tool("search"), true),
         (tool("think"), true),
-        (tool("edit"), true),
-        (tool("delete"), true),
-        (tool("move"), true),
+        // Without a verified workspace check, default edits/deletes/moves fail closed.
+        (tool("edit"), false),
+        (tool("delete"), false),
+        (tool("move"), false),
         (tests.clone(), true),
         (argv, true),
         (build.clone(), true),
@@ -249,12 +250,12 @@ fn describe_refused_tool_sanitizes_redacts_and_truncates_utf8_safely() {
     assert!(!summary.contains('\u{1b}'), "raw ANSI leaked: {summary}");
     assert!(!summary.contains('\u{202e}'), "raw BiDi leaked: {summary}");
 
-    let long_utf8 = "python -c ".to_owned() + &"é".repeat(120);
+    let long_utf8 = "python -c ".to_owned() + &"é".repeat(1200);
     let long_call = json!({"toolCallId": "c2", "kind": "execute", "title": long_utf8});
     let truncated = describe_refused_tool(&long_call).unwrap_or_default();
     assert!(truncated.starts_with("Refused command: python -c "));
     assert!(truncated.ends_with("..."), "{truncated}");
-    assert!(truncated.len() <= "Refused command: ".len() + 160);
+    assert!(truncated.len() <= "Refused command: ".len() + 1024);
 }
 
 #[test]
@@ -376,4 +377,94 @@ fn describe_tool_call_redacts_code_preview_secrets_and_move_patches() {
     });
     let mv = describe_tool_call(&move_patch).unwrap_or_default();
     assert!(mv.contains("a.rs") && mv.contains("b.rs"), "{mv}");
+}
+
+#[test]
+fn default_preset_refuses_outside_workspace_edits_and_keeps_long_command_tail() {
+    use EffectiveSandbox::WorkspaceWrite;
+    use se_harness::acp::describe_tool_call;
+
+    let default = policy(WorkspaceWrite, Approval::OnRequest, Preset::Default, false);
+    for kind in ["edit", "delete", "move"] {
+        let call =
+            json!({"toolCallId": "c1", "kind": kind, "rawInput": {"filePath": "../outside.txt"}});
+        assert!(
+            default.needs_workspace_check(&call),
+            "default must check {kind}"
+        );
+        assert!(
+            default.decide(&call).is_err(),
+            "unchecked decide() must fail closed for default {kind}"
+        );
+        assert!(
+            default
+                .decide_with_workspace(&call, WorkspaceCheck::NotRequired)
+                .is_err(),
+            "NotRequired must fail closed for default {kind}"
+        );
+        assert!(
+            default
+                .decide_with_workspace(&call, WorkspaceCheck::Contained)
+                .is_ok(),
+            "in-workspace {kind} must pass"
+        );
+        assert!(
+            default
+                .decide_with_workspace(&call, WorkspaceCheck::OutsideOrUnverified)
+                .is_err(),
+            "outside-workspace {kind} must require approval / refuse"
+        );
+    }
+    let read_call =
+        json!({"toolCallId": "c2", "kind": "read", "rawInput": {"filePath": "../outside.txt"}});
+    assert!(!default.needs_workspace_check(&read_call));
+
+    // Long Windows-style command (>250 bytes) keeps its target filename while still redacting secrets.
+    let long_cmd = format!(
+        "powershell.exe -NoProfile -Command \"Set-Content -Path 'C:\\demo\\workspace\\nested\\very-long-nested-folder-name\\final-target-file.txt' -Value 'ok'\" --token sk-secret-long-tail {}",
+        "x".repeat(120)
+    );
+    let call = json!({
+        "toolCallId": "long-1",
+        "kind": "execute",
+        "rawInput": {"command": long_cmd}
+    });
+    let summary = describe_tool_call(&call).unwrap_or_default();
+    assert!(
+        summary.contains("final-target-file.txt"),
+        "long command must not drop target filename before 1024 bytes: {summary}"
+    );
+    assert!(
+        !summary.contains("sk-secret-long-tail") && summary.contains("[REDACTED]"),
+        "long command must still redact inline secrets: {summary}"
+    );
+}
+
+#[test]
+fn describe_tool_call_keeps_url_and_generic_args_when_cwd_is_present() {
+    use se_harness::acp::describe_tool_call;
+
+    let fetch = json!({
+        "toolCallId": "f1",
+        "kind": "fetch",
+        "rawInput": {"cwd": "/repo", "url": "https://example.com/docs"}
+    });
+    assert_eq!(
+        describe_tool_call(&fetch).as_deref(),
+        Some("fetch: https://example.com/docs")
+    );
+
+    let generic = json!({
+        "toolCallId": "g1",
+        "kind": "other",
+        "title": "custom_api",
+        "rawInput": {"cwd": "/repo", "repo": "demo", "action": "sync"}
+    });
+    let summary = describe_tool_call(&generic).unwrap_or_default();
+    assert!(
+        summary.contains("repo=demo")
+            && summary.contains("action=sync")
+            && !summary.contains("/repo"),
+        "cwd must not hide generic arguments: {summary}"
+    );
 }

@@ -102,7 +102,7 @@ fn headless_preset_note_for(
             "reads and searches only; built-in file-edit and shell tools are disabled, and any out-of-preset tool prompt pauses for Owner approval via se approve / se deny"
         }
         (Provider::Claude, Preset::Default, _) => {
-            "runs in Claude Code's native auto mode (edits files and runs workspace commands under Claude's safety checks; network off blocks WebFetch/WebSearch only, not shell commands; escalations go to Owner approval via se approve / se deny)"
+            "runs in Claude Code's native auto mode (edits files and runs commands under Claude's safety checks; StateEngine does not enforce a workspace-only file boundary on Claude; network off blocks WebFetch/WebSearch only, not shell commands; escalations go to Owner approval via se approve / se deny)"
         }
         (Provider::Claude, Preset::Full, true) => {
             "runs in Claude Code's full-access mode (bypassPermissions, without sandbox restrictions) and edits files and runs shell commands without prompting"
@@ -126,7 +126,7 @@ fn headless_preset_note_for(
             "reads and searches only; tool calls outside the locked preset pause for Owner approval via se approve / se deny"
         }
         (Provider::Acp, Preset::Default, _) => {
-            "edits files and runs workspace commands automatically; when the harness asks permission outside the preset (such as third-party tools or protocol fetch with network off), requests pause for Owner approval via se approve / se deny (no OS shell firewall)"
+            "approves reads and in-workspace file edits; when the harness asks permission for file edits/deletes/moves outside the workspace, third-party tools, or off-network protocol fetch, requests pause for Owner approval via se approve / se deny (harnesses that do not ask before editing and shell commands are not OS-confined to the workspace)"
         }
         (Provider::Acp, Preset::Full, true) => {
             "runs in full-access mode (without sandbox restrictions) and approves all protocol tool calls automatically"

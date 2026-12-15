@@ -31,15 +31,13 @@ pub(super) fn prepare(cx: &Bootstrap, input: &ProjectInit) -> Result<ConfigFile>
         Origin::File(path) => Some(path.as_path()),
         Origin::BuiltIn => None,
     };
-    let fixed = input.preset.map(se_config::config_policy::Preset::name);
-    Ok(se_host::harness_setup::live::prepare_preset_with_profile(
+    Ok(se_host::harness_setup::live::prepare_preset(
         &cx.config.value,
         name,
         input.provider,
         config_file,
-        fixed,
     )?
-    .map_or_else(|| cx.config.value.clone(), |(updated, _, _)| updated))
+    .map_or_else(|| cx.config.value.clone(), |(updated, _)| updated))
 }
 
 pub(super) fn list(cx: &Bootstrap) -> Result<AnyOutput> {
@@ -68,18 +66,13 @@ pub(super) fn prepare_direct_agent_harness(
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
     let (observed, prior) = init_config::load_observed_config(&mut pin)?;
-    let Some((updated, descriptor, profile_changed)) =
+    let Some((updated, descriptor)) =
         se_host::harness_setup::live::prepare_preset(&observed, harness, provider, Some(&path))?
     else {
         return Ok(observed);
     };
-    let bytes = se_host::harness_setup::live::encode_preset_update(
-        &prior,
-        &updated,
-        harness,
-        &descriptor,
-        profile_changed,
-    )?;
+    let bytes =
+        se_host::harness_setup::live::encode_preset_update(&prior, &updated, harness, &descriptor)?;
     init_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
     Ok(updated)
 }

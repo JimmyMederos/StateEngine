@@ -185,6 +185,40 @@ impl Client {
         }
     }
 
+    /// When `policy` requires a workspace check for a parsed `tool`, verify off
+    /// Tokio workers within a bounded timeout that every target stays inside
+    /// the bound workspace.
+    pub(super) async fn check_tool_workspace(
+        &self,
+        policy: super::permission::PermissionPolicy,
+        tool: &Value,
+    ) -> super::permission::WorkspaceCheck {
+        use super::permission::WorkspaceCheck;
+        if !policy.needs_workspace_check(tool) {
+            return WorkspaceCheck::NotRequired;
+        }
+        let crate::tool_capture::workspace_targets::TargetExtraction::Verified(paths) =
+            crate::tool_capture::workspace_targets::extract_target_paths(tool)
+        else {
+            return WorkspaceCheck::OutsideOrUnverified;
+        };
+        let Some(workspace) = self
+            .workspace
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()))
+        else {
+            return WorkspaceCheck::OutsideOrUnverified;
+        };
+        let check = tokio::task::spawn_blocking(move || {
+            paths.iter().all(|p| workspace.contains_target_path(p))
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
+            Ok(Ok(true)) => WorkspaceCheck::Contained,
+            _ => WorkspaceCheck::OutsideOrUnverified,
+        }
+    }
+
     /// Answers one admitted call. File I/O blocks, so it runs off the async workers.
     pub(super) async fn call(&self, method: String, params: Value) -> Outcome {
         let workspace = self

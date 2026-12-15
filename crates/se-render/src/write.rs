@@ -82,7 +82,7 @@ fn preset(agent: &InitialAgent, out: &mut impl Write) -> io::Result<()> {
         ),
         Preset::Default => writeln!(
             out,
-            "Preset default: headless agents use each harness's native workspace/auto mode to edit files and run workspace commands without interactive prompts."
+            "Preset default: Codex runs in its workspace-write OS sandbox, ACP harnesses check requested file edits against the workspace (outside paths ask the Owner via se approve / se deny), and Claude uses its native auto mode (no OS workspace boundary)."
         ),
         Preset::Full if agent.permission_profile.bypass => writeln!(
             out,

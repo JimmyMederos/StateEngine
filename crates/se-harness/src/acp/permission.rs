@@ -31,6 +31,16 @@ impl WorkspaceAccess {
     }
 }
 
+/// Result of verifying whether an ACP file-edit tool call's target paths stay
+/// inside the bound workspace. Under `Preset::Default`, only `Contained` allows
+/// `edit`, `delete`, or `move` without Owner approval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceCheck {
+    NotRequired,
+    Contained,
+    OutsideOrUnverified,
+}
+
 /// Answers permission RPCs; this does not establish a filesystem or network
 /// sandbox. Construct this from the saved profile, never a protocol suggestion.
 #[derive(Clone, Copy)]
@@ -72,8 +82,36 @@ impl PermissionPolicy {
             ) => Self::Preset(permissions),
         }
     }
-    /// Whether this policy approves the tool call, or why it refuses it.
+    /// Whether deciding `tool` requires verifying that its file targets stay
+    /// inside the bound project workspace.
+    pub fn needs_workspace_check(self, tool: &Value) -> bool {
+        use se_config::config_policy::Preset;
+        let permissions = match self {
+            Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
+            Self::NeverAsk | Self::Refuse => return false,
+        };
+        if permissions.preset != Preset::Default {
+            return false;
+        }
+        matches!(
+            tool.get("kind").and_then(Value::as_str).unwrap_or("other"),
+            "edit" | "delete" | "move"
+        )
+    }
+    /// Whether this policy approves the tool call without a verified workspace
+    /// check. Under `Preset::Default`, `edit`/`delete`/`move` fail closed until
+    /// `decide_with_workspace` receives `WorkspaceCheck::Contained`.
     pub fn decide(self, tool: &Value) -> std::result::Result<(), &'static str> {
+        self.decide_with_workspace(tool, WorkspaceCheck::NotRequired)
+    }
+    /// Decide a tool call with a precomputed workspace-containment check.
+    /// Under `Preset::Default`, `edit`/`delete`/`move` require
+    /// `WorkspaceCheck::Contained` and fail closed otherwise.
+    pub fn decide_with_workspace(
+        self,
+        tool: &Value,
+        workspace: WorkspaceCheck,
+    ) -> std::result::Result<(), &'static str> {
         use se_config::config_policy::Preset;
         let permissions = match self {
             Self::NeverAsk => return Ok(()),
@@ -101,6 +139,13 @@ impl PermissionPolicy {
             (Preset::Default | Preset::Full, "fetch") if !permissions.network => {
                 Err("Network is off for this profile; this tool call was refused.")
             }
+            (Preset::Default, "edit" | "delete" | "move")
+                if workspace != WorkspaceCheck::Contained =>
+            {
+                Err(
+                    "This file change targets a path outside the project workspace (or omits a verifiable path); the default preset requires Owner approval.",
+                )
+            }
             (Preset::Default | Preset::Full, "fetch" | "edit" | "delete" | "move" | "execute")
             | (Preset::Full, _) => Ok(()),
             (Preset::Default, _) => {
@@ -118,7 +163,7 @@ impl PermissionPolicy {
                 "StateEngine adds no execution sandbox. The selected harness owns permissions and sandboxing. Protocol permission requests are refused because this headless session cannot collect approval."
             }
             Self::Preset(_) | Self::PresetWithApproval(_) => {
-                "StateEngine adds no execution sandbox or shell network firewall. Protocol permission requests are answered by the saved preset: reads always, edits and workspace commands under default, all tool calls under full, protocol fetch only with network on."
+                "StateEngine adds no execution sandbox or shell network firewall. When the harness asks permission under default, file edits/deletes/moves are checked against the project workspace (outside paths pause for Owner approval); harnesses that do not ask and shell commands are not OS-confined."
             }
         }
     }
@@ -204,13 +249,34 @@ impl Permission {
             requested_at_us,
         })
     }
-    pub fn automatic(&self, policy: PermissionPolicy) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) = match policy.decide(&self.view.tool) {
-            // An approval covers this one call. A persistent allow would
-            // change the harness's own future policy, so it is not chosen.
-            Ok(()) => (&["allow_once"], None),
-            Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
-        };
+    pub fn should_park_for_owner(
+        &mut self,
+        policy: PermissionPolicy,
+        workspace: WorkspaceCheck,
+    ) -> bool {
+        if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
+            return false;
+        }
+        match policy.decide_with_workspace(&self.view.tool, workspace) {
+            Ok(()) => false,
+            Err(reason) => {
+                self.policy_reason = Some(reason);
+                true
+            }
+        }
+    }
+    pub fn automatic_with_workspace(
+        &self,
+        policy: PermissionPolicy,
+        workspace: WorkspaceCheck,
+    ) -> (Value, Option<&'static str>) {
+        let (kinds, reason): (&[&str], _) =
+            match policy.decide_with_workspace(&self.view.tool, workspace) {
+                // An approval covers this one call. A persistent allow would
+                // change the harness's own future policy, so it is not chosen.
+                Ok(()) => (&["allow_once"], None),
+                Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
+            };
         for kind in kinds {
             if let Some(option) = self.view.options.iter().find(|v| v.kind == *kind) {
                 return (selected(&option.id), reason);
@@ -276,7 +342,8 @@ impl Permission {
                 .unwrap_or("tool call");
             describe::sanitize_refusal_detail(fallback)
         });
-        se_types::terminal::line(&raw).chars().take(400).collect()
+        let line = se_types::terminal::line(&raw);
+        crate::tool_capture::redact::cap_utf8(&line, crate::tool_capture::redact::MAX_DETAIL_BYTES)
     }
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.

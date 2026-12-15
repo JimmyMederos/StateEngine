@@ -1,22 +1,13 @@
 //! Sanitized, secret-scrubbed, bounded summaries for ACP tool calls,
 //! permission approval prompts, and refusal / approval history records.
-use super::redact::{self, cap_utf8, is_sensitive_key};
+use super::redact::{self, MAX_DETAIL_BYTES, cap_utf8, is_sensitive_key};
 use serde_json::{Map, Value};
 
 pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
 
-const PATH_KEYS: [&str; 8] = [
-    "filePath",
-    "file_path",
-    "path",
-    "filepath",
-    "target_file",
-    "filename",
-    "old_path",
-    "new_path",
-];
+use super::workspace_targets::{PATH_KEYS, UniquePaths, extract_patch_paths};
 
-const DIR_KEYS: [&str; 2] = ["directory", "parentDir"];
+const DISPLAY_DIR_KEYS: [&str; 2] = ["directory", "parentDir"];
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
@@ -202,6 +193,10 @@ pub(crate) fn tool_label(tool: &Value) -> String {
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a tool call.
 pub fn describe_tool_call(tool: &Value) -> Option<String> {
+    describe_tool_call_inner(tool).map(|s| cap_utf8(&s, MAX_DETAIL_BYTES))
+}
+
+fn describe_tool_call_inner(tool: &Value) -> Option<String> {
     let kind = trimmed_str(tool, "kind");
     let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
 
@@ -335,68 +330,45 @@ fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
     None
 }
 
-fn extract_patch_paths(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        let candidate = trimmed
-            .strip_prefix("*** Update File: ")
-            .or_else(|| trimmed.strip_prefix("*** Add File: "))
-            .or_else(|| trimmed.strip_prefix("*** Delete File: "))
-            .or_else(|| trimmed.strip_prefix("*** Move to: "))
-            .or_else(|| trimmed.strip_prefix("+++ b/"))
-            .or_else(|| trimmed.strip_prefix("+++ "))
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "/dev/null");
-        if let Some(p) = candidate
-            && !paths.iter().any(|existing| existing == p)
-        {
-            paths.push(p.to_owned());
-        }
-    }
-    paths
-}
-
-fn push_unique(paths: &mut Vec<String>, candidate: &str) {
-    let trimmed = candidate.trim();
-    if !trimmed.is_empty() && !paths.iter().any(|existing| existing == trimmed) {
-        paths.push(trimmed.to_owned());
-    }
-}
-
 fn collect_paths(tool: &Value) -> Vec<String> {
-    let mut paths = Vec::new();
+    let mut out = UniquePaths::new();
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
         for key in PATH_KEYS {
             if let Some(val) = raw.get(key).and_then(Value::as_str) {
-                push_unique(&mut paths, val);
+                out.push(val);
             }
         }
-        if paths.is_empty() {
-            for key in DIR_KEYS {
+        if out.list.is_empty() {
+            for key in DISPLAY_DIR_KEYS {
                 if let Some(val) = raw.get(key).and_then(Value::as_str) {
-                    push_unique(&mut paths, val);
+                    out.push(val);
                 }
             }
         }
     }
-    if let Some(locs) = tool.get("locations").and_then(Value::as_array) {
-        for loc in locs {
-            if let Some(val) = loc.get("path").and_then(Value::as_str) {
-                push_unique(&mut paths, val);
-            }
+    for loc in tool
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(val) = loc.get("path").and_then(Value::as_str) {
+            out.push(val);
         }
     }
-    if let Some(content) = tool.get("content").and_then(Value::as_array) {
-        for item in content {
-            if item.get("type").and_then(Value::as_str) == Some("diff")
-                && let Some(val) = item.get("path").and_then(Value::as_str)
-            {
-                push_unique(&mut paths, val);
-            }
+    for item in tool
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) == Some("diff")
+            && let Some(val) = item.get("path").and_then(Value::as_str)
+        {
+            out.push(val);
         }
     }
-    paths
+    out.list
 }
 
 fn describe_url_or_query(
@@ -466,7 +438,7 @@ fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<String> {
         return None;
     }
     let joined = parts.join(", ");
-    Some(cap_utf8(&joined, 160))
+    Some(cap_utf8(&joined, MAX_DETAIL_BYTES))
 }
 
 fn join_capped(items: &[String], limit: usize) -> String {

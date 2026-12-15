@@ -5,12 +5,13 @@ pub(crate) fn sanitize_summary(raw: &str) -> String {
     sanitize_detail(raw)
 }
 
+pub(crate) const MAX_DETAIL_BYTES: usize = 1024;
+
 pub(crate) fn sanitize_detail(raw: &str) -> String {
-    const MAX_BYTES: usize = 160;
     // Redact before terminal escaping so tabs/newlines split tokens like `Bearer\tsecret`.
     let redacted = redact_inline_secrets(raw.trim());
     let escaped = se_types::terminal::line(&redacted);
-    cap_utf8(&escaped, MAX_BYTES)
+    cap_utf8(&escaped, MAX_DETAIL_BYTES)
 }
 
 pub(crate) fn cap_utf8(text: &str, max_bytes: usize) -> String {

@@ -279,6 +279,188 @@ fn map_write_error(
     }
 }
 
+impl Workspace {
+    /// Whether `raw` (relative to the workspace or absolute) targets a path
+    /// strictly inside this held workspace without traversing symlinks/reparse
+    /// points outside the workspace. Runs filesystem checks and must be called
+    /// off Tokio worker threads.
+    pub(crate) fn contains_target_path(&self, raw: &str) -> bool {
+        let trimmed = raw.trim();
+        if is_unverifiable_target_syntax(trimmed) || self.held.check().is_err() {
+            return false;
+        }
+        let raw_path = Path::new(trimmed);
+        if has_verbatim_or_device_prefix(raw_path) {
+            return false;
+        }
+        let has_prefix = matches!(
+            raw_path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+        let candidate = if raw_path.has_root() || has_prefix {
+            if !raw_path.is_absolute() {
+                return false;
+            }
+            raw_path.to_path_buf()
+        } else {
+            self.told.join(raw_path)
+        };
+        let Some(normalized) = normalize_without_symlink_parent(&candidate) else {
+            return false;
+        };
+        if has_unresolved_dot_component(&normalized)
+            || (!path_within(&normalized, &self.told) && !path_within(&normalized, &self.physical))
+        {
+            return false;
+        }
+        let mut cursor = normalized.as_path();
+        loop {
+            match std::fs::symlink_metadata(cursor) {
+                Ok(_) => {
+                    return se_proc::canonicalize_path(cursor)
+                        .is_ok_and(|resolved| path_within(&resolved, &self.physical));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if cursor == normalized.as_path() && trimmed.contains(", ") {
+                        return false;
+                    }
+                    let Some(parent) = cursor.parent() else {
+                        return false;
+                    };
+                    if parent == cursor {
+                        return false;
+                    }
+                    cursor = parent;
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+fn is_unverifiable_target_syntax(trimmed: &str) -> bool {
+    let slash_norm = trimmed.replace('\\', "/");
+    trimmed.is_empty()
+        || trimmed.contains(['\0', '\n', '\r'])
+        || trimmed.starts_with('~')
+        || trimmed.starts_with(['"', '\''])
+        || trimmed.ends_with(['"', '\''])
+        || slash_norm.starts_with("//?/")
+        || slash_norm.starts_with("//./")
+        || slash_norm.starts_with("/??/")
+        || trimmed.contains("://")
+        || trimmed.to_ascii_lowercase().starts_with("file:")
+        || trimmed.contains(['$', '%'])
+}
+
+fn has_verbatim_or_device_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(p))
+            if matches!(
+                p.kind(),
+                std::path::Prefix::Verbatim(_)
+                    | std::path::Prefix::VerbatimUNC(_, _)
+                    | std::path::Prefix::VerbatimDisk(_)
+                    | std::path::Prefix::DeviceNS(_)
+            )
+    )
+}
+
+fn has_unresolved_dot_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::CurDir | std::path::Component::ParentDir => true,
+        std::path::Component::Normal(s) => s == "." || s == "..",
+        _ => false,
+    })
+}
+
+/// Normalize `.` and `..` without letting `..` collapse across a symlink or
+/// non-existent parent directory (which could otherwise mask a POSIX symlink
+/// escape like `link/../outside`).
+fn normalize_without_symlink_parent(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => stack.push(comp),
+            Component::CurDir => {}
+            Component::Normal(name) if name == "." || name == ".." => return None,
+            Component::Normal(_) => stack.push(comp),
+            Component::ParentDir => {
+                let Some(Component::Normal(_)) = stack.last() else {
+                    return None;
+                };
+                let before: PathBuf = stack.iter().collect();
+                let meta = std::fs::symlink_metadata(&before).ok()?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return None;
+                }
+                stack.pop();
+            }
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.iter().collect())
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(rest) = s.strip_prefix(r#"\\?\"#)
+        {
+            if let Some(unc) = rest.strip_prefix(r#"UNC\"#) {
+                return PathBuf::from(format!(r#"\\{unc}"#));
+            }
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn path_within(child: &Path, root: &Path) -> bool {
+    let child_clean = strip_verbatim_prefix(child);
+    let root_clean = strip_verbatim_prefix(root);
+    let mut child_it = child_clean.components();
+    for root_comp in root_clean.components() {
+        let Some(child_comp) = child_it.next() else {
+            return false;
+        };
+        if !components_equal(root_comp, child_comp) {
+            return false;
+        }
+    }
+    true
+}
+
+fn components_equal(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        match (a, b) {
+            (std::path::Component::Prefix(pa), std::path::Component::Prefix(pb)) => {
+                match (pa.as_os_str().to_str(), pb.as_os_str().to_str()) {
+                    (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+                    _ => pa == pb,
+                }
+            }
+            (std::path::Component::Normal(na), std::path::Component::Normal(nb)) => {
+                match (na.to_str(), nb.to_str()) {
+                    (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+                    _ => na == nb,
+                }
+            }
+            _ => a == b,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
 /// The slash-separated path of `path` beneath the workspace, given as the agent
 /// was told it or with its links resolved. `..` and other non-name parts are refused.
 fn beneath(workspace: &Path, root: &Path, path: &str) -> Result<String, Refusal> {

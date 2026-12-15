@@ -12,6 +12,19 @@ pub fn line(value: &str) -> Cow<'_, str> {
     escape(value, false)
 }
 
+/// Sanitize one untrusted line and truncate on a UTF-8 boundary past `max_bytes`.
+pub fn preview_line(value: &str, max_bytes: usize, suffix: &str) -> String {
+    let clean = line(value);
+    if clean.len() <= max_bytes {
+        return clean.into_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &clean[..end])
+}
+
 /// Quote an identity or path unambiguously, including literal backslashes.
 pub fn quoted(value: &str) -> String {
     line(&format!("{value:?}")).into_owned()

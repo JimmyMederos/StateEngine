@@ -83,15 +83,19 @@ The native agent owns its permissions and sandboxing. StateEngine does not add a
 execution sandbox or network restriction to the protocol, so choose the agent's
 native permission level explicitly. For headless ACP launches, StateEngine answers each
 protocol permission request according to the saved preset (`locked`: reads and search
-only; `default`: reads, edits, and the project's detected test commands; `full`: reads,
-edits, and shell commands; web fetch only when `network = true`), selecting `"allow once"`
-when permitted and never a persistent `"always allow"`. Only an explicitly named bypass
-profile with `approval = "never"` approves every call unconditionally.
-When `se init --harness` sets up the first catalogue agent and the shared ACP settings
-are unchanged, it selects the `[profiles.protocol]` profile and prints it. Otherwise
-your `[providers.acp].profile` and its settings are kept, and init prints the profile
-the agent will use. A protocol mode or saved StateEngine profile does not establish OS
-containment.
+only; `default`: reads, in-workspace file edits/deletes/moves, and shell commands;
+`full`: reads, edits, and shell commands; web fetch only when `network = true`),
+selecting `"allow once"` when permitted and never a persistent `"always allow"`.
+When a harness asks permission outside the preset (including edits, deletes, or moves
+outside the project workspace under `default`), requests pause for Owner approval via
+`se approve` / `se deny` under profiles with `approval = "on-request"`. Harnesses that
+do not ask before editing and shell commands are not OS-confined to the workspace.
+Only an explicitly named bypass profile with `approval = "never"` approves every call
+unconditionally. For Gemini CLI under `default` and `full`, StateEngine sets
+`GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
+loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
+Gemini remains unavailable under `locked`). A protocol mode or saved StateEngine
+profile does not establish OS containment.
 
 Agents that access files or terminals through their ACP client instead of directly can
 use workspace-scoped callbacks from StateEngine:

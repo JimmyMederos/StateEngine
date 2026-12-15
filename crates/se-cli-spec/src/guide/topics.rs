@@ -157,11 +157,11 @@ profiles live in your data home's config.toml; a saved named profile is required
 to opt into full bypass. Never put credentials in command arguments or messages.
 
 Permission presets:
-Fresh se init defaults to full (each harness's native full-access mode: Codex
-danger-full-access, Claude bypassPermissions, ACP approve-all). Pick a stricter
-level with se init --preset default|locked, or configure preset = "full" under
-[profiles.NAME] (never bypass on [profiles.default]) in config.toml. default
-uses each harness's native workspace/auto mode; locked is read and search only.
+Fresh se init defaults to full (Codex danger-full-access, Claude bypassPermissions,
+ACP approve-all). Pick se init --preset default|locked, or set preset = "full" in
+[profiles.NAME] (never bypass on [profiles.default]). On default, Codex uses its
+OS workspace-write sandbox, ACP checks requested edits when asked (outside paths ask
+Owner; shell is not OS-confined), Claude uses native auto (no OS workspace boundary); locked is read/search only.
 
 Delegation ([delegation] in config.toml):
 Grant se config set agent.AGENT.can-create true and configure [delegation]:
