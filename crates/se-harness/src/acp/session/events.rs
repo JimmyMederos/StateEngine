@@ -168,29 +168,27 @@ impl Session {
         }
     }
     async fn handle_permission_request(&self, id: Value, params: Value) -> Result<()> {
-        let workspace_contained = self
+        let mut permission = {
+            let state = self.lock()?;
+            ready(&state)?;
+            session_matches(&state, &params)?;
+            ensure_permission_slot(&state, &id)?;
+            Permission::parse(0, id, &params)?
+        };
+        let ws = self
             .client
-            .check_policy_workspace(self.policy, &params)
+            .check_tool_workspace(self.policy, &permission.view.tool)
             .await;
         let immediate = {
             let mut state = self.lock()?;
             ready(&state)?;
-            session_matches(&state, &params)?;
-            if state.active.is_none()
-                || state.permissions.len() >= 32
-                || state.permissions.values().any(|v| v.id == id)
-            {
-                return Err(failure(
-                    "ACP permission",
-                    "no active prompt, duplicate request or permission bound exceeded",
-                ));
-            }
+            ensure_permission_slot(&state, &permission.id)?;
             state.next_permission = state
                 .next_permission
                 .checked_add(1)
                 .ok_or_else(|| failure("ACP permission", "identity space exhausted"))?;
             let request = state.next_permission;
-            let mut permission = Permission::parse(request, id, &params)?;
+            permission.view.request = request;
             let tool = params
                 .pointer("/toolCall/toolCallId")
                 .and_then(Value::as_str)
@@ -204,7 +202,7 @@ impl Session {
             }
             permission.tool_call_id = tool.map(str::to_owned);
             let should_park = state.cancelling == Cancellation::None
-                && permission.should_park_for_owner(self.policy, workspace_contained);
+                && permission.should_park_for_owner(self.policy, ws);
             if should_park {
                 state.permissions.insert(request, permission);
                 None
@@ -215,7 +213,7 @@ impl Session {
                         Some("Cancellation owns this prompt; this tool call was refused."),
                     )
                 } else {
-                    permission.automatic_with_workspace(self.policy, workspace_contained)
+                    permission.automatic_with_workspace(self.policy, ws)
                 };
                 let option = response
                     .pointer("/outcome/optionId")
@@ -657,4 +655,16 @@ impl Session {
         self.signal();
         Ok(())
     }
+}
+
+fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
+    let busy = state.active.is_none()
+        || state.permissions.len() >= 32
+        || state.permissions.values().any(|v| &v.id == id);
+    (!busy).then_some(()).ok_or_else(|| {
+        failure(
+            "ACP permission",
+            "no active prompt, duplicate request or permission bound exceeded",
+        )
+    })
 }

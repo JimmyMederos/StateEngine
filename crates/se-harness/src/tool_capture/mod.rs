@@ -1,6 +1,7 @@
 //! Native tool facts without authority, inferred edits, or tool output prose.
 pub(crate) mod redact;
 pub(crate) mod summary;
+pub(crate) mod workspace_targets;
 use se_core::ops::transcript::{Position, Record, tool::*};
 use se_store::{Provider, RecordId};
 use se_types::{Result, SeError, SessionId};

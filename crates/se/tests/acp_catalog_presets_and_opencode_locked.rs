@@ -199,7 +199,7 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
         Some(
-            r#"{"permission":{"*":"ask","stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_*":"allow"}}}}"#
+            r#"{"permission":{"*":"ask","stateengine_stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_stateengine_*":"allow"}}}}"#
         )
     );
 
@@ -214,7 +214,7 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
         Some(
-            r#"{"permission":{"external_directory":"ask"},"agent":{"build":{"permission":{"external_directory":"ask"}}}}"#
+            r#"{"permission":{"external_directory":"ask"},"default_agent":"build","agent":{"build":{"permission":{"external_directory":"ask"}}}}"#
         )
     );
     let gemini = presets.get("gemini").ok_or("gemini preset missing")?;
@@ -260,7 +260,7 @@ fn acp_settings_resolves_custom_and_edited_locked_profiles_and_fails_closed() ->
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
         Some(
-            r#"{"permission":{"*":"ask","stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_*":"allow"}}}}"#
+            r#"{"permission":{"*":"ask","stateengine_stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_stateengine_*":"allow"}}}}"#
         ),
         "custom locked profile must inherit opencode locked env"
     );
@@ -294,7 +294,7 @@ fn acp_settings_resolves_custom_and_edited_locked_profiles_and_fails_closed() ->
             .get("OPENCODE_CONFIG_CONTENT")
             .map(String::as_str),
         Some(
-            r#"{"permission":{"*":"ask","stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_*":"allow"}}}}"#
+            r#"{"permission":{"*":"ask","stateengine_stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_stateengine_*":"allow"}}}}"#
         )
     );
     assert!(cfg.acp_settings(Some("goose"), "default").is_err());
@@ -381,14 +381,14 @@ fn run_opencode_preset_launch(preset_name: &str) -> Check {
         assert_eq!(observed["disable_project"], "1");
         assert_eq!(
             observed["content"],
-            r#"{"permission":{"*":"ask","stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_*":"allow"}}}}"#
+            r#"{"permission":{"*":"ask","stateengine_stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_stateengine_*":"allow"}}}}"#
         );
     } else if preset_name == "default" {
         assert!(observed["project_disable"].is_null());
         assert!(observed["disable_project"].is_null());
         assert_eq!(
             observed["content"],
-            r#"{"permission":{"external_directory":"ask"},"agent":{"build":{"permission":{"external_directory":"ask"}}}}"#
+            r#"{"permission":{"external_directory":"ask"},"default_agent":"build","agent":{"build":{"permission":{"external_directory":"ask"}}}}"#
         );
         assert!(
             !before.contains("[profiles.protocol]"),
@@ -561,7 +561,7 @@ fn custom_locked_profile_via_setup_keeps_opencode_lock_and_harness_add_refuses_l
     assert_eq!(rev_env["disable_project"], "1");
     assert_eq!(
         rev_env["content"],
-        r#"{"permission":{"*":"ask","stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_*":"allow"}}}}"#
+        r#"{"permission":{"*":"ask","stateengine_stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_stateengine_*":"allow"}}}}"#
     );
     let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
     Ok(())
@@ -652,7 +652,7 @@ fn init_preset_locked_carries_over_to_later_opencode_and_fails_closed_on_goose()
     assert_eq!(observed["disable_project"], "1");
     assert_eq!(
         observed["content"],
-        r#"{"permission":{"*":"ask","stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_*":"allow"}}}}"#
+        r#"{"permission":{"*":"ask","stateengine_stateengine_*":"allow"},"default_agent":"build","agent":{"build":{"permission":{"*":"ask","stateengine_stateengine_*":"allow"}}}}"#
     );
 
     let (ok_g, out_g, err_g) = run_se_with_path(

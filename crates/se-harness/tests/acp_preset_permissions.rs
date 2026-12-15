@@ -5,7 +5,7 @@
 use se_config::config_policy::{
     Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile,
 };
-use se_harness::acp::PermissionPolicy;
+use se_harness::acp::{PermissionPolicy, WorkspaceCheck};
 use serde_json::{Value, json};
 
 fn policy(
@@ -52,9 +52,10 @@ fn presets_answer_protocol_permissions_like_every_harness() {
         (tool("read"), true),
         (tool("search"), true),
         (tool("think"), true),
-        (tool("edit"), true),
-        (tool("delete"), true),
-        (tool("move"), true),
+        // Without a verified workspace check, default edits/deletes/moves fail closed.
+        (tool("edit"), false),
+        (tool("delete"), false),
+        (tool("move"), false),
         (tests.clone(), true),
         (argv, true),
         (build.clone(), true),
@@ -254,7 +255,7 @@ fn describe_refused_tool_sanitizes_redacts_and_truncates_utf8_safely() {
     let truncated = describe_refused_tool(&long_call).unwrap_or_default();
     assert!(truncated.starts_with("Refused command: python -c "));
     assert!(truncated.ends_with("..."), "{truncated}");
-    assert!(truncated.len() <= "Refused command: ".len() + 2048);
+    assert!(truncated.len() <= "Refused command: ".len() + 1024);
 }
 
 #[test]
@@ -392,11 +393,25 @@ fn default_preset_refuses_outside_workspace_edits_and_keeps_long_command_tail() 
             "default must check {kind}"
         );
         assert!(
-            default.decide_with_workspace(&call, Some(true)).is_ok(),
+            default.decide(&call).is_err(),
+            "unchecked decide() must fail closed for default {kind}"
+        );
+        assert!(
+            default
+                .decide_with_workspace(&call, WorkspaceCheck::NotRequired)
+                .is_err(),
+            "NotRequired must fail closed for default {kind}"
+        );
+        assert!(
+            default
+                .decide_with_workspace(&call, WorkspaceCheck::Contained)
+                .is_ok(),
             "in-workspace {kind} must pass"
         );
         assert!(
-            default.decide_with_workspace(&call, Some(false)).is_err(),
+            default
+                .decide_with_workspace(&call, WorkspaceCheck::OutsideOrUnverified)
+                .is_err(),
             "outside-workspace {kind} must require approval / refuse"
         );
     }
@@ -406,7 +421,7 @@ fn default_preset_refuses_outside_workspace_edits_and_keeps_long_command_tail() 
 
     // Long Windows-style command (>250 bytes) keeps its target filename while still redacting secrets.
     let long_cmd = format!(
-        "powershell.exe -NoProfile -Command \"Set-Content -Path 'E:\\Users\\demo\\AppData\\Local\\Temp\\scratchpad\\qa14\\very-long-nested-folder-name\\final-target-file.txt' -Value 'ok'\" --token sk-secret-long-tail {}",
+        "powershell.exe -NoProfile -Command \"Set-Content -Path 'C:\\demo\\workspace\\nested\\very-long-nested-folder-name\\final-target-file.txt' -Value 'ok'\" --token sk-secret-long-tail {}",
         "x".repeat(120)
     );
     let call = json!({
@@ -417,7 +432,7 @@ fn default_preset_refuses_outside_workspace_edits_and_keeps_long_command_tail() 
     let summary = describe_tool_call(&call).unwrap_or_default();
     assert!(
         summary.contains("final-target-file.txt"),
-        "long command must not drop target filename before 2048 bytes: {summary}"
+        "long command must not drop target filename before 1024 bytes: {summary}"
     );
     assert!(
         !summary.contains("sk-secret-long-tail") && summary.contains("[REDACTED]"),

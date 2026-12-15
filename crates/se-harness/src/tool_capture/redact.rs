@@ -5,7 +5,7 @@ pub(crate) fn sanitize_summary(raw: &str) -> String {
     sanitize_detail(raw)
 }
 
-pub(crate) const MAX_DETAIL_BYTES: usize = 2048;
+pub(crate) const MAX_DETAIL_BYTES: usize = 1024;
 
 pub(crate) fn sanitize_detail(raw: &str) -> String {
     // Redact before terminal escaping so tabs/newlines split tokens like `Bearer\tsecret`.

@@ -126,7 +126,7 @@ fn headless_preset_note_for(
             "reads and searches only; tool calls outside the locked preset pause for Owner approval via se approve / se deny"
         }
         (Provider::Acp, Preset::Default, _) => {
-            "edits files inside the project workspace and runs shell commands automatically; file edits/deletes/moves outside the workspace, third-party tools, and off-network protocol fetch pause for Owner approval via se approve / se deny (shell commands are not OS-confined to the workspace)"
+            "approves reads and in-workspace file edits; when the harness asks permission for file edits/deletes/moves outside the workspace, third-party tools, or off-network protocol fetch, requests pause for Owner approval via se approve / se deny (harnesses that do not ask before editing and shell commands are not OS-confined to the workspace)"
         }
         (Provider::Acp, Preset::Full, true) => {
             "runs in full-access mode (without sandbox restrictions) and approves all protocol tool calls automatically"

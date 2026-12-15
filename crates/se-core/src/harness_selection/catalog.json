@@ -139,7 +139,7 @@
         "default": {
           "arguments": [],
           "environment": {
-            "OPENCODE_CONFIG_CONTENT": "{\"permission\":{\"external_directory\":\"ask\"},\"agent\":{\"build\":{\"permission\":{\"external_directory\":\"ask\"}}}}"
+            "OPENCODE_CONFIG_CONTENT": "{\"permission\":{\"external_directory\":\"ask\"},\"default_agent\":\"build\",\"agent\":{\"build\":{\"permission\":{\"external_directory\":\"ask\"}}}}"
           },
           "mode": ""
         },
@@ -153,7 +153,7 @@
           "environment": {
             "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
             "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-            "OPENCODE_CONFIG_CONTENT": "{\"permission\":{\"*\":\"ask\",\"stateengine_*\":\"allow\"},\"default_agent\":\"build\",\"agent\":{\"build\":{\"permission\":{\"*\":\"ask\",\"stateengine_*\":\"allow\"}}}}"
+            "OPENCODE_CONFIG_CONTENT": "{\"permission\":{\"*\":\"ask\",\"stateengine_stateengine_*\":\"allow\"},\"default_agent\":\"build\",\"agent\":{\"build\":{\"permission\":{\"*\":\"ask\",\"stateengine_stateengine_*\":\"allow\"}}}}"
           },
           "mode": ""
         }

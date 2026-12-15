@@ -5,18 +5,7 @@ use serde_json::{Map, Value};
 
 pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
 
-const PATH_KEYS: [&str; 8] = [
-    "filePath",
-    "file_path",
-    "path",
-    "filepath",
-    "target_file",
-    "filename",
-    "old_path",
-    "new_path",
-];
-
-const DIR_KEYS: [&str; 2] = ["directory", "parentDir"];
+use super::workspace_targets::{DIR_KEYS, PATH_KEYS, UniquePaths, extract_patch_paths};
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
@@ -202,6 +191,10 @@ pub(crate) fn tool_label(tool: &Value) -> String {
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a tool call.
 pub fn describe_tool_call(tool: &Value) -> Option<String> {
+    describe_tool_call_inner(tool).map(|s| cap_utf8(&s, MAX_DETAIL_BYTES))
+}
+
+fn describe_tool_call_inner(tool: &Value) -> Option<String> {
     let kind = trimmed_str(tool, "kind");
     let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
 
@@ -335,96 +328,18 @@ fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
     None
 }
 
-fn extract_patch_paths(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let trimmed = line.trim();
-        let candidate = trimmed
-            .strip_prefix("*** Update File: ")
-            .or_else(|| trimmed.strip_prefix("*** Add File: "))
-            .or_else(|| trimmed.strip_prefix("*** Delete File: "))
-            .or_else(|| trimmed.strip_prefix("*** Move to: "))
-            .or_else(|| trimmed.strip_prefix("+++ b/"))
-            .or_else(|| trimmed.strip_prefix("+++ "))
-            .or_else(|| trimmed.strip_prefix("--- a/"))
-            .or_else(|| trimmed.strip_prefix("--- "))
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "/dev/null");
-        if let Some(p) = candidate
-            && !paths.iter().any(|existing| existing == p)
-        {
-            paths.push(p.to_owned());
-        }
-    }
-    paths
-}
-
-const TARGET_MOVE_KEYS: [&str; 7] = [
-    "oldPath",
-    "newPath",
-    "source",
-    "destination",
-    "from",
-    "to",
-    "target",
-];
-
-/// Extract every target file or directory path referenced by an ACP tool call
-/// for workspace-containment policy checks. Unlike display summaries, this
-/// inspects every path, directory, move, array, patch, location, and diff field
-/// without short-circuiting.
-pub(crate) fn extract_target_paths(tool: &Value) -> Vec<String> {
-    collect_paths_inner(tool, true)
-}
-
-fn push_unique(paths: &mut Vec<String>, candidate: &str) {
-    let trimmed = candidate.trim();
-    if !trimmed.is_empty() && !paths.iter().any(|existing| existing == trimmed) {
-        paths.push(trimmed.to_owned());
-    }
-}
-
 fn collect_paths(tool: &Value) -> Vec<String> {
-    collect_paths_inner(tool, false)
-}
-
-fn collect_paths_inner(tool: &Value, all_targets: bool) -> Vec<String> {
-    let mut paths = Vec::new();
+    let mut out = UniquePaths::new();
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
         for key in PATH_KEYS {
             if let Some(val) = raw.get(key).and_then(Value::as_str) {
-                push_unique(&mut paths, val);
+                out.push(val);
             }
         }
-        if all_targets || paths.is_empty() {
+        if out.list.is_empty() {
             for key in DIR_KEYS {
                 if let Some(val) = raw.get(key).and_then(Value::as_str) {
-                    push_unique(&mut paths, val);
-                }
-            }
-        }
-        if all_targets {
-            for key in TARGET_MOVE_KEYS {
-                if let Some(val) = raw.get(key).and_then(Value::as_str) {
-                    push_unique(&mut paths, val);
-                }
-            }
-            for key in ["paths", "files"] {
-                for item in raw.get(key).and_then(Value::as_array).into_iter().flatten() {
-                    if let Some(val) = item.as_str().or_else(|| {
-                        item.get("path")
-                            .or_else(|| item.get("filePath"))
-                            .and_then(Value::as_str)
-                    }) {
-                        push_unique(&mut paths, val);
-                    }
-                }
-            }
-            for key in ["patchText", "patch"] {
-                if let Some(patch) = raw.get(key).and_then(Value::as_str) {
-                    for p in extract_patch_paths(patch) {
-                        push_unique(&mut paths, &p);
-                    }
+                    out.push(val);
                 }
             }
         }
@@ -436,7 +351,7 @@ fn collect_paths_inner(tool: &Value, all_targets: bool) -> Vec<String> {
         .flatten()
     {
         if let Some(val) = loc.get("path").and_then(Value::as_str) {
-            push_unique(&mut paths, val);
+            out.push(val);
         }
     }
     for item in tool
@@ -448,10 +363,10 @@ fn collect_paths_inner(tool: &Value, all_targets: bool) -> Vec<String> {
         if item.get("type").and_then(Value::as_str) == Some("diff")
             && let Some(val) = item.get("path").and_then(Value::as_str)
         {
-            push_unique(&mut paths, val);
+            out.push(val);
         }
     }
-    paths
+    out.list
 }
 
 fn describe_url_or_query(

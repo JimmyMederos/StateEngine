@@ -836,3 +836,144 @@ async fn acp_default_parks_outside_workspace_edit_and_symlink_escape() -> Check 
     f.stop().await?;
     Ok(())
 }
+
+fn adversarial_escape_cases(
+    inside_a: &std::path::Path,
+    outside_dir: &std::path::Path,
+    outside_file: &std::path::Path,
+) -> Vec<(u64, Value)> {
+    vec![
+        (
+            202,
+            json!({
+                "toolCallId": "hermes-out",
+                "kind": "edit",
+                "title": "patch",
+                "rawInput": {
+                    "arguments": {
+                        "patch": format!(
+                            "*** Begin Patch\n*** Update File: {}\n+ok\n*** Add File: {}\n+evil\n*** End Patch",
+                            inside_a.display(),
+                            outside_file.display()
+                        )
+                    }
+                },
+                "content": [{"type": "diff", "path": format!("{}, {}", inside_a.display(), outside_file.display())}]
+            }),
+        ),
+        (
+            203,
+            json!({
+                "toolCallId": "hermes-move-out",
+                "kind": "edit",
+                "rawInput": {"arguments": {"patch": format!("*** Begin Patch\n*** Move File: {} -> {}\n*** End Patch", inside_a.display(), outside_file.display())}}
+            }),
+        ),
+        (
+            204,
+            json!({"toolCallId": "tilde", "kind": "edit", "rawInput": {"filePath": "~/.ssh/authorized_keys"}}),
+        ),
+        (
+            205,
+            json!({"toolCallId": "file-uri", "kind": "edit", "rawInput": {"filePath": "file:///etc/passwd"}}),
+        ),
+        (
+            206,
+            json!({"toolCallId": "quoted-diff", "kind": "edit", "rawInput": {"patch": "+++ \"/etc/passwd\"\n+bad"}}),
+        ),
+        (
+            207,
+            json!({"toolCallId": "outside-cwd", "kind": "edit", "rawInput": {"cwd": outside_dir.display().to_string(), "filePath": "evil.txt"}}),
+        ),
+        (
+            208,
+            json!({"toolCallId": "git-rename", "kind": "edit", "rawInput": {"patch": format!("rename from a.rs\nrename to {}", outside_file.display())}}),
+        ),
+        (
+            209,
+            json!({"toolCallId": "verbatim", "kind": "edit", "rawInput": {"filePath": r"\\?\C:\repo\..\outside.txt"}}),
+        ),
+        (
+            210,
+            json!({"toolCallId": "bad-array", "kind": "edit", "rawInput": {"paths": [inside_a.display().to_string(), {"unknown_key": outside_file.display().to_string()}]}}),
+        ),
+        (
+            211,
+            json!({"toolCallId": "joined-no-patch", "kind": "edit", "content": [{"type": "diff", "path": format!("{}, {}", inside_a.display(), outside_file.display())}]}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn acp_default_blocks_hermes_joined_tilde_uri_quoted_cwd_and_verbatim_escapes() -> Check {
+    use se_config::config_policy::ApprovalMode;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root = std::env::temp_dir().join(format!("se-acp-adv-{}-{nonce}", std::process::id()));
+    let (ws_dir, outside_dir) = (root.join("repo"), root.join("outside"));
+    std::fs::create_dir_all(&ws_dir)?;
+    std::fs::create_dir_all(&outside_dir)?;
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let (inside_a, inside_b) = (ws_dir.join("a.rs"), ws_dir.join("b.rs"));
+    let outside_file = outside_dir.join("escape.txt");
+
+    let policy = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        approval: ApprovalMode::OwnerQueue,
+    });
+    let f = Fixture::new(policy).await?;
+    f.initialize(false).await?;
+    assert!(
+        f.open_in(&ws_dir.display().to_string(), None, Vec::new())
+            .await?
+    );
+
+    let mut write_idx = f.io.writes.lock().map_err(|_| "poisoned")?.len();
+    let (session, call) = (f.session.clone(), cx()?);
+    let mut prompt =
+        tokio::spawn(async move { session.prompt("k1".into(), "edit files".into(), call).await });
+    let prompt_id = f.wait_write(write_idx).await?["id"].clone();
+    write_idx += 1;
+
+    // Valid Hermes multi-file patch where every file is inside the workspace auto-approves.
+    f.emit(perm_req(
+        201,
+        json!({
+            "toolCallId": "hermes-in",
+            "kind": "edit",
+            "title": "patch",
+            "rawInput": {
+                "arguments": {
+                    "patch": format!(
+                        "*** Begin Patch\n*** Update File: {}\n+ok\n*** Update File: {}\n+ok\n*** End Patch",
+                        inside_a.display(),
+                        inside_b.display()
+                    )
+                }
+            },
+            "content": [{"type": "diff", "path": format!("{}, {}", inside_a.display(), inside_b.display())}]
+        }),
+    ))?;
+    let reply_ok = f.wait_write(write_idx).await?;
+    write_idx += 1;
+    assert_eq!(reply_ok["id"], 201);
+    assert_eq!(reply_ok["result"]["outcome"]["optionId"], "allow-once");
+
+    for (id, tool) in adversarial_escape_cases(&inside_a, &outside_dir, &outside_file) {
+        assert_parked_and_denied(&f, &mut write_idx, id, tool, None).await?;
+    }
+
+    f.emit(json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}}))?;
+    let _ = (&mut prompt).await??;
+    f.stop().await?;
+    Ok(())
+}

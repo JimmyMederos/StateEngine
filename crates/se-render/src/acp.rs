@@ -35,7 +35,7 @@ pub(super) fn runtime(
                 writeln!(
                     out,
                     "{prefix}Tool request refused: {}",
-                    se_types::terminal::line(reason)
+                    se_types::terminal::preview_line(reason, 240, "...")
                 )?;
             }
             if let Some(reply) = &value.provisional_reply

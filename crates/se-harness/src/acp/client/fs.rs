@@ -286,13 +286,13 @@ impl Workspace {
     /// off Tokio worker threads.
     pub(crate) fn contains_target_path(&self, raw: &str) -> bool {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
-            return false;
-        }
-        if self.held.check().is_err() {
+        if is_unverifiable_target_syntax(trimmed) || self.held.check().is_err() {
             return false;
         }
         let raw_path = Path::new(trimmed);
+        if has_verbatim_or_device_prefix(raw_path) {
+            return false;
+        }
         let has_prefix = matches!(
             raw_path.components().next(),
             Some(std::path::Component::Prefix(_))
@@ -308,14 +308,10 @@ impl Workspace {
         let Some(normalized) = normalize_without_symlink_parent(&candidate) else {
             return false;
         };
-        if !path_within(&normalized, &self.told) && !path_within(&normalized, &self.physical) {
-            return false;
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&normalized)
-            && is_link_or_reparse(&meta)
+        if has_unresolved_dot_component(&normalized)
+            || (!path_within(&normalized, &self.told) && !path_within(&normalized, &self.physical))
         {
-            return se_proc::canonicalize_path(&normalized)
-                .is_ok_and(|resolved| path_within(&resolved, &self.physical));
+            return false;
         }
         let mut cursor = normalized.as_path();
         loop {
@@ -325,6 +321,9 @@ impl Workspace {
                         .is_ok_and(|resolved| path_within(&resolved, &self.physical));
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if cursor == normalized.as_path() && trimmed.contains(", ") {
+                        return false;
+                    }
                     let Some(parent) = cursor.parent() else {
                         return false;
                     };
@@ -339,6 +338,46 @@ impl Workspace {
     }
 }
 
+fn is_unverifiable_target_syntax(trimmed: &str) -> bool {
+    trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || trimmed.ends_with('"')
+        || trimmed.ends_with('\'')
+        || trimmed.starts_with(r#"\\?\"#)
+        || trimmed.starts_with(r#"\\.\"#)
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with("//./")
+        || trimmed.contains("://")
+        || trimmed.to_ascii_lowercase().starts_with("file:")
+        || trimmed.contains('$')
+        || trimmed.contains('%')
+}
+
+fn has_verbatim_or_device_prefix(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(p))
+            if matches!(
+                p.kind(),
+                std::path::Prefix::Verbatim(_)
+                    | std::path::Prefix::VerbatimUNC(_, _)
+                    | std::path::Prefix::VerbatimDisk(_)
+                    | std::path::Prefix::DeviceNS(_)
+            )
+    )
+}
+
+fn has_unresolved_dot_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::CurDir | std::path::Component::ParentDir => true,
+        std::path::Component::Normal(s) => s == "." || s == "..",
+        _ => false,
+    })
+}
+
 /// Normalize `.` and `..` without letting `..` collapse across a symlink or
 /// non-existent parent directory (which could otherwise mask a POSIX symlink
 /// escape like `link/../outside`).
@@ -349,6 +388,7 @@ fn normalize_without_symlink_parent(path: &Path) -> Option<PathBuf> {
         match comp {
             Component::Prefix(_) | Component::RootDir => stack.push(comp),
             Component::CurDir => {}
+            Component::Normal(name) if name == "." || name == ".." => return None,
             Component::Normal(_) => stack.push(comp),
             Component::ParentDir => {
                 let Some(Component::Normal(_)) = stack.last() else {
@@ -369,13 +409,15 @@ fn normalize_without_symlink_parent(path: &Path) -> Option<PathBuf> {
     Some(stack.iter().collect())
 }
 
-fn strip_verbatim_disk(path: &Path) -> PathBuf {
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(s) = path.to_str()
             && let Some(rest) = s.strip_prefix(r#"\\?\"#)
-            && !rest.starts_with("UNC\\")
         {
+            if let Some(unc) = rest.strip_prefix(r#"UNC\"#) {
+                return PathBuf::from(format!(r#"\\{unc}"#));
+            }
             return PathBuf::from(rest);
         }
     }
@@ -383,8 +425,8 @@ fn strip_verbatim_disk(path: &Path) -> PathBuf {
 }
 
 fn path_within(child: &Path, root: &Path) -> bool {
-    let child_clean = strip_verbatim_disk(child);
-    let root_clean = strip_verbatim_disk(root);
+    let child_clean = strip_verbatim_prefix(child);
+    let root_clean = strip_verbatim_prefix(root);
     let mut child_it = child_clean.components();
     for root_comp in root_clean.components() {
         let Some(child_comp) = child_it.next() else {

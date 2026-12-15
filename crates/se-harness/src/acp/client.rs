@@ -185,36 +185,38 @@ impl Client {
         }
     }
 
-    /// When `policy` requires a workspace check for `params.toolCall`, verify
-    /// off Tokio workers that every target stays inside the bound workspace.
-    pub(super) async fn check_policy_workspace(
+    /// When `policy` requires a workspace check for a parsed `tool`, verify off
+    /// Tokio workers within a bounded timeout that every target stays inside
+    /// the bound workspace.
+    pub(super) async fn check_tool_workspace(
         &self,
         policy: super::permission::PermissionPolicy,
-        params: &Value,
-    ) -> Option<bool> {
-        let tool = params.get("toolCall")?;
+        tool: &Value,
+    ) -> super::permission::WorkspaceCheck {
+        use super::permission::WorkspaceCheck;
         if !policy.needs_workspace_check(tool) {
-            return None;
+            return WorkspaceCheck::NotRequired;
         }
-        Some(self.workspace_contains_tool(tool).await)
-    }
-
-    async fn workspace_contains_tool(&self, tool: &Value) -> bool {
-        let paths = crate::tool_capture::summary::extract_target_paths(tool);
-        if paths.is_empty() {
-            return false;
-        }
+        let crate::tool_capture::workspace_targets::TargetExtraction::Verified(paths) =
+            crate::tool_capture::workspace_targets::extract_target_paths(tool)
+        else {
+            return WorkspaceCheck::OutsideOrUnverified;
+        };
         let Some(workspace) = self
             .workspace
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()))
         else {
-            return false;
+            return WorkspaceCheck::OutsideOrUnverified;
         };
-        tokio::task::spawn_blocking(move || paths.iter().all(|p| workspace.contains_target_path(p)))
-            .await
-            .unwrap_or(false)
+        let check = tokio::task::spawn_blocking(move || {
+            paths.iter().all(|p| workspace.contains_target_path(p))
+        });
+        match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
+            Ok(Ok(true)) => WorkspaceCheck::Contained,
+            _ => WorkspaceCheck::OutsideOrUnverified,
+        }
     }
 
     /// Answers one admitted call. File I/O blocks, so it runs off the async workers.
