@@ -104,7 +104,7 @@ fn headless_preset_note_for(
             "runs in Codex's read-only OS sandbox (network follows the profile); actions needing permission go to Owner approval via se approve / se deny; .git is read-only so Codex cannot commit on locked"
         }
         (Provider::Codex, Preset::Default, _) => {
-            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions needing escalation go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit on default — use --preset full or commit from your terminal"
+            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions needing escalation go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit on default — use the full profile or commit from your terminal"
         }
         (Provider::Codex, Preset::Full, false) => {
             "runs in Codex's workspace-write OS sandbox (network follows the profile); actions outside the sandbox go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — run se init --preset full for full access or commit from your terminal"
@@ -142,7 +142,7 @@ fn headless_preset_note_for(
         ),
         Some(name) => writeln!(
             out,
-            "Profile {}: switch this agent with `{se} config set agent.{name}.profile {change}` (add profiles via `{se} init --preset <level>` or config.toml).",
+            "Profile {}: switch this agent with `{se} config set agent.{name}.profile {change}` (define profiles under [profiles.<name>] in config.toml).",
             profile.name
         ),
         None => writeln!(

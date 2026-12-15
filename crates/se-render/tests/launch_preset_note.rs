@@ -319,6 +319,11 @@ fn non_main_and_custom_profile_notes_point_to_config_set() -> Result<(), Box<dyn
         rendered.contains("config set agent.worker.profile default|full"),
         "{rendered}"
     );
+    assert!(
+        rendered.contains("define profiles under [profiles.<name>] in config.toml"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("init --preset"), "{rendered}");
 
     reply.agent.name = "main".into();
     reply.permission_profile.name = "full".into();

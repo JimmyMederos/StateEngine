@@ -304,16 +304,20 @@ fn assert_agent_sent_and_bare_list(home: &Path, repo: &Path) -> Check {
         ],
     )?;
     assert!(!agent_to_ok, "expected --as with --to to be refused");
-    let (agent_bad, _, _) = run_se(
+    let (agent_bad, ab_out, ab_err) = run_se(
         home,
         repo,
         &[
-            "--as", "coder", "msg", "list", "--box", "sent", "--from", "owner",
+            "--as", "coder", "msg", "list", "--box", "sent", "--from", "owner", "--json",
         ],
     )?;
     assert!(
         !agent_bad,
         "expected agent --box sent --from owner to refuse"
+    );
+    assert!(
+        format!("{ab_out}\n{ab_err}").contains("message-scope-denied"),
+        "expected message-scope-denied for agent --box sent --from owner, got: {ab_out} / {ab_err}"
     );
 
     let all_unread = run_se_json(home, repo, &["msg", "list"])?;
@@ -542,9 +546,7 @@ if mode == "survive":
         );
         let res_text = format!("{res_out}\n{res_err}");
         assert!(
-            res_text.contains("capture")
-                || res_text.contains("incomplete")
-                || res_text.contains("protocol"),
+            res_text.contains("incomplete") && res_text.contains("capture"),
             "expected incomplete-capture refusal on --resume, got:\n{res_text}"
         );
         Ok(())
