@@ -58,7 +58,7 @@ impl LaunchCoordinator {
         if let Some(next) = &mut value.next_step {
             match (
                 AgentCommand::history_in_home(&row.id, &self.options.home, &job.target.0),
-                AgentCommand::stop_in_home(&row.id, &self.options.home, &job.target.0),
+                self.stop_in_home(&row.id, &job.target.0),
                 AgentCommand::launch_in_home(&row.id, &self.options.home, &job.target.0, false),
             ) {
                 (Some(history), Some(stop), Some(launch)) => next.push_str(&format!(

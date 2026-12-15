@@ -236,11 +236,7 @@ impl LaunchCoordinator {
     /// A stop that proved neither exit nor release stays owed, with the
     /// command that retries it.
     fn unproved_stop(&self, stop: &AgentStopResult) -> RemovalObligation {
-        let command = se_core::ops::AgentCommand::stop_in_home(
-            &stop.target.agent.id,
-            &self.options.home,
-            &stop.target.project.id,
-        );
+        let command = self.stop_in_home(&stop.target.agent.id, &stop.target.project.id);
         let mut reason = stop
             .population_reason
             .as_deref()

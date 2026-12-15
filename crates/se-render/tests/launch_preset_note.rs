@@ -108,8 +108,12 @@ fn headless_launch_notes_cover_every_provider_and_never_claim_on_request()
                 "{provider:?}/{preset:?} missing launch note:\n{rendered}"
             );
             assert!(
-                rendered.contains(&format!("[profiles.{}]", preset.name())),
-                "{provider:?}/{preset:?} missing profile config hint:\n{rendered}"
+                rendered.contains("init --preset"),
+                "{provider:?}/{preset:?} missing init --preset hint:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("or set preset under [profiles."),
+                "{provider:?}/{preset:?} must not advise editing preset alone under [profiles.*]:\n{rendered}"
             );
         }
         let bypass = render_launch(provider, "headless", Preset::Full, Approval::Never, true)?;
@@ -246,5 +250,101 @@ fn codex_delegate_start_renders_git_readonly_and_codex_home_notes()
             "codex delegate {preset:?} must show .git and Codex home notes:\n{rendered}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn non_main_and_custom_profile_notes_point_to_config_set() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut reply = LaunchResult {
+        mail_notifications: Read::Absent {
+            checked: "none".into(),
+        },
+        harness_policy_notice: None,
+        grapt_binding: None,
+        idempotency_key: IdempotencyKey::new("launch-note-worker")?,
+        event_id: EventId::from_parts(1_700_000_000_000, [4; 10])?,
+        launch_id: LaunchId::from_parts(1_700_000_000_000, [5; 10])?,
+        lifecycle_id: LifecycleId::from_parts(1_700_000_000_000, [3; 10])?,
+        project: Named {
+            id: ProjectId::from_parts(1_700_000_000_000, [6; 10])?,
+            name: "demo".into(),
+        },
+        agent: Named {
+            id: AgentId::from_parts(1_700_000_000_000, [1; 10])?,
+            name: "worker".into(),
+        },
+        session_id: SessionId::from_parts(1_700_000_000_000, [2; 10])?,
+        provider: Provider::Acp,
+        model: None,
+        permission_profile: ResolvedProfile {
+            name: "review".into(),
+            sandbox: EffectiveSandbox::ReadOnly,
+            approval: Approval::OnRequest,
+            network: false,
+            bypass: false,
+            preset: Preset::Locked,
+        },
+        conversation_id: ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?,
+        resumed: false,
+        saved_conversation_age: Read::Absent {
+            checked: "fresh".into(),
+        },
+        state: "running".into(),
+        surface: "headless".into(),
+        process: ProcessView {
+            pid: 4242,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            exe: "acp".into(),
+            machine_id: "mch_test".into(),
+        },
+        containment: "contained".into(),
+        containment_cause: None,
+        resume: ResumeCommand {
+            ready: false,
+            mode: "fresh".into(),
+            reason: None,
+            command: None,
+            argv: None,
+        },
+        replies: None,
+        takeover: None,
+    };
+    let output: AnyOutput = LaunchReply::Running(Box::new(reply.clone())).into();
+    let mut buf = Vec::new();
+    se_render::output(&output, false, false, &mut buf)?;
+    let rendered = String::from_utf8(buf)?;
+    assert!(rendered.contains("Profile review:"), "{rendered}");
+    assert!(
+        rendered.contains("config set agent.worker.profile default|full"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("define profiles under [profiles.<name>] in config.toml"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("init --preset"), "{rendered}");
+
+    reply.agent.name = "main".into();
+    reply.permission_profile.name = "full".into();
+    reply.permission_profile.preset = Preset::Full;
+    reply.permission_profile.bypass = true;
+    reply.permission_profile.sandbox = EffectiveSandbox::Bypass;
+    let main_out: AnyOutput = LaunchReply::Running(Box::new(reply)).into();
+    let mut main_buf = Vec::new();
+    se_render::output(&main_out, false, false, &mut main_buf)?;
+    let main_text = String::from_utf8(main_buf)?;
+    assert!(
+        main_text.contains("init --preset default|locked"),
+        "{main_text}"
+    );
+    assert!(
+        main_text.contains("config set agent.main.profile default|locked"),
+        "{main_text}"
+    );
+    assert!(
+        !main_text.contains("set preset under [profiles."),
+        "{main_text}"
+    );
     Ok(())
 }

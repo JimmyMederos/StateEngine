@@ -8,13 +8,20 @@ use super::{
     launch_util::{call, wait},
 };
 use crate::client::lease::Deadline;
-use se_core::ops::process_commit;
+use se_core::ops::{AgentCommand, process_commit};
 use se_proc::{CheckpointKind, CheckpointSource, ProcessRuntime, StopObservation};
 use se_store::{EventBody, ProcessState, Snapshot, StoredText};
-use se_types::Result;
+use se_types::{AgentId, ProjectId, Result};
 use std::time::Duration;
 
 impl LaunchCoordinator {
+    pub(super) fn stop_in_home(
+        &self,
+        agent: &AgentId,
+        project: &ProjectId,
+    ) -> Option<AgentCommand> {
+        AgentCommand::stop_in_home(agent, &self.options.home, project)
+    }
     pub(super) async fn cleanup_failed(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
         if work.launch.reservation.uncertain {
             self.verify_uncertain_reservation(work, deadline).await?;
@@ -472,12 +479,9 @@ impl LaunchCoordinator {
                 if matches!(&observed, StopObservation::Bounded(witness)
                     if matches!(witness.guarantee, se_proc::ContainmentGuarantee::Uncontained { .. }))
                 {
-                    let release = se_core::ops::AgentCommand::stop_in_home(
-                        &work.meta.agent.id,
-                        &self.options.home,
-                        &work.meta.project.id,
-                    )
-                    .map(|command| format!("{} --release", command.command));
+                    let release = self
+                        .stop_in_home(&work.meta.agent.id, &work.meta.project.id)
+                        .map(|command| format!("{} --release", command.command));
                     let cause = match UnprovedCause::of(work.record.as_ref()) {
                         UnprovedCause::LegacyRecord => {
                             "The root exited, but this agent's saved custody record predates process-group history tracking, so its descendants cannot be proved from it. Retrying this stop cannot change that."
@@ -546,7 +550,7 @@ impl LaunchCoordinator {
                 error.code().as_str()
             ),
             Some(error) if work.meta.provider == se_store::Provider::Acp => format!(
-                "{reason}; protocol capture incomplete ({}); preserve the partial history and use to start a separate conversation without replaying interrupted input",
+                "{reason}; protocol capture incomplete ({}); preserve the partial history and use se launch <agent> to start a separate conversation without replaying interrupted input",
                 error.code().as_str()
             ),
             Some(error) => format!(
