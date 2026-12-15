@@ -132,8 +132,9 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
         "to_default={to_default}"
     );
     assert!(
-        to_default.contains("native workspace/auto mode"),
-        "expected native workspace/auto mode note in {to_default}"
+        to_default.contains("workspace-write OS sandbox")
+            && to_default.contains("se approve / se deny"),
+        "expected honest default preset note in {to_default}"
     );
     assert!(
         to_default.contains("updated main permission profile to default"),
