@@ -224,6 +224,7 @@ fn from_principal<R: Snapshot>(
     let waiting_on = super::agent_state::open_question(&agent, cx)?;
     let review = super::agent_state::open_review(&agent, cx)?;
     let working_note = super::agent_state::working_note(&agent, cx)?;
+    let last_reply = super::last_reply::read(&agent, session.session_id.as_ref(), cx);
     let published = published_context(
         &agent,
         &session,
@@ -280,6 +281,7 @@ fn from_principal<R: Snapshot>(
                     review,
                 }),
                 working_note: Some(working_note),
+                last_reply,
                 background: None,
                 ephemeral,
                 retired,

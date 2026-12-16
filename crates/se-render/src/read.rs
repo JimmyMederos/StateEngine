@@ -128,7 +128,9 @@ fn runtime_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 mod agent_row;
-pub(super) use agent_row::{agent_badge, live_profile_mismatch_note, order_with_children};
+pub(super) use agent_row::{
+    agent_badge, live_profile_mismatch_note, order_with_children, render_idle_last_reply,
+};
 
 fn agents_section(
     value: &StatusOutput,
@@ -158,6 +160,8 @@ fn agents_section(
                     review.summary
                 )?;
             }
+            let row_indent = format!("    {indent}");
+            render_idle_last_reply(&row_indent, agent, out)?;
             if let Some(se_types::Read::Present { value: note }) = &agent.working_note
                 && !note.text.is_empty()
             {

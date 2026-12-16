@@ -86,6 +86,12 @@ pub struct AgentRow {
     /// The agent's own short working note, saved without notifying anyone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_note: Option<Read<WorkingNoteView>>,
+    /// Bounded preview of the latest captured assistant reply in the current
+    /// session (`Read::Absent` after a newer user turn; `Read::Unreadable` if
+    /// erased or oversized). Populated on authorized reads even when the agent
+    /// is not idle; text renderers display it only while `state == "idle"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply: Option<Read<LastReplyView>>,
     /// Processes the agent keeps running beside its provider, such as a build
     /// or test it started in the background. Own row only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +207,16 @@ pub struct WorkingNoteView {
     pub text: String,
     /// True when the row shows only part of the saved note.
     pub truncated: bool,
+    pub saved_at: String,
+}
+/// Concise single-line preview of an agent's latest captured assistant reply,
+/// used to distinguish an idle agent waiting on a user answer from one that
+/// finished. `truncated` is true only when this preview line itself was clipped.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct LastReplyView {
+    pub text: String,
+    pub truncated: bool,
+    pub ends_with_question: bool,
     pub saved_at: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

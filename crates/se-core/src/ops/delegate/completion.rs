@@ -2,11 +2,9 @@
 //! completion notice (`MessageSent`) and terminal retirement (`AgentRetired`).
 use crate::{commit::Cx, dispatch::Kernel, ops::process_commit, store_error::store_error};
 use se_store::{
-    Actor, AtomicBatch, EventBody, EventKind, HistoryDirection, HistoryQuery, InputText,
-    ReadBudget, RetirementReason, Role, Snapshot, StoredText, TranscriptFilter,
+    Actor, AtomicBatch, EventBody, InputText, RetirementReason, Role, Snapshot, StoredText,
 };
-use se_types::{AgentId, IdempotencyKey, Named, PageRequest, Result, SeError, SessionId};
-use std::{num::NonZeroU32, time::Duration};
+use se_types::{AgentId, IdempotencyKey, Named, Result, SessionId};
 
 const MAX_EXCERPT_BYTES: usize = 1_500;
 
@@ -130,30 +128,7 @@ fn latest_assistant_excerpt<R: Snapshot>(
     session: &SessionId,
     cx: &mut Cx<'_, R>,
 ) -> Result<Option<String>> {
-    let budget = ReadBudget {
-        page: PageRequest {
-            after: None,
-            limit: NonZeroU32::new(64).ok_or_else(|| SeError::invalid("limit", "positive"))?,
-            max_bytes: NonZeroU32::new(256 * 1024)
-                .ok_or_else(|| SeError::invalid("bytes", "positive"))?,
-        },
-        deadline: Duration::from_secs(2),
-    };
-    let page = cx
-        .read
-        .history(
-            HistoryQuery {
-                agent: None,
-                kinds: vec![EventKind::SessionTurn],
-                families: Vec::new(),
-                session: Some(session.clone()),
-                transcript: TranscriptFilter::All,
-                since: None,
-                direction: HistoryDirection::NewestFirst,
-            },
-            budget,
-        )
-        .map_err(|error| store_error(&error))?;
+    let page = crate::ops::last_reply::latest_chat_turns(session, 64, 256 * 1024, cx)?;
     for event in page.into_items() {
         if let EventBody::SessionTurn {
             role: Role::Assistant,
