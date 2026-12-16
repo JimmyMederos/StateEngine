@@ -150,6 +150,7 @@ fn prepare<S: Snapshot>(
         project,
         &session,
         &row.id,
+        row.provider,
         row.conversation.id.as_deref(),
         read,
     )
@@ -167,11 +168,18 @@ fn prepare<S: Snapshot>(
         )
     })
 }
+enum OutcomeCheck {
+    Clean,
+    AcpCrashLostLiveSource(Read<SourceEvidence>),
+    Failed(Read<SourceEvidence>),
+}
+
 fn check_capture_outcome<S: Snapshot>(
     source_id: se_store::RecordId,
     session: &se_types::SessionId,
+    provider: se_types::Provider,
     read: &mut S,
-) -> Result<Option<Read<SourceEvidence>>> {
+) -> Result<OutcomeCheck> {
     // Native exit and session retirement do not erase a failed final capture.
     // Keep its diagnostic until capture advances the cursor or a trusted final
     // reader verifies EOF at that cursor, including a retry with no new records.
@@ -197,17 +205,87 @@ fn check_capture_outcome<S: Snapshot>(
                 code,
                 ..
             } if *source == source_id && found == session => {
-                return Ok(Some(unreadable(
+                let diag = unreadable(
                     "transcript capture",
                     format!(
                         "Capture failed since the last committed turn ({code:?}): {cause}. The saved cursor is preserved; retry capture or stop to reconcile."
                     ),
-                )));
+                );
+                if provider == se_types::Provider::Acp
+                    && se_types::is_acp_live_source_unavailable(*code, cause)
+                    && acp_crash_source_settled(read, source_id, session)?
+                {
+                    return Ok(OutcomeCheck::AcpCrashLostLiveSource(diag));
+                }
+                return Ok(OutcomeCheck::Failed(diag));
             }
             _ => return Err(invalid("the exact session/source capture failure")),
         }
     }
-    Ok(None)
+    Ok(OutcomeCheck::Clean)
+}
+
+/// True only when `source_id` belongs to a witnessed-exited ACP session (not
+/// ownership-released) whose cursor sits on a sealed `TurnCompleted` boundary
+/// and every `CaptureFailed` after the cursor is strictly the lost-live-source
+/// crash sentinel. Shared across `se status`, `se stop`, and `se launch --resume`.
+pub fn acp_crash_source_settled<S: Snapshot>(
+    read: &mut S,
+    source_id: se_store::RecordId,
+    saved_session: &se_types::SessionId,
+) -> Result<bool> {
+    if !read
+        .capture_source_process_exited(source_id)
+        .map_err(|e| store_error(&e))?
+    {
+        return Ok(false);
+    }
+    let Read::Present { value: failures } = read
+        .capture_failures(source_id)
+        .map_err(|e| store_error(&e))?
+    else {
+        return Ok(false);
+    };
+    if failures.is_empty()
+        || !failures.iter().all(|event| {
+            matches!(
+                &event.body,
+                EventBody::CaptureFailed {
+                    source,
+                    session,
+                    code,
+                    cause,
+                    ..
+                } if *source == source_id
+                    && session == saved_session
+                    && se_types::is_acp_live_source_unavailable(*code, cause)
+            )
+        })
+    {
+        return Ok(false);
+    }
+    let Read::Present { value: prior } = read
+        .capture_source(source_id)
+        .map_err(|e| store_error(&e))?
+    else {
+        return Ok(false);
+    };
+    let EventBody::CaptureProgress { last_turn, .. } = &prior.current.body else {
+        return Ok(false);
+    };
+    let Read::Present { value: turn } = read.turn(*last_turn).map_err(|e| store_error(&e))? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        &turn.body,
+        EventBody::SessionTurn {
+            session,
+            role: se_store::Role::System,
+            vendor_ref,
+            text: StoredText::Present(_),
+            ..
+        } if session == saved_session && se_types::is_acp_completed_turn_vendor(vendor_ref)
+    ))
 }
 fn verify_turn_evidence<S: Snapshot>(
     session: &se_types::SessionId,
@@ -274,6 +352,7 @@ fn capture_evidence<S: Snapshot>(
     project: &ProjectId,
     session: &se_types::SessionId,
     agent: &se_types::AgentId,
+    provider: se_types::Provider,
     conversation: Option<&str>,
     read: &mut S,
 ) -> Result<Read<SourceEvidence>> {
@@ -291,16 +370,24 @@ fn capture_evidence<S: Snapshot>(
             "the selected project for the committed capture source",
         ));
     }
-    if !matches!(&first.body,EventBody::CaptureSource {session:found,consent:Consent::Capture,native_ref,..}
-        if found==session && conversation==Some(native_ref.as_str()))
-    {
+    if !matches!(
+        &first.body,
+        EventBody::CaptureSource {
+            session: found,
+            consent: Consent::Capture,
+            native_ref,
+            ..
+        } if found == session && conversation == Some(native_ref.as_str())
+    ) {
         return Ok(Read::Unknown {
             what: "No capture consent and source are bound to this session".into(),
         });
     }
-    if let Some(failed) = check_capture_outcome(source_id, session, read)? {
-        return Ok(failed);
-    }
+    let crash_fallback = match check_capture_outcome(source_id, session, provider, read)? {
+        OutcomeCheck::Clean => None,
+        OutcomeCheck::AcpCrashLostLiveSource(diag) => Some(diag),
+        OutcomeCheck::Failed(diag) => return Ok(diag),
+    };
     let (incarnation, from, to, turn, replay) = match &source.current.body {
         EventBody::CaptureProgress {
             incarnation,
@@ -317,6 +404,9 @@ fn capture_evidence<S: Snapshot>(
             replay_evidence.as_ref(),
         ),
         _ => {
+            if let Some(diag) = crash_fallback {
+                return Ok(diag);
+            }
             return Ok(Read::Unknown {
                 what: "No committed captured turn has established a conversation cursor yet".into(),
             });
@@ -357,6 +447,7 @@ pub fn resume_source<S: Snapshot>(
         &plan.project.id,
         session,
         &plan.agent.id,
+        se_types::Provider::from(plan.profile.provider),
         conversation,
         read,
     )? {

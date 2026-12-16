@@ -15,12 +15,18 @@ fn replay_err(message: &str) -> se_types::SeError {
 fn orig(record: &ProjectionRecord) -> &StoredEvent {
     record.original.as_deref().unwrap_or(&record.current)
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PriorCapture {
+    Complete,
+    CrashLostLiveSource,
+}
+
 fn verify_prior_capture(
     read: &mut impl Snapshot,
     previous_source: se_store::RecordId,
     wanted: &str,
     saved_session: &se_types::SessionId,
-) -> Result<()> {
+) -> Result<PriorCapture> {
     let prior = require_present(
         read.capture_source(previous_source).map_err(store_error)?,
         "ACP saved capture",
@@ -36,15 +42,41 @@ fn verify_prior_capture(
         .capture_outcome(previous_source, None)
         .map_err(store_error)?
     {
+        Read::Present { value }
+            if matches!(
+                &value.body,
+                EventBody::CaptureFailed {
+                    source,
+                    session,
+                    code,
+                    cause,
+                    ..
+                } if *source == previous_source
+                    && session == saved_session
+                    && se_types::is_acp_live_source_unavailable(*code, cause)
+            ) =>
+        {
+            if se_harness::observation::acp_crash_source_settled(
+                read,
+                previous_source,
+                saved_session,
+            )? {
+                Ok(PriorCapture::CrashLostLiveSource)
+            } else {
+                Err(replay_err(
+                    "The previous protocol capture is incomplete and did not settle at a completed turn before the host exited. Preserve its observed partial history and omit --resume for a separate conversation; interrupted input will not be replayed.",
+                ))
+            }
+        }
         Read::Present { value } if matches!(&value.body, EventBody::CaptureFailed { .. }) => {
             Err(replay_err(
                 "The previous protocol capture is incomplete. Preserve its observed partial history and omit --resume for a separate conversation; interrupted input will not be replayed.",
             ))
         }
         Read::Present { value } if matches!(&value.body, EventBody::CaptureVerified { source, session, .. } if *source == previous_source && session == saved_session) => {
-            Ok(())
+            Ok(PriorCapture::Complete)
         }
-        Read::Absent { .. } => Ok(()),
+        Read::Absent { .. } => Ok(PriorCapture::Complete),
         _ => Err(replay_err(
             "The original capture outcome is unavailable; no input was offered.",
         )),
@@ -102,6 +134,56 @@ fn collect_page_turns(
     Ok(selected)
 }
 
+fn append_replay_messages(
+    messages: &mut Vec<CapturedMessage>,
+    total: &mut usize,
+    selected: Vec<CapturedMessage>,
+) -> Result<()> {
+    for message in selected {
+        *total = total
+            .checked_add(
+                message.text.len() + message.role.len() + std::mem::size_of::<CapturedMessage>(),
+            )
+            .filter(|n| *n <= 8 * 1024 * 1024)
+            .ok_or_else(|| {
+                replay_err("eight-MiB complete-history bound reached; no suffix accepted")
+            })?;
+        messages.push(message);
+    }
+    Ok(())
+}
+
+fn replay_target(
+    plan: &LaunchPlan,
+) -> Result<Option<(String, se_types::SessionId, se_store::RecordId)>> {
+    let conversation = match &plan.conversation {
+        Read::Present { value } => value.as_str().to_owned(),
+        Read::Absent { .. } => return Ok(None),
+        Read::Unreadable { reason, .. } => return Err(error("ACP resume", reason)),
+        Read::Unknown { what } => return Err(error("ACP resume", what)),
+    };
+    let previous = se_core::scope::require_present(
+        plan.control.resume_session.clone(),
+        "ACP saved session",
+        "Restore its original session before loading it.",
+    )?;
+    let original = previous.original.as_deref().unwrap_or(&previous.current);
+    let EventBody::SessionPrepared {
+        session: previous_session,
+        ..
+    } = &original.body
+    else {
+        return Err(replay_err("original saved session unavailable"));
+    };
+    let previous_source =
+        process_commit::session_credential_id(previous_session, "capture-source")?;
+    Ok(Some((
+        conversation,
+        previous_session.clone(),
+        previous_source,
+    )))
+}
+
 impl LaunchCoordinator {
     pub(in crate::process) async fn canonical_replay(
         &self,
@@ -126,29 +208,12 @@ impl LaunchCoordinator {
         if !self.harness_for(plan.profile.provider)?.canonical_resume() {
             return Ok(None);
         }
-        let conversation = match &plan.conversation {
-            Read::Present { value } => value.as_str().to_owned(),
-            Read::Absent { .. } => return Ok(None),
-            Read::Unreadable { reason, .. } => return Err(error("ACP resume", reason)),
-            Read::Unknown { what } => return Err(error("ACP resume", what)),
+        let Some((conversation, previous_session, previous_source)) = replay_target(plan)? else {
+            return Ok(None);
         };
-        let previous = se_core::scope::require_present(
-            plan.control.resume_session.clone(),
-            "ACP saved session",
-            "Restore its original session before loading it.",
-        )?;
-        let original = previous.original.as_deref().unwrap_or(&previous.current);
-        let EventBody::SessionPrepared {
-            session: previous_session,
-            ..
-        } = &original.body
-        else {
-            return Err(replay_err("original saved session unavailable"));
-        };
-        let previous_source =
-            process_commit::session_credential_id(previous_session, "capture-source")?;
         let provider = plan.profile.provider;
         let (mut after, mut messages, mut total, mut rows) = (None, Vec::new(), 0usize, 0usize);
+        let mut prior_capture = PriorCapture::Complete;
         let mut cursors = std::collections::BTreeSet::new();
         loop {
             let (agent, wanted, saved_session, cursor) = (
@@ -158,15 +223,22 @@ impl LaunchCoordinator {
                 after.clone(),
             );
             let budget = deadline.remaining()?.min(std::time::Duration::from_secs(5));
-            let (page, selected) = self
+            let (page, selected, page_prior) = self
                 .store
                 .read(admission.clone(), deadline, move |cx| {
                     // Each page is its own snapshot: a captain's resume is
                     // rechecked and admitted to this agent's capture only.
                     cx.read.admit_resume(agent.clone()).map_err(store_error)?;
-                    if cursor.is_none() {
-                        verify_prior_capture(cx.read, previous_source, &wanted, &saved_session)?;
-                    }
+                    let page_prior = if cursor.is_none() {
+                        Some(verify_prior_capture(
+                            cx.read,
+                            previous_source,
+                            &wanted,
+                            &saved_session,
+                        )?)
+                    } else {
+                        None
+                    };
                     let page = cx
                         .read
                         .conversation_turns(
@@ -186,31 +258,27 @@ impl LaunchCoordinator {
                         )
                         .map_err(store_error)?;
                     let selected = collect_page_turns(cx.read, page.items(), provider, &wanted)?;
-                    Ok((page, selected))
+                    Ok((page, selected, page_prior))
                 })
                 .await?;
-            rows += page.items().len();
-            for message in selected {
-                total = total
-                    .checked_add(
-                        message.text.len()
-                            + message.role.len()
-                            + std::mem::size_of::<CapturedMessage>(),
-                    )
-                    .filter(|n| *n <= 8 * 1024 * 1024)
-                    .ok_or_else(|| {
-                        replay_err("eight-MiB complete-history bound reached; no suffix accepted")
-                    })?;
-                messages.push(message);
+            if let Some(found) = page_prior {
+                prior_capture = found;
             }
+            rows += page.items().len();
             if rows > 10000 {
                 return Err(replay_err(
                     "ten-thousand-row read bound reached; no input offered",
                 ));
             }
+            append_replay_messages(&mut messages, &mut total, selected)?;
             let Some(next) = page.next().cloned() else {
                 if !page.window().complete() {
                     return Err(replay_err("history ended without a complete window"));
+                }
+                if prior_capture == PriorCapture::CrashLostLiveSource && messages.is_empty() {
+                    return Err(replay_err(
+                        "The previous protocol capture is incomplete and no completed turns were committed before the host exited. Omit --resume for a separate conversation; interrupted input will not be replayed.",
+                    ));
                 }
                 return Ok(Some(messages));
             };
@@ -221,5 +289,37 @@ impl LaunchCoordinator {
             }
             after = Some(next);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn live_source_unavailable_sentinel_matches_exact_error_body() {
+        let exact =
+            se_core::scope::unreadable("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE);
+        assert!(se_types::is_acp_live_source_unavailable(
+            exact.code(),
+            &exact.body.message()
+        ));
+        let legacy = super::error("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE);
+        assert!(se_types::is_acp_live_source_unavailable(
+            legacy.code(),
+            &legacy.body.message()
+        ));
+        let other = se_core::scope::unreadable(
+            "ACP final capture",
+            "The native provider exited before the original prompt completed.",
+        );
+        assert!(!se_types::is_acp_live_source_unavailable(
+            other.code(),
+            &other.body.message()
+        ));
+        let wrong_code =
+            se_types::SeError::invalid("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE);
+        assert!(!se_types::is_acp_live_source_unavailable(
+            wrong_code.code(),
+            &wrong_code.body.message()
+        ));
     }
 }

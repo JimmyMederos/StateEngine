@@ -51,6 +51,111 @@ impl SqliteSnapshot {
         }
         Ok(Read::Present { value: event })
     }
+    pub(super) fn read_capture_failures(
+        &self,
+        source: RecordId,
+    ) -> StoreResult<Read<Vec<StoredEvent>>> {
+        let record = match self.read_capture_source(source)? {
+            Read::Present { value } => value,
+            Read::Absent { .. } => {
+                return Err(fail(
+                    StoreErrorCode::ReferenceMissing,
+                    "capture source is absent; no final outcome can be inferred",
+                ));
+            }
+            _ => {
+                return Err(fail(
+                    StoreErrorCode::ProjectionInconsistent,
+                    "capture source is unavailable",
+                ));
+            }
+        };
+        let original = record.original.as_deref().unwrap_or(&record.current);
+        let EventBody::CaptureSource { session, .. } = &original.body else {
+            return Err(fail(
+                StoreErrorCode::ProjectionInconsistent,
+                "capture source original registration is unavailable",
+            ));
+        };
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let id = key(&self.db, "session", session.as_str(), &scope, false)?;
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT seq FROM events INDEXED BY events_session_seq WHERE project_id=? AND session_id=? AND seq>? AND kind='capture.failed' ORDER BY seq DESC LIMIT 65",
+            )
+            .map_err(|error| self.read_sql(error))?;
+        let seqs: Vec<i64> = stmt
+            .query_map(
+                crate::sql_value::sql_params![
+                    self.project_bytes()?,
+                    id,
+                    record.current.position.sequence()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|error| self.read_sql(error))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| self.read_sql(error))?;
+        if seqs.len() > 64 {
+            return Ok(Read::Unknown {
+                what: "more than 64 capture.failed outcomes exist after the source cursor".into(),
+            });
+        }
+        let mut events = Vec::with_capacity(seqs.len());
+        for seq in seqs {
+            let event = self.record(seq)?;
+            if !matches!(
+                &event.body,
+                EventBody::CaptureFailed {
+                    source: found,
+                    session: recorded,
+                    ..
+                } if *found == source && recorded == session
+            ) {
+                return Err(fail(
+                    StoreErrorCode::ProjectionInconsistent,
+                    "capture failure differs from the exact protected source/session",
+                ));
+            }
+            events.push(event);
+        }
+        Ok(Read::Present { value: events })
+    }
+    pub(super) fn read_capture_source_process_exited(&self, source: RecordId) -> StoreResult<bool> {
+        let record = match self.read_capture_source(source)? {
+            Read::Present { value } => value,
+            Read::Absent { .. } => return Ok(false),
+            Read::Unreadable { reason, .. } | Read::Unknown { what: reason } => {
+                return Err(crate::error::fail(StoreErrorCode::Unreadable, reason));
+            }
+        };
+        let original = record.original.as_deref().unwrap_or(&record.current);
+        let EventBody::CaptureSource { session, .. } = &original.body else {
+            return Ok(false);
+        };
+        let scope = scope_key(&self.db, &self.scope.admission.scope, false)?;
+        let id = key(&self.db, "session", session.as_str(), &scope, false)?;
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT h.state, h.ownership_released FROM process_data d CROSS JOIN processes h ON h.project_id=? AND h.process_id=d.process_id AND h.last_seq=d.event_seq WHERE d.target_session_id=? LIMIT 65",
+            )
+            .map_err(|error| self.read_sql(error))?;
+        let rows: Vec<(String, bool)> = stmt
+            .query_map(
+                crate::sql_value::sql_params![self.project_bytes()?, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| self.read_sql(error))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| self.read_sql(error))?;
+        Ok(!rows.is_empty()
+            && rows.len() <= 64
+            && rows
+                .iter()
+                .all(|(state, released)| state == "exited" && !released))
+    }
     pub(super) fn session_visible(
         &self,
         session: &SessionId,

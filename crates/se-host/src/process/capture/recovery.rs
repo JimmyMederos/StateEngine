@@ -17,7 +17,8 @@ impl LaunchCoordinator {
             work.meta.provider,
             se_store::Provider::Grapt | se_store::Provider::Acp
         );
-        let failure = self
+        let is_acp = work.meta.provider == se_store::Provider::Acp;
+        let (failure, acp_crash_resumable) = self
             .store
             .read(work.cleanup_admission.clone(), deadline, move |cx| {
                 let outcome = cx
@@ -41,19 +42,29 @@ impl LaunchCoordinator {
                         code,
                         cause,
                         ..
-                    }) if *source == source_id && found == &session => Ok(Some(
-                        error("retained final capture", format!("{code:?}: {cause}")).body,
-                    )),
+                    }) if *source == source_id && found == &session => {
+                        let resumable = is_acp
+                            && se_types::is_acp_live_source_unavailable(*code, cause)
+                            && se_harness::observation::acp_crash_source_settled(
+                                cx.read, source_id, &session,
+                            )?;
+                        Ok((
+                            Some(
+                                error("retained final capture", format!("{code:?}: {cause}")).body,
+                            ),
+                            resumable,
+                        ))
+                    }
                     Some(EventBody::CaptureVerified {
                         source,
                         session: found,
                         ..
-                    }) if *source == source_id && found == &session => Ok(None),
+                    }) if *source == source_id && found == &session => Ok((None, false)),
                     None if requires_verification => Err(error(
                         "retained final capture",
                         "no EOF verification exists for the original authenticated source",
                     )),
-                    None => Ok(None),
+                    None => Ok((None, false)),
                     _ => Err(error(
                         "retained final capture",
                         "the exact session/source diagnostic",
@@ -63,6 +74,7 @@ impl LaunchCoordinator {
             .await?;
         work.capture.flushed = failure.is_none();
         work.capture.failure = failure;
+        work.capture.acp_crash_resumable = acp_crash_resumable;
         Ok(())
     }
 }

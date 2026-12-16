@@ -113,6 +113,9 @@ pub(super) struct Capture {
     pub flushed: bool,
     /// The original service is gone, so its capture can never be completed.
     pub service_lost: bool,
+    /// True only when an ACP session lost its live pipe after a witnessed exit
+    /// with a durably settled completed turn and no other capture failure.
+    pub acp_crash_resumable: bool,
     pub failure: Option<se_types::ErrorBody>,
     pub last_event: Option<se_types::EventId>,
     pub transcript: Option<crate::TranscriptPin>,

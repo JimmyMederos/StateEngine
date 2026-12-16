@@ -480,6 +480,12 @@ pub trait Snapshot {
         source: RecordId,
         kind: Option<EventKind>,
     ) -> StoreResult<Read<StoredEvent>>;
+    /// Bounded list of `CaptureFailed` outcomes after this source's current cursor,
+    /// newest first (`Read::Unknown` if more than 64 exist so callers fail closed).
+    fn capture_failures(&mut self, source: RecordId) -> StoreResult<Read<Vec<StoredEvent>>>;
+    /// True only when the session bound to `source` has at least one recorded
+    /// process and every recorded process reached `exited` without ownership release.
+    fn capture_source_process_exited(&mut self, source: RecordId) -> StoreResult<bool>;
     /// Launch/stop metadata for one agent under self, owner or creator control.
     /// A creator needs its current can-create grant and the target's immutable
     /// direct created_by, both read in this snapshot; other private reads are
