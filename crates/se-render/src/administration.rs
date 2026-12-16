@@ -56,7 +56,10 @@ pub fn config(value: &AgentConfigReceipt, out: &mut impl Write) -> io::Result<()
             "Original receipt replayed; the value above belongs to that recorded change."
         )?;
     }
-    if let Some(active) = &value.active_session_profile {
+    if !matches!(value.commit.state, se_types::CommitState::Replayed)
+        && value.current_revision == value.revision
+        && let Some(active) = &value.active_session_profile
+    {
         match active {
             se_types::Read::Present { value: live }
                 if Some(live.as_str()) != value.value.as_str() =>

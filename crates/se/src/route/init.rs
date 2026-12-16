@@ -124,11 +124,13 @@ fn prepare_input(
         .transpose()?;
     Ok((configuration, repository, adoption))
 }
-/// A non-default preset is saved as the named profile of the same name,
-/// written on first use. An owner's own profile by that name must give it.
+/// Ensure built-in preset profiles within `[delegation].max_preset` exist.
+/// When `--preset` is given, also verify and select it as the home default.
 fn preset_profile(configuration: &mut ConfigFile, input: &ProjectInit) -> Result<()> {
     if let Some(preset) = input.preset {
         project::ensure_preset_profile(configuration, input.provider, preset)?;
+    } else {
+        project::ensure_builtin_profiles(configuration);
     }
     Ok(())
 }

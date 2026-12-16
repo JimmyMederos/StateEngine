@@ -134,15 +134,23 @@ fn crew_state_with(state: &AgentStateView, approval_label: &str) -> String {
 }
 
 pub(crate) fn live_profile_mismatch_note(row: &AgentRow) -> Option<String> {
-    let live = matches!(
+    if !matches!(
         row.session.state.as_str(),
         "running" | "starting" | "stopping"
-    )
-    .then_some(row.session.permission_profile.as_deref())
-    .flatten()
-    .filter(|live| *live != row.profile)?;
-    Some(format!(
-        " (applies at next launch; the running session is still {})",
-        terminal::line(live)
-    ))
+    ) {
+        return None;
+    }
+    match row.session.permission_profile.as_ref()? {
+        se_types::Read::Present { value: live } if live != &row.profile => Some(format!(
+            " (applies at next launch; the running session is still {})",
+            terminal::line(live)
+        )),
+        se_types::Read::Unknown { .. } => Some(
+            " (launch-time profile unrecorded; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        se_types::Read::Unreadable { .. } => Some(
+            " (running session profile unreadable; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        se_types::Read::Present { .. } | se_types::Read::Absent { .. } => None,
+    }
 }

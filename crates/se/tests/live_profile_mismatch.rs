@@ -199,7 +199,11 @@ for raw in sys.stdin:
         );
         let show_match_json = run_se_json(&home, &repo2, &["agent", "show", "main"])?;
         assert_eq!(
-            show_match_json["agent"]["value"]["session"]["permission_profile"],
+            show_match_json["agent"]["value"]["session"]["permission_profile"]["state"],
+            "present"
+        );
+        assert_eq!(
+            show_match_json["agent"]["value"]["session"]["permission_profile"]["value"],
             "full"
         );
 
@@ -242,7 +246,11 @@ for raw in sys.stdin:
         let show_mismatch_json = run_se_json(home, repo, &["agent", "show", "main"])?;
         assert_eq!(show_mismatch_json["agent"]["value"]["profile"], "locked");
         assert_eq!(
-            show_mismatch_json["agent"]["value"]["session"]["permission_profile"],
+            show_mismatch_json["agent"]["value"]["session"]["permission_profile"]["state"],
+            "present"
+        );
+        assert_eq!(
+            show_mismatch_json["agent"]["value"]["session"]["permission_profile"]["value"],
             "full"
         );
 
@@ -274,10 +282,46 @@ for raw in sys.stdin:
         let cfg_set_json = run_se_json(
             home,
             repo,
-            &["config", "set", "agent.main.profile", "locked"],
+            &[
+                "config",
+                "set",
+                "agent.main.profile",
+                "locked",
+                "--key",
+                "profile-replay-check",
+            ],
         )?;
         assert_eq!(cfg_set_json["active_session_profile"]["state"], "present");
         assert_eq!(cfg_set_json["active_session_profile"]["value"], "full");
+        assert_replay_omits_next_launch_note(home, repo)?;
+        Ok(())
+    }
+
+    fn assert_replay_omits_next_launch_note(home: &Path, repo: &Path) -> Check {
+        run_se_ok(home, repo, &["config", "set", "agent.main.profile", "full"])?;
+        let args = [
+            "config",
+            "set",
+            "agent.main.profile",
+            "locked",
+            "--key",
+            "profile-replay-check",
+        ];
+        let replayed_plain = run_se_ok(home, repo, &args)?;
+        assert!(
+            !replayed_plain.contains("Applies at next launch"),
+            "replayed config set must not print stale next-launch note:\n{replayed_plain}"
+        );
+        let replayed_json = run_se_json(home, repo, &args)?;
+        assert!(
+            replayed_json.get("active_session_profile").is_none(),
+            "replayed config set JSON must omit active_session_profile: {replayed_json}"
+        );
+        run_se_ok(
+            home,
+            repo,
+            &["config", "set", "agent.main.profile", "locked"],
+        )?;
         Ok(())
     }
 
@@ -314,7 +358,11 @@ for raw in sys.stdin:
         );
         let show_after_json = run_se_json(home, repo, &["agent", "show", "main"])?;
         assert_eq!(
-            show_after_json["agent"]["value"]["session"]["permission_profile"],
+            show_after_json["agent"]["value"]["session"]["permission_profile"]["state"],
+            "present"
+        );
+        assert_eq!(
+            show_after_json["agent"]["value"]["session"]["permission_profile"]["value"],
             "locked"
         );
         Ok(())

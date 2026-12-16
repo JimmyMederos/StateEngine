@@ -469,15 +469,11 @@ pub fn verify_saved_agent(row: &super::AgentRow, input: &super::ProjectInit) -> 
     Ok(())
 }
 
-/// Ensure `configuration` defines a valid profile for `preset` within
-/// `[delegation].max_preset`. Returns `true` when `configuration` was modified.
-pub fn ensure_preset_profile(
-    configuration: &mut se_config::config_policy::ConfigFile,
-    provider: Option<se_types::Provider>,
-    preset: se_config::config_policy::Preset,
-) -> Result<bool> {
+/// Insert any missing built-in preset profiles (`locked`, `default`, `full`)
+/// at or below `[delegation].max_preset` without altering existing profiles,
+/// provider defaults, or delegation shorthands.
+pub fn ensure_builtin_profiles(configuration: &mut se_config::config_policy::ConfigFile) -> bool {
     use se_config::config_policy::Preset;
-    configuration.require_within_max_preset(preset, "project.init")?;
     let mut changed = false;
     for built_in in [Preset::Locked, Preset::Default, Preset::Full] {
         if configuration
@@ -487,23 +483,42 @@ pub fn ensure_preset_profile(
         {
             continue;
         }
-        let legacy_full = preset == Preset::Full
-            && built_in == Preset::Full
-            && configuration.profiles.get("full").is_some_and(|p| {
-                !p.bypass
-                    && !p.network
-                    && !p.git_write
-                    && p.approval.is_none()
-                    && p.sandbox == se_config::config_policy::Sandbox::WorkspaceWrite
-                    && p.preset == Some(Preset::Full)
-            });
-        if !configuration.profiles.contains_key(built_in.name()) || legacy_full {
+        if !configuration.profiles.contains_key(built_in.name()) {
             configuration.profiles.insert(
                 built_in.name().into(),
                 se_config::config_policy::Profile::for_preset(built_in),
             );
             changed = true;
         }
+    }
+    changed
+}
+
+/// Ensure `configuration` defines built-in profiles within `[delegation].max_preset`
+/// and selects `preset` as the home default. Returns `true` when modified.
+pub fn ensure_preset_profile(
+    configuration: &mut se_config::config_policy::ConfigFile,
+    provider: Option<se_types::Provider>,
+    preset: se_config::config_policy::Preset,
+) -> Result<bool> {
+    use se_config::config_policy::Preset;
+    configuration.require_within_max_preset(preset, "project.init")?;
+    let mut changed = ensure_builtin_profiles(configuration);
+    let legacy_full = preset == Preset::Full
+        && configuration.profiles.get("full").is_some_and(|p| {
+            !p.bypass
+                && !p.network
+                && !p.git_write
+                && p.approval.is_none()
+                && p.sandbox == se_config::config_policy::Sandbox::WorkspaceWrite
+                && p.preset == Some(Preset::Full)
+        });
+    if legacy_full {
+        configuration.profiles.insert(
+            Preset::Full.name().into(),
+            se_config::config_policy::Profile::for_preset(Preset::Full),
+        );
+        changed = true;
     }
     let resolved =
         configuration.resolve_profile(preset.name(), provider.unwrap_or_default(), true)?;

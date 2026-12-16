@@ -98,7 +98,7 @@ fn join_shared_runtime(
     row: &mut AgentRow,
     observed: &std::result::Result<Vec<&AgentRow>, &SeError>,
 ) {
-    join_pending_approvals(row, observed);
+    join_session_observations(row, observed);
     if row.provider == se_types::Provider::Grapt {
         return;
     }
@@ -119,17 +119,32 @@ fn join_shared_runtime(
     };
     row.merge_context(live);
 }
-fn join_pending_approvals(
+fn join_session_observations(
     row: &mut AgentRow,
     observed: &std::result::Result<Vec<&AgentRow>, &SeError>,
 ) {
-    if let Ok(rows) = observed
-        && let Some(other) = rows
-            .iter()
-            .find(|other| other.id == row.id && other.session.session_id == row.session.session_id)
-    {
-        row.pending_approvals = other.pending_approvals.clone();
-        row.session.permission_profile = other.session.permission_profile.clone();
+    match observed {
+        Ok(rows) => {
+            if let Some(other) = rows.iter().find(|other| {
+                other.id == row.id && other.session.session_id == row.session.session_id
+            }) {
+                row.pending_approvals = other.pending_approvals.clone();
+                row.session.permission_profile = other.session.permission_profile.clone();
+            }
+        }
+        Err(error)
+            if matches!(
+                row.session.state.as_str(),
+                "running" | "starting" | "stopping"
+            ) =>
+        {
+            row.session.permission_profile = Some(Read::Unreadable {
+                source: "active session profile".into(),
+                reason: error.to_string(),
+                error: Some(Box::new(error.body.clone())),
+            });
+        }
+        Err(_) => {}
     }
 }
 /// Preserve the CLI's independent native observation and join only the same

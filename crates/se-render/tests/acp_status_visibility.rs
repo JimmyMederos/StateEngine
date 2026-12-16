@@ -532,7 +532,9 @@ fn live_profile_mismatch_renders_on_show_status_and_list() -> Check {
 
     let mut row = acp_row("idle", None, None, "idle", 0)?;
     row.profile = "locked".into();
-    row.session.permission_profile = Some("full".into());
+    row.session.permission_profile = Some(Read::Present {
+        value: "full".into(),
+    });
 
     let project_id = ProjectId::from_parts(1, [2; 10])?;
     let window: Window = serde_json::from_value(json!({
@@ -599,6 +601,56 @@ fn live_profile_mismatch_renders_on_show_status_and_list() -> Check {
             "saved profile locked (applies at next launch; the running session is still full)"
         ),
         "agent list missing live mismatch note:\n{list_text}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn recovered_unreadable_and_stopped_profile_rendering() -> Check {
+    use se_core::ops::AgentStatusOutput;
+
+    let mut row = acp_row("idle", None, None, "idle", 0)?;
+    row.profile = "locked".into();
+    let mut recovered = row.clone();
+    recovered.session.permission_profile = Some(Read::Unknown {
+        what: "recovered".into(),
+    });
+    let mut buf = Vec::new();
+    se_render::output(
+        &AnyOutput::from(AgentStatusOutput {
+            agent: Read::Present { value: recovered },
+        }),
+        false,
+        false,
+        &mut buf,
+    )?;
+    let recovered_text = String::from_utf8(buf)?;
+    assert!(
+        recovered_text.contains("launch-time profile unrecorded")
+            && recovered_text.contains("keeps its launch-time permissions until restarted"),
+        "recovered session must disclose unknown launch-time profile:\n{recovered_text}"
+    );
+
+    let mut unreadable = row.clone();
+    unreadable.session.permission_profile = Some(Read::Unreadable {
+        source: "active session profile".into(),
+        reason: "poisoned".into(),
+        error: None,
+    });
+    let mut buf = Vec::new();
+    se_render::output(
+        &AnyOutput::from(AgentStatusOutput {
+            agent: Read::Present { value: unreadable },
+        }),
+        false,
+        false,
+        &mut buf,
+    )?;
+    let unreadable_text = String::from_utf8(buf)?;
+    assert!(
+        unreadable_text.contains("running session profile unreadable"),
+        "unreadable live profile must be disclosed:\n{unreadable_text}"
     );
 
     let mut stopped = row;
@@ -683,11 +735,30 @@ fn config_set_receipt_renders_live_session_profile_notes() -> Check {
         value: "locked".into(),
     });
     let mut buf = Vec::new();
-    se_render::output(&AnyOutput::from(receipt), false, false, &mut buf)?;
+    se_render::output(&AnyOutput::from(receipt.clone()), false, false, &mut buf)?;
     let same_text = String::from_utf8(buf)?;
     assert!(
         !same_text.contains("Applies at next launch"),
         "matching live profile should omit mismatch note:\n{same_text}"
+    );
+
+    receipt.active_session_profile = Some(Read::Present {
+        value: "full".into(),
+    });
+    let mut replayed = receipt.clone();
+    replayed.commit.state = CommitState::Replayed;
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(replayed), false, false, &mut buf)?;
+    assert!(
+        !String::from_utf8(buf)?.contains("Applies at next launch"),
+        "replayed receipt must omit next-launch note"
+    );
+    receipt.current_revision = 3;
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(receipt), false, false, &mut buf)?;
+    assert!(
+        !String::from_utf8(buf)?.contains("Applies at next launch"),
+        "superseded receipt must omit next-launch note"
     );
     Ok(())
 }

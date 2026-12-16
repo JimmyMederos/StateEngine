@@ -12,15 +12,26 @@ use se_core::{ops::project, scope};
 use se_types::{Provider, Result};
 use std::path::Path;
 
+fn apply_init_profiles(
+    config: &mut ConfigFile,
+    provider: Option<Provider>,
+    preset: Option<Preset>,
+) -> Result<bool> {
+    match preset {
+        Some(preset) => project::ensure_preset_profile(config, provider, preset),
+        None => Ok(project::ensure_builtin_profiles(config)),
+    }
+}
+
 pub(crate) async fn ensure_preset_for_owner(
     context: &ExecutionContext,
     provider: Option<Provider>,
-    preset: Preset,
+    preset: Option<Preset>,
     current: &ConfigFile,
     deadline: &Deadline,
 ) -> Result<(ConfigFile, bool)> {
     let mut check = current.clone();
-    if !project::ensure_preset_profile(&mut check, provider, preset)? {
+    if !apply_init_profiles(&mut check, provider, preset)? {
         return Ok((current.clone(), false));
     }
     let (state_dir, live, custody) = (
@@ -41,7 +52,7 @@ fn ensure_preset_blocking(
     live: &LiveConfig,
     custody: Option<&dyn CustodyExecutor>,
     provider: Option<Provider>,
-    preset: Preset,
+    preset: Option<Preset>,
 ) -> Result<(ConfigFile, bool)> {
     let _write_guard = live.lock_write()?;
     let path = live
@@ -50,7 +61,7 @@ fn ensure_preset_blocking(
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("preset configuration", &e.to_string()))?;
     let (mut observed, prior) = load_observed_config(&mut pin)?;
-    let changed = project::ensure_preset_profile(&mut observed, provider, preset)?;
+    let changed = apply_init_profiles(&mut observed, provider, preset)?;
     let published = if changed {
         let encoded = toml::to_string_pretty(&observed)
             .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?;
@@ -124,15 +135,18 @@ pub(crate) async fn prepare_init_configuration(
             .await?;
         }
     }
-    if let Some(preset) = input.preset {
-        let (updated, persisted) =
-            ensure_preset_for_owner(context, input.provider, preset, &configuration, deadline)
-                .await?;
-        if persisted {
-            changed.push("persisted the setup configuration".into());
-        }
-        configuration = updated;
+    let (updated, persisted) = ensure_preset_for_owner(
+        context,
+        input.provider,
+        input.preset,
+        &configuration,
+        deadline,
+    )
+    .await?;
+    if persisted {
+        changed.push("persisted the setup configuration".into());
     }
+    configuration = updated;
     validate_harness(&configuration, input)?;
     Ok(configuration)
 }

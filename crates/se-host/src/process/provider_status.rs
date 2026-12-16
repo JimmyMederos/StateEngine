@@ -71,36 +71,11 @@ impl LaunchCoordinator {
         }
         Read::Present { value }
     }
-    fn observe_session_profile(&self, row: &mut AgentRow) {
-        let Some(session) = &row.session.session_id else {
-            return;
-        };
-        if !matches!(
-            row.session.state.as_str(),
-            "running" | "starting" | "stopping"
-        ) {
-            return;
-        }
-        let Ok(jobs) = self.jobs.0.lock() else {
-            return;
-        };
-        if let Some(profile) = jobs
-            .values()
-            .find(|job| {
-                !job.settled.load(Ordering::Acquire)
-                    && &job.session == session
-                    && job.target.1 == row.id
-            })
-            .and_then(|job| job.plan.as_ref())
-            .map(|plan| plan.resolved.name.clone())
-        {
-            row.session.permission_profile = Some(profile);
-        }
-    }
-    pub(super) fn live_session_profile(
+    fn lookup_session_profile(
         &self,
-        project: &se_types::ProjectId,
+        project: Option<&se_types::ProjectId>,
         agent: &se_types::AgentId,
+        session: Option<&se_types::SessionId>,
     ) -> Result<crate::ActiveSessionProfile> {
         let jobs = self
             .jobs
@@ -110,13 +85,14 @@ impl LaunchCoordinator {
         let mut matched = None::<Option<String>>;
         for job in jobs.values() {
             if job.settled.load(Ordering::Acquire)
-                || &job.target.0 != project
                 || &job.target.1 != agent
+                || project.is_some_and(|p| &job.target.0 != p)
+                || session.is_some_and(|s| &job.session != s)
             {
                 continue;
             }
             if let Ok(state) = job.state.try_lock()
-                && state.retirement.session_retired
+                && (state.retirement.session_retired || state.retirement.process_retired)
             {
                 continue;
             }
@@ -132,6 +108,40 @@ impl LaunchCoordinator {
             Some(Some(profile)) => crate::ActiveSessionProfile::Running(profile),
             Some(None) => crate::ActiveSessionProfile::RunningUnknown,
         })
+    }
+    fn observe_session_profile(&self, row: &mut AgentRow) {
+        let Some(session) = &row.session.session_id else {
+            return;
+        };
+        if !matches!(
+            row.session.state.as_str(),
+            "running" | "starting" | "stopping"
+        ) {
+            return;
+        }
+        row.session.permission_profile =
+            match self.lookup_session_profile(None, &row.id, Some(session)) {
+                Ok(crate::ActiveSessionProfile::None) => None,
+                Ok(crate::ActiveSessionProfile::Running(profile)) => {
+                    Some(Read::Present { value: profile })
+                }
+                Ok(crate::ActiveSessionProfile::RunningUnknown) => Some(Read::Unknown {
+                    what: "the running session keeps its launch-time permissions until restarted"
+                        .into(),
+                }),
+                Err(failure) => Some(Read::Unreadable {
+                    source: "active session profile".into(),
+                    reason: failure.to_string(),
+                    error: Some(Box::new(failure.body)),
+                }),
+            };
+    }
+    pub(super) fn live_session_profile(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+    ) -> Result<crate::ActiveSessionProfile> {
+        self.lookup_session_profile(Some(project), agent, None)
     }
     fn observe_provider_row(&self, row: &mut AgentRow) {
         self.observe_session_profile(row);

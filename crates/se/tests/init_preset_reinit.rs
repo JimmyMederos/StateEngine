@@ -613,3 +613,62 @@ fn live_host_upgrades_legacy_non_bypass_full_profile_on_explicit_init() -> Check
     run_se_ok(root.path(), &home, &repo, &["down"])?;
     Ok(())
 }
+
+#[test]
+fn plain_reinit_backfills_missing_builtin_profiles_without_changing_defaults() -> Check {
+    let root = TempRoot::new("init-plain-backfill")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    let cfg_path = home.join("config.toml");
+    let mut cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    cfg.profiles.remove("locked");
+    cfg.profiles.remove("full");
+    let mut raw = toml::to_string_pretty(&cfg)?;
+    raw.push_str("\n[delegation]\nallow = [\"claude\"]\n");
+    fs::write(&cfg_path, raw)?;
+
+    // Plain `se init` adds missing built-ins without changing main, defaults, or delegation shorthands.
+    run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    let after: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    for name in ["locked", "default", "full"] {
+        assert!(
+            after.profiles.contains_key(name),
+            "missing [profiles.{name}]"
+        );
+    }
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "default");
+    assert_eq!(
+        after
+            .providers
+            .get(se_config::config_policy::Provider::Claude)
+            .profile,
+        "default"
+    );
+    assert!(
+        after
+            .delegation
+            .is_allowed(se_config::config_policy::Provider::Claude, "default")
+            && !after
+                .delegation
+                .is_allowed(se_config::config_policy::Provider::Claude, "full"),
+        "plain re-init must not widen delegation shorthand to full"
+    );
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["config", "set", "agent.main.profile", "locked"],
+    )?;
+    assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+    Ok(())
+}

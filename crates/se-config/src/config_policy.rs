@@ -457,7 +457,7 @@ impl ConfigFile {
                             subject: "profile".into(),
                             reason: "saved named profile is absent".into(),
                             next_step: format!(
-                                "Define [profiles.{name}] in config.toml or run `se init --preset {name}` to create the built-in profiles, then retry."
+                                "Define [profiles.{name}] in config.toml or run `se init` to add missing built-in profiles within [delegation].max_preset, then retry."
                             ),
                         },
                     ))

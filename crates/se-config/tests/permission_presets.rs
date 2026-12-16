@@ -239,8 +239,8 @@ fn absent_builtin_profile_error_mentions_init_preset_recovery()
             "{name}: {text}"
         );
         assert!(
-            text.contains(&format!("se init --preset {name}")),
-            "{name}: expected init --preset recovery in {text}"
+            text.contains("`se init`") && !text.contains("--preset"),
+            "{name}: expected plain `se init` recovery without `--preset` in {text}"
         );
     }
     Ok(())

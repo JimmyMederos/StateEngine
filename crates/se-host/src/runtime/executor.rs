@@ -395,6 +395,8 @@ async fn finish_commit(
     .map_err(|error| committed.response_error(error))?;
     if let AnyOutput::ConfigSet(receipt) = &mut output
         && receipt.value.key.ends_with(".profile")
+        && !matches!(receipt.value.commit.state, se_types::CommitState::Replayed)
+        && receipt.value.current_revision == receipt.value.revision
         && let Some(custody) = custody
     {
         receipt.value.active_session_profile = match custody

@@ -64,9 +64,6 @@ impl ExecutionContext {
             .await
     }
 }
-/// The launch/stop/remove coordinator's entry: it resolves a core custody plan
-/// (native effects plus their FULL commits) for one admitted caller. Installed
-/// through `HostedRuntime::install_custody`; absent, custody plans refuse.
 /// Active launch-time permission profile of an unsettled managed session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActiveSessionProfile {
@@ -75,6 +72,9 @@ pub enum ActiveSessionProfile {
     RunningUnknown,
 }
 
+/// The launch/stop/remove coordinator's entry: it resolves a core custody plan
+/// (native effects plus their FULL commits) for one admitted caller. Installed
+/// through `HostedRuntime::install_custody`; absent, custody plans refuse.
 pub trait CustodyExecutor: Send + Sync {
     /// The registered native process may recover its two session credentials.
     fn rebind<'a>(
