@@ -365,6 +365,41 @@ fn non_main_and_custom_profile_notes_point_to_config_set() -> Result<(), Box<dyn
     Ok(())
 }
 
+fn render_delegate_capped(
+    provider: Provider,
+    preset: Preset,
+    max_preset: Option<Preset>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let sandbox = if preset == Preset::Locked {
+        EffectiveSandbox::ReadOnly
+    } else {
+        EffectiveSandbox::WorkspaceWrite
+    };
+    let del: AnyOutput = DelegateStartOutput {
+        agent_id: AgentId::from_parts(1_700_000_000_000, [7; 10])?,
+        name: "helper".into(),
+        session_id: SessionId::from_parts(1_700_000_000_000, [8; 10])?,
+        provider,
+        model: None,
+        profile: preset.name().into(),
+        permission_profile: Some(ResolvedProfile {
+            name: preset.name().into(),
+            sandbox,
+            approval: Approval::Never,
+            network: false,
+            bypass: false,
+            preset,
+        }),
+        max_preset,
+        ttl_seconds: 1800,
+        handoff_included: false,
+    }
+    .into();
+    let mut buf = Vec::new();
+    se_render::output(&del, false, false, &mut buf)?;
+    Ok(String::from_utf8(buf)?)
+}
+
 #[test]
 fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std::error::Error>> {
     let capped_default = render_launch_capped(
@@ -382,7 +417,6 @@ fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std:
             && !capped_default.contains("use the full profile"),
         "max_preset=default must not suggest full:\n{capped_default}"
     );
-
     let capped_locked = render_launch_capped(
         Provider::Codex,
         "headless",
@@ -397,34 +431,18 @@ fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std:
             && !capped_locked.contains("config set"),
         "max_preset=locked must state cap without invalid switch commands:\n{capped_locked}"
     );
-
-    let del: AnyOutput = DelegateStartOutput {
-        agent_id: AgentId::from_parts(1_700_000_000_000, [7; 10])?,
-        name: "helper".into(),
-        session_id: SessionId::from_parts(1_700_000_000_000, [8; 10])?,
-        provider: Provider::Codex,
-        model: None,
-        profile: "default".into(),
-        permission_profile: Some(ResolvedProfile {
-            name: "default".into(),
-            sandbox: EffectiveSandbox::WorkspaceWrite,
-            approval: Approval::Never,
-            network: false,
-            bypass: false,
-            preset: Preset::Default,
-        }),
-        max_preset: Some(Preset::Default),
-        ttl_seconds: 1800,
-        handoff_included: false,
-    }
-    .into();
-    let mut buf = Vec::new();
-    se_render::output(&del, false, false, &mut buf)?;
-    let del_text = String::from_utf8(buf)?;
+    let del_text = render_delegate_capped(Provider::Codex, Preset::Default, Some(Preset::Default))?;
     assert!(
         del_text.contains("commit from your terminal")
             && !del_text.contains("use the full profile"),
         "codex delegate under max_preset=default must not suggest full:\n{del_text}"
+    );
+    let locked_del =
+        render_delegate_capped(Provider::Claude, Preset::Locked, Some(Preset::Locked))?;
+    assert!(
+        locked_del.contains("Capped at locked by [delegation].max_preset.")
+            && !locked_del.contains("Choose another profile"),
+        "capped locked delegate must report max_preset cap:\n{locked_del}"
     );
     Ok(())
 }

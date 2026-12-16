@@ -831,16 +831,11 @@ fn pending_approvals_include_home_when_rendered_via_output_at() -> Check {
         &mut status_buf,
     )?;
     let status_text = String::from_utf8(status_buf)?;
+    let expected_prefix = se_core::ops::AgentCommand::se_prefix(Some(custom_home));
     assert!(
-        status_text.contains("--home")
-            && status_text.contains("approve apr_abcdef0123456789")
-            && status_text.contains("deny apr_abcdef0123456789")
-            && status_text.contains("approve` for full details)"),
-        "status output_at must include --home on approval commands:\n{status_text}"
-    );
-    assert!(
-        !status_text.contains("Run: se approve apr_"),
-        "status output_at must not print bare `se approve` for custom home:\n{status_text}"
+        status_text.contains(&format!("Run: {expected_prefix} approve apr_abcdef0123456789  |  {expected_prefix} deny apr_abcdef0123456789"))
+            && status_text.contains(&format!("... (run `{expected_prefix} approve` for full details)")),
+        "status output_at must include exact --home prefix on approval commands:\n{status_text}"
     );
 
     let mut show_buf = Vec::new();
@@ -856,10 +851,8 @@ fn pending_approvals_include_home_when_rendered_via_output_at() -> Check {
     )?;
     let show_text = String::from_utf8(show_buf)?;
     assert!(
-        show_text.contains("--home")
-            && show_text.contains("approve apr_abcdef0123456789")
-            && show_text.contains("deny apr_abcdef0123456789"),
-        "agent show output_at must include --home on approval commands:\n{show_text}"
+        show_text.contains(&format!("Run: {expected_prefix} approve apr_abcdef0123456789  |  {expected_prefix} deny apr_abcdef0123456789")),
+        "agent show output_at must include exact --home prefix on approval commands:\n{show_text}"
     );
     Ok(())
 }

@@ -188,9 +188,6 @@ const TEXT_RULES: &[(FailureCategory, &[&str])] = &[
             "no such model",
             "model is not available",
             "issue with the selected model",
-            "not_found_error",
-            "does not exist or you do not have access",
-            "may not exist or you may not have access",
         ],
     ),
     (
@@ -230,12 +227,26 @@ pub fn classify_text(text: &str) -> Option<FailureCategory> {
         end -= 1;
     }
     let lower = text[..end].to_ascii_lowercase();
-    TEXT_RULES.iter().find_map(|(category, needles)| {
+    if let Some(category) = TEXT_RULES.iter().find_map(|(category, needles)| {
         needles
             .iter()
             .any(|needle| lower.contains(needle))
             .then_some(*category)
-    })
+    }) {
+        return Some(category);
+    }
+    if lower.contains("model")
+        && [
+            "not_found_error",
+            "does not exist or you do not have access",
+            "may not exist or you may not have access",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return Some(FailureCategory::ModelUnavailable);
+    }
+    None
 }
 
 fn classify_error_info_key(key: &str) -> Option<FailureCategory> {

@@ -15,6 +15,7 @@ mod labels;
 mod mail_state_tests;
 mod read;
 mod remote;
+pub use remote::WatchRenderer;
 mod restore;
 mod stop;
 mod transcript;
@@ -77,6 +78,24 @@ pub fn output_at(
 }
 pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) -> io::Result<u8> {
     render_output(value, json, quiet, None, out)
+}
+/// Render one human `se watch` batch while retaining friendly target names across follow pages.
+pub fn watch_page(
+    renderer: &mut WatchRenderer,
+    value: &se_core::ops::RemoteWatchOutput,
+    quiet: bool,
+    final_page: bool,
+    out: &mut impl Write,
+) -> io::Result<u8> {
+    if !quiet {
+        remote::watch_with(renderer, value, final_page, &mut TerminalWriter(out))?;
+    } else {
+        // Still absorb snapshots even when suppressed.
+        let mut sink = io::sink();
+        remote::watch_with(renderer, value, false, &mut sink)?;
+    }
+    out.flush()?;
+    Ok(0)
 }
 fn render_output(
     value: &AnyOutput,

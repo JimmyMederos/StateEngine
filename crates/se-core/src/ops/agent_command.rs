@@ -39,6 +39,25 @@ impl AgentCommand {
     pub fn home_argument(home: &std::path::Path) -> Option<&str> {
         home.to_str().filter(|value| !value.contains(['\r', '\n']))
     }
+    pub fn msg_send_in_home(
+        agent: &AgentId,
+        home: &std::path::Path,
+        project: &ProjectId,
+    ) -> Option<Self> {
+        let home_arg = Self::home_argument(home)?;
+        let mut argv = vec!["se".to_owned()];
+        if !home_arg.is_empty() {
+            argv.extend(["--home".to_owned(), home_arg.to_owned()]);
+        }
+        argv.extend([
+            "--project".to_owned(),
+            project.to_string(),
+            "msg".to_owned(),
+            "send".to_owned(),
+            agent.to_string(),
+        ]);
+        Self::from_argv(argv)
+    }
     /// Prefix `se` with `--home <quoted>` when rendering commands for a known state home.
     pub fn se_prefix(home: Option<&std::path::Path>) -> String {
         let Some(path) = home else {

@@ -112,15 +112,136 @@ fn sample_watch_snapshot(
     }))
 }
 
-fn sample_watch_output()
--> Result<(AnyOutput, se_types::MessageId, Cursor), Box<dyn std::error::Error>> {
-    use se_types::{
-        LifecycleId, MessageId, SessionId,
-        remote::{
-            RemoteAgentStatus, RemoteDeliveryState, RemoteDurableEvent, RemoteLiveItem,
-            RemotePreview, RemoteTurnRole, RemoteWatchRecord,
+fn truncated_durable_preview(
+    full: &str,
+) -> Result<se_types::remote::RemotePreview, Box<dyn std::error::Error>> {
+    let mut end = full.len().min(512);
+    while !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    let omitted = full.len() - end;
+    let count = std::num::NonZeroU64::new(omitted as u64).ok_or("expected omitted bytes")?;
+    Ok(se_types::remote::RemotePreview {
+        text: full[..end].to_owned(),
+        complete: false,
+        omitted_utf8_bytes: Omission::Known {
+            count,
+            reason: se_types::OmissionReason::Budget,
         },
+    })
+}
+
+fn sample_durable_records(
+    target: &RemoteTarget,
+    session: se_types::SessionId,
+    lifecycle: se_types::LifecycleId,
+    msg_id: &se_types::MessageId,
+    cursor: &Cursor,
+) -> Result<Vec<se_types::remote::RemoteWatchRecord>, Box<dyn std::error::Error>> {
+    use se_types::remote::{
+        RemoteAgentStatus, RemoteDeliveryState, RemoteDurableEvent, RemoteTurnRole,
+        RemoteWatchRecord,
     };
+    let notice = se_core::mail_notice::render(
+        "notice-0123456789abcdef0123456789abcdef",
+        "[{\"from\":\"owner\"}]",
+        Some(0),
+    );
+    Ok(vec![
+        RemoteWatchRecord::Durable {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            event: RemoteDurableEvent::Status {
+                status: RemoteAgentStatus::Running { session, lifecycle },
+            },
+        },
+        RemoteWatchRecord::Durable {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            event: RemoteDurableEvent::Message {
+                message: msg_id.clone(),
+                delivery: RemoteDeliveryState::Delivered,
+            },
+        },
+        RemoteWatchRecord::Durable {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            event: RemoteDurableEvent::Turn {
+                item_id: "turn-notice".into(),
+                role: RemoteTurnRole::User,
+                preview: truncated_durable_preview(&notice)?,
+            },
+        },
+        RemoteWatchRecord::Durable {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            event: RemoteDurableEvent::Turn {
+                item_id: "turn-reply".into(),
+                role: RemoteTurnRole::Assistant,
+                preview: truncated_durable_preview(&"r".repeat(600))?,
+            },
+        },
+    ])
+}
+
+fn sample_live_and_gap_records(
+    target: &RemoteTarget,
+    cursor: &Cursor,
+) -> Result<Vec<se_types::remote::RemoteWatchRecord>, Box<dyn std::error::Error>> {
+    use se_types::remote::{RemoteLiveItem, RemotePreview, RemoteTurnRole, RemoteWatchRecord};
+    let long_stream = format!("{}TAIL_MARKER", "a".repeat(300));
+    Ok(vec![
+        RemoteWatchRecord::Provisional {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            item: RemoteLiveItem {
+                item_id: "item-1".into(),
+                role: RemoteTurnRole::Assistant,
+                preview: RemotePreview {
+                    text: "Working on the fix".into(),
+                    complete: false,
+                    omitted_utf8_bytes: Omission::None,
+                },
+            },
+            observation: None,
+        },
+        RemoteWatchRecord::Provisional {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            item: RemoteLiveItem {
+                item_id: "item-tail".into(),
+                role: RemoteTurnRole::Assistant,
+                preview: RemotePreview {
+                    text: long_stream,
+                    complete: false,
+                    omitted_utf8_bytes: Omission::None,
+                },
+            },
+            observation: None,
+        },
+        RemoteWatchRecord::Provisional {
+            target: target.clone(),
+            cursor: cursor.clone(),
+            item: RemoteLiveItem {
+                item_id: "item-both".into(),
+                role: RemoteTurnRole::Assistant,
+                preview: truncated_durable_preview(&"b".repeat(600))?,
+            },
+            observation: None,
+        },
+        RemoteWatchRecord::Gap {
+            target: target.clone(),
+            reason: "stream compacted".into(),
+            reset_required: true,
+        },
+    ])
+}
+
+#[test]
+fn multipage_watch_carries_names_shortens_truncated_notices_and_distinguishes_streaming()
+-> Result<(), Box<dyn std::error::Error>> {
+    use se_types::{LifecycleId, MessageId, SessionId, remote::RemoteWatchRecord};
+
     let target = RemoteTarget {
         project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
         agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -129,119 +250,83 @@ fn sample_watch_output()
     let msg_id = MessageId::from_parts(1_700_000_000_000, [3; 10])?;
     let session = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
     let lifecycle = LifecycleId::from_parts(1_700_000_000_000, [5; 10])?;
-    let view = sample_watch_snapshot(&target, &session, &lifecycle)?;
-    let notice = se_core::mail_notice::render(
-        "notice-0123456789abcdef0123456789abcdef",
-        "[{\"from\":\"owner\"}]",
-        Some(0),
-    );
-    let output: AnyOutput = RemoteWatchOutput {
+    let snapshot_page = RemoteWatchOutput {
         observation_clock: None,
-        records: vec![
-            RemoteWatchRecord::Snapshot { view },
-            RemoteWatchRecord::Durable {
-                target: target.clone(),
-                cursor: cursor.clone(),
-                event: RemoteDurableEvent::Status {
-                    status: RemoteAgentStatus::Running { session, lifecycle },
-                },
-            },
-            RemoteWatchRecord::Durable {
-                target: target.clone(),
-                cursor: cursor.clone(),
-                event: RemoteDurableEvent::Message {
-                    message: msg_id.clone(),
-                    delivery: RemoteDeliveryState::Delivered,
-                },
-            },
-            RemoteWatchRecord::Durable {
-                target: target.clone(),
-                cursor: cursor.clone(),
-                event: RemoteDurableEvent::Turn {
-                    item_id: "turn-1".into(),
-                    role: RemoteTurnRole::User,
-                    preview: RemotePreview {
-                        text: notice,
-                        complete: true,
-                        omitted_utf8_bytes: Omission::None,
-                    },
-                },
-            },
-            RemoteWatchRecord::Provisional {
-                target: target.clone(),
-                cursor: cursor.clone(),
-                item: RemoteLiveItem {
-                    item_id: "item-1".into(),
-                    role: RemoteTurnRole::Assistant,
-                    preview: RemotePreview {
-                        text: "Working on the fix".into(),
-                        complete: false,
-                        omitted_utf8_bytes: Omission::None,
-                    },
-                },
-                observation: None,
-            },
-            RemoteWatchRecord::Gap {
-                target,
-                reason: "stream compacted".into(),
-                reset_required: true,
-            },
-        ],
+        records: vec![RemoteWatchRecord::Snapshot {
+            view: sample_watch_snapshot(&target, &session, &lifecycle)?,
+        }],
+        cursors: Vec::new(),
+        complete: true,
+        omitted_records: Omission::None,
+        reset_required: false,
+    };
+    let idle_poll = RemoteWatchOutput {
+        observation_clock: None,
+        records: Vec::new(),
         cursors: vec![cursor_set(1, 256)?],
         complete: true,
         omitted_records: Omission::None,
         reset_required: false,
-    }
-    .into();
-    Ok((output, msg_id, cursor))
-}
+    };
+    let mut records = sample_durable_records(&target, session, lifecycle, &msg_id, &cursor)?;
+    records.extend(sample_live_and_gap_records(&target, &cursor)?);
+    let event_page = RemoteWatchOutput {
+        observation_clock: None,
+        records,
+        cursors: vec![cursor_set(1, 256)?],
+        complete: true,
+        omitted_records: Omission::None,
+        reset_required: false,
+    };
 
-#[test]
-fn human_watch_renders_friendly_names_and_clean_events_while_json_keeps_full_records()
--> Result<(), Box<dyn std::error::Error>> {
-    let (output, msg_id, cursor) = sample_watch_output()?;
+    let mut renderer = se_render::WatchRenderer::default();
     let mut human_buf = Vec::new();
-    se_render::output(&output, false, false, &mut human_buf)?;
+    se_render::watch_page(&mut renderer, &snapshot_page, false, false, &mut human_buf)?;
+    let before_idle = human_buf.len();
+    se_render::watch_page(&mut renderer, &idle_poll, false, false, &mut human_buf)?;
+    assert_eq!(human_buf.len(), before_idle);
+    se_render::watch_page(&mut renderer, &event_page, false, true, &mut human_buf)?;
+
     let human = String::from_utf8(human_buf)?;
-    assert!(human.contains("demo/worker (Claude Code)"), "{human}");
-    assert!(
-        human.contains("[durable] demo/worker: status running"),
+    assert_eq!(
+        human.matches("Watch (durable = committed;").count(),
+        1,
         "{human}"
     );
-    assert!(
-        human.contains(&format!(
-            "[durable] demo/worker: message {msg_id} (delivered)"
-        )),
-        "{human}"
-    );
-    assert!(
-        human.contains("[durable] demo/worker (user): (mail notice)"),
-        "{human}"
-    );
-    assert!(
-        human.contains("[live] demo/worker (assistant): Working on the fix [truncated]"),
-        "{human}"
-    );
-    assert!(
-        human.contains("[gap] demo/worker: stream compacted (reset required)"),
-        "{human}"
-    );
-    assert!(
-        !human.contains(&"c".repeat(64)),
-        "raw cursor leaked:\n{human}"
-    );
-    assert!(!human.contains("\"preview\""), "raw JSON leaked:\n{human}");
-    assert!(
-        !human.contains("complete: true; omitted: none; reset required: false"),
-        "redundant clean summary should be omitted:\n{human}"
-    );
+    for expected in [
+        "demo/worker (Claude Code)",
+        "[durable] demo/worker: status running",
+        &format!("[durable] demo/worker: message {msg_id} (delivered)"),
+        "[durable] demo/worker (user): (mail notice)\n",
+        "... [truncated]\n",
+        "[live] demo/worker (assistant): Working on the fix [streaming]\n",
+        "TAIL_MARKER [streaming]\n",
+        "[streaming, truncated]\n",
+        "[gap] demo/worker: stream compacted (reset required)",
+    ] {
+        assert!(
+            human.contains(expected),
+            "missing {expected:?} in:\n{human}"
+        );
+    }
+    for forbidden in [
+        target.project.to_string(),
+        target.agent.to_string(),
+        "c".repeat(64),
+        "\"preview\"".into(),
+    ] {
+        assert!(
+            !human.contains(&forbidden),
+            "leaked {forbidden:?} in:\n{human}"
+        );
+    }
 
     let mut json_buf = Vec::new();
-    se_render::output(&output, true, false, &mut json_buf)?;
+    se_render::output(&AnyOutput::from(event_page), true, false, &mut json_buf)?;
     let parsed: serde_json::Value = serde_json::from_slice(&json_buf)?;
-    assert_eq!(parsed["records"].as_array().map(Vec::len), Some(6));
+    assert_eq!(parsed["records"].as_array().map(Vec::len), Some(8));
     assert_eq!(
-        parsed["records"][1]["cursor"].as_str(),
+        parsed["records"][0]["cursor"].as_str(),
         Some(cursor.as_str())
     );
     Ok(())

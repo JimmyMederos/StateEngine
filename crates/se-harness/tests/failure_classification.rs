@@ -117,6 +117,19 @@ fn wrong_model_errors_classify_as_model_unavailable_and_general_mentions_model()
         classify_live_stderr(stderr_model),
         Some(FailureCategory::ModelUnavailable)
     );
+    let unrelated_404 = json!({
+        "type": "result",
+        "is_error": true,
+        "errors": ["not_found_error: file does not exist or you do not have access"]
+    });
+    assert_eq!(
+        classify_claude_result(&unrelated_404),
+        FailureCategory::General
+    );
+    assert_eq!(
+        classify_live_stderr(b"not_found_error: resource does not exist or you do not have access"),
+        None
+    );
     for provider in ["Claude", "Codex"] {
         let general = FailureCategory::General.next_step(provider);
         assert!(

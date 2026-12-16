@@ -149,7 +149,7 @@ fn headless_preset_note_for(
     };
     write!(out, "Preset {label}: this headless agent {rules}. ")?;
     match agent {
-        Some(_) if change.is_empty() => {
+        _ if change.is_empty() => {
             writeln!(out, "Capped at {label} by [delegation].max_preset.")
         }
         Some("main") if profile.name == label => writeln!(

@@ -341,7 +341,6 @@ impl LaunchCoordinator {
             let owner = state.meta.owner.clone();
             let provider = state.meta.provider;
             let approval_id = view.approval_id.clone();
-            let se_prefix = se_core::ops::AgentCommand::se_prefix(Some(&self.options.home));
             let input = se_core::ops::delegate::ApprovalNoticeInput {
                 approval_id: view.approval_id,
                 agent: se_types::Named {
@@ -352,7 +351,7 @@ impl LaunchCoordinator {
                 provider,
                 tool: view.tool,
                 summary: view.summary,
-                se_prefix,
+                home: self.options.home.clone(),
             };
             let stage = deadline.stage(std::time::Duration::from_secs(5))?;
             self.store
