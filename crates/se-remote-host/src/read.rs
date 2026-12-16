@@ -338,6 +338,7 @@ fn observe(
         last_activity_at: None,
         state: None,
         working_note: None,
+        last_reply: None,
         background: None,
         // Remote watch/list rows expose status and pending count, not Grapt bindings.
         grapt_binding: None,

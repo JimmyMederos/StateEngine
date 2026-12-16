@@ -193,6 +193,7 @@ pub fn agent_status_at(
             if let Some(conversation) = &value.conversation.id {
                 writeln!(out, "Conversation ID: {conversation}")?;
             }
+            super::read::render_idle_last_reply("", value, out)?;
             if let Some(unread) = value.unread {
                 writeln!(out, "Unread messages: {unread}")?;
             }

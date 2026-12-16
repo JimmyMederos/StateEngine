@@ -84,6 +84,7 @@ fn acp_row(
             review: None,
         }),
         working_note: None,
+        last_reply: None,
         background: None,
         grapt_binding: None,
         grapt_runtime: None,
@@ -853,6 +854,88 @@ fn pending_approvals_include_home_when_rendered_via_output_at() -> Check {
     assert!(
         show_text.contains(&format!("Run: {expected_prefix} approve apr_abcdef0123456789  |  {expected_prefix} deny apr_abcdef0123456789")),
         "agent show output_at must include exact --home prefix on approval commands:\n{show_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn idle_agent_status_distinguishes_question_from_finished_and_sanitizes_reply() -> Check {
+    use se_core::ops::LastReplyView;
+
+    let mut asking = acp_row("idle", None, None, "idle", 0)?;
+    asking.name = "asker".into();
+    asking.last_reply = Some(Read::Present {
+        value: LastReplyView {
+            text: "Should I keep the \x1b[31mlegacy\x1b[0m flag?".into(),
+            truncated: true,
+            ends_with_question: true,
+            saved_at: "2026-01-01T00:00:00Z".into(),
+        },
+    });
+
+    let mut finished = acp_row("idle", None, None, "idle", 0)?;
+    finished.id = AgentId::from_parts(2, [8; 10])?;
+    finished.name = "finisher".into();
+    finished.last_reply = Some(Read::Present {
+        value: LastReplyView {
+            text: "All 11 tests pass.".into(),
+            truncated: false,
+            ends_with_question: false,
+            saved_at: "2026-01-01T00:00:00Z".into(),
+        },
+    });
+
+    let mut working = acp_row("working", None, None, "working", 0)?;
+    working.id = AgentId::from_parts(3, [9; 10])?;
+    working.name = "worker".into();
+    working.last_reply = asking.last_reply.clone();
+
+    let window: Window = serde_json::from_value(json!({
+        "from": null,
+        "to": null,
+        "limit": 20,
+        "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let mut status =
+        se_core::ops::status::missing("/home".into(), "2026-12-13T00:00:00Z".into(), "ok".into());
+    status.setup.state = se_core::ops::SetupState::Configured;
+    status.scope = "project".into();
+    status.project = Read::Present {
+        value: ProjectView {
+            id: ProjectId::from_parts(1, [9; 10])?,
+            name: "demo".into(),
+            root: "/repo".into(),
+            registered_at: "2026-12-13T00:00:00Z".into(),
+            git: None,
+        },
+    };
+    status.agents = Some(Page::new(vec![asking, finished, working], window, None)?);
+
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(status), false, false, &mut buf)?;
+    let rendered = String::from_utf8(buf)?;
+    assert!(
+        rendered.contains("Agent asker: idle (asked a question) for 12s")
+            && rendered.contains("Last reply (question): … Should I keep the")
+            && rendered.contains("legacy")
+            && rendered.contains("flag?")
+            && !rendered.contains('\x1b'),
+        "idle asking agent should be clearly labeled and sanitized:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("Agent finisher: idle for 12s")
+            && rendered.contains("Last reply: All 11 tests pass.\n")
+            && !rendered.contains("Agent finisher: idle (asked a question)"),
+        "idle finished agent should show plain idle + Last reply:\n{rendered}"
+    );
+    let worker_section = rendered
+        .split("Agent worker:")
+        .nth(1)
+        .ok_or("missing worker section")?;
+    assert!(
+        !worker_section.contains("Last reply"),
+        "working agent must not display stale idle Last reply:\n{worker_section}"
     );
     Ok(())
 }

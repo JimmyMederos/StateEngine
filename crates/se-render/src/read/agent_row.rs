@@ -70,13 +70,18 @@ pub(crate) fn render_agent_header(
     has_refusal: bool,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    let idle_question = matches!(
+        &agent.last_reply,
+        Some(se_types::Read::Present { value }) if value.ends_with_question
+    );
     let state = match &agent.state {
         Some(state) if agent.session.state != "never-launched" => {
-            if agent.pending_approvals.is_empty() {
-                peer_crew_state(state)
+            let approval_label = if agent.pending_approvals.is_empty() {
+                "waiting for owner approval"
             } else {
-                crew_state(state)
-            }
+                "needs your approval"
+            };
+            crew_state_with(state, approval_label, idle_question)
         }
         _ if agent.session.state == "never-launched" => "not started yet".into(),
         _ => agent.session.state.clone(),
@@ -108,17 +113,14 @@ pub(crate) fn render_agent_header(
 
 /// "working for 4m", "idle for 2h 5m", or the bare state when its start is unknown.
 pub(crate) fn peer_crew_state(state: &AgentStateView) -> String {
-    crew_state_with(state, "waiting for owner approval")
+    crew_state_with(state, "waiting for owner approval", false)
 }
 
-pub(crate) fn crew_state(state: &AgentStateView) -> String {
-    crew_state_with(state, "needs your approval")
-}
-
-fn crew_state_with(state: &AgentStateView, approval_label: &str) -> String {
+fn crew_state_with(state: &AgentStateView, approval_label: &str, idle_question: bool) -> String {
     let label = match state.state.as_str() {
         "approval-needed" => approval_label,
         "attention" => "needs attention",
+        "idle" if idle_question => "idle (asked a question)",
         "running" => "running (turns not observed)",
         "turn-unreadable" => "running (turn state unreadable)",
         "review" => "waiting on review",
@@ -152,5 +154,33 @@ pub(crate) fn live_profile_mismatch_note(row: &AgentRow) -> Option<String> {
             " (running session profile unreadable; the running session keeps its launch-time permissions until restarted)".into(),
         ),
         se_types::Read::Present { .. } | se_types::Read::Absent { .. } => None,
+    }
+}
+
+pub(crate) fn render_idle_last_reply(
+    indent: &str,
+    agent: &AgentRow,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let is_idle = agent
+        .state
+        .as_ref()
+        .is_some_and(|state| state.state == "idle");
+    if !is_idle {
+        return Ok(());
+    }
+    let Some(se_types::Read::Present { value: reply }) = &agent.last_reply else {
+        return Ok(());
+    };
+    if reply.text.is_empty() {
+        return Ok(());
+    }
+    let text = terminal::line(&reply.text);
+    if reply.ends_with_question {
+        let prefix = if reply.truncated { "… " } else { "" };
+        writeln!(out, "{indent}Last reply (question): {prefix}{text}")
+    } else {
+        let suffix = if reply.truncated { " …" } else { "" };
+        writeln!(out, "{indent}Last reply: {text}{suffix}")
     }
 }
