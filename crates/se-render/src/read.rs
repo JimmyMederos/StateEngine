@@ -124,7 +124,7 @@ fn runtime_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     Ok(())
 }
 mod agent_row;
-pub(super) use agent_row::{agent_badge, order_with_children};
+pub(super) use agent_row::{agent_badge, live_profile_mismatch_note, order_with_children};
 
 fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     let names = named::Names::of(value);

@@ -25,6 +25,9 @@ pub struct SessionView {
     pub observed_at: Option<String>,
     pub containment: Option<String>,
     pub containment_cause: Option<String>,
+    /// Launch-time permission profile active for the live running session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_profile: Option<String>,
 }
 fn unobserved_session_process() -> Read<String> {
     Read::Unknown {

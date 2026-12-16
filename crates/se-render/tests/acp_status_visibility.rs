@@ -61,6 +61,7 @@ fn acp_row(
             observed_at: None,
             containment: None,
             containment_cause: None,
+            permission_profile: None,
         },
         conversation: ConversationView {
             id: Some("conv-1".into()),
@@ -521,6 +522,172 @@ fn status_compacts_long_pending_approval_summary_with_hint() -> Check {
         text.contains("... (run `se approve` for full details)"),
         "long pending approval in status should show hint:
 {text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_profile_mismatch_renders_on_show_status_and_list() -> Check {
+    use se_core::ops::AgentStatusOutput;
+
+    let mut row = acp_row("idle", None, None, "idle", 0)?;
+    row.profile = "locked".into();
+    row.session.permission_profile = Some("full".into());
+
+    let project_id = ProjectId::from_parts(1, [2; 10])?;
+    let window: Window = serde_json::from_value(json!({
+        "from": null,
+        "to": null,
+        "limit": 20,
+        "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let page = Page::new(vec![row.clone()], window, None)?;
+
+    let show_out: AnyOutput = AgentStatusOutput {
+        agent: Read::Present { value: row.clone() },
+    }
+    .into();
+    let mut buf = Vec::new();
+    se_render::output(&show_out, false, false, &mut buf)?;
+    let show_text = String::from_utf8(buf)?;
+    assert!(
+        show_text.contains(
+            "Permission profile: locked (applies at next launch; the running session is still full)"
+        ),
+        "agent show missing live mismatch note:\n{show_text}"
+    );
+
+    let mut status =
+        se_core::ops::status::missing("/home".into(), "2026-12-13T00:00:00Z".into(), "ok".into());
+    status.setup.state = se_core::ops::SetupState::Configured;
+    status.scope = "project".into();
+    status.project = Read::Present {
+        value: ProjectView {
+            id: project_id.clone(),
+            name: "demo".into(),
+            root: "/repo".into(),
+            registered_at: "2026-12-13T00:00:00Z".into(),
+            git: None,
+        },
+    };
+    status.agents = Some(page.clone());
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(status), false, false, &mut buf)?;
+    let status_text = String::from_utf8(buf)?;
+    assert!(
+        status_text.contains(
+            "Permission profile: locked (applies at next launch; the running session is still full)"
+        ),
+        "status missing live mismatch note:\n{status_text}"
+    );
+
+    let list_out: AnyOutput = AgentPage {
+        consistency: "live-keyset".into(),
+        project: Named {
+            id: project_id,
+            name: "demo".into(),
+        },
+        page,
+    }
+    .into();
+    let mut buf = Vec::new();
+    se_render::output(&list_out, false, false, &mut buf)?;
+    let list_text = String::from_utf8(buf)?;
+    assert!(
+        list_text.contains(
+            "saved profile locked (applies at next launch; the running session is still full)"
+        ),
+        "agent list missing live mismatch note:\n{list_text}"
+    );
+
+    let mut stopped = row;
+    stopped.session.state = "stopped".into();
+    let stopped_out: AnyOutput = AgentStatusOutput {
+        agent: Read::Present { value: stopped },
+    }
+    .into();
+    let mut buf = Vec::new();
+    se_render::output(&stopped_out, false, false, &mut buf)?;
+    let stopped_text = String::from_utf8(buf)?;
+    assert!(
+        !stopped_text.contains("applies at next launch"),
+        "stopped agent must not show live mismatch note:\n{stopped_text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn config_set_receipt_renders_live_session_profile_notes() -> Check {
+    use se_core::ops::AgentConfigReceipt;
+    use se_types::{
+        CommitState, ConfigPreviousSource, ConfigPreviousValue, ConfigStorage, EventId,
+        IdempotencyKey, ReceiptAuthority, WriteReceipt, Writer,
+    };
+
+    let mut receipt = AgentConfigReceipt {
+        commit: WriteReceipt {
+            event_id: EventId::from_parts(1, [3; 10])?,
+            idempotency_key: IdempotencyKey::new("cfg-mismatch")?,
+            state: CommitState::Committed,
+            recorded_at: "2026-01-01T00:00:00Z".into(),
+            writer: Writer::Host {
+                host_generation: "1".into(),
+            },
+        },
+        storage: ConfigStorage::AgentRecord,
+        project: Named {
+            id: ProjectId::from_parts(1, [2; 10])?,
+            name: "demo".into(),
+        },
+        agent: Named {
+            id: AgentId::from_parts(1, [7; 10])?,
+            name: "main".into(),
+        },
+        key: "agent.main.profile".into(),
+        previous: ConfigPreviousValue {
+            value: json!("full"),
+            source: ConfigPreviousSource::Stored,
+        },
+        value: json!("locked"),
+        revision: 2,
+        current_revision: 2,
+        authority: ReceiptAuthority {
+            guard: None,
+            limit: "test".into(),
+        },
+        active_session_profile: Some(Read::Present {
+            value: "full".into(),
+        }),
+    };
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(receipt.clone()), false, false, &mut buf)?;
+    let cfg_text = String::from_utf8(buf)?;
+    assert!(
+        cfg_text.contains("Applies at next launch; the running session is still full."),
+        "config set missing running-session note:\n{cfg_text}"
+    );
+
+    receipt.active_session_profile = Some(Read::Unknown {
+        what: "recovered".into(),
+    });
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(receipt.clone()), false, false, &mut buf)?;
+    let unknown_text = String::from_utf8(buf)?;
+    assert!(
+        unknown_text.contains("keeps its launch-time permissions until restarted"),
+        "config set unknown live profile should explain restart:\n{unknown_text}"
+    );
+
+    receipt.active_session_profile = Some(Read::Present {
+        value: "locked".into(),
+    });
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(receipt), false, false, &mut buf)?;
+    let same_text = String::from_utf8(buf)?;
+    assert!(
+        !same_text.contains("Applies at next launch"),
+        "matching live profile should omit mismatch note:\n{same_text}"
     );
     Ok(())
 }

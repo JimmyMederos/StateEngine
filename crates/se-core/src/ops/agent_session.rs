@@ -53,6 +53,7 @@ pub fn unobserved_session() -> SessionView {
         observed_at: None,
         containment: None,
         containment_cause: None,
+        permission_profile: None,
     }
 }
 fn read_inner<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<Views> {

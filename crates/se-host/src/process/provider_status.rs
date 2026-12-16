@@ -71,7 +71,70 @@ impl LaunchCoordinator {
         }
         Read::Present { value }
     }
+    fn observe_session_profile(&self, row: &mut AgentRow) {
+        let Some(session) = &row.session.session_id else {
+            return;
+        };
+        if !matches!(
+            row.session.state.as_str(),
+            "running" | "starting" | "stopping"
+        ) {
+            return;
+        }
+        let Ok(jobs) = self.jobs.0.lock() else {
+            return;
+        };
+        if let Some(profile) = jobs
+            .values()
+            .find(|job| {
+                !job.settled.load(Ordering::Acquire)
+                    && &job.session == session
+                    && job.target.1 == row.id
+            })
+            .and_then(|job| job.plan.as_ref())
+            .map(|plan| plan.resolved.name.clone())
+        {
+            row.session.permission_profile = Some(profile);
+        }
+    }
+    pub(super) fn live_session_profile(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+    ) -> Result<crate::ActiveSessionProfile> {
+        let jobs = self
+            .jobs
+            .0
+            .lock()
+            .map_err(|_| error("active session profile", "launch registry is poisoned"))?;
+        let mut matched = None::<Option<String>>;
+        for job in jobs.values() {
+            if job.settled.load(Ordering::Acquire)
+                || &job.target.0 != project
+                || &job.target.1 != agent
+            {
+                continue;
+            }
+            if let Ok(state) = job.state.try_lock()
+                && state.retirement.session_retired
+            {
+                continue;
+            }
+            let profile = job.plan.as_ref().map(|plan| plan.resolved.name.clone());
+            match &matched {
+                None => matched = Some(profile),
+                Some(prev) if prev == &profile => {}
+                Some(_) => return Ok(crate::ActiveSessionProfile::RunningUnknown),
+            }
+        }
+        Ok(match matched {
+            None => crate::ActiveSessionProfile::None,
+            Some(Some(profile)) => crate::ActiveSessionProfile::Running(profile),
+            Some(None) => crate::ActiveSessionProfile::RunningUnknown,
+        })
+    }
     fn observe_provider_row(&self, row: &mut AgentRow) {
+        self.observe_session_profile(row);
         if !matches!(
             row.provider,
             se_types::Provider::Claude | se_types::Provider::Codex

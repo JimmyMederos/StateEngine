@@ -93,6 +93,13 @@ pub(crate) fn render_agent_header(
         terminal::line(&agent.name),
         agent_badge(agent),
     )?;
+    if let Some(mismatch) = live_profile_mismatch_note(agent) {
+        writeln!(
+            out,
+            "    {indent}Permission profile: {}{mismatch}",
+            terminal::line(&agent.profile),
+        )?;
+    }
     if let Some(ext) = &agent.external_seat {
         render_external_seat(indent, ext, out)?;
     }
@@ -124,4 +131,18 @@ fn crew_state_with(state: &AgentStateView, approval_label: &str) -> String {
         Some(s) => format!("{label} for {s}s"),
         None => label.into(),
     }
+}
+
+pub(crate) fn live_profile_mismatch_note(row: &AgentRow) -> Option<String> {
+    let live = matches!(
+        row.session.state.as_str(),
+        "running" | "starting" | "stopping"
+    )
+    .then_some(row.session.permission_profile.as_deref())
+    .flatten()
+    .filter(|live| *live != row.profile)?;
+    Some(format!(
+        " (applies at next launch; the running session is still {})",
+        terminal::line(live)
+    ))
 }

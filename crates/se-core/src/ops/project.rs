@@ -479,8 +479,16 @@ pub fn ensure_preset_profile(
     use se_config::config_policy::Preset;
     configuration.require_within_max_preset(preset, "project.init")?;
     let mut changed = false;
-    if !preset.is_default() {
+    for built_in in [Preset::Locked, Preset::Default, Preset::Full] {
+        if configuration
+            .delegation
+            .max_preset
+            .is_some_and(|cap| built_in > cap)
+        {
+            continue;
+        }
         let legacy_full = preset == Preset::Full
+            && built_in == Preset::Full
             && configuration.profiles.get("full").is_some_and(|p| {
                 !p.bypass
                     && !p.network
@@ -489,10 +497,10 @@ pub fn ensure_preset_profile(
                     && p.sandbox == se_config::config_policy::Sandbox::WorkspaceWrite
                     && p.preset == Some(Preset::Full)
             });
-        if !configuration.profiles.contains_key(preset.name()) || legacy_full {
+        if !configuration.profiles.contains_key(built_in.name()) || legacy_full {
             configuration.profiles.insert(
-                preset.name().into(),
-                se_config::config_policy::Profile::for_preset(preset),
+                built_in.name().into(),
+                se_config::config_policy::Profile::for_preset(built_in),
             );
             changed = true;
         }

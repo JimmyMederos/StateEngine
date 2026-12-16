@@ -374,7 +374,8 @@ async fn finish_commit(
     let write_timings = receipt.write_timings.take();
     let finish_deadline = deadline.clone();
     let pool = context.blocking.clone();
-    let (output, continuation) = timings::blocking(&pool, Mode::Finite, &deadline, move || {
+    let custody = context.custody.get().cloned();
+    let (mut output, continuation) = timings::blocking(&pool, Mode::Finite, &deadline, move || {
         finish_deadline.remaining()?;
         let phase = checked_pooled_phase(&context.reads, generation)?;
         let mut read = phase
@@ -392,6 +393,22 @@ async fn finish_commit(
     })
     .await
     .map_err(|error| committed.response_error(error))?;
+    if let AnyOutput::ConfigSet(receipt) = &mut output
+        && receipt.value.key.ends_with(".profile")
+        && let Some(custody) = custody
+    {
+        receipt.value.active_session_profile = match custody
+            .active_session_profile(&receipt.value.project.id, &receipt.value.agent.id)
+            .map_err(|error| committed.response_error(error))?
+        {
+            crate::ActiveSessionProfile::None => None,
+            crate::ActiveSessionProfile::Running(profile) => Some(Read::Present { value: profile }),
+            crate::ActiveSessionProfile::RunningUnknown => Some(Read::Unknown {
+                what: "the running session keeps its launch-time permissions until restarted"
+                    .into(),
+            }),
+        };
+    }
     host_phases.continuation = Some(continuation);
     Ok(ExecutedCall {
         host_phases,

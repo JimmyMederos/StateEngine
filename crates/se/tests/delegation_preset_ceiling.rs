@@ -400,9 +400,22 @@ fn configure_test_home(
         &["init", "--name", "demo", "--preset", "locked"],
     )?;
     let config_path = env.home.join("config.toml");
-    let mut cfg = fs::read_to_string(&config_path)?;
+    let mut parsed: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&config_path)?)?;
+    parsed.profiles.insert(
+        "full".into(),
+        se_config::config_policy::Profile {
+            sandbox: se_config::config_policy::Sandbox::WorkspaceWrite,
+            network: false,
+            approval: None,
+            bypass: false,
+            git_write: false,
+            preset: Some(se_config::config_policy::Preset::Full),
+        },
+    );
+    let mut cfg = toml::to_string_pretty(&parsed)?;
     cfg.push_str(&format!(
-        "\n[profiles.full]\nsandbox = \"workspace-write\"\npreset = \"full\"\n\n         [harnesses.parent-locked]\ncommand = {parent_locked:?}\ndriver = \"acp-stdio\"\npermissions = {{ locked = {{}}, default = {{}}, full = {{}} }}\n\n         [harnesses.parent-default]\ncommand = {parent_default:?}\ndriver = \"acp-stdio\"\npermissions = {{ locked = {{}}, default = {{}}, full = {{}} }}\n\n         [harnesses.worker]\ncommand = {worker:?}\ndriver = \"acp-stdio\"\npermissions = {{ locked = {{}}, default = {{}}, full = {{}} }}\n\n         [delegation]\nallow = [\n           {{ provider = \"acp\", profile = \"locked\" }},\n           {{ provider = \"acp\", profile = \"default\" }},\n           {{ provider = \"acp\", profile = \"full\" }}\n         ]\n",
+        "\n[harnesses.parent-locked]\ncommand = {parent_locked:?}\ndriver = \"acp-stdio\"\npermissions = {{ locked = {{}}, default = {{}}, full = {{}} }}\n\n[harnesses.parent-default]\ncommand = {parent_default:?}\ndriver = \"acp-stdio\"\npermissions = {{ locked = {{}}, default = {{}}, full = {{}} }}\n\n[harnesses.worker]\ncommand = {worker:?}\ndriver = \"acp-stdio\"\npermissions = {{ locked = {{}}, default = {{}}, full = {{}} }}\n\n[delegation]\nallow = [\n  {{ provider = \"acp\", profile = \"locked\" }},\n  {{ provider = \"acp\", profile = \"default\" }},\n  {{ provider = \"acp\", profile = \"full\" }}\n]\n",
         parent_locked = parent_locked.display().to_string(),
         parent_default = parent_default.display().to_string(),
         worker = worker.display().to_string(),

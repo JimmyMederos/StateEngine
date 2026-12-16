@@ -184,6 +184,92 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
     Ok(())
 }
 
+#[test]
+fn init_creates_all_builtin_profiles_within_max_preset_for_config_set() -> Check {
+    // Plain `se init` creates locked, default, and full so `config set` works immediately.
+    let root = TempRoot::new("init-all-builtins")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
+    let cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    for name in ["locked", "default", "full"] {
+        assert!(
+            cfg.profiles.contains_key(name),
+            "plain init missing [profiles.{name}]"
+        );
+    }
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "worker", "--provider", "claude"],
+    )?;
+    for target in ["locked", "default", "full"] {
+        run_se_ok(
+            root.path(),
+            &home,
+            &repo,
+            &["config", "set", "agent.worker.profile", target],
+        )?;
+        assert_eq!(
+            saved_agent_profile(root.path(), &home, &repo, "worker")?,
+            target
+        );
+    }
+
+    // `se init --preset default` also creates locked and full.
+    let home_def = root.path().join("home-default");
+    run_se_ok(
+        root.path(),
+        &home_def,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    for target in ["locked", "full", "default"] {
+        run_se_ok(
+            root.path(),
+            &home_def,
+            &repo,
+            &["config", "set", "agent.main.profile", target],
+        )?;
+        assert_eq!(saved_profile(root.path(), &home_def, &repo)?, target);
+    }
+
+    // With [delegation].max_preset = "default", init must not create [profiles.full].
+    let home_cap = root.path().join("home-capped");
+    fs::create_dir_all(&home_cap)?;
+    fs::write(
+        home_cap.join("config.toml"),
+        "version = 1\n\n[delegation]\nmax_preset = \"default\"\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&home_cap, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(
+            home_cap.join("config.toml"),
+            fs::Permissions::from_mode(0o600),
+        )?;
+    }
+    run_se_ok(
+        root.path(),
+        &home_cap,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "default"],
+    )?;
+    let capped_cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home_cap.join("config.toml"))?)?;
+    assert!(capped_cfg.profiles.contains_key("locked"));
+    assert!(capped_cfg.profiles.contains_key("default"));
+    assert!(
+        !capped_cfg.profiles.contains_key("full"),
+        "init must not create [profiles.full] above [delegation].max_preset"
+    );
+    Ok(())
+}
+
 fn verify_direct_locked_and_default_transitions(root: &Path, home: &Path, repo: &Path) -> Check {
     let to_locked = run_se_ok(
         root,
@@ -345,7 +431,10 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
 
     run_se_ok(root.path(), &home, &repo, &["init", "--provider", "claude"])?;
     let cfg_path = home.join("config.toml");
-    let mut cfg = fs::read_to_string(&cfg_path)?;
+    let mut parsed: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(&cfg_path)?)?;
+    parsed.profiles.remove("locked");
+    let mut cfg = toml::to_string_pretty(&parsed)?;
     cfg.push_str("\n[delegation]\nallow = [\"claude\"]\nremote_allow = [\"claude\"]\n");
     fs::write(&cfg_path, &cfg)?;
 
@@ -384,6 +473,10 @@ fn live_init_missing_harness_refuses_without_writing_preset_and_shorthands_stay_
         "missing opencode executable must refuse on live host"
     );
     let after_refused = fs::read_to_string(&cfg_path)?;
+    assert_eq!(
+        after_refused, cfg,
+        "refused live init must not mutate config.toml"
+    );
     assert!(
         !after_refused.contains("[profiles.locked]"),
         "refused live init must not publish [profiles.locked]:\n{after_refused}"

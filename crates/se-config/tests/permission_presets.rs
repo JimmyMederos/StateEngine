@@ -223,3 +223,25 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
     assert!(!config.is_delegation_allowed(Provider::Codex, "net-ws", false));
     Ok(())
 }
+
+#[test]
+fn absent_builtin_profile_error_mentions_init_preset_recovery()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let config = ConfigFile::default();
+    for name in ["locked", "full"] {
+        let err = config
+            .resolve_profile(name, Provider::Claude, true)
+            .err()
+            .ok_or("absent built-in profile must fail closed")?;
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("saved named profile is absent"),
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains(&format!("se init --preset {name}")),
+            "{name}: expected init --preset recovery in {text}"
+        );
+    }
+    Ok(())
+}

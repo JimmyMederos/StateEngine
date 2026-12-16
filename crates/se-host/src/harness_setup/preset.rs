@@ -100,3 +100,60 @@ pub(crate) fn preview_preset_and_harness(
     }
     Ok(())
 }
+
+pub(crate) async fn prepare_init_configuration(
+    context: &ExecutionContext,
+    admission: &se_store::Admission,
+    input: &se_core::ops::ProjectInit,
+    mut configuration: ConfigFile,
+    deadline: &Deadline,
+    changed: &mut Vec<String>,
+) -> Result<ConfigFile> {
+    preview_preset_and_harness(&configuration, input)?;
+    if let Some(name) = input.harness.as_deref() {
+        let is_selectable_builtin =
+            Provider::from_id(name).is_some_and(|provider| provider.registration().selectable);
+        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+            configuration = super::live::ensure_harness_for_owner(
+                context,
+                admission,
+                input.provider,
+                name,
+                deadline,
+            )
+            .await?;
+        }
+    }
+    if let Some(preset) = input.preset {
+        let (updated, persisted) =
+            ensure_preset_for_owner(context, input.provider, preset, &configuration, deadline)
+                .await?;
+        if persisted {
+            changed.push("persisted the setup configuration".into());
+        }
+        configuration = updated;
+    }
+    validate_harness(&configuration, input)?;
+    Ok(configuration)
+}
+
+fn validate_harness(configuration: &ConfigFile, input: &se_core::ops::ProjectInit) -> Result<()> {
+    let Some(name) = input.harness.as_deref() else {
+        return Ok(());
+    };
+    let is_selectable_builtin =
+        Provider::from_id(name).is_some_and(|provider| provider.registration().selectable);
+    if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+        return Err(se_types::SeError::new(se_types::Detail::StateConflict(
+            se_types::details::StateConflict {
+                subject: "running host configuration".into(),
+                reason: format!(
+                    "harness `{name}` is not loaded in the running host's startup configuration"
+                ),
+                next_step: "Check and restart the running host (`se down` then `se up` with the same --home) after publishing the harness descriptor, then retry `se init`".into(),
+            },
+        )));
+    }
+    se_core::harness_selection::resolve(configuration, input.provider, Some(name))?;
+    Ok(())
+}

@@ -129,6 +129,7 @@ fn join_pending_approvals(
             .find(|other| other.id == row.id && other.session.session_id == row.session.session_id)
     {
         row.pending_approvals = other.pending_approvals.clone();
+        row.session.permission_profile = other.session.permission_profile.clone();
     }
 }
 /// Preserve the CLI's independent native observation and join only the same
