@@ -45,7 +45,7 @@ impl LaunchCoordinator {
                     }) if *source == source_id && found == &session => {
                         let resumable = is_acp
                             && se_types::is_acp_live_source_unavailable(*code, cause)
-                            && super::super::resume_source::replay::acp_crash_source_settled(
+                            && se_harness::observation::acp_crash_source_settled(
                                 cx.read, source_id, &session,
                             )?;
                         Ok((

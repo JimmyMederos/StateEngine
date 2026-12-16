@@ -44,6 +44,25 @@ impl LaunchCoordinator {
             })
             .await
     }
+    async fn refresh_acp_crash_resumable(&self, work: &mut Work, deadline: &Deadline) {
+        let Ok(source_id) = se_core::ops::process_commit::session_credential_id(
+            &work.meta.session,
+            "capture-source",
+        ) else {
+            work.capture.acp_crash_resumable = false;
+            return;
+        };
+        let session = work.meta.session.clone();
+        // Advice-only fail-closed check: if the store cannot confirm a settled
+        // crash boundary, omit `--resume` advice rather than overclaiming it.
+        work.capture.acp_crash_resumable = self
+            .store
+            .read(work.cleanup_admission.clone(), deadline, move |cx| {
+                se_harness::observation::acp_crash_source_settled(cx.read, source_id, &session)
+            })
+            .await
+            .is_ok_and(|settled| settled);
+    }
     pub(super) async fn flush_capture(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
         // A closed protocol stream cannot be reopened as a vendor transcript.
         // Keep its durable incomplete outcome rather than replacing it on retry.
@@ -51,21 +70,7 @@ impl LaunchCoordinator {
             && (work.custody.released || work.binding.is_none())
             && let Some(failure) = work.capture.failure.clone()
         {
-            if let Ok(source_id) = se_core::ops::process_commit::session_credential_id(
-                &work.meta.session,
-                "capture-source",
-            ) {
-                let session = work.meta.session.clone();
-                work.capture.acp_crash_resumable = self
-                    .store
-                    .read(work.cleanup_admission.clone(), deadline, move |cx| {
-                        super::resume_source::replay::acp_crash_source_settled(
-                            cx.read, source_id, &session,
-                        )
-                    })
-                    .await
-                    .unwrap_or(false);
-            }
+            self.refresh_acp_crash_resumable(work, deadline).await;
             return Err(failure.into());
         }
         if work.capture.flushed || !work.meta.capture || !work.session.activated {
@@ -121,18 +126,8 @@ impl LaunchCoordinator {
             work.capture.failure = Some(error.body.clone());
             if work.meta.provider == se_store::Provider::Acp
                 && se_types::is_acp_live_source_unavailable(error.code(), &error.body.message())
-                && let Some(source_id) = work.capture.source
             {
-                let session = work.meta.session.clone();
-                work.capture.acp_crash_resumable = self
-                    .store
-                    .read(work.cleanup_admission.clone(), deadline, move |cx| {
-                        super::resume_source::replay::acp_crash_source_settled(
-                            cx.read, source_id, &session,
-                        )
-                    })
-                    .await
-                    .unwrap_or(false);
+                self.refresh_acp_crash_resumable(work, deadline).await;
             } else {
                 work.capture.acp_crash_resumable = false;
             }

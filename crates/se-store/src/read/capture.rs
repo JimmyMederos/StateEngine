@@ -125,7 +125,10 @@ impl SqliteSnapshot {
     pub(super) fn read_capture_source_process_exited(&self, source: RecordId) -> StoreResult<bool> {
         let record = match self.read_capture_source(source)? {
             Read::Present { value } => value,
-            _ => return Ok(false),
+            Read::Absent { .. } => return Ok(false),
+            Read::Unreadable { reason, .. } | Read::Unknown { what: reason } => {
+                return Err(crate::error::fail(StoreErrorCode::Unreadable, reason));
+            }
         };
         let original = record.original.as_deref().unwrap_or(&record.current);
         let EventBody::CaptureSource { session, .. } = &original.body else {
@@ -136,7 +139,7 @@ impl SqliteSnapshot {
         let mut stmt = self
             .db
             .prepare(
-                "SELECT h.state, h.ownership_released FROM processes h JOIN process_data d ON d.event_seq=h.last_seq WHERE h.project_id=? AND d.target_session_id=?",
+                "SELECT h.state, h.ownership_released FROM process_data d CROSS JOIN processes h ON h.project_id=? AND h.process_id=d.process_id AND h.last_seq=d.event_seq WHERE d.target_session_id=? LIMIT 65",
             )
             .map_err(|error| self.read_sql(error))?;
         let rows: Vec<(String, bool)> = stmt
@@ -148,6 +151,7 @@ impl SqliteSnapshot {
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|error| self.read_sql(error))?;
         Ok(!rows.is_empty()
+            && rows.len() <= 64
             && rows
                 .iter()
                 .all(|(state, released)| state == "exited" && !released))

@@ -191,7 +191,7 @@ mod linux_guardrails {
     const FAKE_ACP_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys, time
 
-mode = sys.argv[1]  # tool-hang | idle-then-tool-hang | idle-then-busy | idle-then-hang-on-load
+mode = sys.argv[1]  # tool-hang | idle-then-tool-hang | idle-then-busy | idle-then-hang-on-load | idle-then-survive
 marker = sys.argv[2]
 hist_path = marker + ".history.json"
 session_id = f"conv-{mode}-{os.getpid()}"
@@ -320,8 +320,19 @@ for raw in sys.stdin:
             else:
                 with open(marker + ".s2", "w", encoding="utf-8") as fh:
                     fh.write("s2-hang\n")
+        elif mode == "idle-then-survive":
+            turns = load_turns()
+            turns.extend([["user", user_text], ["assistant", "Settled before survive."]])
+            save_turns(turns)
+            emit_msg("Settled before survive.")
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            with open(marker, "w", encoding="utf-8") as fh:
+                fh.write("settled-survive\n")
     elif req_id is not None:
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+
+if mode == "idle-then-survive":
+    time.sleep(60)
 "#;
 
     fn write_fake_acp(path: &Path) -> Check {
@@ -598,6 +609,72 @@ for raw in sys.stdin:
         let _ = run_se_json(&home, &repo, &["up"])?;
         wait_ended(&home, &repo, &["multi-sess"])?;
         assert_refuses_resume_and_stop_omits_resume(&home, &repo, "multi-sess")?;
+
+        let (down_ok, down_out, down_err) = run_se(&home, &repo, &["down"])?;
+        assert!(down_ok, "se down failed:\n{down_out}\n{down_err}");
+        Ok(())
+    }
+
+    #[test]
+    fn settled_surviving_child_reports_host_restart_not_release_and_stays_fail_closed() -> Check {
+        let root = TempRoot::new("acp-settled-survive")?;
+        let home = root.path().join("home");
+        let repo = root.path().join("repo");
+        init_git_repo(&repo)?;
+        let _guard = arm_host_guard(&home, &repo)?;
+
+        let fake = root.path().join("fake_acp.py");
+        write_fake_acp(&fake)?;
+        let marker = root.path().join("surv-settled.marker");
+        register_agents(
+            &home,
+            &repo,
+            &fake,
+            &[("surv-settled", "acp-ss", "idle-then-survive", &marker)],
+        )?;
+
+        let launched = run_se_json(
+            &home,
+            &repo,
+            &["launch", "surv-settled", "--detach", "--task", "t1"],
+        )?;
+        let child_pid = launched["process"]["pid"].as_u64().ok_or("child pid")? as u32;
+        wait_until(Duration::from_secs(10), "settled survive turn", || {
+            let h = run_se_json(&home, &repo, &["history", "--agent", "surv-settled"]).ok()?;
+            h.to_string()
+                .contains("Settled before survive.")
+                .then_some(())
+        })?;
+
+        let before = run_se_json(&home, &repo, &["status"])?;
+        let host_pid = before["runtime"]["process"]["pid"]
+            .as_u64()
+            .ok_or("host pid")? as u32;
+        kill_verified_host(&home, host_pid)?;
+        assert!(
+            pid_alive(child_pid),
+            "surviving child must remain alive across host crash"
+        );
+
+        let _ = run_se_json(&home, &repo, &["up"])?;
+        let (_ok, stop_out, _err) = run_se(&home, &repo, &["stop", "surv-settled", "--json"])?;
+        let stop_json: Value = serde_json::from_str(&stop_out)?;
+        assert_eq!(
+            stop_json["witness"]["state"].as_str(),
+            Some("witnessed"),
+            "{stop_json}"
+        );
+        let reason = stop_json["resume"]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains("host restarted while the provider was still running")
+                && !reason.contains("ownership released")
+                && !reason.contains("--resume"),
+            "settled surviving child must report host-restart reason, never ownership-released: {reason}"
+        );
+        wait_until(Duration::from_secs(10), "surv-settled exit", || {
+            (!pid_alive(child_pid)).then_some(())
+        })?;
+        assert_refuses_resume_and_stop_omits_resume(&home, &repo, "surv-settled")?;
 
         let (down_ok, down_out, down_err) = run_se(&home, &repo, &["down"])?;
         assert!(down_ok, "se down failed:\n{down_out}\n{down_err}");

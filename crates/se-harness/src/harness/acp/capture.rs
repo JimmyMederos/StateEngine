@@ -25,7 +25,7 @@ enum Content {
     PermissionApproval(String),
     /// A session update this client does not interpret, kept by variant name.
     Unrecognized { variant: String, message: String },
-    /// Durable boundary emitted only when `session/prompt` completes cleanly.
+    /// Durable boundary emitted only when `session/prompt` finishes and is sealed.
     TurnCompleted,
 }
 /// The largest unrecognised update copied into history. A larger one records

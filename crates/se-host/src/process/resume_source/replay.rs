@@ -21,63 +21,6 @@ enum PriorCapture {
     CrashLostLiveSource,
 }
 
-/// True only when `source_id` belongs to a witnessed-exited ACP session whose
-/// cursor sits on a durably settled completed turn and every `CaptureFailed`
-/// after the cursor is strictly the lost-live-source crash sentinel.
-pub(in crate::process) fn acp_crash_source_settled(
-    read: &mut impl Snapshot,
-    source_id: se_store::RecordId,
-    saved_session: &se_types::SessionId,
-) -> Result<bool> {
-    if !read
-        .capture_source_process_exited(source_id)
-        .map_err(store_error)?
-    {
-        return Ok(false);
-    }
-    let Read::Present { value: failures } =
-        read.capture_failures(source_id).map_err(store_error)?
-    else {
-        return Ok(false);
-    };
-    if failures.is_empty()
-        || !failures.iter().all(|event| {
-            matches!(
-                &event.body,
-                EventBody::CaptureFailed {
-                    source,
-                    session,
-                    code,
-                    cause,
-                    ..
-                } if *source == source_id
-                    && session == saved_session
-                    && se_types::is_acp_live_source_unavailable(*code, cause)
-            )
-        })
-    {
-        return Ok(false);
-    }
-    let Read::Present { value: prior } = read.capture_source(source_id).map_err(store_error)?
-    else {
-        return Ok(false);
-    };
-    let EventBody::CaptureProgress { last_turn, .. } = &prior.current.body else {
-        return Ok(false);
-    };
-    let Read::Present { value: turn } = read.turn(*last_turn).map_err(store_error)? else {
-        return Ok(false);
-    };
-    Ok(matches!(
-        &turn.body,
-        EventBody::SessionTurn {
-            role: Role::System,
-            vendor_ref,
-            ..
-        } if se_types::is_acp_completed_turn_vendor(vendor_ref)
-    ))
-}
-
 fn verify_prior_capture(
     read: &mut impl Snapshot,
     previous_source: se_store::RecordId,
@@ -113,7 +56,11 @@ fn verify_prior_capture(
                     && se_types::is_acp_live_source_unavailable(*code, cause)
             ) =>
         {
-            if acp_crash_source_settled(read, previous_source, saved_session)? {
+            if se_harness::observation::acp_crash_source_settled(
+                read,
+                previous_source,
+                saved_session,
+            )? {
                 Ok(PriorCapture::CrashLostLiveSource)
             } else {
                 Err(replay_err(

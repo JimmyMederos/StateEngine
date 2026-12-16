@@ -12,6 +12,7 @@ mod capture;
 mod native;
 pub mod output;
 mod plan;
+pub use plan::acp_crash_source_settled;
 pub use plan::prepare_agent_observation;
 pub use plan::resume_source;
 

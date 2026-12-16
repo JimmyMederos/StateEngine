@@ -1,6 +1,6 @@
 //! Diagnose a missing retained transcript before any new provider preparation.
 use super::*;
-pub(in crate::process) mod replay;
+mod replay;
 use crate::client::lease::Deadline;
 use se_core::ops::{AgentCommand, agent_launch::LaunchPlan};
 use se_store::Admission;

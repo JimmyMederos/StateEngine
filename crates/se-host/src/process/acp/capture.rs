@@ -59,10 +59,15 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let binding = bound(work.binding.as_ref().ok_or_else(|| {
-            if work.custody.releasing || work.custody.witness.is_none() {
+            if work.custody.releasing || work.custody.released {
                 se_core::scope::unreadable(
                     "ACP capture",
                     "ownership released without an exit witness; live protocol source unavailable",
+                )
+            } else if work.custody.witness.is_none() {
+                se_core::scope::unreadable(
+                    "ACP capture",
+                    "the host restarted while the provider was still running; live protocol source unavailable without an exit witness",
                 )
             } else {
                 se_core::scope::unreadable("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE)

@@ -6,9 +6,9 @@
   "crates": {
     "se-host": 68574,
     "se-core": 31678,
-    "se-store": 35884,
+    "se-store": 35888,
     "se": 29595,
-    "se-harness": 28563,
+    "se-harness": 28583,
     "se-native-proc": 18206,
     "se-state-files": 10923,
     "se-remote-host": 9048,
