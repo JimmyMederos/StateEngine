@@ -67,6 +67,7 @@ pub fn launch_at(value: &LaunchReply, home: Option<&Path>, out: &mut impl Write)
 fn headless_preset_note_for(
     provider: Provider,
     profile: &ResolvedProfile,
+    max_preset: Option<Preset>,
     agent: Option<&str>,
     home: Option<&Path>,
     out: &mut impl Write,
@@ -82,11 +83,17 @@ fn headless_preset_note_for(
     }
     let se = super::se_prefix(home);
     let label = profile.preset.name();
-    let change = match profile.preset {
-        Preset::Locked => "default|full",
-        Preset::Default => "full|locked",
-        Preset::Full => "default|locked",
-    };
+    let cap = max_preset.unwrap_or(Preset::Full);
+    let choices: Vec<&str> = match profile.preset {
+        Preset::Locked => [Preset::Default, Preset::Full],
+        Preset::Default => [Preset::Full, Preset::Locked],
+        Preset::Full => [Preset::Default, Preset::Locked],
+    }
+    .into_iter()
+    .filter(|candidate| *candidate <= cap)
+    .map(Preset::name)
+    .collect();
+    let change = choices.join("|");
     let rules = match (provider, profile.preset, profile.bypass) {
         (Provider::Claude, Preset::Locked, _) => {
             "reads and searches only; built-in file-edit and shell tools are disabled, and any out-of-preset tool prompt pauses for Owner approval via se approve / se deny"
@@ -103,11 +110,17 @@ fn headless_preset_note_for(
         (Provider::Codex, Preset::Locked, _) => {
             "runs in Codex's read-only OS sandbox (network follows the profile); actions needing permission go to Owner approval via se approve / se deny; .git is read-only so Codex cannot commit on locked"
         }
+        (Provider::Codex, Preset::Default, _) if cap < Preset::Full => {
+            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions needing escalation go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit on default — commit from your terminal"
+        }
         (Provider::Codex, Preset::Default, _) => {
             "runs in Codex's workspace-write OS sandbox (network follows the profile); actions needing escalation go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit on default — use the full profile or commit from your terminal"
         }
+        (Provider::Codex, Preset::Full, false) if cap < Preset::Full => {
+            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions outside the sandbox go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — commit from your terminal"
+        }
         (Provider::Codex, Preset::Full, false) => {
-            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions outside the sandbox go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — run se init --preset full for full access or commit from your terminal"
+            "runs in Codex's workspace-write OS sandbox (network follows the profile); actions outside the sandbox go to Owner approval via se approve / se deny; Codex keeps .git read-only, so Codex cannot commit in this non-bypass profile — use the full profile or commit from your terminal"
         }
         (Provider::Codex, Preset::Full, true) => {
             "runs in Codex's full-access mode (danger-full-access, without sandbox restrictions, network enabled) and can edit files, run commands, and commit to git without prompting"
@@ -136,6 +149,9 @@ fn headless_preset_note_for(
     };
     write!(out, "Preset {label}: this headless agent {rules}. ")?;
     match agent {
+        _ if change.is_empty() => {
+            writeln!(out, "Capped at {label} by [delegation].max_preset.")
+        }
         Some("main") if profile.name == label => writeln!(
             out,
             "Change it with `{se} init --preset {change}` or `{se} config set agent.main.profile {change}`."
@@ -179,7 +195,7 @@ Session: {}",
         value.session_id
     )?;
     if let Some(profile) = &value.permission_profile {
-        headless_preset_note_for(value.provider, profile, None, home, out)?;
+        headless_preset_note_for(value.provider, profile, value.max_preset, None, home, out)?;
     }
     codex_home_note(value.provider, out)
 }
@@ -219,6 +235,7 @@ fn running(value: &LaunchResult, home: Option<&Path>, out: &mut impl Write) -> i
         headless_preset_note_for(
             value.provider,
             &value.permission_profile,
+            value.max_preset,
             Some(&value.agent.name),
             home,
             out,

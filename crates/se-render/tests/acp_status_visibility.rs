@@ -775,3 +775,84 @@ fn config_set_receipt_renders_live_session_profile_notes() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn pending_approvals_include_home_when_rendered_via_output_at() -> Check {
+    use se_core::ops::AgentStatusOutput;
+    use std::path::Path;
+
+    let project_id = ProjectId::from_parts(1_700_000_000_000, [4; 10])?;
+    let window: Window = serde_json::from_value(json!({
+        "from": null,
+        "to": null,
+        "limit": 20,
+        "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let mut row = acp_row("working", None, None, "approval-needed", 0)?;
+    row.name = "helper".into();
+    row.pending_approvals = vec![se_core::ops::PendingApprovalView {
+        approval_id: "apr_abcdef0123456789".into(),
+        project_id: project_id.clone(),
+        agent_id: row.id.clone(),
+        agent_name: row.name.clone(),
+        provider: se_types::Provider::Acp,
+        tool: "command".into(),
+        summary: format!("run {}", "x".repeat(260)),
+        requested_at: "2026-12-14T18:00:00Z".into(),
+        requested_at_us: 1_797_271_200_000_000,
+    }];
+    let custom_home = Path::new("/tmp/custom-se-home");
+    let mut status = se_core::ops::status::missing(
+        custom_home.display().to_string(),
+        "2026-12-14T18:00:00Z".into(),
+        "ok".into(),
+    );
+    status.setup.state = se_core::ops::SetupState::Configured;
+    status.scope = "project".into();
+    status.project = Read::Present {
+        value: ProjectView {
+            id: project_id,
+            name: "demo".into(),
+            root: "/repo".into(),
+            registered_at: "2026-12-14T18:00:00Z".into(),
+            git: None,
+        },
+    };
+    status.agents = Some(Page::new(vec![row.clone()], window, None)?);
+
+    let mut status_buf = Vec::new();
+    se_render::output_at(
+        &AnyOutput::from(status),
+        false,
+        false,
+        custom_home,
+        None,
+        &mut status_buf,
+    )?;
+    let status_text = String::from_utf8(status_buf)?;
+    let expected_prefix = se_core::ops::AgentCommand::se_prefix(Some(custom_home));
+    assert!(
+        status_text.contains(&format!("Run: {expected_prefix} approve apr_abcdef0123456789  |  {expected_prefix} deny apr_abcdef0123456789"))
+            && status_text.contains(&format!("... (run `{expected_prefix} approve` for full details)")),
+        "status output_at must include exact --home prefix on approval commands:\n{status_text}"
+    );
+
+    let mut show_buf = Vec::new();
+    se_render::output_at(
+        &AnyOutput::from(AgentStatusOutput {
+            agent: Read::Present { value: row },
+        }),
+        false,
+        false,
+        custom_home,
+        None,
+        &mut show_buf,
+    )?;
+    let show_text = String::from_utf8(show_buf)?;
+    assert!(
+        show_text.contains(&format!("Run: {expected_prefix} approve apr_abcdef0123456789  |  {expected_prefix} deny apr_abcdef0123456789")),
+        "agent show output_at must include exact --home prefix on approval commands:\n{show_text}"
+    );
+    Ok(())
+}

@@ -39,3 +39,21 @@ fn configuration_and_launch_guides_document_presets_tests_and_delegation() -> Re
     assert!(start.contains("--preset"));
     Ok(())
 }
+
+#[test]
+fn init_help_states_full_is_default_on_new_home() -> Result<()> {
+    let mut cmd = se_cli_spec::cli::cli_command();
+    let init = cmd
+        .find_subcommand_mut("init")
+        .ok_or_else(|| SeError::invalid("cli", "init subcommand"))?;
+    let help = init.render_long_help().to_string();
+    assert!(
+        help.contains("defaults to full on a new home"),
+        "init --help must document default preset:\n{help}"
+    );
+    assert!(
+        !help.contains("detected test commands"),
+        "init --help must not retain stale detected test commands text:\n{help}"
+    );
+    Ok(())
+}

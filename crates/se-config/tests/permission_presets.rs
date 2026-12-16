@@ -245,3 +245,30 @@ fn absent_builtin_profile_error_mentions_plain_init_recovery()
     }
     Ok(())
 }
+
+#[test]
+fn absent_builtin_profile_above_max_preset_reports_cap_without_init_hint() -> Check {
+    let mut config = ConfigFile::default();
+    config.delegation.max_preset = Some(Preset::Default);
+
+    let full_err = config
+        .resolve_profile("full", Provider::Claude, true)
+        .err()
+        .ok_or("absent full profile above max_preset must fail closed")?;
+    let full_text = format!("{full_err:?}");
+    assert!(
+        full_text.contains("max_preset") && !full_text.contains("`se init`"),
+        "absent full above max_preset=default must cite max_preset without advising `se init`: {full_text}"
+    );
+
+    let locked_err = config
+        .resolve_profile("locked", Provider::Claude, true)
+        .err()
+        .ok_or("absent locked profile must still fail closed")?;
+    let locked_text = format!("{locked_err:?}");
+    assert!(
+        locked_text.contains("`se init`"),
+        "absent locked within max_preset=default should still suggest `se init`: {locked_text}"
+    );
+    Ok(())
+}

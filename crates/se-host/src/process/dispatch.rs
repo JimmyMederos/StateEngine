@@ -351,6 +351,7 @@ impl LaunchCoordinator {
                 provider,
                 tool: view.tool,
                 summary: view.summary,
+                home: self.options.home.clone(),
             };
             let stage = deadline.stage(std::time::Duration::from_secs(5))?;
             self.store

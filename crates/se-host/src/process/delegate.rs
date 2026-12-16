@@ -74,6 +74,7 @@ impl LaunchCoordinator {
             model: plan.model,
             profile: plan.named_profile,
             permission_profile,
+            max_preset: self.live_configuration().delegation.max_preset,
             ttl_seconds: plan.ephemeral.ttl_seconds,
             handoff_included: plan.handoff_included,
         })

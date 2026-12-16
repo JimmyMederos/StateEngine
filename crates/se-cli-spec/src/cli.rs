@@ -309,7 +309,7 @@ fn input_command_project(name: &str, c: Command) -> Command {
                     .help(format!("Provider for the first agent: {}", provider_list())),
             )
             .arg(value("model").help("Model for the first agent"))
-            .arg(value("preset").value_parser(["locked", "default", "full"]).help("What headless agents may do unattended: default (edit files and run the detected test commands), locked (read only) or full (any command)"))
+            .arg(value("preset").value_parser(["locked", "default", "full"]).help("What headless agents may do unattended (defaults to full on a new home): full (full access), default (workspace/auto mode; outside edits ask approval), or locked (read and search only)"))
             .arg(toggle("launch").hide(true))
             .arg(toggle("adopt").help("Capture sessions started directly in Claude Code or Codex")),
         "project.move" => c.arg(

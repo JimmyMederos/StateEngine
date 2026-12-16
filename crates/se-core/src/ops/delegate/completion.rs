@@ -189,6 +189,7 @@ pub struct ApprovalNoticeInput {
     pub provider: se_store::Provider,
     pub tool: String,
     pub summary: String,
+    pub home: std::path::PathBuf,
 }
 
 /// Build one `Door::Host` mail batch notifying the Owner of a pending approval,
@@ -199,8 +200,9 @@ pub fn approval_notice_batch<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<AtomicBatch> {
     let key: IdempotencyKey = format!("approval-request-{}", input.approval_id).parse()?;
+    let se = super::super::AgentCommand::se_prefix(Some(&input.home));
     let text = format!(
-        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}\nApprove: se approve {}\nDeny:    se deny {}",
+        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}\nApprove: {se} approve {}\nDeny:    {se} deny {}",
         input.agent.name,
         input.agent.id,
         input.provider.id(),

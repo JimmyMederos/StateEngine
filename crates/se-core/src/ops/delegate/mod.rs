@@ -133,6 +133,8 @@ pub struct DelegateStartOutput {
     pub profile: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_profile: Option<se_config::config_policy::ResolvedProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_preset: Option<se_config::config_policy::Preset>,
     pub ttl_seconds: u32,
     pub handoff_included: bool,
 }

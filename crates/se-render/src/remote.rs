@@ -48,67 +48,211 @@ pub(super) fn list(value: &RemoteListOutput, out: &mut impl Write) -> io::Result
     }
     super::read::omissions(&value.agents, out)
 }
-pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Result<()> {
-    let header = "Watch: durable = committed history; provisional/live = uncommitted observation.";
-    writeln!(out, "{header}")?;
-    for record in &value.records {
-        match record {
-            RemoteWatchRecord::Snapshot { view } => list(&view.body, out)?,
-            RemoteWatchRecord::Durable {
-                target,
-                cursor,
-                event,
-            } => writeln!(
-                out,
-                "  durable {}/{} cursor {}: {}",
-                target.project,
-                target.agent,
-                cursor,
-                terminal::json(&serde_json::to_string(event).map_err(io::Error::other)?)
-            )?,
-            RemoteWatchRecord::Provisional {
-                target,
-                cursor,
-                item,
-                ..
-            } => writeln!(
-                out,
-                "  provisional/live {}/{} item {} cursor {}: {} (complete: {}; omitted UTF-8 bytes: {})",
-                target.project,
-                target.agent,
-                terminal::line(&item.item_id),
-                cursor,
-                terminal::line(&item.preview.text),
-                item.preview.complete,
-                omission(&item.preview.omitted_utf8_bytes)
-            )?,
-            RemoteWatchRecord::Gap {
-                target,
-                reason,
-                reset_required,
-            } => writeln!(
-                out,
-                "  gap {}/{}: {}; reset required: {}",
-                target.project,
-                target.agent,
-                terminal::line(reason),
-                reset_required
-            )?,
+fn short_status(value: &RemoteAgentStatus) -> &'static str {
+    match value {
+        RemoteAgentStatus::Running { .. } => "running",
+        RemoteAgentStatus::Starting => "starting",
+        RemoteAgentStatus::Recovering => "recovering",
+        RemoteAgentStatus::Stopped => "stopped",
+    }
+}
+fn turn_role(role: RemoteTurnRole) -> &'static str {
+    match role {
+        RemoteTurnRole::User => "user",
+        RemoteTurnRole::Assistant => "assistant",
+        RemoteTurnRole::Tool => "tool",
+    }
+}
+fn delivery_label(delivery: RemoteDeliveryState) -> &'static str {
+    match delivery {
+        RemoteDeliveryState::Pending => "pending",
+        RemoteDeliveryState::Offered => "offered",
+        RemoteDeliveryState::Delivered => "delivered",
+        RemoteDeliveryState::Read => "read",
+        RemoteDeliveryState::Acted => "acted",
+        RemoteDeliveryState::Unknown => "unknown",
+    }
+}
+/// Stateful human renderer for `se watch` that retains target names across pages.
+#[derive(Default)]
+pub struct WatchRenderer {
+    names: std::collections::HashMap<(String, String), String>,
+    header_printed: bool,
+}
+impl WatchRenderer {
+    pub(super) fn absorb(&mut self, value: &RemoteWatchOutput) {
+        for record in &value.records {
+            if let RemoteWatchRecord::Snapshot { view } = record {
+                for row in view.body.agents.items() {
+                    self.names.insert(
+                        (row.target.project.to_string(), row.target.agent.to_string()),
+                        format!(
+                            "{}/{}",
+                            terminal::line(&row.project_name),
+                            terminal::line(&row.agent_name)
+                        ),
+                    );
+                }
+            }
         }
     }
-    writeln!(
-        out,
-        "  complete: {}; omitted: {}; reset required: {}",
-        value.complete,
-        omission(&value.omitted_records),
-        value.reset_required
-    )?;
-    let tail = match value.cursors.len() {
-        0 => "Disconnect leaves agents working.".into(),
-        1 => "Watch cursor retained (1 target; use --json to inspect).".into(),
-        n => format!("Watch cursors retained ({n} targets; use --json to inspect)."),
+    fn label(&self, target: &RemoteTarget) -> String {
+        self.names
+            .get(&(target.project.to_string(), target.agent.to_string()))
+            .cloned()
+            .unwrap_or_else(|| format!("{}/{}", target.project, target.agent))
+    }
+}
+fn tail_preview_line(text: &str, max_bytes: usize) -> String {
+    let cleaned = terminal::line(text);
+    if cleaned.len() <= max_bytes {
+        return cleaned.into_owned();
+    }
+    let mut start = cleaned.len().saturating_sub(max_bytes);
+    while start < cleaned.len() && !cleaned.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...{}", &cleaned[start..])
+}
+fn append_watch_flags(body: String, streaming: bool, truncated: bool) -> String {
+    match (streaming, truncated) {
+        (true, true) => format!("{body} [streaming, truncated]"),
+        (true, false) => format!("{body} [streaming]"),
+        (false, true) => format!("{body} [truncated]"),
+        (false, false) => body,
+    }
+}
+fn watch_preview(role: RemoteTurnRole, preview: &RemotePreview, live: bool) -> String {
+    let truncated = !matches!(preview.omitted_utf8_bytes, Omission::None);
+    if matches!(role, RemoteTurnRole::User) {
+        if let Some(notice) = se_core::mail_notice::parse(&preview.text) {
+            let base = if notice.trailing.is_empty() {
+                "(mail notice)".to_owned()
+            } else {
+                format!(
+                    "(mail notice) {}",
+                    terminal::preview_line(notice.trailing, 200, "...")
+                )
+            };
+            return append_watch_flags(base, live && !preview.complete, truncated);
+        }
+        if truncated && se_core::mail_notice::is_truncated_prefix(&preview.text) {
+            return "(mail notice)".to_owned();
+        }
+    }
+    let body = if live {
+        tail_preview_line(&preview.text, 240)
+    } else {
+        terminal::preview_line(&preview.text, 240, "...")
     };
-    writeln!(out, "  {tail}")
+    append_watch_flags(body, !preview.complete && (!truncated || live), truncated)
+}
+fn render_watch_record(
+    record: &RemoteWatchRecord,
+    renderer: &WatchRenderer,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    match record {
+        RemoteWatchRecord::Snapshot { view } => {
+            for row in view.body.agents.items() {
+                writeln!(
+                    out,
+                    "  {}/{} ({}) — {}, pending {}",
+                    terminal::line(&row.project_name),
+                    terminal::line(&row.agent_name),
+                    super::labels::provider(row.provider),
+                    terminal::line(&fact(&row.status, |s| short_status(s).into())),
+                    terminal::line(&fact(&row.pending, u64::to_string))
+                )?;
+            }
+            super::read::omissions(&view.body.agents, out)
+        }
+        RemoteWatchRecord::Durable { target, event, .. } => {
+            let label = renderer.label(target);
+            match event {
+                RemoteDurableEvent::Status { status } => {
+                    writeln!(out, "  [durable] {label}: status {}", short_status(status))
+                }
+                RemoteDurableEvent::Message { message, delivery } => writeln!(
+                    out,
+                    "  [durable] {label}: message {message} ({})",
+                    delivery_label(*delivery)
+                ),
+                RemoteDurableEvent::Turn { role, preview, .. } => writeln!(
+                    out,
+                    "  [durable] {label} ({}): {}",
+                    turn_role(*role),
+                    watch_preview(*role, preview, false)
+                ),
+            }
+        }
+        RemoteWatchRecord::Provisional { target, item, .. } => {
+            let label = renderer.label(target);
+            writeln!(
+                out,
+                "  [live] {label} ({}): {}",
+                turn_role(item.role),
+                watch_preview(item.role, &item.preview, true)
+            )
+        }
+        RemoteWatchRecord::Gap {
+            target,
+            reason,
+            reset_required,
+        } => {
+            let label = renderer.label(target);
+            let suffix = if *reset_required {
+                " (reset required)"
+            } else {
+                ""
+            };
+            writeln!(out, "  [gap] {label}: {}{suffix}", terminal::line(reason))
+        }
+    }
+}
+pub(super) fn watch_with(
+    renderer: &mut WatchRenderer,
+    value: &RemoteWatchOutput,
+    final_page: bool,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    renderer.absorb(value);
+    let has_status =
+        !value.complete || !matches!(value.omitted_records, Omission::None) || value.reset_required;
+    if !final_page && value.records.is_empty() && !has_status {
+        return Ok(());
+    }
+    if !renderer.header_printed {
+        writeln!(
+            out,
+            "Watch (durable = committed; live = uncommitted; use --json for full IDs and cursors):"
+        )?;
+        renderer.header_printed = true;
+    }
+    for record in &value.records {
+        render_watch_record(record, renderer, out)?;
+    }
+    if has_status {
+        writeln!(
+            out,
+            "  complete: {}; omitted: {}; reset required: {}",
+            value.complete,
+            omission(&value.omitted_records),
+            value.reset_required
+        )?;
+    }
+    if final_page {
+        let tail = match value.cursors.len() {
+            0 => "Disconnect leaves agents working.".into(),
+            1 => "Watch cursor retained (1 target; use --json to inspect).".into(),
+            n => format!("Watch cursors retained ({n} targets; use --json to inspect)."),
+        };
+        writeln!(out, "  {tail}")?;
+    }
+    Ok(())
+}
+pub(super) fn watch(value: &RemoteWatchOutput, out: &mut impl Write) -> io::Result<()> {
+    watch_with(&mut WatchRenderer::default(), value, true, out)
 }
 pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result<()> {
     writeln!(
@@ -126,14 +270,7 @@ pub(super) fn send(value: &RemoteSendOutput, out: &mut impl Write) -> io::Result
     writeln!(
         out,
         "  delivery: {}; a commit alone does not prove delivered, read or acted",
-        match value.delivery {
-            RemoteDeliveryState::Pending => "pending",
-            RemoteDeliveryState::Offered => "offered",
-            RemoteDeliveryState::Delivered => "delivered",
-            RemoteDeliveryState::Read => "read",
-            RemoteDeliveryState::Acted => "acted",
-            RemoteDeliveryState::Unknown => "unknown",
-        }
+        delivery_label(value.delivery)
     )
 }
 

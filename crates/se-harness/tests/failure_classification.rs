@@ -1,6 +1,7 @@
 //! Focused tests for plain-English provider/harness failure classification and redaction.
 use se_harness::harness::failure_class::{
-    FailureCategory, classify_claude_result, classify_codex_error, classify_rpc_error,
+    FailureCategory, classify_claude_result, classify_codex_error, classify_live_stderr,
+    classify_rpc_error,
 };
 use serde_json::json;
 
@@ -88,4 +89,52 @@ fn progress_view_surfaces_plain_english_usage_limit_and_calm_active_text() {
     assert!(failed.detail.contains("usage, quota, or rate limit"));
     let step = failed.next_step.unwrap_or_default();
     assert!(!step.contains("codex login status"), "{step}");
+}
+
+#[test]
+fn wrong_model_errors_classify_as_model_unavailable_and_general_mentions_model() {
+    let claude = json!({
+        "type": "result",
+        "is_error": true,
+        "result": "There's an issue with the selected model (claude-nonsense-9). It may not exist or you may not have access to it."
+    });
+    assert_eq!(
+        classify_claude_result(&claude),
+        FailureCategory::ModelUnavailable
+    );
+    let api_not_found = json!({
+        "type": "result",
+        "is_error": true,
+        "errors": ["not_found_error: model does not exist"]
+    });
+    assert_eq!(
+        classify_claude_result(&api_not_found),
+        FailureCategory::ModelUnavailable
+    );
+    let stderr_model =
+        b"Error: The model `gpt-nonsense-9` does not exist or you do not have access to it.";
+    assert_eq!(
+        classify_live_stderr(stderr_model),
+        Some(FailureCategory::ModelUnavailable)
+    );
+    let unrelated_404 = json!({
+        "type": "result",
+        "is_error": true,
+        "errors": ["not_found_error: file does not exist or you do not have access"]
+    });
+    assert_eq!(
+        classify_claude_result(&unrelated_404),
+        FailureCategory::General
+    );
+    assert_eq!(
+        classify_live_stderr(b"not_found_error: resource does not exist or you do not have access"),
+        None
+    );
+    for provider in ["Claude", "Codex"] {
+        let general = FailureCategory::General.next_step(provider);
+        assert!(
+            general.contains("configured model name") && general.contains("se config list"),
+            "{provider} general fallback should mention configured model name: {general}"
+        );
+    }
 }

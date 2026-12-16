@@ -92,7 +92,8 @@ fn confirmation(plan: &LaunchPlan, home: &std::path::Path, reason: String) -> Re
 /// command is printed rather than an unqualified one.
 fn next_step(plan: &LaunchPlan, home: &std::path::Path) -> String {
     use se_core::ops::AgentCommand;
-    // The Chief of Staff's home is never a --project choice.
+    // For `se chief launch`/`resume`, the coordination home is implicit rather than `--project`;
+    // direct messaging still addresses it via `--project <home_id> msg send <chief_id>`.
     let chief = plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome;
     let session = match &plan.input.resume {
         Some(se_types::ResumeSelection::Session(session)) => Some(session),
@@ -112,13 +113,25 @@ fn next_step(plan: &LaunchPlan, home: &std::path::Path) -> String {
                 None => command,
             })
     };
+    let subject = if chief {
+        "Chief of Staff"
+    } else {
+        "This agent"
+    };
+    let send_hint = match AgentCommand::msg_send_in_home(&plan.agent.id, home, &plan.project.id) {
+        Some(cmd) => format!(
+            "{subject} may still be running; to message it instead of replacing it, run `{} \"...\"`.",
+            cmd.command
+        ),
+        None => format!("{subject} may still be running; message it instead of replacing it."),
+    };
     match force {
         Some(force) => format!(
-            "Rerun this launch with --force to stop the listed sessions and their managed jobs before starting the replacement: {} --force. An interactive owner terminal asks for confirmation; scripts and agents must supply --force.",
+            "{send_hint} To stop the listed sessions and their managed jobs before starting a replacement instead, rerun with --force: {} --force. An interactive owner terminal asks for confirmation; scripts and agents must supply --force.",
             force.command
         ),
         None => format!(
-            "Rerun this launch with --force from the owner terminal to stop the listed sessions and their managed jobs before starting the replacement. {}",
+            "{send_hint} To stop the listed sessions and their managed jobs before starting a replacement instead, rerun with --force from the owner terminal. {}",
             AgentCommand::HOME_UNAVAILABLE
         ),
     }

@@ -15,6 +15,7 @@ mod labels;
 mod mail_state_tests;
 mod read;
 mod remote;
+pub use remote::WatchRenderer;
 mod restore;
 mod stop;
 mod transcript;
@@ -45,23 +46,7 @@ impl<W: Write> Write for TerminalWriter<'_, W> {
 }
 
 pub(crate) fn se_prefix(home: Option<&std::path::Path>) -> String {
-    let Some(path) = home else {
-        return "se".into();
-    };
-    match se_core::ops::AgentCommand::home_argument(path) {
-        Some("") => "se".into(),
-        Some(value) => match se_core::ops::AgentCommand::quoted_word(value) {
-            Some(quoted) => format!("se --home {quoted}"),
-            None => format!(
-                "se --home <{}>",
-                se_core::ops::AgentCommand::HOME_UNAVAILABLE
-            ),
-        },
-        None => format!(
-            "se --home <{}>",
-            se_core::ops::AgentCommand::HOME_UNAVAILABLE
-        ),
-    }
+    se_core::ops::AgentCommand::se_prefix(home)
 }
 
 /// Commands printed by a local consumer retain its resolved state home.
@@ -93,6 +78,27 @@ pub fn output_at(
 }
 pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) -> io::Result<u8> {
     render_output(value, json, quiet, None, out)
+}
+/// Render one human `se watch` batch while retaining friendly target names across follow pages,
+/// preserving the same exit code and `--quiet` contract as `output`.
+pub fn watch_page(
+    renderer: &mut WatchRenderer,
+    value: &AnyOutput,
+    quiet: bool,
+    final_page: bool,
+    out: &mut impl Write,
+) -> io::Result<u8> {
+    let AnyOutput::RemoteWatch(watch) = value else {
+        return render_output(value, false, quiet, None, out);
+    };
+    let code = value.exit_code();
+    if !quiet || code != 0 {
+        remote::watch_with(renderer, &watch.value, final_page, &mut TerminalWriter(out))?;
+    } else {
+        renderer.absorb(&watch.value);
+    }
+    out.flush()?;
+    Ok(code)
 }
 fn render_output(
     value: &AnyOutput,
@@ -183,7 +189,7 @@ fn render_core_outputs(
         (HumanKind::Bundle, AnyOutput::DiagnosticBundle(v)) => render_bundle(&v.value, out),
         (HumanKind::Diagnosis, AnyOutput::DoctorInspect(v)) => doctor::diagnosis(&v.value, out),
         (HumanKind::Repair, AnyOutput::DoctorRepair(v)) => doctor::repair(&v.value, out),
-        (HumanKind::Status, AnyOutput::ProjectStatus(v)) => read::status(&v.value, out),
+        (HumanKind::Status, AnyOutput::ProjectStatus(v)) => read::status_at(&v.value, home, out),
         (HumanKind::Assignment, AnyOutput::AssignmentWrite(v)) => {
             writeln!(out, "Assignment {}: {}", v.value.assignment, v.value.state)
         }
@@ -222,7 +228,7 @@ fn render_control_and_session(
         }
         (HumanKind::AgentPage, AnyOutput::AgentList(v)) => administration::agents(&v.value, out),
         (HumanKind::AgentStatus, AnyOutput::AgentShow(v)) => {
-            administration::agent_status(&v.value, out)
+            administration::agent_status_at(&v.value, home, out)
         }
         (HumanKind::AgentReceipt, AnyOutput::AgentCreate(v)) => {
             administration::agent(&v.value, out)

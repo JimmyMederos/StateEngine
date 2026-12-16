@@ -549,6 +549,7 @@ impl LaunchCoordinator {
                 .provider(),
             model: work.meta.model.clone(),
             permission_profile: plan.resolved.clone(),
+            max_preset: self.live_configuration().delegation.max_preset,
             conversation_id: conversation,
             resumed: matches!(&plan.conversation, Read::Present { .. }),
             saved_conversation_age: plan.saved_conversation_age.clone(),

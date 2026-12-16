@@ -70,6 +70,24 @@ pub fn parse(text: &str) -> Option<NoticeText<'_>> {
     })
 }
 
+/// Recognise a truncated prefix of a rendered mail notice (such as a 512-byte
+/// durable watch preview cut before the footer). Requires the exact header,
+/// well-formed 32-hex notice ID, and fixed marker.
+pub fn is_truncated_prefix(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix(HEADER) else {
+        return false;
+    };
+    let Some((notice, rest)) = rest.split_at_checked("notice-".len() + 32) else {
+        return false;
+    };
+    let Some(hex) = notice.strip_prefix("notice-") else {
+        return false;
+    };
+    hex.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && rest.starts_with(MARK)
+}
+
 fn remaining_count(text: &str) -> Option<&str> {
     let digits = text.strip_prefix(' ')?;
     let end = digits.bytes().take_while(u8::is_ascii_digit).count();

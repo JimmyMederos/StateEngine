@@ -12,7 +12,11 @@ use se_core::ops::outputs::*;
 use se_types::{OmissionReason, Page, Read, terminal};
 use std::io::{self, Write};
 
-pub fn status(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
+pub fn status_at(
+    value: &StatusOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     if matches!(value.setup.state, SetupState::NotSetUp) {
         return not_set_up(value, out);
     }
@@ -20,7 +24,7 @@ pub fn status(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
     header_lines(value, out)?;
     project_lines(value, out)?;
     runtime_lines(value, out)?;
-    agents_section(value, out)?;
+    agents_section(value, home, out)?;
     peers_section(value, out)?;
     projects_section(value, out)?;
     chief_section(value, out)?;
@@ -126,13 +130,17 @@ fn runtime_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
 mod agent_row;
 pub(super) use agent_row::{agent_badge, live_profile_mismatch_note, order_with_children};
 
-fn agents_section(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
+fn agents_section(
+    value: &StatusOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     let names = named::Names::of(value);
     if let Some(agents) = &value.agents {
         for (indent, agent) in order_with_children(agents.items()) {
             let refused = super::acp::latest_refusal(agent).is_some();
             agent_row::render_agent_header(indent, agent, &count(agent.unread), refused, out)?;
-            super::acp::pending_approvals(&agent.pending_approvals, indent, out)?;
+            super::acp::pending_approvals(&agent.pending_approvals, indent, home, out)?;
             super::acp::unread_attention_note(agent, out)?;
             if let Some(question) = agent.state.as_ref().and_then(|s| s.waiting_on.as_ref()) {
                 writeln!(

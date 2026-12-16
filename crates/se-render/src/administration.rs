@@ -133,7 +133,11 @@ pub fn config_page(value: &ConfigPageOutput, out: &mut impl Write) -> io::Result
     }
     Ok(())
 }
-pub fn agent_status(value: &AgentStatusOutput, out: &mut impl Write) -> io::Result<()> {
+pub fn agent_status_at(
+    value: &AgentStatusOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     match &value.agent {
         se_types::Read::Present { value } => {
             writeln!(out, "Agent {} ({})", value.name, value.id)?;
@@ -175,7 +179,7 @@ pub fn agent_status(value: &AgentStatusOutput, out: &mut impl Write) -> io::Resu
             if let Some(notice) = &value.harness_policy_notice {
                 writeln!(out, "{notice}")?;
             }
-            super::acp::pending_approvals(&value.pending_approvals, "", out)?;
+            super::acp::pending_approvals(&value.pending_approvals, "", home, out)?;
             if let Some(activity) = &value.provider_activity {
                 super::read::provider::activity(activity, "", out)?;
             }

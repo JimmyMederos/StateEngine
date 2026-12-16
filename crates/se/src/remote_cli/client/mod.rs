@@ -26,6 +26,21 @@ pub trait ClientPresentation {
         quiet: bool,
         stdout: &mut O,
     ) -> io::Result<u8>;
+    fn write_watch<O: Write>(
+        &self,
+        value: &AnyOutput,
+        renderer: &mut crate::render::WatchRenderer,
+        json: bool,
+        quiet: bool,
+        final_page: bool,
+        stdout: &mut O,
+    ) -> io::Result<u8> {
+        if json {
+            self.write_output(value, true, quiet, stdout)
+        } else {
+            crate::render::watch_page(renderer, value, quiet, final_page, stdout)
+        }
+    }
 }
 
 type Dispatch<'a> =
@@ -341,6 +356,7 @@ fn watch(
             "client watch requires typed status/errors",
         ))
     };
+    let mut watch_renderer = crate::render::WatchRenderer::default();
     loop {
         let started = std::time::Instant::now();
         let follow = input.follow;
@@ -374,13 +390,21 @@ fn watch(
                     }
                 }
                 let measured = input.request.measure;
+                let final_page = !follow || input.wait_ms == 0 || reset;
                 let output = AnyOutput::RemoteWatch(v);
-                let code = host.write_output(&output, json, quiet, stdout)?;
+                let code = host.write_watch(
+                    &output,
+                    &mut watch_renderer,
+                    json,
+                    quiet,
+                    final_page,
+                    stdout,
+                )?;
                 stdout.flush()?;
                 if measured && let AnyOutput::RemoteWatch(v) = &output {
                     measure::flushed(&v.value, started, stderr)?;
                 }
-                if !follow || input.wait_ms == 0 || reset {
+                if final_page {
                     return Ok(code);
                 }
             }
@@ -555,6 +579,123 @@ mod tests {
             "{text:?}"
         );
         assert!(text.contains("  fix: reconnect \\u{1b}[1mnow"), "{text:?}");
+        Ok(())
+    }
+
+    fn watch_snapshot_page(
+        target: &se_types::remote::RemoteTarget,
+    ) -> io::Result<RemoteWatchOutput> {
+        use se_types::{
+            LifecycleId, Omission, Page, Provider, Read, SessionId, Window,
+            remote::{
+                RemoteAgentStatus, RemoteAgentView, RemoteListBody, RemoteListResult,
+                RemoteResponse, RemoteWatchRecord,
+            },
+        };
+        let session =
+            SessionId::from_parts(1_700_000_000_000, [4; 10]).map_err(io::Error::other)?;
+        let lifecycle =
+            LifecycleId::from_parts(1_700_000_000_000, [5; 10]).map_err(io::Error::other)?;
+        let window: Window = serde_json::from_value(serde_json::json!({
+            "from": null, "to": null, "limit": 20, "complete": true,
+            "omitted": {"count": 0, "reason": null}
+        }))
+        .map_err(io::Error::other)?;
+        let row = RemoteAgentView {
+            target: target.clone(),
+            project_name: "demo".into(),
+            agent_name: "worker".into(),
+            provider: Provider::Claude,
+            status: Read::Present {
+                value: RemoteAgentStatus::Running { session, lifecycle },
+            },
+            pending: Read::Present { value: 0 },
+        };
+        Ok(RemoteWatchOutput {
+            observation_clock: None,
+            records: vec![RemoteWatchRecord::Snapshot {
+                view: Box::new(RemoteResponse {
+                    schema: RemoteListResult::SCHEMA.into(),
+                    body: RemoteListBody {
+                        agents: Page::new(vec![row], window, None).map_err(io::Error::other)?,
+                    },
+                }),
+            }],
+            cursors: Vec::new(),
+            complete: true,
+            omitted_records: Omission::None,
+            reset_required: false,
+        })
+    }
+
+    #[test]
+    fn follow_watch_retains_friendly_names_across_snapshot_and_event_pages() -> io::Result<()> {
+        use se_types::{
+            AgentId, Cursor, Omission, ProjectId,
+            remote::{RemoteAgentStatus, RemoteDurableEvent, RemoteTarget, RemoteWatchRecord},
+        };
+        let target = RemoteTarget {
+            project: ProjectId::from_parts(1_700_000_000_000, [1; 10]).map_err(io::Error::other)?,
+            agent: AgentId::from_parts(1_700_000_000_000, [2; 10]).map_err(io::Error::other)?,
+        };
+        let snapshot = watch_snapshot_page(&target)?;
+        let events = RemoteWatchOutput {
+            observation_clock: None,
+            records: vec![RemoteWatchRecord::Durable {
+                target: target.clone(),
+                cursor: Cursor::new("cur-1").map_err(io::Error::other)?,
+                event: RemoteDurableEvent::Status {
+                    status: RemoteAgentStatus::Stopped,
+                },
+            }],
+            cursors: Vec::new(),
+            complete: true,
+            omitted_records: Omission::None,
+            reset_required: true,
+        };
+        let mut pages = vec![events, snapshot];
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut dispatch = |_op: AnyOp, _diag: &mut dyn FnMut(&str) -> io::Result<()>| {
+            Ok(AnyOutput::from(
+                pages
+                    .pop()
+                    .ok_or_else(|| SeError::invalid("watch", "page"))?,
+            ))
+        };
+        let input = se_core::ops::ClientWatchCall {
+            request: se_types::remote::RemoteWatch {
+                targets: vec![target.clone()],
+                cursors: Vec::new(),
+                visible: None,
+                budget: 10,
+                measure: false,
+            },
+            target_selectors: Vec::new(),
+            reader_id: None,
+            wait_ms: 1000,
+            follow: true,
+        };
+        let code = watch(
+            &TestPresentation,
+            (input, None),
+            false,
+            false,
+            &mut stdout,
+            &mut stderr,
+            &mut dispatch,
+        )?;
+        assert_eq!(code, 2);
+        let rendered = String::from_utf8(stdout).map_err(io::Error::other)?;
+        assert!(
+            rendered.contains("[durable] demo/worker: status stopped"),
+            "follow loop must carry Snapshot names into later event pages:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains(&target.project.to_string()),
+            "raw project ID must not appear when Snapshot named it:\n{rendered}"
+        );
+        assert_eq!(rendered.matches("Watch (durable = committed;").count(), 1);
         Ok(())
     }
 }

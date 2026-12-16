@@ -81,7 +81,7 @@ impl FailureCategory {
             Self::General => {
                 if matches!(provider, "Claude" | "Codex") {
                     format!(
-                        "Run `se doctor` to check provider health and read this agent's saved history before retrying. If sign-in may have expired, check `{status}`; otherwise check provider service status or usage limits."
+                        "Run `se doctor` to check provider health and read this agent's saved history before retrying. If sign-in may have expired, check `{status}`; otherwise check the configured model name (`se config list`), provider service status, or usage limits."
                     )
                 } else {
                     "Run `se doctor` to verify harness setup, and check harness sign-in, usage limits, or model availability in your own terminal before retrying.".into()
@@ -103,6 +103,7 @@ pub fn classify_live_stderr(bytes: &[u8]) -> Option<FailureCategory> {
         FailureCategory::UsageLimit
             | FailureCategory::Authentication
             | FailureCategory::ContextWindow
+            | FailureCategory::ModelUnavailable
             | FailureCategory::ServiceUnavailable
     )
     .then_some(category)
@@ -186,6 +187,7 @@ const TEXT_RULES: &[(FailureCategory, &[&str])] = &[
             "unsupported model",
             "no such model",
             "model is not available",
+            "issue with the selected model",
         ],
     ),
     (
@@ -225,12 +227,26 @@ pub fn classify_text(text: &str) -> Option<FailureCategory> {
         end -= 1;
     }
     let lower = text[..end].to_ascii_lowercase();
-    TEXT_RULES.iter().find_map(|(category, needles)| {
+    if let Some(category) = TEXT_RULES.iter().find_map(|(category, needles)| {
         needles
             .iter()
             .any(|needle| lower.contains(needle))
             .then_some(*category)
-    })
+    }) {
+        return Some(category);
+    }
+    if lower.contains("model")
+        && [
+            "not_found_error",
+            "does not exist or you do not have access",
+            "may not exist or you may not have access",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return Some(FailureCategory::ModelUnavailable);
+    }
+    None
 }
 
 fn classify_error_info_key(key: &str) -> Option<FailureCategory> {
