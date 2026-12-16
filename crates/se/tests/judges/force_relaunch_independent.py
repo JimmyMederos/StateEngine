@@ -98,7 +98,7 @@ def managed(binary, root):
         identities.extend(old_pins)
         refusal = f.call('--project', f.project, 'launch', f.agent, '--detach')
         body = refusal.stdout + refusal.stderr
-        assert refusal.returncode and b'--force' in body and b'force-owned-child' in body, body
+        assert refusal.returncode and b'--force' in body and b'msg send' in body and b'force-owned-child' in body, body
         assert all(not exited(p) for p in old_pins)
         mcp = f.rpc('stateengine_agent_launch', {'idempotency_key': 'mcp-no-force'})
         assert mcp.get('isError') and '--force' in json.dumps(mcp), mcp

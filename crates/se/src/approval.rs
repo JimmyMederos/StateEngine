@@ -113,12 +113,13 @@ fn dispatch(opts: ApprovalOptions, stdout: &mut impl Write) -> Result<()> {
         }
     };
     let out = crate::external::send_owner_external(&cx, request, Duration::from_secs(30))?;
-    render_output(&out.schema, out.value, output, stdout)
+    render_output(&out.schema, out.value, &cx.home, output, stdout)
 }
 
 fn render_output(
     schema: &str,
     value: serde_json::Value,
+    home: &std::path::Path,
     output: OutputMode,
     stdout: &mut impl Write,
 ) -> Result<()> {
@@ -126,7 +127,7 @@ fn render_output(
         "se.approval-list/v1" => {
             let listed: ToolApprovalListOutput = serde_json::from_value(value)
                 .map_err(|e| se_core::scope::unreadable("approval list", &e.to_string()))?;
-            write_list(&listed, output, stdout)
+            write_list(&listed, home, output, stdout)
                 .map_err(|e| se_core::scope::unreadable("stdout", &e.to_string()))
         }
         "se.approval-decide/v1" => {
@@ -144,6 +145,7 @@ fn render_output(
 
 fn write_list(
     listed: &ToolApprovalListOutput,
+    home: &std::path::Path,
     output: OutputMode,
     stdout: &mut impl Write,
 ) -> io::Result<()> {
@@ -155,11 +157,12 @@ fn write_list(
     if listed.approvals.is_empty() {
         return writeln!(stdout, "No pending tool approvals.");
     }
+    let se = se_core::ops::AgentCommand::se_prefix(Some(home));
     for item in &listed.approvals {
+        let id = terminal::line(&item.approval_id);
         writeln!(
             stdout,
-            "{}  {} ({})  {} — {}",
-            terminal::line(&item.approval_id),
+            "{id}  {} ({})  {} — {}",
             terminal::line(&item.agent_name),
             item.provider.id(),
             terminal::line(&item.tool),
@@ -167,9 +170,7 @@ fn write_list(
         )?;
         writeln!(
             stdout,
-            "  Approve: se approve {}  |  Deny: se deny {}",
-            terminal::line(&item.approval_id),
-            terminal::line(&item.approval_id),
+            "  Approve: {se} approve {id}  |  Deny: {se} deny {id}"
         )?;
     }
     Ok(())

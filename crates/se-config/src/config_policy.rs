@@ -451,7 +451,17 @@ impl ConfigFile {
             self.profiles.get(name).unwrap_or(&default)
         } else {
             self.profiles.get(name).ok_or_else(|| {
-                if matches!(name, "locked" | "full") {
+                let builtin = match name {
+                    "locked" => Some(Preset::Locked),
+                    "full" => Some(Preset::Full),
+                    _ => None,
+                };
+                if let Some(preset) = builtin
+                    && let Err(capped) = self.require_within_max_preset(preset, "profile")
+                {
+                    return capped;
+                }
+                if builtin.is_some() {
                     SeError::new(Detail::ConfigurationInvalid(
                         details::ConfigurationInvalid {
                             subject: "profile".into(),

@@ -39,6 +39,20 @@ impl AgentCommand {
     pub fn home_argument(home: &std::path::Path) -> Option<&str> {
         home.to_str().filter(|value| !value.contains(['\r', '\n']))
     }
+    /// Prefix `se` with `--home <quoted>` when rendering commands for a known state home.
+    pub fn se_prefix(home: Option<&std::path::Path>) -> String {
+        let Some(path) = home else {
+            return "se".into();
+        };
+        match Self::home_argument(path) {
+            Some("") => "se".into(),
+            Some(value) => match Self::quoted_word(value) {
+                Some(quoted) => format!("se --home {quoted}"),
+                None => format!("se --home <{}>", Self::HOME_UNAVAILABLE),
+            },
+            None => format!("se --home <{}>", Self::HOME_UNAVAILABLE),
+        }
+    }
     /// Preserve the selected launch surface and re-render its existing words.
     pub fn with_detach(self, detach: bool) -> Self {
         let mut argv = self.argv;

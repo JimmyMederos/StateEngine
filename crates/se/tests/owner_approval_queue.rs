@@ -407,27 +407,44 @@ fn owner_approval_queue_routes_to_owner_blocks_parent_and_resolves_approve_and_d
     assert!(
         status_txt.contains("Agent helper: needs your approval")
             && status_txt.contains(&apr1)
-            && status_txt.contains(&format!("se approve {apr1}"))
-            && status_txt.contains(&format!("se deny {apr1}"))
+            && status_txt.contains("--home")
+            && status_txt.contains(&format!("approve {apr1}"))
+            && status_txt.contains(&format!("deny {apr1}"))
+            && !status_txt.contains(&format!("Run: se approve {apr1}"))
             && !status_txt.contains("Refused command:"),
-        "owner status must show approval prompt without premature Refused prefix:\n{status_txt}"
+        "owner status must show approval prompt with --home and without premature Refused prefix:\n{status_txt}"
     );
     let (ok_show, show_txt, err_show) =
         run_se_env(&home, &repo, &["agent", "show", "helper"], &[])?;
     assert!(ok_show, "agent show helper failed: {err_show}");
     assert!(
-        show_txt.contains(&apr1) && show_txt.contains("Needs approval"),
-        "agent show must include pending approval:\n{show_txt}"
+        show_txt.contains(&apr1)
+            && show_txt.contains("Needs approval")
+            && show_txt.contains("--home")
+            && show_txt.contains(&format!("approve {apr1}")),
+        "agent show must include pending approval with --home:\n{show_txt}"
+    );
+    let (ok_list, list_txt, err_list) = run_se_env(&home, &repo, &["approve"], &[])?;
+    assert!(ok_list, "owner approve list failed: {err_list}");
+    assert!(
+        list_txt.contains(&apr1)
+            && list_txt.contains("--home")
+            && list_txt.contains(&format!("approve {apr1}"))
+            && list_txt.contains(&format!("deny {apr1}"))
+            && !list_txt.contains(&format!("Approve: se approve {apr1}")),
+        "owner `se approve` list must include --home on copyable commands:\n{list_txt}"
     );
     let (ok_in, inbox_txt, err_in) = run_se_env(&home, &repo, &["msg", "inbox"], &[])?;
     assert!(ok_in, "owner inbox failed: {err_in}");
     assert!(
         inbox_txt.contains(&apr1)
-            && inbox_txt.contains("se approve")
-            && inbox_txt.contains("se deny")
+            && inbox_txt.contains("--home")
+            && inbox_txt.contains(&format!("approve {apr1}"))
+            && inbox_txt.contains(&format!("deny {apr1}"))
+            && !inbox_txt.contains(&format!("Approve: se approve {apr1}"))
             && inbox_txt.contains("StateEngine → owner")
             && !inbox_txt.contains("owner → owner"),
-        "owner inbox must receive approval notice mail from StateEngine:\n{inbox_txt}"
+        "owner inbox must receive approval notice mail with --home from StateEngine:\n{inbox_txt}"
     );
 
     assert_parent_and_project_scoping(root.path(), &home, &repo, &parent_session, &apr1)?;

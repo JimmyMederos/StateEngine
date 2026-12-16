@@ -144,15 +144,17 @@ pub(super) fn unread_attention_note(
 pub(super) fn pending_approvals(
     approvals: &[se_core::ops::PendingApprovalView],
     indent: &str,
+    home: Option<&std::path::Path>,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let hint = "... (run `se approve` for full details)";
+    let se = super::se_prefix(home);
+    let hint = format!("... (run `{se} approve` for full details)");
     for item in approvals {
         let id = se_types::terminal::line(&item.approval_id);
         let tool = se_types::terminal::line(&item.tool);
-        let preview = se_types::terminal::preview_line(&item.summary, 240, hint);
+        let preview = se_types::terminal::preview_line(&item.summary, 240, &hint);
         writeln!(out, "    {indent}Needs approval ({id}): {tool} — {preview}")?;
-        writeln!(out, "    {indent}Run: se approve {id}  |  se deny {id}")?;
+        writeln!(out, "    {indent}Run: {se} approve {id}  |  {se} deny {id}")?;
     }
     Ok(())
 }

@@ -146,6 +146,7 @@ fn human_launch_stop_hint_preserves_the_receipt_home_project_and_agent() -> Chec
             Provider::Claude,
             false,
         )?,
+        max_preset: None,
         conversation_id: ProviderSessionId::new("render-conversation")?,
         resumed: false,
         saved_conversation_age: se_types::Read::Absent {

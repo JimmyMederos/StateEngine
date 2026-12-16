@@ -75,3 +75,174 @@ fn human_watch_omits_raw_cursor_blob_while_json_keeps_cursors()
     assert!(!human_empty.contains("Watch cursor"), "{human_empty}");
     Ok(())
 }
+
+fn sample_watch_snapshot(
+    target: &RemoteTarget,
+    session: &se_types::SessionId,
+    lifecycle: &se_types::LifecycleId,
+) -> Result<Box<se_types::remote::RemoteListResult>, Box<dyn std::error::Error>> {
+    use se_types::{
+        Page, Provider, Read, Window,
+        remote::{
+            RemoteAgentStatus, RemoteAgentView, RemoteListBody, RemoteListResult, RemoteResponse,
+        },
+    };
+    let window: Window = serde_json::from_value(serde_json::json!({
+        "from": null, "to": null, "limit": 20, "complete": true,
+        "omitted": {"count": 0, "reason": null}
+    }))?;
+    let row = RemoteAgentView {
+        target: target.clone(),
+        project_name: "demo".into(),
+        agent_name: "worker".into(),
+        provider: Provider::Claude,
+        status: Read::Present {
+            value: RemoteAgentStatus::Running {
+                session: session.clone(),
+                lifecycle: lifecycle.clone(),
+            },
+        },
+        pending: Read::Present { value: 2 },
+    };
+    Ok(Box::new(RemoteResponse {
+        schema: RemoteListResult::SCHEMA.into(),
+        body: RemoteListBody {
+            agents: Page::new(vec![row], window, None)?,
+        },
+    }))
+}
+
+fn sample_watch_output()
+-> Result<(AnyOutput, se_types::MessageId, Cursor), Box<dyn std::error::Error>> {
+    use se_types::{
+        LifecycleId, MessageId, SessionId,
+        remote::{
+            RemoteAgentStatus, RemoteDeliveryState, RemoteDurableEvent, RemoteLiveItem,
+            RemotePreview, RemoteTurnRole, RemoteWatchRecord,
+        },
+    };
+    let target = RemoteTarget {
+        project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+        agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,
+    };
+    let cursor = Cursor::new("c".repeat(256))?;
+    let msg_id = MessageId::from_parts(1_700_000_000_000, [3; 10])?;
+    let session = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
+    let lifecycle = LifecycleId::from_parts(1_700_000_000_000, [5; 10])?;
+    let view = sample_watch_snapshot(&target, &session, &lifecycle)?;
+    let notice = se_core::mail_notice::render(
+        "notice-0123456789abcdef0123456789abcdef",
+        "[{\"from\":\"owner\"}]",
+        Some(0),
+    );
+    let output: AnyOutput = RemoteWatchOutput {
+        observation_clock: None,
+        records: vec![
+            RemoteWatchRecord::Snapshot { view },
+            RemoteWatchRecord::Durable {
+                target: target.clone(),
+                cursor: cursor.clone(),
+                event: RemoteDurableEvent::Status {
+                    status: RemoteAgentStatus::Running { session, lifecycle },
+                },
+            },
+            RemoteWatchRecord::Durable {
+                target: target.clone(),
+                cursor: cursor.clone(),
+                event: RemoteDurableEvent::Message {
+                    message: msg_id.clone(),
+                    delivery: RemoteDeliveryState::Delivered,
+                },
+            },
+            RemoteWatchRecord::Durable {
+                target: target.clone(),
+                cursor: cursor.clone(),
+                event: RemoteDurableEvent::Turn {
+                    item_id: "turn-1".into(),
+                    role: RemoteTurnRole::User,
+                    preview: RemotePreview {
+                        text: notice,
+                        complete: true,
+                        omitted_utf8_bytes: Omission::None,
+                    },
+                },
+            },
+            RemoteWatchRecord::Provisional {
+                target: target.clone(),
+                cursor: cursor.clone(),
+                item: RemoteLiveItem {
+                    item_id: "item-1".into(),
+                    role: RemoteTurnRole::Assistant,
+                    preview: RemotePreview {
+                        text: "Working on the fix".into(),
+                        complete: false,
+                        omitted_utf8_bytes: Omission::None,
+                    },
+                },
+                observation: None,
+            },
+            RemoteWatchRecord::Gap {
+                target,
+                reason: "stream compacted".into(),
+                reset_required: true,
+            },
+        ],
+        cursors: vec![cursor_set(1, 256)?],
+        complete: true,
+        omitted_records: Omission::None,
+        reset_required: false,
+    }
+    .into();
+    Ok((output, msg_id, cursor))
+}
+
+#[test]
+fn human_watch_renders_friendly_names_and_clean_events_while_json_keeps_full_records()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (output, msg_id, cursor) = sample_watch_output()?;
+    let mut human_buf = Vec::new();
+    se_render::output(&output, false, false, &mut human_buf)?;
+    let human = String::from_utf8(human_buf)?;
+    assert!(human.contains("demo/worker (Claude Code)"), "{human}");
+    assert!(
+        human.contains("[durable] demo/worker: status running"),
+        "{human}"
+    );
+    assert!(
+        human.contains(&format!(
+            "[durable] demo/worker: message {msg_id} (delivered)"
+        )),
+        "{human}"
+    );
+    assert!(
+        human.contains("[durable] demo/worker (user): (mail notice)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("[live] demo/worker (assistant): Working on the fix [truncated]"),
+        "{human}"
+    );
+    assert!(
+        human.contains("[gap] demo/worker: stream compacted (reset required)"),
+        "{human}"
+    );
+    assert!(
+        !human.contains(&"c".repeat(64)),
+        "raw cursor leaked:\n{human}"
+    );
+    assert!(!human.contains("\"preview\""), "raw JSON leaked:\n{human}");
+    assert!(
+        !human.contains("complete: true; omitted: none; reset required: false"),
+        "redundant clean summary should be omitted:\n{human}"
+    );
+
+    let mut json_buf = Vec::new();
+    se_render::output(&output, true, false, &mut json_buf)?;
+    let parsed: serde_json::Value = serde_json::from_slice(&json_buf)?;
+    assert_eq!(parsed["records"].as_array().map(Vec::len), Some(6));
+    assert_eq!(
+        parsed["records"][1]["cursor"].as_str(),
+        Some(cursor.as_str())
+    );
+    Ok(())
+}

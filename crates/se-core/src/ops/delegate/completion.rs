@@ -189,6 +189,7 @@ pub struct ApprovalNoticeInput {
     pub provider: se_store::Provider,
     pub tool: String,
     pub summary: String,
+    pub se_prefix: String,
 }
 
 /// Build one `Door::Host` mail batch notifying the Owner of a pending approval,
@@ -199,8 +200,13 @@ pub fn approval_notice_batch<R: Snapshot>(
     cx: &mut Cx<'_, R>,
 ) -> Result<AtomicBatch> {
     let key: IdempotencyKey = format!("approval-request-{}", input.approval_id).parse()?;
+    let se = if input.se_prefix.is_empty() {
+        "se"
+    } else {
+        input.se_prefix.as_str()
+    };
     let text = format!(
-        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}\nApprove: se approve {}\nDeny:    se deny {}",
+        "[StateEngine approval needed] Agent {} ({}, {}) paused awaiting your approval.\nAction: {} — {}\nApprove: {se} approve {}\nDeny:    {se} deny {}",
         input.agent.name,
         input.agent.id,
         input.provider.id(),
