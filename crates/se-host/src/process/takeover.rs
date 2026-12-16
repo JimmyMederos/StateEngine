@@ -97,7 +97,7 @@ impl LaunchCoordinator {
     ) -> Result<LaunchReply> {
         self.harness_for(plan.profile.provider)?;
         if !plan.replayed {
-            // A confirmed selection skips reboot recovery, and reconciliation
+            // A confirmed selection skips startup-recovered exit settlement, and reconciliation
             // retires only stale or expired external bindings. A live external
             // seat is refused before the selection fence, so a confirmation
             // answered after one bound never offers --force for it.

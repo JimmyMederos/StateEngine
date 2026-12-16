@@ -550,10 +550,12 @@ impl LaunchCoordinator {
             model: work.meta.model.clone(),
             permission_profile: plan.resolved.clone(),
             max_preset: self.live_configuration().delegation.max_preset,
-            workspace: (plan.workspace
-                != se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome)
-                .then(|| plan.cwd.to_local().ok().map(|p| p.display().to_string()))
-                .flatten(),
+            workspace: match plan.workspace {
+                se_core::ops::agent_launch::LaunchWorkspace::Repository => {
+                    plan.cwd.to_local().ok().map(|p| p.display().to_string())
+                }
+                se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome => None,
+            },
             conversation_id: conversation,
             resumed: matches!(&plan.conversation, Read::Present { .. }),
             saved_conversation_age: plan.saved_conversation_age.clone(),

@@ -26,6 +26,20 @@ fn render_launch_capped(
     bypass: bool,
     max_preset: Option<Preset>,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    render_launch_with_workspace(
+        provider, surface, preset, approval, bypass, max_preset, None,
+    )
+}
+
+fn render_launch_with_workspace(
+    provider: Provider,
+    surface: &str,
+    preset: Preset,
+    approval: Approval,
+    bypass: bool,
+    max_preset: Option<Preset>,
+    workspace: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let sandbox = if bypass {
         EffectiveSandbox::Bypass
     } else if preset == Preset::Locked {
@@ -63,7 +77,7 @@ fn render_launch_capped(
             preset,
         },
         max_preset,
-        workspace: None,
+        workspace: workspace.map(str::to_owned),
         conversation_id: ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?,
         resumed: false,
         saved_conversation_age: Read::Absent {
@@ -451,84 +465,28 @@ fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std:
 
 #[test]
 fn launch_renders_workspace_when_present() -> Result<(), Box<dyn std::error::Error>> {
-    let mut reply = LaunchResult {
-        mail_notifications: Read::Absent {
-            checked: "none".into(),
-        },
-        harness_policy_notice: None,
-        grapt_binding: None,
-        idempotency_key: IdempotencyKey::new("launch-ws-test")?,
-        event_id: EventId::from_parts(1_700_000_000_000, [4; 10])?,
-        launch_id: LaunchId::from_parts(1_700_000_000_000, [5; 10])?,
-        lifecycle_id: LifecycleId::from_parts(1_700_000_000_000, [3; 10])?,
-        project: Named {
-            id: ProjectId::from_parts(1_700_000_000_000, [6; 10])?,
-            name: "demo".into(),
-        },
-        agent: Named {
-            id: AgentId::from_parts(1_700_000_000_000, [1; 10])?,
-            name: "main".into(),
-        },
-        session_id: SessionId::from_parts(1_700_000_000_000, [2; 10])?,
-        provider: Provider::Claude,
-        model: None,
-        permission_profile: ResolvedProfile {
-            name: "full".into(),
-            sandbox: EffectiveSandbox::Bypass,
-            approval: Approval::Never,
-            network: true,
-            bypass: true,
-            preset: Preset::Full,
-        },
-        max_preset: None,
-        workspace: Some("/demo/main-checkout".into()),
-        conversation_id: ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?,
-        resumed: false,
-        saved_conversation_age: Read::Absent {
-            checked: "fresh".into(),
-        },
-        state: "running".into(),
-        surface: "headless".into(),
-        process: ProcessView {
-            pid: 4242,
-            started_at: "2026-01-01T00:00:00Z".into(),
-            exe: "claude".into(),
-            machine_id: "mch_test".into(),
-        },
-        containment: "contained".into(),
-        containment_cause: None,
-        resume: ResumeCommand {
-            ready: false,
-            mode: "fresh".into(),
-            reason: None,
-            command: None,
-            argv: None,
-        },
-        replies: None,
-        takeover: None,
-    };
-    let mut buf = Vec::new();
-    se_render::output(
-        &LaunchReply::Running(Box::new(reply.clone())).into(),
-        false,
-        false,
-        &mut buf,
+    let rendered = render_launch_with_workspace(
+        Provider::Claude,
+        "headless",
+        Preset::Full,
+        Approval::Never,
+        true,
+        None,
+        Some("/demo/main-checkout"),
     )?;
-    let rendered = String::from_utf8(buf)?;
     assert!(
         rendered.contains("Workspace: /demo/main-checkout\n"),
         "{rendered}"
     );
-
-    reply.workspace = None;
-    let mut buf = Vec::new();
-    se_render::output(
-        &LaunchReply::Running(Box::new(reply)).into(),
-        false,
-        false,
-        &mut buf,
+    let omitted = render_launch_with_workspace(
+        Provider::Claude,
+        "headless",
+        Preset::Full,
+        Approval::Never,
+        true,
+        None,
+        None,
     )?;
-    let omitted = String::from_utf8(buf)?;
     assert!(!omitted.contains("Workspace:"), "{omitted}");
     Ok(())
 }

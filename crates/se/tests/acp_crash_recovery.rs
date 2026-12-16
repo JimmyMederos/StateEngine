@@ -576,6 +576,19 @@ if mode == "survive":
                 "surviving child {name} must not falsely appear ended before stop: {row}"
             );
         }
+        // A surviving agent must still refuse a launch without `--force`.
+        let (no_force_ok, no_force_out, no_force_err) =
+            run_se(home, repo, &["launch", "surv-force", "--detach"])?;
+        assert!(
+            !no_force_ok,
+            "surviving agent must refuse launch without --force:\n{no_force_out}\n{no_force_err}"
+        );
+        let no_force_text = format!("{no_force_out}\n{no_force_err}");
+        assert!(
+            no_force_text.contains("--force"),
+            "surviving agent refusal should guide toward --force:\n{no_force_text}"
+        );
+
         // `se stop` stops and retires a surviving ACP child cleanly.
         let (_ok, stop_surv_out, _) = run_se(home, repo, &["stop", "surv-stop", "--json"])?;
         let stop_surv: Value = serde_json::from_str(&stop_surv_out)?;
@@ -731,7 +744,11 @@ if mode == "survive":
             .status()?;
         assert!(status.success(), "git worktree add failed");
 
-        let _ = run_se(home, repo, &["stop", "idle-a"])?;
+        let (stop1_ok, stop1_out, stop1_err) = run_se(home, repo, &["stop", "idle-a"])?;
+        assert!(
+            stop1_ok || stop1_out.contains("All checked processes have exited"),
+            "stop before worktree launch failed:\n{stop1_out}\n{stop1_err}"
+        );
         let (ok_wt, wt_out, wt_err) = run_se(
             home,
             &wt_dir,
@@ -749,7 +766,11 @@ if mode == "survive":
 
         let sub = repo.join("nested");
         fs::create_dir_all(&sub)?;
-        let _ = run_se(home, repo, &["stop", "idle-a"])?;
+        let (stop2_ok, stop2_out, stop2_err) = run_se(home, repo, &["stop", "idle-a"])?;
+        assert!(
+            stop2_ok || stop2_out.contains("All checked processes have exited"),
+            "stop before subdir launch failed:\n{stop2_out}\n{stop2_err}"
+        );
         let (ok_sub, sub_out, sub_err) = run_se(
             home,
             &sub,

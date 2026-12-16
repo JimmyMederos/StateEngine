@@ -1,6 +1,6 @@
-//! Recovery that a reboot may have decided: a lifecycle whose recorded boot has
-//! ended is proven exited by the reboot itself, so no process is signalled, and
-//! launch closes such a lifecycle before starting its successor. The launch
+//! Recovery for lifecycles proven exited during startup recovery (after a
+//! reboot or host crash): no live process is signalled, and launch closes the
+//! already-exited lifecycle before starting its successor. The launch
 //! coordinator runs these decisions; this module never reads its state.
 use crate::{LaunchCoordinator, client::lease::Deadline};
 use se_core::ops::{agent_launch::LaunchPlan, process_commit};

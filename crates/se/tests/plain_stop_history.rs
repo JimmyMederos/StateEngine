@@ -542,3 +542,114 @@ fn exited_capture_incomplete_stop_explains_processes_exited() -> Check {
     }
     Ok(())
 }
+
+fn all_stop_output(
+    rows: Vec<se_core::ops::agent_stop::AgentStopResult>,
+    pop_reason: Option<&str>,
+) -> Result<se_core::ops::AnyOutput, Box<dyn std::error::Error>> {
+    Ok(se_core::ops::StopResult {
+        idempotency_key: se_types::IdempotencyKey::new("plain-stop-mixed")?,
+        receipt: "seat-stop/v1".into(),
+        scope: "all".into(),
+        result: "capture-incomplete".into(),
+        complete: false,
+        event_id: None,
+        target: None,
+        method: None,
+        witness: None,
+        population: None,
+        population_reason: pop_reason.map(str::to_owned),
+        ownership_release: None,
+        remaining: None,
+        enumeration: None,
+        capture: None,
+        resume: None,
+        stops: Some(rows),
+    }
+    .into())
+}
+
+#[test]
+fn codex_unconfirmed_cleanup_is_surfaced_and_blocks_capture_only_wording() -> Check {
+    let f = Fixture::new()?;
+    let mut codex = stop_row(&f)?;
+    codex.result = "capture-incomplete".into();
+    codex.capture.flushed = false;
+    codex.witness.detail = Some(
+        "scope=ProcessIdentity { boot_id: [1] }; graceful stop failed before the native fallback: timeout; native exit is witnessed, but turn interrupt could not be confirmed"
+            .into(),
+    );
+    let mut plain = Vec::new();
+    assert_ne!(
+        render::output(&stop_output(codex, false)?, false, false, &mut plain)?,
+        0
+    );
+    let plain = String::from_utf8(plain)?;
+    assert!(
+        plain.contains("Stop incomplete.")
+            && plain.contains("Graceful stop failed before fallback: timeout")
+            && plain
+                .contains("Native exit is witnessed, but turn interrupt could not be confirmed")
+            && !plain.contains("All checked processes have exited"),
+        "codex unconfirmed cleanup must be printed and not use capture-only reassurance:\n{plain}"
+    );
+    Ok(())
+}
+
+#[test]
+fn mixed_all_stop_rows_enforce_capture_only_reassurance_invariants() -> Check {
+    let f = Fixture::new()?;
+    let clean = stop_row(&f)?;
+    let mut cap_row = stop_row(&f)?;
+    cap_row.result = "capture-incomplete".into();
+    cap_row.capture.flushed = false;
+
+    let render_all = |rows, reason| -> Result<String, Box<dyn std::error::Error>> {
+        let mut buf = Vec::new();
+        render::output(&all_stop_output(rows, reason)?, false, false, &mut buf)?;
+        Ok(String::from_utf8(buf)?)
+    };
+
+    // Clean stopped + exited capture-incomplete -> capture-only wording is accurate.
+    let ok_mix = render_all(vec![clean.clone(), cap_row.clone()], None)?;
+    assert!(
+        ok_mix.contains("Stopped; saved conversation capture is incomplete.")
+            && ok_mix.contains("All checked processes have exited"),
+        "stopped + capture-incomplete should use capture-only wording:\n{ok_mix}"
+    );
+
+    // External binding (population=unknown, binding-retired) + capture-incomplete -> must not reassure.
+    let mut external = stop_row(&f)?;
+    external.result = "stopped".into();
+    external.witness.method = Some("binding-retired".into());
+    external.population = "unknown".into();
+    external.population_reason =
+        Some("Engine binding ses_ext retired; jobs in grapt were not stopped".into());
+    let ext_mix = render_all(vec![external, cap_row.clone()], None)?;
+    assert!(
+        ext_mix.contains("Stop incomplete.")
+            && !ext_mix.contains("All checked processes have exited"),
+        "external binding row must prevent capture-only reassurance:\n{ext_mix}"
+    );
+
+    // Unwitnessed row + capture-incomplete -> must not reassure.
+    let mut unwit = stop_row(&f)?;
+    unwit.result = "unwitnessed".into();
+    unwit.witness.state = "unwitnessed".into();
+    unwit.population = "unknown".into();
+    let unwit_mix = render_all(vec![unwit, cap_row], None)?;
+    assert!(
+        unwit_mix.contains("Stop incomplete.")
+            && !unwit_mix.contains("All checked processes have exited"),
+        "unwitnessed row must prevent capture-only reassurance:\n{unwit_mix}"
+    );
+
+    // complete=false with zero capture-incomplete rows -> must not reassure.
+    let no_cap = render_all(vec![clean], Some("one target failed selection"))?;
+    assert!(
+        no_cap.contains("Stop incomplete.")
+            && !no_cap.contains("All checked processes have exited"),
+        "zero capture-incomplete rows must not use capture-only wording:\n{no_cap}"
+    );
+    Ok(())
+}
