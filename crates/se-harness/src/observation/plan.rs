@@ -150,6 +150,7 @@ fn prepare<S: Snapshot>(
         project,
         &session,
         &row.id,
+        row.provider,
         row.conversation.id.as_deref(),
         read,
     )
@@ -170,6 +171,7 @@ fn prepare<S: Snapshot>(
 fn check_capture_outcome<S: Snapshot>(
     source_id: se_store::RecordId,
     session: &se_types::SessionId,
+    provider: se_types::Provider,
     read: &mut S,
 ) -> Result<Option<Read<SourceEvidence>>> {
     // Native exit and session retirement do not erase a failed final capture.
@@ -190,6 +192,21 @@ fn check_capture_outcome<S: Snapshot>(
                 session: recorded,
                 ..
             } if *found == source_id && recorded == session => (),
+            EventBody::CaptureFailed {
+                source,
+                session: found,
+                cause,
+                code,
+                ..
+            } if *source == source_id
+                && found == session
+                && provider == se_types::Provider::Acp
+                && se_types::is_acp_live_source_unavailable(*code, cause) =>
+            {
+                // Host crash/reboot closed the live ACP pipe without an
+                // interrupted prompt. If completed turns are committed, `session/load`
+                // can verify the provider's replay on `--resume`.
+            }
             EventBody::CaptureFailed {
                 source,
                 session: found,
@@ -274,6 +291,7 @@ fn capture_evidence<S: Snapshot>(
     project: &ProjectId,
     session: &se_types::SessionId,
     agent: &se_types::AgentId,
+    provider: se_types::Provider,
     conversation: Option<&str>,
     read: &mut S,
 ) -> Result<Read<SourceEvidence>> {
@@ -291,14 +309,20 @@ fn capture_evidence<S: Snapshot>(
             "the selected project for the committed capture source",
         ));
     }
-    if !matches!(&first.body,EventBody::CaptureSource {session:found,consent:Consent::Capture,native_ref,..}
-        if found==session && conversation==Some(native_ref.as_str()))
-    {
+    if !matches!(
+        &first.body,
+        EventBody::CaptureSource {
+            session: found,
+            consent: Consent::Capture,
+            native_ref,
+            ..
+        } if found == session && conversation == Some(native_ref.as_str())
+    ) {
         return Ok(Read::Unknown {
             what: "No capture consent and source are bound to this session".into(),
         });
     }
-    if let Some(failed) = check_capture_outcome(source_id, session, read)? {
+    if let Some(failed) = check_capture_outcome(source_id, session, provider, read)? {
         return Ok(failed);
     }
     let (incarnation, from, to, turn, replay) = match &source.current.body {
@@ -357,6 +381,7 @@ pub fn resume_source<S: Snapshot>(
         &plan.project.id,
         session,
         &plan.agent.id,
+        se_types::Provider::from(plan.profile.provider),
         conversation,
         read,
     )? {

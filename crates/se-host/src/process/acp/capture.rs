@@ -59,10 +59,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let binding = bound(work.binding.as_ref().ok_or_else(|| {
-            error(
-                "ACP capture",
-                "original live protocol source unavailable; retain its incomplete capture",
-            )
+            se_core::scope::unreadable("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE)
         })?)?
         .clone();
         // A released scope's survivors may hold its output open forever, so its

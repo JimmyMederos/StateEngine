@@ -343,12 +343,33 @@ mod linux_crash {
         let script = r#"#!/usr/bin/env python3
 import json, os, sys, time
 
-mode = sys.argv[1]  # idle | busy | survive
+mode = sys.argv[1]  # idle | busy | survive | no-load
 marker = sys.argv[2]
+hist_path = marker + ".history.json"
+diverge_flag = marker + ".diverge"
+session_id = f"conv-{mode}-{os.getpid()}"
+loaded = False
 
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
+
+def load_turns():
+    if not os.path.exists(hist_path):
+        return []
+    with open(hist_path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+def save_turns(turns):
+    with open(hist_path, "w", encoding="utf-8") as fh:
+        json.dump(turns, fh)
+
+def prompt_text(params):
+    parts = []
+    for item in params.get("prompt", []):
+        if isinstance(item, dict) and item.get("type") == "text":
+            parts.append(item.get("text", ""))
+    return "".join(parts)
 
 for raw in sys.stdin:
     raw = raw.strip()
@@ -358,17 +379,44 @@ for raw in sys.stdin:
     method = msg.get("method")
     req_id = msg.get("id")
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        load_cap = mode != "no-load"
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": load_cap}}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": f"conv-{mode}-{os.getpid()}"}})
-    elif method == "session/prompt":
-        if mode == "idle":
+        session_id = f"conv-{mode}-{os.getpid()}"
+        loaded = False
+        save_turns([])
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id}})
+    elif method == "session/load":
+        session_id = msg.get("params", {}).get("sessionId", session_id)
+        loaded = True
+        turns = load_turns()
+        if os.path.exists(diverge_flag):
+            turns = turns + [["user", "uncaptured prompt"], ["assistant", "uncaptured reply"]]
+        for role, text in turns:
+            kind = "user_message_chunk" if role == "user" else "agent_message_chunk"
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
                 "params": {
-                    "sessionId": f"conv-{mode}-{os.getpid()}",
-                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Idle turn done."}},
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}},
+                },
+            })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        if mode in ("idle", "no-load"):
+            user_text = prompt_text(msg.get("params", {}))
+            reply = "Resumed turn done." if loaded else "Idle turn done."
+            turns = load_turns()
+            turns.append(["user", user_text])
+            turns.append(["assistant", reply])
+            save_turns(turns)
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
                 },
             })
             send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
@@ -546,16 +594,30 @@ if mode == "survive":
             "human stop on exited capture-incomplete ACP agent should reassure processes exited:\n{plain_stop}"
         );
 
+        let st = run_se_json(home, repo, &["status"])?;
+        let idle_row = agent_row(&st, "idle-a").ok_or("missing idle-a row")?;
+        assert_eq!(
+            idle_row["resume"]["ready"].as_bool(),
+            Some(true),
+            "idle ACP agent with committed turns should be resumable after crash: {idle_row}"
+        );
+        let busy_row = agent_row(&st, "busy-a").ok_or("missing busy-a row")?;
+        assert_eq!(
+            busy_row["resume"]["ready"].as_bool(),
+            Some(false),
+            "busy ACP agent with zero committed turns must not report resume.ready: {busy_row}"
+        );
+
         let (res_ok, res_out, res_err) =
-            run_se(home, repo, &["launch", "idle-a", "--detach", "--resume"])?;
+            run_se(home, repo, &["launch", "busy-a", "--detach", "--resume"])?;
         assert!(
             !res_ok,
-            "--resume must refuse after incomplete crash capture"
+            "--resume must refuse when zero completed turns were captured before crash"
         );
         let res_text = format!("{res_out}\n{res_err}");
         assert!(
             res_text.contains("incomplete") && res_text.contains("capture"),
-            "expected incomplete-capture refusal on --resume, got:\n{res_text}"
+            "expected incomplete-capture refusal on busy-a --resume, got:\n{res_text}"
         );
         Ok(())
     }
@@ -697,7 +759,14 @@ if mode == "survive":
                 (
                     "idle-a",
                     &m_idle,
-                    &["launch", "idle-a", "--detach", "--task", "fresh idle"],
+                    &[
+                        "launch",
+                        "idle-a",
+                        "--detach",
+                        "--resume",
+                        "--task",
+                        "resumed after crash",
+                    ],
                 ),
                 (
                     "busy-a",
@@ -842,6 +911,134 @@ if mode == "survive":
         })?;
 
         assert_worktree_and_subdir_launch_disclosure(&home, &repo, root.path())?;
+        let (down_ok, down_out, down_err) = run_se(&home, &repo, &["down"])?;
+        assert!(down_ok, "se down failed:\n{down_out}\n{down_err}");
+        Ok(())
+    }
+
+    fn assert_post_crash_acp_resume_outcomes(home: &Path, repo: &Path, orig_conv: &str) -> Check {
+        // 1. Matching replay resumes immediately after crash and preserves conversation_id.
+        let resumed = run_se_json(
+            home,
+            repo,
+            &[
+                "launch", "res-ok", "--detach", "--resume", "--task", "after",
+            ],
+        )?;
+        assert_eq!(resumed["resumed"].as_bool(), Some(true), "{resumed}");
+        assert_eq!(
+            resumed["conversation_id"].as_str(),
+            Some(orig_conv),
+            "resumed ACP session must keep its original conversation_id: {resumed}"
+        );
+        wait_until(Duration::from_secs(10), "resumed history", || {
+            let h = run_se_json(home, repo, &["history", "--agent", "res-ok"]).ok()?;
+            h.to_string().contains("Resumed turn done.").then_some(())
+        })?;
+
+        // 2. Divergent replay fails closed without offering new input.
+        let (div_ok, div_out, div_err) =
+            run_se(home, repo, &["launch", "res-div", "--detach", "--resume"])?;
+        assert!(
+            !div_ok,
+            "divergent ACP replay must fail closed:\n{div_out}\n{div_err}"
+        );
+        let div_text = format!("{div_out}\n{div_err}");
+        assert!(
+            div_text.contains("differs from committed text"),
+            "expected replay mismatch refusal, got:\n{div_text}"
+        );
+
+        // 3. Harness without loadSession refuses cleanly.
+        let (nl_ok, nl_out, nl_err) = run_se(
+            home,
+            repo,
+            &["launch", "res-noload", "--detach", "--resume"],
+        )?;
+        assert!(
+            !nl_ok,
+            "loadSession=false must refuse --resume:\n{nl_out}\n{nl_err}"
+        );
+        let nl_text = format!("{nl_out}\n{nl_err}");
+        assert!(
+            nl_text.contains("loadSession"),
+            "expected loadSession refusal, got:\n{nl_text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn post_crash_acp_resume_verifies_replay_and_refuses_divergence_or_missing_load_session()
+    -> Check {
+        let root = TempRoot::new("acp-crash-resume")?;
+        let home = root.path().join("home");
+        let repo = root.path().join("repo");
+        init_git_repo(&repo)?;
+        let _guard = arm_host_guard(&home, &repo)?;
+
+        let fake = root.path().join("fake_acp.py");
+        write_fake_acp(&fake)?;
+        let m_ok = root.path().join("ok.marker");
+        let m_div = root.path().join("div.marker");
+        let m_noload = root.path().join("noload.marker");
+        register_crash_agents(
+            &home,
+            &repo,
+            &fake,
+            &[
+                ("res-ok", "acp-ok", "idle", &m_ok),
+                ("res-div", "acp-div", "idle", &m_div),
+                ("res-noload", "acp-noload", "no-load", &m_noload),
+            ],
+        )?;
+
+        let l_ok = run_se_json(
+            &home,
+            &repo,
+            &["launch", "res-ok", "--detach", "--task", "t1"],
+        )?;
+        let orig_conv = l_ok["conversation_id"]
+            .as_str()
+            .ok_or("orig conv")?
+            .to_owned();
+        let pid_ok = l_ok["process"]["pid"].as_u64().ok_or("pid ok")? as u32;
+        let l_div = run_se_json(
+            &home,
+            &repo,
+            &["launch", "res-div", "--detach", "--task", "t2"],
+        )?;
+        let pid_div = l_div["process"]["pid"].as_u64().ok_or("pid div")? as u32;
+        let l_nl = run_se_json(
+            &home,
+            &repo,
+            &["launch", "res-noload", "--detach", "--task", "t3"],
+        )?;
+        let pid_nl = l_nl["process"]["pid"].as_u64().ok_or("pid nl")? as u32;
+
+        for (name, m) in [
+            ("res-ok", &m_ok),
+            ("res-div", &m_div),
+            ("res-noload", &m_noload),
+        ] {
+            wait_until(Duration::from_secs(10), name, || m.exists().then_some(()))?;
+            wait_until(Duration::from_secs(10), &format!("{name} history"), || {
+                let h = run_se_json(&home, &repo, &["history", "--agent", name]).ok()?;
+                h.to_string().contains("Idle turn done.").then_some(())
+            })?;
+        }
+
+        let before = run_se_json(&home, &repo, &["status"])?;
+        let host_pid = before["runtime"]["process"]["pid"]
+            .as_u64()
+            .ok_or("host pid")? as u32;
+        kill_verified_host(&home, host_pid)?;
+        wait_until(Duration::from_secs(10), "acp children exit", || {
+            (!pid_alive(pid_ok) && !pid_alive(pid_div) && !pid_alive(pid_nl)).then_some(())
+        })?;
+        let _ = fs::remove_file(&m_ok);
+        fs::write(format!("{}.diverge", m_div.display()), "1\n")?;
+
+        assert_post_crash_acp_resume_outcomes(&home, &repo, &orig_conv)?;
         let (down_ok, down_out, down_err) = run_se(&home, &repo, &["down"])?;
         assert!(down_ok, "se down failed:\n{down_out}\n{down_err}");
         Ok(())

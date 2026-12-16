@@ -3,6 +3,24 @@ use crate::{EventId, IdempotencyKey, Provider};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 pub const ACP_NO_SANDBOX_NOTICE: &str = "StateEngine answers protocol permission requests using the saved preset, but adds no OS execution sandbox; any OS sandboxing belongs to the selected harness.";
+/// Exact reason recorded when an ACP session lost its live stdio connection on host crash or reboot.
+pub const ACP_LIVE_SOURCE_UNAVAILABLE: &str =
+    "original live protocol source unavailable; retain its incomplete capture";
+/// Exact `CaptureFailed.cause` emitted for [`ACP_LIVE_SOURCE_UNAVAILABLE`].
+pub const ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE: &str = "Cannot read ACP capture: original live protocol source unavailable; retain its incomplete capture";
+/// Legacy Debug-quoted `CaptureFailed.cause` recorded by earlier builds for the same crash path.
+const ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE_LEGACY: &str = "Cannot read ACP capture: \"original live protocol source unavailable; retain its incomplete capture\"";
+
+/// True only when an ACP session recorded `CaptureFailed` strictly because the
+/// host lost the live protocol connection (crash or reboot), never for an
+/// interrupted live prompt or protocol failure.
+pub fn is_acp_live_source_unavailable(code: crate::Code, cause: &str) -> bool {
+    code == crate::Code::SourceUnreadable
+        && matches!(
+            cause,
+            ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE | ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE_LEGACY
+        )
+}
 mod agent;
 pub use agent::*;
 
