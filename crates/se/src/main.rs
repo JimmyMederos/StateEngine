@@ -401,8 +401,77 @@ fn render_final(
         ..RenderCx::default()
     };
     match result {
-        Ok(output) => render::output_at(&output, json, quiet, &context.home, atlas, stdout),
+        Ok(output) => {
+            let code = render::output_at(&output, json, quiet, &context.home, atlas, stdout)?;
+            if !json && !quiet {
+                warn_launch_workspace_mismatch(&output, context, stdout)?;
+            }
+            Ok(code)
+        }
         Err(error) => render::error::write(&error, &render_context, json, stdout, stderr),
+    }
+}
+
+fn warn_launch_workspace_mismatch(
+    output: &AnyOutput,
+    context: &bootstrap::Bootstrap,
+    stdout: &mut impl Write,
+) -> io::Result<()> {
+    let AnyOutput::AgentLaunch(reply) = output else {
+        return Ok(());
+    };
+    let se_core::ops::LaunchReply::Running(launched) = &reply.value else {
+        return Ok(());
+    };
+    let Some(workspace) = launched.workspace.as_deref() else {
+        return Ok(());
+    };
+    let suggest_init = context.project.is_none()
+        && context.config.value.default_project.is_empty()
+        && context.session.is_none();
+    if let Some(note) =
+        launch_workspace_mismatch_note(&context.cwd, workspace, &context.home, suggest_init)
+    {
+        writeln!(stdout, "{note}")?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+fn launch_workspace_mismatch_note(
+    cwd: &std::path::Path,
+    workspace: &str,
+    home: &std::path::Path,
+    suggest_init: bool,
+) -> Option<String> {
+    let (Ok(cwd_canon), Ok(ws_canon)) = (
+        std::fs::canonicalize(cwd),
+        std::fs::canonicalize(std::path::Path::new(workspace)),
+    ) else {
+        return None;
+    };
+    let nested_git_worktree = cwd_canon.starts_with(&ws_canon)
+        && cwd_canon != ws_canon
+        && cwd_canon
+            .ancestors()
+            .take_while(|dir| *dir != ws_canon)
+            .any(|dir| dir.join(".git").exists());
+    if cwd_canon.starts_with(&ws_canon) && !nested_git_worktree {
+        return None;
+    }
+    let ws_line = se_types::terminal::line(workspace);
+    let cwd_str = cwd.display().to_string();
+    let cwd_line = se_types::terminal::line(&cwd_str);
+    if suggest_init {
+        let se_raw = se_core::ops::AgentCommand::se_prefix(Some(home));
+        let se_line = se_types::terminal::line(&se_raw);
+        Some(format!(
+            "Note: launched in registered project root {ws_line}, not your current directory ({cwd_line}). To run in this directory instead, register it with `{se_line} init`."
+        ))
+    } else {
+        Some(format!(
+            "Note: launched in registered project root {ws_line} (different from your current directory {cwd_line})."
+        ))
     }
 }
 
@@ -517,4 +586,79 @@ fn invalid_flag_assignments_stay_private_in_both_renderers()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod launch_workspace_note_tests {
+    use super::launch_workspace_mismatch_note;
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("se-ws-note-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn mismatch_note_handles_subdirs_siblings_nested_worktrees_and_sanitization()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("cases")?;
+        let repo = root.join("repo");
+        let sub = repo.join("src/nested");
+        let sibling = root.join("repo-wt");
+        let nested_wt = repo.join(".worktrees/feat");
+        let nested_wt_sub = nested_wt.join("pkg");
+        let home = root.join("home");
+        for dir in [&repo, &sub, &sibling, &nested_wt, &nested_wt_sub, &home] {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(
+            nested_wt.join(".git"),
+            "gitdir: ../../.git/worktrees/feat\n",
+        )?;
+        let ws = repo.display().to_string();
+
+        assert!(launch_workspace_mismatch_note(&repo, &ws, &home, true).is_none());
+        assert!(launch_workspace_mismatch_note(&sub, &ws, &home, true).is_none());
+
+        let sib_init = launch_workspace_mismatch_note(&sibling, &ws, &home, true)
+            .ok_or("sibling should warn")?;
+        assert!(
+            sib_init.contains("Note: launched in registered project root")
+                && sib_init.contains("init"),
+            "{sib_init}"
+        );
+
+        let sib_no_init = launch_workspace_mismatch_note(&sibling, &ws, &home, false)
+            .ok_or("sibling without init hint should warn")?;
+        assert!(
+            sib_no_init.contains("Note: launched in registered project root")
+                && !sib_no_init.contains("register it with"),
+            "{sib_no_init}"
+        );
+
+        assert!(
+            launch_workspace_mismatch_note(&nested_wt, &ws, &home, true).is_some(),
+            "nested git worktree must warn"
+        );
+        assert!(
+            launch_workspace_mismatch_note(&nested_wt_sub, &ws, &home, true).is_some(),
+            "subdir inside nested git worktree must warn"
+        );
+
+        let evil_home = root.join("home-\x1b[31mred-\u{202e}bidi");
+        let sanitized = launch_workspace_mismatch_note(&sibling, &ws, &evil_home, true)
+            .ok_or("sanitized home note")?;
+        assert!(
+            !sanitized.contains('\x1b') && !sanitized.contains('\u{202e}'),
+            "control/BiDi sequences leaked in note: {sanitized:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
 }

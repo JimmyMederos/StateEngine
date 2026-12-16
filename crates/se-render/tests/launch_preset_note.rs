@@ -26,6 +26,20 @@ fn render_launch_capped(
     bypass: bool,
     max_preset: Option<Preset>,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    render_launch_with_workspace(
+        provider, surface, preset, approval, bypass, max_preset, None,
+    )
+}
+
+fn render_launch_with_workspace(
+    provider: Provider,
+    surface: &str,
+    preset: Preset,
+    approval: Approval,
+    bypass: bool,
+    max_preset: Option<Preset>,
+    workspace: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let sandbox = if bypass {
         EffectiveSandbox::Bypass
     } else if preset == Preset::Locked {
@@ -63,6 +77,7 @@ fn render_launch_capped(
             preset,
         },
         max_preset,
+        workspace: workspace.map(str::to_owned),
         conversation_id: ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?,
         resumed: false,
         saved_conversation_age: Read::Absent {
@@ -301,6 +316,7 @@ fn non_main_and_custom_profile_notes_point_to_config_set() -> Result<(), Box<dyn
             preset: Preset::Locked,
         },
         max_preset: None,
+        workspace: None,
         conversation_id: ProviderSessionId::new("01234567-89ab-4cde-8f01-23456789abcd")?,
         resumed: false,
         saved_conversation_age: Read::Absent {
@@ -444,5 +460,33 @@ fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std:
             && !locked_del.contains("Choose another profile"),
         "capped locked delegate must report max_preset cap:\n{locked_del}"
     );
+    Ok(())
+}
+
+#[test]
+fn launch_renders_workspace_when_present() -> Result<(), Box<dyn std::error::Error>> {
+    let rendered = render_launch_with_workspace(
+        Provider::Claude,
+        "headless",
+        Preset::Full,
+        Approval::Never,
+        true,
+        None,
+        Some("/demo/main-checkout"),
+    )?;
+    assert!(
+        rendered.contains("Workspace: /demo/main-checkout\n"),
+        "{rendered}"
+    );
+    let omitted = render_launch_with_workspace(
+        Provider::Claude,
+        "headless",
+        Preset::Full,
+        Approval::Never,
+        true,
+        None,
+        None,
+    )?;
+    assert!(!omitted.contains("Workspace:"), "{omitted}");
     Ok(())
 }

@@ -538,6 +538,14 @@ if mode == "survive":
             "must not loop user into retrying stop: {reason}"
         );
 
+        let (_plain_ok, plain_stop, _plain_err) = run_se(home, repo, &["stop", "idle-a"])?;
+        assert!(
+            plain_stop.contains("Stopped; saved conversation capture is incomplete.")
+                && plain_stop.contains("All checked processes have exited")
+                && !plain_stop.contains("possible remaining processes"),
+            "human stop on exited capture-incomplete ACP agent should reassure processes exited:\n{plain_stop}"
+        );
+
         let (res_ok, res_out, res_err) =
             run_se(home, repo, &["launch", "idle-a", "--detach", "--resume"])?;
         assert!(
@@ -568,6 +576,19 @@ if mode == "survive":
                 "surviving child {name} must not falsely appear ended before stop: {row}"
             );
         }
+        // A surviving agent must still refuse a launch without `--force`.
+        let (no_force_ok, no_force_out, no_force_err) =
+            run_se(home, repo, &["launch", "surv-force", "--detach"])?;
+        assert!(
+            !no_force_ok,
+            "surviving agent must refuse launch without --force:\n{no_force_out}\n{no_force_err}"
+        );
+        let no_force_text = format!("{no_force_out}\n{no_force_err}");
+        assert!(
+            no_force_text.contains("--force"),
+            "surviving agent refusal should guide toward --force:\n{no_force_text}"
+        );
+
         // `se stop` stops and retires a surviving ACP child cleanly.
         let (_ok, stop_surv_out, _) = run_se(home, repo, &["stop", "surv-stop", "--json"])?;
         let stop_surv: Value = serde_json::from_str(&stop_surv_out)?;
@@ -702,5 +723,127 @@ if mode == "survive":
                 ),
             ],
         )
+    }
+
+    fn assert_worktree_and_subdir_launch_disclosure(
+        home: &Path,
+        repo: &Path,
+        root: &Path,
+    ) -> Check {
+        let wt_dir = root.join("linked-wt");
+        let status = Command::new("git")
+            .args([
+                "-C",
+                &repo.display().to_string(),
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                &wt_dir.display().to_string(),
+            ])
+            .status()?;
+        assert!(status.success(), "git worktree add failed");
+
+        let (stop1_ok, stop1_out, stop1_err) = run_se(home, repo, &["stop", "idle-a"])?;
+        assert!(
+            stop1_ok || stop1_out.contains("All checked processes have exited"),
+            "stop before worktree launch failed:\n{stop1_out}\n{stop1_err}"
+        );
+        let (ok_wt, wt_out, wt_err) = run_se(
+            home,
+            &wt_dir,
+            &["launch", "idle-a", "--detach", "--task", "from wt"],
+        )?;
+        assert!(ok_wt, "launch from linked worktree failed: {wt_err}");
+        let repo_canon = fs::canonicalize(repo)?.display().to_string();
+        assert!(
+            wt_out.contains("Workspace:")
+                && wt_out.contains(&repo_canon)
+                && wt_out.contains("Note: launched in registered project root")
+                && wt_out.contains("init"),
+            "launch from linked worktree must disclose registered root and init hint:\n{wt_out}"
+        );
+
+        let sub = repo.join("nested");
+        fs::create_dir_all(&sub)?;
+        let (stop2_ok, stop2_out, stop2_err) = run_se(home, repo, &["stop", "idle-a"])?;
+        assert!(
+            stop2_ok || stop2_out.contains("All checked processes have exited"),
+            "stop before subdir launch failed:\n{stop2_out}\n{stop2_err}"
+        );
+        let (ok_sub, sub_out, sub_err) = run_se(
+            home,
+            &sub,
+            &["launch", "idle-a", "--detach", "--task", "from sub"],
+        )?;
+        assert!(ok_sub, "launch from repo subdir failed: {sub_err}");
+        assert!(
+            sub_out.contains("Workspace:")
+                && !sub_out.contains("Note: launched in registered project root"),
+            "launch from subdir inside repo must not print mismatch note:\n{sub_out}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn immediate_post_crash_launch_settles_without_force_and_worktree_discloses_root() -> Check {
+        let root = TempRoot::new("immediate-crash-launch")?;
+        let home = root.path().join("home");
+        let repo = root.path().join("repo");
+        init_git_repo(&repo)?;
+        let _guard = arm_host_guard(&home, &repo)?;
+
+        let fake = root.path().join("fake_acp.py");
+        write_fake_acp(&fake)?;
+        let marker = root.path().join("idle.marker");
+        register_crash_agents(
+            &home,
+            &repo,
+            &fake,
+            &[("idle-a", "acp-idle", "idle", &marker)],
+        )?;
+
+        let launched = run_se_json(
+            &home,
+            &repo,
+            &["launch", "idle-a", "--detach", "--task", "t1"],
+        )?;
+        assert!(
+            launched["workspace"].as_str().is_some(),
+            "launch JSON should expose workspace root: {launched}"
+        );
+        let idle_pid = launched["process"]["pid"].as_u64().ok_or("agent pid")? as u32;
+        wait_until(Duration::from_secs(10), "marker", || {
+            marker.exists().then_some(())
+        })?;
+        let before = run_se_json(&home, &repo, &["status"])?;
+        let host_pid = before["runtime"]["process"]["pid"]
+            .as_u64()
+            .ok_or("host pid")? as u32;
+        kill_verified_host(&home, host_pid)?;
+        wait_until(Duration::from_secs(10), "idle exit", || {
+            (!pid_alive(idle_pid)).then_some(())
+        })?;
+        let _ = fs::remove_file(&marker);
+
+        // Immediately launch without `se up`, without polling `status`, and without `--force`.
+        let (ok, out, err) = run_se(
+            &home,
+            &repo,
+            &["launch", "idle-a", "--detach", "--task", "immediate"],
+        )?;
+        assert!(
+            ok,
+            "immediate post-crash launch must settle exited lifecycle without requiring --force:\nstdout: {out}\nstderr: {err}"
+        );
+        assert!(out.contains("Workspace:"), "missing Workspace line:\n{out}");
+        wait_until(Duration::from_secs(10), "relaunch marker", || {
+            marker.exists().then_some(())
+        })?;
+
+        assert_worktree_and_subdir_launch_disclosure(&home, &repo, root.path())?;
+        let (down_ok, down_out, down_err) = run_se(&home, &repo, &["down"])?;
+        assert!(down_ok, "se down failed:\n{down_out}\n{down_err}");
+        Ok(())
     }
 }

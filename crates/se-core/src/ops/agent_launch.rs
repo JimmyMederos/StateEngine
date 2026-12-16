@@ -255,6 +255,8 @@ pub struct LaunchResult {
     pub permission_profile: ResolvedProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_preset: Option<se_config::config_policy::Preset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     pub conversation_id: ProviderSessionId,
     pub resumed: bool,
     pub saved_conversation_age: Read<SavedConversationAge>,

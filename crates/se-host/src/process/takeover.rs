@@ -97,11 +97,11 @@ impl LaunchCoordinator {
     ) -> Result<LaunchReply> {
         self.harness_for(plan.profile.provider)?;
         if !plan.replayed {
-            // A confirmed selection skips reboot recovery, and reconciliation
+            // A confirmed selection skips startup-recovered exit settlement, and reconciliation
             // retires only stale or expired external bindings. A live external
             // seat is refused before the selection fence, so a confirmation
             // answered after one bound never offers --force for it.
-            plan = crate::reboot::after_reboot(self, plan, &admission, deadline).await?;
+            plan = crate::reboot::after_recovered_exit(self, plan, &admission, deadline).await?;
             plan = self
                 .reconcile_external_before_launch(plan, &admission, deadline)
                 .await?;
@@ -189,8 +189,9 @@ impl LaunchCoordinator {
         }
     }
 
-    /// Close one lifecycle of this launch target that a reboot already ended.
-    pub(crate) async fn close_rebooted(
+    /// Close or await one lifecycle of this launch target that startup recovery
+    /// already witnessed as exited (reboot or prior runtime crash).
+    pub(crate) async fn close_recovered_exit(
         &self,
         plan: &LaunchPlan,
         record: &se_store::ProjectionRecord,
@@ -200,18 +201,37 @@ impl LaunchCoordinator {
         let lifecycle = &process_identity(record)?.record;
         let Some(job) = self
             .find_lifecycle_job(&plan.project.id, &plan.agent.id, lifecycle)?
-            .filter(|job| job.ended_by_reboot && (pending || !job.settled.load(Ordering::Acquire)))
+            .filter(|job| {
+                job.recovered_exited && (pending || !job.settled.load(Ordering::Acquire))
+            })
         else {
             return Ok(false);
         };
-        let mut work = crate::runtime::pool::within(deadline, job.state.lock()).await?;
-        let Some(witness) = work.custody.witness.clone().filter(|w| w.ended_by_reboot()) else {
+        let wait = deadline.stage(std::time::Duration::from_secs(10))?;
+        let mut work = match crate::runtime::pool::within(&wait, job.state.lock()).await {
+            Ok(work) => work,
+            Err(err) if matches!(err.body.detail(), se_types::Detail::DeadlineExceeded(_)) => {
+                return Err(super::settling(
+                    "launch preparation",
+                    "this agent's exited previous session is still finishing crash cleanup",
+                    "Wait a few seconds and retry this launch without --force.",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        let Some(witness) = work.custody.witness.clone() else {
             return Ok(false);
         };
         if !work.custody.released {
+            if work.custody.reconciled {
+                self.capture.wait_until_open(deadline).await?;
+            }
             work.admission = work.cleanup_admission.clone();
             self.finish(&mut work, witness, deadline).await?;
             self.settle(&job);
+            if let Ok(mut fault) = job.fault.lock() {
+                *fault = None;
+            }
         }
         Ok(true)
     }

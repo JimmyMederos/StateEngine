@@ -17,15 +17,20 @@ pub(super) fn output(value: &StopResult, out: &mut impl Write) -> io::Result<()>
         }
         return Ok(());
     }
-    writeln!(
-        out,
-        "Stop {}.",
-        if value.complete {
-            "complete"
-        } else {
-            "incomplete"
-        }
-    )?;
+    let capture_only = exited_capture_only(value);
+    if capture_only {
+        writeln!(out, "Stopped; saved conversation capture is incomplete.")?;
+    } else {
+        writeln!(
+            out,
+            "Stop {}.",
+            if value.complete {
+                "complete"
+            } else {
+                "incomplete"
+            }
+        )?;
+    }
     if let Some(stops) = &value.stops {
         for row in stops {
             agent(row, out)?;
@@ -67,10 +72,17 @@ pub(super) fn output(value: &StopResult, out: &mut impl Write) -> io::Result<()>
         resumable(resume, out)?;
     }
     if !value.complete {
-        writeln!(
-            out,
-            "Stop remains incomplete; inspect the named failure and any possible remaining processes before retrying."
-        )?;
+        if capture_only {
+            writeln!(
+                out,
+                "All checked processes have exited; only saved conversation capture remains incomplete. Follow the resume note above."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Stop remains incomplete; inspect the named failure and any possible remaining processes before retrying."
+            )?;
+        }
     }
     writeln!(out, "Use --json for full stop details.")
 }
@@ -109,12 +121,18 @@ fn exit(value: &StopWitness, out: &mut impl Write) -> io::Result<()> {
     if let Some(detail) = &value.detail {
         // Successful native stops carry Debug-formatted evidence in this legacy
         // detail field. The method and population above carry its plain facts;
-        // preserve any appended fallback failure without printing the struct.
+        // preserve appended fallback and cleanup notes without printing the struct.
         if detail.starts_with("scope=") {
+            let (before_cleanup, unconfirmed_cleanup) = detail
+                .split_once("; native exit is witnessed, but ")
+                .map_or((detail.as_str(), None), |(head, tail)| (head, Some(tail)));
             if let Some((_, failure)) =
-                detail.split_once("; graceful stop failed before the native fallback: ")
+                before_cleanup.split_once("; graceful stop failed before the native fallback: ")
             {
                 writeln!(out, "Graceful stop failed before fallback: {failure}")?;
+            }
+            if let Some(cleanup) = unconfirmed_cleanup {
+                writeln!(out, "Native exit is witnessed, but {cleanup}")?;
             }
         } else {
             writeln!(out, "{detail}")?;
@@ -225,6 +243,55 @@ fn processes(values: &[se_core::ops::ProcessView], out: &mut impl Write) -> io::
         )?;
     }
     Ok(())
+}
+
+const UNCONFIRMED_CLEANUP_PREFIX: &str = "native exit is witnessed, but ";
+
+fn witness_has_unconfirmed_cleanup(witness: &StopWitness) -> bool {
+    witness
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains(UNCONFIRMED_CLEANUP_PREFIX))
+}
+
+fn row_exited_cleanly(row: &AgentStopResult) -> bool {
+    matches!(
+        row.result.as_str(),
+        "capture-incomplete" | "stopped" | "already-stopped"
+    ) && row.witness.state == "witnessed"
+        && !witness_has_unconfirmed_cleanup(&row.witness)
+        && row.population == "empty"
+        && row.population_reason.is_none()
+        && row.ownership_release.is_none()
+        && row.remaining.is_empty()
+}
+
+/// Every checked process has a witnessed exit and empty population; only
+/// capture from a closed/crashed session remains incomplete.
+fn exited_capture_only(value: &StopResult) -> bool {
+    if value.complete
+        || value.ownership_release.is_some()
+        || value.population_reason.is_some()
+        || !value.remaining.as_ref().is_none_or(Vec::is_empty)
+    {
+        return false;
+    }
+    if let Some(stops) = &value.stops {
+        return !stops.is_empty()
+            && value.population.is_none()
+            && value
+                .witness
+                .as_ref()
+                .is_none_or(|w| !witness_has_unconfirmed_cleanup(w))
+            && stops.iter().any(|row| row.result == "capture-incomplete")
+            && stops.iter().all(row_exited_cleanly);
+    }
+    value.result == "capture-incomplete"
+        && value
+            .witness
+            .as_ref()
+            .is_some_and(|w| w.state == "witnessed" && !witness_has_unconfirmed_cleanup(w))
+        && value.population.as_deref() == Some("empty")
 }
 
 /// A complete stop that found no lifecycle, session or process for its one agent.
