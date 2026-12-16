@@ -401,13 +401,19 @@ async fn finish_commit(
     {
         receipt.value.active_session_profile = match custody
             .active_session_profile(&receipt.value.project.id, &receipt.value.agent.id)
-            .map_err(|error| committed.response_error(error))?
         {
-            crate::ActiveSessionProfile::None => None,
-            crate::ActiveSessionProfile::Running(profile) => Some(Read::Present { value: profile }),
-            crate::ActiveSessionProfile::RunningUnknown => Some(Read::Unknown {
+            Ok(crate::ActiveSessionProfile::None) => None,
+            Ok(crate::ActiveSessionProfile::Running(profile)) => {
+                Some(Read::Present { value: profile })
+            }
+            Ok(crate::ActiveSessionProfile::RunningUnknown) => Some(Read::Unknown {
                 what: "the running session keeps its launch-time permissions until restarted"
                     .into(),
+            }),
+            Err(error) => Some(Read::Unreadable {
+                source: "active session profile".into(),
+                reason: error.to_string(),
+                error: Some(Box::new(error.body)),
             }),
         };
     }

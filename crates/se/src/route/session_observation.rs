@@ -123,6 +123,10 @@ fn join_session_observations(
     row: &mut AgentRow,
     observed: &std::result::Result<Vec<&AgentRow>, &SeError>,
 ) {
+    let live_state = matches!(
+        row.session.state.as_str(),
+        "running" | "starting" | "stopping"
+    );
     match observed {
         Ok(rows) => {
             if let Some(other) = rows.iter().find(|other| {
@@ -130,14 +134,13 @@ fn join_session_observations(
             }) {
                 row.pending_approvals = other.pending_approvals.clone();
                 row.session.permission_profile = other.session.permission_profile.clone();
+            } else if live_state {
+                row.session.permission_profile = Some(Read::Unknown {
+                    what: "The owning runtime did not return an active permission profile for this exact session.".into(),
+                });
             }
         }
-        Err(error)
-            if matches!(
-                row.session.state.as_str(),
-                "running" | "starting" | "stopping"
-            ) =>
-        {
+        Err(error) if live_state => {
             row.session.permission_profile = Some(Read::Unreadable {
                 source: "active session profile".into(),
                 reason: error.to_string(),

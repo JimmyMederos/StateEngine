@@ -76,7 +76,13 @@ pub fn config(value: &AgentConfigReceipt, out: &mut impl Write) -> io::Result<()
                     "Applies at next launch; the running session keeps its launch-time permissions until restarted."
                 )?;
             }
-            _ => {}
+            se_types::Read::Unreadable { .. } => {
+                writeln!(
+                    out,
+                    "Applies at next launch; the running session profile is unreadable, and any running session keeps its launch-time permissions until restarted."
+                )?;
+            }
+            se_types::Read::Present { .. } | se_types::Read::Absent { .. } => {}
         }
     }
     writeln!(
@@ -216,7 +222,7 @@ pub(super) fn agents(
             agent.name,
             agent.id,
             super::labels::harness(agent.provider, agent.harness.as_deref()),
-            agent.profile
+            terminal::line(&agent.profile)
         )?;
         writeln!(out, "{indent}  Session: {}", agent.session.state)?;
         if let Some(activity) = &agent.provider_activity {

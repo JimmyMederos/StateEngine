@@ -528,24 +528,27 @@ fn active_session_profile(
 }
 
 fn live_profile_clause(
-    active: &crate::ActiveSessionProfile,
+    active: &Result<crate::ActiveSessionProfile>,
     saved: &str,
     changed: bool,
 ) -> Option<String> {
     match active {
-        crate::ActiveSessionProfile::None => None,
-        crate::ActiveSessionProfile::Running(live) if live != saved => Some(format!(
+        Ok(crate::ActiveSessionProfile::None) => None,
+        Ok(crate::ActiveSessionProfile::Running(live)) if live != saved => Some(format!(
             " (applies at next launch; the running session is still {live})"
         )),
-        crate::ActiveSessionProfile::Running(_) if changed => Some(
+        Ok(crate::ActiveSessionProfile::Running(_)) if changed => Some(
             " (applies at next launch; the running session keeps its launch-time permissions until restarted)".into(),
         ),
-        crate::ActiveSessionProfile::Running(_) => None,
-        crate::ActiveSessionProfile::RunningUnknown if changed => Some(
+        Ok(crate::ActiveSessionProfile::Running(_)) => None,
+        Ok(crate::ActiveSessionProfile::RunningUnknown) if changed => Some(
             " (applies at next launch; the running session keeps its launch-time permissions until restarted)".into(),
         ),
-        crate::ActiveSessionProfile::RunningUnknown => Some(
+        Ok(crate::ActiveSessionProfile::RunningUnknown) => Some(
             " (launch-time profile unrecorded; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        Err(_) => Some(
+            " (running session profile unreadable; any running session keeps its launch-time permissions until restarted)".into(),
         ),
     }
 }
@@ -597,7 +600,7 @@ async fn sync_initial_agent_profile(
     .await?
     {
         AnyOutput::ConfigSet(_) => {
-            let active = active_session_profile(context, project_admission, &row.id)?;
+            let active = active_session_profile(context, project_admission, &row.id);
             let note = live_profile_clause(&active, preset.name(), true).unwrap_or_default();
             progress.changed.push(format!(
                 "updated {} permission profile to {}{note}",
@@ -655,7 +658,7 @@ async fn sync_and_warn_preset(
         .await?
     };
     if !agent_created && !synced {
-        let active = active_session_profile(context, project_admission, &row.id)?;
+        let active = active_session_profile(context, project_admission, &row.id);
         if let Some(note) = live_profile_clause(&active, &row.profile, false) {
             progress.changed.push(format!(
                 "note: {} permission profile is {}{note}",

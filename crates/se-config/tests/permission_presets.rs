@@ -225,7 +225,7 @@ fn max_preset_and_stricter_delegation_allowlist() -> Check {
 }
 
 #[test]
-fn absent_builtin_profile_error_mentions_init_preset_recovery()
+fn absent_builtin_profile_error_mentions_plain_init_recovery()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
     let config = ConfigFile::default();
     for name in ["locked", "full"] {

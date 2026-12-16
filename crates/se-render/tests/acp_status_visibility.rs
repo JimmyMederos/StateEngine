@@ -731,6 +731,19 @@ fn config_set_receipt_renders_live_session_profile_notes() -> Check {
         "config set unknown live profile should explain restart:\n{unknown_text}"
     );
 
+    receipt.active_session_profile = Some(Read::Unreadable {
+        source: "active session profile".into(),
+        reason: "poisoned".into(),
+        error: None,
+    });
+    let mut buf = Vec::new();
+    se_render::output(&AnyOutput::from(receipt.clone()), false, false, &mut buf)?;
+    let unreadable_text = String::from_utf8(buf)?;
+    assert!(
+        unreadable_text.contains("running session profile is unreadable"),
+        "config set unreadable live profile must be disclosed:\n{unreadable_text}"
+    );
+
     receipt.active_session_profile = Some(Read::Present {
         value: "locked".into(),
     });

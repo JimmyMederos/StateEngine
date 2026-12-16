@@ -1,4 +1,4 @@
-//! Persist and reload `se init --preset` profiles and provider defaults on a live host.
+//! Persist and reload `se init` built-in profiles, preset selections, and provider defaults on a live host.
 use super::{
     live::LiveConfig,
     publish::{load_observed_config, publish_bytes},
@@ -135,6 +135,7 @@ pub(crate) async fn prepare_init_configuration(
             .await?;
         }
     }
+    validate_harness(&configuration, input)?;
     let (updated, persisted) = ensure_preset_for_owner(
         context,
         input.provider,
@@ -147,7 +148,6 @@ pub(crate) async fn prepare_init_configuration(
         changed.push("persisted the setup configuration".into());
     }
     configuration = updated;
-    validate_harness(&configuration, input)?;
     Ok(configuration)
 }
 
