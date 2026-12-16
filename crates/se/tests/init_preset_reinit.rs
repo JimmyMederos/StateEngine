@@ -238,8 +238,9 @@ fn init_creates_all_builtin_profiles_within_max_preset_for_config_set() -> Check
     }
 
     // With [delegation].max_preset = "default", init must not create [profiles.full].
+    se_proc::initialize_file_creation_owner()?;
     let home_cap = root.path().join("home-capped");
-    fs::create_dir_all(&home_cap)?;
+    let _protected = se_proc::NativeStateFiles::create(&home_cap)?;
     fs::write(
         home_cap.join("config.toml"),
         "version = 1\n\n[delegation]\nmax_preset = \"default\"\n",
@@ -247,7 +248,6 @@ fn init_creates_all_builtin_profiles_within_max_preset_for_config_set() -> Check
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&home_cap, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(
             home_cap.join("config.toml"),
             fs::Permissions::from_mode(0o600),

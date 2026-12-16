@@ -67,23 +67,7 @@ use std::{
 /// Protects: wave-1 hosted E3 — real authenticated listener/supervisor commits message, working state and pinned Claude stop; fresh outside snapshots observe their atomic facts and natural replay.
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn listener_message_working_and_hook() -> Check {
-    // The Windows PE entry stack is 1 MiB, and in the debug test profile this
-    // case's listener/supervisor future overflows it on the harness main
-    // thread. As with the standalone host loop in se/src/runtime/host/stack.rs,
-    // run the whole case on a dedicated thread with an explicit stack. Sixteen
-    // MiB is twice the 8 MiB Linux main-thread budget this case already passes.
-    // The case's failure travels back as its display text: the harness reports
-    // case errors exactly that way, and its error type is not Send.
-    let worker = std::thread::Builder::new()
-        .name("host-e3-listener".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| run_listener_case().map_err(|error| error.to_string()))
-        .map_err(|error| error.to_string())?;
-    match worker.join() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(message)) => Err(message.into()),
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    run_listener_case()
 }
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run_listener_case() -> Check {
@@ -422,6 +406,23 @@ fn main() -> Check {
             }
         });
     }
+    // The Windows PE entry stack is 1 MiB, and debug host/shutdown futures can
+    // overflow it on the harness main thread. Run all cases on a 16 MiB worker
+    // thread, matching se/src/runtime/host/stack.rs.
+    let worker = std::thread::Builder::new()
+        .name("host-e3-main".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || run_main(args).map_err(|error| error.to_string()))
+        .map_err(|error| error.to_string())?;
+    match worker.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(message)) => Err(message.into()),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn run_main(args: Vec<std::ffi::OsString>) -> Check {
     se_proc::initialize_file_creation_owner()?;
     if args.get(1).is_some_and(|arg| arg == "--owner-client") {
         return presence_judge::client(&args);

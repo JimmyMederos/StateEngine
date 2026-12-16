@@ -115,13 +115,19 @@ fn doctor_checks_configured_harnesses_and_reports_pass_and_fail() -> Check {
     let init = se_cmd(&f.options.state_directory, &repo, &["--json", "init"])?;
     assert!(init.status.success());
 
-    let ok_bin = f.home.join("fake-harness");
-    std::fs::write(&ok_bin, b"#!/bin/sh\nexit 0\n")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755))?;
-    }
+    #[cfg(windows)]
+    let ok_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_se"));
+    #[cfg(not(windows))]
+    let ok_bin = {
+        let path = f.home.join("fake-harness");
+        std::fs::write(&path, b"#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        path
+    };
     let config_path = f.options.state_directory.join("config.toml");
     let mut config = std::fs::read_to_string(&config_path).unwrap_or_default();
     config.push_str(&format!(

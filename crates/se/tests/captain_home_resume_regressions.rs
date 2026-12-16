@@ -271,7 +271,7 @@ fn assignment_open_and_close_with_explicit_assignee_needs_no_captain() -> Check 
 #[test]
 fn init_delegation_hint_and_status_setup_hints_include_custom_home() -> Check {
     let ws = TempWorkspace::new("custom-home-hints")?;
-    let home = ws.dir("custom home")?;
+    let home = ws.root.join("custom home");
     let repo = ws.dir("repo")?;
     let expected_home_word = se_core::ops::AgentCommand::quoted_word(&home.display().to_string())
         .ok_or("home should be shell-quotable")?;
