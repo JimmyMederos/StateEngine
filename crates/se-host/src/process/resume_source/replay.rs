@@ -15,12 +15,75 @@ fn replay_err(message: &str) -> se_types::SeError {
 fn orig(record: &ProjectionRecord) -> &StoredEvent {
     record.original.as_deref().unwrap_or(&record.current)
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PriorCapture {
+    Complete,
+    CrashLostLiveSource,
+}
+
+/// True only when `source_id` belongs to a witnessed-exited ACP session whose
+/// cursor sits on a durably settled completed turn and every `CaptureFailed`
+/// after the cursor is strictly the lost-live-source crash sentinel.
+pub(in crate::process) fn acp_crash_source_settled(
+    read: &mut impl Snapshot,
+    source_id: se_store::RecordId,
+    saved_session: &se_types::SessionId,
+) -> Result<bool> {
+    if !read
+        .capture_source_process_exited(source_id)
+        .map_err(store_error)?
+    {
+        return Ok(false);
+    }
+    let Read::Present { value: failures } =
+        read.capture_failures(source_id).map_err(store_error)?
+    else {
+        return Ok(false);
+    };
+    if failures.is_empty()
+        || !failures.iter().all(|event| {
+            matches!(
+                &event.body,
+                EventBody::CaptureFailed {
+                    source,
+                    session,
+                    code,
+                    cause,
+                    ..
+                } if *source == source_id
+                    && session == saved_session
+                    && se_types::is_acp_live_source_unavailable(*code, cause)
+            )
+        })
+    {
+        return Ok(false);
+    }
+    let Read::Present { value: prior } = read.capture_source(source_id).map_err(store_error)?
+    else {
+        return Ok(false);
+    };
+    let EventBody::CaptureProgress { last_turn, .. } = &prior.current.body else {
+        return Ok(false);
+    };
+    let Read::Present { value: turn } = read.turn(*last_turn).map_err(store_error)? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        &turn.body,
+        EventBody::SessionTurn {
+            role: Role::System,
+            vendor_ref,
+            ..
+        } if se_types::is_acp_completed_turn_vendor(vendor_ref)
+    ))
+}
+
 fn verify_prior_capture(
     read: &mut impl Snapshot,
     previous_source: se_store::RecordId,
     wanted: &str,
     saved_session: &se_types::SessionId,
-) -> Result<bool> {
+) -> Result<PriorCapture> {
     let prior = require_present(
         read.capture_source(previous_source).map_err(store_error)?,
         "ACP saved capture",
@@ -50,7 +113,13 @@ fn verify_prior_capture(
                     && se_types::is_acp_live_source_unavailable(*code, cause)
             ) =>
         {
-            Ok(true)
+            if acp_crash_source_settled(read, previous_source, saved_session)? {
+                Ok(PriorCapture::CrashLostLiveSource)
+            } else {
+                Err(replay_err(
+                    "The previous protocol capture is incomplete and did not settle at a completed turn before the host exited. Preserve its observed partial history and omit --resume for a separate conversation; interrupted input will not be replayed.",
+                ))
+            }
         }
         Read::Present { value } if matches!(&value.body, EventBody::CaptureFailed { .. }) => {
             Err(replay_err(
@@ -58,9 +127,9 @@ fn verify_prior_capture(
             ))
         }
         Read::Present { value } if matches!(&value.body, EventBody::CaptureVerified { source, session, .. } if *source == previous_source && session == saved_session) => {
-            Ok(false)
+            Ok(PriorCapture::Complete)
         }
-        Read::Absent { .. } => Ok(false),
+        Read::Absent { .. } => Ok(PriorCapture::Complete),
         _ => Err(replay_err(
             "The original capture outcome is unavailable; no input was offered.",
         )),
@@ -137,6 +206,37 @@ fn append_replay_messages(
     Ok(())
 }
 
+fn replay_target(
+    plan: &LaunchPlan,
+) -> Result<Option<(String, se_types::SessionId, se_store::RecordId)>> {
+    let conversation = match &plan.conversation {
+        Read::Present { value } => value.as_str().to_owned(),
+        Read::Absent { .. } => return Ok(None),
+        Read::Unreadable { reason, .. } => return Err(error("ACP resume", reason)),
+        Read::Unknown { what } => return Err(error("ACP resume", what)),
+    };
+    let previous = se_core::scope::require_present(
+        plan.control.resume_session.clone(),
+        "ACP saved session",
+        "Restore its original session before loading it.",
+    )?;
+    let original = previous.original.as_deref().unwrap_or(&previous.current);
+    let EventBody::SessionPrepared {
+        session: previous_session,
+        ..
+    } = &original.body
+    else {
+        return Err(replay_err("original saved session unavailable"));
+    };
+    let previous_source =
+        process_commit::session_credential_id(previous_session, "capture-source")?;
+    Ok(Some((
+        conversation,
+        previous_session.clone(),
+        previous_source,
+    )))
+}
+
 impl LaunchCoordinator {
     pub(in crate::process) async fn canonical_replay(
         &self,
@@ -161,30 +261,12 @@ impl LaunchCoordinator {
         if !self.harness_for(plan.profile.provider)?.canonical_resume() {
             return Ok(None);
         }
-        let conversation = match &plan.conversation {
-            Read::Present { value } => value.as_str().to_owned(),
-            Read::Absent { .. } => return Ok(None),
-            Read::Unreadable { reason, .. } => return Err(error("ACP resume", reason)),
-            Read::Unknown { what } => return Err(error("ACP resume", what)),
+        let Some((conversation, previous_session, previous_source)) = replay_target(plan)? else {
+            return Ok(None);
         };
-        let previous = se_core::scope::require_present(
-            plan.control.resume_session.clone(),
-            "ACP saved session",
-            "Restore its original session before loading it.",
-        )?;
-        let original = previous.original.as_deref().unwrap_or(&previous.current);
-        let EventBody::SessionPrepared {
-            session: previous_session,
-            ..
-        } = &original.body
-        else {
-            return Err(replay_err("original saved session unavailable"));
-        };
-        let previous_source =
-            process_commit::session_credential_id(previous_session, "capture-source")?;
         let provider = plan.profile.provider;
         let (mut after, mut messages, mut total, mut rows) = (None, Vec::new(), 0usize, 0usize);
-        let mut crash_lost_live_source = false;
+        let mut prior_capture = PriorCapture::Complete;
         let mut cursors = std::collections::BTreeSet::new();
         loop {
             let (agent, wanted, saved_session, cursor) = (
@@ -194,16 +276,21 @@ impl LaunchCoordinator {
                 after.clone(),
             );
             let budget = deadline.remaining()?.min(std::time::Duration::from_secs(5));
-            let (page, selected, lost_live) = self
+            let (page, selected, page_prior) = self
                 .store
                 .read(admission.clone(), deadline, move |cx| {
                     // Each page is its own snapshot: a captain's resume is
                     // rechecked and admitted to this agent's capture only.
                     cx.read.admit_resume(agent.clone()).map_err(store_error)?;
-                    let lost_live = if cursor.is_none() {
-                        verify_prior_capture(cx.read, previous_source, &wanted, &saved_session)?
+                    let page_prior = if cursor.is_none() {
+                        Some(verify_prior_capture(
+                            cx.read,
+                            previous_source,
+                            &wanted,
+                            &saved_session,
+                        )?)
                     } else {
-                        false
+                        None
                     };
                     let page = cx
                         .read
@@ -224,10 +311,12 @@ impl LaunchCoordinator {
                         )
                         .map_err(store_error)?;
                     let selected = collect_page_turns(cx.read, page.items(), provider, &wanted)?;
-                    Ok((page, selected, lost_live))
+                    Ok((page, selected, page_prior))
                 })
                 .await?;
-            crash_lost_live_source |= lost_live;
+            if let Some(found) = page_prior {
+                prior_capture = found;
+            }
             rows += page.items().len();
             if rows > 10000 {
                 return Err(replay_err(
@@ -239,7 +328,7 @@ impl LaunchCoordinator {
                 if !page.window().complete() {
                     return Err(replay_err("history ended without a complete window"));
                 }
-                if crash_lost_live_source && messages.is_empty() {
+                if prior_capture == PriorCapture::CrashLostLiveSource && messages.is_empty() {
                     return Err(replay_err(
                         "The previous protocol capture is incomplete and no completed turns were committed before the host exited. Omit --resume for a separate conversation; interrupted input will not be replayed.",
                     ));

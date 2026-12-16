@@ -59,7 +59,14 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let binding = bound(work.binding.as_ref().ok_or_else(|| {
-            se_core::scope::unreadable("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE)
+            if work.custody.releasing || work.custody.witness.is_none() {
+                se_core::scope::unreadable(
+                    "ACP capture",
+                    "ownership released without an exit witness; live protocol source unavailable",
+                )
+            } else {
+                se_core::scope::unreadable("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE)
+            }
         })?)?
         .clone();
         // A released scope's survivors may hold its output open forever, so its

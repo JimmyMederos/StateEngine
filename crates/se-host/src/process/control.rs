@@ -638,11 +638,7 @@ fn capture_incomplete(
     row.resume.state = "capture-incomplete".into();
     let remedy = if work.meta.provider == se_store::Provider::Grapt {
         "Restore the original authenticated service and retry stop to capture its pending records."
-    } else if work.meta.provider == se_store::Provider::Acp
-        && failure
-            .message()
-            .contains(se_types::ACP_LIVE_SOURCE_UNAVAILABLE)
-    {
+    } else if work.meta.provider == se_store::Provider::Acp && work.capture.acp_crash_resumable {
         "The live protocol connection ended before final capture. Preserve captured history and run se launch <agent> --resume to reload and verify the saved conversation (when the harness supports session/load), or omit --resume for a separate conversation."
     } else if work.meta.provider == se_store::Provider::Acp {
         "The closed protocol source cannot supply another terminal reply. Preserve captured history and use se launch <agent> for a separate conversation without replaying the interrupted input."

@@ -168,12 +168,18 @@ fn prepare<S: Snapshot>(
         )
     })
 }
+enum OutcomeCheck {
+    Clean,
+    AcpCrashLostLiveSource(Read<SourceEvidence>),
+    Failed(Read<SourceEvidence>),
+}
+
 fn check_capture_outcome<S: Snapshot>(
     source_id: se_store::RecordId,
     session: &se_types::SessionId,
     provider: se_types::Provider,
     read: &mut S,
-) -> Result<Option<Read<SourceEvidence>>> {
+) -> Result<OutcomeCheck> {
     // Native exit and session retirement do not erase a failed final capture.
     // Keep its diagnostic until capture advances the cursor or a trusted final
     // reader verifies EOF at that cursor, including a retry with no new records.
@@ -198,33 +204,56 @@ fn check_capture_outcome<S: Snapshot>(
                 cause,
                 code,
                 ..
-            } if *source == source_id
-                && found == session
-                && provider == se_types::Provider::Acp
-                && se_types::is_acp_live_source_unavailable(*code, cause) =>
-            {
-                // Host crash/reboot closed the live ACP pipe without an
-                // interrupted prompt. If completed turns are committed, `session/load`
-                // can verify the provider's replay on `--resume`.
-            }
-            EventBody::CaptureFailed {
-                source,
-                session: found,
-                cause,
-                code,
-                ..
             } if *source == source_id && found == session => {
-                return Ok(Some(unreadable(
+                let diag = unreadable(
                     "transcript capture",
                     format!(
                         "Capture failed since the last committed turn ({code:?}): {cause}. The saved cursor is preserved; retry capture or stop to reconcile."
                     ),
-                )));
+                );
+                if provider == se_types::Provider::Acp
+                    && se_types::is_acp_live_source_unavailable(*code, cause)
+                    && read
+                        .capture_source_process_exited(source_id)
+                        .map_err(|e| store_error(&e))?
+                    && all_failures_crash_lost(source_id, session, read)?
+                {
+                    return Ok(OutcomeCheck::AcpCrashLostLiveSource(diag));
+                }
+                return Ok(OutcomeCheck::Failed(diag));
             }
             _ => return Err(invalid("the exact session/source capture failure")),
         }
     }
-    Ok(None)
+    Ok(OutcomeCheck::Clean)
+}
+
+fn all_failures_crash_lost<S: Snapshot>(
+    source_id: se_store::RecordId,
+    session: &se_types::SessionId,
+    read: &mut S,
+) -> Result<bool> {
+    let Read::Present { value: failures } = read
+        .capture_failures(source_id)
+        .map_err(|e| store_error(&e))?
+    else {
+        return Ok(false);
+    };
+    Ok(!failures.is_empty()
+        && failures.iter().all(|event| {
+            matches!(
+                &event.body,
+                EventBody::CaptureFailed {
+                    source,
+                    session: found,
+                    code,
+                    cause,
+                    ..
+                } if *source == source_id
+                    && found == session
+                    && se_types::is_acp_live_source_unavailable(*code, cause)
+            )
+        }))
 }
 fn verify_turn_evidence<S: Snapshot>(
     session: &se_types::SessionId,
@@ -322,9 +351,11 @@ fn capture_evidence<S: Snapshot>(
             what: "No capture consent and source are bound to this session".into(),
         });
     }
-    if let Some(failed) = check_capture_outcome(source_id, session, provider, read)? {
-        return Ok(failed);
-    }
+    let crash_fallback = match check_capture_outcome(source_id, session, provider, read)? {
+        OutcomeCheck::Clean => None,
+        OutcomeCheck::AcpCrashLostLiveSource(diag) => Some(diag),
+        OutcomeCheck::Failed(diag) => return Ok(diag),
+    };
     let (incarnation, from, to, turn, replay) = match &source.current.body {
         EventBody::CaptureProgress {
             incarnation,
@@ -341,6 +372,9 @@ fn capture_evidence<S: Snapshot>(
             replay_evidence.as_ref(),
         ),
         _ => {
+            if let Some(diag) = crash_fallback {
+                return Ok(diag);
+            }
             return Ok(Read::Unknown {
                 what: "No committed captured turn has established a conversation cursor yet".into(),
             });
@@ -350,6 +384,19 @@ fn capture_evidence<S: Snapshot>(
         Read::Present { value } => value,
         other => return Ok(missing(other)),
     };
+    if let Some(diag) = crash_fallback {
+        let settled = matches!(
+            &turn.body,
+            EventBody::SessionTurn {
+                role: se_store::Role::System,
+                vendor_ref,
+                ..
+            } if se_types::is_acp_completed_turn_vendor(vendor_ref)
+        );
+        if !settled {
+            return Ok(diag);
+        }
+    }
     verify_turn_evidence(session, agent, (incarnation, from, to, replay), turn, read)
 }
 

@@ -593,6 +593,14 @@ impl Snapshot for SqliteSnapshot {
         self.require_local_port()?;
         self.read_capture_outcome(source, kind)
     }
+    fn capture_failures(&mut self, source: RecordId) -> StoreResult<Read<Vec<StoredEvent>>> {
+        self.require_local_port()?;
+        self.read_capture_failures(source)
+    }
+    fn capture_source_process_exited(&mut self, source: RecordId) -> StoreResult<bool> {
+        self.require_local_port()?;
+        self.read_capture_source_process_exited(source)
+    }
     fn control_target(&mut self, target: AgentId) -> StoreResult<Read<ControlTarget>> {
         Ok(self
             .read_control_target(target, MoveHistory::Skip)?

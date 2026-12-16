@@ -6,20 +6,28 @@ pub const ACP_NO_SANDBOX_NOTICE: &str = "StateEngine answers protocol permission
 /// Exact reason recorded when an ACP session lost its live stdio connection on host crash or reboot.
 pub const ACP_LIVE_SOURCE_UNAVAILABLE: &str =
     "original live protocol source unavailable; retain its incomplete capture";
-/// Exact `CaptureFailed.cause` emitted for [`ACP_LIVE_SOURCE_UNAVAILABLE`].
-pub const ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE: &str = "Cannot read ACP capture: original live protocol source unavailable; retain its incomplete capture";
-/// Legacy Debug-quoted `CaptureFailed.cause` recorded by earlier builds for the same crash path.
+const ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE: &str = "Cannot read ACP capture: original live protocol source unavailable; retain its incomplete capture";
 const ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE_LEGACY: &str = "Cannot read ACP capture: \"original live protocol source unavailable; retain its incomplete capture\"";
 
 /// True only when an ACP session recorded `CaptureFailed` strictly because the
-/// host lost the live protocol connection (crash or reboot), never for an
-/// interrupted live prompt or protocol failure.
+/// host lost the live protocol connection after a witnessed exit (crash or reboot),
+/// never for an interrupted live prompt, release, or protocol failure.
 pub fn is_acp_live_source_unavailable(code: crate::Code, cause: &str) -> bool {
     code == crate::Code::SourceUnreadable
         && matches!(
             cause,
             ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE | ACP_LIVE_SOURCE_UNAVAILABLE_CAUSE_LEGACY
         )
+}
+
+/// True only for the terminal settlement marker emitted at the end of a
+/// completed ACP turn (`Binding::items`), never for mid-turn `active_items` or
+/// `interrupted_items` flushes.
+pub fn is_acp_completed_turn_vendor(vendor_ref: &str) -> bool {
+    vendor_ref
+        .strip_prefix("se.notice.v1/acp/")
+        .and_then(|rest| rest.strip_suffix("/completed"))
+        .is_some_and(|hash| hash.len() == 64 && crate::is_lower_hex(hash))
 }
 mod agent;
 pub use agent::*;

@@ -25,6 +25,8 @@ enum Content {
     PermissionApproval(String),
     /// A session update this client does not interpret, kept by variant name.
     Unrecognized { variant: String, message: String },
+    /// Durable boundary emitted only when `session/prompt` completes cleanly.
+    TurnCompleted,
 }
 /// The largest unrecognised update copied into history. A larger one records
 /// only its size and digest.
@@ -42,6 +44,7 @@ impl Item {
                 Some(variant.as_str()),
                 Some(message),
             ),
+            Content::TurnCompleted => ("acp-turn-completed", None, None),
         };
         let mut record = Record::new(kind, subtype);
         record.message = message.cloned();
@@ -219,7 +222,7 @@ impl Binding {
             .as_ref()
             .filter(|(key, _)| key == &turn.input_key)
             .map_or(0, |(_, count)| *count);
-        collect_items(TurnSlice {
+        let mut items = collect_items(TurnSlice {
             request: turn.request,
             input_key: &turn.input_key,
             input: &turn.input,
@@ -231,7 +234,20 @@ impl Binding {
             order: &turn.order,
             from_order,
             cwd: &self.cwd,
-        })
+        })?;
+        let settled = serde_json::to_vec(&json!({
+            "input": turn.input_key,
+            "item": "completed",
+        }))
+        .map_err(error)?;
+        items.push(Item {
+            vendor: vendor(EVENT, &turn.input_key, "completed"),
+            role: Role::System,
+            bytes: settled,
+            facts: Vec::new(),
+            content: Content::TurnCompleted,
+        });
+        Ok(items)
     }
 }
 struct TurnSlice<'a> {

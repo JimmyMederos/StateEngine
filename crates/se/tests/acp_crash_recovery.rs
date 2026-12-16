@@ -578,12 +578,19 @@ if mode == "survive":
         );
         let reason = stop_json["resume"]["reason"].as_str().unwrap_or("");
         assert!(
-            reason.contains("se launch"),
-            "expected fresh launch advice in {reason}"
+            reason.contains("--resume") && reason.contains("se launch"),
+            "settled idle crash should advise --resume and fresh launch in {reason}"
         );
         assert!(
             !reason.contains("retry: se"),
             "must not loop user into retrying stop: {reason}"
+        );
+        let (_ok, busy_stop_out, _err) = run_se(home, repo, &["stop", "busy-a", "--json"])?;
+        let busy_stop: Value = serde_json::from_str(&busy_stop_out)?;
+        let busy_reason = busy_stop["resume"]["reason"].as_str().unwrap_or("");
+        assert!(
+            busy_reason.contains("se launch") && !busy_reason.contains("--resume"),
+            "unsettled busy crash must not advise --resume: {busy_reason}"
         );
 
         let (_plain_ok, plain_stop, _plain_err) = run_se(home, repo, &["stop", "idle-a"])?;
