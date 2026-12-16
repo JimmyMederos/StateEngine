@@ -28,7 +28,7 @@ pub trait ClientPresentation {
     ) -> io::Result<u8>;
     fn write_watch<O: Write>(
         &self,
-        value: &RemoteWatchOutput,
+        value: &AnyOutput,
         renderer: &mut crate::render::WatchRenderer,
         json: bool,
         quiet: bool,
@@ -36,8 +36,7 @@ pub trait ClientPresentation {
         stdout: &mut O,
     ) -> io::Result<u8> {
         if json {
-            let output = AnyOutput::from(value.clone());
-            self.write_output(&output, true, quiet, stdout)
+            self.write_output(value, true, quiet, stdout)
         } else {
             crate::render::watch_page(renderer, value, quiet, final_page, stdout)
         }
@@ -392,8 +391,9 @@ fn watch(
                 }
                 let measured = input.request.measure;
                 let final_page = !follow || input.wait_ms == 0 || reset;
+                let output = AnyOutput::RemoteWatch(v);
                 let code = host.write_watch(
-                    &v.value,
+                    &output,
                     &mut watch_renderer,
                     json,
                     quiet,
@@ -401,7 +401,7 @@ fn watch(
                     stdout,
                 )?;
                 stdout.flush()?;
-                if measured {
+                if measured && let AnyOutput::RemoteWatch(v) = &output {
                     measure::flushed(&v.value, started, stderr)?;
                 }
                 if final_page {
@@ -685,7 +685,7 @@ mod tests {
             &mut stderr,
             &mut dispatch,
         )?;
-        assert_eq!(code, 0);
+        assert_eq!(code, 2);
         let rendered = String::from_utf8(stdout).map_err(io::Error::other)?;
         assert!(
             rendered.contains("[durable] demo/worker: status stopped"),

@@ -279,13 +279,25 @@ fn multipage_watch_carries_names_shortens_truncated_notices_and_distinguishes_st
         reset_required: false,
     };
 
+    let snapshot_out = AnyOutput::from(snapshot_page);
+    let idle_out = AnyOutput::from(idle_poll);
+    let event_out = AnyOutput::from(event_page.clone());
     let mut renderer = se_render::WatchRenderer::default();
     let mut human_buf = Vec::new();
-    se_render::watch_page(&mut renderer, &snapshot_page, false, false, &mut human_buf)?;
+    assert_eq!(
+        se_render::watch_page(&mut renderer, &snapshot_out, false, false, &mut human_buf)?,
+        0
+    );
     let before_idle = human_buf.len();
-    se_render::watch_page(&mut renderer, &idle_poll, false, false, &mut human_buf)?;
+    assert_eq!(
+        se_render::watch_page(&mut renderer, &idle_out, false, false, &mut human_buf)?,
+        0
+    );
     assert_eq!(human_buf.len(), before_idle);
-    se_render::watch_page(&mut renderer, &event_page, false, true, &mut human_buf)?;
+    assert_eq!(
+        se_render::watch_page(&mut renderer, &event_out, false, true, &mut human_buf)?,
+        0
+    );
 
     let human = String::from_utf8(human_buf)?;
     assert_eq!(
@@ -329,5 +341,66 @@ fn multipage_watch_carries_names_shortens_truncated_notices_and_distinguishes_st
         parsed["records"][0]["cursor"].as_str(),
         Some(cursor.as_str())
     );
+    Ok(())
+}
+
+#[test]
+fn watch_page_matches_output_exit_codes_and_quiet_contract()
+-> Result<(), Box<dyn std::error::Error>> {
+    use se_types::{LifecycleId, SessionId, remote::RemoteWatchRecord};
+
+    let target = RemoteTarget {
+        project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+        agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,
+    };
+    let session = SessionId::from_parts(1_700_000_000_000, [4; 10])?;
+    let lifecycle = LifecycleId::from_parts(1_700_000_000_000, [5; 10])?;
+    let snapshot: AnyOutput = RemoteWatchOutput {
+        observation_clock: None,
+        records: vec![RemoteWatchRecord::Snapshot {
+            view: sample_watch_snapshot(&target, &session, &lifecycle)?,
+        }],
+        cursors: Vec::new(),
+        complete: true,
+        omitted_records: Omission::None,
+        reset_required: false,
+    }
+    .into();
+
+    let mut renderer = se_render::WatchRenderer::default();
+    let mut quiet_buf = Vec::new();
+    assert_eq!(
+        se_render::watch_page(&mut renderer, &snapshot, true, false, &mut quiet_buf)?,
+        0
+    );
+    assert!(quiet_buf.is_empty(), "clean quiet page must stay silent");
+
+    for (label, complete, reset_required) in [("incomplete", false, false), ("reset", true, true)] {
+        let batch: AnyOutput = RemoteWatchOutput {
+            observation_clock: None,
+            records: vec![RemoteWatchRecord::Gap {
+                target: target.clone(),
+                reason: label.into(),
+                reset_required,
+            }],
+            cursors: Vec::new(),
+            complete,
+            omitted_records: Omission::None,
+            reset_required,
+        }
+        .into();
+        let mut human_quiet = Vec::new();
+        let human_code =
+            se_render::watch_page(&mut renderer, &batch, true, true, &mut human_quiet)?;
+        let mut json_quiet = Vec::new();
+        let json_code = se_render::output(&batch, true, true, &mut json_quiet)?;
+        assert_eq!(human_code, 2, "{label} human watch_page must exit 2");
+        assert_eq!(json_code, 2, "{label} json output must exit 2");
+        let text = String::from_utf8(human_quiet)?;
+        assert!(
+            text.contains(&format!("[gap] demo/worker: {label}")),
+            "{label} nonzero watch_page must print even under --quiet with absorbed name:\n{text}"
+        );
+    }
     Ok(())
 }

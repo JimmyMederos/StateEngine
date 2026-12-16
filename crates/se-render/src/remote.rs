@@ -80,7 +80,7 @@ pub struct WatchRenderer {
     header_printed: bool,
 }
 impl WatchRenderer {
-    fn absorb(&mut self, value: &RemoteWatchOutput) {
+    pub(super) fn absorb(&mut self, value: &RemoteWatchOutput) {
         for record in &value.records {
             if let RemoteWatchRecord::Snapshot { view } = record {
                 for row in view.body.agents.items() {

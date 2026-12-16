@@ -92,7 +92,8 @@ fn confirmation(plan: &LaunchPlan, home: &std::path::Path, reason: String) -> Re
 /// command is printed rather than an unqualified one.
 fn next_step(plan: &LaunchPlan, home: &std::path::Path) -> String {
     use se_core::ops::AgentCommand;
-    // The Chief of Staff's home is never a --project choice.
+    // For `se chief launch`/`resume`, the coordination home is implicit rather than `--project`;
+    // direct messaging still addresses it via `--project <home_id> msg send <chief_id>`.
     let chief = plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome;
     let session = match &plan.input.resume {
         Some(se_types::ResumeSelection::Session(session)) => Some(session),

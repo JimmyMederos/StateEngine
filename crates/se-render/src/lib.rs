@@ -79,23 +79,26 @@ pub fn output_at(
 pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) -> io::Result<u8> {
     render_output(value, json, quiet, None, out)
 }
-/// Render one human `se watch` batch while retaining friendly target names across follow pages.
+/// Render one human `se watch` batch while retaining friendly target names across follow pages,
+/// preserving the same exit code and `--quiet` contract as `output`.
 pub fn watch_page(
     renderer: &mut WatchRenderer,
-    value: &se_core::ops::RemoteWatchOutput,
+    value: &AnyOutput,
     quiet: bool,
     final_page: bool,
     out: &mut impl Write,
 ) -> io::Result<u8> {
-    if !quiet {
-        remote::watch_with(renderer, value, final_page, &mut TerminalWriter(out))?;
+    let AnyOutput::RemoteWatch(watch) = value else {
+        return render_output(value, false, quiet, None, out);
+    };
+    let code = value.exit_code();
+    if !quiet || code != 0 {
+        remote::watch_with(renderer, &watch.value, final_page, &mut TerminalWriter(out))?;
     } else {
-        // Still absorb snapshots even when suppressed.
-        let mut sink = io::sink();
-        remote::watch_with(renderer, value, false, &mut sink)?;
+        renderer.absorb(&watch.value);
     }
     out.flush()?;
-    Ok(0)
+    Ok(code)
 }
 fn render_output(
     value: &AnyOutput,
