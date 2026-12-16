@@ -52,7 +52,7 @@ pub(super) struct Job {
     pub provider: se_store::Provider,
     /// Login and shared-server binding for this Codex job (for per-server accounting).
     pub codex_login: Mutex<Option<CodexBinding>>,
-    pub ended_by_reboot: bool,
+    pub recovered_exited: bool,
     /// Immutable metadata shared with Work; pending replies never wait on its lock.
     pub plan: Option<Arc<LaunchPlan>>,
     pub takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
@@ -207,7 +207,7 @@ impl LaunchCoordinator {
         }
         let wake = work.wake.clone();
         let job = Arc::new(Job {
-            ended_by_reboot: false,
+            recovered_exited: false,
             intent,
             target,
             session: work.meta.session.clone(),

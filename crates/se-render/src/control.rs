@@ -209,6 +209,9 @@ fn running(value: &LaunchResult, home: Option<&Path>, out: &mut impl Write) -> i
         super::labels::provider(value.provider),
         value.surface
     )?;
+    if let Some(workspace) = &value.workspace {
+        writeln!(out, "Workspace: {}", se_types::terminal::line(workspace))?;
+    }
     writeln!(
         out,
         "Process: PID {}, started {}",

@@ -401,9 +401,56 @@ fn render_final(
         ..RenderCx::default()
     };
     match result {
-        Ok(output) => render::output_at(&output, json, quiet, &context.home, atlas, stdout),
+        Ok(output) => {
+            let code = render::output_at(&output, json, quiet, &context.home, atlas, stdout)?;
+            if !json && !quiet {
+                warn_launch_workspace_mismatch(&output, context, stdout)?;
+            }
+            Ok(code)
+        }
         Err(error) => render::error::write(&error, &render_context, json, stdout, stderr),
     }
+}
+
+fn warn_launch_workspace_mismatch(
+    output: &AnyOutput,
+    context: &bootstrap::Bootstrap,
+    stdout: &mut impl Write,
+) -> io::Result<()> {
+    let AnyOutput::AgentLaunch(reply) = output else {
+        return Ok(());
+    };
+    let se_core::ops::LaunchReply::Running(launched) = &reply.value else {
+        return Ok(());
+    };
+    let Some(workspace) = launched.workspace.as_deref() else {
+        return Ok(());
+    };
+    let (Ok(cwd_canon), Ok(ws_canon)) = (
+        se_proc::canonicalize_path(&context.cwd),
+        se_proc::canonicalize_path(std::path::Path::new(workspace)),
+    ) else {
+        return Ok(());
+    };
+    if cwd_canon.starts_with(&ws_canon) {
+        return Ok(());
+    }
+    let ws_line = se_types::terminal::line(workspace);
+    let cwd_str = context.cwd.display().to_string();
+    let cwd_line = se_types::terminal::line(&cwd_str);
+    if context.project.is_none() {
+        let se = se_core::ops::AgentCommand::se_prefix(Some(&context.home));
+        writeln!(
+            stdout,
+            "Note: launched in registered project root {ws_line}, not your current directory ({cwd_line}). To run in this directory instead, register it with `{se} init`."
+        )?;
+    } else {
+        writeln!(
+            stdout,
+            "Note: launched in registered project root {ws_line} (different from your current directory {cwd_line})."
+        )?;
+    }
+    stdout.flush()
 }
 
 fn finish(result: se_types::Result<u8>, args: &[OsString]) -> std::process::ExitCode {

@@ -445,11 +445,7 @@ impl LaunchCoordinator {
             None
         };
         let job = Arc::new(Job {
-            ended_by_reboot: work
-                .custody
-                .witness
-                .as_ref()
-                .is_some_and(se_proc::StopWitness::ended_by_reboot),
+            recovered_exited: work.custody.reconciled && work.custody.witness.is_some(),
             fault: std::sync::Mutex::new(work.launch.recover_provider.then(|| {
                 format!(
                     "Restoring {:?} provider control for agent {} ({}) in its original session {}",

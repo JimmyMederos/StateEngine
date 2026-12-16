@@ -17,15 +17,20 @@ pub(super) fn output(value: &StopResult, out: &mut impl Write) -> io::Result<()>
         }
         return Ok(());
     }
-    writeln!(
-        out,
-        "Stop {}.",
-        if value.complete {
-            "complete"
-        } else {
-            "incomplete"
-        }
-    )?;
+    let capture_only = exited_capture_only(value);
+    if capture_only {
+        writeln!(out, "Stopped; saved conversation capture is incomplete.")?;
+    } else {
+        writeln!(
+            out,
+            "Stop {}.",
+            if value.complete {
+                "complete"
+            } else {
+                "incomplete"
+            }
+        )?;
+    }
     if let Some(stops) = &value.stops {
         for row in stops {
             agent(row, out)?;
@@ -67,10 +72,17 @@ pub(super) fn output(value: &StopResult, out: &mut impl Write) -> io::Result<()>
         resumable(resume, out)?;
     }
     if !value.complete {
-        writeln!(
-            out,
-            "Stop remains incomplete; inspect the named failure and any possible remaining processes before retrying."
-        )?;
+        if capture_only {
+            writeln!(
+                out,
+                "All checked processes have exited; only saved conversation capture remains incomplete. Follow the resume note above."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Stop remains incomplete; inspect the named failure and any possible remaining processes before retrying."
+            )?;
+        }
     }
     writeln!(out, "Use --json for full stop details.")
 }
@@ -225,6 +237,32 @@ fn processes(values: &[se_core::ops::ProcessView], out: &mut impl Write) -> io::
         )?;
     }
     Ok(())
+}
+
+/// Every checked process has a witnessed exit and empty population; only
+/// capture from a closed/crashed session remains incomplete.
+fn exited_capture_only(value: &StopResult) -> bool {
+    if value.complete {
+        return false;
+    }
+    if let Some(stops) = &value.stops {
+        return !stops.is_empty()
+            && value.population.is_none()
+            && stops.iter().all(|row| {
+                matches!(row.result.as_str(), "stopped" | "already-stopped")
+                    || (row.result == "capture-incomplete"
+                        && row.witness.state == "witnessed"
+                        && row.population == "empty"
+                        && row.remaining.is_empty())
+            });
+    }
+    value.result == "capture-incomplete"
+        && value
+            .witness
+            .as_ref()
+            .is_some_and(|w| w.state == "witnessed")
+        && value.population.as_deref() == Some("empty")
+        && value.remaining.as_ref().is_none_or(Vec::is_empty)
 }
 
 /// A complete stop that found no lifecycle, session or process for its one agent.

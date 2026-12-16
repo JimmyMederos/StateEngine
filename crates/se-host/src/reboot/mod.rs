@@ -55,9 +55,10 @@ pub(crate) fn recover(
         .map_err(|e| error("native custody recovery", e))
 }
 
-/// Before an unforced launch, close the target's lifecycles that a reboot
-/// already ended and plan again, so the successor starts clean.
-pub(crate) async fn after_reboot(
+/// Before an unforced launch, settle the target's lifecycles that startup
+/// recovery already witnessed as exited (reboot or runtime crash) and replan,
+/// so the successor starts clean without requiring `--force`.
+pub(crate) async fn after_recovered_exit(
     coordinator: &LaunchCoordinator,
     plan: LaunchPlan,
     admission: &se_store::Admission,
@@ -73,8 +74,8 @@ pub(crate) async fn after_reboot(
     Ok(next)
 }
 
-/// Close each of this launch target's lifecycles that a reboot already ended.
-/// Returns whether any was closed.
+/// Close or await each of this launch target's lifecycles that startup recovery
+/// already witnessed as exited. Returns whether any was settled.
 async fn finish_launch(
     coordinator: &LaunchCoordinator,
     plan: &LaunchPlan,
@@ -92,7 +93,7 @@ async fn finish_launch(
     let mut closed = false;
     for record in records {
         closed |= coordinator
-            .close_rebooted(plan, record, pending, deadline)
+            .close_recovered_exit(plan, record, pending, deadline)
             .await?;
     }
     Ok(closed)

@@ -514,3 +514,31 @@ fn plain_status_and_show_explain_the_actual_resume_state() -> Check {
     }
     Ok(())
 }
+
+#[test]
+fn exited_capture_incomplete_stop_explains_processes_exited() -> Check {
+    let f = Fixture::new()?;
+    for all in [false, true] {
+        let mut row = stop_row(&f)?;
+        row.result = "capture-incomplete".into();
+        row.capture.flushed = false;
+        row.resume.state = "capture-incomplete".into();
+        row.resume.command.clear();
+        row.resume.reason = Some(
+            "Native exit is witnessed; capture failed: closed. Use se launch sable for a separate conversation."
+                .into(),
+        );
+        let output = stop_output(row, all)?;
+        let mut plain = Vec::new();
+        assert_ne!(render::output(&output, false, false, &mut plain)?, 0);
+        let plain = String::from_utf8(plain)?;
+        assert!(
+            plain.contains("Stopped; saved conversation capture is incomplete.")
+                && plain.contains("All checked processes have exited")
+                && !plain.contains("Stop incomplete.")
+                && !plain.contains("possible remaining processes"),
+            "all={all}: unexpected render:\n{plain}"
+        );
+    }
+    Ok(())
+}
