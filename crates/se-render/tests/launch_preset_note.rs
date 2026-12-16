@@ -246,8 +246,10 @@ fn codex_delegate_start_renders_git_readonly_and_codex_home_notes()
             rendered.contains(".git read-only")
                 && rendered.contains("cannot commit")
                 && rendered.contains("Codex home note:")
-                && rendered.contains("trust_level"),
-            "codex delegate {preset:?} must show .git and Codex home notes:\n{rendered}"
+                && rendered.contains("trust_level")
+                && rendered.contains("`se delegate`")
+                && !rendered.contains("se delegate start"),
+            "codex delegate {preset:?} must show .git, Codex home, and real `se delegate` command:\n{rendered}"
         );
     }
     Ok(())

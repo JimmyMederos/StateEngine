@@ -105,6 +105,13 @@ impl CustodyExecutor for Arc<LaunchCoordinator> {
             self.observe_provider_output(output)
         })
     }
+    fn active_session_profile(
+        &self,
+        project: &se_types::ProjectId,
+        agent: &se_types::AgentId,
+    ) -> se_types::Result<crate::ActiveSessionProfile> {
+        self.live_session_profile(project, agent)
+    }
     fn list_approvals(
         &self,
         project: Option<&se_types::ProjectId>,

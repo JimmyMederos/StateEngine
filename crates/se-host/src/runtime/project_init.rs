@@ -438,27 +438,6 @@ fn finish_output(
     Ok((output, committed))
 }
 
-fn validate_harness(configuration: &ConfigFile, input: &ProjectInit) -> Result<()> {
-    let Some(name) = input.harness.as_deref() else {
-        return Ok(());
-    };
-    let is_selectable_builtin = se_types::Provider::from_id(name)
-        .is_some_and(|provider| provider.registration().selectable);
-    if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
-        return Err(SeError::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: "running host configuration".into(),
-                reason: format!(
-                    "harness `{name}` is not loaded in the running host's startup configuration"
-                ),
-                next_step: "Check and restart the running host (`se down` then `se up` with the same --home) after publishing the harness descriptor, then retry `se init`".into(),
-            },
-        )));
-    }
-    se_core::harness_selection::resolve(configuration, input.provider, Some(name))?;
-    Ok(())
-}
-
 struct InitTarget<'a> {
     human: &'a HumanId,
     input: &'a ProjectInit,
@@ -524,42 +503,54 @@ async fn prepare_configuration(
     deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<ConfigFile> {
-    let input = target.input;
     verify_existing_agent_before_config(context, admission, target, deadline).await?;
-    let mut configuration = kernel.configuration().cloned().unwrap_or_default();
-    crate::harness_setup::preset::preview_preset_and_harness(&configuration, input)?;
-    if let Some(name) = input.harness.as_deref() {
-        let is_selectable_builtin = se_types::Provider::from_id(name)
-            .is_some_and(|provider| provider.registration().selectable);
-        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
-            configuration = crate::harness_setup::live::ensure_harness_for_owner(
-                context,
-                admission,
-                input.provider,
-                name,
-                deadline,
-            )
-            .await?;
-        }
+    let base = kernel.configuration().cloned().unwrap_or_default();
+    crate::harness_setup::preset::prepare_init_configuration(
+        context,
+        admission,
+        target.input,
+        base,
+        deadline,
+        &mut progress.changed,
+    )
+    .await
+}
+
+fn active_session_profile(
+    context: &ExecutionContext,
+    project_admission: &Admission,
+    agent: &se_types::AgentId,
+) -> Result<crate::ActiveSessionProfile> {
+    match (&project_admission.scope, context.custody.get()) {
+        (Scope::Project(project), Some(custody)) => custody.active_session_profile(project, agent),
+        _ => Ok(crate::ActiveSessionProfile::None),
     }
-    if let Some(preset) = input.preset {
-        let (updated, changed) = crate::harness_setup::preset::ensure_preset_for_owner(
-            context,
-            input.provider,
-            preset,
-            &configuration,
-            deadline,
-        )
-        .await?;
-        if changed {
-            progress
-                .changed
-                .push("persisted the setup configuration".into());
-        }
-        configuration = updated;
+}
+
+fn live_profile_clause(
+    active: &Result<crate::ActiveSessionProfile>,
+    saved: &str,
+    changed: bool,
+) -> Option<String> {
+    match active {
+        Ok(crate::ActiveSessionProfile::None) => None,
+        Ok(crate::ActiveSessionProfile::Running(live)) if live != saved => Some(format!(
+            " (applies at next launch; the running session is still {live})"
+        )),
+        Ok(crate::ActiveSessionProfile::Running(_)) if changed => Some(
+            " (applies at next launch; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        Ok(crate::ActiveSessionProfile::Running(_)) => None,
+        Ok(crate::ActiveSessionProfile::RunningUnknown) if changed => Some(
+            " (applies at next launch; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        Ok(crate::ActiveSessionProfile::RunningUnknown) => Some(
+            " (launch-time profile unrecorded; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        Err(_) => Some(
+            " (running session profile unreadable; any running session keeps its launch-time permissions until restarted)".into(),
+        ),
     }
-    validate_harness(&configuration, input)?;
-    Ok(configuration)
 }
 
 async fn sync_initial_agent_profile(
@@ -570,9 +561,9 @@ async fn sync_initial_agent_profile(
     configuration: &ConfigFile,
     deadline: &Deadline,
     progress: &mut InitProgress,
-) -> Result<se_core::ops::AgentRow> {
+) -> Result<(se_core::ops::AgentRow, bool)> {
     let Some(preset) = input.preset else {
-        return Ok(row);
+        return Ok((row, false));
     };
     let row_check = row.clone();
     let config_check = configuration.clone();
@@ -594,7 +585,7 @@ async fn sync_initial_agent_profile(
     )
     .await?;
     if !needs_sync {
-        return Ok(row);
+        return Ok((row, false));
     }
     let op = project::initial_agent_profile_op(&row.id, input, preset)?;
     match run_kernel_op(
@@ -609,8 +600,10 @@ async fn sync_initial_agent_profile(
     .await?
     {
         AnyOutput::ConfigSet(_) => {
+            let active = active_session_profile(context, project_admission, &row.id);
+            let note = live_profile_clause(&active, preset.name(), true).unwrap_or_default();
             progress.changed.push(format!(
-                "updated {} permission profile to {}",
+                "updated {} permission profile to {}{note}",
                 row.name,
                 preset.name()
             ));
@@ -623,7 +616,7 @@ async fn sync_initial_agent_profile(
         }
     }
     let agent_id = row.id.clone();
-    with_snapshot(
+    let updated = with_snapshot(
         context,
         project_admission,
         deadline,
@@ -637,7 +630,8 @@ async fn sync_initial_agent_profile(
             )
         },
     )
-    .await
+    .await?;
+    Ok((updated, true))
 }
 
 async fn sync_and_warn_preset(
@@ -649,8 +643,8 @@ async fn sync_and_warn_preset(
     deadline: &Deadline,
     progress: &mut InitProgress,
 ) -> Result<se_core::ops::AgentRow> {
-    let row = if agent_created {
-        row
+    let (row, synced) = if agent_created {
+        (row, false)
     } else {
         sync_initial_agent_profile(
             context,
@@ -663,6 +657,15 @@ async fn sync_and_warn_preset(
         )
         .await?
     };
+    if !agent_created && !synced {
+        let active = active_session_profile(context, project_admission, &row.id);
+        if let Some(note) = live_profile_clause(&active, &row.profile, false) {
+            progress.changed.push(format!(
+                "note: {} permission profile is {}{note}",
+                row.name, row.profile
+            ));
+        }
+    }
     if let Some(preset) = input.preset {
         let updated = row.id.clone();
         let config_for_warn = configuration.clone();

@@ -64,6 +64,14 @@ impl ExecutionContext {
             .await
     }
 }
+/// Active launch-time permission profile of an unsettled managed session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActiveSessionProfile {
+    None,
+    Running(String),
+    RunningUnknown,
+}
+
 /// The launch/stop/remove coordinator's entry: it resolves a core custody plan
 /// (native effects plus their FULL commits) for one admitted caller. Installed
 /// through `HostedRuntime::install_custody`; absent, custody plans refuse.
@@ -132,6 +140,14 @@ pub trait CustodyExecutor: Send + Sync {
         _deadline: &'a Deadline,
     ) -> crate::HostFuture<'a, se_core::ops::AnyOutput> {
         Box::pin(async move { Ok(output) })
+    }
+    /// Active launch-time permission profile for a running agent in this host.
+    fn active_session_profile(
+        &self,
+        _project: &se_types::ProjectId,
+        _agent: &se_types::AgentId,
+    ) -> se_types::Result<ActiveSessionProfile> {
+        Ok(ActiveSessionProfile::None)
     }
     fn list_approvals(
         &self,

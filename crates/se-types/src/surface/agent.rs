@@ -99,4 +99,9 @@ pub struct AgentConfigReceipt {
     pub revision: u64,
     pub current_revision: u64,
     pub authority: ReceiptAuthority,
+    /// Active launch-time permission profile when a fresh, current `.profile`
+    /// update runs on a live host against a running session (`None` when stopped,
+    /// on direct host-less updates, or on replayed/superseded receipts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session_profile: Option<crate::Read<String>>,
 }

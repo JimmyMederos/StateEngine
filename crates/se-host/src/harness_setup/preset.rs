@@ -1,4 +1,4 @@
-//! Persist and reload `se init --preset` profiles and provider defaults on a live host.
+//! Persist and reload `se init` built-in profiles, preset selections, and provider defaults on a live host.
 use super::{
     live::LiveConfig,
     publish::{load_observed_config, publish_bytes},
@@ -12,15 +12,26 @@ use se_core::{ops::project, scope};
 use se_types::{Provider, Result};
 use std::path::Path;
 
+fn apply_init_profiles(
+    config: &mut ConfigFile,
+    provider: Option<Provider>,
+    preset: Option<Preset>,
+) -> Result<bool> {
+    match preset {
+        Some(preset) => project::ensure_preset_profile(config, provider, preset),
+        None => Ok(project::ensure_builtin_profiles(config)),
+    }
+}
+
 pub(crate) async fn ensure_preset_for_owner(
     context: &ExecutionContext,
     provider: Option<Provider>,
-    preset: Preset,
+    preset: Option<Preset>,
     current: &ConfigFile,
     deadline: &Deadline,
 ) -> Result<(ConfigFile, bool)> {
     let mut check = current.clone();
-    if !project::ensure_preset_profile(&mut check, provider, preset)? {
+    if !apply_init_profiles(&mut check, provider, preset)? {
         return Ok((current.clone(), false));
     }
     let (state_dir, live, custody) = (
@@ -41,7 +52,7 @@ fn ensure_preset_blocking(
     live: &LiveConfig,
     custody: Option<&dyn CustodyExecutor>,
     provider: Option<Provider>,
-    preset: Preset,
+    preset: Option<Preset>,
 ) -> Result<(ConfigFile, bool)> {
     let _write_guard = live.lock_write()?;
     let path = live
@@ -50,7 +61,7 @@ fn ensure_preset_blocking(
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("preset configuration", &e.to_string()))?;
     let (mut observed, prior) = load_observed_config(&mut pin)?;
-    let changed = project::ensure_preset_profile(&mut observed, provider, preset)?;
+    let changed = apply_init_profiles(&mut observed, provider, preset)?;
     let published = if changed {
         let encoded = toml::to_string_pretty(&observed)
             .map_err(|e| scope::unreadable("configuration encoding", &e.to_string()))?;
@@ -98,5 +109,65 @@ pub(crate) fn preview_preset_and_harness(
     } else if input.provider == Some(Provider::Acp) {
         preview.acp_settings(preview.acp.harness.as_deref(), preset.name())?;
     }
+    Ok(())
+}
+
+pub(crate) async fn prepare_init_configuration(
+    context: &ExecutionContext,
+    admission: &se_store::Admission,
+    input: &se_core::ops::ProjectInit,
+    mut configuration: ConfigFile,
+    deadline: &Deadline,
+    changed: &mut Vec<String>,
+) -> Result<ConfigFile> {
+    preview_preset_and_harness(&configuration, input)?;
+    if let Some(name) = input.harness.as_deref() {
+        let is_selectable_builtin =
+            Provider::from_id(name).is_some_and(|provider| provider.registration().selectable);
+        if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+            configuration = super::live::ensure_harness_for_owner(
+                context,
+                admission,
+                input.provider,
+                name,
+                deadline,
+            )
+            .await?;
+        }
+    }
+    validate_harness(&configuration, input)?;
+    let (updated, persisted) = ensure_preset_for_owner(
+        context,
+        input.provider,
+        input.preset,
+        &configuration,
+        deadline,
+    )
+    .await?;
+    if persisted {
+        changed.push("persisted the setup configuration".into());
+    }
+    configuration = updated;
+    Ok(configuration)
+}
+
+fn validate_harness(configuration: &ConfigFile, input: &se_core::ops::ProjectInit) -> Result<()> {
+    let Some(name) = input.harness.as_deref() else {
+        return Ok(());
+    };
+    let is_selectable_builtin =
+        Provider::from_id(name).is_some_and(|provider| provider.registration().selectable);
+    if !is_selectable_builtin && !configuration.harnesses.contains_key(name) {
+        return Err(se_types::SeError::new(se_types::Detail::StateConflict(
+            se_types::details::StateConflict {
+                subject: "running host configuration".into(),
+                reason: format!(
+                    "harness `{name}` is not loaded in the running host's startup configuration"
+                ),
+                next_step: "Check and restart the running host (`se down` then `se up` with the same --home) after publishing the harness descriptor, then retry `se init`".into(),
+            },
+        )));
+    }
+    se_core::harness_selection::resolve(configuration, input.provider, Some(name))?;
     Ok(())
 }

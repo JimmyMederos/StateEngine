@@ -124,11 +124,13 @@ fn prepare_input(
         .transpose()?;
     Ok((configuration, repository, adoption))
 }
-/// A non-default preset is saved as the named profile of the same name,
-/// written on first use. An owner's own profile by that name must give it.
+/// Ensure built-in preset profiles within `[delegation].max_preset` exist.
+/// When `--preset` is given, also verify and select it as the home default.
 fn preset_profile(configuration: &mut ConfigFile, input: &ProjectInit) -> Result<()> {
     if let Some(preset) = input.preset {
         project::ensure_preset_profile(configuration, input.provider, preset)?;
+    } else {
+        project::ensure_builtin_profiles(configuration);
     }
     Ok(())
 }
@@ -314,9 +316,10 @@ fn execute_live(cx: &Bootstrap, mut input: ProjectInit, live: LiveInit<'_>) -> R
         configuration,
         adoption,
     } = live;
-    // If `input.harness` or `input.preset` needs a config entry not yet in the
-    // running host's snapshot, the live host persists and reloads it in-place
-    // inside `project.init` without interrupting running agents.
+    // If `input.harness`, `input.preset`, or missing built-in profiles need
+    // config entries not yet in the running host's snapshot, the live host
+    // persists and reloads them in-place inside `project.init` without
+    // interrupting running agents.
     input.native_root = Some(NativePath::from_local(repository.path.clone())?);
     input.resolved_name = Some(repository.name.clone());
     let credential = execute::credential(cx, &files)?;

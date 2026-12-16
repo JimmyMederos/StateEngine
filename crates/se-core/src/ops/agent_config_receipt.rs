@@ -122,5 +122,6 @@ pub fn committed<R: Snapshot>(
         commit:super::receipt::write_fields(&receipt,&event)?,storage:se_types::ConfigStorage::AgentRecord,
         project:super::receipt::named_project(cx)?,agent:super::Named{id:agent.clone(),name},key:then.key,previous,value,revision,current_revision,
         authority:se_types::ReceiptAuthority{guard:then.human_only.then_some(se_types::ReceiptGuard::OwnerTerminalOutsideAgentTree),limit:"mistake/drift guard; not proof against a determined agent using the same OS account".into()},
+        active_session_profile: None,
     })
 }

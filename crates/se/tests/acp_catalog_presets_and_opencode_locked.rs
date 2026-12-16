@@ -476,9 +476,7 @@ fn custom_locked_profile_via_setup_keeps_opencode_lock_and_harness_add_refuses_l
     )?;
     let cfg_path = home.join("config.toml");
     let mut cfg = fs::read_to_string(&cfg_path)?;
-    cfg.push_str(
-        "\n[profiles.locked]\npreset = \"locked\"\nsandbox = \"read-only\"\n\n[profiles.review]\npreset = \"locked\"\nsandbox = \"read-only\"\n",
-    );
+    cfg.push_str("\n[profiles.review]\npreset = \"locked\"\nsandbox = \"read-only\"\n");
     fs::write(&cfg_path, cfg)?;
 
     // Adding an unverified custom harness must not auto-map locked.

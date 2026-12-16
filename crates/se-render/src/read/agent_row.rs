@@ -93,6 +93,13 @@ pub(crate) fn render_agent_header(
         terminal::line(&agent.name),
         agent_badge(agent),
     )?;
+    if let Some(mismatch) = live_profile_mismatch_note(agent) {
+        writeln!(
+            out,
+            "    {indent}Permission profile: {}{mismatch}",
+            terminal::line(&agent.profile),
+        )?;
+    }
     if let Some(ext) = &agent.external_seat {
         render_external_seat(indent, ext, out)?;
     }
@@ -123,5 +130,27 @@ fn crew_state_with(state: &AgentStateView, approval_label: &str) -> String {
         Some(s) if s >= 60 => format!("{label} for {}m", s / 60),
         Some(s) => format!("{label} for {s}s"),
         None => label.into(),
+    }
+}
+
+pub(crate) fn live_profile_mismatch_note(row: &AgentRow) -> Option<String> {
+    if !matches!(
+        row.session.state.as_str(),
+        "running" | "starting" | "stopping"
+    ) {
+        return None;
+    }
+    match row.session.permission_profile.as_ref()? {
+        se_types::Read::Present { value: live } if live != &row.profile => Some(format!(
+            " (applies at next launch; the running session is still {})",
+            terminal::line(live)
+        )),
+        se_types::Read::Unknown { .. } => Some(
+            " (launch-time profile unrecorded; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        se_types::Read::Unreadable { .. } => Some(
+            " (running session profile unreadable; the running session keeps its launch-time permissions until restarted)".into(),
+        ),
+        se_types::Read::Present { .. } | se_types::Read::Absent { .. } => None,
     }
 }

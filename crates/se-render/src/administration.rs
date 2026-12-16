@@ -56,6 +56,35 @@ pub fn config(value: &AgentConfigReceipt, out: &mut impl Write) -> io::Result<()
             "Original receipt replayed; the value above belongs to that recorded change."
         )?;
     }
+    if !matches!(value.commit.state, se_types::CommitState::Replayed)
+        && value.current_revision == value.revision
+        && let Some(active) = &value.active_session_profile
+    {
+        match active {
+            se_types::Read::Present { value: live }
+                if Some(live.as_str()) != value.value.as_str() =>
+            {
+                writeln!(
+                    out,
+                    "Applies at next launch; the running session is still {}.",
+                    terminal::line(live)
+                )?;
+            }
+            se_types::Read::Unknown { .. } => {
+                writeln!(
+                    out,
+                    "Applies at next launch; the running session keeps its launch-time permissions until restarted."
+                )?;
+            }
+            se_types::Read::Unreadable { .. } => {
+                writeln!(
+                    out,
+                    "Applies at next launch; the running session profile is unreadable, and any running session keeps its launch-time permissions until restarted."
+                )?;
+            }
+            se_types::Read::Present { .. } | se_types::Read::Absent { .. } => {}
+        }
+    }
     writeln!(
         out,
         "Event: {}; request key: {}",
@@ -111,7 +140,12 @@ pub fn agent_status(value: &AgentStatusOutput, out: &mut impl Write) -> io::Resu
             if let Some(harness) = &value.harness {
                 writeln!(out, "Harness: {harness}")?;
             }
-            writeln!(out, "Permission profile: {}", value.profile)?;
+            let mismatch = super::read::live_profile_mismatch_note(value).unwrap_or_default();
+            writeln!(
+                out,
+                "Permission profile: {}{mismatch}",
+                terminal::line(&value.profile)
+            )?;
             super::transcript::render(&value.session.transcript, out)?;
             if let Some(model) = &value.model {
                 writeln!(out, "Model: {model}")?;
@@ -181,13 +215,14 @@ pub(super) fn agents(
     let ordered = super::read::order_with_children(items);
     for (indent, agent) in ordered {
         let badge = super::read::agent_badge(agent);
+        let mismatch = super::read::live_profile_mismatch_note(agent).unwrap_or_default();
         writeln!(
             out,
-            "{indent}{} ({}){badge} — {}; saved profile {}",
+            "{indent}{} ({}){badge} — {}; saved profile {}{mismatch}",
             agent.name,
             agent.id,
             super::labels::harness(agent.provider, agent.harness.as_deref()),
-            agent.profile
+            terminal::line(&agent.profile)
         )?;
         writeln!(out, "{indent}  Session: {}", agent.session.state)?;
         if let Some(activity) = &agent.provider_activity {

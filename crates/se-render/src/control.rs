@@ -147,7 +147,7 @@ fn headless_preset_note_for(
         ),
         None => writeln!(
             out,
-            "Choose another profile with `--profile` on `{se} delegate start`."
+            "Choose another profile with `--profile` on `{se} delegate`."
         ),
     }
 }

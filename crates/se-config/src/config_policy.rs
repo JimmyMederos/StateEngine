@@ -450,9 +450,21 @@ impl ConfigFile {
         let profile = if name == "default" {
             self.profiles.get(name).unwrap_or(&default)
         } else {
-            self.profiles
-                .get(name)
-                .ok_or_else(|| invalid("profile", "saved named profile is absent"))?
+            self.profiles.get(name).ok_or_else(|| {
+                if matches!(name, "locked" | "full") {
+                    SeError::new(Detail::ConfigurationInvalid(
+                        details::ConfigurationInvalid {
+                            subject: "profile".into(),
+                            reason: "saved named profile is absent".into(),
+                            next_step: format!(
+                                "Define [profiles.{name}] in config.toml or run `se init` to add missing built-in profiles within [delegation].max_preset, then retry."
+                            ),
+                        },
+                    ))
+                } else {
+                    invalid("profile", "saved named profile is absent")
+                }
+            })?
         };
         let approval = profile.approval.unwrap_or(
             if profile.bypass || (provider.registration().detached_no_approval && detached) {

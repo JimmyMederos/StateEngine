@@ -374,7 +374,8 @@ async fn finish_commit(
     let write_timings = receipt.write_timings.take();
     let finish_deadline = deadline.clone();
     let pool = context.blocking.clone();
-    let (output, continuation) = timings::blocking(&pool, Mode::Finite, &deadline, move || {
+    let custody = context.custody.get().cloned();
+    let (mut output, continuation) = timings::blocking(&pool, Mode::Finite, &deadline, move || {
         finish_deadline.remaining()?;
         let phase = checked_pooled_phase(&context.reads, generation)?;
         let mut read = phase
@@ -392,6 +393,30 @@ async fn finish_commit(
     })
     .await
     .map_err(|error| committed.response_error(error))?;
+    if let AnyOutput::ConfigSet(receipt) = &mut output
+        && receipt.value.key.ends_with(".profile")
+        && !matches!(receipt.value.commit.state, se_types::CommitState::Replayed)
+        && receipt.value.current_revision == receipt.value.revision
+        && let Some(custody) = custody
+    {
+        receipt.value.active_session_profile = match custody
+            .active_session_profile(&receipt.value.project.id, &receipt.value.agent.id)
+        {
+            Ok(crate::ActiveSessionProfile::None) => None,
+            Ok(crate::ActiveSessionProfile::Running(profile)) => {
+                Some(Read::Present { value: profile })
+            }
+            Ok(crate::ActiveSessionProfile::RunningUnknown) => Some(Read::Unknown {
+                what: "the running session keeps its launch-time permissions until restarted"
+                    .into(),
+            }),
+            Err(error) => Some(Read::Unreadable {
+                source: "active session profile".into(),
+                reason: error.to_string(),
+                error: Some(Box::new(error.body)),
+            }),
+        };
+    }
     host_phases.continuation = Some(continuation);
     Ok(ExecutedCall {
         host_phases,
