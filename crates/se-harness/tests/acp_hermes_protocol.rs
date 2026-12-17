@@ -647,9 +647,14 @@ async fn truncated_available_modes_overlapping_mode_and_empty_array_drop_fail_cl
             "configOptions": hermes_config_options(json!("ask"), "default")
         }
     }))?;
+    let err1 = open1
+        .await?
+        .err()
+        .ok_or("truncated availableModes must fail closed")?;
     assert!(
-        open1.await?.is_err(),
-        "truncated availableModes must fail closed"
+        err1.body.message().contains("disagree"),
+        "err={}",
+        err1.body.message()
     );
 
     // 2. Overlapping same-namespace disagreement fails closed.
@@ -728,6 +733,66 @@ async fn hermes_equal_string_edit_approval_policy_cannot_bypass_mirror() -> Chec
         err.body.message().contains("disagree"),
         "err={}",
         err.body.message()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hermes_config_only_open_and_late_edit_approval_policy_fail_closed() -> Check {
+    // 1. Config-only open omitting `modes` with edit_approval_policy="default" must fail closed.
+    let (_g1, cwd1) = temp_workspace("config-only-open")?;
+    let (io1, s1) = init_hermes_session().await?;
+    let open1 = spawn_open(s1.clone(), cwd1, "default")?;
+    let req1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "hermes-cfgonly-1",
+            "configOptions": hermes_config_options(json!("default"), "default")
+        }
+    }))?;
+    let err1 = open1
+        .await?
+        .err()
+        .ok_or("Hermes config-only edit_approval_policy without modes must fail closed")?;
+    assert!(
+        err1.body.message().contains("edit_approval_policy")
+            && err1.body.message().contains("modes.currentModeId"),
+        "err={}",
+        err1.body.message()
+    );
+
+    // 2. Opening with `modes` only, then receiving a late edit_approval_policy="default" update,
+    //    must enforce the Hermes mirror mapping ("ask") rather than falling back to observe_mode.
+    let (_g2, cwd2) = temp_workspace("late-mirror")?;
+    let (io2, s2) = init_hermes_session().await?;
+    let open2 = spawn_open(s2.clone(), cwd2, "default")?;
+    let req2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2["id"],
+        "result": {
+            "sessionId": "hermes-late-1",
+            "modes": hermes_modes("default")
+        }
+    }))?;
+    assert_eq!(open2.await??, "hermes-late-1");
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "hermes-late-1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": hermes_config_options(json!("default"), "default")
+            }
+        }
+    }))?;
+    let msg = wait_session_failure(&s2).await?;
+    assert!(
+        msg.contains("edit_approval_policy") && msg.contains("ask"),
+        "msg={msg}"
     );
     Ok(())
 }
