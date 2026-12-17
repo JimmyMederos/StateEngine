@@ -437,21 +437,19 @@ fn muse_image(canonical_prefix: &Path) -> io::Result<Option<MuseImage>> {
             version_path.display()
         ))
     };
-    let Some(bytes) = se_proc::file_access::read_retained_in_root(&root, ".muse-version", |file| {
-        if file.opened_revision().size > 128 {
-            return Err(bad_version("exceeds the 128-byte Muse version limit"));
-        }
-        let mut bytes = Vec::new();
-        file.take(129).read_to_end(&mut bytes)?;
-        if bytes.len() > 128 {
-            return Err(bad_version("exceeds the 128-byte Muse version limit"));
-        }
-        Ok(bytes)
-    })
-    .map_err(|error| {
-        if error.to_string().contains("reinstall Muse Code") {
-            error
-        } else {
+    let Some(read_result) =
+        se_proc::file_access::read_retained_in_root(&root, ".muse-version", |file| {
+            if file.opened_revision().size > 128 {
+                return Ok(Err("exceeds the 128-byte Muse version limit"));
+            }
+            let mut bytes = Vec::new();
+            file.take(129).read_to_end(&mut bytes)?;
+            if bytes.len() > 128 {
+                return Ok(Err("exceeds the 128-byte Muse version limit"));
+            }
+            Ok(Ok(bytes))
+        })
+        .map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -459,11 +457,11 @@ fn muse_image(canonical_prefix: &Path) -> io::Result<Option<MuseImage>> {
                     version_path.display()
                 ),
             )
-        }
-    })?
+        })?
     else {
         return Ok(None);
     };
+    let bytes = read_result.map_err(bad_version)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| bad_version("is not valid UTF-8"))?;
     let version = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
     if !is_valid_muse_version(version) {
@@ -491,6 +489,11 @@ fn muse_image(canonical_prefix: &Path) -> io::Result<Option<MuseImage>> {
             let pin = se_proc::NativeExecutablePin::open(&canonical)
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("Muse executable disappeared during validation"))?;
+            if !pin.revision()?.same_object(&file.opened_revision()) {
+                return Err(io::Error::other(
+                    "Muse executable identity changed during validation",
+                ));
+            }
             let custody = pin.prepare().map_err(io::Error::other)?;
             Ok((canonical, Some(custody)))
         }

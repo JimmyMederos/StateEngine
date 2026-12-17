@@ -56,7 +56,10 @@ pub fn package_launch(
     {
         windows_executable::resolve_launch(path, Some(provider))?
             .map(|found| {
-                ProviderExecutable::packaged(found.executable, found.package, found.custody, path)
+                let package = (provider == se_types::Provider::Codex)
+                    .then_some(found.package)
+                    .flatten();
+                ProviderExecutable::packaged(found.executable, package, found.custody, path)
             })
             .transpose()
     }

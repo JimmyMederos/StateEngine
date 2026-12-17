@@ -605,20 +605,73 @@ allow = ["muse"]
 }
 
 #[cfg(windows)]
+fn build_windows_muse_witness_exe(
+    src_dir: &Path,
+    dest: &Path,
+    tag: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let src = src_dir.join(format!("muse_witness_{tag}.rs"));
+    fs::write(
+        &src,
+        format!(
+            r#"fn main() {{
+    if let Ok(path) = std::env::var("TEST_MUSE_WITNESS") {{
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let no_upd = std::env::var("MUSE_NO_AUTO_UPDATE").unwrap_or_default();
+        let _ = std::fs::write(path, format!("{tag}|{{}}|{{}}", args.join(","), no_upd));
+    }}
+}}"#
+        ),
+    )?;
+    let out = Command::new("rustc")
+        .args(["--edition=2021", "-C", "debuginfo=0", "-o"])
+        .arg(dest)
+        .arg(&src)
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "rustc witness build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn probe_configured_muse(
+    home: &Path,
+    repo: &Path,
+    bin: &Path,
+    expected_status: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (ok, out, err) = run_se(home, repo, bin, &["harness", "list", "--json"], &[])?;
+    assert!(ok, "harness list failed: {out}\n{err}");
+    let list: Value = serde_json::from_str(&out)?;
+    let entry = list["harnesses"]
+        .as_array()
+        .ok_or("harnesses array")?
+        .iter()
+        .find(|h| h["name"] == "muse" && h["configured"] == true)
+        .cloned()
+        .ok_or("configured muse entry missing")?;
+    assert_eq!(entry["status"], expected_status, "entry={entry}");
+    Ok(entry)
+}
+
+#[cfg(windows)]
 #[test]
 fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
     let temp = TempRoot::new("muse-win-rot")?;
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");
+    let witness = temp.path().join("witness.txt");
     fs::create_dir_all(&repo)?;
     fs::create_dir_all(&bin)?;
     fs::write(bin.join("muse.cmd"), "@echo off\r\n")?;
     fs::write(bin.join(".muse-version"), "1.5.0-R11039.1\r\n")?;
-    fs::copy(
-        env!("CARGO_BIN_EXE_se"),
-        bin.join("muse-bin-1.5.0-R11039.1.exe"),
-    )?;
+    build_windows_muse_witness_exe(temp.path(), &bin.join("muse-bin-1.5.0-R11039.1.exe"), "v1")?;
 
     // Locked preset still fails closed on Windows.
     let (ok_lock, out_l, err_l) = run_se(
@@ -640,29 +693,22 @@ fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
         &[],
     )?;
     assert!(ok, "init failed: stdout={stdout} stderr={stderr}");
-    let cfg: ConfigFile = toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    let cfg_path = home.join("config.toml");
+    let cfg_text = fs::read_to_string(&cfg_path)?;
+    let cfg: ConfigFile = toml::from_str(&cfg_text)?;
     let saved_cmd = &cfg.harness("muse")?.command;
     assert!(
         saved_cmd.to_ascii_lowercase().ends_with("muse.cmd"),
         "expected stable muse.cmd launcher in config.toml, got {saved_cmd:?}"
     );
+    let updated_cfg = cfg_text.replace(
+        "\"MUSE_INSTALL_DIR\"",
+        "\"MUSE_INSTALL_DIR\", \"TEST_MUSE_WITNESS\"",
+    );
+    assert_ne!(cfg_text, updated_cfg);
+    fs::write(&cfg_path, updated_cfg)?;
 
-    let probe_muse = |expected_status: &str| -> Result<Value, Box<dyn std::error::Error>> {
-        let (ok, out, err) = run_se(&home, &repo, &bin, &["harness", "list", "--json"], &[])?;
-        assert!(ok, "harness list failed: {out}\n{err}");
-        let list: Value = serde_json::from_str(&out)?;
-        let entry = list["harnesses"]
-            .as_array()
-            .ok_or("harnesses array")?
-            .iter()
-            .find(|h| h["name"] == "muse" && h["configured"] == true)
-            .cloned()
-            .ok_or("configured muse entry missing")?;
-        assert_eq!(entry["status"], expected_status, "entry={entry}");
-        Ok(entry)
-    };
-
-    let v1 = probe_muse("available")?;
+    let v1 = probe_configured_muse(&home, &repo, &bin, "available")?;
     assert!(
         v1["executable"]
             .as_str()
@@ -673,11 +719,8 @@ fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
     // Simulate Muse self-update removing v1 and writing BOM+CRLF .muse-version for v2.
     fs::remove_file(bin.join("muse-bin-1.5.0-R11039.1.exe"))?;
     fs::write(bin.join(".muse-version"), b"\xef\xbb\xbf1.5.0-R12000.1\r\n")?;
-    fs::copy(
-        env!("CARGO_BIN_EXE_se"),
-        bin.join("muse-bin-1.5.0-R12000.1.exe"),
-    )?;
-    let v2 = probe_muse("available")?;
+    build_windows_muse_witness_exe(temp.path(), &bin.join("muse-bin-1.5.0-R12000.1.exe"), "v2")?;
+    let v2 = probe_configured_muse(&home, &repo, &bin, "available")?;
     assert!(
         v2["executable"]
             .as_str()
@@ -685,30 +728,29 @@ fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
         "v2={v2}"
     );
 
-    // Exercise real launch resolution, NativeExecutablePin custody, creation_guard, and CreateProcessW
-    // against the rotated PE binary (se.exe exits on unknown `acp` subcommand, proving launch reached
-    // the rotated binary rather than failing lookup or executable custody).
+    // Real Windows launch through NativeExecutablePin custody + creation_guard + CreateProcessW
+    // must execute the rotated v2 PE binary and pass `acp` + `MUSE_NO_AUTO_UPDATE=1`.
+    let launch_env = [
+        ("TEST_MUSE_WITNESS", witness.to_str().ok_or("utf8")?),
+        ("MUSE_NO_AUTO_UPDATE", "0"),
+    ];
     let (ok_launch, out_launch, err_launch) = run_se(
         &home,
         &repo,
         &bin,
         &["launch", "main", "--task", "hi", "--detach"],
-        &[],
+        &launch_env,
     )?;
-    assert!(
-        !ok_launch,
-        "non-ACP PE fixture must fail protocol handshake"
-    );
-    let launch_msg = format!("{out_launch}\n{err_launch}");
-    assert!(
-        !launch_msg.contains("not found") && !launch_msg.contains("custody"),
-        "launch should reach rotated PE binary through custody: {launch_msg}"
-    );
+    assert!(!ok_launch, "witness PE exits before ACP handshake");
+    let observed = fs::read_to_string(&witness).map_err(|e| {
+        format!("rotated v2 witness did not run ({e}); stdout={out_launch}\nstderr={err_launch}")
+    })?;
+    assert_eq!(observed, "v2|acp|1", "unexpected witness payload");
     let _ = run_se(&home, &repo, &bin, &["down"], &[])?;
 
     // Corrupt .muse-version surfaces actionable refusal rather than silent absence.
     fs::write(bin.join(".muse-version"), b"../evil\r\n")?;
-    let bad = probe_muse("unavailable")?;
+    let bad = probe_configured_muse(&home, &repo, &bin, "unavailable")?;
     let reason = bad["reason"].as_str().unwrap_or("");
     assert!(
         reason.contains(".muse-version") && reason.contains("reinstall Muse Code"),
