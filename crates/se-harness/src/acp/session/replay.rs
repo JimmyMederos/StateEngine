@@ -6,12 +6,12 @@
 //! any altered, truncated, or invented conversation text is refused.
 use super::CapturedMessage;
 
-pub(super) struct ExpectedTurn {
+pub(crate) struct ExpectedTurn {
     pub role: String,
     pub segments: Vec<String>,
 }
 
-pub(super) fn append(messages: &mut Vec<CapturedMessage>, role: &str, text: &str) {
+pub(crate) fn append(messages: &mut Vec<CapturedMessage>, role: &str, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -27,7 +27,7 @@ pub(super) fn append(messages: &mut Vec<CapturedMessage>, role: &str, text: &str
     }
 }
 
-pub(super) fn normalize_expected(messages: Vec<CapturedMessage>) -> Vec<ExpectedTurn> {
+pub(crate) fn normalize_expected(messages: Vec<CapturedMessage>) -> Vec<ExpectedTurn> {
     let mut result: Vec<ExpectedTurn> = Vec::new();
     for message in messages {
         let normalized = normalize_newlines(&message.text);
@@ -55,7 +55,7 @@ pub(super) fn normalize_expected(messages: Vec<CapturedMessage>) -> Vec<Expected
 /// and consecutive committed segments of the same role (such as assistant text
 /// split across tool calls) may be separated by arbitrary whitespace in the
 /// provider's replay.
-pub(super) fn same_history(expected: &[ExpectedTurn], replay: &[CapturedMessage]) -> bool {
+pub(crate) fn same_history(expected: &[ExpectedTurn], replay: &[CapturedMessage]) -> bool {
     let replay = collapse_replay(replay);
     let latest = expected.iter().rposition(|message| message.role == "user");
     // Nothing the user said was captured, so the replay must not invent any.

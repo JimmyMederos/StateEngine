@@ -18,6 +18,8 @@ pub mod linked;
 pub mod model;
 pub mod network_env;
 pub mod observation;
+#[cfg(feature = "listener")]
+pub mod pi_rpc;
 #[cfg(feature = "runtime")]
 pub mod pool;
 pub mod ports;

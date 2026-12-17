@@ -27,7 +27,9 @@ impl AcpHarness {
         }
         // The existing durable offer receipt has an eight-KiB byte bound.
         // Check the longest possible request ID before crossing stdio.
-        if crate::acp::prompt_frame_bytes(u64::MAX, conversation.as_str(), text.as_str())
+        if binding
+            .session
+            .prompt_frame_bytes(u64::MAX, conversation.as_str(), text.as_str())
             .map_err(unsent)?
             > 8192
         {
@@ -45,11 +47,12 @@ impl AcpHarness {
             })?;
         // The write has completed; a later accounting failure cannot turn it
         // back into a not-sent offer.
-        crate::acp::prompt_frame_bytes(id, conversation.as_str(), text.as_str()).map_err(|error| {
-            InputFailure {
+        binding
+            .session
+            .prompt_frame_bytes(id, conversation.as_str(), text.as_str())
+            .map_err(|error| InputFailure {
                 error,
                 completed_bytes: None,
-            }
-        })
+            })
     }
 }

@@ -60,13 +60,13 @@ impl Refusal {
 pub(crate) type Outcome = Result<Value, Refusal>;
 
 /// Result of checking a tool call's target paths against the bound workspace.
-pub(super) struct WorkspaceOutcome {
-    pub(super) check: super::permission::WorkspaceCheck,
-    pub(super) outside_targets: Vec<String>,
+pub(crate) struct WorkspaceOutcome {
+    pub(crate) check: super::permission::WorkspaceCheck,
+    pub(crate) outside_targets: Vec<String>,
 }
 
 /// The client side of one ACP conversation.
-pub(super) struct Client {
+pub(crate) struct Client {
     /// Whether this session's profile permits workspace writes.
     access: WorkspaceAccess,
     /// Whether this session's profile permits `terminal/*` execution.
@@ -91,7 +91,7 @@ impl Default for Client {
 }
 
 impl Client {
-    pub(super) fn new(access: WorkspaceAccess, allow_terminal: bool) -> Self {
+    pub(crate) fn new(access: WorkspaceAccess, allow_terminal: bool) -> Self {
         Self {
             access,
             allow_terminal,
@@ -123,7 +123,7 @@ impl Client {
     /// within the session-open bound `until`. If it cannot be held, every read
     /// refuses with that reason. An open that misses the bound changes nothing:
     /// its late result is discarded, and the caller refuses the session open.
-    pub(super) async fn bind(&self, cwd: &str, until: tokio::time::Instant) -> Result<(), String> {
+    pub(crate) async fn bind(&self, cwd: &str, until: tokio::time::Instant) -> Result<(), String> {
         let told = PathBuf::from(cwd);
         let opened = tokio::time::timeout_at(
             until,
@@ -166,7 +166,7 @@ impl Client {
 
     /// Admits no more calls, cancels queued workspace writes, kills and releases
     /// every owned terminal, then waits until `until` for admitted calls to drain.
-    pub(super) async fn close(&self, until: tokio::time::Instant) -> Result<(), String> {
+    pub(crate) async fn close(&self, until: tokio::time::Instant) -> Result<(), String> {
         self.closed.store(true, Ordering::Release);
         let terminal_cleanup = self.terminals.close_all(until).await;
         let drain_err = if tokio::time::timeout_at(until, self.calls.acquire_many(MAX_CALLS))
@@ -195,7 +195,7 @@ impl Client {
     /// Tokio workers within a bounded timeout that every target stays inside
     /// the bound workspace, returning any outside targets so approval summaries
     /// surface them first.
-    pub(super) async fn check_tool_workspace(
+    pub(crate) async fn check_tool_workspace(
         &self,
         policy: super::permission::PermissionPolicy,
         tool: &Value,

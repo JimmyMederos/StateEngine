@@ -5,10 +5,12 @@ use se_types::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Driver {
+    #[default]
     AcpStdio,
+    PiRpc,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,7 @@ pub struct PermissionChoice {
 }
 #[derive(Default)]
 pub struct InvocationSettings {
+    pub driver: Driver,
     pub arguments: Vec<String>,
     pub model_arguments: Vec<String>,
     pub environment: Vec<String>,
@@ -87,6 +90,12 @@ pub(super) fn validate_registry(values: &BTreeMap<String, HarnessDescriptor>) ->
         }
         for (profile, choice) in &descriptor.permissions {
             validate_name(profile)?;
+            if descriptor.driver == Driver::PiRpc && !choice.mode.is_empty() {
+                return Err(invalid(
+                    "harness mode",
+                    "pi-rpc descriptors enforce permissions via StateEngine's RPC guard rather than an ACP mode",
+                ));
+            }
             let mut arguments = descriptor.arguments.clone();
             arguments.extend(descriptor.model_arguments.clone());
             arguments.extend(choice.arguments.clone());
@@ -190,6 +199,7 @@ impl ConfigFile {
         let mut arguments = descriptor.arguments.clone();
         arguments.extend(permission.arguments.clone());
         let mut settings = InvocationSettings {
+            driver: descriptor.driver,
             arguments,
             model_arguments: descriptor.model_arguments.clone(),
             environment: descriptor.environment.clone(),

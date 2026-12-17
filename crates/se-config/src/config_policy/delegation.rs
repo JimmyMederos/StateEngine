@@ -30,6 +30,7 @@ const KNOWN_ACP_HARNESSES: &[&str] = &[
     "muse",
     "omp",
     "opencode",
+    "pi",
     "qwen-code",
 ];
 

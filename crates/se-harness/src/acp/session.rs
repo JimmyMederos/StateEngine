@@ -2,7 +2,7 @@
 //! update pump. Replayed history never enters the new-turn capture queue.
 mod events;
 mod mode;
-mod replay;
+pub(crate) mod replay;
 mod setup;
 use super::{
     Connection, Incoming, Message, OfferFailure,

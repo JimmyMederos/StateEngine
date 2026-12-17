@@ -13,6 +13,8 @@ mod auth;
 use auth::{is_open_auth_failure, open_auth_remedy, select_env_auth_method};
 mod capture;
 pub use capture::Item;
+mod driver;
+pub use driver::DriverSession;
 mod environment;
 mod mail;
 
@@ -24,7 +26,7 @@ pub struct AcpHarness {
     mcp_port: u16,
 }
 pub struct Binding {
-    pub session: Arc<Session>,
+    pub session: DriverSession,
     pub identity: SessionIdentity,
     initial: Mutex<Option<(String, String)>>,
     incarnation: Mutex<Option<Vec<u8>>>,
@@ -136,15 +138,6 @@ impl AcpHarness {
             .map_err(|_| error("ACP configuration lock is poisoned"))?
             .clone())
     }
-    fn resolved(&self, request: &HarnessRequest) -> Result<ResolvedProfile> {
-        let configuration = self.snapshot_configuration()?;
-        Self::validate_launch(
-            &configuration,
-            &request.profile.named_profile,
-            request.profile.model.as_deref(),
-            request.profile.harness.as_deref(),
-        )
-    }
     pub fn validate_launch(
         configuration: &ConfigFile,
         named_profile: &str,
@@ -198,6 +191,95 @@ impl AcpHarness {
                 {"name": "SE_HOME", "value": home}
             ]
         })])
+    }
+    async fn retain_driver_session(
+        &self,
+        driver: se_config::config_policy::harness::Driver,
+        resolved: &ResolvedProfile,
+        request: &HarnessRequest,
+        transport: ProviderTransport,
+        provider_exit: crate::harness::ProviderExitProof,
+        generation: se_types::Generation,
+    ) -> DriverSession {
+        let policy = PermissionPolicy::from_saved(resolved, request.permissions);
+        let access = WorkspaceAccess::from_saved_sandbox(resolved.sandbox);
+        match driver {
+            se_config::config_policy::harness::Driver::AcpStdio => {
+                let (connection, incoming) =
+                    Connection::open(self.io.clone(), transport, generation).await;
+                let allow_terminal = matches!(
+                    (resolved.sandbox, policy),
+                    (
+                        se_config::config_policy::EffectiveSandbox::Bypass,
+                        PermissionPolicy::NeverAsk
+                    )
+                );
+                DriverSession::Acp(
+                    Session::retain_with_capabilities(
+                        connection,
+                        incoming,
+                        policy,
+                        access,
+                        allow_terminal,
+                        provider_exit,
+                    )
+                    .await,
+                )
+            }
+            se_config::config_policy::harness::Driver::PiRpc => {
+                let (connection, incoming) =
+                    crate::pi_rpc::Connection::open(self.io.clone(), transport, generation).await;
+                let tag = crate::pi_rpc::guard_tag(&request.launch_credential);
+                DriverSession::PiRpc(
+                    crate::pi_rpc::Session::retain(
+                        connection,
+                        incoming,
+                        policy,
+                        access,
+                        tag,
+                        provider_exit,
+                    )
+                    .await,
+                )
+            }
+        }
+    }
+    async fn open_driver_session(
+        &self,
+        binding: &Binding,
+        request: &HarnessRequest,
+        settings: &se_config::config_policy::harness::InvocationSettings,
+        remaining: &impl Fn() -> CallContext,
+    ) -> Result<(String, &'static str)> {
+        match &binding.session {
+            DriverSession::Acp(acp_session) => {
+                acp_session.initialize(remaining()).await?;
+                let conv = self
+                    .open_conversation(acp_session, request, settings, remaining)
+                    .await?;
+                Ok((conv, "ACP v1 (initialize witnessed)"))
+            }
+            DriverSession::PiRpc(pi_session) => {
+                let replay = attach_replay(request)?;
+                let effort = request
+                    .profile
+                    .provider_settings
+                    .reasoning_effort
+                    .as_deref()
+                    .or(request.profile.effort.as_deref());
+                let conv = pi_session
+                    .open(
+                        crate::pi_rpc::OpenRequest {
+                            cwd: &binding.cwd,
+                            previous: replay,
+                            thinking_level: effort,
+                        },
+                        remaining(),
+                    )
+                    .await?;
+                Ok((conv, "Pi RPC (get_state witnessed)"))
+            }
+        }
     }
     async fn open_conversation(
         &self,
@@ -305,11 +387,49 @@ impl Harness for AcpHarness {
         _cx: CallContext,
     ) -> HostFuture<'a, ConfigPlan> {
         Box::pin(async move {
-            self.resolved(request)?;
-            Ok(ConfigPlan {
-                edits: Vec::new(),
-                ephemeral_files: Vec::new(),
-            })
+            let configuration = self.snapshot_configuration()?;
+            let resolved = Self::validate_launch(
+                &configuration,
+                &request.profile.named_profile,
+                request.profile.model.as_deref(),
+                request.profile.harness.as_deref(),
+            )?;
+            let settings = configuration.acp_settings(
+                request.profile.harness.as_deref(),
+                &request.profile.named_profile,
+            )?;
+            match settings.driver {
+                se_config::config_policy::harness::Driver::AcpStdio => Ok(ConfigPlan {
+                    edits: Vec::new(),
+                    ephemeral_files: Vec::new(),
+                }),
+                se_config::config_policy::harness::Driver::PiRpc => {
+                    crate::pi_rpc::guard_extension_plan(
+                        &self.home,
+                        &self.se_executable,
+                        self.mcp_port,
+                        request,
+                        &resolved,
+                    )
+                }
+            }
+        })
+    }
+    fn prepare<'a>(&'a self, request: &'a HarnessRequest, _cx: CallContext) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            let configuration = self.snapshot_configuration()?;
+            let settings = configuration.acp_settings(
+                request.profile.harness.as_deref(),
+                &request.profile.named_profile,
+            )?;
+            if settings.driver == se_config::config_policy::harness::Driver::PiRpc {
+                let sessions = crate::pi_rpc::sessions_directory(&self.home);
+                tokio::task::spawn_blocking(move || se_proc::NativeStateFiles::create(&sessions))
+                    .await
+                    .map_err(|e| error(format!("Pi sessions directory task failed: {e}")))?
+                    .map_err(|e| error(format!("Pi sessions directory: {e}")))?;
+            }
+            Ok(())
         })
     }
     fn invocation<'a>(
@@ -334,10 +454,19 @@ impl Harness for AcpHarness {
             if model.is_some() {
                 arguments.extend(settings.model_arguments);
             }
-            let arguments = arguments
+            let mut arguments: Vec<std::ffi::OsString> = arguments
                 .iter()
                 .map(|v| v.replace("{model}", model.unwrap_or_default()).into())
                 .collect();
+            if settings.driver == se_config::config_policy::harness::Driver::PiRpc {
+                let effort = request
+                    .profile
+                    .provider_settings
+                    .reasoning_effort
+                    .as_deref()
+                    .or(request.profile.effort.as_deref());
+                crate::pi_rpc::append_invocation_args(&mut arguments, &self.home, request, effort)?;
+            }
             let mut environment = environment::inherited();
             // Provider-specific account/configuration stays with the provider. Forward only
             // the additional names explicitly selected by the human configuration.
@@ -390,27 +519,28 @@ impl Harness for AcpHarness {
                 request.profile.model.as_deref(),
                 request.profile.harness.as_deref(),
             )?;
-            let (connection, incoming) =
-                Connection::open(self.io.clone(), attach.transport, cx.generation).await;
-            let policy = PermissionPolicy::from_saved(&resolved, request.permissions);
-            let allow_terminal = matches!(
-                (resolved.sandbox, policy),
-                (
-                    se_config::config_policy::EffectiveSandbox::Bypass,
-                    PermissionPolicy::NeverAsk
+            let settings = configuration.acp_settings(
+                request.profile.harness.as_deref(),
+                &request.profile.named_profile,
+            )?;
+            let cwd_string: String = request
+                .cwd
+                .to_local()?
+                .to_str()
+                .ok_or_else(|| error("protocol cwd is not UTF-8"))?
+                .into();
+            let driver_session = self
+                .retain_driver_session(
+                    settings.driver,
+                    &resolved,
+                    &request,
+                    attach.transport,
+                    attach.provider_exit,
+                    cx.generation,
                 )
-            );
-            let session = Session::retain_with_capabilities(
-                connection,
-                incoming,
-                policy,
-                WorkspaceAccess::from_saved_sandbox(resolved.sandbox),
-                allow_terminal,
-                attach.provider_exit,
-            )
-            .await;
+                .await;
             let binding = Arc::new(Binding {
-                session,
+                session: driver_session,
                 identity: request.identity.clone(),
                 initial: Mutex::new(Some((
                     request.key.as_str().into(),
@@ -426,12 +556,7 @@ impl Harness for AcpHarness {
                 failure_reported: AtomicBool::new(false),
                 interrupted_captured: AtomicBool::new(false),
                 interrupted_prefix: Mutex::new(None),
-                cwd: request
-                    .cwd
-                    .to_local()?
-                    .to_str()
-                    .ok_or_else(|| error("protocol cwd is not UTF-8"))?
-                    .into(),
+                cwd: cwd_string,
             });
             let wrap = || HarnessBinding::new(binding.clone());
             *retained = Some(wrap());
@@ -441,13 +566,8 @@ impl Harness for AcpHarness {
                 timeout: until.saturating_duration_since(tokio::time::Instant::now()),
                 cancellation: cx.cancellation.clone(),
             };
-            binding.session.initialize(remaining()).await?;
-            let settings = configuration.acp_settings(
-                request.profile.harness.as_deref(),
-                &request.profile.named_profile,
-            )?;
-            let conversation = self
-                .open_conversation(&binding.session, &request, &settings, &remaining)
+            let (conversation, protocol) = self
+                .open_driver_session(&binding, &request, &settings, &remaining)
                 .await?;
             let conversation = ProviderSessionId::new(conversation)?;
             let incarnation = serde_json::to_vec(&json!({
@@ -475,7 +595,7 @@ impl Harness for AcpHarness {
                         kind: HarnessKind::Acp,
                         executable: request.executable,
                         version: "agent version not queried".into(),
-                        protocol: "ACP v1 (initialize witnessed)".into(),
+                        protocol: protocol.into(),
                     },
                 },
                 binding: wrap(),

@@ -153,7 +153,23 @@ still auto-approve matching tools under `default` and `full`. Muse Code remains
 unavailable under `locked` because `denyUnmatched` still honors user and project
 permission rules, read tools and bundled skills remain active, and network
 sandboxing depends on host sandbox setup.
-A protocol mode or saved StateEngine
+For Pi (`pi`, `@earendil-works/pi-coding-agent`), StateEngine uses the native
+`pi-rpc` driver (`pi --mode rpc --offline --no-approve`) instead of an external
+ACP wrapper. On every launch StateEngine writes an ephemeral owner-only
+extension (`pi-guard.mjs`) inside the session's protected launch directory and
+passes `--no-extensions -e builtin:mcp -e <guard> --session-dir <state>/pi-sessions`.
+The extension registers StateEngine's MCP server dynamically (`exposure: "direct"`)
+without modifying `~/.pi/agent/mcp.json` (an explicit `"stateengine"` entry in
+`~/.pi/agent/mcp.json` still takes precedence per Pi's MCP rules) and routes tool
+calls back to StateEngine's permission policy over Pi's RPC `confirm` channel:
+under `default`, edits and writes inside the project workspace auto-approve while
+paths outside the workspace pause for Owner approval (`se approve` / `se deny`)
+or fail closed non-interactively; under `locked`, `--no-skills --no-prompt-templates`
+are added, active tools are narrowed to `read`, `grep`, `find`, `ls` and
+StateEngine MCP tools, and mutating or shell tool calls are refused. Resume
+passes `--session <sessionId>` inside StateEngine's managed `pi-sessions`
+directory and verifies the returned `get_messages` transcript against the latest
+captured exchange before offering new input. A protocol mode or saved StateEngine
 profile does not establish OS containment.
 
 Agents that access files or terminals through their ACP client instead of directly can
@@ -228,7 +244,7 @@ disabled, omit `--resume` for a fresh conversation.
 `se init --harness NAME` selects `claude`, `codex` or `grapt` without a
 configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
 `opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `cursor`, `grok`,
-`muse`, `omp` or `deepseek`, init detects the installed
+`muse`, `pi`, `omp` or `deepseek`, init detects the installed
 executable and any package entrypoint, then saves the shared protocol descriptor
 automatically. Missing or unreadable installations refuse
 with their actual cause and a native setup link. Init does not install software or
@@ -249,7 +265,7 @@ lists `GEMINI_API_KEY` and its Google Cloud project settings, `cursor` lists
 `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, `grok` lists `XAI_API_KEY`, its
 `GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override,
 `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and
-`MUSE_INSTALL_DIR`, `omp` lists its provider keys and `PI_CODING_AGENT_DIR`, and
+`MUSE_INSTALL_DIR`, `pi` and `omp` list their provider keys and `PI_CODING_AGENT_DIR`, and
 `deepseek` lists `DEEPSEEK_API_KEY` and `DSH_HOME`. The `cursor` preset launches
 `cursor-agent`, because the shorter `agent` command can also belong to Grok. On
 Windows, `se init --harness muse` saves the installed `muse.cmd` launcher path

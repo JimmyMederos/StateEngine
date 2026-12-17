@@ -1,0 +1,109 @@
+//! Uniform retained-session interface shared by ACP stdio and native Pi RPC
+//! drivers so `se-host` lifecycle consumers stay driver-agnostic.
+use crate::{
+    CallContext,
+    acp::{ActiveProgress, CompletedTurn, Observation, OfferFailure},
+    harness::binding::{ApprovalDecision, PendingApproval},
+};
+use se_types::Result;
+use serde_json::Value;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub enum DriverSession {
+    Acp(Arc<crate::acp::Session>),
+    PiRpc(Arc<crate::pi_rpc::Session>),
+}
+
+macro_rules! forward_sync {
+    ($self:expr, $method:ident ( $($arg:expr),* )) => {
+        match $self {
+            Self::Acp(s) => s.$method($($arg),*),
+            Self::PiRpc(s) => s.$method($($arg),*),
+        }
+    };
+}
+
+macro_rules! forward_async {
+    ($self:expr, $method:ident ( $($arg:expr),* )) => {
+        match $self {
+            Self::Acp(s) => s.$method($($arg),*).await,
+            Self::PiRpc(s) => s.$method($($arg),*).await,
+        }
+    };
+}
+
+impl DriverSession {
+    pub fn arm(&self, wake: &Arc<tokio::sync::Notify>) -> Result<()> {
+        forward_sync!(self, arm(wake))
+    }
+    pub fn observe(&self) -> Result<Observation> {
+        forward_sync!(self, observe())
+    }
+    pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
+        forward_sync!(self, context())
+    }
+    pub async fn prompt(&self, key: String, text: String, cx: CallContext) -> Result<u64> {
+        forward_async!(self, prompt(key, text, cx))
+    }
+    pub async fn prompt_tracked(
+        &self,
+        key: String,
+        text: String,
+        cx: CallContext,
+    ) -> std::result::Result<u64, OfferFailure> {
+        forward_async!(self, prompt_tracked(key, text, cx))
+    }
+    pub fn prompt_frame_bytes(&self, id: u64, conversation: &str, text: &str) -> Result<u64> {
+        match self {
+            Self::Acp(_) => crate::acp::prompt_frame_bytes(id, conversation, text),
+            Self::PiRpc(_) => crate::pi_rpc::prompt_frame_bytes(id, text),
+        }
+    }
+    pub async fn cancel(&self, cx: CallContext) -> Result<()> {
+        forward_async!(self, cancel(cx))
+    }
+    pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
+        forward_async!(self, finish_input(cx))
+    }
+    pub async fn drain_stream(&self, cx: &CallContext) -> Result<()> {
+        forward_async!(self, drain_stream(cx))
+    }
+    pub async fn close(&self, cx: CallContext) -> Result<()> {
+        forward_async!(self, close(cx))
+    }
+    pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>> {
+        forward_sync!(self, pending_approvals())
+    }
+    pub async fn resolve_approval(
+        &self,
+        harness_request_id: &str,
+        decision: ApprovalDecision,
+        reason: Option<&str>,
+        cx: CallContext,
+    ) -> Result<()> {
+        forward_async!(
+            self,
+            resolve_approval(harness_request_id, decision, reason, cx)
+        )
+    }
+    pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
+        forward_sync!(self, completed(request))
+    }
+    pub fn acknowledge(&self, request: u64) -> Result<()> {
+        forward_sync!(self, acknowledge(request))
+    }
+    pub fn discard_after_capture_opt_out(&self, request: u64) -> Result<()> {
+        forward_sync!(self, discard_after_capture_opt_out(request))
+    }
+    pub fn active_progress(
+        &self,
+        input_key: &str,
+        from_order: usize,
+    ) -> Result<Option<ActiveProgress>> {
+        forward_sync!(self, active_progress(input_key, from_order))
+    }
+    pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
+        forward_sync!(self, interrupted_prefix())
+    }
+}

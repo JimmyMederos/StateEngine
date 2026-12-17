@@ -1,0 +1,256 @@
+//! Bounded active-turn accumulator for Pi RPC events.
+use super::{failure, permission::pi_tool_kind};
+use crate::acp::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
+use se_types::Result;
+use serde_json::{Value, json};
+
+const MAX_TURN: usize = 8 * 1024 * 1024;
+
+pub(super) struct PiTurn {
+    pub request: u64,
+    pub input_key: String,
+    pub input: String,
+    pub messages: Vec<CapturedMessage>,
+    pub tools: Vec<Value>,
+    pub refusals: Vec<String>,
+    pub approvals: Vec<String>,
+    pub order: Vec<TurnItem>,
+    pub stream_text: String,
+    pub last_error: Option<String>,
+    bytes: usize,
+}
+
+impl PiTurn {
+    pub fn new(request: u64, key: String, input: String) -> Result<Self> {
+        if key.is_empty() || key.len() > 512 || input.is_empty() || input.len() > MAX_TURN {
+            return Err(failure(
+                "Pi input",
+                "nonempty bounded identity and text required",
+            ));
+        }
+        let bytes = input.len();
+        Ok(Self {
+            request,
+            input_key: key,
+            input,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            refusals: Vec::new(),
+            approvals: Vec::new(),
+            order: Vec::new(),
+            stream_text: String::new(),
+            last_error: None,
+            bytes,
+        })
+    }
+
+    fn count(&mut self, add: usize) -> Result<()> {
+        let next = self
+            .bytes
+            .checked_add(add)
+            .ok_or_else(|| failure("Pi turn", "turn size overflow"))?;
+        if next > MAX_TURN {
+            return Err(failure("Pi turn", "eight-MiB turn capture bound exceeded"));
+        }
+        self.bytes = next;
+        Ok(())
+    }
+
+    pub fn push_text_delta(&mut self, delta: &str) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        if self
+            .bytes
+            .saturating_add(self.stream_text.len())
+            .saturating_add(delta.len())
+            > MAX_TURN
+        {
+            return Err(failure("Pi turn", "eight-MiB turn capture bound exceeded"));
+        }
+        self.stream_text.push_str(delta);
+        Ok(())
+    }
+
+    pub fn commit_assistant_message(&mut self, message: &Value) -> Result<()> {
+        self.stream_text.clear();
+        if message.get("stopReason").and_then(Value::as_str) == Some("error") {
+            let err = message
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant turn failed");
+            self.last_error = Some(err.to_owned());
+        }
+        let text = extract_message_text(message);
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.push_assistant_text(text)
+    }
+
+    fn push_assistant_text(&mut self, text: String) -> Result<()> {
+        self.count(text.len() + std::mem::size_of::<TurnItem>())?;
+        let index = self.messages.len();
+        self.messages.push(CapturedMessage {
+            role: "assistant".into(),
+            text,
+        });
+        self.order.push(TurnItem::Message { index });
+        Ok(())
+    }
+
+    pub fn record_tool(&mut self, payload: &Value, ended: bool) -> Result<()> {
+        let name = payload
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("tool");
+        let id = payload
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let (variant, status, field, val) = if ended {
+            let failed = payload
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (
+                "tool_call_update",
+                if failed { "failed" } else { "completed" },
+                "rawOutput",
+                payload.get("result"),
+            )
+        } else {
+            ("tool_call", "in_progress", "rawInput", payload.get("args"))
+        };
+        let update = json!({
+            "sessionUpdate": variant,
+            "toolCallId": id,
+            "title": name,
+            "kind": pi_tool_kind(name),
+            "status": status,
+            field: val.cloned().unwrap_or(Value::Null),
+        });
+        let size = serde_json::to_vec(&update).map(|b| b.len()).unwrap_or(0);
+        self.count(size + std::mem::size_of::<TurnItem>())?;
+        let index = self.tools.len();
+        self.tools.push(update);
+        self.order.push(TurnItem::Tool { index });
+        Ok(())
+    }
+
+    pub fn record_refusal(&mut self, reason: String) -> Result<()> {
+        self.count(reason.len() + std::mem::size_of::<TurnItem>())?;
+        let index = self.refusals.len();
+        self.refusals.push(reason);
+        self.order.push(TurnItem::Refusal { index });
+        Ok(())
+    }
+
+    pub fn record_approval(&mut self, detail: String) -> Result<()> {
+        self.count(detail.len() + std::mem::size_of::<TurnItem>())?;
+        let index = self.approvals.len();
+        self.approvals.push(detail);
+        self.order.push(TurnItem::Approval { index });
+        Ok(())
+    }
+
+    pub fn flushable_order_len(&self) -> usize {
+        self.order
+            .iter()
+            .rposition(|item| {
+                matches!(
+                    item,
+                    TurnItem::Tool { .. } | TurnItem::Refusal { .. } | TurnItem::Approval { .. }
+                )
+            })
+            .map_or(0, |last| last + 1)
+    }
+
+    pub fn active_progress(&self, from_order: usize) -> Option<ActiveProgress> {
+        let flushed_to = self.flushable_order_len();
+        (flushed_to > from_order).then(|| ActiveProgress {
+            request: self.request,
+            input_key: self.input_key.clone(),
+            input: self.input.clone(),
+            messages: self.messages.clone(),
+            tools: self.tools.clone(),
+            refusals: self.refusals.clone(),
+            approvals: self.approvals.clone(),
+            unrecognized: Vec::new(),
+            order: self.order[..flushed_to].to_vec(),
+            flushed_to,
+        })
+    }
+
+    pub fn preview(&self) -> ProvisionalText {
+        let total =
+            self.messages.iter().map(|m| m.text.len()).sum::<usize>() + self.stream_text.len();
+        let mut skip = total.saturating_sub(8192);
+        let mut text = String::new();
+        for piece in self
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .chain(std::iter::once(self.stream_text.as_str()))
+        {
+            if skip >= piece.len() {
+                skip -= piece.len();
+                continue;
+            }
+            while !piece.is_char_boundary(skip) {
+                skip += 1;
+            }
+            text.push_str(&piece[skip..]);
+            skip = 0;
+        }
+        ProvisionalText {
+            omitted_bytes: (total - text.len()) as u64,
+            total_bytes: total as u64,
+            text,
+        }
+    }
+
+    pub fn seal(mut self, stop_reason: String) -> Result<CompletedTurn> {
+        let leftover = std::mem::take(&mut self.stream_text);
+        if !leftover.is_empty() {
+            self.push_assistant_text(leftover)?;
+        }
+        Ok(CompletedTurn {
+            request: self.request,
+            input_key: self.input_key,
+            input: self.input,
+            messages: self.messages,
+            tools: self.tools,
+            refusals: self.refusals,
+            approvals: self.approvals,
+            unrecognized: Vec::new(),
+            order: self.order,
+            stop_reason,
+        })
+    }
+
+    pub fn interrupted_prefix(&self) -> Value {
+        json!({
+            "input_key": self.input_key,
+            "input": self.input,
+            "messages": self.messages,
+            "provisional_stream": self.stream_text,
+            "tools": self.tools,
+            "refusals": self.refusals,
+            "approvals": self.approvals,
+            "order": self.order,
+        })
+    }
+}
+
+pub(super) fn extract_message_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => String::new(),
+    }
+}
