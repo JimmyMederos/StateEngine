@@ -216,14 +216,15 @@ impl Client {
         let inspected = inspect_target_paths(tool);
         let verified = inspected.verified;
         let mut fallback = UniquePaths::new();
-        for p in &inspected.display_paths {
-            fallback.push(p);
+        for t in &inspected.targets {
+            fallback.push(&t.display);
         }
-        for p in &inspected.candidates {
-            fallback.push(p);
+        if fallback.list.is_empty() {
+            for b in &inspected.base_dirs {
+                fallback.push(b);
+            }
         }
         let fallback_targets: Vec<String> = fallback.list.into_iter().take(4).collect();
-        let candidates = inspected.candidates;
         let Some(workspace) = workspace else {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
@@ -231,18 +232,49 @@ impl Client {
             };
         };
         let check = tokio::task::spawn_blocking(move || {
-            candidates
-                .into_iter()
-                .filter(|p| !workspace.contains_target_path(p))
-                .take(4)
-                .collect::<Vec<_>>()
+            let mut any_outside = false;
+            let mut outside = UniquePaths::new();
+            for target in &inspected.targets {
+                let mut target_outside_form = None;
+                for p in &target.check_paths {
+                    if !workspace.contains_target_path(p) {
+                        any_outside = true;
+                        if target_outside_form.is_none() {
+                            target_outside_form = Some(p.as_str());
+                        }
+                    }
+                }
+                if let Some(first_outside) = target_outside_form {
+                    if !workspace.contains_target_path(&target.display) {
+                        outside.push(&target.display);
+                    } else {
+                        outside.push(first_outside);
+                    }
+                }
+            }
+            let mut outside_bases = UniquePaths::new();
+            for base in &inspected.base_dirs {
+                if !workspace.contains_target_path(base) {
+                    any_outside = true;
+                    outside_bases.push(base);
+                }
+            }
+            if outside.list.is_empty() {
+                for base in &outside_bases.list {
+                    outside.push(base);
+                }
+            }
+            (
+                any_outside,
+                outside.list.into_iter().take(4).collect::<Vec<_>>(),
+            )
         });
         match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
-            Ok(Ok(outside)) if verified && outside.is_empty() => WorkspaceOutcome {
+            Ok(Ok((false, _))) if verified => WorkspaceOutcome {
                 check: WorkspaceCheck::Contained,
                 outside_targets: Vec::new(),
             },
-            Ok(Ok(outside)) => WorkspaceOutcome {
+            Ok(Ok((_, outside))) => WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
                 outside_targets: outside,
             },

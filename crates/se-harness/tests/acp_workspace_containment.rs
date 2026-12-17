@@ -732,3 +732,121 @@ async fn acp_default_blocks_adversarial_escapes() -> Check {
     let _ = (&mut prompt).await??;
     f.stop().await
 }
+
+async fn assert_parked_exact_summary_and_denied(
+    f: &Fixture,
+    write_idx: &mut usize,
+    id: u64,
+    tool: Value,
+    expected: &str,
+) -> Check {
+    f.emit(perm_req(id, tool))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let pending = loop {
+        let list = f.session.pending_approvals()?;
+        if !list.is_empty() {
+            break list;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("timed out waiting for parked approval id={id}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(pending[0].summary, expected, "approval id={id}");
+    f.session
+        .resolve_approval(
+            &pending[0].harness_request_id,
+            ApprovalDecision::Deny,
+            None,
+            cx()?,
+        )
+        .await?;
+    let reply = f.wait_write(*write_idx).await?;
+    *write_idx += 1;
+    assert_eq!(reply["id"], id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_prompt_groups_target_variants_and_uses_full_budget() -> Check {
+    let tmp = TempWorkspace::new("owner-grouped-summary")?;
+    let f = Fixture::open_default_in(&tmp.ws_dir).await?;
+    let mut write_idx = f.io.writes.lock().map_err(|_| "poisoned")?.len();
+    let session = f.session.clone();
+    let call = cx()?;
+    let mut prompt =
+        tokio::spawn(async move { session.prompt("k1".into(), "edit files".into(), call).await });
+    let prompt_id = f.wait_write(write_idx).await?["id"].clone();
+    write_idx += 1;
+
+    let out_s = tmp.outside_dir.display().to_string();
+    let ws_s = tmp.ws_dir.display().to_string();
+    let secret = tmp.outside_dir.join("secrets").join("id_rsa");
+    let sec_s = secret.display().to_string();
+    let diff1 = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+A\n";
+    let diff3 = concat!(
+        "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+A\n",
+        "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-b\n+B\n",
+        "--- a/src/c.rs\n+++ b/src/c.rs\n@@ -1 +1 @@\n-c\n+C\n"
+    );
+    let long_seg = "x".repeat(120);
+    let long_paths: Vec<String> = (1..=4)
+        .map(|i| {
+            tmp.outside_dir
+                .join(format!("{long_seg}-{i}.txt"))
+                .display()
+                .to_string()
+        })
+        .collect();
+    let expected_long = format!("edit: {}; command: create", long_paths.join(", "));
+    assert!(expected_long.len() > 512 && expected_long.len() <= 1024);
+
+    let cases = [
+        (
+            301u64,
+            json!({"toolCallId": "g1", "kind": "edit", "rawInput": {"cwd": &out_s, "diff": diff1}}),
+            format!("patch: {}", tmp.outside_dir.join("src/a.rs").display()),
+        ),
+        (
+            302,
+            json!({"toolCallId": "g2", "kind": "edit", "rawInput": {"cwd": &out_s, "diff": diff3}}),
+            format!(
+                "patch: {}, {}, {}",
+                tmp.outside_dir.join("src/a.rs").display(),
+                tmp.outside_dir.join("src/b.rs").display(),
+                tmp.outside_dir.join("src/c.rs").display(),
+            ),
+        ),
+        (
+            303,
+            json!({"toolCallId": "g3", "kind": "edit", "rawInput": {"cwd": &ws_s, "paths": ["../x.txt", "../y.txt", "../keys"]}}),
+            format!(
+                "edit: {}, {}, {}",
+                tmp.ws_dir.join("../x.txt").display(),
+                tmp.ws_dir.join("../y.txt").display(),
+                tmp.ws_dir.join("../keys").display(),
+            ),
+        ),
+        (
+            304,
+            json!({"toolCallId": "g4", "kind": "edit", "rawInput": {"directory": &out_s, "diff": diff1}, "locations": [{"path": &sec_s}]}),
+            format!(
+                "patch: {}, {}",
+                tmp.outside_dir.join("src/a.rs").display(),
+                sec_s
+            ),
+        ),
+        (
+            305,
+            json!({"toolCallId": "g5", "kind": "edit", "rawInput": {"command": "create", "paths": long_paths}}),
+            expected_long,
+        ),
+    ];
+    for (id, tool, expected) in cases {
+        assert_parked_exact_summary_and_denied(&f, &mut write_idx, id, tool, &expected).await?;
+    }
+
+    f.emit(json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}}))?;
+    let _ = (&mut prompt).await??;
+    f.stop().await
+}

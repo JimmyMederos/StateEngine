@@ -259,6 +259,7 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
     let kind = trimmed_str(tool, "kind");
     let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
     let inspected = inspect_target_paths(tool);
+    let display_paths = inspected.display_paths();
     let action = describe_command_or_code(tool, kind);
 
     if !prioritized.is_empty()
@@ -267,16 +268,24 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
             label,
             inspected.has_patch,
             prioritized,
-            &inspected.display_paths,
+            &display_paths,
         )
     {
         return Some(match action {
             Some(act) => {
-                let half = (MAX_DETAIL_BYTES - 2) / 2;
+                let budget = MAX_DETAIL_BYTES.saturating_sub(2);
+                let half = budget / 2;
+                let (p_cap, a_cap) = if path_summary.len() <= half {
+                    (path_summary.len(), budget - path_summary.len())
+                } else if act.len() <= half {
+                    (budget - act.len(), act.len())
+                } else {
+                    (half, budget - half)
+                };
                 format!(
                     "{}; {}",
-                    cap_utf8(&path_summary, half),
-                    cap_utf8(&act, half)
+                    cap_utf8(&path_summary, p_cap),
+                    cap_utf8(&act, a_cap)
                 )
             }
             None => path_summary,
@@ -287,13 +296,9 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
         return Some(act);
     }
 
-    if let Some(summary) = format_target_paths(
-        kind,
-        label,
-        inspected.has_patch,
-        &[],
-        &inspected.display_paths,
-    ) {
+    if let Some(summary) =
+        format_target_paths(kind, label, inspected.has_patch, &[], &display_paths)
+    {
         return Some(summary);
     }
 
