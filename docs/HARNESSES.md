@@ -107,12 +107,14 @@ writes. For Grok under `default` and `full`, StateEngine passes
 `dontAsk`) are overridden and Grok stays out of a shared background leader
 process while StateEngine's active preset decides each permission request
 (Grok still honors explicit allow/deny rules and hooks in user and project
-config; existing `[harnesses.grok]` entries saved by earlier versions keep
-their previous arguments until you update `arguments` in `config.toml` to
-`["--no-auto-update", "--permission-mode", "default", "agent", "--no-leader", "stdio"]`).
-If an interactive `grok login` session is absent or expired while `XAI_API_KEY`
-is set in the forwarded environment, StateEngine automatically authenticates
-with `xai.api_key` (API-key billing). Grok remains unavailable under `locked`
+config; unmodified stock `[harnesses.grok]` entries saved by earlier versions
+with `["--no-auto-update", "agent", "stdio"]` automatically receive these flags
+at launch, while customized entries keep their own arguments).
+When Grok advertises standard `grok.com` or `xai.api_key` authentication and an
+interactive `grok login` session is absent or expired while `XAI_API_KEY` is
+set in the forwarded environment, StateEngine automatically authenticates with
+`xai.api_key` (API-key billing); OIDC single sign-on sessions (`GROK_OIDC_ISSUER`)
+stay on `grok login` rather than switching to API-key billing. Grok remains unavailable under `locked`
 because its built-in allowlist auto-runs `mkdir`, `touch`, and `web_search`
 and loads user/project configuration and hooks.
 A protocol mode or saved StateEngine

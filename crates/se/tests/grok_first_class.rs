@@ -299,6 +299,9 @@ fn run_se(
     cmd.current_dir(cwd)
         .env_remove("SE_SESSION")
         .env_remove("SE_HOME")
+        .env_remove("TEST_GROK_TRACE")
+        .env_remove("TEST_GROK_HISTORY")
+        .env_remove("TEST_GROK_OUTSIDE_FILE")
         .arg("--home")
         .arg(home)
         .args(args);
@@ -736,5 +739,52 @@ fn grok_unauthenticated_and_invalid_key_surface_remedy() -> Check {
             "{label}: expected grok login / XAI_API_KEY remedy, got: {combined}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn grok_legacy_catalog_argv_upgrades_automatically_while_custom_argv_is_preserved() -> Check {
+    use se_config::config_policy::ConfigFile;
+    let legacy: ConfigFile = toml::from_str(
+        r#"
+version = 1
+
+[harnesses.grok]
+driver = "acp-stdio"
+command = "grok"
+arguments = ["--no-auto-update", "agent", "stdio"]
+
+[harnesses.grok.permissions.default]
+arguments = []
+mode = ""
+
+[harnesses.grok.permissions.full]
+arguments = []
+mode = ""
+"#,
+    )?;
+    assert_eq!(
+        legacy.acp_settings(Some("grok"), "default")?.arguments,
+        EXPECTED_GROK_ARGV
+    );
+
+    let custom: ConfigFile = toml::from_str(
+        r#"
+version = 1
+
+[harnesses.grok]
+driver = "acp-stdio"
+command = "grok"
+arguments = ["--no-auto-update", "agent", "--debug", "stdio"]
+
+[harnesses.grok.permissions.default]
+arguments = []
+mode = ""
+"#,
+    )?;
+    assert_eq!(
+        custom.acp_settings(Some("grok"), "default")?.arguments,
+        vec!["--no-auto-update", "agent", "--debug", "stdio"]
+    );
     Ok(())
 }

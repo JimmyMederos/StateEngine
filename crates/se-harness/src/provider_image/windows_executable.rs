@@ -175,19 +175,7 @@ fn declared_image(
     {
         return Ok(None);
     }
-    let root = fs::canonicalize(package)?;
-    let image = match fs::canonicalize(root.join(entry)) {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    if !image.starts_with(&root) {
-        return Err(invalid("installed provider command escapes its package"));
-    }
-    if native_image(&image)? {
-        return se_proc::canonicalize_path(image).map(Some);
-    }
-    Ok(None)
+    contained_native_image(package, entry)
 }
 
 fn codex_image(package: &Path) -> io::Result<Option<PathBuf>> {
@@ -314,7 +302,7 @@ pub(crate) fn grok_image_with_homes(
 /// script on Windows (`$GROK_HOME/bin`, else `$USERPROFILE/.grok/bin`).
 /// Non-absolute paths are ignored; an explicit non-empty `GROK_HOME` never falls
 /// back to `USERPROFILE`.
-pub(crate) fn grok_canonical_bin_dir(
+fn grok_canonical_bin_dir(
     grok_home: Option<std::ffi::OsString>,
     user_profile: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
