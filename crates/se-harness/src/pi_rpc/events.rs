@@ -42,8 +42,19 @@ impl Session {
                         break;
                     };
                     let outcome = self.handle_message(incoming.message).await;
+                    let terminal_queued = self
+                        .connection
+                        .diagnostics()
+                        .ok()
+                        .filter(|d| d.failure.is_some() || d.stdout_terminal)
+                        .map(|d| d.events_queued);
                     if let Ok(mut state) = self.lock() {
                         state.processed = incoming.sequence;
+                        if let Some(queued) = terminal_queued
+                            && let Some((target, _)) = &mut state.deferred_failure
+                        {
+                            *target = (*target).max(queued);
+                        }
                         state.flush_deferred_failure(false);
                     }
                     if let Err(err) = outcome
@@ -69,16 +80,22 @@ impl Session {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
-        if let Ok(diag) = self.connection.diagnostics()
-            && let Some(body) = diag.failure
-        {
-            let caught_up = drained
-                || self
-                    .state
-                    .lock()
-                    .is_ok_and(|s| s.processed >= diag.events_queued);
-            if caught_up {
-                self.record_failure(body);
+        if let Ok(diag) = self.connection.diagnostics() {
+            if (diag.failure.is_some() || diag.stdout_terminal)
+                && let Ok(mut state) = self.state.lock()
+                && let Some((target, _)) = &mut state.deferred_failure
+            {
+                *target = (*target).max(diag.events_queued);
+            }
+            if let Some(body) = diag.failure {
+                let caught_up = drained
+                    || self
+                        .state
+                        .lock()
+                        .is_ok_and(|s| s.processed >= diag.events_queued);
+                if caught_up {
+                    self.record_failure(body);
+                }
             }
         }
     }

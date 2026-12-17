@@ -7,6 +7,7 @@ use se_types::Result;
 use serde_json::{Value, json};
 
 const MAX_OUTBOUND_FRAME: usize = 1024 * 1024;
+const MAX_RETAINED_BUF: usize = 1024 * 1024;
 pub(super) const MAX_INBOUND_FRAME: usize = 8 * 1024 * 1024 + 64 * 1024;
 pub(super) const MAX_REPLAY_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SKIPPED_FRAME: usize = 256 * 1024 * 1024;
@@ -337,16 +338,12 @@ impl Frames {
                     if has_nl {
                         let line = buf.strip_suffix(b"\r").unwrap_or(buf);
                         if line.iter().all(u8::is_ascii_whitespace) {
-                            buf.clear();
+                            reset_buf(buf);
                             continue;
                         }
                         let decoded =
                             decode(line).map(|env| FrameOutcome::Envelope(env, line.len()));
-                        if buf.capacity() > MAX_OUTBOUND_FRAME {
-                            *buf = Vec::new();
-                        } else {
-                            buf.clear();
-                        }
+                        reset_buf(buf);
                         let failed = decoded.is_err();
                         result.push(decoded);
                         if failed {
@@ -399,6 +396,14 @@ impl Frames {
                 Err(failure("Pi RPC stream", "EOF inside a protocol frame"))
             }
         }
+    }
+}
+
+fn reset_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_BUF {
+        *buf = Vec::new();
+    } else {
+        buf.clear();
     }
 }
 

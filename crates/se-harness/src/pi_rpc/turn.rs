@@ -159,9 +159,9 @@ impl PiTurn {
         };
         let bounded_val = match val {
             Some(v) => {
-                let raw_len = serde_json::to_vec(v)
-                    .map_err(|_| failure("Pi tool", "tool payload serialization failed"))?
-                    .len();
+                // `bytes` records the serialized JSON payload length without allocating a copy.
+                let raw_len = json_byte_len(v)
+                    .map_err(|_| failure("Pi tool", "tool payload serialization failed"))?;
                 if raw_len > MAX_TOOL_PAYLOAD_BYTES {
                     json!({"omitted": true, "bytes": raw_len})
                 } else {
@@ -178,9 +178,8 @@ impl PiTurn {
             "status": status,
             field: bounded_val,
         });
-        let size = serde_json::to_vec(&update)
-            .map_err(|_| failure("Pi tool", "tool update serialization failed"))?
-            .len();
+        let size = json_byte_len(&update)
+            .map_err(|_| failure("Pi tool", "tool update serialization failed"))?;
         self.count(size + std::mem::size_of::<TurnItem>())?;
         let index = self.tools.len();
         self.tools.push(update);
@@ -350,6 +349,25 @@ impl PiTurn {
             self.order.push(TurnItem::Refusal { index });
         }
     }
+}
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(value: &Value) -> std::result::Result<usize, serde_json::Error> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {

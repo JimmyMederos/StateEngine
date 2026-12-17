@@ -763,3 +763,58 @@ async fn pi_rpc_two_five_mib_tool_results_and_five_mib_stream_only_succeed() -> 
     session.close(cx()?).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn pi_rpc_terminal_eof_extends_deferred_target_behind_notify() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("extend-notify")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-sid",
+        None,
+    )
+    .await?;
+    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(400));
+    let offer = tokio::spawn({
+        let s = session.clone();
+        async move { s.prompt("k-notify".into(), "hello".into(), short_cx).await }
+    });
+    let _req = io.write(2).await?;
+
+    // 1. Block first auto-confirm and queue a no-reply `notify` event (events_queued = 2).
+    let gate = io.script_next_write(None, true).ok_or("missing gate")?;
+    emit_confirm(&io, "se-pi-guard:test", "ui-read", "read", "c-r", json!({}))?;
+    let _auto_ack = io.write(3).await?;
+    io.emit(json!({
+        "type": "extension_ui_request",
+        "id": "ui-notify",
+        "method": "notify",
+        "message": "status update"
+    }))?;
+    io.wait_stdout_drained().await?;
+
+    // 2. Prompt ack times out while deferred target = 2.
+    assert!(offer.await?.is_err());
+
+    // 3. Queue `message_end` (seq = 3) and EOF BEFORE releasing the held writer.
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "arrived after timeout behind notify"}], "stopReason": "toolUse"}}))?;
+    io.eof();
+    io.wait_stdout_drained().await?;
+
+    // 4. Release gate: `notify` sends no reply, yet terminal transport state must extend
+    //    deferred_failure target to 3 so `message_end` is recorded before failure flushes.
+    gate.notify_one();
+    session.drain_stream(&cx()?).await?;
+    let (key, prefix) = session
+        .interrupted_prefix()?
+        .ok_or("missing interrupted_prefix")?;
+    assert_eq!(key, "k-notify");
+    assert_eq!(
+        prefix["messages"][0]["text"],
+        "arrived after timeout behind notify"
+    );
+    session.close(cx()?).await?;
+    Ok(())
+}
