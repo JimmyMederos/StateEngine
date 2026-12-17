@@ -1,7 +1,7 @@
 //! Pi RPC protocol connection backed by the shared `StdioTransport`.
 use super::{
     failure, wait_until,
-    wire::{self, Envelope, FrameOutcome, Frames, MAX_FRAME, MAX_REPLAY_FRAME, request_id},
+    wire::{self, Envelope, FrameOutcome, Frames, MAX_INBOUND_FRAME, MAX_REPLAY_FRAME, request_id},
 };
 use crate::{
     CallContext, ProviderIoPlatform, ProviderStream, ProviderTransport,
@@ -53,7 +53,9 @@ pub(super) struct FrameLimitGuard<'a> {
 
 impl Drop for FrameLimitGuard<'_> {
     fn drop(&mut self) {
-        self.conn.max_frame.store(MAX_FRAME, Ordering::Release);
+        self.conn
+            .max_frame
+            .store(MAX_INBOUND_FRAME, Ordering::Release);
     }
 }
 
@@ -76,7 +78,7 @@ impl Connection {
         let connection = Arc::new(Self {
             transport: shared,
             next: AtomicU64::new(1),
-            max_frame: AtomicUsize::new(MAX_FRAME),
+            max_frame: AtomicUsize::new(MAX_INBOUND_FRAME),
             pending: Mutex::new(BTreeMap::new()),
             events: Mutex::new(Some(events)),
         });

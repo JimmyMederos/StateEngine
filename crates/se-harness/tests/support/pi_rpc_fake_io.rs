@@ -29,6 +29,7 @@ pub struct FakeIoState {
     stdout: VecDeque<StreamRead>,
     stderr: VecDeque<StreamRead>,
     scripted_write: Option<ScriptedWrite>,
+    scripted_write_hits: usize,
     finished: bool,
     closed: bool,
 }
@@ -49,6 +50,7 @@ impl FakeIo {
                 stdout: VecDeque::new(),
                 stderr: VecDeque::new(),
                 scripted_write: None,
+                scripted_write_hits: 0,
                 finished: false,
                 closed: false,
             }),
@@ -124,6 +126,9 @@ impl FakeIo {
     pub fn is_finished(&self) -> bool {
         self.lock().is_ok_and(|s| s.finished)
     }
+    pub fn scripted_write_hits(&self) -> usize {
+        self.lock().map_or(0, |s| s.scripted_write_hits)
+    }
 }
 
 impl ProviderIoPlatform for FakeIo {
@@ -188,6 +193,9 @@ impl ProviderIoPlatform for FakeIo {
             let scripted = {
                 let mut s = self.lock()?;
                 let scripted = s.scripted_write.take();
+                if scripted.is_some() {
+                    s.scripted_write_hits += 1;
+                }
                 if let Some(ScriptedWrite {
                     gate: None,
                     fail: Some((completed, reason)),

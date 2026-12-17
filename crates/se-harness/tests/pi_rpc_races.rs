@@ -408,8 +408,67 @@ async fn pi_rpc_admission_reserves_audit_capacity_so_cancel_never_strands_at_lim
 }
 
 #[tokio::test]
-async fn pi_rpc_failed_refusal_write_after_eof_still_drains_queued_reply() -> Check {
-    let (_g, cwd, sessions) = temp_workspace("eof-refusal-fail")?;
+async fn pi_rpc_native_refusal_write_error_drains_queued_reply() -> Check {
+    // Transport stays open after prompt timeout so the refusal write actually hits
+    // FakeIo::write and consumes the scripted native write failure without discarding `message_end`.
+    let (_g, cwd, sessions) = temp_workspace("native-refusal-fail")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-sid",
+        None,
+    )
+    .await?;
+    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(120));
+    let offer = tokio::spawn({
+        let s = session.clone();
+        async move {
+            s.prompt("k-native-ref".into(), "hello".into(), short_cx)
+                .await
+        }
+    });
+    let _req = io.write(2).await?;
+
+    let gate = io.script_next_write(None, true).ok_or("missing gate")?;
+    emit_confirm(&io, "se-pi-guard:test", "ui-read", "read", "c-r", json!({}))?;
+    let _auto_ack = io.write(3).await?;
+    let outside = PathBuf::from(&cwd).join("../outside-native.txt");
+    emit_confirm(
+        &io,
+        "se-pi-guard:test",
+        "ui-queued",
+        "write",
+        "c-q",
+        json!({"path": outside.to_string_lossy()}),
+    )?;
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "reply survived native refusal error"}], "stopReason": "toolUse"}}))?;
+    io.wait_stdout_drained().await?;
+    assert!(offer.await?.is_err());
+
+    // Script a native write error BEFORE EOF so `send_notification_tracked` actually calls FakeIo::write.
+    io.script_next_write(Some((0, "broken pipe")), false);
+    gate.notify_one();
+    wait_until_cond(|| Ok(io.scripted_write_hits() == 2)).await?;
+    io.eof();
+    session.drain_stream(&cx()?).await?;
+    let (key, prefix) = session
+        .interrupted_prefix()?
+        .ok_or("missing interrupted_prefix")?;
+    assert_eq!(key, "k-native-ref");
+    assert_eq!(
+        prefix["messages"][0]["text"],
+        "reply survived native refusal error"
+    );
+    session.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_select_cancel_after_eof_drains_queued_reply() -> Check {
+    // Non-guard `select` UI dialog cancel failing on EOF still drains queued `message_end`.
+    let (_g, cwd, sessions) = temp_workspace("select-eof-fail")?;
     let (io, session) = open_pi(
         &cwd,
         sessions,
@@ -421,37 +480,34 @@ async fn pi_rpc_failed_refusal_write_after_eof_still_drains_queued_reply() -> Ch
     .await?;
     let offer = tokio::spawn({
         let s = session.clone();
-        async move { s.prompt("k-eof-ref".into(), "hello".into(), cx()?).await }
+        async move { s.prompt("k-select-eof".into(), "hello".into(), cx()?).await }
     });
     let _req = io.write(2).await?;
 
     let gate = io.script_next_write(None, true).ok_or("missing gate")?;
     emit_confirm(&io, "se-pi-guard:test", "ui-read", "read", "c-r", json!({}))?;
     let _auto_ack = io.write(3).await?;
-    let outside = PathBuf::from(&cwd).join("../outside-eof.txt");
-    emit_confirm(
-        &io,
-        "se-pi-guard:test",
-        "ui-queued",
-        "write",
-        "c-q",
-        json!({"path": outside.to_string_lossy()}),
-    )?;
-    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "reply survived broken refusal pipe"}], "stopReason": "toolUse"}}))?;
+    io.emit(json!({
+        "type": "extension_ui_request",
+        "id": "ui-select",
+        "method": "select",
+        "title": "Choose option",
+        "options": ["a", "b"]
+    }))?;
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "reply survived select cancel after eof"}], "stopReason": "toolUse"}}))?;
     io.eof();
     io.wait_stdout_drained().await?;
     assert!(offer.await?.is_err());
 
-    io.script_next_write(Some((0, "broken pipe")), false);
     gate.notify_one();
     session.drain_stream(&cx()?).await?;
     let (key, prefix) = session
         .interrupted_prefix()?
         .ok_or("missing interrupted_prefix")?;
-    assert_eq!(key, "k-eof-ref");
+    assert_eq!(key, "k-select-eof");
     assert_eq!(
         prefix["messages"][0]["text"],
-        "reply survived broken refusal pipe"
+        "reply survived select cancel after eof"
     );
     session.close(cx()?).await?;
     Ok(())
@@ -484,6 +540,16 @@ async fn pi_rpc_five_mib_stream_passes_body_capture_and_resume_replay() -> Check
         }))?;
         full_reply.push_str(&piece);
     }
+    // Emit a full 5 MiB assistant `message_end` through the wire reader to prove
+    // `MAX_INBOUND_FRAME` + `commit_assistant_message` UTF-8 splitting end-to-end.
+    io.emit(json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": full_reply}],
+            "stopReason": "stop"
+        }
+    }))?;
     io.emit(json!({"type": "agent_settled", "aborted": false}))?;
     wait_until_cond(|| Ok(session.completed(req_id).is_ok())).await?;
     let done = session.completed(req_id)?;

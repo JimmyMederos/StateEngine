@@ -190,13 +190,11 @@ impl Session {
             .unwrap_or_default();
         if method != "confirm" || title != self.guard_tag {
             return self
-                .connection
-                .send_notification_tracked(
+                .send_ui_response(
                     &json!({"type": "extension_ui_response", "id": id, "cancelled": true}),
                     ui_cx,
                 )
-                .await
-                .map_err(|e| e.error);
+                .await;
         }
         let message = payload
             .get("message")
@@ -231,16 +229,23 @@ impl Session {
         };
         let immediate = self.admit_permission_decision(perm, decision)?;
         self.signal();
-        if let Some(confirmed) = immediate
-            && let Err(err) = self
-                .connection
-                .send_notification_tracked(
-                    &json!({"type": "extension_ui_response", "id": id, "confirmed": confirmed}),
-                    ui_cx,
-                )
-                .await
+        if let Some(confirmed) = immediate {
+            self.send_ui_response(
+                &json!({"type": "extension_ui_response", "id": id, "confirmed": confirmed}),
+                ui_cx,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_ui_response(&self, reply: &Value, ui_cx: CallContext) -> Result<()> {
+        if let Err(err) = self
+            .connection
+            .send_notification_tracked(reply, ui_cx)
+            .await
         {
-            let defer = (!confirmed && self.lock().is_ok_and(|s| s.deferred_failure.is_some()))
+            let defer = self.lock().is_ok_and(|s| s.deferred_failure.is_some())
                 || self
                     .connection
                     .diagnostics()

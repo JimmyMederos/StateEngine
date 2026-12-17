@@ -6,7 +6,8 @@ use super::{auth_failure, failure};
 use se_types::Result;
 use serde_json::{Value, json};
 
-pub(super) const MAX_FRAME: usize = 1024 * 1024;
+const MAX_OUTBOUND_FRAME: usize = 1024 * 1024;
+pub(super) const MAX_INBOUND_FRAME: usize = 8 * 1024 * 1024 + 64 * 1024;
 pub(super) const MAX_REPLAY_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SKIPPED_FRAME: usize = 256 * 1024 * 1024;
 const MAX_SCANNED_TOKEN: usize = 64;
@@ -60,7 +61,7 @@ pub fn prompt_frame_bytes(id: u64, text: &str) -> Result<u64> {
 pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
     let mut bytes =
         serde_json::to_vec(value).map_err(|_| failure("Pi RPC request", "JSON encoding failed"))?;
-    if bytes.len() >= MAX_FRAME {
+    if bytes.len() >= MAX_OUTBOUND_FRAME {
         return Err(failure(
             "Pi RPC request",
             "one-MiB frame bound exceeded before write",

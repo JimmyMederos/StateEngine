@@ -184,7 +184,7 @@ async fn pi_rpc_oversized_ignored_events_skipped_and_resume_limit_guides_recover
     let (io, session) = open_pi(&cwd, sessions.clone(), "t", "se-guard-ov", "pi-ov", None).await?;
     let req_id = start_prompt(&io, &session, 2, "k1", "read big image").await?;
 
-    let huge = "X".repeat(1_250_000);
+    let huge = "X".repeat(8 * 1024 * 1024 + 128 * 1024);
     // Real Pi wire order: `"type"` first + nested `content:[{"type":"text",...}]`.
     io.emit_raw(format!("{{\"type\":\"message_update\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}]}}}}\n").into_bytes());
     io.emit_raw(format!("{{\"type\":\"tool_execution_end\",\"toolCallId\":\"t1\",\"toolName\":\"read\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}]}}}}\n").into_bytes());
@@ -339,6 +339,7 @@ async fn pi_rpc_pump_error_drains_and_partial_approval_write_marks_uncertain() -
     wait_until_cond(|| Ok(!s2.pending_approvals()?.is_empty())).await?;
     let req_id = s2.pending_approvals()?[0].harness_request_id.clone();
     io2.script_next_write(Some((4, "partial pipe write")), false);
+    assert_eq!(io2.scripted_write_hits(), 0);
     assert!(
         s2.resolve_approval(&req_id, ApprovalDecision::Approve, None, cx()?)
             .await

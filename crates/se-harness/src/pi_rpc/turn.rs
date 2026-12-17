@@ -85,27 +85,9 @@ impl PiTurn {
     pub fn commit_assistant_message(&mut self, message: &Value) -> Result<()> {
         let text = extract_message_text(message);
         if !text.is_empty() {
-            let chunks = split_utf8_chunks(&text, se_types::Body::MAX_BYTES);
-            let item_bytes = chunks
-                .len()
-                .checked_mul(std::mem::size_of::<TurnItem>())
-                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
-            let add_bytes = text
-                .len()
-                .checked_add(item_bytes)
-                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
             let base_bytes = self.bytes.saturating_sub(self.stream_text.len());
-            let next_bytes = self.check_capacity(base_bytes, add_bytes, chunks.len())?;
+            self.push_assistant_chunks(&text, base_bytes, true)?;
             self.stream_text.clear();
-            self.bytes = next_bytes;
-            for chunk in chunks {
-                let index = self.messages.len();
-                self.messages.push(CapturedMessage {
-                    role: "assistant".into(),
-                    text: chunk.to_owned(),
-                });
-                self.order.push(TurnItem::Message { index });
-            }
         } else if !self.stream_text.is_empty() {
             self.flush_stream()?;
         }
@@ -120,6 +102,37 @@ impl PiTurn {
             // A subsequent non-error assistant message (e.g. after Pi
             // auto-retried a transient rate limit) clears any prior retry error.
             self.last_error = None;
+        }
+        Ok(())
+    }
+
+    fn push_assistant_chunks(
+        &mut self,
+        text: &str,
+        base_bytes: usize,
+        charge_text_bytes: bool,
+    ) -> Result<()> {
+        let chunks = split_utf8_chunks(text, se_types::Body::MAX_BYTES);
+        let item_bytes = chunks
+            .len()
+            .checked_mul(std::mem::size_of::<TurnItem>())
+            .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
+        let add_bytes = if charge_text_bytes {
+            text.len()
+                .checked_add(item_bytes)
+                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?
+        } else {
+            item_bytes
+        };
+        let next_bytes = self.check_capacity(base_bytes, add_bytes, chunks.len())?;
+        self.bytes = next_bytes;
+        for chunk in chunks {
+            let index = self.messages.len();
+            self.messages.push(CapturedMessage {
+                role: "assistant".into(),
+                text: chunk.to_owned(),
+            });
+            self.order.push(TurnItem::Message { index });
         }
         Ok(())
     }
@@ -234,21 +247,11 @@ impl PiTurn {
     /// the active turn and its provisional text intact for interrupted capture.
     pub fn flush_stream(&mut self) -> Result<()> {
         if !self.stream_text.is_empty() {
-            let chunk_count = split_utf8_chunks(&self.stream_text, se_types::Body::MAX_BYTES).len();
-            let item_bytes = chunk_count
-                .checked_mul(std::mem::size_of::<TurnItem>())
-                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
             // Streamed text bytes were already charged by `push_text_delta`.
-            let next_bytes = self.check_capacity(self.bytes, item_bytes, chunk_count)?;
             let leftover = std::mem::take(&mut self.stream_text);
-            self.bytes = next_bytes;
-            for chunk in split_utf8_chunks(&leftover, se_types::Body::MAX_BYTES) {
-                let index = self.messages.len();
-                self.messages.push(CapturedMessage {
-                    role: "assistant".into(),
-                    text: chunk.to_owned(),
-                });
-                self.order.push(TurnItem::Message { index });
+            if let Err(err) = self.push_assistant_chunks(&leftover, self.bytes, false) {
+                self.stream_text = leftover;
+                return Err(err);
             }
         }
         Ok(())
@@ -346,6 +349,12 @@ fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
         let mut end = offset.saturating_add(max_bytes).min(text.len());
         while end > offset && !text.is_char_boundary(end) {
             end -= 1;
+        }
+        if end == offset {
+            end = text[offset..]
+                .chars()
+                .next()
+                .map_or(text.len(), |c| offset + c.len_utf8());
         }
         chunks.push(&text[offset..end]);
         offset = end;
