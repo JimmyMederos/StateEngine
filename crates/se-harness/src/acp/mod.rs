@@ -36,3 +36,14 @@ pub fn prompt_frame_bytes(id: u64, conversation: &str, text: &str) -> se_types::
 fn failure(subject: &str, reason: impl std::fmt::Display) -> se_types::SeError {
     se_core::scope::unreadable(subject, &reason.to_string())
 }
+
+pub(super) fn valid_id(id: &str) -> se_types::Result<&str> {
+    if id.is_empty() || id.len() > 512 {
+        Err(failure(
+            "ACP session",
+            "bounded conversation identity required",
+        ))
+    } else {
+        Ok(id)
+    }
+}

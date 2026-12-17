@@ -3,7 +3,7 @@ use se_types::Result;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-use super::failure;
+use super::{failure, valid_id};
 
 #[derive(Clone, Debug)]
 pub(super) struct SelectConfigOption {
@@ -26,6 +26,30 @@ impl SelectOptionSlot {
         match self {
             Self::Present(spec) => spec.current_value.as_deref(),
             Self::Absent | Self::AmbiguousId(_) => None,
+        }
+    }
+
+    pub(super) fn id(&self) -> Option<&str> {
+        match self {
+            Self::Present(spec) => Some(spec.id.as_str()),
+            Self::Absent | Self::AmbiguousId(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SelectedModel {
+    pub(super) config_id: Option<String>,
+    pub(super) expected: String,
+    pub(super) observed: Option<String>,
+}
+
+impl SelectedModel {
+    pub(super) fn new(config_id: Option<String>, model: &str) -> Self {
+        Self {
+            config_id,
+            expected: model.to_owned(),
+            observed: Some(model.to_owned()),
         }
     }
 }
@@ -79,16 +103,93 @@ impl SelectOptionKind {
     const fn require_explicit_select(self) -> bool {
         matches!(self, Self::Model)
     }
-}
 
-fn valid_id(id: &str) -> Result<&str> {
-    if id.is_empty() || id.len() > 512 {
-        Err(failure(
-            "ACP session",
-            "bounded conversation identity required",
-        ))
-    } else {
-        Ok(id)
+    pub(super) fn resolve_slot(
+        self,
+        slot: SelectOptionSlot,
+        value: &str,
+    ) -> Result<SelectConfigOption> {
+        match slot {
+            SelectOptionSlot::Present(spec) => Ok(spec),
+            SelectOptionSlot::AmbiguousId(id) => Err(failure(
+                self.subject(),
+                format!(
+                    "The selected harness advertised ambiguous duplicate configOptions entries for {} id {id:?}, so {} {value:?} cannot be selected safely. {}",
+                    self.category(),
+                    self.label(),
+                    self.recovery()
+                ),
+            )),
+            SelectOptionSlot::Absent => Err(failure(
+                self.subject(),
+                match self {
+                    Self::Model => format!(
+                        "The selected harness does not support ACP session/set_model and advertised no model config option for model {value:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
+                    ),
+                    Self::ThoughtLevel => format!(
+                        "The selected harness does not advertise a thought_level config option for reasoning_effort {value:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
+                    ),
+                },
+            )),
+        }
+    }
+
+    pub(super) fn precheck_spec(self, spec: &SelectConfigOption, value: &str) -> Result<()> {
+        if self != Self::Model {
+            return Ok(());
+        }
+        if !spec.choices_complete {
+            return Err(failure(
+                self.subject(),
+                format!(
+                    "The agent advertised an incomplete or invalid model config option and cannot verify model {value:?}. {}",
+                    self.recovery()
+                ),
+            ));
+        }
+        if !spec.choices.iter().any(|choice| choice == value) {
+            return Err(failure(
+                self.subject(),
+                format!(
+                    "The agent does not advertise model {value:?} (advertised values: {}). {}",
+                    format_choices(&spec.choices),
+                    self.recovery()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn map_rpc_error(
+        self,
+        spec: &SelectConfigOption,
+        value: &str,
+        err: se_types::SeError,
+    ) -> se_types::SeError {
+        if crate::acp::wire::is_protocol_error(&err, crate::acp::wire::METHOD_NOT_FOUND_CODE) {
+            failure(
+                self.subject(),
+                format!(
+                    "The selected harness does not support ACP {} for {} {value:?}. {}",
+                    self.unsupported_rpc(),
+                    self.label(),
+                    self.recovery()
+                ),
+            )
+        } else if !spec.choices.is_empty() {
+            failure(
+                self.subject(),
+                format!(
+                    "The agent rejected {} {value:?} (advertised values: {}): {}. {}",
+                    self.label(),
+                    format_choices(&spec.choices),
+                    err.body.message(),
+                    self.recovery()
+                ),
+            )
+        } else {
+            err
+        }
     }
 }
 
@@ -182,13 +283,13 @@ fn duplicate_option_ids(options: &[Value]) -> BTreeSet<&str> {
 }
 
 /// Extract the first matching `thought_level` and `model` select options by
-/// array order while rejecting any `id` that appears more than once anywhere
-/// in the `configOptions` array.
+/// array order across the entire `configOptions` array while rejecting any `id`
+/// that appears more than once anywhere in the array.
 pub(super) fn parse_select_options(options: &[Value]) -> (SelectOptionSlot, SelectOptionSlot) {
     let dups = duplicate_option_ids(options);
     let mut thought = SelectOptionSlot::Absent;
     let mut model = SelectOptionSlot::Absent;
-    for entry in options.iter().take(64) {
+    for entry in options {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
@@ -214,6 +315,33 @@ pub(super) fn parse_select_options(options: &[Value]) -> (SelectOptionSlot, Sele
         }
     }
     (thought, model)
+}
+
+/// Refresh the observed value of the exact selected model selector across
+/// `configOptions` updates, even when multiple model selectors are reordered.
+pub(super) fn sync_selected_model(
+    options: &[Value],
+    selected: &mut SelectedModel,
+    fallback: &SelectOptionSlot,
+) {
+    let Some(config_id) = selected.config_id.as_deref() else {
+        selected.observed = fallback.current_value().map(str::to_owned);
+        return;
+    };
+    let dups = duplicate_option_ids(options);
+    if dups.contains(config_id) {
+        selected.observed = None;
+        return;
+    }
+    selected.observed = options
+        .iter()
+        .find(|entry| {
+            entry.get("id").and_then(Value::as_str) == Some(config_id)
+                && matches_select_option(config_id, entry, SelectOptionKind::Model)
+        })
+        .and_then(|entry| entry.get("currentValue").and_then(Value::as_str))
+        .and_then(|v| valid_id(v).ok())
+        .map(str::to_owned);
 }
 
 pub(super) fn format_choices(choices: &[String]) -> String {
@@ -296,94 +424,4 @@ pub(super) fn verify_select_option_applied(
         ));
     }
     Ok(())
-}
-
-impl SelectOptionKind {
-    pub(super) fn resolve_slot(
-        self,
-        slot: SelectOptionSlot,
-        value: &str,
-    ) -> Result<SelectConfigOption> {
-        match slot {
-            SelectOptionSlot::Present(spec) => Ok(spec),
-            SelectOptionSlot::AmbiguousId(id) => Err(failure(
-                self.subject(),
-                format!(
-                    "The selected harness advertised ambiguous duplicate configOptions entries for {} id {id:?}, so {} {value:?} cannot be selected safely. {}",
-                    self.category(),
-                    self.label(),
-                    self.recovery()
-                ),
-            )),
-            SelectOptionSlot::Absent => Err(failure(
-                self.subject(),
-                match self {
-                    Self::Model => format!(
-                        "The selected harness does not support ACP session/set_model and advertised no model config option for model {value:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
-                    ),
-                    Self::ThoughtLevel => format!(
-                        "The selected harness does not advertise a thought_level config option for reasoning_effort {value:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
-                    ),
-                },
-            )),
-        }
-    }
-
-    pub(super) fn precheck_spec(self, spec: &SelectConfigOption, value: &str) -> Result<()> {
-        if self != Self::Model {
-            return Ok(());
-        }
-        if !spec.choices_complete {
-            return Err(failure(
-                self.subject(),
-                format!(
-                    "The agent advertised an incomplete or invalid model config option and cannot verify model {value:?}. {}",
-                    self.recovery()
-                ),
-            ));
-        }
-        if !spec.choices.iter().any(|choice| choice == value) {
-            return Err(failure(
-                self.subject(),
-                format!(
-                    "The agent does not advertise model {value:?} (advertised values: {}). {}",
-                    format_choices(&spec.choices),
-                    self.recovery()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn map_rpc_error(
-        self,
-        spec: &SelectConfigOption,
-        value: &str,
-        err: se_types::SeError,
-    ) -> se_types::SeError {
-        if crate::acp::wire::is_protocol_error(&err, crate::acp::wire::METHOD_NOT_FOUND_CODE) {
-            failure(
-                self.subject(),
-                format!(
-                    "The selected harness does not support ACP {} for {} {value:?}. {}",
-                    self.unsupported_rpc(),
-                    self.label(),
-                    self.recovery()
-                ),
-            )
-        } else if !spec.choices.is_empty() {
-            failure(
-                self.subject(),
-                format!(
-                    "The agent rejected {} {value:?} (advertised values: {}): {}. {}",
-                    self.label(),
-                    format_choices(&spec.choices),
-                    err.body.message(),
-                    self.recovery()
-                ),
-            )
-        } else {
-            err
-        }
-    }
 }

@@ -632,6 +632,34 @@ async fn ambiguous_duplicate_ids_across_categories_and_past_index_64_fail_closed
         err_m.body.message()
     );
 
+    let (_g1b, cwd1b) = temp_workspace("dup-cross-cat-thought")?;
+    let (io1b, s1b) = init_omp_session().await?;
+    let open1b = spawn_open(s1b.clone(), cwd1b, "default")?;
+    let new1b = io1b.write(1).await?;
+    io1b.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new1b["id"],
+        "result": {
+            "sessionId": "omp-dup-1b",
+            "modes": omp_modes("default"),
+            "configOptions": [
+                {"id": "shared_id", "category": "model", "type": "select", "currentValue": "m1", "options": [{"value": "m1"}]},
+                {"id": "shared_id", "category": "thought_level", "type": "select", "currentValue": "low", "options": [{"value": "low"}]}
+            ]
+        }
+    }))?;
+    assert_eq!(open1b.await??, "omp-dup-1b");
+    let err_t = s1b
+        .set_reasoning_effort("low", cx()?)
+        .await
+        .err()
+        .ok_or("shared id must fail closed for thought_level")?;
+    assert!(
+        err_t.body.message().contains("ambiguous"),
+        "expected ambiguous thought_level cause, got: {}",
+        err_t.body.message()
+    );
+
     // 2. Duplicate id past index 64 must still be detected and rejected as ambiguous.
     let (_g2, cwd2) = temp_workspace("dup-past-64")?;
     let (io2, s2) = init_omp_session().await?;
@@ -763,7 +791,7 @@ async fn distinct_ids_sharing_thought_level_category_use_first_in_array_order() 
 }
 
 #[tokio::test]
-async fn model_fallback_rejects_missing_or_null_type_and_mixed_flat_grouped_options() -> Check {
+async fn model_fallback_rejects_missing_or_null_type() -> Check {
     // 1. Missing type on model selector must be rejected for the model fallback.
     let (_g1, cwd1) = temp_workspace("missing-type")?;
     let (io1, s1) = init_omp_session().await?;
@@ -787,12 +815,60 @@ async fn model_fallback_rejects_missing_or_null_type_and_mixed_flat_grouped_opti
     });
     let r1 = io1.write(2).await?;
     io1.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let err1 = set1
+        .await?
+        .err()
+        .ok_or("model option without explicit select type must fail closed")?;
     assert!(
-        set1.await?.is_err(),
-        "model option without explicit select type must fail closed"
+        err1.body
+            .message()
+            .contains("advertised no model config option"),
+        "expected missing-option refusal, got: {}",
+        err1.body.message()
     );
 
-    // 2. Mixed flat + grouped options must be treated as incomplete and fail closed.
+    // 1b. Explicit type: null on model selector must also be rejected.
+    let (_g1n, cwd1n) = temp_workspace("null-type")?;
+    let (io1n, s1n) = init_omp_session().await?;
+    let open1n = spawn_open(s1n.clone(), cwd1n, "default")?;
+    let new1n = io1n.write(1).await?;
+    io1n.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new1n["id"],
+        "result": {
+            "sessionId": "omp-nulltype-1",
+            "modes": omp_modes("default"),
+            "configOptions": [
+                {"id": "model", "category": "model", "type": null, "currentValue": "m1", "options": [{"value": "m1"}]}
+            ]
+        }
+    }))?;
+    assert_eq!(open1n.await??, "omp-nulltype-1");
+    let set1n = tokio::spawn({
+        let s1n = s1n.clone();
+        async move { s1n.set_model("m1", cx()?).await }
+    });
+    let r1n = io1n.write(2).await?;
+    io1n.emit(json!({"jsonrpc": "2.0", "id": r1n["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let err1n = set1n
+        .await?
+        .err()
+        .ok_or("model option with null type must fail closed")?;
+    assert!(
+        err1n
+            .body
+            .message()
+            .contains("advertised no model config option"),
+        "expected missing-option refusal for null type, got: {}",
+        err1n.body.message()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_fallback_rejects_mixed_flat_and_grouped_options() -> Check {
+    // Mixed flat + grouped options must be treated as incomplete and fail closed.
     let (_g2, cwd2) = temp_workspace("mixed-opts")?;
     let (io2, s2) = init_omp_session().await?;
     let open2 = spawn_open(s2.clone(), cwd2, "default")?;
@@ -831,5 +907,127 @@ async fn model_fallback_rejects_missing_or_null_type_and_mixed_flat_grouped_opti
         "err={}",
         err2.body.message()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reasoning_effort_reordering_two_model_selectors_and_reverting_selected_id_fails_closed()
+-> Check {
+    let (_guard, cwd) = temp_workspace("reorder-model")?;
+    let (io, session) = init_omp_session().await?;
+    let open = spawn_open(session.clone(), cwd, "default")?;
+    let new_req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new_req["id"],
+        "result": {
+            "sessionId": "omp-reorder-1",
+            "modes": omp_modes("default"),
+            "configOptions": [
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default"}]},
+                {"id": "model_primary", "category": "model", "type": "select", "currentValue": "m0", "options": [{"value": "m0"}, {"value": "m1"}]},
+                {"id": "model_secondary", "category": "model", "type": "select", "currentValue": "m1", "options": [{"value": "m0"}, {"value": "m1"}]},
+                {"id": "thinking", "category": "thought_level", "type": "select", "currentValue": "off", "options": [{"value": "off"}, {"value": "high"}]}
+            ]
+        }
+    }))?;
+    assert_eq!(open.await??, "omp-reorder-1");
+
+    let set_m = tokio::spawn({
+        let session = session.clone();
+        async move { session.set_model("m1", cx()?).await }
+    });
+    let r1 = io.write(2).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let r2 = io.write(3).await?;
+    assert_eq!(r2["params"]["configId"], "model_primary");
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r2["id"],
+        "result": {
+            "configOptions": [
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default"}]},
+                {"id": "model_primary", "category": "model", "type": "select", "currentValue": "m1", "options": [{"value": "m0"}, {"value": "m1"}]},
+                {"id": "model_secondary", "category": "model", "type": "select", "currentValue": "m1", "options": [{"value": "m0"}, {"value": "m1"}]},
+                {"id": "thinking", "category": "thought_level", "type": "select", "currentValue": "off", "options": [{"value": "off"}, {"value": "high"}]}
+            ]
+        }
+    }))?;
+    set_m.await??;
+
+    // Agent reorders model_secondary ("m1") before model_primary (reverted to "m0").
+    let set_eff = tokio::spawn({
+        let session = session.clone();
+        async move { session.set_reasoning_effort("high", cx()?).await }
+    });
+    let r3 = io.write(4).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r3["id"],
+        "result": {
+            "configOptions": [
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default"}]},
+                {"id": "model_secondary", "category": "model", "type": "select", "currentValue": "m1", "options": [{"value": "m0"}, {"value": "m1"}]},
+                {"id": "model_primary", "category": "model", "type": "select", "currentValue": "m0", "options": [{"value": "m0"}, {"value": "m1"}]},
+                {"id": "thinking", "category": "thought_level", "type": "select", "currentValue": "high", "options": [{"value": "off"}, {"value": "high"}]}
+            ]
+        }
+    }))?;
+    let err = set_eff
+        .await?
+        .err()
+        .ok_or("reverting selected model configId behind a reordered selector must fail closed")?;
+    assert!(
+        err.body.message().contains("\"m1\"") && err.body.message().contains("\"m0\""),
+        "err={}",
+        err.body.message()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_selector_past_index_64_is_discovered_and_selected() -> Check {
+    let (_guard, cwd) = temp_workspace("past-64")?;
+    let (io, session) = init_omp_session().await?;
+    let mut opts = vec![json!({
+        "id": "mode",
+        "category": "mode",
+        "type": "select",
+        "currentValue": "default",
+        "options": [{"value": "default"}]
+    })];
+    for i in 0..65 {
+        opts.push(json!({"id": format!("opt_{i}"), "type": "select", "currentValue": "v", "options": [{"value": "v"}]}));
+    }
+    opts.push(json!({
+        "id": "model_late",
+        "category": "model",
+        "type": "select",
+        "currentValue": "m0",
+        "options": [{"value": "m0"}, {"value": "m1"}]
+    }));
+    let open = spawn_open(session.clone(), cwd, "default")?;
+    let new_req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new_req["id"],
+        "result": {"sessionId": "omp-late-1", "modes": omp_modes("default"), "configOptions": opts}
+    }))?;
+    assert_eq!(open.await??, "omp-late-1");
+
+    let set_m = tokio::spawn({
+        let session = session.clone();
+        async move { session.set_model("m1", cx()?).await }
+    });
+    let r1 = io.write(2).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let r2 = io.write(3).await?;
+    assert_eq!(r2["params"]["configId"], "model_late");
+    let mut updated = opts.clone();
+    if let Some(last) = updated.last_mut() {
+        last["currentValue"] = json!("m1");
+    }
+    io.emit(json!({"jsonrpc": "2.0", "id": r2["id"], "result": {"configOptions": updated}}))?;
+    set_m.await??;
     Ok(())
 }

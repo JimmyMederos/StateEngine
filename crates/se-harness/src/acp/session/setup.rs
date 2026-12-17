@@ -3,7 +3,7 @@
 use super::mode::{MODE_LAUNCH_RECOVERY, finish_mode_switch, mode_err};
 use super::*;
 use crate::acp::config_options::{
-    SelectConfigOption, SelectOptionKind, verify_select_option_applied,
+    SelectConfigOption, SelectOptionKind, SelectedModel, verify_select_option_applied,
 };
 
 /// Non-interactive ACP `authenticate` fallback attempted once when
@@ -422,7 +422,7 @@ impl Session {
                 .await?;
                 let mut state = self.lock()?;
                 ready(&state)?;
-                state.selected_model = Some(model.to_owned());
+                state.selected_model = Some(SelectedModel::new(Some(spec.id), model));
                 return Ok(());
             }
             return Err(self.fail_and_return(err));
@@ -433,7 +433,10 @@ impl Session {
         let mut state = self.lock()?;
         ready(&state)?;
         if state.model_option.current_value() == Some(model) {
-            state.selected_model = Some(model.to_owned());
+            state.selected_model = Some(SelectedModel::new(
+                state.model_option.id().map(str::to_owned),
+                model,
+            ));
         }
         Ok(())
     }
@@ -473,8 +476,9 @@ impl Session {
         .await?;
         let state = self.lock()?;
         ready(&state)?;
-        if let Some(expected) = state.selected_model.as_deref() {
-            let actual = state.model_option.current_value();
+        if let Some(selected) = state.selected_model.as_ref() {
+            let expected = selected.expected.as_str();
+            let actual = selected.observed.as_deref();
             if actual != Some(expected) {
                 let err = failure(
                     "ACP model",

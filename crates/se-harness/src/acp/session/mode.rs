@@ -1,6 +1,6 @@
 //! ACP session mode policy, Hermes mode-mirror verification, and `configOptions` parsing.
 use super::*;
-use crate::acp::config_options::{SelectOptionSlot, parse_select_options};
+use crate::acp::config_options::{SelectOptionSlot, parse_select_options, sync_selected_model};
 
 pub(super) const MODE_LAUNCH_RECOVERY: &str = "Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered.";
 pub(super) const MODE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.";
@@ -245,6 +245,9 @@ pub(super) fn update_config_options(
             if other.is_some() || require_array {
                 state.thought_level = SelectOptionSlot::Absent;
                 state.model_option = SelectOptionSlot::Absent;
+                if let Some(selected) = state.selected_model.as_mut() {
+                    selected.observed = None;
+                }
                 if policy == ModeOptionPolicy::Enforce
                     && let Some(active) = state.mode_mirror.as_ref()
                 {
@@ -281,6 +284,9 @@ pub(super) fn update_config_options(
     }
     state.thought_level = found_thought;
     state.model_option = found_model;
+    if let Some(selected) = state.selected_model.as_mut() {
+        sync_selected_model(options, selected, &state.model_option);
+    }
     if saw_duplicate_mode {
         state.duplicate_mode_option = true;
         if policy == ModeOptionPolicy::Enforce {

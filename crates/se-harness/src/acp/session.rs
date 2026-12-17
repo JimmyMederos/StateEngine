@@ -7,11 +7,13 @@ mod setup;
 use super::{
     Connection, Incoming, Message, OfferFailure,
     client::{Client, Refusal},
+    config_options::{SelectOptionSlot, SelectedModel},
     failure,
     permission::{
         Permission, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
     },
     turn::{ActiveProgress, CapturedMessage, CompletedTurn, Turn, text},
+    valid_id,
 };
 use crate::CallContext;
 use replay::{ExpectedTurn, append, normalize_expected, same_history};
@@ -119,8 +121,6 @@ enum ModePolicy {
     },
 }
 
-use super::config_options::SelectOptionSlot;
-
 #[derive(Default)]
 struct State {
     permission_refusal: Option<PermissionRefusal>,
@@ -134,7 +134,7 @@ struct State {
     duplicate_mode_option: bool,
     thought_level: SelectOptionSlot,
     model_option: SelectOptionSlot,
-    selected_model: Option<String>,
+    selected_model: Option<SelectedModel>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,
     open: OpenPhase,
@@ -644,16 +644,7 @@ fn ready(state: &State) -> Result<()> {
         .clone()
         .map_or(Ok(()), |error| Err(SeError::from(error)))
 }
-fn valid_id(id: &str) -> Result<&str> {
-    if id.is_empty() || id.len() > 512 {
-        Err(failure(
-            "ACP session",
-            "bounded conversation identity required",
-        ))
-    } else {
-        Ok(id)
-    }
-}
+
 /// A client call names the open conversation exactly; none is admitted before
 /// the agent has established one.
 fn established(state: &State, params: &Value) -> Result<()> {
