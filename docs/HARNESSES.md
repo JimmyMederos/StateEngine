@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity, Grok, and Hermes) apply
+that advertise a `thought_level` config option (such as Antigravity, Grok, Hermes, and Oh My Pi) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -125,6 +125,20 @@ and an empty stock `default`/`full` permission table automatically enforce
 `mode = "default"` and select models through ACP `session/set_model`); Hermes remains unavailable
 under `locked` because ordinary non-dangerous shell commands and web search run
 without prompting and Hermes loads user/project configuration, skills, and hooks.
+For Oh My Pi (`omp`) under `default` and `full`, StateEngine launches
+`omp acp --approval-mode always-ask` and enforces `mode = "default"` so write
+and command tools ask ACP permission rather than running under Oh My Pi's
+`yolo` default, and selects saved models via ACP `session/set_config_option`
+(`category = "model"`) when `session/set_model` is unavailable (unmodified
+legacy stock `[harnesses.omp]` entries saved by earlier versions with
+`command = "omp"`, `arguments = ["acp"]`, empty `model_arguments`/`model_environment`,
+the stock 10-variable `environment` allowlist, and an empty stock `default`/`full`
+permission table automatically upgrade to `--approval-mode always-ask` and
+`mode = "default"` without altering their environment allowlist); Oh My Pi
+remains unavailable under `locked` because `--approval-mode always-ask`
+auto-allows read-tier tools, user `tools.approval` settings in `~/.omp`
+override `--approval-mode`, and Oh My Pi loads user/project extensions, skills,
+rules, and config.
 A protocol mode or saved StateEngine
 profile does not establish OS containment.
 

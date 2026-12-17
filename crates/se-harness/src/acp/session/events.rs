@@ -325,11 +325,19 @@ impl Session {
                 state.mode_mirror = None;
                 state.duplicate_mode_option = false;
                 state.thought_level = None;
+                state.model_option = None;
                 state.context = None;
                 state.replay.clear();
                 state.replay_bytes = 0;
                 return Ok(());
             }
+        }
+        if method == "session/set_model"
+            && let Err(ref err) = outcome
+            && crate::acp::wire::is_protocol_error(err, crate::acp::wire::METHOD_NOT_FOUND_CODE)
+            && self.lock()?.failure.is_none()
+        {
+            return Ok(());
         }
         let result = outcome?;
         let mut state = self.lock()?;

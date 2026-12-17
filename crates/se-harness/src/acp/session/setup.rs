@@ -395,12 +395,9 @@ impl Session {
             .await
         {
             if crate::acp::wire::is_protocol_error(&err, crate::acp::wire::METHOD_NOT_FOUND_CODE) {
-                return Err(self.fail_and_return(failure(
-                    "ACP model",
-                    format!(
-                        "The selected harness does not support ACP session/set_model for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
-                    ),
-                )));
+                return self
+                    .set_model_via_config_option(&conversation, model, &cx, until)
+                    .await;
             }
             return Err(self.fail_and_return(err));
         }
@@ -409,6 +406,80 @@ impl Session {
             .map_err(|err| self.fail_and_return(err))?;
         ready(&*self.lock()?)?;
         Ok(())
+    }
+
+    async fn set_model_via_config_option(
+        &self,
+        conversation: &str,
+        model: &str,
+        cx: &CallContext,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
+        if let Err(err) = self.synchronize(until).await {
+            return Err(self.fail_and_return(err));
+        }
+        let spec = {
+            let state = self.lock()?;
+            ready(&state)?;
+            let Some(spec) = state.model_option.clone() else {
+                drop(state);
+                return Err(self.fail_and_return(failure(
+                    "ACP model",
+                    format!(
+                        "The selected harness does not support ACP session/set_model for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
+                    ),
+                )));
+            };
+            spec
+        };
+        let result = match self
+            .connection
+            .request(
+                "session/set_config_option",
+                json!({"sessionId": conversation, "configId": spec.id, "value": model}),
+                remaining(cx, until).map_err(|err| self.fail_and_return(err))?,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                let message = if crate::acp::wire::is_protocol_error(
+                    &err,
+                    crate::acp::wire::METHOD_NOT_FOUND_CODE,
+                ) {
+                    format!(
+                        "The selected harness does not support ACP session/set_model or session/set_config_option for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
+                    )
+                } else if !spec.choices.is_empty() {
+                    format!(
+                        "The agent rejected model {model:?} (advertised values: {:?}): {}. Select an advertised model or omit --model to use its native default, then retry launch.",
+                        spec.choices,
+                        err.body.message()
+                    )
+                } else {
+                    return Err(self.fail_and_return(err));
+                };
+                return Err(self.fail_and_return(failure("ACP model", message)));
+            }
+        };
+        if let Err(err) = self.synchronize(until).await {
+            return Err(self.fail_and_return(err));
+        }
+        let state = self.lock()?;
+        ready(&state)?;
+        verify_select_option_applied(
+            &result,
+            &spec.id,
+            model,
+            state.model_option.as_ref(),
+            "ACP model",
+            "model",
+            "Select one of those values or omit --model to use the harness default, then retry launch.",
+        )
+        .map_err(|err| {
+            drop(state);
+            self.fail_and_return(err)
+        })
     }
 
     pub async fn set_reasoning_effort(&self, effort: &str, cx: CallContext) -> Result<()> {
@@ -476,19 +547,30 @@ impl Session {
         }
         let state = self.lock()?;
         ready(&state)?;
-        verify_thought_level_applied(&result, &spec.id, effort, state.thought_level.as_ref())
-            .map_err(|err| {
-                drop(state);
-                self.fail_and_return(err)
-            })
+        verify_select_option_applied(
+            &result,
+            &spec.id,
+            effort,
+            state.thought_level.as_ref(),
+            "ACP reasoning_effort",
+            "reasoning_effort",
+            "Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch.",
+        )
+        .map_err(|err| {
+            drop(state);
+            self.fail_and_return(err)
+        })
     }
 }
 
-fn verify_thought_level_applied(
+fn verify_select_option_applied(
     result: &Value,
     config_id: &str,
-    effort: &str,
-    observed: Option<&ThoughtLevelOption>,
+    expected: &str,
+    observed: Option<&SelectConfigOption>,
+    subject: &str,
+    label: &str,
+    recovery: &str,
 ) -> Result<()> {
     let response_entry = result
         .get("configOptions")
@@ -515,12 +597,12 @@ fn verify_thought_level_applied(
             .map(|spec| spec.choices.iter().map(String::as_str).collect())
             .unwrap_or_default()
     };
-    if response_current != Some(effort) || observed_current != Some(effort) {
+    if response_current != Some(expected) || observed_current != Some(expected) {
         let reported = response_current.or(observed_current);
         return Err(failure(
-            "ACP reasoning_effort",
+            subject,
             format!(
-                "Configured reasoning_effort {effort:?}, but the agent reported {reported:?} (advertised values: {advertised:?}). Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch."
+                "Configured {label} {expected:?}, but the agent reported {reported:?} (advertised values: {advertised:?}). {recovery}"
             ),
         ));
     }

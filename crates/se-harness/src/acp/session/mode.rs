@@ -92,6 +92,20 @@ pub(super) enum ConfigModeOption {
     Present(ConfigModeDetail),
 }
 
+fn parse_select_option(entry: &Value, id: &str) -> Option<SelectConfigOption> {
+    let valid = valid_id(id).ok()?;
+    let current_value = entry
+        .get("currentValue")
+        .and_then(Value::as_str)
+        .and_then(|v| valid_id(v).ok())
+        .map(str::to_owned);
+    Some(SelectConfigOption {
+        id: valid.to_owned(),
+        current_value,
+        choices: parse_option_values(entry, 32),
+    })
+}
+
 pub(super) fn parse_option_values(entry: &Value, cap: usize) -> Vec<String> {
     entry
         .get("options")
@@ -265,6 +279,7 @@ pub(super) fn update_config_options(
     let track_hermes_edit = state.is_hermes_agent() || state.mode_mirror.is_some();
     let hermes_id = ModeMirror::HermesEditApproval.id();
     let mut found_thought = None;
+    let mut found_model = None;
     let mut found_mode = ConfigModeOption::Absent;
     let mut saw_duplicate_mode = false;
     for (idx, entry) in options.iter().enumerate() {
@@ -275,18 +290,11 @@ pub(super) fn update_config_options(
         if idx < 64
             && found_thought.is_none()
             && (category == Some("thought_level") || id == "thought_level")
-            && let Ok(valid) = valid_id(id)
         {
-            let current_value = entry
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .and_then(|v| valid_id(v).ok())
-                .map(str::to_owned);
-            found_thought = Some(ThoughtLevelOption {
-                id: valid.to_owned(),
-                current_value,
-                choices: parse_option_values(entry, 32),
-            });
+            found_thought = parse_select_option(entry, id);
+        }
+        if idx < 64 && found_model.is_none() && (category == Some("model") || id == "model") {
+            found_model = parse_select_option(entry, id);
         }
         if category == Some("mode") || id == "mode" || (track_hermes_edit && id == hermes_id) {
             if !matches!(found_mode, ConfigModeOption::Absent) {
@@ -304,6 +312,7 @@ pub(super) fn update_config_options(
         }
     }
     state.thought_level = found_thought;
+    state.model_option = found_model;
     if saw_duplicate_mode {
         state.duplicate_mode_option = true;
         if policy == ModeOptionPolicy::Enforce {

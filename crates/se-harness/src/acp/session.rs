@@ -120,7 +120,7 @@ enum ModePolicy {
 }
 
 #[derive(Clone, Debug)]
-struct ThoughtLevelOption {
+struct SelectConfigOption {
     id: String,
     current_value: Option<String>,
     choices: Vec<String>,
@@ -137,7 +137,8 @@ struct State {
     available_modes: Option<Vec<String>>,
     mode_mirror: Option<mode::ActiveModeMirror>,
     duplicate_mode_option: bool,
-    thought_level: Option<ThoughtLevelOption>,
+    thought_level: Option<SelectConfigOption>,
+    model_option: Option<SelectConfigOption>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,
     open: OpenPhase,
