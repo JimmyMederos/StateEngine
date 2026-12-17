@@ -370,7 +370,7 @@ impl Session {
             .request(
                 "session/set_model",
                 json!({"sessionId": conversation, "modelId": model}),
-                remaining(&cx, until)?,
+                remaining(&cx, until).map_err(|err| self.fail_and_return(err))?,
             )
             .await
         {
@@ -384,7 +384,9 @@ impl Session {
             }
             return Err(self.fail_and_return(err));
         }
-        self.synchronize(until).await?;
+        self.synchronize(until)
+            .await
+            .map_err(|err| self.fail_and_return(err))?;
         ready(&*self.lock()?)?;
         Ok(())
     }
@@ -424,7 +426,7 @@ impl Session {
             .request(
                 "session/set_config_option",
                 json!({"sessionId": conversation, "configId": spec.id, "value": effort}),
-                remaining(&cx, until)?,
+                remaining(&cx, until).map_err(|err| self.fail_and_return(err))?,
             )
             .await
         {

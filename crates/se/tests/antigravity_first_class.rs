@@ -130,8 +130,11 @@ for line in sys.stdin:
                 },
             }
     elif method == "session/set_mode":
-        current_mode = params.get("modeId", current_mode)
-        resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        if os.path.exists(os.path.join(os.path.dirname(__file__), "fail_set_mode_32000")):
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "mode rejected"}}
+        else:
+            current_mode = params.get("modeId", current_mode)
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
     elif method == "session/set_model":
         resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
     elif method == "session/set_config_option":
@@ -376,60 +379,75 @@ fn antigravity_locked_fails_closed_and_unauth_surfaces_login_remedy_even_with_am
             &repo.display().to_string(),
             "--harness",
             "antigravity",
+            "--preset",
+            "default",
         ],
         &[],
     )?;
     // Ambient GCP vars without AGY_ADC_AUTH=true must NOT hijack auth into failing ADC.
-    let _up = run_json(
+    let unauth = run_failed_launch(
         &home,
         &repo,
         &bin_dir,
-        &["up"],
         &[
             ("GOOGLE_CLOUD_PROJECT", "ambient-project"),
             ("GOOGLE_CLOUD_LOCATION", "us-central1"),
         ],
     )?;
-    let mut launch = isolated_se(&home, &repo, &bin_dir)?;
-    launch.args(["launch", "main", "--detach"]);
-    let out = launch.output()?;
-    assert!(!out.status.success(), "unauthenticated launch must fail");
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
     assert!(
-        combined.contains("agy login") && combined.contains("GEMINI_API_KEY"),
-        "expected Antigravity auth remedy in output:\n{combined}"
+        unauth.contains("agy login") && unauth.contains("GEMINI_API_KEY"),
+        "expected Antigravity auth remedy in output:\n{unauth}"
     );
-    let _down = run_json(&home, &repo, &bin_dir, &["down"], &[])?;
 
     // Explicit AGY_ADC_AUTH=true whose authenticate fails with -32603 also gets the login remedy.
-    let _up_adc = run_json(
+    let adc = run_failed_launch(
         &home,
         &repo,
         &bin_dir,
-        &["up"],
         &[
             ("AGY_ADC_AUTH", "true"),
             ("GOOGLE_CLOUD_PROJECT", "ambient-project"),
             ("GOOGLE_CLOUD_LOCATION", "us-central1"),
         ],
     )?;
-    let mut launch_adc = isolated_se(&home, &repo, &bin_dir)?;
-    launch_adc.args(["launch", "main", "--detach"]);
-    let out_adc = launch_adc.output()?;
-    assert!(!out_adc.status.success(), "failed ADC auth must fail");
-    let combined_adc = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out_adc.stdout),
-        String::from_utf8_lossy(&out_adc.stderr)
-    );
     assert!(
-        combined_adc.contains("agy login") && combined_adc.contains("AGY_ADC_AUTH=true"),
-        "expected Antigravity auth remedy on failed ADC authenticate:\n{combined_adc}"
+        adc.contains("agy login") && adc.contains("AGY_ADC_AUTH=true"),
+        "expected Antigravity auth remedy on failed ADC authenticate:\n{adc}"
     );
-    let _down2 = run_json(&home, &repo, &bin_dir, &["down"], &[])?;
+
+    // A -32000 error from session/set_mode must NOT attach the agy login remedy.
+    let marker = bin_dir.join("fail_set_mode_32000");
+    fs::write(&marker, "1")?;
+    let set_mode = run_failed_launch(
+        &home,
+        &repo,
+        &bin_dir,
+        &[("GEMINI_API_KEY", "test-api-key-only")],
+    );
+    let _ = fs::remove_file(&marker);
+    let set_mode = set_mode?;
+    assert!(
+        !set_mode.contains("agy login"),
+        "session/set_mode -32000 must not attach agy login remedy:\n{set_mode}"
+    );
     Ok(())
+}
+
+fn run_failed_launch(
+    home: &Path,
+    repo: &Path,
+    bin_dir: &Path,
+    up_env: &[(&str, &str)],
+) -> Result<String, Box<dyn std::error::Error>> {
+    let _up = run_json(home, repo, bin_dir, &["up"], up_env)?;
+    let mut launch = isolated_se(home, repo, bin_dir)?;
+    launch.args(["launch", "main", "--detach"]);
+    let out = launch.output()?;
+    let _down = run_json(home, repo, bin_dir, &["down"], &[])?;
+    assert!(!out.status.success(), "expected launch to fail");
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
 }

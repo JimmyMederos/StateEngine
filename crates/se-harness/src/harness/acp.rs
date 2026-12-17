@@ -166,11 +166,10 @@ fn looks_like_antigravity(harness: Option<&str>, advertised_auth: &[String]) -> 
 }
 
 fn is_open_auth_failure(err: &SeError) -> bool {
-    crate::acp::is_auth_required_error(err)
-        || err
-            .body
-            .message()
-            .starts_with("Cannot read ACP authentication:")
+    let msg = err.body.message();
+    msg.starts_with("Cannot read ACP authentication:")
+        || (msg.starts_with("Cannot read ACP operation:")
+            && crate::acp::is_auth_required_error(err))
 }
 impl AcpHarness {
     pub fn new(

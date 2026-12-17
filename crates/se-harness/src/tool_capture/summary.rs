@@ -3,18 +3,19 @@
 use super::redact::{self, MAX_DETAIL_BYTES, cap_utf8, is_sensitive_key};
 use serde_json::{Map, Value};
 
-pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
+const RAW_COMMAND_KEYS_NORM: [&str; 3] = ["command", "commandline", "cmd"];
 
 use super::workspace_targets::{
-    PATH_KEYS_NORM, UniquePaths, extract_patch_paths, matches_any_norm,
+    PATCH_KEYS_NORM, UniquePaths, collect_display_targets, eq_key_norm, matches_any_norm,
 };
-
-const DISPLAY_DIR_KEYS_NORM: [&str; 3] = ["directory", "directorypath", "parentdir"];
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
         .and_then(Value::as_object)
-        .is_some_and(|raw| RAW_COMMAND_KEYS.iter().any(|k| raw.contains_key(*k)))
+        .is_some_and(|raw| {
+            raw.keys()
+                .any(|k| matches_any_norm(k, &RAW_COMMAND_KEYS_NORM))
+        })
 }
 
 fn parse_command_value(value: &Value) -> Option<String> {
@@ -38,10 +39,10 @@ fn parse_command_value(value: &Value) -> Option<String> {
 pub(crate) fn raw_command(tool: &Value) -> Option<String> {
     let raw = tool.get("rawInput").and_then(Value::as_object)?;
     let mut found: Option<String> = None;
-    for key in RAW_COMMAND_KEYS {
-        let Some(value) = raw.get(key) else {
+    for (key, value) in raw {
+        if !matches_any_norm(key, &RAW_COMMAND_KEYS_NORM) {
             continue;
-        };
+        }
         let parsed = parse_command_value(value)?;
         if let Some(prev) = &found {
             if prev != &parsed {
@@ -195,10 +196,20 @@ pub(crate) fn tool_label(tool: &Value) -> String {
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a tool call.
 pub fn describe_tool_call(tool: &Value) -> Option<String> {
-    describe_tool_call_inner(tool).map(|s| cap_utf8(&s, MAX_DETAIL_BYTES))
+    describe_tool_call_prioritized(tool, &[])
 }
 
-fn describe_tool_call_inner(tool: &Value) -> Option<String> {
+/// Build a sanitized, secret-scrubbed, bounded summary of a tool call, placing
+/// any `prioritized` (e.g., outside-workspace) target paths first so capping
+/// cannot drop the path that triggered an Owner approval prompt.
+pub(crate) fn describe_tool_call_prioritized(
+    tool: &Value,
+    prioritized: &[String],
+) -> Option<String> {
+    describe_tool_call_inner(tool, prioritized).map(|s| cap_utf8(&s, MAX_DETAIL_BYTES))
+}
+
+fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<String> {
     let kind = trimmed_str(tool, "kind");
     let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
 
@@ -214,15 +225,26 @@ fn describe_tool_call_inner(tool: &Value) -> Option<String> {
     }
 
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object)
-        && let Some(summary) = describe_code_or_patch(raw)
+        && let Some(summary) = describe_code(raw)
     {
         return Some(summary);
     }
 
-    let paths = collect_paths(tool);
-    if !paths.is_empty() {
-        let prefix = action_prefix(kind, label, "file");
-        let joined = join_capped(&paths, 4);
+    let targets = collect_display_targets(tool);
+    let mut paths = UniquePaths::new();
+    for p in prioritized {
+        paths.push(p);
+    }
+    for p in &targets.paths {
+        paths.push(p);
+    }
+    if !paths.list.is_empty() {
+        let prefix = if targets.has_patch {
+            "patch".to_owned()
+        } else {
+            action_prefix(kind, label, "file")
+        };
+        let joined = join_capped(&paths.list, 4);
         let clean = sanitize_refusal_detail(&joined);
         if !clean.is_empty() {
             return Some(format!("{prefix}: {clean}"));
@@ -230,6 +252,9 @@ fn describe_tool_call_inner(tool: &Value) -> Option<String> {
     }
 
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
+        if let Some(summary) = describe_unparsed_patch(raw) {
+            return Some(summary);
+        }
         if let Some(summary) = describe_url_or_query(raw, kind, label) {
             return Some(summary);
         }
@@ -297,9 +322,10 @@ fn base_label(kind: Option<&str>, label: Option<&str>) -> String {
     }
 }
 
-fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
-    for key in ["code", "script"] {
-        if let Some(src) = raw.get(key).and_then(Value::as_str).map(str::trim)
+fn describe_code(raw: &Map<String, Value>) -> Option<String> {
+    for (key, value) in raw {
+        if matches_any_norm(key, &["code", "script"])
+            && let Some(src) = value.as_str().map(str::trim)
             && !src.is_empty()
         {
             let clean = sanitize_refusal_detail(src);
@@ -308,23 +334,21 @@ fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
             }
         }
     }
-    for (key, value) in raw {
-        if matches_any_norm(key, &["patchtext", "patch", "diff"])
+    None
+}
+
+fn first_unparsed_patch_line(obj: &Map<String, Value>) -> Option<String> {
+    for (key, value) in obj {
+        if matches_any_norm(key, &PATCH_KEYS_NORM)
             && let Some(patch) = value.as_str().map(str::trim)
             && !patch.is_empty()
         {
-            let files = extract_patch_paths(patch);
-            let detail = if !files.is_empty() {
-                join_capped(&files, 4)
-            } else {
-                patch
-                    .lines()
-                    .map(str::trim)
-                    .find(|l| !l.is_empty())
-                    .unwrap_or(patch)
-                    .to_owned()
-            };
-            let clean = sanitize_refusal_detail(&detail);
+            let detail = patch
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(patch);
+            let clean = sanitize_refusal_detail(detail);
             if !clean.is_empty() {
                 return Some(format!("patch: {clean}"));
             }
@@ -333,49 +357,19 @@ fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
     None
 }
 
-fn collect_paths(tool: &Value) -> Vec<String> {
-    let mut out = UniquePaths::new();
-    if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
-        for (key, value) in raw {
-            if matches_any_norm(key, &PATH_KEYS_NORM)
-                && let Some(val) = value.as_str()
-            {
-                out.push(val);
-            }
-        }
-        if out.list.is_empty() {
-            for (key, value) in raw {
-                if matches_any_norm(key, &DISPLAY_DIR_KEYS_NORM)
-                    && let Some(val) = value.as_str()
-                {
-                    out.push(val);
-                }
-            }
-        }
+fn describe_unparsed_patch(raw: &Map<String, Value>) -> Option<String> {
+    if let Some(found) = first_unparsed_patch_line(raw) {
+        return Some(found);
     }
-    for loc in tool
-        .get("locations")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(val) = loc.get("path").and_then(Value::as_str) {
-            out.push(val);
-        }
-    }
-    for item in tool
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if item.get("type").and_then(Value::as_str) == Some("diff")
-            && let Some(val) = item.get("path").and_then(Value::as_str)
+    for (key, args) in raw {
+        if eq_key_norm(key, "arguments")
+            && let Some(args_obj) = args.as_object()
+            && let Some(found) = first_unparsed_patch_line(args_obj)
         {
-            out.push(val);
+            return Some(found);
         }
     }
-    out.list
+    None
 }
 
 fn describe_url_or_query(
@@ -383,8 +377,9 @@ fn describe_url_or_query(
     kind: Option<&str>,
     label: Option<&str>,
 ) -> Option<String> {
-    for key in ["url", "uri", "Url", "Uri"] {
-        if let Some(val) = raw.get(key).and_then(Value::as_str).map(str::trim)
+    for (key, value) in raw {
+        if matches_any_norm(key, &["url", "uri"])
+            && let Some(val) = value.as_str().map(str::trim)
             && !val.is_empty()
         {
             let prefix = action_prefix(kind, label, "fetch");
@@ -394,8 +389,9 @@ fn describe_url_or_query(
             }
         }
     }
-    for key in ["query", "pattern", "Query", "Pattern"] {
-        if let Some(val) = raw.get(key).and_then(Value::as_str).map(str::trim)
+    for (key, value) in raw {
+        if matches_any_norm(key, &["query", "pattern"])
+            && let Some(val) = value.as_str().map(str::trim)
             && !val.is_empty()
         {
             let prefix = action_prefix(kind, label, "search");
@@ -410,11 +406,10 @@ fn describe_url_or_query(
 
 fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<String> {
     let mut parts = Vec::new();
-    let has_non_cwd = raw
-        .keys()
-        .any(|k| !matches!(k.as_str(), "cwd" | "workdir" | "Cwd" | "WorkingDirectory"));
+    let is_cwd = |k: &str| matches_any_norm(k, &["cwd", "workdir", "workingdirectory"]);
+    let has_non_cwd = raw.keys().any(|k| !is_cwd(k));
     for (key, value) in raw {
-        if has_non_cwd && matches!(key.as_str(), "cwd" | "workdir" | "Cwd" | "WorkingDirectory") {
+        if has_non_cwd && is_cwd(key) {
             continue;
         }
         let formatted = if is_sensitive_key(key) {

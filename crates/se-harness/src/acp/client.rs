@@ -60,6 +60,11 @@ impl Refusal {
 pub(crate) type Outcome = Result<Value, Refusal>;
 
 /// The client side of one ACP conversation.
+pub(super) struct WorkspaceOutcome {
+    pub(super) check: super::permission::WorkspaceCheck,
+    pub(super) outside_targets: Vec<String>,
+}
+
 pub(super) struct Client {
     /// Whether this session's profile permits workspace writes.
     access: WorkspaceAccess,
@@ -187,35 +192,58 @@ impl Client {
 
     /// When `policy` requires a workspace check for a parsed `tool`, verify off
     /// Tokio workers within a bounded timeout that every target stays inside
-    /// the bound workspace.
+    /// the bound workspace, returning any outside targets so approval summaries
+    /// surface them first.
     pub(super) async fn check_tool_workspace(
         &self,
         policy: super::permission::PermissionPolicy,
         tool: &Value,
-    ) -> super::permission::WorkspaceCheck {
+    ) -> WorkspaceOutcome {
         use super::permission::WorkspaceCheck;
-        if !policy.needs_workspace_check(tool) {
-            return WorkspaceCheck::NotRequired;
-        }
-        let crate::tool_capture::workspace_targets::TargetExtraction::Verified(paths) =
-            crate::tool_capture::workspace_targets::extract_target_paths(tool)
-        else {
-            return WorkspaceCheck::OutsideOrUnverified;
+        use crate::tool_capture::workspace_targets::{
+            TargetExtraction, collect_display_targets, extract_target_paths,
         };
-        let Some(workspace) = self
+        if !policy.needs_workspace_check(tool) {
+            return WorkspaceOutcome {
+                check: WorkspaceCheck::NotRequired,
+                outside_targets: Vec::new(),
+            };
+        }
+        let workspace = self
             .workspace
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()))
-        else {
-            return WorkspaceCheck::OutsideOrUnverified;
+            .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()));
+        let (verified, candidates) = match extract_target_paths(tool) {
+            TargetExtraction::Verified(paths) => (true, paths),
+            TargetExtraction::Unverifiable => (false, collect_display_targets(tool).paths),
+        };
+        let Some(workspace) = workspace else {
+            return WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: candidates.into_iter().take(4).collect(),
+            };
         };
         let check = tokio::task::spawn_blocking(move || {
-            paths.iter().all(|p| workspace.contains_target_path(p))
+            candidates
+                .into_iter()
+                .filter(|p| !workspace.contains_target_path(p))
+                .take(4)
+                .collect::<Vec<_>>()
         });
         match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
-            Ok(Ok(true)) => WorkspaceCheck::Contained,
-            _ => WorkspaceCheck::OutsideOrUnverified,
+            Ok(Ok(outside)) if verified && outside.is_empty() => WorkspaceOutcome {
+                check: WorkspaceCheck::Contained,
+                outside_targets: Vec::new(),
+            },
+            Ok(Ok(outside)) => WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: outside,
+            },
+            _ => WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: Vec::new(),
+            },
         }
     }
 

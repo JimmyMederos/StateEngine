@@ -175,10 +175,12 @@ impl Session {
             ensure_permission_slot(&state, &id)?;
             Permission::parse(0, id, &params)?
         };
-        let ws = self
+        let ws_outcome = self
             .client
             .check_tool_workspace(self.policy, &permission.view.tool)
             .await;
+        permission.prioritized_targets = ws_outcome.outside_targets;
+        let ws = ws_outcome.check;
         let immediate = {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -275,7 +277,9 @@ impl Session {
             .ok_or_else(|| failure("ACP update", "update absent"))?;
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update") => update_mode(&mut state, update)?,
-            Some("config_option_update") => update_config_options(&mut state, update, true)?,
+            Some("config_option_update") => {
+                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce)?;
+            }
             Some("usage_update") => update_usage(&mut state, update),
             _ => {}
         }
@@ -331,7 +335,7 @@ impl Session {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
             "session/set_model" | "session/set_config_option" => {
-                update_config_options(&mut state, &result, true)?;
+                let _ = update_config_options(&mut state, &result, ModeOptionPolicy::Enforce)?;
             }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
@@ -380,16 +384,22 @@ fn update_mode(state: &mut State, update: &Value) -> Result<()> {
     observe_mode(state, mode)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ModeOptionPolicy {
+    ObserveOnly,
+    Enforce,
+}
+
 fn update_config_options(
     state: &mut State,
     container: &Value,
-    enforce_mode_option: bool,
-) -> Result<()> {
+    policy: ModeOptionPolicy,
+) -> Result<Option<Option<String>>> {
     let Some(options) = container.get("configOptions").and_then(Value::as_array) else {
-        return Ok(());
+        return Ok(None);
     };
     let mut found_thought = None;
-    let mut found_mode = None;
+    let mut found_mode: Option<Option<String>> = None;
     for entry in options.iter().take(64) {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
@@ -419,16 +429,22 @@ fn update_config_options(
                 choices,
             });
         }
-        if enforce_mode_option && found_mode.is_none() && (category == Some("mode") || id == "mode")
-        {
-            found_mode = Some(entry.get("currentValue").and_then(Value::as_str));
+        if found_mode.is_none() && (category == Some("mode") || id == "mode") {
+            found_mode = Some(
+                entry
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
         }
     }
     state.thought_level = found_thought;
-    if let Some(mode) = found_mode {
-        observe_mode(state, mode)?;
+    if policy == ModeOptionPolicy::Enforce
+        && let Some(mode) = found_mode.as_ref()
+    {
+        observe_mode(state, mode.as_deref())?;
     }
-    Ok(())
+    Ok(found_mode)
 }
 
 /// `used` is what the session's context holds and `size` its whole window; both
@@ -594,8 +610,20 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
                 .filter_map(|id| valid_id(id).ok().map(str::to_owned))
                 .collect()
         });
-    update_config_options(state, &result, false)?;
-    state.current_mode = mode.map(str::to_owned);
+    let config_mode =
+        update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)?.flatten();
+    if let Some(cm) = config_mode.as_deref() {
+        valid_id(cm)?;
+        if let Some(m) = mode
+            && m != cm
+        {
+            return Err(failure(
+                "ACP session",
+                "response modes and mode config option disagree",
+            ));
+        }
+    }
+    state.current_mode = mode.map(str::to_owned).or(config_mode);
     state.replay.clear();
     state.replay_bytes = 0;
     state.open = OpenPhase::Established { conversation };

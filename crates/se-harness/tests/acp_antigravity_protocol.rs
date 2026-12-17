@@ -445,6 +445,44 @@ async fn open_with_auth_retries_session_load_and_rejects_second_32000_or_auth_er
         "{}",
         err2.body.message()
     );
+    verify_second_32000_does_not_loop().await
+}
+
+async fn verify_second_32000_does_not_loop() -> Check {
+    let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io, &session).await?;
+    let s = session.clone();
+    let c = cx()?;
+    let op = tokio::spawn(async move {
+        s.open_with_request(
+            OpenRequest {
+                cwd: "/synthetic/workspace",
+                mcp_servers: vec![],
+                previous: None,
+                required_mode: "",
+                unadvertised_http_mcp: false,
+                auth_method: Some("gemini-api-key"),
+            },
+            c,
+        )
+        .await
+    });
+    let r1 = io.write(1).await?;
+    assert_eq!(r1["method"], "session/new");
+    io.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32000, "message": "Authentication required"}}))?;
+    let r2 = io.write(2).await?;
+    assert_eq!(r2["method"], "authenticate");
+    io.emit(json!({"jsonrpc": "2.0", "id": r2["id"], "result": {}}))?;
+    let r3 = io.write(3).await?;
+    assert_eq!(r3["method"], "session/new");
+    io.emit(json!({"jsonrpc": "2.0", "id": r3["id"], "error": {"code": -32000, "message": "Authentication required"}}))?;
+    let err = op.await?.err().ok_or("second -32000 must fail closed")?;
+    assert!(
+        err.body.message().starts_with("Cannot read ACP operation:")
+            && err.body.message().contains("-32000"),
+        "{}",
+        err.body.message()
+    );
     Ok(())
 }
 
@@ -732,6 +770,59 @@ async fn wait_for_pending_approvals(session: &Session, expected: usize, req_id: 
     }
 }
 
+fn outside_bypass_cases(
+    in_str: &str,
+    out_str: &str,
+) -> Vec<(&'static str, &'static str, Value, Option<Value>)> {
+    vec![
+        (
+            "perm-to",
+            "move",
+            json!({"Path": in_str, "To": out_str}),
+            None,
+        ),
+        (
+            "perm-target",
+            "move",
+            json!({"Path": in_str, "Target": out_str}),
+            None,
+        ),
+        (
+            "perm-dest",
+            "move",
+            json!({"Path": in_str, "Dest": out_str}),
+            None,
+        ),
+        (
+            "perm-args",
+            "edit",
+            json!({"Arguments": {"Path": out_str}}),
+            Some(json!([{"path": in_str}])),
+        ),
+        (
+            "perm-diff-nohdr",
+            "edit",
+            json!({"path": out_str, "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
+            None,
+        ),
+        (
+            "perm-diff-insidehdr",
+            "edit",
+            json!({"path": out_str, "diff": "--- a/inside.txt\n+++ b/inside.txt\n@@ -1 +1 @@\n-old\n+new\n"}),
+            None,
+        ),
+        (
+            "perm-many-paths",
+            "move",
+            json!({
+                "paths": ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"],
+                "To": out_str
+            }),
+            None,
+        ),
+    ]
+}
+
 #[tokio::test]
 async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Check {
     let nonce = std::time::SystemTime::now()
@@ -785,32 +876,10 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
     assert_eq!(allow_resp["id"], "perm-in");
     assert_eq!(allow_resp["result"]["outcome"]["optionId"], "allow");
 
-    let bypass_cases = [
-        (
-            "perm-to",
-            "move",
-            json!({"Path": inside.display().to_string(), "To": outside.display().to_string()}),
-            None,
-        ),
-        (
-            "perm-target",
-            "move",
-            json!({"Path": inside.display().to_string(), "Target": outside.display().to_string()}),
-            None,
-        ),
-        (
-            "perm-dest",
-            "move",
-            json!({"Path": inside.display().to_string(), "Dest": outside.display().to_string()}),
-            None,
-        ),
-        (
-            "perm-args",
-            "edit",
-            json!({"Arguments": {"Path": outside.display().to_string()}}),
-            Some(json!([{"path": inside.display().to_string()}])),
-        ),
-    ];
+    let in_str = inside.display().to_string();
+    let out_str = outside.display().to_string();
+    let bypass_cases = outside_bypass_cases(&in_str, &out_str);
+    let total = bypass_cases.len();
     for (idx, (req_id, kind, raw_input, locations)) in bypass_cases.into_iter().enumerate() {
         let mut tool_call = json!({
             "toolCallId": format!("tc-{idx}"),
@@ -824,6 +893,47 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
         emit_permission_request(&io, req_id, tool_call)?;
         wait_for_pending_approvals(&session, idx + 1, req_id).await?;
     }
-    assert_eq!(session.pending_approvals()?.len(), 4);
+    let pending = session.pending_approvals()?;
+    assert_eq!(pending.len(), total);
+    for approval in &pending {
+        assert!(
+            approval.summary.contains(&out_str),
+            "approval {} summary hid outside path {out_str}: {}",
+            approval.harness_request_id,
+            approval.summary
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn response_session_rejects_contradictory_modes_and_config_option() -> Check {
+    let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io, &session).await?;
+    let s = session.clone();
+    let c = cx()?;
+    let op = tokio::spawn(async move {
+        s.open("/synthetic/workspace", vec![], None, "default", false, c)
+            .await
+    });
+    let req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "sessionId": "agy-conflict-1",
+            "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}, {"id": "auto"}]},
+            "configOptions": [{"id": "mode", "category": "mode", "currentValue": "auto"}]
+        }
+    }))?;
+    let err = op
+        .await?
+        .err()
+        .ok_or("contradictory modes and configOptions must fail closed")?;
+    assert!(
+        err.body.message().contains("disagree"),
+        "{}",
+        err.body.message()
+    );
     Ok(())
 }

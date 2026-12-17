@@ -26,6 +26,8 @@ const BASE_DIR_KEYS_NORM: [&str; 7] = [
 
 const TARGET_DIR_KEYS_NORM: [&str; 4] = ["directory", "directorypath", "parentdir", "dir"];
 
+pub(crate) const PATCH_KEYS_NORM: [&str; 3] = ["patchtext", "patch", "diff"];
+
 const TARGET_MOVE_KEYS_NORM: [&str; 12] = [
     "oldpath",
     "newpath",
@@ -425,7 +427,7 @@ fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool 
                 }
             }
         }
-        if matches_any_norm(key, &["patchtext", "patch", "diff"]) && !val.is_null() {
+        if matches_any_norm(key, &PATCH_KEYS_NORM) && !val.is_null() {
             let Some(patch) = val.as_str() else {
                 return false;
             };
@@ -465,4 +467,116 @@ fn collect_array_path_item(item: &Value, acc: &mut Extracted) -> bool {
         return false;
     }
     f_path || f_move || f_dir
+}
+
+/// Best-effort display targets collected with the same normalized key set and
+/// traversal rules used by `extract_target_paths`, so approval summaries cannot
+/// hide outside targets recognized by enforcement.
+pub(crate) struct DisplayTargets {
+    pub(crate) paths: Vec<String>,
+    pub(crate) has_patch: bool,
+}
+
+pub(crate) fn collect_display_targets(tool: &Value) -> DisplayTargets {
+    let mut targets = UniquePaths::new();
+    let mut dirs = UniquePaths::new();
+    let mut has_patch = false;
+    if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
+        collect_display_object(raw, &mut targets, &mut dirs, &mut has_patch);
+        for (key, args) in raw {
+            if eq_key_norm(key, "arguments")
+                && let Some(args_obj) = args.as_object()
+            {
+                collect_display_object(args_obj, &mut targets, &mut dirs, &mut has_patch);
+            }
+        }
+    }
+    for loc in tool
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(val) = loc.get("path").and_then(Value::as_str) {
+            targets.push(val);
+        }
+    }
+    for item in tool
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) == Some("diff")
+            && let Some(val) = item.get("path").and_then(Value::as_str)
+        {
+            if has_patch && val.contains(", ") {
+                for part in val.split(", ") {
+                    targets.push(part);
+                }
+            } else {
+                targets.push(val);
+            }
+        }
+    }
+    let paths = if targets.list.is_empty() {
+        dirs.list
+    } else {
+        targets.list
+    };
+    DisplayTargets { paths, has_patch }
+}
+
+fn collect_display_object(
+    obj: &Map<String, Value>,
+    targets: &mut UniquePaths,
+    dirs: &mut UniquePaths,
+    has_patch: &mut bool,
+) {
+    for (key, val) in obj {
+        if matches_any_norm(key, &PATH_KEYS_NORM) || matches_any_norm(key, &TARGET_MOVE_KEYS_NORM) {
+            if let Some(s) = val.as_str() {
+                targets.push(s);
+            }
+        } else if matches_any_norm(key, &TARGET_DIR_KEYS_NORM) {
+            if let Some(s) = val.as_str() {
+                dirs.push(s);
+            }
+        } else if matches_any_norm(key, &["paths", "files"]) {
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    collect_display_array_item(item, targets, dirs);
+                }
+            }
+        } else if matches_any_norm(key, &PATCH_KEYS_NORM)
+            && let Some(patch) = val.as_str()
+            && !patch.trim().is_empty()
+        {
+            *has_patch = true;
+            for p in extract_patch_paths(patch) {
+                targets.push(&p);
+            }
+        }
+    }
+}
+
+fn collect_display_array_item(item: &Value, targets: &mut UniquePaths, dirs: &mut UniquePaths) {
+    if let Some(s) = item.as_str() {
+        targets.push(s);
+        return;
+    }
+    let Some(obj) = item.as_object() else {
+        return;
+    };
+    for (key, val) in obj {
+        if matches_any_norm(key, &PATH_KEYS_NORM) || matches_any_norm(key, &TARGET_MOVE_KEYS_NORM) {
+            if let Some(s) = val.as_str() {
+                targets.push(s);
+            }
+        } else if matches_any_norm(key, &TARGET_DIR_KEYS_NORM)
+            && let Some(s) = val.as_str()
+        {
+            dirs.push(s);
+        }
+    }
 }
