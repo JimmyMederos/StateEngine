@@ -221,7 +221,7 @@ impl LaunchCoordinator {
         work: &mut Work,
         plan: &LaunchPlan,
         invocation: ProviderInvocation,
-        qualified: Qualified,
+        mut qualified: Qualified,
         reservation: LaunchReservation,
         deadline: &Deadline,
     ) -> Result<PreparedScope> {
@@ -239,7 +239,7 @@ impl LaunchCoordinator {
                 .await?,
             )
         } else {
-            None
+            qualified.command.custody.take()
         };
         let provider_pipes =
             qualified.mode.is_headless() || plan.profile.provider == se_store::Provider::Codex;

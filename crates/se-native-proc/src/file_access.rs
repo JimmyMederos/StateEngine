@@ -83,21 +83,31 @@ pub fn directory_contains(root: &Path, path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Read one no-follow open below `root`, refusing a file replaced meanwhile.
-fn read_retained<T>(
+/// Read one no-follow open below `root`, returning `Ok(None)` when absent and
+/// refusing a file replaced while being read.
+pub fn read_retained_in_root<T>(
     root: &NativeSourceRoot,
     name: &str,
     read: impl FnOnce(&mut NativeRootFile<'_>) -> io::Result<T>,
-) -> io::Result<T> {
-    let mut file = root
-        .open_relative(name)?
-        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+) -> io::Result<Option<T>> {
+    let Some(mut file) = root.open_relative(name)? else {
+        return Ok(None);
+    };
     let before = file.opened_revision();
     let value = read(&mut file)?;
     if before != file.revision()? || !file.validate_name()? {
         return Err(io::Error::other("installed file changed while being read"));
     }
-    Ok(value)
+    Ok(Some(value))
+}
+
+/// Read one no-follow open below `root`, refusing absence or concurrent replacement.
+fn read_retained<T>(
+    root: &NativeSourceRoot,
+    name: &str,
+    read: impl FnOnce(&mut NativeRootFile<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    read_retained_in_root(root, name, read)?.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
 }
 
 /// Refuse oversized metadata rather than parsing a silently truncated prefix.

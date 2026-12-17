@@ -19,21 +19,29 @@ mod windows_executable;
 pub struct ProviderExecutable {
     pub executable: PathBuf,
     pub package: Option<PackageLaunch>,
+    pub custody: Option<se_proc::NativeExecutableInvocation>,
 }
 impl ProviderExecutable {
     pub fn direct(executable: PathBuf) -> Self {
         Self {
             executable,
             package: None,
+            custody: None,
         }
     }
-    fn packaged(executable: PathBuf, root: Option<PathBuf>, launcher: &Path) -> io::Result<Self> {
+    fn packaged(
+        executable: PathBuf,
+        root: Option<PathBuf>,
+        custody: Option<se_proc::NativeExecutableInvocation>,
+        launcher: &Path,
+    ) -> io::Result<Self> {
         let package = root
             .map(|root| PackageLaunch::observe(root, &executable, launcher))
             .transpose()?;
         Ok(Self {
             executable,
             package,
+            custody,
         })
     }
 }
@@ -46,8 +54,10 @@ pub fn package_launch(
 ) -> io::Result<Option<ProviderExecutable>> {
     #[cfg(windows)]
     {
-        windows_executable::resolve_package(path, Some(provider))?
-            .map(|(image, root)| ProviderExecutable::packaged(image, root, path))
+        windows_executable::resolve_launch(path, Some(provider))?
+            .map(|found| {
+                ProviderExecutable::packaged(found.executable, found.package, found.custody, path)
+            })
             .transpose()
     }
     #[cfg(unix)]
@@ -57,7 +67,7 @@ pub fn package_launch(
             Ok(metadata) if metadata.is_file() => match unix_executable::packaged_codex(path)? {
                 Some((image, root)) => {
                     se_proc::file_access::require_executable_access(&image)?;
-                    ProviderExecutable::packaged(image, Some(root), path).map(Some)
+                    ProviderExecutable::packaged(image, Some(root), None, path).map(Some)
                 }
                 None => {
                     se_proc::file_access::require_executable_access(path)?;

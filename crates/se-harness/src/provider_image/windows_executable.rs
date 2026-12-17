@@ -68,10 +68,12 @@ fn native_image(path: &Path) -> io::Result<bool> {
     Ok(native)
 }
 
-struct ResolvedImage {
-    executable: PathBuf,
-    package: Option<PathBuf>,
+pub(crate) struct ResolvedImage {
+    pub(crate) executable: PathBuf,
+    pub(crate) package: Option<PathBuf>,
     setup_command: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) custody: Option<se_proc::NativeExecutableInvocation>,
 }
 
 impl ResolvedImage {
@@ -80,6 +82,8 @@ impl ResolvedImage {
             executable,
             package: None,
             setup_command: None,
+            #[cfg(windows)]
+            custody: None,
         }
     }
 }
@@ -103,7 +107,19 @@ pub(crate) fn resolve_package(
     path: &Path,
     provider: Option<Provider>,
 ) -> io::Result<Option<(PathBuf, Option<PathBuf>)>> {
-    resolve_image(path, provider).map(|value| value.map(|found| (found.executable, found.package)))
+    #[cfg(windows)]
+    let found = resolve_launch(path, provider)?;
+    #[cfg(not(windows))]
+    let found = resolve_image(path, provider)?;
+    Ok(found.map(|found| (found.executable, found.package)))
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_launch(
+    path: &Path,
+    provider: Option<Provider>,
+) -> io::Result<Option<ResolvedImage>> {
+    resolve_image(path, provider)
 }
 
 fn canonicalize_existing(path: &Path) -> io::Result<Option<PathBuf>> {
@@ -207,6 +223,8 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
                 executable,
                 package: Some(package),
                 setup_command: None,
+                #[cfg(windows)]
+                custody: None,
             }));
         }
     }
@@ -381,44 +399,33 @@ fn muse_launcher_image(path: &Path) -> io::Result<Option<ResolvedImage>> {
     let Some(launcher) = launcher_file(path, true)? else {
         return Ok(None);
     };
-    let Some(canonical_launcher) = canonicalize_existing(&launcher)? else {
+    let setup_command = match se_proc::canonicalize_path(&launcher) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(prefix) = setup_command.parent() else {
         return Ok(None);
     };
-    let Some(prefix) = canonical_launcher.parent() else {
+    let Some((executable, _custody)) = muse_image(prefix)? else {
         return Ok(None);
     };
-    let Some(executable) = muse_image(prefix)? else {
-        return Ok(None);
-    };
-    let setup_command = se_proc::canonicalize_path(&canonical_launcher)?;
     Ok(Some(ResolvedImage {
         executable,
         package: None,
         setup_command: Some(setup_command),
+        #[cfg(windows)]
+        custody: _custody,
     }))
 }
 
-fn read_retained_in_root<T>(
-    root: &se_proc::NativeSourceRoot,
-    name: &str,
-    read: impl FnOnce(&mut se_proc::NativeRootFile<'_>) -> io::Result<T>,
-) -> io::Result<Option<T>> {
-    let Some(mut file) = root.open_relative(name)? else {
-        return Ok(None);
-    };
-    let before = file.opened_revision();
-    let value = read(&mut file)?;
-    if before != file.revision()? || !file.validate_name()? {
-        return Err(io::Error::other("installed file changed while being read"));
-    }
-    Ok(Some(value))
-}
+#[cfg(windows)]
+type MuseImage = (PathBuf, Option<se_proc::NativeExecutableInvocation>);
+#[cfg(not(windows))]
+type MuseImage = (PathBuf, ());
 
-fn muse_image(prefix: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(canonical_prefix) = canonicalize_existing(prefix)? else {
-        return Ok(None);
-    };
-    let root = match se_proc::NativeSourceRoot::open(&canonical_prefix) {
+fn muse_image(canonical_prefix: &Path) -> io::Result<Option<MuseImage>> {
+    let root = match se_proc::NativeSourceRoot::open(canonical_prefix) {
         Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -430,7 +437,7 @@ fn muse_image(prefix: &Path) -> io::Result<Option<PathBuf>> {
             version_path.display()
         ))
     };
-    let Some(bytes) = read_retained_in_root(&root, ".muse-version", |file| {
+    let Some(bytes) = se_proc::file_access::read_retained_in_root(&root, ".muse-version", |file| {
         if file.opened_revision().size > 128 {
             return Err(bad_version("exceeds the 128-byte Muse version limit"));
         }
@@ -440,6 +447,19 @@ fn muse_image(prefix: &Path) -> io::Result<Option<PathBuf>> {
             return Err(bad_version("exceeds the 128-byte Muse version limit"));
         }
         Ok(bytes)
+    })
+    .map_err(|error| {
+        if error.to_string().contains("reinstall Muse Code") {
+            error
+        } else {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "{} could not be read ({error}); run `muse` once or reinstall Muse Code",
+                    version_path.display()
+                ),
+            )
+        }
     })?
     else {
         return Ok(None);
@@ -451,28 +471,32 @@ fn muse_image(prefix: &Path) -> io::Result<Option<PathBuf>> {
     }
     let binary_name = format!("muse-bin-{version}.exe");
     let image = canonical_prefix.join(&binary_name);
-    let Some(native) = read_retained_in_root(&root, &binary_name, |file| {
+    se_proc::file_access::read_retained_in_root(&root, &binary_name, |file| {
         let mut header = [0; 2];
-        match file.read_exact(&mut header) {
-            Ok(()) => Ok(header == *b"MZ"),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-            Err(error) => Err(error),
+        let native = match file.read_exact(&mut header) {
+            Ok(()) => header == *b"MZ",
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(error) => return Err(error),
+        };
+        if !native {
+            return Err(invalid(format!(
+                "{} has no native Windows image header",
+                image.display()
+            )));
         }
-    })?
-    else {
-        return Ok(None);
-    };
-    if !native {
-        return Err(invalid(format!(
-            "{} has no native Windows image header",
-            image.display()
-        )));
-    }
-    #[cfg(windows)]
-    se_proc::file_access::require_executable_access(&image)?;
-    #[cfg(windows)]
-    let image = se_proc::canonicalize_path(&image)?;
-    Ok(Some(image))
+        #[cfg(windows)]
+        {
+            se_proc::file_access::require_executable_access(&image)?;
+            let canonical = se_proc::canonicalize_path(&image)?;
+            let pin = se_proc::NativeExecutablePin::open(&canonical)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| io::Error::other("Muse executable disappeared during validation"))?;
+            let custody = pin.prepare().map_err(io::Error::other)?;
+            Ok((canonical, Some(custody)))
+        }
+        #[cfg(not(windows))]
+        Ok((image.clone(), ()))
+    })
 }
 
 fn is_ascii_digits(part: &str) -> bool {

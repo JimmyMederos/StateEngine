@@ -581,15 +581,15 @@ fn muse_windows_resolver_rejects_invalid_versions_escapes_and_non_pe() -> Check 
             let err_ver = windows_executable::resolve(&shim_ver, Some(Provider::Acp))
                 .err()
                 .ok_or("escaping .muse-version symlink accepted")?;
+            let msg_ver = err_ver.to_string();
             assert!(
-                matches!(
-                    err_ver.kind(),
-                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
-                ) || err_ver
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("symbolic link"),
-                "unexpected kind={:?} err={err_ver}",
+                msg_ver.contains(".muse-version")
+                    && msg_ver.contains("reinstall Muse Code")
+                    && (matches!(
+                        err_ver.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+                    ) || msg_ver.to_ascii_lowercase().contains("symbolic link")),
+                "unexpected kind={:?} err={msg_ver}",
                 err_ver.kind()
             );
 
@@ -649,8 +649,18 @@ fn muse_setup_command_survives_version_rotation_and_utf8_bom() -> Check {
         let expected_v2 = se_proc::canonicalize_path(&v2)?;
         assert_eq!(
             windows_executable::resolve(&saved, Some(Provider::Acp))?,
-            Some(expected_v2)
+            Some(expected_v2.clone())
         );
+        #[cfg(windows)]
+        {
+            let launch = windows_executable::resolve_launch(&saved, Some(Provider::Acp))?
+                .ok_or("expected resolved muse launch")?;
+            assert_eq!(launch.executable, expected_v2);
+            assert!(
+                launch.custody.is_some(),
+                "expected retained executable custody"
+            );
+        }
 
         // A direct native muse.exe still takes precedence during setup.
         let direct = put(root, "muse.exe", b"MZ native-header fixture")?;

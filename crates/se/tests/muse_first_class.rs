@@ -615,7 +615,10 @@ fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
     fs::create_dir_all(&bin)?;
     fs::write(bin.join("muse.cmd"), "@echo off\r\n")?;
     fs::write(bin.join(".muse-version"), "1.5.0-R11039.1\r\n")?;
-    fs::write(bin.join("muse-bin-1.5.0-R11039.1.exe"), b"MZ muse-v1")?;
+    fs::copy(
+        env!("CARGO_BIN_EXE_se"),
+        bin.join("muse-bin-1.5.0-R11039.1.exe"),
+    )?;
 
     // Locked preset still fails closed on Windows.
     let (ok_lock, out_l, err_l) = run_se(
@@ -670,7 +673,10 @@ fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
     // Simulate Muse self-update removing v1 and writing BOM+CRLF .muse-version for v2.
     fs::remove_file(bin.join("muse-bin-1.5.0-R11039.1.exe"))?;
     fs::write(bin.join(".muse-version"), b"\xef\xbb\xbf1.5.0-R12000.1\r\n")?;
-    fs::write(bin.join("muse-bin-1.5.0-R12000.1.exe"), b"MZ muse-v2")?;
+    fs::copy(
+        env!("CARGO_BIN_EXE_se"),
+        bin.join("muse-bin-1.5.0-R12000.1.exe"),
+    )?;
     let v2 = probe_muse("available")?;
     assert!(
         v2["executable"]
@@ -678,6 +684,27 @@ fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
             .is_some_and(|p| p.ends_with("muse-bin-1.5.0-R12000.1.exe")),
         "v2={v2}"
     );
+
+    // Exercise real launch resolution, NativeExecutablePin custody, creation_guard, and CreateProcessW
+    // against the rotated PE binary (se.exe exits on unknown `acp` subcommand, proving launch reached
+    // the rotated binary rather than failing lookup or executable custody).
+    let (ok_launch, out_launch, err_launch) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "hi", "--detach"],
+        &[],
+    )?;
+    assert!(
+        !ok_launch,
+        "non-ACP PE fixture must fail protocol handshake"
+    );
+    let launch_msg = format!("{out_launch}\n{err_launch}");
+    assert!(
+        !launch_msg.contains("not found") && !launch_msg.contains("custody"),
+        "launch should reach rotated PE binary through custody: {launch_msg}"
+    );
+    let _ = run_se(&home, &repo, &bin, &["down"], &[])?;
 
     // Corrupt .muse-version surfaces actionable refusal rather than silent absence.
     fs::write(bin.join(".muse-version"), b"../evil\r\n")?;
