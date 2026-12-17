@@ -1,5 +1,6 @@
 //! Native Pi RPC (`pi --mode rpc`) stdio transport, session state machine, and
 //! ephemeral per-launch permission/MCP guard extension.
+mod approval;
 mod connection;
 mod events;
 mod extension;

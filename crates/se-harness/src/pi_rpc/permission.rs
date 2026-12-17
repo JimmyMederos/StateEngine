@@ -332,8 +332,8 @@ impl PiPermission {
 
 pub(super) enum PiMcpKind {
     OwnedStateEngine,
-    ExternalOrDecoy,
-    NotMcp,
+    DecoyStateEngine,
+    Other,
 }
 
 fn is_bare_se_tool(rest: &str) -> bool {
@@ -347,7 +347,8 @@ fn is_bare_se_tool(rest: &str) -> bool {
 impl PiPermission {
     /// Classifies MCP tools against this launch's unique `se_<hex>` server
     /// name so a user-configured `"stateengine"` server in `~/.pi/agent/mcp.json`
-    /// cannot match the legacy static prefix in `acp::permission`.
+    /// cannot match `acp::permission`'s legacy static prefix, while genuine
+    /// external MCP servers (e.g. `mcp__github__*`) follow the saved preset.
     pub(super) fn classify_mcp(&self, expected_server: &str) -> PiMcpKind {
         let title = self
             .tool
@@ -360,18 +361,19 @@ impl PiPermission {
             return if is_bare_se_tool(rest) {
                 PiMcpKind::OwnedStateEngine
             } else {
-                PiMcpKind::ExternalOrDecoy
+                PiMcpKind::DecoyStateEngine
             };
         }
-        if title.starts_with("mcp__")
-            || title.starts_with("mcp_")
+        let is_legacy_se = title.starts_with("mcp__stateengine__")
+            || title.starts_with("mcp_stateengine_")
             || title.starts_with("stateengine/")
             || title.starts_with("stateengine:")
             || title.starts_with("stateengine.")
-            || title.starts_with("stateengine_")
-        {
-            return PiMcpKind::ExternalOrDecoy;
+            || is_bare_se_tool(title)
+            || title.eq_ignore_ascii_case("call_mcp_tool");
+        if is_legacy_se {
+            return PiMcpKind::DecoyStateEngine;
         }
-        PiMcpKind::NotMcp
+        PiMcpKind::Other
     }
 }

@@ -78,6 +78,7 @@ enum ScanPhase {
     #[default]
     Pending,
     Active,
+    Complete,
     Invalid,
 }
 
@@ -122,6 +123,10 @@ impl TopLevelScanner {
             }
             if b.is_ascii_whitespace() {
                 continue;
+            }
+            if self.phase == ScanPhase::Complete {
+                self.phase = ScanPhase::Invalid;
+                return;
             }
             if self.phase == ScanPhase::Pending {
                 if b != b'{' {
@@ -209,7 +214,7 @@ impl TopLevelScanner {
                 }
             }
             b'}' | b']' => {
-                if self.depth == 0 {
+                if self.depth == 0 || (self.depth == 1 && b != b'}') {
                     self.phase = ScanPhase::Invalid;
                     return;
                 }
@@ -217,6 +222,9 @@ impl TopLevelScanner {
                     self.levels[self.depth] = LevelState::default();
                 }
                 self.depth -= 1;
+                if self.depth == 0 {
+                    self.phase = ScanPhase::Complete;
+                }
             }
             _ => {}
         }
@@ -248,7 +256,7 @@ impl TopLevelScanner {
     }
 
     fn is_skippable(&self) -> bool {
-        if self.phase != ScanPhase::Active
+        if self.phase != ScanPhase::Complete
             || matches!(self.string, StringState::Inside { .. })
             || self.depth != 0
         {
@@ -474,5 +482,27 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
             kind,
             payload: value,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_trailing_garbage_or_mismatched_brace_is_not_skipped() {
+        let mut frames = Frames::default();
+        let pad = "a".repeat(256);
+        let trailing = format!(r#"{{"type":"tool_execution_update","x":"{pad}"}} trailing"#) + "\n";
+        let out = frames.feed(trailing.as_bytes(), 64);
+        assert!(matches!(out.as_slice(), [Err(_)]));
+
+        let mut frames = Frames::default();
+        let valid = format!(r#"{{"type":"tool_execution_update","x":"{pad}"}}   "#) + "\n";
+        let out = frames.feed(valid.as_bytes(), 64);
+        assert!(matches!(
+            out.as_slice(),
+            [Ok(FrameOutcome::SkippedOversized)]
+        ));
     }
 }

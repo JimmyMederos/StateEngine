@@ -87,7 +87,7 @@ impl Connection {
             .spawn_readers(
                 move || async move { out_conn.drain_stdout().await },
                 move |body| {
-                    let _ = fail_conn.fail(body);
+                    fail_conn.fail(body);
                 },
             )
             .await;
@@ -208,7 +208,7 @@ impl Connection {
         let owned = Arc::clone(self);
         self.transport
             .send_tracked(frame, deadline, move |body| {
-                let _ = owned.fail(body);
+                owned.fail(body);
             })
             .await
     }
@@ -223,7 +223,7 @@ impl Connection {
         }
         self.transport
             .close(cx, |body| {
-                let _ = self.fail(body);
+                self.fail(body);
             })
             .await
     }
@@ -237,13 +237,15 @@ impl Connection {
         failure("Pi RPC connection", fallback)
     }
 
-    fn fail(&self, body: ErrorBody) -> Result<()> {
-        self.transport.record_failure(body.clone())?;
-        let pending = std::mem::take(&mut *self.pending_lock()?);
-        for (_, waiter) in pending {
-            let _ = waiter.reply.send(Err(SeError::from(body.clone())));
+    fn fail(&self, body: ErrorBody) {
+        let _ = self.transport.record_failure(body.clone());
+        if let Ok(mut guard) = self.pending.lock() {
+            let pending = std::mem::take(&mut *guard);
+            drop(guard);
+            for (_, waiter) in pending {
+                let _ = waiter.reply.send(Err(SeError::from(body.clone())));
+            }
         }
-        Ok(())
     }
 
     async fn drain_stdout(&self) -> Result<()> {

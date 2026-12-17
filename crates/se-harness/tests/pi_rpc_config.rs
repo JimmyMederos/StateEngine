@@ -16,7 +16,6 @@ use se_harness::{
 use se_types::{
     AgentId, Body, IdempotencyKey, NativePath, ProjectId, Provider, Read, Secret, SessionId,
 };
-use std::path::PathBuf;
 
 type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -43,7 +42,7 @@ fn pi_rpc_extension_plan_validation_and_config_rules() -> Check {
             agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,
             session: SessionId::from_parts(1_700_000_000_000, [3; 10])?,
         },
-        executable: NativePath::from_local(PathBuf::from("/usr/bin/node"))?,
+        executable: NativePath::from_local(home.join("node"))?,
         cwd: NativePath::from_local(home.clone())?,
         profile: se_store::Profile {
             provider: Provider::Acp.into(),
@@ -84,7 +83,7 @@ fn pi_rpc_extension_plan_validation_and_config_rules() -> Check {
         network: false,
         bypass: false,
     };
-    let plan = guard_extension_plan(&home, &PathBuf::from("/usr/bin/se"), 4321, &req, &resolved)?;
+    let plan = guard_extension_plan(&home, &home.join("se"), 4321, &req, &resolved)?;
     let js = std::str::from_utf8(plan.ephemeral_files[0].contents.expose())?;
     let expected_server = mcp_server_name(&req.launch_credential);
     assert!(expected_server.starts_with("se_"));

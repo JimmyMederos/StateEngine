@@ -29,9 +29,10 @@ impl Session {
         let mut transport_open = true;
         loop {
             tokio::select! {
+                biased;
                 maybe = receiver.recv() => {
                     let Some(incoming) = maybe else {
-                        self.mirror_transport_failure();
+                        self.mirror_transport_failure(true);
                         break;
                     };
                     let outcome = self.handle_message(incoming.message).await;
@@ -43,27 +44,35 @@ impl Session {
                     {
                         self.record_failure(err.body);
                     }
+                    self.mirror_transport_failure(false);
                     self.signal();
                 }
                 changed = transport_updates.changed(), if transport_open => {
                     if changed.is_err() {
                         transport_open = false;
                     }
-                    self.mirror_transport_failure();
+                    self.mirror_transport_failure(false);
                     self.signal();
                 }
             }
         }
     }
 
-    fn mirror_transport_failure(&self) {
+    fn mirror_transport_failure(&self, drained: bool) {
         if self.closing.load(Ordering::Acquire) {
             return;
         }
         if let Ok(diag) = self.connection.diagnostics()
             && let Some(body) = diag.failure
         {
-            self.record_failure(body);
+            let caught_up = drained
+                || self
+                    .state
+                    .lock()
+                    .is_ok_and(|s| s.processed >= diag.events_queued);
+            if caught_up {
+                self.record_failure(body);
+            }
         }
     }
 
@@ -221,20 +230,25 @@ impl Session {
         let mut perm = PiPermission::from_guard_message(0, id.clone(), message);
         let decision = match perm.classify_mcp(&self.mcp_server_name) {
             PiMcpKind::OwnedStateEngine => match self.policy {
-                PermissionPolicy::Refuse => Err("Refused by non-interactive permission policy:"),
+                PermissionPolicy::Refuse => Err("Refused by non-interactive permission policy."),
                 PermissionPolicy::NeverAsk
                 | PermissionPolicy::Preset(_)
                 | PermissionPolicy::PresetWithApproval(_) => Ok(()),
             },
-            PiMcpKind::ExternalOrDecoy => match self.policy {
+            PiMcpKind::DecoyStateEngine => match self.policy {
                 PermissionPolicy::NeverAsk => Ok(()),
+                PermissionPolicy::Preset(p) | PermissionPolicy::PresetWithApproval(p)
+                    if p.preset == se_config::config_policy::Preset::Full =>
+                {
+                    Ok(())
+                }
                 PermissionPolicy::Refuse
                 | PermissionPolicy::Preset(_)
                 | PermissionPolicy::PresetWithApproval(_) => {
-                    Err("External MCP tool requires approval:")
+                    Err("Non-owned StateEngine MCP tool requires approval or the Full preset.")
                 }
             },
-            PiMcpKind::NotMcp => {
+            PiMcpKind::Other => {
                 let ws = perm.check_workspace(&self.client, self.policy).await;
                 perm.prioritized_targets = ws.outside_targets;
                 self.policy.decide_with_workspace(&perm.tool, ws.check)

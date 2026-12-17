@@ -1,367 +1,23 @@
-//! In-process protocol tests for the native Pi RPC (`pi --mode rpc`) driver.
+//! Protocol, containment, replay, and failure-boundary tests for native Pi RPC.
 #![cfg(feature = "listener")]
 
+#[path = "support/pi_rpc_fake_io.rs"]
+mod pi_rpc_fake_io;
+
+use pi_rpc_fake_io::{
+    Check, cmds_resp, cx, emit_confirm, open_pi, retain_pi, retain_pi_policy, start_prompt,
+    state_resp, temp_workspace, wait_until_cond,
+};
 use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
 use se_harness::{
-    CallContext, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
-    SessionIdentity, StreamRead, StreamWrite,
-    acp::{CapturedMessage, PermissionPolicy, WorkspaceAccess},
+    CallContext,
+    acp::{CapturedMessage, PermissionPolicy},
     harness::binding::ApprovalDecision,
-    pi_rpc::{Connection, OpenRequest, Session, SessionConfig},
+    pi_rpc::OpenRequest,
 };
-use se_types::{Generation, Result};
-use serde_json::{Value, json};
-use std::{
-    collections::VecDeque,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-use tokio::sync::Notify;
-
-type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-struct FakeIoState {
-    writes: Vec<Value>,
-    stdout: VecDeque<StreamRead>,
-    stderr: VecDeque<StreamRead>,
-    fail_next_write: Option<(u32, &'static str)>,
-    finished: bool,
-    closed: bool,
-}
-
-struct FakeIo {
-    state: Mutex<FakeIoState>,
-    write_notify: Notify,
-    stdout_notify: Notify,
-    stderr_notify: Notify,
-}
-
-impl FakeIo {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(FakeIoState {
-                writes: Vec::new(),
-                stdout: VecDeque::new(),
-                stderr: VecDeque::new(),
-                fail_next_write: None,
-                finished: false,
-                closed: false,
-            }),
-            write_notify: Notify::new(),
-            stdout_notify: Notify::new(),
-            stderr_notify: Notify::new(),
-        })
-    }
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, FakeIoState>> {
-        self.state
-            .lock()
-            .map_err(|_| se_core::scope::unreadable("fake io", "poisoned"))
-    }
-    fn emit(&self, frame: Value) -> Check {
-        let mut bytes = serde_json::to_vec(&frame)?;
-        bytes.push(b'\n');
-        self.emit_raw(bytes);
-        Ok(())
-    }
-    fn emit_raw(&self, bytes: Vec<u8>) {
-        if let Ok(mut s) = self.lock() {
-            s.stdout.push_back(StreamRead::Bytes(bytes));
-        }
-        self.stdout_notify.notify_waiters();
-    }
-    fn fail_next_write(&self, completed_bytes: u32, reason: &'static str) {
-        if let Ok(mut s) = self.lock() {
-            s.fail_next_write = Some((completed_bytes, reason));
-        }
-    }
-    fn eof(&self) {
-        if let Ok(mut s) = self.lock() {
-            s.stdout.push_back(StreamRead::Eof);
-            s.stderr.push_back(StreamRead::Eof);
-        }
-        self.stdout_notify.notify_waiters();
-        self.stderr_notify.notify_waiters();
-    }
-    async fn write(&self, index: usize) -> Check<Value> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let notified = self.write_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if let Some(v) = self.lock()?.writes.get(index).cloned() {
-                return Ok(v);
-            }
-            tokio::time::timeout_at(deadline, notified).await?;
-        }
-    }
-    fn is_finished(&self) -> bool {
-        self.lock().is_ok_and(|s| s.finished)
-    }
-}
-
-impl ProviderIoPlatform for FakeIo {
-    fn open(&self, _: &se_proc::OwnedProcess, _: &SessionIdentity) -> Result<ProviderIo> {
-        Err(se_core::scope::unreadable("fake io", "no native process"))
-    }
-    fn read<'a>(
-        &'a self,
-        _: &'a ProviderTransport,
-        stream: ProviderStream,
-        _: std::num::NonZeroU32,
-        cx: CallContext,
-    ) -> se_harness::HostFuture<'a, StreamRead> {
-        Box::pin(async move {
-            let deadline = tokio::time::Instant::now() + cx.timeout;
-            let notify = match stream {
-                ProviderStream::Output => &self.stdout_notify,
-                ProviderStream::Error => &self.stderr_notify,
-                ProviderStream::Input => {
-                    return Err(se_core::scope::unreadable("fake io", "input"));
-                }
-            };
-            loop {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let mut s = self.lock()?;
-                    let queue = match stream {
-                        ProviderStream::Output => &mut s.stdout,
-                        ProviderStream::Error => &mut s.stderr,
-                        ProviderStream::Input => {
-                            return Err(se_core::scope::unreadable("fake io", "input"));
-                        }
-                    };
-                    if let Some(item) = queue.pop_front() {
-                        return Ok(item);
-                    }
-                    if s.closed {
-                        return Ok(StreamRead::Eof);
-                    }
-                }
-                if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                    return Err(se_core::scope::unreadable("fake io", "read timeout"));
-                }
-            }
-        })
-    }
-    fn write<'a>(
-        &'a self,
-        _: &'a ProviderTransport,
-        bytes: Vec<u8>,
-        _: CallContext,
-    ) -> se_harness::HostFuture<'a, StreamWrite> {
-        Box::pin(async move {
-            let mut s = self.lock()?;
-            if let Some((completed, reason)) = s.fail_next_write.take() {
-                return Ok(StreamWrite {
-                    completed_bytes: completed,
-                    failure: Some(se_core::scope::unreadable("fake write", reason).body),
-                });
-            }
-            let len = bytes.len() as u32;
-            let value: Value = serde_json::from_slice(&bytes)
-                .map_err(|e| se_core::scope::unreadable("json", &e.to_string()))?;
-            s.writes.push(value);
-            drop(s);
-            self.write_notify.notify_waiters();
-            Ok(StreamWrite {
-                completed_bytes: len,
-                failure: None,
-            })
-        })
-    }
-    fn finish_input<'a>(
-        &'a self,
-        _: &'a ProviderTransport,
-        _: CallContext,
-    ) -> se_harness::HostFuture<'a, ()> {
-        Box::pin(async move {
-            self.lock()?.finished = true;
-            Ok(())
-        })
-    }
-    fn close<'a>(
-        &'a self,
-        _: &'a ProviderTransport,
-        _: CallContext,
-    ) -> se_harness::HostFuture<'a, ()> {
-        Box::pin(async move {
-            self.lock()?.closed = true;
-            self.stdout_notify.notify_waiters();
-            self.stderr_notify.notify_waiters();
-            Ok(())
-        })
-    }
-}
-
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_workspace(label: &str) -> Check<(TempDir, String, PathBuf)> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "se-pi-proto-{label}-{}-{nonce}",
-        std::process::id()
-    ));
-    let ws = root.join("ws");
-    let sessions = root.join("pi-sessions");
-    std::fs::create_dir_all(&ws)?;
-    std::fs::create_dir_all(&sessions)?;
-    Ok((TempDir(root), ws.to_string_lossy().into_owned(), sessions))
-}
-
-fn cx() -> Result<CallContext> {
-    Ok(CallContext::new(
-        Generation::new(1)?,
-        Duration::from_secs(5),
-    ))
-}
-
-fn default_policy() -> PermissionPolicy {
-    PermissionPolicy::PresetWithApproval(LaunchPermissions {
-        preset: Preset::Default,
-        network: false,
-        approval: ApprovalMode::OwnerQueue,
-    })
-}
-
-fn state_resp(
-    id: &Value,
-    sid: &str,
-    file: Option<&str>,
-    prov: &str,
-    model: &str,
-    think: &str,
-) -> Value {
-    let mut data = json!({
-        "sessionId": sid, "thinkingLevel": think, "isStreaming": false,
-        "model": {"id": model, "name": model, "provider": prov, "contextWindow": 128000},
-    });
-    if let Some(f) = file {
-        data["sessionFile"] = Value::String(f.to_owned());
-    }
-    json!({"id": id, "type": "response", "command": "get_state", "success": true, "data": data})
-}
-
-fn cmds_resp(id: &Value, cmd: &str) -> Value {
-    json!({"id": id, "type": "response", "command": "get_commands", "success": true,
-           "data": {"commands": [{"name": cmd, "description": "guard", "source": "extension"}]}})
-}
-
-async fn retain_pi(tag: &str, cmd: &str, sessions: PathBuf) -> Check<(Arc<FakeIo>, Arc<Session>)> {
-    let io = FakeIo::new();
-    let (conn, incoming) = Connection::open(
-        io.clone(),
-        ProviderTransport::console(),
-        Generation::new(1)?,
-    )
-    .await;
-    let session = Session::retain(
-        conn,
-        incoming,
-        SessionConfig {
-            policy: default_policy(),
-            access: WorkspaceAccess::ReadWrite,
-            guard_tag: tag.into(),
-            guard_command: cmd.into(),
-            mcp_server_name: "se_0123456789abcdef".into(),
-            sessions_dir: sessions,
-            provider_exit: Arc::new(|| Box::pin(async { false })),
-        },
-    )
-    .await;
-    Ok((io, session))
-}
-
-async fn open_pi(
-    cwd: &str,
-    sessions: PathBuf,
-    tag: &str,
-    cmd: &str,
-    sid: &str,
-    session_file: Option<&str>,
-) -> Check<(Arc<FakeIo>, Arc<Session>)> {
-    let (io, session) = retain_pi(tag, cmd, sessions).await?;
-    let cwd_owned = cwd.to_owned();
-    let open = tokio::spawn({
-        let s = session.clone();
-        async move {
-            s.open(
-                OpenRequest {
-                    cwd: &cwd_owned,
-                    previous: None,
-                    thinking_level: None,
-                },
-                cx()?,
-            )
-            .await
-        }
-    });
-    let r0 = io.write(0).await?;
-    io.emit(state_resp(
-        &r0["id"],
-        sid,
-        session_file,
-        "anthropic",
-        "claude-sonnet",
-        "medium",
-    ))?;
-    let r1 = io.write(1).await?;
-    io.emit(cmds_resp(&r1["id"], cmd))?;
-    assert_eq!(open.await??, sid);
-    Ok((io, session))
-}
-
-fn emit_confirm(
-    io: &FakeIo,
-    tag: &str,
-    id: &str,
-    tool: &str,
-    call_id: &str,
-    input: Value,
-) -> Check {
-    io.emit(json!({
-        "type": "extension_ui_request",
-        "id": id,
-        "method": "confirm",
-        "title": tag,
-        "message": json!({"toolName": tool, "toolCallId": call_id, "input": input}).to_string(),
-    }))
-}
-
-async fn start_prompt(
-    io: &FakeIo,
-    session: &Arc<Session>,
-    write_idx: usize,
-    key: &str,
-    text: &str,
-) -> Check<u64> {
-    let p = tokio::spawn({
-        let s = session.clone();
-        let (k, t) = (key.to_owned(), text.to_owned());
-        async move { s.prompt(k, t, cx()?).await }
-    });
-    let r = io.write(write_idx).await?;
-    io.emit(json!({"id": r["id"], "type": "response", "command": "prompt", "success": true, "data": {"disposition": "started"}}))?;
-    Ok(p.await??)
-}
-
-async fn wait_until_cond(mut f: impl FnMut() -> Check<bool>) -> Check {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !f()? {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<(), Box<dyn std::error::Error>>(())
-    })
-    .await??;
-    Ok(())
-}
+use se_types::Generation;
+use serde_json::json;
+use std::{path::PathBuf, time::Duration};
 
 #[tokio::test]
 async fn pi_rpc_open_transcript_path_workspace_approval_and_finish_input() -> Check {
@@ -998,6 +654,68 @@ async fn pi_rpc_decoy_mcp_pauses_and_failed_cancel_retries() -> Check {
     assert_eq!(w6["type"], "abort");
     io.emit(json!({"id": w6["id"], "type": "response", "command": "abort", "success": true}))?;
     c2.await??;
+    session.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_full_allows_external_mcp_and_reader_failure_keeps_queued_reply() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("full-order")?;
+    let full = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Full,
+        network: false,
+        approval: ApprovalMode::NonInteractive,
+    });
+    let (io, session) = retain_pi_policy(full, "se-pi-guard:fo", "se-guard-fo", sessions).await?;
+    let open = tokio::spawn({
+        let (s, cwd) = (session.clone(), cwd.clone());
+        async move {
+            s.open(
+                OpenRequest {
+                    cwd: &cwd,
+                    previous: None,
+                    thinking_level: None,
+                },
+                cx()?,
+            )
+            .await
+        }
+    });
+    let r0 = io.write(0).await?;
+    io.emit(state_resp(
+        &r0["id"],
+        "pi-fo",
+        None,
+        "anthropic",
+        "claude-sonnet",
+        "medium",
+    ))?;
+    let r1 = io.write(1).await?;
+    io.emit(cmds_resp(&r1["id"], "se-guard-fo"))?;
+    open.await??;
+
+    start_prompt(&io, &session, 2, "k1", "call github mcp").await?;
+    emit_confirm(
+        &io,
+        "se-pi-guard:fo",
+        "ui-gh",
+        "mcp__github__list_issues",
+        "g1",
+        json!({}),
+    )?;
+    let w3 = io.write(3).await?;
+    assert_eq!(w3["id"], "ui-gh");
+    assert_eq!(w3["confirmed"], true);
+
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "queued before reader crash"}], "stopReason": "toolUse"}}))?;
+    io.emit_raw(b"{not-valid-json\n".to_vec());
+    io.eof();
+    session.drain_stream(&cx()?).await?;
+    let (key, prefix) = session
+        .interrupted_prefix()?
+        .ok_or("missing interrupted_prefix")?;
+    assert_eq!(key, "k1");
+    assert_eq!(prefix["messages"][0]["text"], "queued before reader crash");
     session.close(cx()?).await?;
     Ok(())
 }

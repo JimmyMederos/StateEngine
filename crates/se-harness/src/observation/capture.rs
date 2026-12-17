@@ -155,12 +155,23 @@ fn verify_acp(plan: &AgentObservationPlan, evidence: &SourceEvidence) -> Result<
     }
     let source: serde_json::Value = serde_json::from_slice(&evidence.incarnation)
         .map_err(|_| invalid("the original protocol binding"))?;
-    let expected_path: Option<se_types::NativePath> = source
-        .get("transcript_path")
-        .map(|v| serde_json::from_value(v.clone()))
-        .transpose()
-        .map_err(|_| invalid("the original protocol transcript path"))?;
-    if evidence.path != expected_path {
+    let expected_hash = source
+        .get("transcript_path_sha256")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| invalid("the original protocol transcript path digest"))
+        })
+        .transpose()?;
+    let actual_hash = evidence
+        .path
+        .as_ref()
+        .map(|p| {
+            serde_json::to_vec(p)
+                .map(|b| se_types::hex_lower(&Sha256::digest(&b)))
+                .map_err(|_| invalid("the original protocol transcript path"))
+        })
+        .transpose()?;
+    if actual_hash.as_deref() != expected_hash {
         return Err(invalid("the original complete structured protocol range"));
     }
     let identity = plan

@@ -20,6 +20,7 @@ pub(super) struct PiTurn {
     pub order: Vec<TurnItem>,
     pub last_error: Option<String>,
     bytes: usize,
+    reserved_items: usize,
 }
 
 impl PiTurn {
@@ -40,6 +41,7 @@ impl PiTurn {
             order: Vec::new(),
             last_error: None,
             bytes,
+            reserved_items: 0,
         })
     }
 
@@ -48,7 +50,9 @@ impl PiTurn {
             .bytes
             .checked_add(add)
             .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
-        if next > MAX_TURN_BYTES || self.order.len() >= MAX_TURN_ITEMS {
+        if next > MAX_TURN_BYTES
+            || self.order.len().saturating_add(self.reserved_items) >= MAX_TURN_ITEMS
+        {
             return Err(failure(
                 "Pi turn",
                 "turn exceeded capture bounds; stop and start a fresh turn",
@@ -150,14 +154,6 @@ impl PiTurn {
         Ok(())
     }
 
-    pub fn record_approval(&mut self, detail: String) -> Result<()> {
-        self.count(detail.len() + std::mem::size_of::<TurnItem>())?;
-        let index = self.approvals.len();
-        self.approvals.push(detail);
-        self.order.push(TurnItem::Approval { index });
-        Ok(())
-    }
-
     pub fn flushable_order_len(&self) -> usize {
         self.order
             .iter()
@@ -256,5 +252,67 @@ pub(super) fn extract_message_text(message: &Value) -> String {
             .filter_map(|b| b.get("text").and_then(Value::as_str))
             .collect(),
         _ => String::new(),
+    }
+}
+
+pub(super) struct AuditReservation {
+    bytes: usize,
+    detail: String,
+}
+
+impl PiTurn {
+    /// Reserves byte and item capacity before an approval/cancel wire write so
+    /// post-delivery audit recording is infallible.
+    pub fn reserve_audit(&mut self, detail: String) -> Result<AuditReservation> {
+        let add = detail
+            .len()
+            .checked_add(std::mem::size_of::<TurnItem>())
+            .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
+        self.count(add)?;
+        self.reserved_items = self.reserved_items.saturating_add(1);
+        Ok(AuditReservation { bytes: add, detail })
+    }
+
+    pub fn release_audit(&mut self, reservation: AuditReservation) {
+        self.bytes = self.bytes.saturating_sub(reservation.bytes);
+        self.reserved_items = self.reserved_items.saturating_sub(1);
+    }
+
+    pub fn commit_reserved_approval(&mut self, reservation: AuditReservation) {
+        self.reserved_items = self.reserved_items.saturating_sub(1);
+        let index = self.approvals.len();
+        self.approvals.push(reservation.detail);
+        self.order.push(TurnItem::Approval { index });
+    }
+
+    pub fn commit_reserved_refusal(&mut self, reservation: AuditReservation) {
+        self.reserved_items = self.reserved_items.saturating_sub(1);
+        let index = self.refusals.len();
+        self.refusals.push(reservation.detail);
+        self.order.push(TurnItem::Refusal { index });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_reservation_enforces_item_ceiling_before_commit_and_releases_on_cancel() -> Result<()>
+    {
+        let mut turn = PiTurn::new(1, "k".into(), "hi".into())?;
+        for _ in 0..(MAX_TURN_ITEMS - 1) {
+            turn.record_refusal("r".into())?;
+        }
+        let res = turn.reserve_audit("final".into())?;
+        // Reserved slot prevents another item from stealing the remaining slot.
+        assert!(turn.record_refusal("overflow".into()).is_err());
+        turn.release_audit(res);
+        // Releasing restores the slot so a subsequent reservation + infallible commit succeeds.
+        let res2 = turn.reserve_audit("approved".into())?;
+        turn.commit_reserved_approval(res2);
+        assert_eq!(turn.order.len(), MAX_TURN_ITEMS);
+        assert_eq!(turn.approvals.as_slice(), ["approved"]);
+        Ok(())
     }
 }
