@@ -16,7 +16,7 @@ pub use permission::{
     PermissionOption, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
     WorkspaceCheck, describe_refused_tool, describe_tool_call,
 };
-pub use session::{Observation, Session};
+pub use session::{Observation, OpenRequest, Session};
 pub use turn::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
 
 pub use crate::network_env::{NETWORK_ENVIRONMENT, network_environment};

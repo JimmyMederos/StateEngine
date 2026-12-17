@@ -7,7 +7,13 @@ pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"]
 
 use super::workspace_targets::{PATH_KEYS, UniquePaths, extract_patch_paths};
 
-const DISPLAY_DIR_KEYS: [&str; 2] = ["directory", "parentDir"];
+const DISPLAY_DIR_KEYS: [&str; 5] = [
+    "directory",
+    "parentDir",
+    "Directory",
+    "DirectoryPath",
+    "ParentDir",
+];
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
@@ -376,7 +382,7 @@ fn describe_url_or_query(
     kind: Option<&str>,
     label: Option<&str>,
 ) -> Option<String> {
-    for key in ["url", "uri"] {
+    for key in ["url", "uri", "Url", "Uri"] {
         if let Some(val) = raw.get(key).and_then(Value::as_str).map(str::trim)
             && !val.is_empty()
         {
@@ -387,7 +393,7 @@ fn describe_url_or_query(
             }
         }
     }
-    for key in ["query", "pattern"] {
+    for key in ["query", "pattern", "Query", "Pattern"] {
         if let Some(val) = raw.get(key).and_then(Value::as_str).map(str::trim)
             && !val.is_empty()
         {
@@ -403,9 +409,11 @@ fn describe_url_or_query(
 
 fn format_generic_raw_input(raw: &Map<String, Value>) -> Option<String> {
     let mut parts = Vec::new();
-    let has_non_cwd = raw.keys().any(|k| !matches!(k.as_str(), "cwd" | "workdir"));
+    let has_non_cwd = raw
+        .keys()
+        .any(|k| !matches!(k.as_str(), "cwd" | "workdir" | "Cwd" | "WorkingDirectory"));
     for (key, value) in raw {
-        if has_non_cwd && matches!(key.as_str(), "cwd" | "workdir") {
+        if has_non_cwd && matches!(key.as_str(), "cwd" | "workdir" | "Cwd" | "WorkingDirectory") {
             continue;
         }
         let formatted = if is_sensitive_key(key) {

@@ -102,6 +102,64 @@ impl Binding {
 fn error(reason: impl std::fmt::Display) -> SeError {
     se_core::scope::unreadable("ACP binding", &reason.to_string())
 }
+
+fn forwarded_env_value(
+    settings: &se_config::config_policy::harness::InvocationSettings,
+    key: &str,
+) -> Option<std::ffi::OsString> {
+    if let Some((_, value)) = settings
+        .values
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    {
+        return Some(std::ffi::OsString::from(value));
+    }
+    let configured = settings
+        .environment
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(key))?;
+    std::env::var_os(configured)
+}
+
+fn env_non_empty(
+    settings: &se_config::config_policy::harness::InvocationSettings,
+    key: &str,
+) -> bool {
+    forwarded_env_value(settings, key).is_some_and(|value| !value.is_empty())
+}
+
+fn env_truthy(settings: &se_config::config_policy::harness::InvocationSettings, key: &str) -> bool {
+    forwarded_env_value(settings, key)
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Choose a non-interactive ACP `authenticate` method backed by the harness's
+/// explicitly forwarded environment. Never triggers interactive browser or
+/// terminal login flows automatically.
+fn select_env_auth_method(
+    advertised: &[String],
+    settings: &se_config::config_policy::harness::InvocationSettings,
+) -> Option<&'static str> {
+    if advertised.iter().any(|id| id == "gemini-api-key")
+        && env_non_empty(settings, "GEMINI_API_KEY")
+    {
+        return Some("gemini-api-key");
+    }
+    if advertised.iter().any(|id| id == "agent-platform")
+        && (env_truthy(settings, "AGY_ADC_AUTH")
+            || (env_non_empty(settings, "GOOGLE_CLOUD_PROJECT")
+                && env_non_empty(settings, "GOOGLE_CLOUD_LOCATION")))
+    {
+        return Some("agent-platform");
+    }
+    None
+}
 impl AcpHarness {
     pub fn new(
         io: Arc<dyn ProviderIoPlatform>,
@@ -210,16 +268,35 @@ impl AcpHarness {
         let cwd = cwd
             .to_str()
             .ok_or_else(|| error("protocol cwd is not UTF-8"))?;
-        let conversation = session
-            .open(
-                cwd,
-                servers,
-                replay,
-                &settings.mode,
-                settings.unadvertised_http_mcp,
+        let auth_methods = session.auth_methods()?;
+        let auth_method = select_env_auth_method(&auth_methods, settings);
+        let conversation = match session
+            .open_with_request(
+                crate::acp::OpenRequest {
+                    cwd,
+                    mcp_servers: servers,
+                    previous: replay,
+                    required_mode: &settings.mode,
+                    unadvertised_http_mcp: settings.unadvertised_http_mcp,
+                    auth_method,
+                },
                 remaining(),
             )
-            .await?;
+            .await
+        {
+            Ok(conversation) => conversation,
+            Err(mut err) => {
+                if request.profile.harness.as_deref() == Some("antigravity")
+                    && err.body.message().contains("protocol error -32000;")
+                {
+                    err.body = err.body.with_remedy(se_types::Remedy {
+                        text: "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.".into(),
+                        command: Some(se_types::Cmd::Manual),
+                    });
+                }
+                return Err(err);
+            }
+        };
         let cli_or_env_model = settings.arguments.iter().any(|v| v.contains("{model}"))
             || settings
                 .model_arguments
@@ -230,6 +307,15 @@ impl AcpHarness {
             && !cli_or_env_model
         {
             session.set_model(model, remaining()).await?;
+        }
+        if let Some(effort) = request
+            .profile
+            .provider_settings
+            .reasoning_effort
+            .as_deref()
+            .or(request.profile.effort.as_deref())
+        {
+            session.set_reasoning_effort(effort, remaining()).await?;
         }
         Ok(conversation)
     }

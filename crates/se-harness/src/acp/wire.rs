@@ -145,6 +145,7 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
     Ok(Envelope::Response { id, outcome })
 }
 
+pub(super) const AUTH_REQUIRED_CODE: i64 = -32000;
 pub(super) const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
 pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {

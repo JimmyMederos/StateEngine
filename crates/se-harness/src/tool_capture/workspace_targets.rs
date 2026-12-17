@@ -2,7 +2,7 @@
 use serde_json::{Map, Value};
 use std::{collections::BTreeSet, path::Path};
 
-pub(crate) const PATH_KEYS: [&str; 10] = [
+pub(crate) const PATH_KEYS: [&str; 15] = [
     "filePath",
     "file_path",
     "path",
@@ -13,9 +13,14 @@ pub(crate) const PATH_KEYS: [&str; 10] = [
     "new_path",
     "notebook_path",
     "notebookPath",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "FilePath",
+    "NotebookPath",
 ];
 
-const BASE_DIR_KEYS: [&str; 10] = [
+const BASE_DIR_KEYS: [&str; 12] = [
     "cwd",
     "workdir",
     "working_dir",
@@ -26,11 +31,21 @@ const BASE_DIR_KEYS: [&str; 10] = [
     "rootDir",
     "root_dir",
     "root",
+    "Cwd",
+    "WorkingDirectory",
 ];
 
-const TARGET_DIR_KEYS: [&str; 4] = ["directory", "parentDir", "parent_dir", "dir"];
+const TARGET_DIR_KEYS: [&str; 7] = [
+    "directory",
+    "parentDir",
+    "parent_dir",
+    "dir",
+    "Directory",
+    "DirectoryPath",
+    "ParentDir",
+];
 
-const TARGET_MOVE_KEYS: [&str; 14] = [
+const TARGET_MOVE_KEYS: [&str; 20] = [
     "oldPath",
     "newPath",
     "source",
@@ -45,6 +60,12 @@ const TARGET_MOVE_KEYS: [&str; 14] = [
     "targetPath",
     "destination_path",
     "destinationPath",
+    "OldPath",
+    "NewPath",
+    "Source",
+    "Destination",
+    "TargetPath",
+    "DestinationPath",
 ];
 
 /// Outcome of extracting target file paths from an ACP tool call for
@@ -402,7 +423,7 @@ fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool 
     {
         return false;
     }
-    for key in ["paths", "files"] {
+    for key in ["paths", "files", "Paths", "Files"] {
         if let Some(val) = obj.get(key)
             && !val.is_null()
         {
@@ -416,7 +437,7 @@ fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool 
             }
         }
     }
-    for key in ["patchText", "patch", "diff"] {
+    for key in ["patchText", "patch", "diff", "Patch", "Diff"] {
         if let Some(val) = obj.get(key)
             && !val.is_null()
         {

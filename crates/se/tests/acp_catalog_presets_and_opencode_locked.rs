@@ -163,7 +163,7 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
         let perms = &preset.descriptor.permissions;
         assert!(perms.contains_key("default"), "{name} missing default");
         assert!(perms.contains_key("full"), "{name} missing full");
-        if name == "opencode" {
+        if matches!(name.as_str(), "opencode" | "antigravity") {
             assert!(perms.contains_key("locked"), "{name} missing locked");
         } else {
             assert!(
@@ -217,6 +217,8 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
             r#"{"permission":{"external_directory":"ask"},"default_agent":"build","agent":{"build":{"permission":{"external_directory":"ask"}}}}"#
         )
     );
+    assert_antigravity_catalog_preset(presets)?;
+
     let gemini = presets.get("gemini").ok_or("gemini preset missing")?;
     for preset_name in ["default", "full"] {
         assert_eq!(
@@ -672,5 +674,52 @@ fn init_preset_locked_carries_over_to_later_opencode_and_fails_closed_on_goose()
     add_agent_expect_profile(&home, &repo, &bin_dir, "oc-live", "opencode", "locked")?;
 
     let _down = run_se_json_with_path(&home, &repo, &bin_dir, &["down"], None)?;
+    Ok(())
+}
+
+fn assert_antigravity_catalog_preset(
+    presets: &std::collections::BTreeMap<String, catalog::Preset>,
+) -> Check {
+    let antigravity = presets
+        .get("antigravity")
+        .ok_or("antigravity preset missing")?;
+    assert_eq!(antigravity.descriptor.command, "agy");
+    assert_eq!(antigravity.descriptor.arguments, vec!["acp"]);
+    assert!(
+        antigravity
+            .descriptor
+            .environment
+            .iter()
+            .any(|v| v == "GOOGLE_APPLICATION_CREDENTIALS"),
+        "antigravity must forward GOOGLE_APPLICATION_CREDENTIALS"
+    );
+    let ag_locked = antigravity
+        .descriptor
+        .permissions
+        .get("locked")
+        .ok_or("antigravity locked")?;
+    assert_eq!(
+        ag_locked.arguments,
+        vec!["--cli_dir_name", "stateengine-locked"]
+    );
+    assert_eq!(ag_locked.mode, "default");
+    let ag_default = antigravity
+        .descriptor
+        .permissions
+        .get("default")
+        .ok_or("antigravity default")?;
+    assert_eq!(
+        ag_default.arguments,
+        vec!["--cli_dir_name", "stateengine-default"]
+    );
+    assert_eq!(ag_default.mode, "default");
+    let ag_full = antigravity
+        .descriptor
+        .permissions
+        .get("full")
+        .ok_or("antigravity full")?;
+    assert!(ag_full.arguments.is_empty());
+    assert!(ag_full.mode.is_empty());
+
     Ok(())
 }

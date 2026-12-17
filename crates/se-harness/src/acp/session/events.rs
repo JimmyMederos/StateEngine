@@ -270,6 +270,7 @@ impl Session {
             .ok_or_else(|| failure("ACP update", "update absent"))?;
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update") => update_mode(&mut state, update)?,
+            Some("config_option_update") => update_config_options(&mut state, update),
             Some("usage_update") => update_usage(&mut state, update),
             _ => {}
         }
@@ -290,12 +291,28 @@ impl Session {
         Ok(())
     }
     fn response(&self, id: u64, method: &str, outcome: Result<Value>) -> Result<()> {
+        if matches!(method, "session/new" | "session/load")
+            && let Err(ref err) = outcome
+            && crate::acp::wire::is_protocol_error(err, crate::acp::wire::AUTH_REQUIRED_CODE)
+        {
+            let mut state = self.lock()?;
+            if state.auth_retry_allowed {
+                state.opening = false;
+                state.loading = None;
+                state.replay.clear();
+                state.replay_bytes = 0;
+                state.provisional_conversation = None;
+                state.auth_retry_allowed = false;
+                return Ok(());
+            }
+        }
         let result = outcome?;
         let mut state = self.lock()?;
         ready(&state)?;
         match method {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
+            "session/set_config_option" => update_config_options(&mut state, &result),
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
                 response_prompt(&mut state, id, result)?;
@@ -312,6 +329,9 @@ fn update_mode(state: &mut State, update: &Value) -> Result<()> {
     if let Some(mode) = mode {
         valid_id(mode)?;
     }
+    if state.switching_mode {
+        state.observed_mode_during_switch = mode.map(str::to_owned);
+    }
     if state
         .required_mode
         .as_deref()
@@ -327,6 +347,21 @@ fn update_mode(state: &mut State, update: &Value) -> Result<()> {
     }
     state.current_mode = mode.map(str::to_owned);
     Ok(())
+}
+
+fn update_config_options(state: &mut State, container: &Value) {
+    let Some(options) = container.get("configOptions").and_then(Value::as_array) else {
+        return;
+    };
+    state.thought_level_config_id = options.iter().take(64).find_map(|entry| {
+        let id = entry.get("id").and_then(Value::as_str)?;
+        let category = entry.get("category").and_then(Value::as_str);
+        if category == Some("thought_level") || id == "thought_level" {
+            valid_id(id).ok().map(str::to_owned)
+        } else {
+            None
+        }
+    });
 }
 
 /// `used` is what the session's context holds and `size` its whole window; both
@@ -422,6 +457,15 @@ fn response_initialize(state: &mut State, result: Value) -> Result<()> {
         .get("agentCapabilities")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    state.auth_methods = result
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(32)
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+        .filter_map(|id| valid_id(id).ok().map(str::to_owned))
+        .collect();
     state.handshake = Handshake::Initialized;
 
     Ok(())
@@ -469,20 +513,20 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
     if let Some(mode) = mode {
         valid_id(mode)?;
     }
-    if state
-        .required_mode
-        .as_deref()
-        .is_some_and(|required| Some(required) != mode)
-    {
-        return Err(failure(
-            "ACP policy",
-            format!(
-                "Configured native mode {:?}, but the agent reported {:?}. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, to use its default, then retry launch. No input was offered.",
-                state.required_mode, mode
-            ),
-        ));
-    }
+    state.available_modes = result
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .take(64)
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .filter_map(|id| valid_id(id).ok().map(str::to_owned))
+                .collect()
+        });
+    update_config_options(state, &result);
     state.current_mode = mode.map(str::to_owned);
+    state.auth_retry_allowed = false;
     state.loading = None;
     state.replay.clear();
     state.replay_bytes = 0;
