@@ -78,7 +78,7 @@ pub fn prepare_preset(
     }
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
-    let (executable, script) = resolve_preset(&updated, name, preset, config_file)?;
+    let (executable, script) = resolve_preset(&updated, name, preset, config_file, true)?;
     descriptor.command = executable
         .to_str()
         .ok_or_else(|| SeError::invalid("harness executable", "a UTF-8 native path"))?
@@ -507,6 +507,7 @@ fn resolve_preset(
     name: &str,
     preset: &catalog::Preset,
     config_file: Option<&Path>,
+    for_setup: bool,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     let remedy = || se_types::Remedy {
         text: format!(
@@ -535,8 +536,17 @@ fn resolve_preset(
             .map_err(with_remedy)?;
         return Ok((executable, script));
     }
-    match crate::resolve_provider_executable(configuration, Provider::Acp, config_file, Some(name))
-    {
+    let resolved = if for_setup {
+        crate::process::launch_util::resolve_provider_setup(
+            configuration,
+            Provider::Acp,
+            config_file,
+            Some(name),
+        )
+    } else {
+        crate::resolve_provider_executable(configuration, Provider::Acp, config_file, Some(name))
+    };
+    match resolved {
         Ok(executable) => Ok((executable, None)),
         Err(original) if matches!(original.body.detail(), Detail::ProviderCliNotFound(_)) => {
             let Some(package) = preset.package.as_ref() else {
@@ -575,6 +585,7 @@ fn resolve_preset(
     _: &str,
     _: &catalog::Preset,
     _: Option<&Path>,
+    _: bool,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     Err(SeError::new(Detail::FeatureUnavailable(
         se_types::details::FeatureUnavailable {
@@ -666,7 +677,7 @@ fn probe_preset(
     let mut temp = base.clone();
     temp.harnesses
         .insert(name.into(), preset.descriptor.clone());
-    match resolve_preset(&temp, name, preset, None) {
+    match resolve_preset(&temp, name, preset, None, false) {
         Ok((exe, _)) => (
             HarnessAvailability::Available,
             Some(exe.display().to_string()),

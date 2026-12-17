@@ -13,7 +13,10 @@ use acp_fake_io::{Check, FakeIo, TempDirGuard, cx};
 use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
 use se_harness::{
     ProviderTransport,
-    acp::{Connection, OpenAuth, OpenRequest, PermissionPolicy, Session, WorkspaceAccess},
+    acp::{
+        CapturedMessage, Connection, OpenAuth, OpenRequest, PermissionPolicy, Session,
+        WorkspaceAccess,
+    },
 };
 use se_types::Generation;
 use serde_json::{Value, json};
@@ -237,5 +240,88 @@ async fn muse_contradictory_mode_and_unauthenticated_open_fail_closed() -> Check
         "expected auth-required error, got: {}",
         err2.body.message()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn muse_resume_re_enforces_prompt_unmatched() -> Check {
+    let (_guard, cwd) = temp_workspace("resume-mode")?;
+    let (io, session) = init_muse_session().await?;
+    let expected = vec![
+        CapturedMessage {
+            role: "user".into(),
+            text: "hi".into(),
+        },
+        CapturedMessage {
+            role: "assistant".into(),
+            text: "muse-done".into(),
+        },
+    ];
+    let load = tokio::spawn({
+        let session = session.clone();
+        let cwd = cwd.clone();
+        async move {
+            session
+                .open_with_request(
+                    OpenRequest {
+                        cwd: &cwd,
+                        mcp_servers: Vec::new(),
+                        previous: Some(("muse-sess-1", expected)),
+                        required_mode: "promptUnmatched",
+                        unadvertised_http_mcp: false,
+                        auth_method: OpenAuth::None,
+                    },
+                    cx()?,
+                )
+                .await
+        }
+    });
+    let load_req = io.write(1).await?;
+    assert_eq!(load_req["method"], "session/load");
+    for (kind, text) in [
+        ("user_message_chunk", "hi"),
+        ("agent_message_chunk", "muse-done"),
+    ] {
+        io.emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "muse-sess-1",
+                "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}}
+            }
+        }))?;
+    }
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": load_req["id"],
+        "result": {
+            "modes": muse_modes("onRequest"),
+            "configOptions": muse_config_options("onRequest")
+        }
+    }))?;
+    let mode_req = io.write(2).await?;
+    assert_eq!(mode_req["method"], "session/set_mode");
+    assert_eq!(mode_req["params"]["modeId"], "promptUnmatched");
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "muse-sess-1",
+            "update": {"sessionUpdate": "current_mode_update", "currentModeId": "promptUnmatched"}
+        }
+    }))?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "muse-sess-1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": muse_config_options("promptUnmatched")
+            }
+        }
+    }))?;
+    io.emit(json!({"jsonrpc": "2.0", "id": mode_req["id"], "result": {}}))?;
+    assert_eq!(load.await??, "muse-sess-1");
     Ok(())
 }

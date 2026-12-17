@@ -67,6 +67,27 @@ impl LaunchCoordinator {
     }
 }
 
+pub(crate) fn resolve_provider_setup(
+    configuration: &se_config::config_policy::ConfigFile,
+    provider: se_types::Provider,
+    selected_file: Option<&std::path::Path>,
+    harness: Option<&str>,
+) -> Result<PathBuf> {
+    let command = match harness {
+        Some(name) if provider == se_types::Provider::Acp => &configuration.harness(name)?.command,
+        Some(_) => {
+            return Err(se_types::SeError::invalid(
+                "harness binding",
+                "a saved ACP harness must keep its original provider",
+            ));
+        }
+        None => configuration.provider_command(provider),
+    };
+    provider_command_with(command, provider, selected_file, harness, |path| {
+        se_harness::provider_image::setup_executable(path, Some(provider))
+    })
+}
+
 pub fn resolve_provider(
     configuration: &se_config::config_policy::ConfigFile,
     provider: se_types::Provider,

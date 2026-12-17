@@ -247,14 +247,15 @@ keys from its own `cline auth` sign-in, so only its configuration and data direc
 overrides, `CLINE_DIR` and `CLINE_DATA_DIR`, are listed. Likewise `antigravity`
 lists `GEMINI_API_KEY` and its Google Cloud project settings, `cursor` lists
 `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, `grok` lists `XAI_API_KEY`, its
-`GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override, `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and `MUSE_INSTALL_DIR`, `omp` lists its provider keys and `PI_CODING_AGENT_DIR`, and
+`GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override,
+`muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and
+`MUSE_INSTALL_DIR`, `omp` lists its provider keys and `PI_CODING_AGENT_DIR`, and
 `deepseek` lists `DEEPSEEK_API_KEY` and `DSH_HOME`. The `cursor` preset launches
 `cursor-agent`, because the shorter `agent` command can also belong to Grok. On
-Windows, `muse` resolves its installed `muse.cmd` launcher via `.muse-version`
-to the active `muse-bin-<version>.exe` image (if Muse later updates itself
-outside StateEngine and removes that versioned binary, point
-`[harnesses.muse].command` to `"muse"` or the new binary), and `omp` expects its
-default prebuilt executable rather than the Bun package install. The `deepseek` agent offers `session/resume` but not `session/load`, and
+Windows, `se init --harness muse` saves the installed `muse.cmd` launcher path
+and resolves `.muse-version` to the active `muse-bin-<version>.exe` image on
+each launch so Muse self-updates keep working, and `omp` expects its default
+prebuilt executable rather than the Bun package install. The `deepseek` agent offers `session/resume` but not `session/load`, and
 `--resume` needs `session/load`, so `deepseek` conversations always start fresh.
 StateEngine saves the names,
 never values, and you can add or remove names there; an entry saved by an earlier init

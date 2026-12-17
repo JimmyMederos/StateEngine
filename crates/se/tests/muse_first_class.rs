@@ -1,4 +1,3 @@
-#![cfg(target_os = "linux")]
 //! End-to-end CLI tests for first-class Muse Code (`muse`) support:
 //! - `se init --harness muse --preset default --model muse-spark-test`
 //! - launches `muse acp --model muse-spark-test` with `MUSE_NO_AUTO_UPDATE=1`
@@ -15,30 +14,43 @@ mod provider_home;
 
 use se_config::config_policy::ConfigFile;
 use se_types::Provider;
+#[cfg(any(target_os = "linux", windows))]
 use serde_json::Value;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+#[cfg(any(target_os = "linux", windows))]
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(target_os = "linux")]
+use std::{
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 type Check = Result<(), Box<dyn std::error::Error>>;
 
+#[cfg(any(target_os = "linux", windows))]
 struct TempRoot(PathBuf);
+#[cfg(any(target_os = "linux", windows))]
 impl TempRoot {
     fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
+        #[cfg(target_os = "linux")]
         fs::DirBuilder::new().mode(0o700).create(&path)?;
+        #[cfg(windows)]
+        fs::create_dir_all(&path)?;
         Ok(Self(path))
     }
     fn path(&self) -> &Path {
         &self.0
     }
 }
+#[cfg(any(target_os = "linux", windows))]
 impl Drop for TempRoot {
     fn drop(&mut self) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
@@ -53,6 +65,7 @@ impl Drop for TempRoot {
     }
 }
 
+#[cfg(target_os = "linux")]
 const FAKE_MUSE: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 
@@ -246,6 +259,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
 "#;
 
+#[cfg(target_os = "linux")]
 fn install_fake_muse(bin_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     fs::create_dir_all(bin_dir)?;
     let path = bin_dir.join("muse");
@@ -254,6 +268,7 @@ fn install_fake_muse(bin_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Erro
     Ok(path)
 }
 
+#[cfg(any(target_os = "linux", windows))]
 fn run_se(
     home: &Path,
     cwd: &Path,
@@ -290,6 +305,7 @@ fn run_se(
     ))
 }
 
+#[cfg(target_os = "linux")]
 fn wait_trace_json(
     path: &Path,
     pred: impl Fn(&Value) -> bool,
@@ -308,6 +324,7 @@ fn wait_trace_json(
     Err(format!("timed out waiting for trace predicate; last={last}").into())
 }
 
+#[cfg(target_os = "linux")]
 fn wait_pending_approval(
     home: &Path,
     repo: &Path,
@@ -333,6 +350,7 @@ fn wait_pending_approval(
     Err("expected pending Owner approval".into())
 }
 
+#[cfg(target_os = "linux")]
 fn wait_captured_reply(
     home: &Path,
     repo: &Path,
@@ -351,6 +369,7 @@ fn wait_captured_reply(
     Err(format!("expected captured reply containing {needle:?}").into())
 }
 
+#[cfg(target_os = "linux")]
 fn expose_trace_env(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) -> Check {
     let cfg = fs::read_to_string(home.join("config.toml"))?;
     let updated = cfg.replace(
@@ -363,6 +382,7 @@ fn expose_trace_env(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn verify_stop_and_resume_re_enforces_prompt_unmatched(
     home: &Path,
     repo: &Path,
@@ -405,6 +425,7 @@ fn verify_stop_and_resume_re_enforces_prompt_unmatched(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn muse_init_locked_fails_closed() -> Check {
     let temp = TempRoot::new("muse-locked")?;
@@ -433,6 +454,7 @@ fn muse_init_locked_fails_closed() -> Check {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn muse_first_class_mode_model_no_auto_update_outside_edit_and_resume() -> Check {
     let temp = TempRoot::new("muse-e2e")?;
@@ -525,6 +547,7 @@ fn muse_first_class_mode_model_no_auto_update_outside_edit_and_resume() -> Check
     verify_stop_and_resume_re_enforces_prompt_unmatched(&home, &repo, &bin, &trace, &env)
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn muse_unauthenticated_launch_surfaces_login_and_api_key_remedy() -> Check {
     let temp = TempRoot::new("muse-unauth")?;
@@ -578,5 +601,91 @@ allow = ["muse"]
     )?;
     cfg.validate()?;
     assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn muse_windows_init_persists_launcher_and_follows_version_rotation() -> Check {
+    let temp = TempRoot::new("muse-win-rot")?;
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&repo)?;
+    fs::create_dir_all(&bin)?;
+    fs::write(bin.join("muse.cmd"), "@echo off\r\n")?;
+    fs::write(bin.join(".muse-version"), "1.5.0-R11039.1\r\n")?;
+    fs::write(bin.join("muse-bin-1.5.0-R11039.1.exe"), b"MZ muse-v1")?;
+
+    // Locked preset still fails closed on Windows.
+    let (ok_lock, out_l, err_l) = run_se(
+        &temp.path().join("home-locked"),
+        &repo,
+        &bin,
+        &["init", "--harness", "muse", "--preset", "locked"],
+        &[],
+    )?;
+    assert!(!ok_lock, "locked must fail closed: {out_l}\n{err_l}");
+    assert!(format!("{out_l}\n{err_l}").contains("[harnesses.muse.permissions.locked]"));
+
+    // Init persists muse.cmd (not the ephemeral versioned exe).
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["init", "--harness", "muse", "--preset", "default"],
+        &[],
+    )?;
+    assert!(ok, "init failed: stdout={stdout} stderr={stderr}");
+    let cfg: ConfigFile = toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    let saved_cmd = &cfg.harness("muse")?.command;
+    assert!(
+        saved_cmd.to_ascii_lowercase().ends_with("muse.cmd"),
+        "expected stable muse.cmd launcher in config.toml, got {saved_cmd:?}"
+    );
+
+    let probe_muse = |expected_status: &str| -> Result<Value, Box<dyn std::error::Error>> {
+        let (ok, out, err) = run_se(&home, &repo, &bin, &["harness", "list", "--json"], &[])?;
+        assert!(ok, "harness list failed: {out}\n{err}");
+        let list: Value = serde_json::from_str(&out)?;
+        let entry = list["harnesses"]
+            .as_array()
+            .ok_or("harnesses array")?
+            .iter()
+            .find(|h| h["name"] == "muse" && h["configured"] == true)
+            .cloned()
+            .ok_or("configured muse entry missing")?;
+        assert_eq!(entry["status"], expected_status, "entry={entry}");
+        Ok(entry)
+    };
+
+    let v1 = probe_muse("available")?;
+    assert!(
+        v1["executable"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("muse-bin-1.5.0-R11039.1.exe")),
+        "v1={v1}"
+    );
+
+    // Simulate Muse self-update removing v1 and writing BOM+CRLF .muse-version for v2.
+    fs::remove_file(bin.join("muse-bin-1.5.0-R11039.1.exe"))?;
+    fs::write(bin.join(".muse-version"), b"\xef\xbb\xbf1.5.0-R12000.1\r\n")?;
+    fs::write(bin.join("muse-bin-1.5.0-R12000.1.exe"), b"MZ muse-v2")?;
+    let v2 = probe_muse("available")?;
+    assert!(
+        v2["executable"]
+            .as_str()
+            .is_some_and(|p| p.ends_with("muse-bin-1.5.0-R12000.1.exe")),
+        "v2={v2}"
+    );
+
+    // Corrupt .muse-version surfaces actionable refusal rather than silent absence.
+    fs::write(bin.join(".muse-version"), b"../evil\r\n")?;
+    let bad = probe_muse("unavailable")?;
+    let reason = bad["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains(".muse-version") && reason.contains("reinstall Muse Code"),
+        "bad={bad}"
+    );
     Ok(())
 }

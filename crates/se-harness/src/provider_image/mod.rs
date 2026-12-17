@@ -71,6 +71,23 @@ pub fn package_launch(
     }
 }
 
+/// The command path setup should persist for `path`: verifies the active native
+/// executable now, while keeping a self-updating Windows launcher path (such as
+/// Muse's `muse.cmd`) so future provider updates resolve automatically.
+pub fn setup_executable(
+    path: &Path,
+    provider: Option<se_types::Provider>,
+) -> io::Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    {
+        windows_executable::resolve_for_setup(path, provider)
+    }
+    #[cfg(not(windows))]
+    {
+        native_executable(path, provider)
+    }
+}
+
 /// The executable image a probe should run for `path`: a packaged Codex
 /// launcher resolves to its native payload; anything else must itself be an
 /// executable file. `None` means `path` is absent or not a file.
