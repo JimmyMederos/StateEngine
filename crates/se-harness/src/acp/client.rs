@@ -201,7 +201,7 @@ impl Client {
         tool: &Value,
     ) -> WorkspaceOutcome {
         use super::permission::WorkspaceCheck;
-        use crate::tool_capture::workspace_targets::inspect_target_paths;
+        use crate::tool_capture::workspace_targets::{UniquePaths, inspect_target_paths};
         if !policy.needs_workspace_check(tool) {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::NotRequired,
@@ -215,12 +215,14 @@ impl Client {
             .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()));
         let inspected = inspect_target_paths(tool);
         let verified = inspected.verified;
-        let fallback_targets: Vec<String> = inspected
-            .display_paths
-            .into_iter()
-            .chain(inspected.candidates.iter().cloned())
-            .take(4)
-            .collect();
+        let mut fallback = UniquePaths::new();
+        for p in &inspected.display_paths {
+            fallback.push(p);
+        }
+        for p in &inspected.candidates {
+            fallback.push(p);
+        }
+        let fallback_targets: Vec<String> = fallback.list.into_iter().take(4).collect();
         let candidates = inspected.candidates;
         let Some(workspace) = workspace else {
             return WorkspaceOutcome {

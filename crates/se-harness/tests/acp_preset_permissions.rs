@@ -468,3 +468,50 @@ fn describe_tool_call_keeps_url_and_generic_args_when_cwd_is_present() {
         "cwd must not hide generic arguments: {summary}"
     );
 }
+
+#[test]
+fn describe_tool_call_keeps_one_entry_per_real_target_for_diffs_and_cwd_paths() {
+    let one_file_diff = json!({
+        "kind": "edit",
+        "rawInput": {
+            "diff": "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\n"
+        }
+    });
+    assert_eq!(
+        se_harness::acp::describe_tool_call(&one_file_diff).as_deref(),
+        Some("patch: src/a.rs")
+    );
+
+    let three_file_diff = json!({
+        "kind": "edit",
+        "rawInput": {
+            "diff": concat!(
+                "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+A\n",
+                "--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-b\n+B\n",
+                "--- a/src/c.rs\n+++ b/src/c.rs\n@@ -1 +1 @@\n-c\n+C\n"
+            )
+        }
+    });
+    assert_eq!(
+        se_harness::acp::describe_tool_call(&three_file_diff).as_deref(),
+        Some("patch: src/a.rs, src/b.rs, src/c.rs")
+    );
+
+    let cwd_paths = json!({
+        "kind": "edit",
+        "rawInput": {
+            "cwd": "/ws",
+            "paths": ["a.rs", "b.rs", "c.rs"]
+        }
+    });
+    let expected = format!(
+        "edit: {}, {}, {}",
+        std::path::Path::new("/ws").join("a.rs").display(),
+        std::path::Path::new("/ws").join("b.rs").display(),
+        std::path::Path::new("/ws").join("c.rs").display(),
+    );
+    assert_eq!(
+        se_harness::acp::describe_tool_call(&cwd_paths).as_deref(),
+        Some(expected.as_str())
+    );
+}

@@ -97,6 +97,7 @@ impl UniquePaths {
 
 struct Extracted {
     targets: UniquePaths,
+    display_targets: UniquePaths,
     target_dirs: UniquePaths,
     bases: UniquePaths,
     saw_patch: bool,
@@ -107,11 +108,17 @@ impl Extracted {
     fn new() -> Self {
         Self {
             targets: UniquePaths::new(),
+            display_targets: UniquePaths::new(),
             target_dirs: UniquePaths::new(),
             bases: UniquePaths::new(),
             saw_patch: false,
             strict_ok: true,
         }
+    }
+
+    fn push_target(&mut self, candidate: &str) {
+        self.targets.push(candidate);
+        self.display_targets.push(candidate);
     }
 }
 
@@ -294,7 +301,7 @@ pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
         if let Some(locs) = locs_val.as_array() {
             for loc in locs {
                 match loc.get("path").and_then(Value::as_str).map(str::trim) {
-                    Some(val) if !val.is_empty() => acc.targets.push(val),
+                    Some(val) if !val.is_empty() => acc.push_target(val),
                     _ => acc.strict_ok = false,
                 }
             }
@@ -316,11 +323,11 @@ pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
                                     if p.is_empty() {
                                         acc.strict_ok = false;
                                     } else {
-                                        acc.targets.push(p);
+                                        acc.push_target(p);
                                     }
                                 }
                             } else {
-                                acc.targets.push(val);
+                                acc.push_target(val);
                             }
                         }
                         _ => acc.strict_ok = false,
@@ -343,65 +350,88 @@ fn is_relative_target(path: &str) -> bool {
     !tp.has_root() && !has_prefix
 }
 
-fn push_joined(out: &mut UniquePaths, base: &str, rel: &str) -> bool {
-    let joined = Path::new(base).join(rel);
-    let Some(text) = joined.to_str() else {
-        return false;
-    };
-    out.push(text);
-    true
+fn join_utf8_path(base: &str, rel: &str) -> Option<String> {
+    Path::new(base).join(rel).to_str().map(str::to_owned)
 }
 
 /// Resolve relative target directories against base directories (`cwd`,
 /// `workdir`, ...), then resolve relative targets against both base and target
-/// directories. Base directories alone never satisfy `verified` or populate
-/// `display_paths`, while remaining in `candidates` so containment checks
-/// surface them when an edit carries only a base directory.
+/// directories. `candidates` keeps every raw and joined form for strict
+/// containment, while `display_paths` records one entry per real target.
 fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
     if acc.targets.list.is_empty() && acc.target_dirs.list.is_empty() {
         acc.strict_ok = false;
     }
     let mut candidates = UniquePaths::new();
-    let mut display = UniquePaths::new();
     for base in &acc.bases.list {
         candidates.push(base);
     }
     let mut resolved_dirs = UniquePaths::new();
+    let mut display_dirs = UniquePaths::new();
     for td in &acc.target_dirs.list {
         resolved_dirs.push(td);
         candidates.push(td);
+        let mut joined_any = false;
         if is_relative_target(td) {
             for base in &acc.bases.list {
-                if !push_joined(&mut resolved_dirs, base, td)
-                    || !push_joined(&mut candidates, base, td)
-                {
+                if let Some(joined) = join_utf8_path(base, td) {
+                    resolved_dirs.push(&joined);
+                    candidates.push(&joined);
+                    display_dirs.push(&joined);
+                    joined_any = true;
+                } else {
                     acc.strict_ok = false;
                 }
             }
+        }
+        if !joined_any {
+            display_dirs.push(td);
         }
     }
     for target in &acc.targets.list {
         candidates.push(target);
         if is_relative_target(target) {
             for base in &acc.bases.list {
-                if !push_joined(&mut candidates, base, target) {
-                    acc.strict_ok = false;
+                if let Some(joined) = join_utf8_path(base, target) {
+                    candidates.push(&joined);
                 } else {
-                    let _ = push_joined(&mut display, base, target);
+                    acc.strict_ok = false;
                 }
             }
             for dir in &resolved_dirs.list {
-                if !push_joined(&mut candidates, dir, target) {
-                    acc.strict_ok = false;
+                if let Some(joined) = join_utf8_path(dir, target) {
+                    candidates.push(&joined);
                 } else {
-                    let _ = push_joined(&mut display, dir, target);
+                    acc.strict_ok = false;
                 }
             }
         }
-        display.push(target);
     }
-    if acc.targets.list.is_empty() {
-        for dir in &resolved_dirs.list {
+    let mut display = UniquePaths::new();
+    for target in &acc.display_targets.list {
+        let mut joined_any = false;
+        if is_relative_target(target) {
+            for dir in &display_dirs.list {
+                if let Some(joined) = join_utf8_path(dir, target) {
+                    display.push(&joined);
+                    joined_any = true;
+                }
+            }
+            if !joined_any {
+                for base in &acc.bases.list {
+                    if let Some(joined) = join_utf8_path(base, target) {
+                        display.push(&joined);
+                        joined_any = true;
+                    }
+                }
+            }
+        }
+        if !joined_any {
+            display.push(target);
+        }
+    }
+    if display.list.is_empty() {
+        for dir in &display_dirs.list {
             display.push(dir);
         }
     }
@@ -417,14 +447,19 @@ fn collect_key_group(
     obj: &Map<String, Value>,
     keys: &[&str],
     dest: &mut UniquePaths,
+    display_dest: Option<&mut UniquePaths>,
     strict_ok: &mut bool,
 ) -> bool {
     let mut found = false;
+    let mut display_dest = display_dest;
     for (key, val) in obj {
         if matches_any_norm(key, keys) && !val.is_null() {
             match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => {
                     dest.push(s);
+                    if let Some(out) = display_dest.as_deref_mut() {
+                        out.push(s);
+                    }
                     found = true;
                 }
                 None => *strict_ok = false,
@@ -435,20 +470,34 @@ fn collect_key_group(
 }
 
 fn collect_object(obj: &Map<String, Value>, acc: &mut Extracted) {
-    let _ = collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets, &mut acc.strict_ok);
+    let _ = collect_key_group(
+        obj,
+        &PATH_KEYS_NORM,
+        &mut acc.targets,
+        Some(&mut acc.display_targets),
+        &mut acc.strict_ok,
+    );
     let _ = collect_key_group(
         obj,
         &TARGET_MOVE_KEYS_NORM,
         &mut acc.targets,
+        Some(&mut acc.display_targets),
         &mut acc.strict_ok,
     );
     let _ = collect_key_group(
         obj,
         &TARGET_DIR_KEYS_NORM,
         &mut acc.target_dirs,
+        None,
         &mut acc.strict_ok,
     );
-    let _ = collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases, &mut acc.strict_ok);
+    let _ = collect_key_group(
+        obj,
+        &BASE_DIR_KEYS_NORM,
+        &mut acc.bases,
+        None,
+        &mut acc.strict_ok,
+    );
     for (key, val) in obj {
         if matches_any_norm(key, &["paths", "files"]) && !val.is_null() {
             if let Some(arr) = val.as_array() {
@@ -464,6 +513,10 @@ fn collect_object(obj: &Map<String, Value>, acc: &mut Extracted) {
                 if !patch.trim().is_empty() {
                     acc.saw_patch = true;
                 }
+                let display_parsed = extract_patch_paths(patch);
+                for p in &display_parsed {
+                    acc.display_targets.push(p);
+                }
                 match parse_patch_paths(patch, true) {
                     Some(parsed) if !parsed.is_empty() => {
                         for p in parsed {
@@ -472,8 +525,8 @@ fn collect_object(obj: &Map<String, Value>, acc: &mut Extracted) {
                     }
                     _ => {
                         acc.strict_ok = false;
-                        for p in extract_patch_paths(patch) {
-                            acc.targets.push(&p);
+                        for p in &display_parsed {
+                            acc.targets.push(p);
                         }
                     }
                 }
@@ -486,27 +539,41 @@ fn collect_object(obj: &Map<String, Value>, acc: &mut Extracted) {
 
 fn collect_array_path_item(item: &Value, acc: &mut Extracted) {
     if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        acc.targets.push(s);
+        acc.push_target(s);
         return;
     }
     let Some(obj) = item.as_object() else {
         acc.strict_ok = false;
         return;
     };
-    let f_path = collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets, &mut acc.strict_ok);
+    let f_path = collect_key_group(
+        obj,
+        &PATH_KEYS_NORM,
+        &mut acc.targets,
+        Some(&mut acc.display_targets),
+        &mut acc.strict_ok,
+    );
     let f_move = collect_key_group(
         obj,
         &TARGET_MOVE_KEYS_NORM,
         &mut acc.targets,
+        Some(&mut acc.display_targets),
         &mut acc.strict_ok,
     );
     let f_dir = collect_key_group(
         obj,
         &TARGET_DIR_KEYS_NORM,
         &mut acc.target_dirs,
+        None,
         &mut acc.strict_ok,
     );
-    let _ = collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases, &mut acc.strict_ok);
+    let _ = collect_key_group(
+        obj,
+        &BASE_DIR_KEYS_NORM,
+        &mut acc.bases,
+        None,
+        &mut acc.strict_ok,
+    );
     if !(f_path || f_move || f_dir) {
         acc.strict_ok = false;
     }

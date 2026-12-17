@@ -236,23 +236,7 @@ fn format_target_paths(
     (!clean.is_empty()).then(|| format!("{prefix}: {clean}"))
 }
 
-fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<String> {
-    let kind = trimmed_str(tool, "kind");
-    let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
-    let inspected = inspect_target_paths(tool);
-
-    if !prioritized.is_empty()
-        && let Some(summary) = format_target_paths(
-            kind,
-            label,
-            inspected.has_patch,
-            prioritized,
-            &inspected.display_paths,
-        )
-    {
-        return Some(summary);
-    }
-
+fn describe_command_or_code(tool: &Value, kind: Option<&str>) -> Option<String> {
     if let Some(cmd) = raw_command(tool).or_else(|| {
         (kind == Some("execute"))
             .then(|| execute_command(tool))
@@ -263,11 +247,44 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
             return Some(format!("command: {clean}"));
         }
     }
-
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object)
         && let Some(summary) = describe_code(raw)
     {
         return Some(summary);
+    }
+    None
+}
+
+fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<String> {
+    let kind = trimmed_str(tool, "kind");
+    let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
+    let inspected = inspect_target_paths(tool);
+    let action = describe_command_or_code(tool, kind);
+
+    if !prioritized.is_empty()
+        && let Some(path_summary) = format_target_paths(
+            kind,
+            label,
+            inspected.has_patch,
+            prioritized,
+            &inspected.display_paths,
+        )
+    {
+        return Some(match action {
+            Some(act) => {
+                let half = (MAX_DETAIL_BYTES - 2) / 2;
+                format!(
+                    "{}; {}",
+                    cap_utf8(&path_summary, half),
+                    cap_utf8(&act, half)
+                )
+            }
+            None => path_summary,
+        });
+    }
+
+    if let Some(act) = action {
+        return Some(act);
     }
 
     if let Some(summary) = format_target_paths(

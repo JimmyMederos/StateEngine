@@ -770,88 +770,110 @@ async fn wait_for_pending_approvals(session: &Session, expected: usize, req_id: 
     }
 }
 
-fn outside_bypass_cases(
-    in_str: &str,
-    out_str: &str,
-    out_dir: &str,
-) -> Vec<(&'static str, &'static str, Value, Option<Value>, String)> {
+type BypassCase = (
+    &'static str,
+    &'static str,
+    Value,
+    Option<Value>,
+    Vec<String>,
+);
+
+fn outside_bypass_cases(in_str: &str, out_str: &str, out_dir: &str) -> Vec<BypassCase> {
+    let huge_cmd = format!("echo {} tail-marker", "x".repeat(1200));
     vec![
         (
             "perm-to",
             "move",
             json!({"Path": in_str, "To": out_str}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-target",
             "move",
             json!({"Path": in_str, "Target": out_str}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-dest",
             "move",
             json!({"Path": in_str, "Dest": out_str}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-args",
             "edit",
             json!({"Arguments": {"Path": out_str}}),
             Some(json!([{"path": in_str}])),
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-diff-nohdr",
             "edit",
             json!({"path": out_str, "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-diff-insidehdr",
             "edit",
             json!({"path": out_str, "diff": "--- a/inside.txt\n+++ b/inside.txt\n@@ -1 +1 @@\n-old\n+new\n"}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-many-paths",
             "move",
             json!({"paths": ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", out_str]}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned()],
         ),
         (
             "perm-cmd-path",
             "edit",
             json!({"command": "create", "path": out_str}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned(), "command: create".to_owned()],
         ),
         (
             "perm-code-path",
             "edit",
             json!({"code": "fn main() {}", "path": out_str}),
             None,
-            out_str.to_owned(),
+            vec![out_str.to_owned(), "code: fn main() {}".to_owned()],
+        ),
+        (
+            "perm-cwd-cmd",
+            "delete",
+            json!({"command": "rm -rf build ../keys", "cwd": out_dir}),
+            None,
+            vec![
+                out_dir.to_owned(),
+                "command: rm -rf build ../keys".to_owned(),
+            ],
+        ),
+        (
+            "perm-huge-cmd-path",
+            "edit",
+            json!({"command": huge_cmd, "path": out_str}),
+            None,
+            vec![out_str.to_owned(), "command: echo xxx".to_owned()],
         ),
         (
             "perm-dir-diff",
             "edit",
             json!({"directory": out_dir, "path": "f.txt", "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
             None,
-            out_dir.to_owned(),
+            vec![out_dir.to_owned()],
         ),
         (
             "perm-cwd-diff",
             "edit",
             json!({"cwd": out_dir, "path": "f.txt", "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
             None,
-            out_dir.to_owned(),
+            vec![out_dir.to_owned()],
         ),
     ]
 }
@@ -917,7 +939,7 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
     let bypass_cases = outside_bypass_cases(&in_str, &out_str, &out_dir_str);
     let total = bypass_cases.len();
     let mut expected_needles = Vec::with_capacity(total);
-    for (idx, (req_id, kind, raw_input, locations, needle)) in bypass_cases.into_iter().enumerate()
+    for (idx, (req_id, kind, raw_input, locations, needles)) in bypass_cases.into_iter().enumerate()
     {
         let mut tool_call = json!({
             "toolCallId": format!("tc-{idx}"),
@@ -930,17 +952,24 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
         }
         emit_permission_request(&io, req_id, tool_call)?;
         wait_for_pending_approvals(&session, idx + 1, req_id).await?;
-        expected_needles.push((req_id, needle));
+        expected_needles.push((req_id, needles));
     }
     let pending = session.pending_approvals()?;
     assert_eq!(pending.len(), total);
-    for (approval, (req_id, needle)) in pending.iter().zip(&expected_needles) {
+    for (approval, (req_id, needles)) in pending.iter().zip(&expected_needles) {
         assert!(
-            approval.summary.contains(needle),
-            "approval {req_id} ({}) summary hid outside target {needle}: {}",
-            approval.harness_request_id,
-            approval.summary
+            approval.summary.len() <= 1024,
+            "approval {req_id} exceeded 1024-byte cap: {}",
+            approval.summary.len()
         );
+        for needle in needles {
+            assert!(
+                approval.summary.contains(needle),
+                "approval {req_id} ({}) summary hid expected {needle:?}: {}",
+                approval.harness_request_id,
+                approval.summary
+            );
+        }
     }
     Ok(())
 }
