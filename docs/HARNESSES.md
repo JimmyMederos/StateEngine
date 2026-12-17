@@ -102,11 +102,19 @@ StateEngine passes `--cli_dir_name stateengine-default` and enforces
 bypass approval prompts; Antigravity remains unavailable under `locked` because
 `agy` still loads repository/global hooks and plugins and permits silent `/tmp`
 writes. For Grok under `default` and `full`, StateEngine passes
-`--permission-mode default` or `--permission-mode bypassPermissions` with
-`agent --no-leader stdio` so personal `~/.grok/config.toml` defaults cannot
-bypass approvals or attach to a shared background leader; Grok remains
-unavailable under `locked` because its built-in allowlist auto-runs `mkdir`,
-`touch`, and `web_search` and loads user/project configuration and hooks.
+`--permission-mode default` with `agent --no-leader stdio` so personal
+`~/.grok/config.toml` default permission modes (such as `bypassPermissions` or
+`dontAsk`) are overridden and Grok stays out of a shared background leader
+process while StateEngine's active preset decides each permission request
+(Grok still honors explicit allow/deny rules and hooks in user and project
+config; existing `[harnesses.grok]` entries saved by earlier versions keep
+their previous arguments until you update `arguments` in `config.toml` to
+`["--no-auto-update", "--permission-mode", "default", "agent", "--no-leader", "stdio"]`).
+If an interactive `grok login` session is absent or expired while `XAI_API_KEY`
+is set in the forwarded environment, StateEngine automatically authenticates
+with `xai.api_key` (API-key billing). Grok remains unavailable under `locked`
+because its built-in allowlist auto-runs `mkdir`, `touch`, and `web_search`
+and loads user/project configuration and hooks.
 A protocol mode or saved StateEngine
 profile does not establish OS containment.
 

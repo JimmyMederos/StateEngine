@@ -2,10 +2,12 @@
 //! End-to-end CLI tests for first-class Grok Build (`grok`) support:
 //! - `se init --harness grok --preset default --model grok-4.6`
 //! - `se config set agent.main.reasoning_effort high`
-//! - `--no-auto-update --permission-mode default agent --no-leader stdio` argv
+//! - `--no-auto-update --permission-mode default agent --no-leader stdio` argv on both `default` and `full`
 //! - unadvertised `"xai.api_key"` `authenticate` retry on `-32000` (new & resume)
 //! - `session/set_model`, `thought_level` (`reasoning_effort`), StateEngine MCP auto-allow,
-//!   outside-workspace `SearchReplace` paused for Owner approval
+//!   outside-workspace `SearchReplace` paused for Owner approval on `default`
+//! - non-bypass `full` (`network = false`) still routes through ACP permissions:
+//!   edits auto-approve while off-network `fetch` pauses for Owner approval
 //! - `se init --harness grok --preset locked` fails closed
 //! - unauthenticated / failed auth surfaces `grok login` / `XAI_API_KEY` remedy
 
@@ -64,6 +66,15 @@ def save():
         with open(dump, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(trace))
 
+def record_method(method, params):
+    # Record only non-secret fields under test; never dump mcpServers or auth headers.
+    entry = {"method": method}
+    for key in ("methodId", "modelId", "configId", "value", "sessionId"):
+        if key in params:
+            entry[key] = params[key]
+    trace["methods"].append(entry)
+    save()
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -78,6 +89,22 @@ def wait_response(req_id):
             return msg
     return None
 
+def request_perm(req_id, sid, tool_call):
+    send({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": sid,
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    })
+    return wait_response(req_id)
+
 save()
 for line in sys.stdin:
     line = line.strip()
@@ -87,8 +114,7 @@ for line in sys.stdin:
     req_id = msg.get("id")
     method = msg.get("method")
     params = msg.get("params") or {}
-    trace["methods"].append({"method": method, "params": params})
-    save()
+    record_method(method, params)
     if method == "initialize":
         send({
             "jsonrpc": "2.0",
@@ -194,48 +220,35 @@ for line in sys.stdin:
         sid = params.get("sessionId")
         prompt_text = "".join(b.get("text", "") for b in (params.get("prompt") or []) if b.get("type") == "text")
         if "trigger-permissions" in prompt_text:
-            send({
-                "jsonrpc": "2.0",
-                "id": "perm-mcp",
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "tc-mcp",
-                        "kind": "other",
-                        "title": "mcp__stateengine__stateengine_status",
-                        "rawInput": {"variant": "UseTool", "tool_name": "mcp__stateengine__stateengine_status", "tool_input": {}},
-                        "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}},
-                    },
-                    "options": [
-                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
-                    ],
-                },
+            trace["mcp_perm_outcome"] = request_perm("perm-mcp", sid, {
+                "toolCallId": "tc-mcp",
+                "kind": "other",
+                "title": "mcp__stateengine__stateengine_status",
+                "rawInput": {"variant": "UseTool", "tool_name": "mcp__stateengine__stateengine_status", "tool_input": {}},
+                "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}},
             })
-            mcp_reply = wait_response("perm-mcp")
-            trace["mcp_perm_outcome"] = mcp_reply
             save()
-            send({
-                "jsonrpc": "2.0",
-                "id": "perm-outside",
-                "method": "session/request_permission",
-                "params": {
-                    "sessionId": sid,
-                    "toolCall": {
-                        "toolCallId": "tc-edit",
-                        "kind": "edit",
-                        "title": f"Edit `{outside}`",
-                        "rawInput": {"variant": "SearchReplace", "file_path": outside, "old_string": "a", "new_string": "b"},
-                    },
-                    "options": [
-                        {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
-                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
-                    ],
-                },
+            trace["edit_perm_outcome"] = request_perm("perm-outside", sid, {
+                "toolCallId": "tc-edit",
+                "kind": "edit",
+                "title": f"Edit `{outside}`",
+                "rawInput": {"variant": "SearchReplace", "file_path": outside, "old_string": "a", "new_string": "b"},
             })
-            edit_reply = wait_response("perm-outside")
-            trace["edit_perm_outcome"] = edit_reply
+            save()
+        elif "trigger-full-offline" in prompt_text:
+            trace["edit_perm_outcome"] = request_perm("perm-full-edit", sid, {
+                "toolCallId": "tc-full-edit",
+                "kind": "edit",
+                "title": f"Edit `{outside}`",
+                "rawInput": {"variant": "SearchReplace", "file_path": outside, "old_string": "a", "new_string": "b"},
+            })
+            save()
+            trace["fetch_perm_outcome"] = request_perm("perm-full-fetch", sid, {
+                "toolCallId": "tc-full-fetch",
+                "kind": "fetch",
+                "title": "Fetch https://example.com",
+                "rawInput": {"url": "https://example.com"},
+            })
             save()
         reply = "grok-done"
         send({
@@ -255,6 +268,15 @@ for line in sys.stdin:
     elif req_id is not None:
         send({"jsonrpc": "2.0", "id": req_id, "result": {}})
 "#;
+
+const EXPECTED_GROK_ARGV: [&str; 6] = [
+    "--no-auto-update",
+    "--permission-mode",
+    "default",
+    "agent",
+    "--no-leader",
+    "stdio",
+];
 
 fn install_fake_grok(bin_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
     fs::create_dir_all(bin_dir)?;
@@ -316,6 +338,60 @@ fn wait_trace_json(
     Err(format!("timed out waiting for trace predicate; last={last}").into())
 }
 
+fn wait_pending_approval(
+    home: &Path,
+    repo: &Path,
+    bin: &Path,
+    env: &[(&str, &str)],
+) -> Result<(String, String), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let (ok, out, _) = run_se(home, repo, bin, &["approve", "--json"], env, &[])?;
+        if ok
+            && let Ok(v) = serde_json::from_str::<Value>(&out)
+            && let Some(items) = v["approvals"].as_array()
+            && let Some(first) = items
+                .iter()
+                .find(|a| a["agent_name"].as_str() == Some("main"))
+            && let Some(id) = first["approval_id"].as_str()
+        {
+            let summary = first["summary"].as_str().unwrap_or("").to_owned();
+            return Ok((id.to_owned(), summary));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("expected pending Owner approval".into())
+}
+
+fn wait_captured_reply(
+    home: &Path,
+    repo: &Path,
+    bin: &Path,
+    env: &[(&str, &str)],
+    needle: &str,
+) -> Check {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let (ok, out, _) = run_se(home, repo, bin, &["history", "--agent", "main"], env, &[])?;
+        if ok && out.contains(needle) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!("expected captured reply containing {needle:?}").into())
+}
+
+fn expose_trace_env(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) -> Check {
+    let cfg = fs::read_to_string(home.join("config.toml"))?;
+    let updated = cfg.replace(
+        "\"GROK_OIDC_CLIENT_ID\"",
+        "\"GROK_OIDC_CLIENT_ID\", \"TEST_GROK_TRACE\", \"TEST_GROK_HISTORY\", \"TEST_GROK_OUTSIDE_FILE\"",
+    );
+    fs::write(home.join("config.toml"), updated)?;
+    let _ = run_se(home, repo, bin, &["down"], env, &[])?;
+    Ok(())
+}
+
 #[test]
 fn grok_init_locked_fails_closed() -> Check {
     let temp = TempRoot::new("grok-locked")?;
@@ -343,49 +419,6 @@ fn grok_init_locked_fails_closed() -> Check {
         "expected clear locked refusal, got: {combined}"
     );
     Ok(())
-}
-
-fn wait_pending_approval(
-    home: &Path,
-    repo: &Path,
-    bin: &Path,
-    env: &[(&str, &str)],
-) -> Result<(String, String), Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        let (ok, out, _) = run_se(home, repo, bin, &["approve", "--json"], env, &[])?;
-        if ok
-            && let Ok(v) = serde_json::from_str::<Value>(&out)
-            && let Some(items) = v["approvals"].as_array()
-            && let Some(first) = items
-                .iter()
-                .find(|a| a["agent_name"].as_str() == Some("main"))
-            && let Some(id) = first["approval_id"].as_str()
-        {
-            let summary = first["summary"].as_str().unwrap_or("").to_owned();
-            return Ok((id.to_owned(), summary));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err("expected outside-workspace SearchReplace to pause for Owner approval".into())
-}
-
-fn wait_captured_reply(
-    home: &Path,
-    repo: &Path,
-    bin: &Path,
-    env: &[(&str, &str)],
-    needle: &str,
-) -> Check {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        let (ok, out, _) = run_se(home, repo, bin, &["history", "--agent", "main"], env, &[])?;
-        if ok && out.contains(needle) {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    Err(format!("expected captured reply containing {needle:?}").into())
 }
 
 fn verify_stop_and_resume(
@@ -437,7 +470,12 @@ fn verify_stop_and_resume(
     Ok(())
 }
 
-fn init_and_configure_grok(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) -> Check {
+fn init_grok_default_with_effort(
+    home: &Path,
+    repo: &Path,
+    bin: &Path,
+    env: &[(&str, &str)],
+) -> Check {
     let (ok, stdout, stderr) = run_se(
         home,
         repo,
@@ -455,24 +493,22 @@ fn init_and_configure_grok(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &
         &[],
     )?;
     assert!(ok, "init failed: stdout={stdout} stderr={stderr}");
-
     let cfg = fs::read_to_string(home.join("config.toml"))?;
-    assert!(cfg.contains("\"--no-auto-update\""), "cfg={cfg}");
-    assert!(cfg.contains("\"--permission-mode\""), "cfg={cfg}");
-    assert!(cfg.contains("\"--no-leader\""), "cfg={cfg}");
-    assert!(cfg.contains("\"bypassPermissions\""), "cfg={cfg}");
+    for flag in EXPECTED_GROK_ARGV {
+        assert!(
+            cfg.contains(&format!("\"{flag}\"")),
+            "missing {flag} in {cfg}"
+        );
+    }
+    assert!(
+        !cfg.contains("bypassPermissions"),
+        "full must not use bypassPermissions: {cfg}"
+    );
     assert!(
         !cfg.contains("[harnesses.grok.permissions.locked]"),
         "cfg={cfg}"
     );
-
-    let updated = cfg.replace(
-        "\"GROK_OIDC_CLIENT_ID\"",
-        "\"GROK_OIDC_CLIENT_ID\", \"TEST_GROK_TRACE\", \"TEST_GROK_HISTORY\", \"TEST_GROK_OUTSIDE_FILE\"",
-    );
-    fs::write(home.join("config.toml"), updated)?;
-    let _ = run_se(home, repo, bin, &["down"], env, &[])?;
-
+    expose_trace_env(home, repo, bin, env)?;
     let (ok, stdout, stderr) = run_se(
         home,
         repo,
@@ -481,10 +517,7 @@ fn init_and_configure_grok(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &
         env,
         &[],
     )?;
-    assert!(
-        ok,
-        "config set reasoning_effort failed: stdout={stdout} stderr={stderr}"
-    );
+    assert!(ok, "config set failed: stdout={stdout} stderr={stderr}");
     Ok(())
 }
 
@@ -507,7 +540,7 @@ fn grok_first_class_auth_retry_permissions_effort_and_resume() -> Check {
         ("TEST_GROK_HISTORY", history.to_str().ok_or("utf8")?),
         ("TEST_GROK_OUTSIDE_FILE", outside.to_str().ok_or("utf8")?),
     ];
-    init_and_configure_grok(&home, &repo, &bin, &env)?;
+    init_grok_default_with_effort(&home, &repo, &bin, &env)?;
 
     let (ok, stdout, stderr) = run_se(
         &home,
@@ -526,20 +559,10 @@ fn grok_first_class_auth_retry_permissions_effort_and_resume() -> Check {
     assert!(ok, "launch failed: stdout={stdout} stderr={stderr}");
 
     let t = wait_trace_json(&trace, |v| v.get("mcp_perm_outcome").is_some())?;
+    assert_eq!(t["argv"], serde_json::json!(EXPECTED_GROK_ARGV));
     assert_eq!(
-        t["argv"],
-        serde_json::json!([
-            "--no-auto-update",
-            "--permission-mode",
-            "default",
-            "agent",
-            "--no-leader",
-            "stdio"
-        ])
-    );
-    assert_eq!(
-        t["mcp_perm_outcome"]["result"]["outcome"]["optionId"], "allow_once",
-        "StateEngine MCP UseTool must auto-approve; trace={t}"
+        t["mcp_perm_outcome"]["result"]["outcome"]["optionId"],
+        "allow_once"
     );
     let methods: Vec<&str> = t["methods"]
         .as_array()
@@ -547,23 +570,20 @@ fn grok_first_class_auth_retry_permissions_effort_and_resume() -> Check {
         .iter()
         .filter_map(|m| m["method"].as_str())
         .collect();
-    assert!(
-        methods.contains(&"authenticate"),
-        "expected authenticate retry: {methods:?}"
-    );
+    assert!(methods.contains(&"authenticate"), "methods={methods:?}");
     assert!(
         methods.contains(&"session/set_model"),
-        "expected set_model: {methods:?}"
+        "methods={methods:?}"
     );
     assert!(
         methods.contains(&"session/set_config_option"),
-        "expected set_config_option: {methods:?}"
+        "methods={methods:?}"
     );
 
     let (approval_id, summary) = wait_pending_approval(&home, &repo, &bin, &env)?;
     assert!(
         summary.contains("outside-target.txt"),
-        "approval summary must show outside path; summary={summary:?}"
+        "summary={summary:?}"
     );
     let (ok, stdout, stderr) = run_se(&home, &repo, &bin, &["approve", &approval_id], &env, &[])?;
     assert!(ok, "approve failed: stdout={stdout} stderr={stderr}");
@@ -575,6 +595,101 @@ fn grok_first_class_auth_retry_permissions_effort_and_resume() -> Check {
 
     wait_captured_reply(&home, &repo, &bin, &env, "grok-done")?;
     verify_stop_and_resume(&home, &repo, &bin, &trace, &env)
+}
+
+#[test]
+fn grok_non_bypass_full_enforces_acp_network_policy_without_bypass_flag() -> Check {
+    let temp = TempRoot::new("grok-full")?;
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let bin = temp.path().join("bin");
+    let trace = temp.path().join("trace.json");
+    let outside = temp.path().join("outside-target.txt");
+    fs::create_dir_all(&repo)?;
+    fs::write(&outside, "secret\n")?;
+    install_fake_grok(&bin)?;
+
+    let env = [
+        ("XAI_API_KEY", "xai-test-key"),
+        ("TEST_GROK_TRACE", trace.to_str().ok_or("utf8")?),
+        ("TEST_GROK_OUTSIDE_FILE", outside.to_str().ok_or("utf8")?),
+    ];
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["init", "--harness", "grok", "--preset", "default"],
+        &env,
+        &[],
+    )?;
+    assert!(ok, "init failed: stdout={stdout} stderr={stderr}");
+    expose_trace_env(&home, &repo, &bin, &env)?;
+
+    // Configure a non-bypass `full` profile with network off and Owner approval.
+    let mut cfg = fs::read_to_string(home.join("config.toml"))?;
+    cfg.push_str(
+        r#"
+[profiles.full_offline]
+sandbox = "workspace-write"
+network = false
+bypass = false
+approval = "on-request"
+preset = "full"
+"#,
+    );
+    fs::write(home.join("config.toml"), cfg)?;
+    let _ = run_se(&home, &repo, &bin, &["down"], &env, &[])?;
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["config", "set", "agent.main.profile", "full_offline"],
+        &env,
+        &[],
+    )?;
+    assert!(
+        ok,
+        "config set profile failed: stdout={stdout} stderr={stderr}"
+    );
+
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &[
+            "launch",
+            "main",
+            "--task",
+            "trigger-full-offline",
+            "--detach",
+        ],
+        &env,
+        &[],
+    )?;
+    assert!(ok, "launch full failed: stdout={stdout} stderr={stderr}");
+
+    // Non-bypass `full` must still launch with `--permission-mode default` so ACP policy runs:
+    // the edit auto-approves via allow_once, while off-network `fetch` pauses for Owner approval.
+    let t = wait_trace_json(&trace, |v| v.get("edit_perm_outcome").is_some())?;
+    assert_eq!(t["argv"], serde_json::json!(EXPECTED_GROK_ARGV));
+    assert_eq!(
+        t["edit_perm_outcome"]["result"]["outcome"]["optionId"],
+        "allow_once"
+    );
+
+    let (approval_id, summary) = wait_pending_approval(&home, &repo, &bin, &env)?;
+    assert!(
+        summary.contains("example.com"),
+        "expected fetch approval summary, got {summary:?}"
+    );
+    let (ok, stdout, stderr) = run_se(&home, &repo, &bin, &["deny", &approval_id], &env, &[])?;
+    assert!(ok, "deny failed: stdout={stdout} stderr={stderr}");
+    let t2 = wait_trace_json(&trace, |v| v.get("fetch_perm_outcome").is_some())?;
+    assert_eq!(
+        t2["fetch_perm_outcome"]["result"]["outcome"]["optionId"],
+        "reject_once"
+    );
+    Ok(())
 }
 
 #[test]

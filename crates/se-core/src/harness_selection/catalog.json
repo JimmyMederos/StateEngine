@@ -373,7 +373,12 @@
       "driver": "acp-stdio",
       "command": "grok",
       "arguments": [
-        "--no-auto-update"
+        "--no-auto-update",
+        "--permission-mode",
+        "default",
+        "agent",
+        "--no-leader",
+        "stdio"
       ],
       "environment": [
         "XAI_API_KEY",
@@ -384,24 +389,12 @@
       ],
       "permissions": {
         "default": {
-          "arguments": [
-            "--permission-mode",
-            "default",
-            "agent",
-            "--no-leader",
-            "stdio"
-          ],
+          "arguments": [],
           "environment": {},
           "mode": ""
         },
         "full": {
-          "arguments": [
-            "--permission-mode",
-            "bypassPermissions",
-            "agent",
-            "--no-leader",
-            "stdio"
-          ],
+          "arguments": [],
           "environment": {},
           "mode": ""
         }

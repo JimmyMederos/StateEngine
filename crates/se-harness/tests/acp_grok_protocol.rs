@@ -1,154 +1,26 @@
 //! Protocol and permission tests for Grok Build (`grok agent --no-leader stdio`):
 //! - unadvertised `"xai.api_key"` `authenticate` retry on `-32000` (`session/new` & `session/load`)
 //! - already-signed-in session opens without calling `authenticate`
-//! - `SearchReplace`/`Write` workspace containment + Owner approval prioritization
-//! - `UseTool` StateEngine MCP auto-allow vs third-party MCP Owner approval
+//! - `SearchReplace`/`Write` workspace containment, `UseTool` MCP policy,
+//!   and `full` (non-bypass, `network = false`) fetch refusal
 //! - `reasoning_effort` (`thought_level`) `session/set_config_option`
 #![cfg(feature = "listener")]
 
+#[path = "support/acp_fake_io.rs"]
+mod acp_fake_io;
+
+use acp_fake_io::{Check, FakeIo, TempDirGuard, cx};
 use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
 use se_harness::{
-    CallContext, HostFuture, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
-    SessionIdentity, StreamRead, StreamWrite,
+    ProviderTransport,
     acp::{
         CapturedMessage, Connection, OpenAuth, OpenRequest, PermissionPolicy, Session,
         WorkspaceAccess, WorkspaceCheck,
     },
 };
-use se_types::{Generation, Result};
+use se_types::Generation;
 use serde_json::{Value, json};
-use std::{
-    num::NonZeroU32,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::sync::mpsc;
-
-type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-struct FakeIo {
-    writes: Mutex<Vec<Value>>,
-    output: mpsc::UnboundedSender<StreamRead>,
-    error: mpsc::UnboundedSender<StreamRead>,
-    output_read: tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamRead>>,
-    error_read: tokio::sync::Mutex<mpsc::UnboundedReceiver<StreamRead>>,
-}
-
-fn fault(reason: &str) -> se_types::SeError {
-    se_core::scope::unreadable("synthetic grok protocol I/O", reason)
-}
-
-impl FakeIo {
-    fn new() -> Arc<Self> {
-        let (output, output_read) = mpsc::unbounded_channel();
-        let (error, error_read) = mpsc::unbounded_channel();
-        Arc::new(Self {
-            writes: Mutex::new(Vec::new()),
-            output,
-            error,
-            output_read: tokio::sync::Mutex::new(output_read),
-            error_read: tokio::sync::Mutex::new(error_read),
-        })
-    }
-    fn emit(&self, value: Value) -> Check {
-        let mut bytes = serde_json::to_vec(&value)?;
-        bytes.push(b'\n');
-        self.output
-            .send(StreamRead::Bytes(bytes))
-            .map_err(|_| "stdout closed")?;
-        Ok(())
-    }
-    async fn write(&self, index: usize) -> Check<Value> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(item) = self
-                .writes
-                .lock()
-                .map_err(|_| "poisoned")?
-                .get(index)
-                .cloned()
-            {
-                return Ok(item);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(format!("timed out waiting for write[{index}]").into());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
-
-impl ProviderIoPlatform for FakeIo {
-    fn open(&self, _: &se_proc::OwnedProcess, _: &SessionIdentity) -> Result<ProviderIo> {
-        Err(fault("no native process in protocol test"))
-    }
-    fn read<'a>(
-        &'a self,
-        _: &'a ProviderTransport,
-        stream: ProviderStream,
-        _: NonZeroU32,
-        _: CallContext,
-    ) -> HostFuture<'a, StreamRead> {
-        Box::pin(async move {
-            let receiver = match stream {
-                ProviderStream::Output => &self.output_read,
-                ProviderStream::Error => &self.error_read,
-                ProviderStream::Input => return Err(fault("input cannot be read")),
-            };
-            Ok(receiver
-                .lock()
-                .await
-                .recv()
-                .await
-                .unwrap_or(StreamRead::Eof))
-        })
-    }
-    fn write<'a>(
-        &'a self,
-        _: &'a ProviderTransport,
-        bytes: Vec<u8>,
-        _: CallContext,
-    ) -> HostFuture<'a, StreamWrite> {
-        Box::pin(async move {
-            let length = u32::try_from(bytes.len()).map_err(|_| fault("frame too large"))?;
-            let value =
-                serde_json::from_slice(&bytes).map_err(|_| fault("invalid outgoing frame"))?;
-            self.writes
-                .lock()
-                .map_err(|_| fault("poisoned fixture"))?
-                .push(value);
-            Ok(StreamWrite {
-                completed_bytes: length,
-                failure: None,
-            })
-        })
-    }
-    fn finish_input<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn close<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
-        Box::pin(async {
-            let _ = self.output.send(StreamRead::Eof);
-            let _ = self.error.send(StreamRead::Eof);
-            Ok(())
-        })
-    }
-}
-
-fn cx() -> Result<CallContext> {
-    Ok(CallContext::new(
-        Generation::new(1)?,
-        Duration::from_secs(5),
-    ))
-}
+use std::sync::Arc;
 
 fn temp_workspace(label: &str) -> Check<(TempDirGuard, String)> {
     let dir = std::env::temp_dir().join(format!(
@@ -393,7 +265,6 @@ async fn grok_signed_in_session_skips_authenticate_and_advertised_rejects_unlist
     assert_eq!(open.await??, "grok-oauth-sess");
     assert_eq!(io.writes.lock().map_err(|_| "poisoned")?.len(), 2);
 
-    // OpenAuth::Advertised must still refuse to send an unadvertised method.
     let (io2, session2) =
         init_grok_session(default_owner_policy(), WorkspaceAccess::ReadWrite).await?;
     let open2 = tokio::spawn({
@@ -426,8 +297,8 @@ async fn grok_signed_in_session_skips_authenticate_and_advertised_rejects_unlist
 }
 
 #[test]
-fn grok_tool_shapes_decide_mcp_and_workspace_edits_honestly() {
-    let policy = default_owner_policy();
+fn grok_tool_shapes_decide_mcp_workspace_edits_and_non_bypass_full_network() {
+    let default_policy = default_owner_policy();
     let se_mcp = json!({
         "toolCallId": "c1",
         "kind": "other",
@@ -439,7 +310,7 @@ fn grok_tool_shapes_decide_mcp_and_workspace_edits_honestly() {
         },
         "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}}
     });
-    assert!(policy.decide(&se_mcp).is_ok());
+    assert!(default_policy.decide(&se_mcp).is_ok());
 
     let third_party_mcp = json!({
         "toolCallId": "c2",
@@ -452,7 +323,7 @@ fn grok_tool_shapes_decide_mcp_and_workspace_edits_honestly() {
         },
         "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}}
     });
-    assert!(policy.decide(&third_party_mcp).is_err());
+    assert!(default_policy.decide(&third_party_mcp).is_err());
 
     let search_replace = json!({
         "toolCallId": "c3",
@@ -465,15 +336,30 @@ fn grok_tool_shapes_decide_mcp_and_workspace_edits_honestly() {
             "new_string": "b"
         }
     });
-    assert!(policy.needs_workspace_check(&search_replace));
+    assert!(default_policy.needs_workspace_check(&search_replace));
     assert!(
-        policy
+        default_policy
             .decide_with_workspace(&search_replace, WorkspaceCheck::OutsideOrUnverified)
             .is_err()
     );
     assert!(
-        policy
+        default_policy
             .decide_with_workspace(&search_replace, WorkspaceCheck::Contained)
             .is_ok()
     );
+
+    // Non-bypass `full` with `network = false` allows edits & execute, but still refuses `fetch`.
+    let full_offline = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+        preset: Preset::Full,
+        network: false,
+        approval: ApprovalMode::OwnerQueue,
+    });
+    let fetch_call = json!({
+        "toolCallId": "c4",
+        "kind": "fetch",
+        "title": "Fetch https://example.com",
+        "rawInput": {"url": "https://example.com"}
+    });
+    assert!(full_offline.decide(&search_replace).is_ok());
+    assert!(full_offline.decide(&fetch_call).is_err());
 }

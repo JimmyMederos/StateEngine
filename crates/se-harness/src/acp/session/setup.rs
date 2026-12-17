@@ -62,7 +62,7 @@ impl Session {
 
     /// Open or resume a session, optionally retrying once after non-interactive
     /// ACP `authenticate` when the agent answers `-32000` (authentication required)
-    /// and advertises `request.auth_method`.
+    /// and `request.auth_method` permits the fallback.
     pub async fn open_with_request(
         &self,
         request: OpenRequest<'_>,

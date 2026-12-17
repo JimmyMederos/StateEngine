@@ -346,11 +346,9 @@ fn grok_windows_shims_resolve_packaged_native_executable() -> Check {
             &format!("node_modules/@xai-official/{plat}/bin/grok.exe"),
             b"MZ native-header fixture",
         )?;
-        let expected = if cfg!(windows) {
-            se_proc::canonicalize_path(&payload)?
-        } else {
-            payload
-        };
+        let expected = fs::canonicalize(&payload)?;
+        #[cfg(windows)]
+        let expected = se_proc::canonicalize_path(&expected)?;
         for extension in ["cmd", "ps1"] {
             let shim = put(
                 root,
@@ -372,7 +370,7 @@ fn grok_windows_shims_resolve_packaged_native_executable() -> Check {
 }
 
 #[test]
-fn grok_native_exe_takes_precedence_over_shim_and_canonical_home_rules() -> Check {
+fn grok_postinstall_home_resolution_and_containment() -> Check {
     fixture(|root| {
         put(root, "grok.cmd", b"@echo off\n")?;
         let image = put(root, "grok.exe", b"MZ native-header fixture")?;
@@ -381,27 +379,85 @@ fn grok_native_exe_takes_precedence_over_shim_and_canonical_home_rules() -> Chec
             Some(image)
         );
 
-        let abs_home = root.join("custom-grok-home");
-        let abs_profile = root.join("user-profile");
+        let pkg = root.join("node_modules/@xai-official/grok");
+        let meta: serde_json::Value = serde_json::from_slice(
+            br#"{"name":"@xai-official/grok","version":"1.0.0-test","bin":{"grok":"bin/grok"}}"#,
+        )?;
+        fs::create_dir_all(&pkg)?;
+
+        let grok_home = root.join("custom-grok-home");
+        let user_profile = root.join("user-profile");
+        let home_exe = put(
+            root,
+            "custom-grok-home/bin/grok.exe",
+            b"MZ native-header fixture",
+        )?;
+        let profile_exe = put(
+            root,
+            "user-profile/.grok/bin/grok.exe",
+            b"MZ native-header fixture",
+        )?;
+        let expected_home = fs::canonicalize(&home_exe)?;
+        let expected_profile = fs::canonicalize(&profile_exe)?;
+        #[cfg(windows)]
+        let expected_home = se_proc::canonicalize_path(&expected_home)?;
+        #[cfg(windows)]
+        let expected_profile = se_proc::canonicalize_path(&expected_profile)?;
+
+        // Explicit GROK_HOME wins over USERPROFILE.
         assert_eq!(
-            windows_executable::grok_canonical_bin(
-                Some(abs_home.as_os_str().to_owned()),
-                Some(abs_profile.as_os_str().to_owned()),
-            ),
-            Some(abs_home.join("bin/grok.exe"))
+            windows_executable::grok_image_with_homes(
+                &pkg,
+                "grok",
+                &meta,
+                Some(grok_home.as_os_str().to_owned()),
+                Some(user_profile.as_os_str().to_owned()),
+            )?,
+            Some(expected_home)
         );
+        // Explicit non-absolute GROK_HOME must NOT fall back to USERPROFILE.
         assert_eq!(
-            windows_executable::grok_canonical_bin(
+            windows_executable::grok_image_with_homes(
+                &pkg,
+                "grok",
+                &meta,
                 Some(std::ffi::OsString::from("relative/grok")),
-                Some(abs_profile.as_os_str().to_owned()),
-            ),
-            None,
-            "explicit non-absolute GROK_HOME must not fall back to USERPROFILE"
+                Some(user_profile.as_os_str().to_owned()),
+            )?,
+            None
         );
-        assert_eq!(
-            windows_executable::grok_canonical_bin(None, Some(abs_profile.as_os_str().to_owned()),),
-            Some(abs_profile.join(".grok/bin/grok.exe"))
-        );
+        // Absent or empty GROK_HOME falls back to USERPROFILE/.grok/bin/grok.exe.
+        for absent in [None, Some(std::ffi::OsString::new())] {
+            assert_eq!(
+                windows_executable::grok_image_with_homes(
+                    &pkg,
+                    "grok",
+                    &meta,
+                    absent,
+                    Some(user_profile.as_os_str().to_owned()),
+                )?,
+                Some(expected_profile.clone())
+            );
+        }
+
+        // Symlink escape out of GROK_HOME/bin is rejected with InvalidData.
+        #[cfg(unix)]
+        {
+            let escape_target = put(root, "outside-binary.exe", b"MZ native-header fixture")?;
+            let escape_home = root.join("escape-grok-home");
+            fs::create_dir_all(escape_home.join("bin"))?;
+            std::os::unix::fs::symlink(&escape_target, escape_home.join("bin/grok.exe"))?;
+            let err = windows_executable::grok_image_with_homes(
+                &pkg,
+                "grok",
+                &meta,
+                Some(escape_home.as_os_str().to_owned()),
+                None,
+            )
+            .err()
+            .ok_or("symlink escape outside GROK_HOME/bin accepted")?;
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
         Ok(())
     })
 }
