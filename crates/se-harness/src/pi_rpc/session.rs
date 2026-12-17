@@ -478,6 +478,17 @@ impl Session {
             .map_err(|_| failure("Pi stream drain", "stream watcher closed"))?;
         }
         self.synchronize(deadline).await?;
+        let mut state_updates = self.changed.subscribe();
+        while self.lock()?.has_in_flight_delivery() {
+            wait_until(
+                deadline,
+                state_updates.changed(),
+                "Pi stream drain",
+                "in-flight approval delivery did not settle within deadline",
+            )
+            .await?
+            .map_err(|_| failure("Pi stream drain", "state watcher closed"))?;
+        }
         let transport = self.connection.diagnostics()?;
         let state = self.lock()?;
         if !transport.stdout_complete && state.phase.failure().is_none() {
@@ -591,7 +602,11 @@ impl Session {
         let eof_settled = transport.stdout_complete
             || state.phase.failure().is_some()
             || transport.failure.is_some();
-        if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
+        if !transport.stdout_terminal
+            || !eof_settled
+            || state.processed < transport.events_queued
+            || state.has_in_flight_delivery()
+        {
             return Err(failure(
                 "Pi interrupted capture",
                 "complete stream drain is unproved",

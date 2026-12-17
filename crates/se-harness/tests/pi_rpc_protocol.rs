@@ -1,7 +1,6 @@
 //! Protocol, containment, replay, and failure-boundary tests for native Pi RPC.
 #![cfg(feature = "listener")]
 
-#[allow(dead_code)]
 #[path = "support/pi_rpc_fake_io.rs"]
 mod pi_rpc_fake_io;
 
@@ -110,6 +109,7 @@ async fn pi_rpc_open_transcript_path_workspace_approval_and_finish_input() -> Ch
 
     session.finish_input(cx()?).await?;
     assert!(io.is_finished());
+    io.wait_stdout_drained().await?;
     io.eof();
     session.drain_stream(&cx()?).await?;
     session.close(cx()?).await?;
@@ -338,7 +338,7 @@ async fn pi_rpc_pump_error_drains_and_partial_approval_write_marks_uncertain() -
     )?;
     wait_until_cond(|| Ok(!s2.pending_approvals()?.is_empty())).await?;
     let req_id = s2.pending_approvals()?[0].harness_request_id.clone();
-    io2.fail_next_write(4, "partial pipe write");
+    io2.script_next_write(Some((4, "partial pipe write")), false);
     assert!(
         s2.resolve_approval(&req_id, ApprovalDecision::Approve, None, cx()?)
             .await

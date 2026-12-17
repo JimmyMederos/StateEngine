@@ -252,6 +252,8 @@ impl Session {
         if let Some(aborted) = deferred {
             settle_active(&self.connection, &mut state, aborted);
         }
+        drop(state);
+        self.signal();
         Ok(())
     }
 

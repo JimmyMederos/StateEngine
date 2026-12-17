@@ -3,7 +3,7 @@ use super::{
     auth_failure,
     extension::validate_session_id,
     failure,
-    permission::PendingPermission,
+    permission::{PendingPermission, PermissionDelivery},
     turn::{PiTurn, extract_message_text},
 };
 use crate::acp::{
@@ -175,6 +175,15 @@ impl State {
         {
             self.phase.fail(body);
         }
+    }
+
+    pub(super) fn has_in_flight_delivery(&self) -> bool {
+        self.phase.retained_turn().is_some_and(|active| {
+            active
+                .permissions
+                .values()
+                .any(|p| matches!(p.delivery, PermissionDelivery::Delivering { .. }))
+        })
     }
 }
 

@@ -19,8 +19,8 @@ use tokio::sync::Notify;
 
 pub type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-struct HeldWrite {
-    gate: Arc<Notify>,
+struct ScriptedWrite {
+    gate: Option<Arc<Notify>>,
     fail: Option<(u32, &'static str)>,
 }
 
@@ -28,8 +28,7 @@ pub struct FakeIoState {
     writes: Vec<Value>,
     stdout: VecDeque<StreamRead>,
     stderr: VecDeque<StreamRead>,
-    fail_next_write: Option<(u32, &'static str)>,
-    hold_next_write: Option<HeldWrite>,
+    scripted_write: Option<ScriptedWrite>,
     finished: bool,
     closed: bool,
 }
@@ -38,6 +37,7 @@ pub struct FakeIo {
     state: Mutex<FakeIoState>,
     write_notify: Notify,
     stdout_notify: Notify,
+    stdout_drained: Notify,
     stderr_notify: Notify,
 }
 
@@ -48,13 +48,13 @@ impl FakeIo {
                 writes: Vec::new(),
                 stdout: VecDeque::new(),
                 stderr: VecDeque::new(),
-                fail_next_write: None,
-                hold_next_write: None,
+                scripted_write: None,
                 finished: false,
                 closed: false,
             }),
             write_notify: Notify::new(),
             stdout_notify: Notify::new(),
+            stdout_drained: Notify::new(),
             stderr_notify: Notify::new(),
         })
     }
@@ -75,34 +75,31 @@ impl FakeIo {
         }
         self.stdout_notify.notify_waiters();
     }
-    pub fn fail_next_write(&self, completed_bytes: u32, reason: &'static str) {
-        if let Ok(mut s) = self.lock() {
-            s.fail_next_write = Some((completed_bytes, reason));
-        }
-    }
-    pub fn hold_next_write(&self) -> Arc<Notify> {
-        let gate = Arc::new(Notify::new());
-        if let Ok(mut s) = self.lock() {
-            s.hold_next_write = Some(HeldWrite {
-                gate: gate.clone(),
-                fail: None,
-            });
-        }
-        gate
-    }
-    pub fn hold_next_write_and_fail(
+    pub fn script_next_write(
         &self,
-        completed_bytes: u32,
-        reason: &'static str,
-    ) -> Arc<Notify> {
-        let gate = Arc::new(Notify::new());
+        fail: Option<(u32, &'static str)>,
+        hold: bool,
+    ) -> Option<Arc<Notify>> {
+        let gate = hold.then(|| Arc::new(Notify::new()));
         if let Ok(mut s) = self.lock() {
-            s.hold_next_write = Some(HeldWrite {
+            s.scripted_write = Some(ScriptedWrite {
                 gate: gate.clone(),
-                fail: Some((completed_bytes, reason)),
+                fail,
             });
         }
         gate
+    }
+    pub async fn wait_stdout_drained(&self) -> Check {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let notified = self.stdout_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock()?.stdout.is_empty() {
+                return Ok(());
+            }
+            tokio::time::timeout_at(deadline, notified).await?;
+        }
     }
     pub fn eof(&self) {
         if let Ok(mut s) = self.lock() {
@@ -163,6 +160,9 @@ impl ProviderIoPlatform for FakeIo {
                         }
                     };
                     if let Some(item) = queue.pop_front() {
+                        if matches!(stream, ProviderStream::Output) && s.stdout.is_empty() {
+                            self.stdout_drained.notify_waiters();
+                        }
                         return Ok(item);
                     }
                     if s.closed {
@@ -185,20 +185,27 @@ impl ProviderIoPlatform for FakeIo {
             let len = bytes.len() as u32;
             let value: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| se_core::scope::unreadable("json", &e.to_string()))?;
-            let hold = {
+            let scripted = {
                 let mut s = self.lock()?;
-                if let Some((completed, reason)) = s.fail_next_write.take() {
+                let scripted = s.scripted_write.take();
+                if let Some(ScriptedWrite {
+                    gate: None,
+                    fail: Some((completed, reason)),
+                }) = scripted
+                {
                     return Ok(StreamWrite {
                         completed_bytes: completed,
                         failure: Some(se_core::scope::unreadable("fake write", reason).body),
                     });
                 }
                 s.writes.push(value);
-                s.hold_next_write.take()
+                scripted
             };
             self.write_notify.notify_waiters();
-            if let Some(HeldWrite { gate, fail }) = hold {
-                gate.notified().await;
+            if let Some(ScriptedWrite { gate, fail }) = scripted {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
                 if let Some((completed, reason)) = fail {
                     return Ok(StreamWrite {
                         completed_bytes: completed,
@@ -414,8 +421,4 @@ pub async fn wait_until_cond(mut f: impl FnMut() -> Check<bool>) -> Check {
     })
     .await??;
     Ok(())
-}
-
-pub fn cx_with_timeout(timeout: Duration) -> Result<CallContext> {
-    Ok(CallContext::new(Generation::new(1)?, timeout))
 }

@@ -215,8 +215,8 @@ impl PiTurn {
     /// the active turn and its provisional text intact for interrupted capture.
     pub fn flush_stream(&mut self) -> Result<()> {
         if !self.stream_text.is_empty() {
-            let add = self.stream_text.len() + std::mem::size_of::<TurnItem>();
-            self.count(add)?;
+            // Streamed text bytes were already charged by `push_text_delta`.
+            self.count(std::mem::size_of::<TurnItem>())?;
             let leftover = std::mem::take(&mut self.stream_text);
             let index = self.messages.len();
             self.messages.push(CapturedMessage {
@@ -330,6 +330,20 @@ mod tests {
         turn.commit_audit_slot(slot2, true, "0123456789abcdefghijklmnopqrstuvwxyz".into());
         assert_eq!(turn.order.len(), MAX_TURN_ITEMS);
         assert!(turn.approvals[0].len() <= 16);
+        Ok(())
+    }
+
+    #[test]
+    fn flush_stream_does_not_double_count_streamed_bytes() -> Result<()> {
+        let mut turn = PiTurn::new(1, "k".into(), "hi".into())?;
+        let chunk = "a".repeat(1024 * 1024);
+        for _ in 0..5 {
+            turn.push_text_delta(&chunk)?;
+        }
+        turn.flush_stream()?;
+        let completed = turn.into_completed("end_turn".into());
+        assert_eq!(completed.messages.len(), 1);
+        assert_eq!(completed.messages[0].text.len(), 5 * 1024 * 1024);
         Ok(())
     }
 }

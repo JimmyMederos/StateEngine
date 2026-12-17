@@ -8,14 +8,14 @@ use super::{
         MAX_AUDIT_ENTRY_BYTES, PendingPermission, PermissionDelivery, PiMcpKind, PiPermission,
     },
     session::Session,
-    state::{Cancellation, State, ready},
+    state::{Cancellation, State},
     wire::is_pi_auth_error,
 };
 use crate::{
     CallContext,
     acp::{PermissionPolicy, PermissionRefusal},
 };
-use se_types::Result;
+use se_types::{Result, SeError};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -249,7 +249,9 @@ impl Session {
         decision: std::result::Result<(), &'static str>,
     ) -> Result<Option<bool>> {
         let mut state = self.lock()?;
-        ready(&state)?;
+        if let Some(err) = state.phase.failure() {
+            return Err(SeError::from(err.clone()));
+        }
         let active = state.phase.active_mut().ok_or_else(|| {
             failure(
                 "Pi permission",
@@ -272,15 +274,22 @@ impl Session {
             .ok_or_else(|| failure("Pi permission", "identity space exhausted"))?;
         state.next_permission = req_num;
         perm.view.request = req_num;
+        let deferred_failure = state.deferred_failure.is_some();
         let active = state.phase.active_mut().ok_or_else(|| {
             failure(
                 "Pi permission",
                 "active turn settled while evaluating permission",
             )
         })?;
-        if active.cancelling != Cancellation::None {
-            let refusal =
-                perm.describe_refusal("Cancellation owns this prompt; this tool call was refused.");
+        let immediate_refusal = if active.cancelling != Cancellation::None {
+            Some("Cancellation owns this prompt; this tool call was refused.")
+        } else if deferred_failure {
+            Some("Prompt failed while awaiting acknowledgement; this tool call was refused.")
+        } else {
+            None
+        };
+        if let Some(reason) = immediate_refusal {
+            let refusal = perm.describe_refusal(reason);
             active.turn.record_refusal(refusal.clone())?;
             state.permission_refusal = Some(PermissionRefusal {
                 request: req_num,

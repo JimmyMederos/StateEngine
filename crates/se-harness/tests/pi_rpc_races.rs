@@ -1,19 +1,20 @@
 //! Deterministic interleaving and capacity-boundary tests for Pi RPC:
-//! - unacknowledged prompt failure and expired prompt timeout preserving queued replies
-//! - deferred settlement across fast Pi `agent_settled` with confirmed, unsent-failed, and
-//!   uncertain-failed approval writes
+//! - unacknowledged prompt crash and expired prompt timeout (with a queued
+//!   confirmation ahead of `message_end`) preserving queued replies
+//! - deferred settlement across fast Pi `agent_settled` with confirmed, unsent-failed,
+//!   and partial-failed approval writes, plus `interrupted_prefix` / `drain_stream`
+//!   refusing to freeze an in-flight approval
 //! - pre-reserved audit capacity at admission and sealing overflow preserving the active turn
 #![cfg(feature = "listener")]
 
-#[allow(dead_code)]
 #[path = "support/pi_rpc_fake_io.rs"]
 mod pi_rpc_fake_io;
 
 use pi_rpc_fake_io::{
-    Check, cx, cx_with_timeout, emit_confirm, open_pi, start_prompt, temp_workspace,
-    wait_until_cond,
+    Check, cx, emit_confirm, open_pi, start_prompt, temp_workspace, wait_until_cond,
 };
-use se_harness::harness::binding::ApprovalDecision;
+use se_harness::{CallContext, harness::binding::ApprovalDecision};
+use se_types::Generation;
 use serde_json::json;
 use std::{path::PathBuf, time::Duration};
 
@@ -35,6 +36,7 @@ async fn pi_rpc_unacked_prompt_crash_preserves_queued_reply() -> Check {
     });
     let req = io.write(2).await?;
     assert_eq!(req["type"], "prompt");
+    assert!(!io.is_finished());
     io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "reply before unacked crash"}], "stopReason": "toolUse"}}))?;
     io.emit_raw(b"{broken-json\n".to_vec());
     io.eof();
@@ -50,8 +52,8 @@ async fn pi_rpc_unacked_prompt_crash_preserves_queued_reply() -> Check {
 }
 
 #[tokio::test]
-async fn pi_rpc_prompt_timeout_preserves_already_queued_reply_when_pump_lags() -> Check {
-    let (_g, cwd, sessions) = temp_workspace("timeout-lag")?;
+async fn pi_rpc_prompt_timeout_with_queued_confirm_and_reply_preserves_reply() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("timeout-confirm-lag")?;
     let (io, session) = open_pi(
         &cwd,
         sessions,
@@ -61,45 +63,57 @@ async fn pi_rpc_prompt_timeout_preserves_already_queued_reply_when_pump_lags() -
         None,
     )
     .await?;
-    // Start a prompt with a short ack timeout; do not acknowledge it.
+    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(120));
     let offer = tokio::spawn({
         let s = session.clone();
-        async move {
-            s.prompt(
-                "k-timeout".into(),
-                "hello".into(),
-                cx_with_timeout(Duration::from_millis(80))?,
-            )
-            .await
-        }
+        async move { s.prompt("k-timeout".into(), "hello".into(), short_cx).await }
     });
     let _req = io.write(2).await?;
 
     // Pause the event pump deterministically on an auto-allowed `read` confirmation write,
-    // then enqueue `message_end` behind it so `events_queued > processed` when `prompt` times out.
-    let gate = io.hold_next_write();
+    // then enqueue BOTH another guard `confirm` AND `message_end` behind it.
+    let gate = io.script_next_write(None, true).ok_or("missing gate")?;
     emit_confirm(&io, "se-pi-guard:test", "ui-read", "read", "c-r", json!({}))?;
     let _auto_ack = io.write(3).await?;
-    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "queued behind lagging pump"}], "stopReason": "toolUse"}}))?;
-    // Give the reader loop a moment to queue `message_end` before prompt expires.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let outside = PathBuf::from(&cwd).join("../outside-timeout.txt");
+    emit_confirm(
+        &io,
+        "se-pi-guard:test",
+        "ui-queued",
+        "write",
+        "c-q",
+        json!({"path": outside.to_string_lossy()}),
+    )?;
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "queued behind confirm and lag"}], "stopReason": "toolUse"}}))?;
+    io.wait_stdout_drained().await?;
+
+    // Wait for `prompt` ack timeout while both queued frames are still behind the paused pump.
     assert!(offer.await?.is_err());
-    // Release the paused pump: deferred failure must allow queued `message_end` to record first.
+
+    // Release the paused pump: `ui-queued` must be refused cleanly without failing the phase
+    // early, so `message_end` is recorded before deferred failure settles.
     gate.notify_one();
+    let w4 = io.write(4).await?;
+    assert_eq!(w4["id"], "ui-queued");
+    assert_eq!(w4["confirmed"], false);
     io.eof();
     session.drain_stream(&cx()?).await?;
     let (key, prefix) = session
         .interrupted_prefix()?
         .ok_or("missing interrupted_prefix")?;
     assert_eq!(key, "k-timeout");
-    assert_eq!(prefix["messages"][0]["text"], "queued behind lagging pump");
+    assert_eq!(
+        prefix["messages"][0]["text"],
+        "queued behind confirm and lag"
+    );
     session.close(cx()?).await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn pi_rpc_deferred_settlement_commits_on_ok_and_fails_on_write_errors() -> Check {
-    // Case A: fast Pi settles while approval write is in flight, then write succeeds -> sealed with audit.
+async fn pi_rpc_deferred_settlement_and_in_flight_capture_boundary() -> Check {
+    // Case A: fast Pi settles + EOF arrives while approval write is still held.
+    // Neither settlement nor interrupted_prefix may finalize until the write resolves.
     {
         let (_g, cwd, sessions) = temp_workspace("fast-ok")?;
         let (io, session) = open_pi(
@@ -123,7 +137,7 @@ async fn pi_rpc_deferred_settlement_commits_on_ok_and_fails_on_write_errors() ->
         )?;
         wait_until_cond(|| Ok(session.pending_approvals()?.len() == 1)).await?;
 
-        let gate = io.hold_next_write();
+        let gate = io.script_next_write(None, true).ok_or("missing gate")?;
         let resolve = tokio::spawn({
             let s = session.clone();
             async move {
@@ -134,21 +148,34 @@ async fn pi_rpc_deferred_settlement_commits_on_ok_and_fails_on_write_errors() ->
         let w3 = io.write(3).await?;
         assert_eq!(w3["confirmed"], true);
 
+        let before = session.observe()?.processed;
         io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "done fast"}], "stopReason": "stop"}}))?;
         io.emit(json!({"type": "agent_settled", "aborted": false}))?;
-        // Settlement MUST wait until the in-flight write completes.
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        io.eof();
+        wait_until_cond(|| Ok(session.observe()?.processed >= before + 2)).await?;
+        // Settlement is deferred AND interrupted_prefix refuses to snapshot an in-flight approval.
         assert!(session.completed(req_id).is_err());
+        assert!(session.interrupted_prefix().is_err());
 
+        let drain = tokio::spawn({
+            let s = session.clone();
+            async move { s.drain_stream(&cx()?).await }
+        });
         gate.notify_one();
         resolve.await??;
+        drain.await??;
         let done = session.completed(req_id)?;
         assert_eq!(done.stop_reason, "end_turn");
         assert!(done.approvals.iter().any(|a| a.contains("fast pi")));
+        assert!(session.interrupted_prefix()?.is_none());
         session.close(cx()?).await?;
     }
+    Ok(())
+}
 
-    // Case B & C: fast Pi settles while approval write is held, then write fails (0 bytes OR partial bytes)
+#[tokio::test]
+async fn pi_rpc_deferred_settlement_fails_on_held_write_errors() -> Check {
+    // Fast Pi settles while approval write is held, then write fails (0 bytes OR partial bytes)
     // -> turn MUST fail honestly and MUST NOT seal an unconfirmed approval.
     for (label, completed_bytes, expect_uncertain) in
         [("fast-unsent", 0u32, false), ("fast-partial", 8u32, true)]
@@ -175,7 +202,9 @@ async fn pi_rpc_deferred_settlement_commits_on_ok_and_fails_on_write_errors() ->
         )?;
         wait_until_cond(|| Ok(session.pending_approvals()?.len() == 1)).await?;
 
-        let gate = io.hold_next_write_and_fail(completed_bytes, "write failed");
+        let gate = io
+            .script_next_write(Some((completed_bytes, "write failed")), true)
+            .ok_or("missing gate")?;
         let resolve = tokio::spawn({
             let s = session.clone();
             async move {
@@ -184,8 +213,9 @@ async fn pi_rpc_deferred_settlement_commits_on_ok_and_fails_on_write_errors() ->
             }
         });
         let _w3 = io.write(3).await?;
+        let before = session.observe()?.processed;
         io.emit(json!({"type": "agent_settled", "aborted": false}))?;
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_until_cond(|| Ok(session.observe()?.processed > before)).await?;
         assert!(session.completed(req_id).is_err());
 
         gate.notify_one();
@@ -220,7 +250,6 @@ async fn pi_rpc_seal_overflow_preserves_active_turn_and_audit_history() -> Check
     )
     .await?;
     let req_id = start_prompt(&io, &session, 2, "k-seal", "near limit").await?;
-    // 2,047 tool items + 1 pending approval = exact 2,048 ceiling, plus buffered stream text.
     for i in 0..2047 {
         io.emit(json!({
             "type": "tool_execution_start",
@@ -282,8 +311,6 @@ async fn pi_rpc_admission_reserves_audit_capacity_so_cancel_never_strands_at_lim
     )
     .await?;
     let req1 = start_prompt(&io, &session, 2, "k-cap", "fill turn").await?;
-    // Admit 2 pending approvals early (reserving 2 slots), then fill the remaining 2,046 slots
-    // so turn reaches exact 2,048 items; cancel must still deliver both UI cancels + abort.
     let outside = PathBuf::from(&cwd).join("../outside-cap.txt");
     emit_confirm(
         &io,
@@ -336,8 +363,6 @@ async fn pi_rpc_admission_reserves_audit_capacity_so_cancel_never_strands_at_lim
     assert_eq!(done.refusals.len(), 2);
     session.acknowledge(req1)?;
 
-    // Turn 2: once all 2,048 items are already consumed, admitting a new pending approval
-    // must fail closed at admission instead of stranding an unresolvable approval.
     start_prompt(&io, &session, 6, "k-cap-overflow", "overflow turn").await?;
     for i in 0..2048 {
         io.emit(json!({
