@@ -1,5 +1,5 @@
 //! Ephemeral per-launch Pi extension (`pi-guard.mjs`) and invocation flags.
-//! Registers the StateEngine MCP server dynamically for this session only and
+//! Registers a collision-free per-launch StateEngine MCP server dynamically and
 //! routes tool permission checks back to StateEngine's Rust policy engine over
 //! Pi's RPC extension-UI `confirm` channel.
 use super::failure;
@@ -50,22 +50,32 @@ pub fn normalize_thinking_level(raw: &str) -> Result<&'static str> {
     }
 }
 
+fn hash_tag(domain: &[u8], launch_credential: &Secret) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(launch_credential.expose());
+    se_types::hex_lower(&hasher.finalize())
+}
+
 /// Deterministic, unforgeable per-launch confirmation tag binding `pi-guard.mjs`
 /// permission prompts to this session's launch credential.
 pub fn guard_tag(launch_credential: &Secret) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"se.pi-rpc-guard/v1\0");
-    hasher.update(launch_credential.expose());
-    let hex = se_types::hex_lower(&hasher.finalize());
+    let hex = hash_tag(b"se.pi-rpc-guard/v1\0", launch_credential);
     format!("se.tool_permission/v1:{}", &hex[..32])
 }
 
 /// Extension command name registered by `pi-guard.mjs` so `Session::open` can
 /// positively witness via `get_commands` that the guard extension loaded.
 pub fn guard_command(launch_credential: &Secret) -> String {
-    let tag = guard_tag(launch_credential);
-    let suffix = tag.rsplit(':').next().unwrap_or("guard");
-    format!("se-guard-{}", &suffix[..suffix.len().min(16)])
+    let hex = hash_tag(b"se.pi-rpc-guard/v1\0", launch_credential);
+    format!("se-guard-{}", &hex[..16])
+}
+
+/// Collision-free per-launch MCP server name (`se_<16-hex>`) so a user's own
+/// `stateengine` entry in `~/.pi/agent/mcp.json` cannot shadow or bypass it.
+pub fn mcp_server_name(launch_credential: &Secret) -> String {
+    let hex = hash_tag(b"se.pi-rpc-mcp-server/v1\0", launch_credential);
+    format!("se_{}", &hex[..16])
 }
 
 pub fn launch_directory(home: &Path, session: &se_types::SessionId) -> Result<PathBuf> {
@@ -80,6 +90,15 @@ pub fn sessions_directory(home: &Path) -> PathBuf {
     home.join("pi-sessions")
 }
 
+pub async fn prepare_sessions_dir(home: &Path) -> Result<()> {
+    let sessions = sessions_directory(home);
+    tokio::task::spawn_blocking(move || se_proc::NativeStateFiles::create(&sessions))
+        .await
+        .map_err(|e| failure("Pi sessions directory", format!("task failed: {e}")))?
+        .map_err(|e| failure("Pi sessions directory", e))?;
+    Ok(())
+}
+
 pub fn guard_extension_plan(
     home: &Path,
     se_executable: &Path,
@@ -87,37 +106,39 @@ pub fn guard_extension_plan(
     request: &HarnessRequest,
     resolved: &ResolvedProfile,
 ) -> Result<ConfigPlan> {
+    let policy = PermissionPolicy::from_saved(resolved, request.permissions);
     let dir = launch_directory(home, &request.identity.session)?;
     let path = dir.join(PI_GUARD_FILENAME);
-    let policy = PermissionPolicy::from_saved(resolved, request.permissions);
+    let mcp_config = build_mcp_config(home, se_executable, mcp_port, request)?;
+    let mcp_json = serde_json::to_string(&mcp_config)
+        .map_err(|_| failure("Pi guard extension", "failed to encode MCP server config"))?;
+    let tag_json = serde_json::to_string(&guard_tag(&request.launch_credential))
+        .map_err(|_| failure("Pi guard extension", "failed to encode guard tag"))?;
+    let cmd_json = serde_json::to_string(&guard_command(&request.launch_credential))
+        .map_err(|_| failure("Pi guard extension", "failed to encode guard command"))?;
+    let server_name_json = serde_json::to_string(&mcp_server_name(&request.launch_credential))
+        .map_err(|_| failure("Pi guard extension", "failed to encode MCP server name"))?;
     let policy_mode = match policy {
         PermissionPolicy::NeverAsk => "never_ask",
         PermissionPolicy::Refuse => "refuse",
-        PermissionPolicy::Preset(_) | PermissionPolicy::PresetWithApproval(_) => "preset",
+        PermissionPolicy::Preset(_) | PermissionPolicy::PresetWithApproval(_) => "check",
     };
-    let read_only = resolved.sandbox == EffectiveSandbox::ReadOnly
-        || request.permissions.preset == Preset::Locked;
-    let tag = guard_tag(&request.launch_credential);
-    let cmd_name = guard_command(&request.launch_credential);
-    let mcp_config = build_mcp_config(home, se_executable, mcp_port, request)?;
-    let mcp_json = serde_json::to_string(&mcp_config).map_err(|e| failure("Pi MCP config", e))?;
-    let tag_json = serde_json::to_string(&tag).map_err(|e| failure("Pi guard tag", e))?;
-    let cmd_json = serde_json::to_string(&cmd_name).map_err(|e| failure("Pi guard command", e))?;
-    let policy_json =
-        serde_json::to_string(policy_mode).map_err(|e| failure("Pi guard policy", e))?;
+    let read_only =
+        resolved.preset == Preset::Locked || resolved.sandbox == EffectiveSandbox::ReadOnly;
     let source = format!(
-        r#"// StateEngine ephemeral per-launch Pi RPC guard and MCP registration.
+        r#"// Ephemeral per-launch StateEngine MCP + permission guard for Pi RPC.
 const GUARD_TAG = {tag_json};
 const GUARD_COMMAND = {cmd_json};
-const POLICY_MODE = {policy_json};
+const MCP_SERVER_NAME = {server_name_json};
+const MCP_TOOL_PREFIX = "mcp__" + MCP_SERVER_NAME + "__stateengine_";
+const POLICY_MODE = "{policy_mode}";
 const READ_ONLY = {read_only};
 const MCP_CONFIG = {mcp_json};
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
-const SE_MCP_RE = /^mcp__stateengine__stateengine_[a-z0-9_]+$/;
-const MAX_PAYLOAD_BYTES = 56000;
+const MAX_PAYLOAD_BYTES = 512 * 1024;
 
 function isStateEngineMcp(name) {{
-  return typeof name === "string" && SE_MCP_RE.test(name);
+  return typeof name === "string" && name.startsWith(MCP_TOOL_PREFIX);
 }}
 
 function serializeToolRequest(event) {{
@@ -141,7 +162,7 @@ export default function (pi) {{
   if (typeof pi.registerCommand !== "function" || typeof pi.on !== "function") {{
     throw new Error("StateEngine requires Pi extension command and event APIs.");
   }}
-  pi.registerMcpServer("stateengine", MCP_CONFIG);
+  pi.registerMcpServer(MCP_SERVER_NAME, MCP_CONFIG);
   if (READ_ONLY) {{
     if (typeof pi.getAllTools !== "function" || typeof pi.setActiveTools !== "function") {{
       throw new Error("StateEngine locked preset requires Pi tool-narrowing APIs.");
@@ -256,4 +277,18 @@ pub fn append_invocation_args(
         arguments.extend([OsString::from("--thinking"), OsString::from(level)]);
     }
     Ok(())
+}
+
+pub fn append_request_args(
+    arguments: &mut Vec<OsString>,
+    home: &Path,
+    request: &HarnessRequest,
+) -> Result<()> {
+    let effort = request
+        .profile
+        .provider_settings
+        .reasoning_effort
+        .as_deref()
+        .or(request.profile.effort.as_deref());
+    append_invocation_args(arguments, home, request, effort)
 }

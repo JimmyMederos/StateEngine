@@ -1,44 +1,43 @@
-//! Bounded active-turn accumulator for Pi RPC events.
+//! Bounded per-turn accumulation for `pi --mode rpc`, producing the same
+//! `CompletedTurn` and `ActiveProgress` records consumed by `se-host`.
 use super::{failure, permission::pi_tool_kind};
 use crate::acp::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
 use se_types::Result;
 use serde_json::{Value, json};
 
-const MAX_TURN: usize = 8 * 1024 * 1024;
+const MAX_TURN_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TURN_ITEMS: usize = 2048;
 
 pub(super) struct PiTurn {
     pub request: u64,
     pub input_key: String,
     pub input: String,
     pub messages: Vec<CapturedMessage>,
+    pub stream_text: String,
     pub tools: Vec<Value>,
     pub refusals: Vec<String>,
     pub approvals: Vec<String>,
     pub order: Vec<TurnItem>,
-    pub stream_text: String,
     pub last_error: Option<String>,
     bytes: usize,
 }
 
 impl PiTurn {
-    pub fn new(request: u64, key: String, input: String) -> Result<Self> {
-        if key.is_empty() || key.len() > 512 || input.is_empty() || input.len() > MAX_TURN {
-            return Err(failure(
-                "Pi input",
-                "nonempty bounded identity and text required",
-            ));
+    pub fn new(request: u64, input_key: String, input: String) -> Result<Self> {
+        let bytes = input_key.len() + input.len();
+        if bytes > MAX_TURN_BYTES {
+            return Err(failure("Pi turn", "input exceeds eight-MiB turn bound"));
         }
-        let bytes = input.len();
         Ok(Self {
             request,
-            input_key: key,
+            input_key,
             input,
             messages: Vec::new(),
+            stream_text: String::new(),
             tools: Vec::new(),
             refusals: Vec::new(),
             approvals: Vec::new(),
             order: Vec::new(),
-            stream_text: String::new(),
             last_error: None,
             bytes,
         })
@@ -48,9 +47,12 @@ impl PiTurn {
         let next = self
             .bytes
             .checked_add(add)
-            .ok_or_else(|| failure("Pi turn", "turn size overflow"))?;
-        if next > MAX_TURN {
-            return Err(failure("Pi turn", "eight-MiB turn capture bound exceeded"));
+            .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
+        if next > MAX_TURN_BYTES || self.order.len() >= MAX_TURN_ITEMS {
+            return Err(failure(
+                "Pi turn",
+                "turn exceeded capture bounds; stop and start a fresh turn",
+            ));
         }
         self.bytes = next;
         Ok(())
@@ -60,32 +62,32 @@ impl PiTurn {
         if delta.is_empty() {
             return Ok(());
         }
-        if self
-            .bytes
-            .saturating_add(self.stream_text.len())
-            .saturating_add(delta.len())
-            > MAX_TURN
-        {
-            return Err(failure("Pi turn", "eight-MiB turn capture bound exceeded"));
-        }
+        self.count(delta.len())?;
         self.stream_text.push_str(delta);
         Ok(())
     }
 
     pub fn commit_assistant_message(&mut self, message: &Value) -> Result<()> {
-        self.stream_text.clear();
-        if message.get("stopReason").and_then(Value::as_str) == Some("error") {
-            let err = message
-                .get("errorMessage")
-                .and_then(Value::as_str)
-                .unwrap_or("assistant turn failed");
-            self.last_error = Some(err.to_owned());
-        }
         let text = extract_message_text(message);
-        if text.is_empty() {
-            return Ok(());
+        let streamed = std::mem::take(&mut self.stream_text);
+        self.bytes = self.bytes.saturating_sub(streamed.len());
+        let final_text = if !text.is_empty() { text } else { streamed };
+        if !final_text.is_empty() {
+            self.push_assistant_text(final_text)?;
         }
-        self.push_assistant_text(text)
+        let stop_reason = message.get("stopReason").and_then(Value::as_str);
+        let error_msg = message
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+        if stop_reason == Some("error") || error_msg.is_some() {
+            self.last_error = Some(error_msg.unwrap_or("provider turn failed").to_owned());
+        } else if stop_reason != Some("aborted") {
+            // A subsequent non-error assistant message (e.g. after Pi
+            // auto-retried a transient rate limit) clears any prior retry error.
+            self.last_error = None;
+        }
+        Ok(())
     }
 
     fn push_assistant_text(&mut self, text: String) -> Result<()> {
@@ -100,14 +102,14 @@ impl PiTurn {
     }
 
     pub fn record_tool(&mut self, payload: &Value, ended: bool) -> Result<()> {
-        let name = payload
-            .get("toolName")
-            .and_then(Value::as_str)
-            .unwrap_or("tool");
         let id = payload
             .get("toolCallId")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let name = payload
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("tool");
         let (variant, status, field, val) = if ended {
             let failed = payload
                 .get("isError")
@@ -130,7 +132,9 @@ impl PiTurn {
             "status": status,
             field: val.cloned().unwrap_or(Value::Null),
         });
-        let size = serde_json::to_vec(&update).map(|b| b.len()).unwrap_or(0);
+        let size = serde_json::to_vec(&update)
+            .map_err(|_| failure("Pi tool", "tool update serialization failed"))?
+            .len();
         self.count(size + std::mem::size_of::<TurnItem>())?;
         let index = self.tools.len();
         self.tools.push(update);

@@ -10,6 +10,8 @@ pub mod child_io;
 mod codex_endpoint;
 pub mod deadline;
 #[cfg(feature = "listener")]
+mod driver_session;
+#[cfg(feature = "listener")]
 pub mod grapt_image;
 pub mod harness;
 pub mod json_wire;
@@ -30,6 +32,8 @@ pub mod session;
 pub mod sign_in;
 #[cfg(feature = "listener")]
 pub mod startup_timing;
+#[cfg(feature = "listener")]
+mod stdio_transport;
 #[cfg(test)]
 #[path = "../../test-support/directory.rs"]
 mod test_directory;

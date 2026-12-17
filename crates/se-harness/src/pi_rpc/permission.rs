@@ -1,11 +1,46 @@
-//! Permission parsing and ACP-compatible policy evaluation for Pi RPC tool
-//! calls forwarded through `pi-guard.mjs`.
+//! Permission parsing, Pi-specific path normalization (`@` prefix, Unicode
+//! spaces, `file://` URLs, Windows shell drive paths), and ACP-compatible
+//! policy evaluation for tool calls forwarded through `pi-guard.mjs`.
 use crate::{
-    acp::{PermissionOption, PermissionView},
+    acp::{
+        PermissionOption, PermissionPolicy, PermissionView, WorkspaceCheck,
+        client::{Client, WorkspaceOutcome},
+    },
     harness::binding::PendingApproval,
-    tool_capture::summary,
+    tool_capture::{summary, workspace_targets},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+
+const PATH_LIKE_KEYS_NORM: [&str; 26] = [
+    "filepath",
+    "path",
+    "targetfile",
+    "filename",
+    "oldpath",
+    "newpath",
+    "notebookpath",
+    "absolutepath",
+    "cwd",
+    "workdir",
+    "workingdir",
+    "workingdirectory",
+    "basedir",
+    "rootdir",
+    "root",
+    "directory",
+    "directorypath",
+    "parentdir",
+    "dir",
+    "source",
+    "destination",
+    "from",
+    "to",
+    "target",
+    "dest",
+    "dst",
+];
+const EXTRA_PATH_KEYS_NORM: [&str; 3] = ["src", "targetpath", "destinationpath"];
+const PATH_ARRAY_KEYS_NORM: [&str; 4] = ["files", "paths", "locations", "targets"];
 
 pub(super) fn pi_tool_kind(tool_name: &str) -> &'static str {
     match tool_name {
@@ -14,6 +49,127 @@ pub(super) fn pi_tool_kind(tool_name: &str) -> &'static str {
         "edit" | "write" => "edit",
         "bash" | "powershell" => "execute",
         _ => "other",
+    }
+}
+
+fn is_unicode_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+#[cfg(windows)]
+fn normalize_windows_shell_path(path: &str) -> String {
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
+        return path.to_owned();
+    }
+    let rest = path
+        .strip_prefix("/mnt/")
+        .or_else(|| path.strip_prefix("/cygdrive/"))
+        .unwrap_or(&path[1..]);
+    let mut chars = rest.chars();
+    let Some(drive) = chars.next().filter(|c| c.is_ascii_alphabetic()) else {
+        return path.to_owned();
+    };
+    let tail = chars.as_str();
+    if tail.is_empty() {
+        format!("{}:\\", drive.to_ascii_uppercase())
+    } else if let Some(after) = tail.strip_prefix('/') {
+        format!(
+            "{}:\\{}",
+            drive.to_ascii_uppercase(),
+            after.replace('/', "\\")
+        )
+    } else {
+        path.to_owned()
+    }
+}
+
+#[cfg(not(windows))]
+fn normalize_windows_shell_path(path: &str) -> String {
+    path.to_owned()
+}
+
+/// Mirrors Pi's `normalizePath` in `dist/utils/paths.js`: replaces Unicode
+/// spaces, strips a single leading `@`, converts Git Bash / WSL drive paths on
+/// Windows, and flags `file://` URLs as unverifiable so containment fails closed.
+pub(super) fn normalize_pi_path(raw: &str) -> (String, bool) {
+    let mut out = if raw.chars().any(is_unicode_space) {
+        raw.chars()
+            .map(|c| if is_unicode_space(c) { ' ' } else { c })
+            .collect()
+    } else {
+        raw.to_owned()
+    };
+    if let Some(stripped) = out.strip_prefix('@') {
+        out = stripped.to_owned();
+    }
+    out = normalize_windows_shell_path(&out);
+    let is_file_url = out
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"));
+    (out, is_file_url)
+}
+
+fn is_path_key(key: &str) -> bool {
+    workspace_targets::matches_any_norm(key, &PATH_LIKE_KEYS_NORM)
+        || workspace_targets::matches_any_norm(key, &EXTRA_PATH_KEYS_NORM)
+}
+
+fn normalize_value(
+    value: &Value,
+    in_path_list: bool,
+    unverifiable: &mut Vec<String>,
+    changed: &mut bool,
+) -> Value {
+    match value {
+        Value::String(s) if in_path_list => {
+            let (norm, is_url) = normalize_pi_path(s);
+            if norm != *s {
+                *changed = true;
+            }
+            if is_url {
+                unverifiable.push(norm.clone());
+            }
+            Value::String(norm)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| normalize_value(item, in_path_list, unverifiable, changed))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                let next = if is_path_key(k) {
+                    if let Some(s) = v.as_str() {
+                        let (norm, is_url) = normalize_pi_path(s);
+                        if norm != s {
+                            *changed = true;
+                        }
+                        if is_url {
+                            unverifiable.push(norm.clone());
+                        }
+                        Value::String(norm)
+                    } else {
+                        normalize_value(v, true, unverifiable, changed)
+                    }
+                } else if workspace_targets::matches_any_norm(k, &PATH_ARRAY_KEYS_NORM) {
+                    normalize_value(v, true, unverifiable, changed)
+                } else if workspace_targets::eq_key_norm(k, "arguments")
+                    || workspace_targets::eq_key_norm(k, "rawinput")
+                {
+                    normalize_value(v, false, unverifiable, changed)
+                } else {
+                    v.clone()
+                };
+                out.insert(k.clone(), next);
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
     }
 }
 
@@ -87,6 +243,51 @@ impl PiPermission {
             prioritized_targets: Vec::new(),
             policy_reason: None,
             requested_at_us,
+        }
+    }
+
+    /// Evaluates workspace containment against both the raw tool payload and
+    /// Pi's normalized path representation (`@` stripping, Unicode spaces,
+    /// `file://`, Windows shell drive paths). Both must verify inside the
+    /// workspace for automatic approval under `default`.
+    pub async fn check_workspace(
+        &self,
+        client: &Client,
+        policy: PermissionPolicy,
+    ) -> WorkspaceOutcome {
+        let mut unverifiable = Vec::new();
+        let mut changed = false;
+        let normalized = normalize_value(&self.tool, false, &mut unverifiable, &mut changed);
+        if !unverifiable.is_empty() {
+            return WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: unverifiable,
+            };
+        }
+        let raw = client.check_tool_workspace(policy, &self.tool).await;
+        if !changed {
+            return raw;
+        }
+        let norm = client.check_tool_workspace(policy, &normalized).await;
+        let check = match (raw.check, norm.check) {
+            (WorkspaceCheck::NotRequired, WorkspaceCheck::NotRequired) => {
+                WorkspaceCheck::NotRequired
+            }
+            (WorkspaceCheck::Contained, WorkspaceCheck::Contained)
+            | (WorkspaceCheck::Contained, WorkspaceCheck::NotRequired)
+            | (WorkspaceCheck::NotRequired, WorkspaceCheck::Contained) => WorkspaceCheck::Contained,
+            (WorkspaceCheck::OutsideOrUnverified, _) | (_, WorkspaceCheck::OutsideOrUnverified) => {
+                WorkspaceCheck::OutsideOrUnverified
+            }
+        };
+        let outside_targets = if !norm.outside_targets.is_empty() {
+            norm.outside_targets
+        } else {
+            raw.outside_targets
+        };
+        WorkspaceOutcome {
+            check,
+            outside_targets,
         }
     }
 

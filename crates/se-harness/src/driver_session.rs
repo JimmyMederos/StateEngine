@@ -34,6 +34,51 @@ macro_rules! forward_async {
 }
 
 impl DriverSession {
+    pub(crate) async fn retain(
+        driver: se_config::config_policy::harness::Driver,
+        io: Arc<dyn crate::ProviderIoPlatform>,
+        home: &std::path::Path,
+        resolved: &se_config::config_policy::ResolvedProfile,
+        request: &crate::HarnessRequest,
+        (transport, provider_exit): (crate::ProviderTransport, crate::harness::ProviderExitProof),
+        generation: se_types::Generation,
+    ) -> Self {
+        if driver == se_config::config_policy::harness::Driver::PiRpc {
+            return Self::PiRpc(
+                crate::pi_rpc::retain_for_harness(
+                    io,
+                    home,
+                    resolved,
+                    request,
+                    transport,
+                    provider_exit,
+                    generation,
+                )
+                .await,
+            );
+        }
+        let policy = crate::acp::PermissionPolicy::from_saved(resolved, request.permissions);
+        let access = crate::acp::WorkspaceAccess::from_saved_sandbox(resolved.sandbox);
+        let (connection, incoming) = crate::acp::Connection::open(io, transport, generation).await;
+        let allow_terminal = matches!(
+            (resolved.sandbox, policy),
+            (
+                se_config::config_policy::EffectiveSandbox::Bypass,
+                crate::acp::PermissionPolicy::NeverAsk
+            )
+        );
+        Self::Acp(
+            crate::acp::Session::retain_with_capabilities(
+                connection,
+                incoming,
+                policy,
+                access,
+                allow_terminal,
+                provider_exit,
+            )
+            .await,
+        )
+    }
     pub fn arm(&self, wake: &Arc<tokio::sync::Notify>) -> Result<()> {
         forward_sync!(self, arm(wake))
     }
@@ -105,5 +150,23 @@ impl DriverSession {
     }
     pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
         forward_sync!(self, interrupted_prefix())
+    }
+}
+
+pub(crate) fn attach_replay(
+    request: &crate::HarnessRequest,
+) -> Result<Option<(&str, Vec<crate::acp::CapturedMessage>)>> {
+    let err = |reason: &str| se_core::scope::unreadable("ACP binding", reason);
+    match &request.resume {
+        se_types::Read::Present { value } => Ok(Some((
+            value.as_str(),
+            request
+                .replay
+                .clone()
+                .ok_or_else(|| err("complete committed replay is required before resuming"))?,
+        ))),
+        se_types::Read::Absent { .. } => Ok(None),
+        se_types::Read::Unreadable { reason, .. } => Err(err(reason)),
+        se_types::Read::Unknown { what } => Err(err(what)),
     }
 }

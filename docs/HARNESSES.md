@@ -158,9 +158,10 @@ For Pi (`pi`, `@earendil-works/pi-coding-agent`), StateEngine uses the native
 ACP wrapper. On every launch StateEngine writes an ephemeral owner-only
 extension (`pi-guard.mjs`) inside the session's protected launch directory and
 passes `--no-extensions -e builtin:mcp -e <guard> --session-dir <state>/pi-sessions`.
-The extension registers StateEngine's MCP server dynamically (`exposure: "direct"`)
-without modifying `~/.pi/agent/mcp.json` (an explicit `"stateengine"` entry in
-`~/.pi/agent/mcp.json` still takes precedence per Pi's MCP rules) and routes tool
+The extension registers StateEngine's MCP server dynamically under a unique
+per-launch name (`se_<tag>`, `exposure: "direct"`) without modifying
+`~/.pi/agent/mcp.json` (so any user-defined `"stateengine"` entry in
+`~/.pi/agent/mcp.json` cannot collide or bypass permissions) and routes tool
 calls back to StateEngine's permission policy over Pi's RPC `confirm` channel:
 under `default`, edits and writes inside the project workspace auto-approve while
 paths outside the workspace pause for Owner approval (`se approve` / `se deny`)

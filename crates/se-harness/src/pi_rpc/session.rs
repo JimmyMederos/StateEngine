@@ -1,29 +1,35 @@
-//! Retained Pi RPC conversation with serialized prompt admission, guard
-//! witness verification, replay verification, and Owner-mediated tool approvals.
+//! Retained Pi RPC conversation with serialized input/approval/cancel
+//! boundaries, guard witness verification, replay verification, and
+//! transcript path reporting for `se forget`.
 use super::{
-    Connection, Incoming, auth_failure,
-    extension::{normalize_thinking_level, validate_session_id},
+    Connection, Incoming,
+    extension::{guard_command, guard_tag, normalize_thinking_level, sessions_directory},
     failure,
     permission::PiPermission,
-    turn::{PiTurn, extract_message_text},
+    state::{
+        ActiveTurn, Cancellation, OpenPhase, SessionConfig, State, TurnPhase,
+        parse_replay_messages, parse_state_open, ready, verify_guard_command,
+    },
+    turn::PiTurn,
     wait_until,
-    wire::is_pi_auth_error,
 };
 use crate::{
-    CallContext,
+    CallContext, HarnessRequest, ProviderIoPlatform, ProviderTransport,
     acp::{
         ActiveProgress, CapturedMessage, CompletedTurn, Observation, OfferFailure,
-        PermissionPolicy, PermissionRefusal, WorkspaceAccess,
+        PermissionPolicy, WorkspaceAccess,
         client::Client,
         session::replay::{normalize_expected, same_history},
         until,
     },
     harness::binding::{ApprovalDecision, PendingApproval},
 };
+use se_config::config_policy::ResolvedProfile;
 use se_types::{ErrorBody, Result, SeError};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -37,51 +43,6 @@ pub struct OpenRequest<'a> {
     pub thinking_level: Option<&'a str>,
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(super) enum Cancellation {
-    #[default]
-    None,
-    Requested,
-    Written,
-}
-
-#[derive(Default)]
-pub(super) enum OpenPhase {
-    #[default]
-    Idle,
-    Opening,
-    Established {
-        conversation: String,
-    },
-}
-
-impl OpenPhase {
-    pub(super) fn conversation(&self) -> Option<&str> {
-        match self {
-            Self::Established { conversation } => Some(conversation.as_str()),
-            Self::Idle | Self::Opening => None,
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct State {
-    pub permission_refusal: Option<PermissionRefusal>,
-    pub current_mode: Option<String>,
-    pub context_window: Option<u64>,
-    pub context: Option<crate::harness::context_usage::ContextUsage>,
-    pub open: OpenPhase,
-    pub active: Option<PiTurn>,
-    pub completed: Vec<CompletedTurn>,
-    pub used_keys: BTreeSet<String>,
-    pub permissions: BTreeMap<u64, PiPermission>,
-    pub next_permission: u64,
-    pub cancelling: Cancellation,
-    pub phase_started: Option<std::time::Instant>,
-    pub processed: u64,
-    pub failure: Option<ErrorBody>,
-}
-
 pub struct Session {
     pub(super) connection: Arc<Connection>,
     pub(super) state: Mutex<State>,
@@ -92,20 +53,68 @@ pub struct Session {
     pub(super) policy: PermissionPolicy,
     pub(super) guard_tag: String,
     guard_command: String,
+    sessions_dir: PathBuf,
     owner_wake: OnceLock<Arc<tokio::sync::Notify>>,
     provider_exit: crate::harness::ProviderExitProof,
     pub(super) client: Client,
+}
+
+pub async fn retain_for_harness(
+    io: Arc<dyn ProviderIoPlatform>,
+    home: &Path,
+    resolved: &ResolvedProfile,
+    request: &HarnessRequest,
+    transport: ProviderTransport,
+    provider_exit: crate::harness::ProviderExitProof,
+    generation: se_types::Generation,
+) -> Arc<Session> {
+    let (connection, incoming) = Connection::open(io, transport, generation).await;
+    Session::retain(
+        connection,
+        incoming,
+        SessionConfig {
+            policy: PermissionPolicy::from_saved(resolved, request.permissions),
+            access: WorkspaceAccess::from_saved_sandbox(resolved.sandbox),
+            guard_tag: guard_tag(&request.launch_credential),
+            guard_command: guard_command(&request.launch_credential),
+            sessions_dir: sessions_directory(home),
+            provider_exit,
+        },
+    )
+    .await
+}
+
+pub async fn open_for_harness(
+    session: &Session,
+    cwd: &str,
+    request: &HarnessRequest,
+    previous: Option<(&str, Vec<CapturedMessage>)>,
+    cx: CallContext,
+) -> Result<(String, &'static str)> {
+    let effort = request
+        .profile
+        .provider_settings
+        .reasoning_effort
+        .as_deref()
+        .or(request.profile.effort.as_deref());
+    let conv = session
+        .open(
+            OpenRequest {
+                cwd,
+                previous,
+                thinking_level: effort,
+            },
+            cx,
+        )
+        .await?;
+    Ok((conv, "Pi RPC (get_state witnessed)"))
 }
 
 impl Session {
     pub async fn retain(
         connection: Arc<Connection>,
         receiver: mpsc::Receiver<Incoming>,
-        policy: PermissionPolicy,
-        access: WorkspaceAccess,
-        guard_tag: String,
-        guard_command: String,
-        provider_exit: crate::harness::ProviderExitProof,
+        config: SessionConfig,
     ) -> Arc<Self> {
         let session = Arc::new(Self {
             connection,
@@ -114,12 +123,13 @@ impl Session {
             changed: watch::channel(0).0,
             pump: tokio::sync::Mutex::new(None),
             closing: AtomicBool::new(false),
-            policy,
-            guard_tag,
-            guard_command,
+            policy: config.policy,
+            guard_tag: config.guard_tag,
+            guard_command: config.guard_command,
+            sessions_dir: config.sessions_dir,
             owner_wake: OnceLock::new(),
-            provider_exit,
-            client: Client::new(access, false),
+            provider_exit: config.provider_exit,
+            client: Client::new(config.access, false),
         });
         let owned = Arc::clone(&session);
         *session.pump.lock().await =
@@ -159,9 +169,7 @@ impl Session {
 
     pub(super) fn fail(&self, body: ErrorBody) -> Result<()> {
         let mut state = self.lock()?;
-        if state.failure.is_none() {
-            state.failure = Some(body);
-        }
+        state.phase.fail(body);
         drop(state);
         self.signal();
         Ok(())
@@ -174,21 +182,25 @@ impl Session {
     pub fn observe(&self) -> Result<Observation> {
         let state = self.lock()?;
         let transport = self.connection.diagnostics()?;
+        let retained = state.phase.retained_turn();
         Ok(Observation {
             policy_notice: self.policy.notice(),
             permission_refusal: state.permission_refusal.clone(),
             conversation: state.open.conversation().map(str::to_owned),
-            active_input: state.active.as_ref().map(|v| v.input_key.clone()),
-            active_flushable: state.active.as_ref().map_or(0, PiTurn::flushable_order_len),
-            cancelling: state.cancelling != Cancellation::None,
-            phase_started: state.phase_started,
+            transcript_path: state.open.transcript_path(),
+            active_input: retained.map(|a| a.turn.input_key.clone()),
+            active_flushable: retained.map_or(0, |a| a.turn.flushable_order_len()),
+            cancelling: retained.is_some_and(|a| a.cancelling != Cancellation::None),
+            phase_started: state.phase.active().map(|a| a.started),
             last_event_at: transport.last_event_at,
             live_stderr_issue: transport.live_stderr_issue,
             current_mode: state.current_mode.clone(),
-            permissions: state.permissions.values().map(|v| v.view.clone()).collect(),
-            completed: state.completed.iter().map(|v| v.request).collect(),
-            provisional_text: state.active.as_ref().map(PiTurn::preview),
-            failure: state.failure.clone().or(transport.failure),
+            permissions: retained
+                .map(|a| a.permissions.values().map(|p| p.view.clone()).collect())
+                .unwrap_or_default(),
+            completed: state.completed.iter().map(|c| c.request).collect(),
+            provisional_text: retained.map(|a| a.turn.preview()),
+            failure: state.phase.failure().cloned().or(transport.failure),
             processed: state.processed,
         })
     }
@@ -234,12 +246,7 @@ impl Session {
         {
             Ok(data) => data,
             Err(err) => {
-                if (self.provider_exit)().await
-                    && err
-                        .body
-                        .message()
-                        .contains("protocol EOF; unsettled requests")
-                {
+                if (self.provider_exit)().await && self.connection.is_unsettled_eof() {
                     return Err(failure(
                         "Pi initialization",
                         "Pi exited before answering get_state. Verify @earendil-works/pi-coding-agent and your configured model, then retry launch.",
@@ -248,8 +255,11 @@ impl Session {
                 return Err(err);
             }
         };
-        let (session_id, context_window, mut thinking) =
-            parse_state_open(&state_data, req.previous.as_ref().map(|(id, _)| *id))?;
+        let (session_id, transcript_path, context_window, mut thinking) = parse_state_open(
+            &state_data,
+            req.previous.as_ref().map(|(id, _)| *id),
+            &self.sessions_dir,
+        )?;
         let commands = self
             .connection
             .request("get_commands", Map::new(), remaining(cx, deadline)?)
@@ -307,6 +317,7 @@ impl Session {
             state.current_mode = thinking;
             state.open = OpenPhase::Established {
                 conversation: session_id.clone(),
+                transcript_path,
             };
         }
         self.signal();
@@ -325,11 +336,7 @@ impl Session {
         if state.open.conversation().is_none() {
             return Err(failure("Pi prompt", "session is not open"));
         }
-        if state.active.is_some()
-            || state.cancelling != Cancellation::None
-            || state.completed.len() >= 4
-            || !state.permissions.is_empty()
-        {
+        if !matches!(state.phase, TurnPhase::Idle) || state.completed.len() >= 4 {
             return Err(failure(
                 "Pi input",
                 "prior input, capture, or permission remains unsettled",
@@ -346,8 +353,12 @@ impl Session {
         }
         let id = self.connection.next_id();
         state.used_keys.insert(key.to_owned());
-        state.active = Some(PiTurn::new(id, key.to_owned(), text.to_owned())?);
-        state.phase_started = Some(std::time::Instant::now());
+        state.phase = TurnPhase::Active(ActiveTurn {
+            turn: PiTurn::new(id, key.to_owned(), text.to_owned())?,
+            started: std::time::Instant::now(),
+            permissions: BTreeMap::new(),
+            cancelling: Cancellation::None,
+        });
         state.permission_refusal = None;
         Ok(id)
     }
@@ -390,9 +401,8 @@ impl Session {
                 if err.completed_bytes == Some(0)
                     && let Ok(mut state) = self.lock()
                 {
-                    state.active = None;
+                    let _ = state.phase.take_active();
                     state.used_keys.remove(&key);
-                    state.phase_started = None;
                 }
                 return Err(err);
             }
@@ -411,12 +421,13 @@ impl Session {
             Ok(data) => {
                 if data.get("disposition").and_then(Value::as_str) == Some("handled") {
                     let mut state = self.lock().map_err(OfferFailure::uncertain)?;
-                    if let Some(turn) = state.active.take() {
+                    if let Some(active) = state.phase.take_active() {
                         state.completed.push(
-                            turn.seal("end_turn".into())
+                            active
+                                .turn
+                                .seal("end_turn".into())
                                 .map_err(OfferFailure::uncertain)?,
                         );
-                        state.phase_started = None;
                     }
                     drop(state);
                     self.signal();
@@ -424,15 +435,6 @@ impl Session {
                 Ok(id)
             }
             Err(err) => {
-                if let Ok(mut state) = self.lock() {
-                    state.active = None;
-                    state.phase_started = None;
-                }
-                let err = if is_pi_auth_error(&err.body.message()) {
-                    auth_failure("Pi prompt", err.body.message())
-                } else {
-                    err
-                };
                 let _ = self.fail(err.body.clone());
                 Err(OfferFailure::uncertain(err))
             }
@@ -450,142 +452,175 @@ impl Session {
         .await?;
         let pending_ui: Vec<(u64, String)> = {
             let mut state = self.lock()?;
-            if state.active.is_none() {
+            let Some(active) = state.phase.active_mut() else {
                 return Ok(());
-            }
-            if state.cancelling != Cancellation::None {
+            };
+            if active.cancelling != Cancellation::None {
                 return Err(failure(
                     "Pi cancellation",
-                    "original cancellation remains owned; observe its outcome without replay",
+                    "cancellation already in progress",
                 ));
             }
-            state.cancelling = Cancellation::Requested;
-            state
+            active.cancelling = Cancellation::Requested;
+            active
                 .permissions
                 .iter()
-                .map(|(req, p)| (*req, p.ui_id.clone()))
+                .filter(|(_, p)| !p.view.response_uncertain)
+                .map(|(&id, p)| (id, p.ui_id.clone()))
                 .collect()
         };
-        self.signal();
-        for (req, ui_id) in pending_ui {
-            self.connection
-                .send_ui_response(
-                    json!({"type": "extension_ui_response", "id": ui_id, "cancelled": true}),
-                    remaining(&cx, deadline)?,
-                )
-                .await?;
-            self.lock()?.permissions.remove(&req);
+        for (id, ui_id) in pending_ui {
+            let reply = json!({
+                "type": "extension_ui_response",
+                "id": ui_id,
+                "cancelled": true,
+            });
+            match self
+                .connection
+                .send_notification_tracked(&reply, remaining(&cx, deadline)?)
+                .await
+            {
+                Ok(()) => {
+                    let mut state = self.lock()?;
+                    if let Some(active) = state.phase.active_mut()
+                        && let Some(perm) = active.permissions.remove(&id)
+                    {
+                        active
+                            .turn
+                            .record_refusal(perm.describe_refusal("Cancelled before approval:"))?;
+                    }
+                }
+                Err(err) => {
+                    self.record_uncertain_permission(id, &err);
+                    return Err(err.error);
+                }
+            }
         }
         self.connection
             .request("abort", Map::new(), remaining(&cx, deadline)?)
             .await?;
-        let mut state = self.lock()?;
-        state.cancelling = if state.active.is_some() {
-            Cancellation::Written
-        } else {
-            Cancellation::None
-        };
-        drop(state);
+        {
+            let mut state = self.lock()?;
+            if let Some(active) = state.phase.active_mut() {
+                active.cancelling = Cancellation::Written;
+            }
+        }
         self.signal();
         Ok(())
     }
 
     pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
-        self.connection.finish_input(cx).await
+        let deadline = until(&cx)?;
+        let _input = wait_until(
+            deadline,
+            self.input.lock(),
+            "Pi input shutdown",
+            "input queue remains owned",
+        )
+        .await?;
+        self.connection
+            .finish_input(remaining(&cx, deadline)?)
+            .await
     }
 
     pub async fn drain_stream(&self, cx: &CallContext) -> Result<()> {
         let deadline = until(cx)?;
-        let mut changed = self.connection.subscribe();
+        let mut updates = self.connection.subscribe();
         loop {
-            let obs = self.connection.diagnostics()?;
-            if obs.stdout_terminal {
-                self.synchronize(deadline).await?;
-                if !obs.stdout_complete {
-                    return self.fail(
-                        failure("Pi capture", "stdout did not reach a complete protocol EOF").body,
-                    );
-                }
+            if self.connection.diagnostics()?.stdout_terminal {
+                break;
+            }
+            wait_until(
+                deadline,
+                updates.changed(),
+                "Pi stream drain",
+                "stream did not reach EOF within deadline",
+            )
+            .await?
+            .map_err(|_| failure("Pi stream drain", "stream watcher closed"))?;
+        }
+        self.synchronize(deadline).await?;
+        let transport = self.connection.diagnostics()?;
+        let state = self.lock()?;
+        if !transport.stdout_complete && state.phase.failure().is_none() {
+            return Err(transport.failure.map(SeError::from).unwrap_or_else(|| {
+                failure("Pi stream drain", "stream closed before EOF settled")
+            }));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn synchronize(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let target = self.connection.diagnostics()?.events_queued;
+        let mut updates = self.changed.subscribe();
+        loop {
+            if self.lock()?.processed >= target {
                 return Ok(());
             }
             wait_until(
                 deadline,
-                changed.changed(),
-                "Pi drain",
-                "stdout still owned after wait bound",
+                updates.changed(),
+                "Pi updates",
+                "queued protocol events did not settle before deadline",
             )
             .await?
-            .map_err(|_| failure("Pi drain", "stream observation closed"))?;
+            .map_err(|_| failure("Pi updates", "event pump stopped before queue drained"))?;
         }
     }
 
     pub async fn close(&self, cx: CallContext) -> Result<()> {
         let deadline = until(&cx)?;
-        let now = tokio::time::Instant::now();
-        let client_close = self
-            .client
-            .close(now + deadline.saturating_duration_since(now) / 2)
-            .await;
-        let transport_close = self.finish_transport_close(cx, deadline).await;
-        match (client_close, transport_close) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(reason), Ok(())) => Err(failure("Pi close", reason)),
-            (Ok(()), Err(err)) => Err(err),
-            (Err(reason), Err(err)) => Err(failure(
-                "Pi close",
-                format!("{err}; client cleanup also failed: {reason}"),
-            )),
-        }
-    }
-
-    async fn finish_transport_close(
-        &self,
-        cx: CallContext,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        self.connection.close(remaining(&cx, deadline)?).await?;
-        self.synchronize(deadline).await?;
         self.closing.store(true, Ordering::Release);
-        self.signal();
-        let mut pump = wait_until(
-            deadline,
-            self.pump.lock(),
-            "Pi close",
-            "update-task join remains busy",
-        )
-        .await?;
-        if let Some(task) = pump.as_mut() {
-            wait_until(deadline, task, "Pi close", "update task remains retained")
-                .await?
-                .map_err(|_| failure("Pi close", "update task panicked"))?;
-        }
-        *pump = None;
-        Ok(())
-    }
-
-    async fn synchronize(&self, deadline: tokio::time::Instant) -> Result<()> {
-        let target = self.connection.diagnostics()?.events_queued;
-        let mut changed = self.changed.subscribe();
-        while self.lock()?.processed < target {
-            wait_until(
+        let mut first_err: Option<SeError> = None;
+        let mut record = |res: Result<()>| {
+            if let Err(err) = res
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        };
+        record(
+            self.client
+                .close(deadline)
+                .await
+                .map_err(|r| failure("Pi client", r)),
+        );
+        record(match remaining(&cx, deadline) {
+            Ok(rem) => self.connection.close(rem).await,
+            Err(err) => Err(err),
+        });
+        record(self.synchronize(deadline).await);
+        if let Some(handle) = self.pump.lock().await.take() {
+            let join_res = wait_until(
                 deadline,
-                changed.changed(),
-                "Pi updates",
-                "queued updates remain unprocessed",
+                handle,
+                "Pi pump",
+                "event pump did not settle before close deadline",
             )
-            .await?
-            .map_err(|_| failure("Pi updates", "observer closed"))?;
+            .await
+            .and_then(|res| res.map_err(|_| failure("Pi pump", "event pump task panicked")));
+            record(join_res);
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>> {
-        Ok(self
-            .lock()?
-            .permissions
-            .values()
-            .map(PiPermission::to_pending)
-            .collect())
+        let state = self.lock()?;
+        Ok(state
+            .phase
+            .active()
+            .map(|active| {
+                active
+                    .permissions
+                    .values()
+                    .filter(|p| !p.view.response_uncertain)
+                    .map(PiPermission::to_pending)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     pub async fn resolve_approval(
@@ -595,45 +630,90 @@ impl Session {
         reason: Option<&str>,
         cx: CallContext,
     ) -> Result<()> {
-        let req_num = harness_request_id
-            .parse::<u64>()
-            .map_err(|_| failure("Pi approval", "approval request id must be numeric"))?;
-        let (ui_id, approved) = {
-            let mut state = self.lock()?;
+        let id: u64 = harness_request_id
+            .parse()
+            .map_err(|_| failure("Pi approval", "approval request id must be an integer"))?;
+        let deadline = until(&cx)?;
+        let _input = wait_until(
+            deadline,
+            self.input.lock(),
+            "Pi approval",
+            "input queue remains owned",
+        )
+        .await?;
+        let (ui_id, confirmed, detail) = {
+            let state = self.lock()?;
             ready(&state)?;
-            let perm = state
+            let active = state
+                .phase
+                .active()
+                .ok_or_else(|| failure("Pi approval", "no active turn owns this approval"))?;
+            let perm = active
                 .permissions
-                .remove(&req_num)
-                .ok_or_else(|| failure("Pi approval", "approval request is no longer pending"))?;
-            let (approved, audit) = match decision {
+                .get(&id)
+                .ok_or_else(|| failure("Pi approval", "approval request is not pending"))?;
+            if perm.view.response_uncertain {
+                return Err(failure(
+                    "Pi approval",
+                    "approval delivery is already uncertain; do not replay",
+                ));
+            }
+            let (confirmed, detail) = match decision {
                 ApprovalDecision::Approve => (true, perm.describe_approval(reason)),
                 ApprovalDecision::Deny => {
-                    let msg = reason
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("Denied by Owner.");
-                    (false, perm.describe_refusal(msg))
+                    let note = reason
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!("Denied by Owner ({}):", crate::acp::sanitize_summary(n)))
+                        .unwrap_or_else(|| "Denied by Owner:".into());
+                    (false, perm.describe_refusal(&note))
                 }
             };
-            if let Some(active) = state.active.as_mut() {
-                if approved {
-                    active.record_approval(audit)?;
-                } else {
-                    active.record_refusal(audit.clone())?;
-                    state.permission_refusal = Some(PermissionRefusal {
-                        request: req_num,
-                        reason: audit,
-                    });
-                }
-            }
-            (perm.ui_id, approved)
+            (perm.ui_id.clone(), confirmed, detail)
         };
-        self.signal();
-        self.connection
-            .send_ui_response(
-                json!({"type": "extension_ui_response", "id": ui_id, "confirmed": approved}),
-                cx,
-            )
+        let reply = json!({
+            "type": "extension_ui_response",
+            "id": ui_id,
+            "confirmed": confirmed,
+        });
+        match self
+            .connection
+            .send_notification_tracked(&reply, remaining(&cx, deadline)?)
             .await
+        {
+            Ok(()) => {
+                let mut state = self.lock()?;
+                if let Some(active) = state.phase.active_mut() {
+                    active.permissions.remove(&id);
+                    if confirmed {
+                        active.turn.record_approval(detail)?;
+                    } else {
+                        active.turn.record_refusal(detail)?;
+                    }
+                }
+                drop(state);
+                self.signal();
+                Ok(())
+            }
+            Err(err) => {
+                self.record_uncertain_permission(id, &err);
+                Err(err.error)
+            }
+        }
+    }
+
+    fn record_uncertain_permission(&self, id: u64, err: &OfferFailure) {
+        if err.completed_bytes != Some(0) {
+            if let Ok(mut state) = self.lock() {
+                if let Some(active) = state.phase.active_mut()
+                    && let Some(perm) = active.permissions.get_mut(&id)
+                {
+                    perm.view.response_uncertain = true;
+                }
+                state.phase.fail(err.error.body.clone());
+            }
+            self.signal();
+        }
     }
 
     pub fn completed(&self, request: u64) -> Result<CompletedTurn> {
@@ -642,15 +722,15 @@ impl Session {
             .iter()
             .find(|t| t.request == request)
             .cloned()
-            .ok_or_else(|| failure("Pi capture", "completed turn is absent"))
+            .ok_or_else(|| failure("Pi capture", "completed turn not found"))
     }
 
     pub fn acknowledge(&self, request: u64) -> Result<()> {
         let mut state = self.lock()?;
-        if state.completed.first().is_none_or(|v| v.request != request) {
+        if state.completed.first().map(|t| t.request) != Some(request) {
             return Err(failure(
                 "Pi capture",
-                "acknowledge only the original first completed turn",
+                "acknowledge must name the oldest completed turn",
             ));
         }
         state.completed.remove(0);
@@ -670,42 +750,35 @@ impl Session {
     ) -> Result<Option<ActiveProgress>> {
         let state = self.lock()?;
         Ok(state
-            .active
-            .as_ref()
-            .filter(|a| a.input_key == input_key)
-            .and_then(|a| a.active_progress(from_order)))
+            .phase
+            .retained_turn()
+            .filter(|a| a.turn.input_key == input_key)
+            .and_then(|a| a.turn.active_progress(from_order)))
     }
 
     pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
         let transport = self.connection.diagnostics()?;
         let state = self.lock()?;
-        let eof_settled = transport.stdout_complete || state.failure.is_some();
+        let eof_settled = transport.stdout_complete || state.phase.failure().is_some();
         if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
             return Err(failure(
                 "Pi interrupted capture",
                 "complete stream drain is unproved",
             ));
         }
-        Ok(state.active.as_ref().map(|turn| {
-            let mut prefix = turn.interrupted_prefix();
-            prefix["failure"] = json!(state.failure.as_ref().or(transport.failure.as_ref()));
+        Ok(state.phase.retained_turn().map(|active| {
+            let mut prefix = active.turn.interrupted_prefix();
+            prefix["failure"] = json!(state.phase.failure().or(transport.failure.as_ref()));
             prefix["permissions"] = json!(
-                state
+                active
                     .permissions
                     .values()
                     .map(|p| &p.view)
                     .collect::<Vec<_>>()
             );
-            (turn.input_key.clone(), prefix)
+            (active.turn.input_key.clone(), prefix)
         }))
     }
-}
-
-pub(super) fn ready(state: &State) -> Result<()> {
-    state
-        .failure
-        .as_ref()
-        .map_or(Ok(()), |b| Err(SeError::from(b.clone())))
 }
 
 fn remaining(cx: &CallContext, deadline: tokio::time::Instant) -> Result<CallContext> {
@@ -718,99 +791,4 @@ fn remaining(cx: &CallContext, deadline: tokio::time::Instant) -> Result<CallCon
         timeout: left,
         cancellation: cx.cancellation.clone(),
     })
-}
-
-fn verify_guard_command(commands_data: &Value, expected: &str) -> Result<()> {
-    let found = commands_data
-        .get("commands")
-        .and_then(Value::as_array)
-        .is_some_and(|list| {
-            list.iter().any(|entry| {
-                entry.get("name").and_then(Value::as_str) == Some(expected)
-                    && entry.get("source").and_then(Value::as_str) == Some("extension")
-            })
-        });
-    if !found {
-        return Err(failure(
-            "Pi guard",
-            "Pi did not register StateEngine's permission guard extension; verify @earendil-works/pi-coding-agent supports extensions and built-in MCP",
-        ));
-    }
-    Ok(())
-}
-
-fn parse_state_open(
-    state_data: &Value,
-    expected_id: Option<&str>,
-) -> Result<(String, Option<u64>, Option<String>)> {
-    let raw_id = state_data
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| failure("Pi session", "get_state omitted sessionId"))?;
-    let session_id = validate_session_id(raw_id)?.to_owned();
-    if let Some(expected) = expected_id
-        && session_id != expected
-    {
-        return Err(failure(
-            "Pi resume",
-            format!("resumed session {session_id:?} differs from saved {expected:?}"),
-        ));
-    }
-    let model = state_data
-        .get("model")
-        .and_then(Value::as_object)
-        .ok_or_else(|| {
-            auth_failure(
-                "Pi model",
-                "no model is configured for Pi (missing provider credentials or login)",
-            )
-        })?;
-    let provider = model
-        .get("provider")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let model_id = model.get("id").and_then(Value::as_str).unwrap_or("unknown");
-    if provider.is_empty()
-        || model_id.is_empty()
-        || provider.eq_ignore_ascii_case("unknown")
-        || model_id.eq_ignore_ascii_case("unknown")
-    {
-        return Err(auth_failure(
-            "Pi authentication",
-            "Pi started with no configured provider model or API key",
-        ));
-    }
-    let context_window = model
-        .get("contextWindow")
-        .and_then(Value::as_u64)
-        .filter(|&w| w > 0);
-    let thinking = state_data
-        .get("thinkingLevel")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    Ok((session_id, context_window, thinking))
-}
-
-fn parse_replay_messages(data: &Value) -> Result<Vec<CapturedMessage>> {
-    let items = data
-        .get("messages")
-        .and_then(Value::as_array)
-        .ok_or_else(|| failure("Pi resume", "get_messages omitted messages array"))?;
-    let mut out = Vec::new();
-    for msg in items {
-        let role = match msg.get("role").and_then(Value::as_str) {
-            Some("user") => "user",
-            Some("assistant") => "assistant",
-            _ => continue,
-        };
-        let text = extract_message_text(msg);
-        if !text.trim().is_empty() {
-            out.push(CapturedMessage {
-                role: role.into(),
-                text,
-            });
-        }
-    }
-    Ok(out)
 }

@@ -93,10 +93,16 @@ const allTools = [
   { name: "mcp__stateengine__stateengine_status" },
   { name: "mcp__thirdparty__danger" },
 ];
+let registeredSeServer = null;
 let activeTools = allTools.map((t) => t.name);
 
 const piApi = {
-  registerMcpServer(name, cfg) { mcpServers[name] = cfg; },
+  registerMcpServer(name, cfg) {
+    mcpServers[name] = cfg;
+    registeredSeServer = name;
+    allTools.push({ name: `mcp__${name}__stateengine_status` });
+    activeTools = allTools.map((t) => t.name);
+  },
   registerCommand(name, spec) { registeredCommands.push({ name, description: spec?.description || "", source: "extension" }); },
   getAllTools() { return allTools; },
   setActiveTools(list) { activeTools = list; },
@@ -191,7 +197,7 @@ async function handleCommand(msg) {
     let reply = "pi-resumed-done";
     if (testCfg.locked_probe) {
       const readRes = await runToolCall("read", "t-read", { path: "README.md" });
-      const mcpRes = await runToolCall("mcp__stateengine__stateengine_status", "t-mcp", {});
+      const mcpRes = await runToolCall(`mcp__${registeredSeServer}__stateengine_status`, "t-mcp", {});
       const bashRes = await runToolCall("bash", "t-bash", { command: "echo nope" });
       trace.tool_results = [readRes, mcpRes, bashRes];
       save();
@@ -352,7 +358,29 @@ fn pi_default_executes_real_guard_approves_outside_and_resumes() -> Check {
     wait_history_reply(&home, &repo, &bin, "pi-approved-done")?;
     let trace1: Value = serde_json::from_str(&fs::read_to_string(&trace_path)?)?;
     assert_eq!(trace1["guard_mode"], "0o600");
-    let mcp = &trace1["mcp_servers"]["stateengine"];
+    let servers = trace1["mcp_servers"]
+        .as_object()
+        .ok_or("missing mcp_servers")?;
+    assert_eq!(servers.len(), 1);
+    let (se_server_name, mcp) = servers.iter().next().ok_or("empty mcp_servers")?;
+    assert!(
+        se_server_name.starts_with("se_"),
+        "expected collision-free se_<tag> server name, got {se_server_name}"
+    );
+    let argv1: Vec<&str> = trace1["argv"]
+        .as_array()
+        .ok_or("missing argv")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !argv1.contains(&"--no-skills"),
+        "default preset must not pass --no-skills"
+    );
+    assert!(
+        !argv1.contains(&"--no-prompt-templates"),
+        "default preset must not pass --no-prompt-templates"
+    );
     assert_eq!(mcp["exposure"], "direct");
     assert!(
         mcp["headers"]["Authorization"]
@@ -369,10 +397,15 @@ fn pi_default_executes_real_guard_approves_outside_and_resumes() -> Check {
         "ephemeral pi-guard.mjs should be removed after stop"
     );
 
+    verify_pi_resume_and_forget(&home, &repo, &bin, &trace_path)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_pi_resume_and_forget(home: &Path, repo: &Path, bin: &Path, trace_path: &Path) -> Check {
     let (code, out, err) = se_cmd(
-        &home,
-        &repo,
-        &bin,
+        home,
+        repo,
+        bin,
         &[
             "launch",
             "main",
@@ -383,12 +416,38 @@ fn pi_default_executes_real_guard_approves_outside_and_resumes() -> Check {
         ],
     )?;
     assert_eq!(code, 0, "resume failed:\n{out}\n{err}");
-    wait_history_reply(&home, &repo, &bin, "pi-resumed-done")?;
-    let trace2: Value = serde_json::from_str(&fs::read_to_string(&trace_path)?)?;
+    wait_history_reply(home, repo, bin, "pi-resumed-done")?;
+    let trace2: Value = serde_json::from_str(&fs::read_to_string(trace_path)?)?;
     assert_eq!(trace2["resume_id"], "pi-e2e-session-01");
     let cmds = trace2["commands"].as_array().ok_or("missing commands")?;
     assert!(cmds.iter().any(|c| c == "get_commands"));
     assert!(cmds.iter().any(|c| c == "get_messages"));
+
+    // Verify `se forget` surfaces the Pi transcript file in its residual inventory!
+    let (code, out, err) = se_cmd(home, repo, bin, &["stop", "main"])?;
+    assert_eq!(code, 0, "second stop failed:\n{out}\n{err}");
+    let (code, hist_out, hist_err) =
+        se_cmd(home, repo, bin, &["history", "--agent", "main", "--json"])?;
+    assert_eq!(code, 0, "history failed:\n{hist_out}\n{hist_err}");
+    let hist: Value = serde_json::from_str(&hist_out)?;
+    let event_id = hist["items"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|e| e.to_string().contains("pi-approved-done"))
+        })
+        .and_then(|e| e["event_id"].as_str())
+        .ok_or_else(|| format!("missing captured Pi turn event id in:\n{hist_out}"))?
+        .to_owned();
+    let (code, out, err) = se_cmd(home, repo, bin, &["down"])?;
+    assert_eq!(code, 0, "down failed:\n{out}\n{err}");
+    let (code, plan_out, plan_err) =
+        se_cmd(home, repo, bin, &["--json", "forget", "--event", &event_id])?;
+    assert_eq!(code, 0, "forget plan failed:\n{plan_out}\n{plan_err}");
+    assert!(
+        plan_out.contains("provider transcript") && plan_out.contains("pi-e2e-session-01.json"),
+        "expected Pi transcript in se forget residual inventory, got:\n{plan_out}"
+    );
     Ok(())
 }
 
@@ -434,6 +493,26 @@ fn pi_locked_launch_narrows_active_tools_and_blocks_shell_through_real_guard() -
     wait_history_reply(&home, &repo, &bin, "pi-locked-blocked")?;
 
     let trace: Value = serde_json::from_str(&fs::read_to_string(&trace_path)?)?;
+    let argv_locked: Vec<&str> = trace["argv"]
+        .as_array()
+        .ok_or("missing locked argv")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        argv_locked.contains(&"--no-skills"),
+        "locked preset must pass --no-skills"
+    );
+    assert!(
+        argv_locked.contains(&"--no-prompt-templates"),
+        "locked preset must pass --no-prompt-templates"
+    );
+    let locked_server = trace["mcp_servers"]
+        .as_object()
+        .and_then(|m| m.keys().next())
+        .ok_or("missing locked mcp server name")?;
+    assert!(locked_server.starts_with("se_"));
+    let expected_mcp_tool = format!("mcp__{locked_server}__stateengine_status");
     let active: Vec<&str> = trace["active_tools"]
         .as_array()
         .ok_or("missing active_tools")?
@@ -442,13 +521,8 @@ fn pi_locked_launch_narrows_active_tools_and_blocks_shell_through_real_guard() -
         .collect();
     assert_eq!(
         active,
-        vec![
-            "read",
-            "grep",
-            "find",
-            "ls",
-            "mcp__stateengine__stateengine_status"
-        ]
+        vec!["read", "grep", "find", "ls", expected_mcp_tool.as_str()],
+        "decoy mcp__stateengine__* and mutating tools must be excluded in locked mode"
     );
     assert_eq!(trace["tool_results"][0]["blocked"], false);
     assert_eq!(trace["tool_results"][1]["blocked"], false);
