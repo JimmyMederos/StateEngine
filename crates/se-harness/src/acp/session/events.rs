@@ -1,4 +1,5 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
+use super::setup::{ConfigModeOption, ModeOptionPolicy, update_config_options, update_mode};
 use super::*;
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
@@ -175,10 +176,12 @@ impl Session {
             ensure_permission_slot(&state, &id)?;
             Permission::parse(0, id, &params)?
         };
-        let ws = self
+        let ws_outcome = self
             .client
             .check_tool_workspace(self.policy, &permission.view.tool)
             .await;
+        permission.prioritized_targets = ws_outcome.outside_targets;
+        let ws = ws_outcome.check;
         let immediate = {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -261,8 +264,13 @@ impl Session {
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         )?;
-        if state.opening && state.provisional_conversation.is_none() {
-            state.provisional_conversation = Some(id.into());
+        if let OpenPhase::Opening {
+            provisional_conversation,
+            ..
+        } = &mut state.open
+            && provisional_conversation.is_none()
+        {
+            *provisional_conversation = Some(id.into());
         }
         session_matches(&state, &params)?;
         let update = params
@@ -270,10 +278,19 @@ impl Session {
             .ok_or_else(|| failure("ACP update", "update absent"))?;
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update") => update_mode(&mut state, update)?,
+            Some("config_option_update") => {
+                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce)?;
+            }
             Some("usage_update") => update_usage(&mut state, update),
             _ => {}
         }
-        if state.loading.is_some() {
+        if matches!(
+            state.open,
+            OpenPhase::Opening {
+                loading: Some(_),
+                ..
+            }
+        ) {
             update_history(&mut state, update)?;
         } else if let Some(active) = state.active.as_mut() {
             active.update(update)?;
@@ -290,12 +307,37 @@ impl Session {
         Ok(())
     }
     fn response(&self, id: u64, method: &str, outcome: Result<Value>) -> Result<()> {
+        if matches!(method, "session/new" | "session/load")
+            && let Err(ref err) = outcome
+            && crate::acp::wire::is_auth_required_error(err)
+        {
+            let mut state = self.lock()?;
+            if matches!(
+                state.open,
+                OpenPhase::Opening {
+                    auth_retry_allowed: true,
+                    ..
+                }
+            ) {
+                state.open = OpenPhase::Idle;
+                state.current_mode = None;
+                state.available_modes = None;
+                state.thought_level = None;
+                state.context = None;
+                state.replay.clear();
+                state.replay_bytes = 0;
+                return Ok(());
+            }
+        }
         let result = outcome?;
         let mut state = self.lock()?;
         ready(&state)?;
         match method {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
+            "session/set_model" | "session/set_config_option" => {
+                let _ = update_config_options(&mut state, &result, ModeOptionPolicy::Enforce)?;
+            }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
                 response_prompt(&mut state, id, result)?;
@@ -305,28 +347,6 @@ impl Session {
         }
         Ok(())
     }
-}
-
-fn update_mode(state: &mut State, update: &Value) -> Result<()> {
-    let mode = update.get("currentModeId").and_then(Value::as_str);
-    if let Some(mode) = mode {
-        valid_id(mode)?;
-    }
-    if state
-        .required_mode
-        .as_deref()
-        .is_some_and(|required| Some(required) != mode)
-    {
-        return Err(failure(
-            "ACP policy",
-            format!(
-                "Configured native mode {:?}, but the agent changed to {:?}. The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.",
-                state.required_mode, mode
-            ),
-        ));
-    }
-    state.current_mode = mode.map(str::to_owned);
-    Ok(())
 }
 
 /// `used` is what the session's context holds and `size` its whole window; both
@@ -422,15 +442,29 @@ fn response_initialize(state: &mut State, result: Value) -> Result<()> {
         .get("agentCapabilities")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    state.auth_methods = result
+        .get("authMethods")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(32)
+        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+        .filter_map(|id| valid_id(id).ok().map(str::to_owned))
+        .collect();
     state.handshake = Handshake::Initialized;
 
     Ok(())
 }
 
 fn response_session(state: &mut State, method: &str, result: Value) -> Result<()> {
-    if !state.opening {
+    let OpenPhase::Opening {
+        provisional_conversation,
+        loading,
+        ..
+    } = &state.open
+    else {
         return Err(failure("ACP session", "unexpected session response"));
-    }
+    };
     let conversation = if method == "session/new" {
         valid_id(
             result
@@ -440,13 +474,11 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
         )?
         .to_owned()
     } else {
-        state
-            .provisional_conversation
+        provisional_conversation
             .clone()
             .ok_or_else(|| failure("ACP resume", "original conversation absent"))?
     };
-    if state
-        .provisional_conversation
+    if provisional_conversation
         .as_ref()
         .is_some_and(|v| v != &conversation)
     {
@@ -455,7 +487,7 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
             "response and update identities differ",
         ));
     }
-    if let Some(expected) = state.loading.as_ref()
+    if let Some(expected) = loading.as_ref()
         && !same_history(expected, &state.replay)
     {
         return Err(failure(
@@ -469,25 +501,36 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
     if let Some(mode) = mode {
         valid_id(mode)?;
     }
-    if state
-        .required_mode
-        .as_deref()
-        .is_some_and(|required| Some(required) != mode)
-    {
-        return Err(failure(
-            "ACP policy",
-            format!(
-                "Configured native mode {:?}, but the agent reported {:?}. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, to use its default, then retry launch. No input was offered.",
-                state.required_mode, mode
-            ),
-        ));
+    state.available_modes = result
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .take(64)
+                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+                .filter_map(|id| valid_id(id).ok().map(str::to_owned))
+                .collect()
+        });
+    let config_mode = match update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)? {
+        ConfigModeOption::Present(value) => value,
+        ConfigModeOption::Absent => None,
+    };
+    if let Some(cm) = config_mode.as_deref() {
+        valid_id(cm)?;
+        if let Some(m) = mode
+            && m != cm
+        {
+            return Err(failure(
+                "ACP session",
+                "response modes and mode config option disagree",
+            ));
+        }
     }
-    state.current_mode = mode.map(str::to_owned);
-    state.loading = None;
+    state.current_mode = mode.map(str::to_owned).or(config_mode);
     state.replay.clear();
     state.replay_bytes = 0;
-    state.opening = false;
-    state.conversation = Some(conversation);
+    state.open = OpenPhase::Established { conversation };
 
     Ok(())
 }

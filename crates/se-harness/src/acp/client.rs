@@ -59,6 +59,12 @@ impl Refusal {
 
 pub(crate) type Outcome = Result<Value, Refusal>;
 
+/// Result of checking a tool call's target paths against the bound workspace.
+pub(super) struct WorkspaceOutcome {
+    pub(super) check: super::permission::WorkspaceCheck,
+    pub(super) outside_targets: Vec<String>,
+}
+
 /// The client side of one ACP conversation.
 pub(super) struct Client {
     /// Whether this session's profile permits workspace writes.
@@ -187,35 +193,107 @@ impl Client {
 
     /// When `policy` requires a workspace check for a parsed `tool`, verify off
     /// Tokio workers within a bounded timeout that every target stays inside
-    /// the bound workspace.
+    /// the bound workspace, returning any outside targets so approval summaries
+    /// surface them first.
     pub(super) async fn check_tool_workspace(
         &self,
         policy: super::permission::PermissionPolicy,
         tool: &Value,
-    ) -> super::permission::WorkspaceCheck {
+    ) -> WorkspaceOutcome {
         use super::permission::WorkspaceCheck;
+        use crate::tool_capture::workspace_targets::{UniquePaths, inspect_target_paths};
         if !policy.needs_workspace_check(tool) {
-            return WorkspaceCheck::NotRequired;
+            return WorkspaceOutcome {
+                check: WorkspaceCheck::NotRequired,
+                outside_targets: Vec::new(),
+            };
         }
-        let crate::tool_capture::workspace_targets::TargetExtraction::Verified(paths) =
-            crate::tool_capture::workspace_targets::extract_target_paths(tool)
-        else {
-            return WorkspaceCheck::OutsideOrUnverified;
-        };
-        let Some(workspace) = self
+        let workspace = self
             .workspace
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()))
-        else {
-            return WorkspaceCheck::OutsideOrUnverified;
+            .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()));
+        let inspected = inspect_target_paths(tool);
+        let verified = inspected.verified;
+        let mut fallback = UniquePaths::new();
+        for t in &inspected.targets {
+            fallback.push(&t.display);
+        }
+        if fallback.list.is_empty() {
+            for b in &inspected.base_dirs {
+                fallback.push(b);
+            }
+        }
+        let fallback_targets: Vec<String> = fallback.list.into_iter().take(4).collect();
+        let Some(workspace) = workspace else {
+            return WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: fallback_targets,
+            };
         };
+        let has_cmd = crate::tool_capture::summary::has_raw_command_key(tool);
         let check = tokio::task::spawn_blocking(move || {
-            paths.iter().all(|p| workspace.contains_target_path(p))
+            let mut any_outside = false;
+            let mut outside = UniquePaths::new();
+            for target in &inspected.targets {
+                let mut first_outside = None;
+                let mut display_checked = false;
+                let mut display_outside = false;
+                for p in &target.check_paths {
+                    let is_display = p == &target.display;
+                    if is_display {
+                        display_checked = true;
+                    }
+                    if !workspace.contains_target_path(p) {
+                        any_outside = true;
+                        if is_display {
+                            display_outside = true;
+                        }
+                        if first_outside.is_none() {
+                            first_outside = Some(p.as_str());
+                        }
+                    }
+                }
+                if let Some(outside_form) = first_outside {
+                    let use_display = display_outside
+                        || (!display_checked && !workspace.contains_target_path(&target.display));
+                    outside.push(if use_display {
+                        &target.display
+                    } else {
+                        outside_form
+                    });
+                }
+            }
+            let mut outside_bases = UniquePaths::new();
+            for base in &inspected.base_dirs {
+                if !workspace.contains_target_path(base) {
+                    any_outside = true;
+                    outside_bases.push(base);
+                }
+            }
+            if outside.list.is_empty() || has_cmd {
+                for base in &outside_bases.list {
+                    outside.push(base);
+                }
+            }
+            (
+                any_outside,
+                outside.list.into_iter().take(4).collect::<Vec<_>>(),
+            )
         });
         match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
-            Ok(Ok(true)) => WorkspaceCheck::Contained,
-            _ => WorkspaceCheck::OutsideOrUnverified,
+            Ok(Ok((false, _))) if verified => WorkspaceOutcome {
+                check: WorkspaceCheck::Contained,
+                outside_targets: Vec::new(),
+            },
+            Ok(Ok((_, outside))) => WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: outside,
+            },
+            _ => WorkspaceOutcome {
+                check: WorkspaceCheck::OutsideOrUnverified,
+                outside_targets: fallback_targets,
+            },
         }
     }
 

@@ -190,6 +190,7 @@ pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
     pub display_tool: Value,
+    pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
     pub policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
@@ -238,6 +239,7 @@ impl Permission {
         Ok(Self {
             id,
             display_tool: tool.clone(),
+            prioritized_targets: Vec::new(),
             view: PermissionView {
                 request: number,
                 tool,
@@ -334,28 +336,33 @@ impl Permission {
         describe::tool_label(&self.display_tool)
     }
     pub fn summary(&self) -> String {
-        let raw = describe::describe_tool_call(&self.display_tool).unwrap_or_else(|| {
-            let fallback = self
-                .display_tool
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or("tool call");
-            describe::sanitize_refusal_detail(fallback)
-        });
+        let raw =
+            describe::describe_tool_call_prioritized(&self.display_tool, &self.prioritized_targets)
+                .unwrap_or_else(|| {
+                    let fallback = self
+                        .display_tool
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool call");
+                    describe::sanitize_refusal_detail(fallback)
+                });
         let line = se_types::terminal::line(&raw);
         crate::tool_capture::redact::cap_utf8(&line, crate::tool_capture::redact::MAX_DETAIL_BYTES)
     }
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.
     pub fn describe_refusal(&self, reason: &str) -> String {
-        match describe::describe_refused_tool(&self.display_tool) {
+        match describe::describe_refused_tool_prioritized(
+            &self.display_tool,
+            &self.prioritized_targets,
+        ) {
             Some(detail) => format!("{reason} {detail}"),
             None => reason.to_owned(),
         }
     }
     /// Sanitized, bounded audit summary of an Owner-approved tool call.
     pub fn describe_approval(&self) -> String {
-        describe::describe_approved_tool(&self.display_tool)
+        describe::describe_approved_tool_prioritized(&self.display_tool, &self.prioritized_targets)
     }
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {

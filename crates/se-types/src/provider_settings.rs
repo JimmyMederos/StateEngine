@@ -28,20 +28,27 @@ impl ProviderSettings {
         )
     }
     pub fn validate(&self, provider: Provider) -> Result<()> {
-        if !self.is_empty() && !matches!(provider, Provider::Codex | Provider::Claude) {
+        if !self.is_empty()
+            && !matches!(provider, Provider::Codex | Provider::Claude | Provider::Acp)
+        {
             return Err(SeError::invalid(
                 "provider settings",
-                "per-agent overrides require codex or claude; clear the overrides for this harness",
+                "per-agent overrides require codex, claude or acp; clear the overrides for this harness",
             ));
         }
-        if provider == Provider::Claude
+        if matches!(provider, Provider::Claude | Provider::Acp)
             && (self.model_provider.is_some()
                 || self.base_url.is_some()
                 || self.wire_api.is_some()
                 || self.context_window.is_some())
         {
+            let subject = if provider == Provider::Claude {
+                "Claude provider settings"
+            } else {
+                "ACP provider settings"
+            };
             return Err(SeError::invalid(
-                "Claude provider settings",
+                subject,
                 "only reasoning_effort is supported; model_provider, base_url, wire_api and context_window require codex",
             ));
         }

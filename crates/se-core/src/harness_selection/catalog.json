@@ -317,13 +317,17 @@
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_CLOUD_LOCATION",
         "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GOOGLE_APPLICATION_CREDENTIALS",
         "AGY_ADC_AUTH"
       ],
       "permissions": {
         "default": {
-          "arguments": [],
+          "arguments": [
+            "--cli_dir_name",
+            "stateengine-default"
+          ],
           "environment": {},
-          "mode": ""
+          "mode": "default"
         },
         "full": {
           "arguments": [],
