@@ -106,12 +106,12 @@ impl OpenPhase {
 }
 
 #[derive(Default)]
-enum ModePolicy {
+pub(crate) enum ModePolicy {
     #[default]
     Unconstrained,
     Switching {
         target: String,
-        saw_mismatch: Option<Option<String>>,
+        saw_mismatch: Option<String>,
     },
     Enforced {
         required: String,
@@ -119,34 +119,24 @@ enum ModePolicy {
 }
 
 #[derive(Clone, Debug)]
-struct ThoughtLevelOption {
-    id: String,
-    current_value: Option<String>,
-    choices: Vec<String>,
-}
-
-/// Tracks a `configOptions` entry with `category == "mode"` whose advertised
-/// option namespace is strictly disjoint from `modes.availableModes` (for
-/// example Hermes Agent's `edit_approval_policy` values `ask` /
-/// `workspace_session` / `session` alongside `modes` `default` /
-/// `accept_edits` / `dont_ask`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DisjointConfigMode {
-    id: String,
-    expected: Option<String>,
-    observed_during_switch: Option<Option<String>>,
+pub(crate) struct ThoughtLevelOption {
+    pub(crate) id: String,
+    pub(crate) current_value: Option<String>,
+    pub(crate) choices: Vec<String>,
 }
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     permission_refusal: Option<PermissionRefusal>,
     handshake: Handshake,
     auth_methods: Vec<String>,
-    mode_policy: ModePolicy,
-    current_mode: Option<String>,
+    pub(crate) mode_policy: ModePolicy,
+    pub(crate) current_mode: Option<String>,
     available_modes: Option<Vec<String>>,
-    disjoint_config_mode: Option<DisjointConfigMode>,
-    thought_level: Option<ThoughtLevelOption>,
+    pub(crate) mode_mirror: Option<crate::acp_mode::ModeMirror>,
+    pub(crate) mode_mirror_value: Option<String>,
+    pub(crate) duplicate_mode_option: bool,
+    pub(crate) thought_level: Option<ThoughtLevelOption>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,
     open: OpenPhase,
@@ -648,7 +638,7 @@ fn ready(state: &State) -> Result<()> {
         .clone()
         .map_or(Ok(()), |error| Err(SeError::from(error)))
 }
-fn valid_id(id: &str) -> Result<&str> {
+pub(crate) fn valid_id(id: &str) -> Result<&str> {
     if id.is_empty() || id.len() > 512 {
         Err(failure(
             "ACP session",

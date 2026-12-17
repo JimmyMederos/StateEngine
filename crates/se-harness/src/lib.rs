@@ -2,6 +2,10 @@
 #[cfg(feature = "listener")]
 pub mod acp;
 #[cfg(feature = "listener")]
+mod acp_auth;
+#[cfg(feature = "listener")]
+mod acp_mode;
+#[cfg(feature = "listener")]
 mod acp_terminal;
 pub mod acquisition;
 #[cfg(feature = "listener")]

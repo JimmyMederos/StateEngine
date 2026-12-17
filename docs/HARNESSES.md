@@ -120,8 +120,9 @@ and loads user/project configuration and hooks. For Hermes under `default` and
 `full`, StateEngine enforces `mode = "default"` (`edit_approval_policy = "ask"`)
 via ACP `session/set_mode` so file writes and multi-file patches ask permission
 (unmodified stock `[harnesses.hermes]` entries saved by earlier versions with
-`arguments = ["acp"]` and an empty mode automatically enforce `mode = "default"`
-and select models through ACP `session/set_model`); Hermes remains unavailable
+`command = "hermes"`, `arguments = ["acp"]`, `model_environment = "HERMES_MODEL"`,
+and an empty stock `default`/`full` permission table automatically enforce
+`mode = "default"` and select models through ACP `session/set_model`); Hermes remains unavailable
 under `locked` because ordinary non-dangerous shell commands and web search run
 without prompting and Hermes loads user/project configuration, skills, and hooks.
 A protocol mode or saved StateEngine

@@ -677,5 +677,69 @@ approval = "on-request"
     let full_offline = legacy_full_offline.acp_settings(Some("hermes"), "full_offline")?;
     assert_eq!(full_offline.mode, "default");
     assert_eq!(full_offline.model_environment, None);
+
+    Ok(())
+}
+
+#[test]
+fn hermes_custom_descriptors_are_not_upgraded() -> Check {
+    // Custom command, non-empty permission.environment, or custom model_environment must stay untouched.
+    for (label, cfg_toml, expected_model_env) in [
+        (
+            "custom-cmd",
+            r#"
+version = 1
+[harnesses.hermes]
+driver = "acp-stdio"
+command = "/usr/local/bin/my-hermes"
+arguments = ["acp"]
+model_environment = "HERMES_MODEL"
+[harnesses.hermes.permissions.default]
+arguments = []
+mode = ""
+"#,
+            Some("HERMES_MODEL"),
+        ),
+        (
+            "custom-perm-env",
+            r#"
+version = 1
+[harnesses.hermes]
+driver = "acp-stdio"
+command = "hermes"
+arguments = ["acp"]
+model_environment = "HERMES_MODEL"
+[harnesses.hermes.permissions.default]
+arguments = []
+environment = { HERMES_PROFILE = "custom" }
+mode = ""
+"#,
+            Some("HERMES_MODEL"),
+        ),
+        (
+            "custom-model-env",
+            r#"
+version = 1
+[harnesses.hermes]
+driver = "acp-stdio"
+command = "hermes"
+arguments = ["acp"]
+model_environment = "CUSTOM_MODEL"
+[harnesses.hermes.permissions.default]
+arguments = []
+mode = ""
+"#,
+            Some("CUSTOM_MODEL"),
+        ),
+    ] {
+        let cfg: ConfigFile = toml::from_str(cfg_toml)?;
+        let s = cfg.acp_settings(Some("hermes"), "default")?;
+        assert_eq!(s.mode, "", "{label} must preserve empty mode");
+        assert_eq!(
+            s.model_environment.as_deref(),
+            expected_model_env,
+            "{label}"
+        );
+    }
     Ok(())
 }

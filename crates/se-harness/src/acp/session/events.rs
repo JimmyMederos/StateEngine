@@ -1,9 +1,8 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
-use super::setup::{
-    ConfigModeOption, ModeOptionPolicy, is_disjoint_mode_namespace, update_config_options,
-    update_mode,
-};
 use super::*;
+use crate::acp_mode::{
+    ConfigModeOption, ModeMirror, ModeOptionPolicy, update_config_options, update_mode,
+};
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
         // Frames read while a reply to the agent is being written. Taking them
@@ -282,7 +281,7 @@ impl Session {
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update") => update_mode(&mut state, update)?,
             Some("config_option_update") => {
-                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce)?;
+                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce, true)?;
             }
             Some("usage_update") => update_usage(&mut state, update),
             _ => {}
@@ -325,7 +324,9 @@ impl Session {
                 state.open = OpenPhase::Idle;
                 state.current_mode = None;
                 state.available_modes = None;
-                state.disjoint_config_mode = None;
+                state.mode_mirror = None;
+                state.mode_mirror_value = None;
+                state.duplicate_mode_option = false;
                 state.thought_level = None;
                 state.context = None;
                 state.replay.clear();
@@ -340,7 +341,8 @@ impl Session {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
             "session/set_model" | "session/set_config_option" => {
-                let _ = update_config_options(&mut state, &result, ModeOptionPolicy::Enforce)?;
+                let _ =
+                    update_config_options(&mut state, &result, ModeOptionPolicy::Enforce, false)?;
             }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
@@ -505,42 +507,49 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
     if let Some(mode) = mode {
         valid_id(mode)?;
     }
-    state.available_modes = result
+    let raw_modes = result
         .pointer("/modes/availableModes")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .take(64)
-                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
-                .filter_map(|id| valid_id(id).ok().map(str::to_owned))
-                .collect()
-        });
-    state.disjoint_config_mode = None;
-    let config_mode = update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)?;
+        .and_then(Value::as_array);
+    state.available_modes = raw_modes.map(|entries| {
+        entries
+            .iter()
+            .take(64)
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .filter_map(|id| valid_id(id).ok().map(str::to_owned))
+            .collect()
+    });
+    let modes_complete = raw_modes.is_some_and(|raw| {
+        raw.len() <= 64
+            && state
+                .available_modes
+                .as_ref()
+                .is_some_and(|parsed| parsed.len() == raw.len())
+    });
+    state.mode_mirror = None;
+    state.mode_mirror_value = None;
+    state.duplicate_mode_option = false;
+    let config_mode = update_config_options(state, &result, ModeOptionPolicy::ObserveOnly, false)?;
     state.current_mode = match (mode, config_mode) {
         (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),
         (None, ConfigModeOption::Absent) => None,
         (None, ConfigModeOption::Present(cm)) => {
-            if let Some(value) = cm.current_value.as_deref() {
-                valid_id(value)?;
+            if let Some(v) = cm.current_value.as_deref() {
+                valid_id(v)?;
             }
             cm.current_value
         }
         (Some(m), ConfigModeOption::Present(cm)) => {
-            if let Some(value) = cm.current_value.as_deref() {
-                valid_id(value)?;
+            if let Some(v) = cm.current_value.as_deref() {
+                valid_id(v)?;
             }
             if cm.current_value.as_deref() == Some(m) {
                 Some(m.to_owned())
-            } else if valid_id(&cm.id).is_ok()
-                && is_disjoint_mode_namespace(m, state.available_modes.as_deref(), &cm)
+            } else if !state.duplicate_mode_option
+                && let Some(mirror) =
+                    ModeMirror::detect(m, state.available_modes.as_deref(), modes_complete, &cm)
             {
-                state.disjoint_config_mode = Some(DisjointConfigMode {
-                    id: cm.id,
-                    expected: cm.current_value,
-                    observed_during_switch: None,
-                });
+                state.mode_mirror = Some(mirror);
+                state.mode_mirror_value = cm.current_value;
                 Some(m.to_owned())
             } else {
                 return Err(failure(

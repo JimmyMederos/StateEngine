@@ -41,6 +41,7 @@ pub struct PermissionChoice {
     /// Required native mode readback. Empty retains the announced native default.
     pub mode: String,
 }
+#[derive(Default)]
 pub struct InvocationSettings {
     pub arguments: Vec<String>,
     pub model_arguments: Vec<String>,
@@ -161,12 +162,10 @@ impl ConfigFile {
         let Some(name) = harness else {
             return Ok(InvocationSettings {
                 arguments: self.acp.arguments.clone(),
-                model_arguments: Vec::new(),
                 environment: self.acp.environment.clone(),
-                values: BTreeMap::new(),
-                model_environment: None,
                 unadvertised_http_mcp: self.acp.unadvertised_http_mcp,
                 mode: self.acp.mode.clone(),
+                ..Default::default()
             });
         };
         let descriptor = self.harness(name)?;
@@ -188,50 +187,26 @@ impl ConfigFile {
                     ),
                 )
             })?;
-        let arguments = if name == "grok"
-            && descriptor.arguments == ["--no-auto-update", "agent", "stdio"]
-            && permission.arguments.is_empty()
-        {
-            vec![
-                "--no-auto-update".into(),
-                "--permission-mode".into(),
-                "default".into(),
-                "agent".into(),
-                "--no-leader".into(),
-                "stdio".into(),
-            ]
-        } else {
-            let mut arguments = descriptor.arguments.clone();
-            arguments.extend(permission.arguments.clone());
-            arguments
-        };
-        let stock_permission = explicit.is_none() || matches!(profile, "default" | "full");
-        let legacy_stock_hermes = name == "hermes"
-            && descriptor.arguments == ["acp"]
-            && permission.arguments.is_empty()
-            && permission.mode.is_empty()
-            && matches!(preset_name, "default" | "full")
-            && stock_permission;
-        let mode = if legacy_stock_hermes {
-            "default".into()
-        } else {
-            permission.mode.clone()
-        };
-        let model_environment = if legacy_stock_hermes
-            && descriptor.model_environment.as_deref() == Some("HERMES_MODEL")
-        {
-            None
-        } else {
-            descriptor.model_environment.clone()
-        };
-        Ok(InvocationSettings {
+        let mut arguments = descriptor.arguments.clone();
+        arguments.extend(permission.arguments.clone());
+        let mut settings = InvocationSettings {
             arguments,
             model_arguments: descriptor.model_arguments.clone(),
             environment: descriptor.environment.clone(),
             values: permission.environment.clone(),
-            model_environment,
+            model_environment: descriptor.model_environment.clone(),
             unadvertised_http_mcp: descriptor.unadvertised_http_mcp,
-            mode,
-        })
+            mode: permission.mode.clone(),
+        };
+        let stock_slot = explicit.is_none() || matches!(profile, "default" | "full");
+        crate::legacy_harness::upgrade_stock_settings(
+            name,
+            preset_name,
+            stock_slot,
+            descriptor,
+            permission,
+            &mut settings,
+        );
+        Ok(settings)
     }
 }
