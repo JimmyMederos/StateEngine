@@ -1,6 +1,7 @@
 //! One retained ACP conversation with a serialized input boundary and an owned
 //! update pump. Replayed history never enters the new-turn capture queue.
 mod events;
+mod mode;
 mod replay;
 mod setup;
 use super::{
@@ -111,7 +112,7 @@ enum ModePolicy {
     Unconstrained,
     Switching {
         target: String,
-        saw_mismatch: Option<Option<String>>,
+        saw_mismatch: Option<String>,
     },
     Enforced {
         required: String,
@@ -129,10 +130,13 @@ struct ThoughtLevelOption {
 struct State {
     permission_refusal: Option<PermissionRefusal>,
     handshake: Handshake,
+    agent_name: Option<String>,
     auth_methods: Vec<String>,
     mode_policy: ModePolicy,
     current_mode: Option<String>,
     available_modes: Option<Vec<String>>,
+    mode_mirror: Option<mode::ActiveModeMirror>,
+    duplicate_mode_option: bool,
     thought_level: Option<ThoughtLevelOption>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,
@@ -148,6 +152,14 @@ struct State {
     phase_started: Option<std::time::Instant>,
     processed: u64,
     failure: Option<ErrorBody>,
+}
+impl State {
+    fn is_hermes_agent(&self) -> bool {
+        self.auth_methods.iter().any(|id| id == "hermes-setup")
+            || self.agent_name.as_deref().is_some_and(|name| {
+                name.eq_ignore_ascii_case("hermes") || name.eq_ignore_ascii_case("hermes-acp")
+            })
+    }
 }
 impl Session {
     pub async fn retain(

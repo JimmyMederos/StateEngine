@@ -9,6 +9,8 @@ use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+mod auth;
+use auth::{is_open_auth_failure, open_auth_remedy, select_env_auth_method};
 mod capture;
 pub use capture::Item;
 mod environment;
@@ -103,106 +105,6 @@ fn error(reason: impl std::fmt::Display) -> SeError {
     se_core::scope::unreadable("ACP binding", &reason.to_string())
 }
 
-fn forwarded_env_value(
-    settings: &se_config::config_policy::harness::InvocationSettings,
-    key: &str,
-) -> Option<std::ffi::OsString> {
-    if let Some((_, value)) = settings
-        .values
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(key))
-    {
-        return Some(std::ffi::OsString::from(value));
-    }
-    let configured = settings
-        .environment
-        .iter()
-        .find(|name| name.eq_ignore_ascii_case(key))?;
-    std::env::var_os(configured)
-}
-
-fn env_non_empty(
-    settings: &se_config::config_policy::harness::InvocationSettings,
-    key: &str,
-) -> bool {
-    forwarded_env_value(settings, key).is_some_and(|value| !value.is_empty())
-}
-
-fn env_truthy(settings: &se_config::config_policy::harness::InvocationSettings, key: &str) -> bool {
-    forwarded_env_value(settings, key)
-        .and_then(|value| value.into_string().ok())
-        .is_some_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-}
-
-/// Choose a non-interactive ACP `authenticate` method backed by the harness's
-/// explicitly forwarded environment. Explicit `AGY_ADC_AUTH=true` takes priority
-/// over `GEMINI_API_KEY`; ambient `GOOGLE_CLOUD_*` variables alone never trigger
-/// ADC authentication. For Grok Build, `XAI_API_KEY` selects `"xai.api_key"`
-/// when the agent advertises `"xai.api_key"` or `"grok.com"` (Grok omits
-/// `"xai.api_key"` unless an API base URL override is passed). Never triggers
-/// interactive browser or terminal login flows.
-fn select_env_auth_method(
-    advertised: &[String],
-    settings: &se_config::config_policy::harness::InvocationSettings,
-) -> crate::acp::OpenAuth<'static> {
-    if advertised.iter().any(|id| id == "agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
-        return crate::acp::OpenAuth::Advertised("agent-platform");
-    }
-    if advertised.iter().any(|id| id == "gemini-api-key")
-        && env_non_empty(settings, "GEMINI_API_KEY")
-    {
-        return crate::acp::OpenAuth::Advertised("gemini-api-key");
-    }
-    if env_non_empty(settings, "XAI_API_KEY") {
-        if advertised.iter().any(|id| id == "xai.api_key") {
-            return crate::acp::OpenAuth::Advertised("xai.api_key");
-        }
-        if advertised.iter().any(|id| id == "grok.com") {
-            return crate::acp::OpenAuth::AllowUnadvertised("xai.api_key");
-        }
-    }
-    crate::acp::OpenAuth::None
-}
-
-fn looks_like_antigravity(harness: Option<&str>, advertised_auth: &[String]) -> bool {
-    harness == Some("antigravity")
-        || (advertised_auth.iter().any(|id| id == "oauth-personal")
-            && advertised_auth.iter().any(|id| id == "gemini-api-key")
-            && advertised_auth.iter().any(|id| id == "agent-platform"))
-}
-
-fn looks_like_grok(harness: Option<&str>, advertised_auth: &[String]) -> bool {
-    harness == Some("grok")
-        || advertised_auth
-            .iter()
-            .any(|id| matches!(id.as_str(), "grok.com" | "xai.api_key"))
-}
-
-fn open_auth_remedy(harness: Option<&str>, advertised_auth: &[String]) -> Option<&'static str> {
-    if looks_like_antigravity(harness, advertised_auth) {
-        Some(
-            "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.",
-        )
-    } else if looks_like_grok(harness, advertised_auth) {
-        Some(
-            "Sign in to Grok with `grok login` in your own terminal, or set XAI_API_KEY and restart the host, then retry launch.",
-        )
-    } else {
-        None
-    }
-}
-
-fn is_open_auth_failure(err: &SeError) -> bool {
-    let msg = err.body.message();
-    msg.starts_with("Cannot read ACP authentication:")
-        || (msg.starts_with("Cannot read ACP operation:")
-            && crate::acp::is_auth_required_error(err))
-}
 impl AcpHarness {
     pub fn new(
         io: Arc<dyn ProviderIoPlatform>,
@@ -745,51 +647,4 @@ fn attach_replay(request: &HarnessRequest) -> Result<Option<(&str, Vec<CapturedM
         Read::Unknown { what } => return Err(error(what)),
     };
     Ok(replay)
-}
-
-#[cfg(test)]
-mod auth_selection_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    fn settings_with_xai_key() -> se_config::config_policy::harness::InvocationSettings {
-        let mut values = BTreeMap::new();
-        values.insert("XAI_API_KEY".into(), "xai-test".into());
-        se_config::config_policy::harness::InvocationSettings {
-            arguments: Vec::new(),
-            model_arguments: Vec::new(),
-            environment: vec!["XAI_API_KEY".into()],
-            values,
-            model_environment: None,
-            unadvertised_http_mcp: false,
-            mode: String::new(),
-        }
-    }
-
-    #[test]
-    fn non_grok_harnesses_with_xai_key_never_select_grok_auth() {
-        let settings = settings_with_xai_key();
-        let unrelated = vec!["oauth-personal".into(), "openai-api-key".into()];
-        assert_eq!(
-            select_env_auth_method(&unrelated, &settings),
-            crate::acp::OpenAuth::None
-        );
-        assert_eq!(
-            select_env_auth_method(&[], &settings),
-            crate::acp::OpenAuth::None
-        );
-    }
-
-    #[test]
-    fn grok_advertised_methods_select_advertised_or_unadvertised_xai_key() {
-        let settings = settings_with_xai_key();
-        assert_eq!(
-            select_env_auth_method(&["grok.com".into()], &settings),
-            crate::acp::OpenAuth::AllowUnadvertised("xai.api_key")
-        );
-        assert_eq!(
-            select_env_auth_method(&["xai.api_key".into(), "grok.com".into()], &settings),
-            crate::acp::OpenAuth::Advertised("xai.api_key")
-        );
-    }
 }

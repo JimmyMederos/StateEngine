@@ -1,5 +1,5 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
-use super::setup::{ConfigModeOption, ModeOptionPolicy, update_config_options, update_mode};
+use super::mode::{ModeOptionPolicy, apply_open_modes, update_config_options, update_mode};
 use super::*;
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
@@ -279,7 +279,7 @@ impl Session {
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update") => update_mode(&mut state, update)?,
             Some("config_option_update") => {
-                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce)?;
+                let _ = update_config_options(&mut state, update, ModeOptionPolicy::Enforce, true)?;
             }
             Some("usage_update") => update_usage(&mut state, update),
             _ => {}
@@ -322,6 +322,8 @@ impl Session {
                 state.open = OpenPhase::Idle;
                 state.current_mode = None;
                 state.available_modes = None;
+                state.mode_mirror = None;
+                state.duplicate_mode_option = false;
                 state.thought_level = None;
                 state.context = None;
                 state.replay.clear();
@@ -336,7 +338,8 @@ impl Session {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
             "session/set_model" | "session/set_config_option" => {
-                let _ = update_config_options(&mut state, &result, ModeOptionPolicy::Enforce)?;
+                let _ =
+                    update_config_options(&mut state, &result, ModeOptionPolicy::Enforce, false)?;
             }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
@@ -451,6 +454,11 @@ fn response_initialize(state: &mut State, result: Value) -> Result<()> {
         .filter_map(|entry| entry.get("id").and_then(Value::as_str))
         .filter_map(|id| valid_id(id).ok().map(str::to_owned))
         .collect();
+    state.agent_name = result
+        .pointer("/agentInfo/name")
+        .and_then(Value::as_str)
+        .and_then(|name| valid_id(name).ok())
+        .map(str::to_owned);
     state.handshake = Handshake::Initialized;
 
     Ok(())
@@ -495,39 +503,7 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
             "Loaded history differs from committed text; no input was offered. Restore the complete original capture or omit --resume to start a separate conversation.",
         ));
     }
-    let mode = result
-        .pointer("/modes/currentModeId")
-        .and_then(Value::as_str);
-    if let Some(mode) = mode {
-        valid_id(mode)?;
-    }
-    state.available_modes = result
-        .pointer("/modes/availableModes")
-        .and_then(Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .take(64)
-                .filter_map(|entry| entry.get("id").and_then(Value::as_str))
-                .filter_map(|id| valid_id(id).ok().map(str::to_owned))
-                .collect()
-        });
-    let config_mode = match update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)? {
-        ConfigModeOption::Present(value) => value,
-        ConfigModeOption::Absent => None,
-    };
-    if let Some(cm) = config_mode.as_deref() {
-        valid_id(cm)?;
-        if let Some(m) = mode
-            && m != cm
-        {
-            return Err(failure(
-                "ACP session",
-                "response modes and mode config option disagree",
-            ));
-        }
-    }
-    state.current_mode = mode.map(str::to_owned).or(config_mode);
+    apply_open_modes(state, &result)?;
     state.replay.clear();
     state.replay_bytes = 0;
     state.open = OpenPhase::Established { conversation };

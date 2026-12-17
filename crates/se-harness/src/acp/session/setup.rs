@@ -1,5 +1,6 @@
 //! Session opening, non-interactive `authenticate` retry, required-mode
 //! enforcement, model selection, and `thought_level` configuration.
+use super::mode::{MODE_LAUNCH_RECOVERY, finish_mode_switch, mode_err, parse_option_values};
 use super::*;
 
 /// Non-interactive ACP `authenticate` fallback attempted once when
@@ -276,22 +277,47 @@ impl Session {
         let (current, available) = {
             let mut state = self.lock()?;
             ready(&state)?;
-            if state.current_mode.as_deref() == Some(required.as_str()) {
+            if state.duplicate_mode_option {
+                drop(state);
+                return Err(self.fail_and_return(mode_err(format!(
+                    "Configured native mode {required:?}, but the agent advertised duplicate mode config options. {MODE_LAUNCH_RECOVERY}"
+                ))));
+            }
+            if let Some(active) = state.mode_mirror.as_ref() {
+                let mirror = active.kind;
+                let Some(expected) = mirror.expected_for(&required) else {
+                    let modes = state.available_modes.clone();
+                    drop(state);
+                    return Err(self.fail_and_return(mode_err(format!(
+                        "Configured native mode {required:?}, which has no known mapping for mode config option {:?} (available modes: {modes:?}). {MODE_LAUNCH_RECOVERY}",
+                        mirror.id()
+                    ))));
+                };
+                if state.current_mode.as_deref() == Some(required.as_str()) {
+                    if active.value.as_deref() != Some(expected) {
+                        let got = active.value.clone();
+                        drop(state);
+                        return Err(self.fail_and_return(mode_err(format!(
+                            "Configured native mode {required:?}, but mode config option {:?} reported {got:?} (expected {expected:?}). {MODE_LAUNCH_RECOVERY}",
+                            mirror.id()
+                        ))));
+                    }
+                    state.mode_policy = ModePolicy::Enforced { required };
+                    return Ok(());
+                }
+            } else if state.current_mode.as_deref() == Some(required.as_str()) {
                 state.mode_policy = ModePolicy::Enforced { required };
                 return Ok(());
             }
             if let Some(modes) = state.available_modes.as_ref()
                 && !modes.iter().any(|m| m == &required)
             {
-                let err = failure(
-                    "ACP policy",
-                    format!(
-                        "Configured native mode {required:?}, but the agent reported {:?} (available modes: {modes:?}). Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, to use its default, then retry launch. No input was offered.",
-                        state.current_mode
-                    ),
-                );
+                let cur = state.current_mode.clone();
+                let modes = modes.clone();
                 drop(state);
-                return Err(self.fail_and_return(err));
+                return Err(self.fail_and_return(mode_err(format!(
+                    "Configured native mode {required:?}, but the agent reported {cur:?} (available modes: {modes:?}). {MODE_LAUNCH_RECOVERY}"
+                ))));
             }
             state.mode_policy = ModePolicy::Switching {
                 target: required.clone(),
@@ -316,40 +342,12 @@ impl Session {
                 if let Err(err) = self.synchronize(until).await {
                     return Err(self.fail_and_return(err));
                 }
-                let mut state = self.lock()?;
-                ready(&state)?;
-                let response_mode = result
-                    .pointer("/modes/currentModeId")
-                    .and_then(Value::as_str);
-                let update_mismatch = match &state.mode_policy {
-                    ModePolicy::Switching { saw_mismatch, .. } => saw_mismatch.clone(),
-                    _ => None,
+                let outcome = {
+                    let mut state = self.lock()?;
+                    ready(&state)?;
+                    finish_mode_switch(&mut state, &result, required)
                 };
-                if let Some(got) = response_mode
-                    && got != required
-                {
-                    let err = failure(
-                        "ACP policy",
-                        format!(
-                            "Configured native mode {required:?}, but the agent reported {got:?} after session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
-                        ),
-                    );
-                    drop(state);
-                    return Err(self.fail_and_return(err));
-                }
-                if let Some(drifted) = update_mismatch {
-                    let err = failure(
-                        "ACP policy",
-                        format!(
-                            "Configured native mode {required:?}, but the agent emitted mode {drifted:?} during session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
-                        ),
-                    );
-                    drop(state);
-                    return Err(self.fail_and_return(err));
-                }
-                state.current_mode = Some(required.clone());
-                state.mode_policy = ModePolicy::Enforced { required };
-                Ok(())
+                outcome.map_err(|err| self.fail_and_return(err))
             }
             Err(err) => {
                 let detail = if crate::acp::wire::is_protocol_error(
@@ -357,15 +355,15 @@ impl Session {
                     crate::acp::wire::METHOD_NOT_FOUND_CODE,
                 ) {
                     format!(
-                        "Configured native mode {required:?}, but the agent reported {current:?} and does not support ACP session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, to use its default, then retry launch. No input was offered."
+                        "Configured native mode {required:?}, but the agent reported {current:?} and does not support ACP session/set_mode. {MODE_LAUNCH_RECOVERY}"
                     )
                 } else {
                     format!(
-                        "Configured native mode {required:?}, but the agent reported {current:?} (available modes: {available:?}) and rejected session/set_mode: {}. Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered.",
+                        "Configured native mode {required:?}, but the agent reported {current:?} (available modes: {available:?}) and rejected session/set_mode: {}. {MODE_LAUNCH_RECOVERY}",
                         err.body.message()
                     )
                 };
-                Err(self.fail_and_return(failure("ACP policy", detail)))
+                Err(self.fail_and_return(mode_err(detail)))
             }
         }
     }
@@ -507,16 +505,11 @@ fn verify_thought_level_applied(
     let observed_current = observed
         .filter(|spec| spec.id == config_id)
         .and_then(|spec| spec.current_value.as_deref());
-    let choices: Vec<&str> = response_entry
-        .and_then(|entry| entry.get("options").and_then(Value::as_array))
-        .into_iter()
-        .flatten()
-        .take(32)
-        .filter_map(|opt| opt.get("value").and_then(Value::as_str))
-        .filter_map(|v| valid_id(v).ok())
-        .collect();
+    let choices = response_entry
+        .map(|entry| parse_option_values(entry, 32))
+        .unwrap_or_default();
     let advertised: Vec<&str> = if !choices.is_empty() {
-        choices
+        choices.iter().map(String::as_str).collect()
     } else {
         observed
             .map(|spec| spec.choices.iter().map(String::as_str).collect())
@@ -532,110 +525,4 @@ fn verify_thought_level_applied(
         ));
     }
     Ok(())
-}
-
-fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> {
-    if let Some(mode) = mode {
-        valid_id(mode)?;
-    }
-    match &mut state.mode_policy {
-        ModePolicy::Unconstrained => {}
-        ModePolicy::Switching {
-            target,
-            saw_mismatch,
-        } => {
-            if mode != Some(target.as_str()) {
-                *saw_mismatch = Some(mode.map(str::to_owned));
-            }
-        }
-        ModePolicy::Enforced { required } => {
-            if mode != Some(required.as_str()) {
-                return Err(failure(
-                    "ACP policy",
-                    format!(
-                        "Configured native mode {:?}, but the agent changed to {:?}. The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.",
-                        Some(required.as_str()),
-                        mode
-                    ),
-                ));
-            }
-        }
-    }
-    state.current_mode = mode.map(str::to_owned);
-    Ok(())
-}
-
-pub(super) fn update_mode(state: &mut State, update: &Value) -> Result<()> {
-    let mode = update.get("currentModeId").and_then(Value::as_str);
-    observe_mode(state, mode)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ModeOptionPolicy {
-    ObserveOnly,
-    Enforce,
-}
-
-pub(super) enum ConfigModeOption {
-    Absent,
-    Present(Option<String>),
-}
-
-pub(super) fn update_config_options(
-    state: &mut State,
-    container: &Value,
-    policy: ModeOptionPolicy,
-) -> Result<ConfigModeOption> {
-    let Some(options) = container.get("configOptions").and_then(Value::as_array) else {
-        return Ok(ConfigModeOption::Absent);
-    };
-    let mut found_thought = None;
-    let mut found_mode = ConfigModeOption::Absent;
-    for entry in options.iter().take(64) {
-        let Some(id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let category = entry.get("category").and_then(Value::as_str);
-        if found_thought.is_none()
-            && (category == Some("thought_level") || id == "thought_level")
-            && let Ok(valid) = valid_id(id)
-        {
-            let current_value = entry
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .and_then(|v| valid_id(v).ok())
-                .map(str::to_owned);
-            let choices = entry
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(32)
-                .filter_map(|opt| opt.get("value").and_then(Value::as_str))
-                .filter_map(|v| valid_id(v).ok().map(str::to_owned))
-                .collect();
-            found_thought = Some(ThoughtLevelOption {
-                id: valid.to_owned(),
-                current_value,
-                choices,
-            });
-        }
-        if matches!(found_mode, ConfigModeOption::Absent)
-            && (category == Some("mode") || id == "mode")
-        {
-            found_mode = ConfigModeOption::Present(
-                entry
-                    .get("currentValue")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
-    }
-    state.thought_level = found_thought;
-    if policy == ModeOptionPolicy::Enforce
-        && let ConfigModeOption::Present(mode) = &found_mode
-    {
-        observe_mode(state, mode.as_deref())?;
-    }
-    Ok(found_mode)
 }
