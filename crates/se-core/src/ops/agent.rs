@@ -293,7 +293,7 @@ pub fn require_within_parent_preset(
 ///   or unmapped on the selected ACP harness (no silent step-down).
 /// - Omitted profiles inherit from `parent` when present, stepping down to the
 ///   closest lower preset supported by the ACP harness and failing closed when
-///   no safe lower level exists (for example Antigravity, Gemini, Grok, Hermes, or Oh My Pi on `locked`).
+///   no safe lower level exists (for example Antigravity, Gemini, Grok, Hermes, Muse Code, or Oh My Pi on `locked`).
 pub fn resolve_child_profile(
     configuration: &ConfigFile,
     parent: Option<&Profile>,

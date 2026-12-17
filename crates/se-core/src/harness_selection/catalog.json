@@ -406,6 +406,44 @@
     },
     "package": null
   },
+  "muse": {
+    "title": "Muse Code",
+    "setup_url": "https://dev.meta.ai/docs/muse-code",
+    "descriptor": {
+      "driver": "acp-stdio",
+      "command": "muse",
+      "arguments": [
+        "acp"
+      ],
+      "environment": [
+        "META_API_KEY",
+        "MUSE_AUTH_PATH",
+        "MUSE_CHANNEL",
+        "MUSE_INSTALL_DIR"
+      ],
+      "permissions": {
+        "default": {
+          "arguments": [],
+          "environment": {
+            "MUSE_NO_AUTO_UPDATE": "1"
+          },
+          "mode": "promptUnmatched"
+        },
+        "full": {
+          "arguments": [],
+          "environment": {
+            "MUSE_NO_AUTO_UPDATE": "1"
+          },
+          "mode": "promptUnmatched"
+        }
+      },
+      "model_arguments": [
+        "--model",
+        "{model}"
+      ]
+    },
+    "package": null
+  },
   "omp": {
     "title": "Oh My Pi",
     "setup_url": "https://omp.sh/docs/acp",

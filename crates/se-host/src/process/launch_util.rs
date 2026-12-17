@@ -10,17 +10,27 @@ pub(super) fn resolve_provider_launch(
     selected_file: Option<&std::path::Path>,
     harness: Option<&str>,
 ) -> Result<ProviderExecutable> {
-    if provider != se_types::Provider::Codex || harness.is_some() {
-        return resolve_provider(configuration, provider, selected_file, harness)
-            .map(ProviderExecutable::direct);
+    if provider == se_types::Provider::Codex && harness.is_none() {
+        return provider_command_with(
+            configuration.provider_command(provider),
+            provider,
+            selected_file,
+            harness,
+            |path| se_harness::provider_image::package_launch(path, provider),
+        );
     }
-    provider_command_with(
-        configuration.provider_command(provider),
-        provider,
-        selected_file,
-        harness,
-        |path| se_harness::provider_image::package_launch(path, provider),
-    )
+    #[cfg(windows)]
+    if provider == se_types::Provider::Acp {
+        let command = match harness {
+            Some(name) => &configuration.harness(name)?.command,
+            None => configuration.provider_command(provider),
+        };
+        return provider_command_with(command, provider, selected_file, harness, |path| {
+            se_harness::provider_image::package_launch(path, provider)
+        });
+    }
+    resolve_provider(configuration, provider, selected_file, harness)
+        .map(ProviderExecutable::direct)
 }
 
 impl LaunchCoordinator {
@@ -65,6 +75,20 @@ impl LaunchCoordinator {
             .await?;
         Ok(command)
     }
+}
+
+pub(crate) fn resolve_acp_harness_setup(
+    configuration: &se_config::config_policy::ConfigFile,
+    selected_file: Option<&std::path::Path>,
+    harness: &str,
+) -> Result<PathBuf> {
+    provider_command_with(
+        &configuration.harness(harness)?.command,
+        se_types::Provider::Acp,
+        selected_file,
+        Some(harness),
+        |path| se_harness::provider_image::setup_executable(path, Some(se_types::Provider::Acp)),
+    )
 }
 
 pub fn resolve_provider(

@@ -47,6 +47,10 @@ impl NativeExecutablePin {
     pub fn validate_path(&self, claimed: &Path) -> Result<()> {
         self.0.validate_path(claimed)
     }
+    pub fn revision(&self) -> std::io::Result<se_state_files::NativeFileRevision> {
+        let file = self.0.try_clone_file().map_err(std::io::Error::other)?;
+        se_state_files::observe_file_revision(&file)
+    }
     pub fn read_at(&mut self, offset: u64, limit: usize) -> Result<SourceChunk> {
         self.0.read_at(offset, limit)
     }

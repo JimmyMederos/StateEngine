@@ -19,21 +19,29 @@ mod windows_executable;
 pub struct ProviderExecutable {
     pub executable: PathBuf,
     pub package: Option<PackageLaunch>,
+    pub custody: Option<se_proc::NativeExecutableInvocation>,
 }
 impl ProviderExecutable {
     pub fn direct(executable: PathBuf) -> Self {
         Self {
             executable,
             package: None,
+            custody: None,
         }
     }
-    fn packaged(executable: PathBuf, root: Option<PathBuf>, launcher: &Path) -> io::Result<Self> {
+    fn packaged(
+        executable: PathBuf,
+        root: Option<PathBuf>,
+        custody: Option<se_proc::NativeExecutableInvocation>,
+        launcher: &Path,
+    ) -> io::Result<Self> {
         let package = root
             .map(|root| PackageLaunch::observe(root, &executable, launcher))
             .transpose()?;
         Ok(Self {
             executable,
             package,
+            custody,
         })
     }
 }
@@ -46,8 +54,13 @@ pub fn package_launch(
 ) -> io::Result<Option<ProviderExecutable>> {
     #[cfg(windows)]
     {
-        windows_executable::resolve_package(path, Some(provider))?
-            .map(|(image, root)| ProviderExecutable::packaged(image, root, path))
+        windows_executable::resolve_launch(path, Some(provider))?
+            .map(|found| {
+                let package = (provider == se_types::Provider::Codex)
+                    .then_some(found.package)
+                    .flatten();
+                ProviderExecutable::packaged(found.executable, package, found.custody, path)
+            })
             .transpose()
     }
     #[cfg(unix)]
@@ -57,7 +70,7 @@ pub fn package_launch(
             Ok(metadata) if metadata.is_file() => match unix_executable::packaged_codex(path)? {
                 Some((image, root)) => {
                     se_proc::file_access::require_executable_access(&image)?;
-                    ProviderExecutable::packaged(image, Some(root), path).map(Some)
+                    ProviderExecutable::packaged(image, Some(root), None, path).map(Some)
                 }
                 None => {
                     se_proc::file_access::require_executable_access(path)?;
@@ -68,6 +81,23 @@ pub fn package_launch(
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+}
+
+/// The command path setup should persist for `path`: verifies the active native
+/// executable now, while keeping a self-updating Windows launcher path (such as
+/// Muse's `muse.cmd`) so future provider updates resolve automatically.
+pub fn setup_executable(
+    path: &Path,
+    provider: Option<se_types::Provider>,
+) -> io::Result<Option<PathBuf>> {
+    #[cfg(windows)]
+    {
+        windows_executable::resolve_for_setup(path, provider)
+    }
+    #[cfg(not(windows))]
+    {
+        native_executable(path, provider)
     }
 }
 

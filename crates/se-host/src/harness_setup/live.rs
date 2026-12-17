@@ -78,7 +78,7 @@ pub fn prepare_preset(
     }
     updated.harnesses.insert(name.into(), descriptor.clone());
     updated.validate()?;
-    let (executable, script) = resolve_preset(&updated, name, preset, config_file)?;
+    let (executable, script) = resolve_preset_for_setup(&updated, name, preset, config_file)?;
     descriptor.command = executable
         .to_str()
         .ok_or_else(|| SeError::invalid("harness executable", "a UTF-8 native path"))?
@@ -502,11 +502,42 @@ fn ensure_harness_blocking(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)
 ))]
+fn resolve_preset_for_setup(
+    c: &ConfigFile,
+    name: &str,
+    preset: &catalog::Preset,
+    file: Option<&Path>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    resolve_preset_with(c, name, preset, file, |cfg, f, n| {
+        crate::process::launch_util::resolve_acp_harness_setup(cfg, f, n)
+    })
+}
+
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 fn resolve_preset(
+    c: &ConfigFile,
+    name: &str,
+    preset: &catalog::Preset,
+    file: Option<&Path>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    resolve_preset_with(c, name, preset, file, |cfg, f, n| {
+        crate::resolve_provider_executable(cfg, Provider::Acp, f, Some(n))
+    })
+}
+
+#[cfg(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
+fn resolve_preset_with(
     configuration: &ConfigFile,
     name: &str,
     preset: &catalog::Preset,
     config_file: Option<&Path>,
+    resolve_native: impl FnOnce(&ConfigFile, Option<&Path>, &str) -> Result<PathBuf>,
 ) -> Result<(PathBuf, Option<PathBuf>)> {
     let remedy = || se_types::Remedy {
         text: format!(
@@ -535,8 +566,7 @@ fn resolve_preset(
             .map_err(with_remedy)?;
         return Ok((executable, script));
     }
-    match crate::resolve_provider_executable(configuration, Provider::Acp, config_file, Some(name))
-    {
+    match resolve_native(configuration, config_file, name) {
         Ok(executable) => Ok((executable, None)),
         Err(original) if matches!(original.body.detail(), Detail::ProviderCliNotFound(_)) => {
             let Some(package) = preset.package.as_ref() else {
@@ -564,6 +594,19 @@ fn resolve_preset(
         }
         Err(error) => Err(with_remedy(error)),
     }
+}
+
+#[cfg(not(all(
+    feature = "listener",
+    any(target_os = "linux", target_os = "macos", windows)
+)))]
+fn resolve_preset_for_setup(
+    c: &ConfigFile,
+    n: &str,
+    p: &catalog::Preset,
+    f: Option<&Path>,
+) -> Result<(PathBuf, Option<PathBuf>)> {
+    resolve_preset(c, n, p, f)
 }
 
 #[cfg(not(all(

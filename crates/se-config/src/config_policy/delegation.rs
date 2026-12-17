@@ -27,6 +27,7 @@ const KNOWN_ACP_HARNESSES: &[&str] = &[
     "grok",
     "hermes",
     "kimi",
+    "muse",
     "omp",
     "opencode",
     "qwen-code",
