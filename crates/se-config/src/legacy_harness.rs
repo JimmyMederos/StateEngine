@@ -11,6 +11,14 @@ const GROK_STOCK_ARGS: [&str; 6] = [
     "stdio",
 ];
 
+const HERMES_ADDED_ENV: [&str; 5] = [
+    "HERMES_INFERENCE_PROVIDER",
+    "OPENROUTER_BASE_URL",
+    "CUSTOM_BASE_URL",
+    "GEMINI_API_KEY",
+    "XAI_API_KEY",
+];
+
 pub(crate) fn upgrade_stock_settings(
     name: &str,
     preset_name: &str,
@@ -37,5 +45,14 @@ pub(crate) fn upgrade_stock_settings(
     {
         settings.mode = "default".into();
         settings.model_environment = None;
+        for key in HERMES_ADDED_ENV {
+            if !settings
+                .environment
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(key))
+            {
+                settings.environment.push(key.into());
+            }
+        }
     }
 }

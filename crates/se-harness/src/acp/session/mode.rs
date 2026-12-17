@@ -1,30 +1,34 @@
-//! ACP session mode policy, known mode-mirror verification, and `configOptions` parsing.
-use crate::acp::session::{ModePolicy, State, ThoughtLevelOption, valid_id};
-use se_types::{Result, SeError};
-use serde_json::Value;
+//! ACP session mode policy, Hermes mode-mirror verification, and `configOptions` parsing.
+use super::*;
 
-pub(crate) const MODE_LAUNCH_RECOVERY: &str = "Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered.";
-pub(crate) const MODE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.";
+pub(super) const MODE_LAUNCH_RECOVERY: &str = "Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered.";
+pub(super) const MODE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.";
 
-pub(crate) fn mode_err(message: impl Into<String>) -> SeError {
-    se_core::scope::unreadable("ACP policy", &message.into())
+pub(super) fn mode_err(message: impl std::fmt::Display) -> SeError {
+    failure("ACP policy", message)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ModeMirror {
+pub(super) enum ModeMirror {
     /// Hermes Agent's `edit_approval_policy` (`ask`/`workspace_session`/`session`)
     /// mirroring `modes` (`default`/`accept_edits`/`dont_ask`).
     HermesEditApproval,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ActiveModeMirror {
+    pub(super) kind: ModeMirror,
+    pub(super) value: Option<String>,
+}
+
 impl ModeMirror {
-    pub(crate) fn id(self) -> &'static str {
+    pub(super) fn id(self) -> &'static str {
         match self {
             Self::HermesEditApproval => "edit_approval_policy",
         }
     }
 
-    pub(crate) fn expected_for(self, mode: &str) -> Option<&'static str> {
+    pub(super) fn expected_for(self, mode: &str) -> Option<&'static str> {
         match (self, mode) {
             (Self::HermesEditApproval, "default") => Some("ask"),
             (Self::HermesEditApproval, "accept_edits") => Some("workspace_session"),
@@ -33,19 +37,21 @@ impl ModeMirror {
         }
     }
 
-    /// Match a known mode-mirror entry only when its id, current value, choices,
-    /// and `modes.availableModes` all match the expected correspondence cleanly.
-    pub(crate) fn detect(
+    /// Match a known mode-mirror entry only for an identified Hermes session
+    /// whose id, current value, choices, and `modes.availableModes` all match
+    /// the expected correspondence cleanly.
+    pub(super) fn detect(
+        is_hermes: bool,
         mode: &str,
         available_modes: Option<&[String]>,
         available_modes_complete: bool,
         config_mode: &ConfigModeDetail,
     ) -> Option<Self> {
-        let mirror = match config_mode.id.as_str() {
-            "edit_approval_policy" => Self::HermesEditApproval,
-            _ => return None,
-        };
-        if !available_modes_complete {
+        if !is_hermes || !available_modes_complete {
+            return None;
+        }
+        let mirror = Self::HermesEditApproval;
+        if config_mode.id != mirror.id() {
             return None;
         }
         let avail = available_modes?;
@@ -70,23 +76,23 @@ impl ModeMirror {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum ModeOptionPolicy {
+pub(super) enum ModeOptionPolicy {
     ObserveOnly,
     Enforce,
 }
 
-pub(crate) struct ConfigModeDetail {
-    pub id: String,
-    pub current_value: Option<String>,
-    pub choices: Option<Vec<String>>,
+pub(super) struct ConfigModeDetail {
+    pub(super) id: String,
+    pub(super) current_value: Option<String>,
+    pub(super) choices: Option<Vec<String>>,
 }
 
-pub(crate) enum ConfigModeOption {
+pub(super) enum ConfigModeOption {
     Absent,
     Present(ConfigModeDetail),
 }
 
-pub(crate) fn parse_option_values(entry: &Value, cap: usize) -> Vec<String> {
+pub(super) fn parse_option_values(entry: &Value, cap: usize) -> Vec<String> {
     entry
         .get("options")
         .and_then(Value::as_array)
@@ -120,7 +126,7 @@ fn latch_mismatch(slot: &mut Option<String>, detail: String) {
     }
 }
 
-pub(crate) fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> {
+pub(super) fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> {
     if let Some(mode) = mode {
         valid_id(mode)?;
     }
@@ -154,9 +160,7 @@ fn observe_mirror_value(state: &mut State, mirror: ModeMirror, value: Option<&st
     }
     let id = mirror.id();
     match &mut state.mode_policy {
-        ModePolicy::Unconstrained => {
-            state.mode_mirror_value = value.map(str::to_owned);
-        }
+        ModePolicy::Unconstrained => {}
         ModePolicy::Switching {
             target,
             saw_mismatch,
@@ -169,7 +173,6 @@ fn observe_mirror_value(state: &mut State, mirror: ModeMirror, value: Option<&st
                 };
                 latch_mismatch(saw_mismatch, detail);
             }
-            state.mode_mirror_value = value.map(str::to_owned);
         }
         ModePolicy::Enforced { required } => {
             let expected = mirror.expected_for(required);
@@ -184,17 +187,19 @@ fn observe_mirror_value(state: &mut State, mirror: ModeMirror, value: Option<&st
                 };
                 return Err(mode_err(detail));
             }
-            state.mode_mirror_value = value.map(str::to_owned);
         }
+    }
+    if let Some(active) = state.mode_mirror.as_mut() {
+        active.value = value.map(str::to_owned);
     }
     Ok(())
 }
 
-pub(crate) fn update_mode(state: &mut State, update: &Value) -> Result<()> {
+pub(super) fn update_mode(state: &mut State, update: &Value) -> Result<()> {
     observe_mode(state, update.get("currentModeId").and_then(Value::as_str))
 }
 
-pub(crate) fn finish_mode_switch(
+pub(super) fn finish_mode_switch(
     state: &mut State,
     result: &Value,
     required: String,
@@ -218,21 +223,20 @@ pub(crate) fn finish_mode_switch(
         )));
     }
     state.current_mode = Some(required.clone());
-    if let Some(mirror) = state.mode_mirror {
-        state.mode_mirror_value = mirror.expected_for(&required).map(str::to_owned);
+    if let Some(active) = state.mode_mirror.as_mut() {
+        active.value = active.kind.expected_for(&required).map(str::to_owned);
     }
     state.mode_policy = ModePolicy::Enforced { required };
-    if result.get("configOptions").is_some() {
+    if result
+        .get("configOptions")
+        .is_some_and(|v| !v.is_null() || state.mode_mirror.is_some())
+    {
         let _ = update_config_options(state, result, ModeOptionPolicy::Enforce, false)?;
     }
     Ok(())
 }
 
-fn mode_policy_active(state: &State) -> bool {
-    !matches!(state.mode_policy, ModePolicy::Unconstrained) || state.mode_mirror.is_some()
-}
-
-pub(crate) fn update_config_options(
+pub(super) fn update_config_options(
     state: &mut State,
     container: &Value,
     policy: ModeOptionPolicy,
@@ -241,17 +245,17 @@ pub(crate) fn update_config_options(
     let options = match container.get("configOptions") {
         Some(Value::Array(items)) => items,
         other => {
-            let invalid_missing = other.is_some() || require_array;
-            if invalid_missing && policy == ModeOptionPolicy::Enforce && mode_policy_active(state) {
-                if let Some(mirror) = state.mode_mirror {
-                    observe_mirror_value(state, mirror, None)?;
-                } else {
-                    observe_mode(state, None)?;
-                }
+            if (other.is_some() || require_array)
+                && policy == ModeOptionPolicy::Enforce
+                && let Some(active) = state.mode_mirror.as_ref()
+            {
+                observe_mirror_value(state, active.kind, None)?;
             }
             return Ok(ConfigModeOption::Absent);
         }
     };
+    let track_hermes_edit = state.is_hermes_agent() || state.mode_mirror.is_some();
+    let hermes_id = ModeMirror::HermesEditApproval.id();
     let mut found_thought = None;
     let mut found_mode = ConfigModeOption::Absent;
     let mut saw_duplicate_mode = false;
@@ -276,7 +280,7 @@ pub(crate) fn update_config_options(
                 choices: parse_option_values(entry, 32),
             });
         }
-        if category == Some("mode") || id == "mode" {
+        if category == Some("mode") || id == "mode" || (track_hermes_edit && id == hermes_id) {
             if !matches!(found_mode, ConfigModeOption::Absent) {
                 saw_duplicate_mode = true;
             } else {
@@ -310,7 +314,8 @@ pub(crate) fn update_config_options(
         }
     }
     if policy == ModeOptionPolicy::Enforce {
-        if let Some(mirror) = state.mode_mirror {
+        if let Some(active) = state.mode_mirror.as_ref() {
+            let mirror = active.kind;
             let observed = match &found_mode {
                 ConfigModeOption::Present(m) if m.id == mirror.id() => m.current_value.as_deref(),
                 _ => None,
@@ -321,4 +326,75 @@ pub(crate) fn update_config_options(
         }
     }
     Ok(found_mode)
+}
+
+pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> {
+    let mode = result
+        .pointer("/modes/currentModeId")
+        .and_then(Value::as_str);
+    if let Some(mode) = mode {
+        valid_id(mode)?;
+    }
+    let raw_modes = result
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array);
+    state.available_modes = raw_modes.map(|entries| {
+        entries
+            .iter()
+            .take(64)
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .filter_map(|id| valid_id(id).ok().map(str::to_owned))
+            .collect()
+    });
+    let modes_complete = raw_modes.is_some_and(|raw| {
+        raw.len() <= 64
+            && state
+                .available_modes
+                .as_ref()
+                .is_some_and(|parsed| parsed.len() == raw.len())
+    });
+    state.mode_mirror = None;
+    state.duplicate_mode_option = false;
+    let config_mode = update_config_options(state, result, ModeOptionPolicy::ObserveOnly, false)?;
+    state.current_mode = match (mode, config_mode) {
+        (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),
+        (None, ConfigModeOption::Absent) => None,
+        (None, ConfigModeOption::Present(cm)) => {
+            if let Some(v) = cm.current_value.as_deref() {
+                valid_id(v)?;
+            }
+            cm.current_value
+        }
+        (Some(m), ConfigModeOption::Present(cm)) => {
+            if let Some(v) = cm.current_value.as_deref() {
+                valid_id(v)?;
+            }
+            if cm.current_value.as_deref() == Some(m) {
+                Some(m.to_owned())
+            } else if !state.duplicate_mode_option
+                && let Some(kind) = ModeMirror::detect(
+                    state.is_hermes_agent(),
+                    m,
+                    state.available_modes.as_deref(),
+                    modes_complete,
+                    &cm,
+                )
+            {
+                state.mode_mirror = Some(ActiveModeMirror {
+                    kind,
+                    value: cm.current_value,
+                });
+                Some(m.to_owned())
+            } else {
+                return Err(failure(
+                    "ACP session",
+                    format!(
+                        "response modes and mode config option disagree (modes={m:?}, {}={:?}). Check the harness version or descriptor in config.toml. {MODE_LAUNCH_RECOVERY}",
+                        cm.id, cm.current_value
+                    ),
+                ));
+            }
+        }
+    };
+    Ok(())
 }

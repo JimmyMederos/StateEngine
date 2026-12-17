@@ -1,7 +1,7 @@
 //! Session opening, non-interactive `authenticate` retry, required-mode
 //! enforcement, model selection, and `thought_level` configuration.
+use super::mode::{MODE_LAUNCH_RECOVERY, finish_mode_switch, mode_err, parse_option_values};
 use super::*;
-use crate::acp_mode::{MODE_LAUNCH_RECOVERY, finish_mode_switch, mode_err, parse_option_values};
 
 /// Non-interactive ACP `authenticate` fallback attempted once when
 /// `session/new` or `session/load` fails with `-32000` (authentication required).
@@ -283,7 +283,8 @@ impl Session {
                     "Configured native mode {required:?}, but the agent advertised duplicate mode config options. {MODE_LAUNCH_RECOVERY}"
                 ))));
             }
-            if let Some(mirror) = state.mode_mirror {
+            if let Some(active) = state.mode_mirror.as_ref() {
+                let mirror = active.kind;
                 let Some(expected) = mirror.expected_for(&required) else {
                     let modes = state.available_modes.clone();
                     drop(state);
@@ -293,8 +294,8 @@ impl Session {
                     ))));
                 };
                 if state.current_mode.as_deref() == Some(required.as_str()) {
-                    if state.mode_mirror_value.as_deref() != Some(expected) {
-                        let got = state.mode_mirror_value.clone();
+                    if active.value.as_deref() != Some(expected) {
+                        let got = active.value.clone();
                         drop(state);
                         return Err(self.fail_and_return(mode_err(format!(
                             "Configured native mode {required:?}, but mode config option {:?} reported {got:?} (expected {expected:?}). {MODE_LAUNCH_RECOVERY}",

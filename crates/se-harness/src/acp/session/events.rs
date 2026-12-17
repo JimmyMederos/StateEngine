@@ -1,8 +1,6 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
+use super::mode::{ModeOptionPolicy, apply_open_modes, update_config_options, update_mode};
 use super::*;
-use crate::acp_mode::{
-    ConfigModeOption, ModeMirror, ModeOptionPolicy, update_config_options, update_mode,
-};
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
         // Frames read while a reply to the agent is being written. Taking them
@@ -325,7 +323,6 @@ impl Session {
                 state.current_mode = None;
                 state.available_modes = None;
                 state.mode_mirror = None;
-                state.mode_mirror_value = None;
                 state.duplicate_mode_option = false;
                 state.thought_level = None;
                 state.context = None;
@@ -457,6 +454,11 @@ fn response_initialize(state: &mut State, result: Value) -> Result<()> {
         .filter_map(|entry| entry.get("id").and_then(Value::as_str))
         .filter_map(|id| valid_id(id).ok().map(str::to_owned))
         .collect();
+    state.agent_name = result
+        .pointer("/agentInfo/name")
+        .and_then(Value::as_str)
+        .and_then(|name| valid_id(name).ok())
+        .map(str::to_owned);
     state.handshake = Handshake::Initialized;
 
     Ok(())
@@ -501,64 +503,7 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
             "Loaded history differs from committed text; no input was offered. Restore the complete original capture or omit --resume to start a separate conversation.",
         ));
     }
-    let mode = result
-        .pointer("/modes/currentModeId")
-        .and_then(Value::as_str);
-    if let Some(mode) = mode {
-        valid_id(mode)?;
-    }
-    let raw_modes = result
-        .pointer("/modes/availableModes")
-        .and_then(Value::as_array);
-    state.available_modes = raw_modes.map(|entries| {
-        entries
-            .iter()
-            .take(64)
-            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
-            .filter_map(|id| valid_id(id).ok().map(str::to_owned))
-            .collect()
-    });
-    let modes_complete = raw_modes.is_some_and(|raw| {
-        raw.len() <= 64
-            && state
-                .available_modes
-                .as_ref()
-                .is_some_and(|parsed| parsed.len() == raw.len())
-    });
-    state.mode_mirror = None;
-    state.mode_mirror_value = None;
-    state.duplicate_mode_option = false;
-    let config_mode = update_config_options(state, &result, ModeOptionPolicy::ObserveOnly, false)?;
-    state.current_mode = match (mode, config_mode) {
-        (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),
-        (None, ConfigModeOption::Absent) => None,
-        (None, ConfigModeOption::Present(cm)) => {
-            if let Some(v) = cm.current_value.as_deref() {
-                valid_id(v)?;
-            }
-            cm.current_value
-        }
-        (Some(m), ConfigModeOption::Present(cm)) => {
-            if let Some(v) = cm.current_value.as_deref() {
-                valid_id(v)?;
-            }
-            if cm.current_value.as_deref() == Some(m) {
-                Some(m.to_owned())
-            } else if !state.duplicate_mode_option
-                && let Some(mirror) =
-                    ModeMirror::detect(m, state.available_modes.as_deref(), modes_complete, &cm)
-            {
-                state.mode_mirror = Some(mirror);
-                state.mode_mirror_value = cm.current_value;
-                Some(m.to_owned())
-            } else {
-                return Err(failure(
-                    "ACP session",
-                    "response modes and mode config option disagree",
-                ));
-            }
-        }
-    };
+    apply_open_modes(state, &result)?;
     state.replay.clear();
     state.replay_bytes = 0;
     state.open = OpenPhase::Established { conversation };

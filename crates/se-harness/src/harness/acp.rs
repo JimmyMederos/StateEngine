@@ -1,7 +1,6 @@
 //! Configured ACP executables use the same native launch lifecycle as stock harnesses.
 use super::*;
 use crate::acp::{CapturedMessage, Connection, PermissionPolicy, Session, WorkspaceAccess};
-use crate::acp_auth::{is_open_auth_failure, open_auth_remedy, select_env_auth_method};
 use crate::harness::binding::{AdapterBinding, Observation, StopPolicy};
 use se_config::config_policy::{ConfigFile, Provider, ResolvedProfile};
 use se_types::{Result, SeError};
@@ -10,6 +9,8 @@ use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+mod auth;
+use auth::{is_open_auth_failure, open_auth_remedy, select_env_auth_method};
 mod capture;
 pub use capture::Item;
 mod environment;

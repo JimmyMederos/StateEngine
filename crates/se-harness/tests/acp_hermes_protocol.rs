@@ -451,3 +451,251 @@ async fn pre_enforcement_mirror_clear_fails_closed() -> Check {
     );
     Ok(())
 }
+
+async fn init_non_hermes_session() -> Check<(Arc<FakeIo>, Arc<Session>)> {
+    let io = FakeIo::new();
+    let (connection, incoming) = Connection::open(
+        io.clone(),
+        ProviderTransport::console(),
+        Generation::new(1)?,
+    )
+    .await;
+    let policy = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        approval: ApprovalMode::OwnerQueue,
+    });
+    let session = Session::retain(
+        connection,
+        incoming,
+        policy,
+        WorkspaceAccess::ReadWrite,
+        Arc::new(|| Box::pin(async { false })),
+    )
+    .await;
+    let init = tokio::spawn({
+        let session = session.clone();
+        async move { session.initialize(cx()?).await }
+    });
+    let req = io.write(0).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "protocolVersion": 1,
+            "agentInfo": {"name": "other-agent"},
+            "agentCapabilities": {"loadSession": true},
+            "authMethods": [{"id": "api-key", "name": "API key"}]
+        }
+    }))?;
+    init.await??;
+    Ok((io, session))
+}
+
+#[tokio::test]
+async fn edit_approval_policy_without_category_mode_fails_closed_on_open_and_drift() -> Check {
+    let (_g1, cwd1) = temp_workspace("no-cat-open")?;
+    let (io1, s1) = init_hermes_session().await?;
+    let open1 = spawn_open(s1.clone(), cwd1, "default")?;
+    let req1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "hermes-nocat-1",
+            "modes": hermes_modes("default"),
+            "configOptions": [{
+                "id": "edit_approval_policy",
+                "type": "select",
+                "currentValue": "session",
+                "options": [
+                    {"value": "ask"},
+                    {"value": "workspace_session"},
+                    {"value": "session"}
+                ]
+            }]
+        }
+    }))?;
+    let err = open1
+        .await?
+        .err()
+        .ok_or("uncategorized default+session must fail closed")?;
+    assert!(
+        err.body.message().contains("disagree"),
+        "err={}",
+        err.body.message()
+    );
+
+    let (_g2, cwd2) = temp_workspace("no-cat-drift")?;
+    let (io2, s2) = init_hermes_session().await?;
+    let open2 = spawn_open(s2.clone(), cwd2, "default")?;
+    let req2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2["id"],
+        "result": {
+            "sessionId": "hermes-nocat-2",
+            "modes": hermes_modes("default"),
+            "configOptions": hermes_config_options(json!("ask"), "default")
+        }
+    }))?;
+    assert_eq!(open2.await??, "hermes-nocat-2");
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "hermes-nocat-2",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{"id": "edit_approval_policy", "type": "select", "currentValue": "session"}]
+            }
+        }
+    }))?;
+    let msg = wait_session_failure(&s2).await?;
+    assert!(
+        msg.contains("edit_approval_policy") && msg.contains("session"),
+        "msg={msg}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unrelated_harness_never_gets_hermes_mirror_exception() -> Check {
+    let (_guard, cwd) = temp_workspace("unrelated-harness")?;
+    let (io, session) = init_non_hermes_session().await?;
+    let open = spawn_open(session.clone(), cwd, "default")?;
+    let req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "sessionId": "other-1",
+            "modes": hermes_modes("default"),
+            "configOptions": hermes_config_options(json!("ask"), "default")
+        }
+    }))?;
+    let err = open
+        .await?
+        .err()
+        .ok_or("non-Hermes harness must not get Hermes mirror exception")?;
+    assert!(
+        err.body.message().contains("disagree"),
+        "err={}",
+        err.body.message()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_mirror_enforced_harness_ignores_null_config_options() -> Check {
+    let (_guard, cwd) = temp_workspace("non-mirror-null")?;
+    let (io, session) = init_non_hermes_session().await?;
+    let open = spawn_open(session.clone(), cwd, "default")?;
+    let req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "sessionId": "other-null-1",
+            "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}
+        }
+    }))?;
+    assert_eq!(open.await??, "other-null-1");
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "other-null-1",
+            "update": {"sessionUpdate": "config_option_update", "configOptions": Value::Null}
+        }
+    }))?;
+    let model = tokio::spawn({
+        let session = session.clone();
+        async move { session.set_model("m1", cx()?).await }
+    });
+    let set_m = io.write(2).await?;
+    io.emit(
+        json!({"jsonrpc": "2.0", "id": set_m["id"], "result": {"configOptions": Value::Null}}),
+    )?;
+    model.await??;
+    assert!(session.observe()?.failure.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn truncated_available_modes_overlapping_mode_and_empty_array_drop_fail_closed() -> Check {
+    // 1. Over-64 availableModes blocks mirror detection even on Hermes.
+    let (_g1, cwd1) = temp_workspace("trunc-modes")?;
+    let (io1, s1) = init_hermes_session().await?;
+    let open1 = spawn_open(s1.clone(), cwd1, "default")?;
+    let req1 = io1.write(1).await?;
+    let mut modes: Vec<Value> = vec![json!({"id": "default"})];
+    for i in 0..64 {
+        modes.push(json!({"id": format!("extra_{i}")}));
+    }
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "hermes-trunc-1",
+            "modes": {"currentModeId": "default", "availableModes": modes},
+            "configOptions": hermes_config_options(json!("ask"), "default")
+        }
+    }))?;
+    assert!(
+        open1.await?.is_err(),
+        "truncated availableModes must fail closed"
+    );
+
+    // 2. Overlapping same-namespace disagreement fails closed.
+    let (_g2, cwd2) = temp_workspace("overlap-mode")?;
+    let (io2, s2) = init_hermes_session().await?;
+    let open2 = spawn_open(s2.clone(), cwd2, "default")?;
+    let req2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2["id"],
+        "result": {
+            "sessionId": "hermes-overlap-1",
+            "modes": hermes_modes("default"),
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "type": "select",
+                "currentValue": "dont_ask",
+                "options": [{"value": "default"}, {"value": "dont_ask"}]
+            }]
+        }
+    }))?;
+    assert!(
+        open2.await?.is_err(),
+        "overlapping mode disagreement must fail closed"
+    );
+
+    // 3. Dropping edit_approval_policy via empty configOptions array fails closed.
+    let (_g3, cwd3) = temp_workspace("empty-drop")?;
+    let (io3, s3) = init_hermes_session().await?;
+    let open3 = spawn_open(s3.clone(), cwd3, "default")?;
+    let req3 = io3.write(1).await?;
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req3["id"],
+        "result": {
+            "sessionId": "hermes-empty-1",
+            "modes": hermes_modes("default"),
+            "configOptions": hermes_config_options(json!("ask"), "default")
+        }
+    }))?;
+    assert_eq!(open3.await??, "hermes-empty-1");
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "hermes-empty-1",
+            "update": {"sessionUpdate": "config_option_update", "configOptions": []}
+        }
+    }))?;
+    let msg = wait_session_failure(&s3).await?;
+    assert!(msg.contains("edit_approval_policy"), "msg={msg}");
+    Ok(())
+}

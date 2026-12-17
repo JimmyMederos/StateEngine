@@ -614,6 +614,8 @@ preset = "full"
         let settings = legacy.acp_settings(Some("hermes"), profile)?;
         assert_eq!(settings.mode, "default");
         assert_eq!(settings.model_environment, None);
+        assert!(settings.environment.iter().any(|k| k == "GEMINI_API_KEY"));
+        assert!(settings.environment.iter().any(|k| k == "XAI_API_KEY"));
     }
 
     let custom: ConfigFile = toml::from_str(

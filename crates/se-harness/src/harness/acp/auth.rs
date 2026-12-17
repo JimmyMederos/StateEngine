@@ -34,9 +34,13 @@ fn env_truthy(settings: &InvocationSettings, key: &str) -> bool {
 }
 
 /// Choose a non-interactive ACP `authenticate` method backed by the harness's
-/// explicitly forwarded environment. Never triggers interactive browser or
-/// terminal login flows.
-pub(crate) fn select_env_auth_method(
+/// explicitly forwarded environment. Explicit `AGY_ADC_AUTH=true` takes priority
+/// over `GEMINI_API_KEY`; ambient `GOOGLE_CLOUD_*` variables alone never trigger
+/// ADC authentication. For Grok Build, `XAI_API_KEY` selects `"xai.api_key"`
+/// when the agent advertises `"xai.api_key"` or `"grok.com"` (Grok omits
+/// `"xai.api_key"` unless an API base URL override is passed). Never triggers
+/// interactive browser or terminal login flows.
+pub(super) fn select_env_auth_method(
     advertised: &[String],
     settings: &InvocationSettings,
 ) -> crate::acp::OpenAuth<'static> {
@@ -58,7 +62,7 @@ pub(crate) fn select_env_auth_method(
     crate::acp::OpenAuth::None
 }
 
-pub(crate) fn open_auth_remedy(
+pub(super) fn open_auth_remedy(
     harness: Option<&str>,
     advertised: &[String],
 ) -> Option<&'static str> {
@@ -82,7 +86,7 @@ pub(crate) fn open_auth_remedy(
     }
 }
 
-pub(crate) fn is_open_auth_failure(err: &SeError) -> bool {
+pub(super) fn is_open_auth_failure(err: &SeError) -> bool {
     let msg = err.body.message();
     msg.starts_with("Cannot read ACP authentication:")
         || (msg.starts_with("Cannot read ACP operation:")
