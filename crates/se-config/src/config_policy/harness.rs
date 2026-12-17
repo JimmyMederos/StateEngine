@@ -188,8 +188,23 @@ impl ConfigFile {
                     ),
                 )
             })?;
-        let mut arguments = descriptor.arguments.clone();
-        arguments.extend(permission.arguments.clone());
+        let arguments = if name == "grok"
+            && descriptor.arguments == ["--no-auto-update", "agent", "stdio"]
+            && permission.arguments.is_empty()
+        {
+            vec![
+                "--no-auto-update".into(),
+                "--permission-mode".into(),
+                "default".into(),
+                "agent".into(),
+                "--no-leader".into(),
+                "stdio".into(),
+            ]
+        } else {
+            let mut arguments = descriptor.arguments.clone();
+            arguments.extend(permission.arguments.clone());
+            arguments
+        };
         Ok(InvocationSettings {
             arguments,
             model_arguments: descriptor.model_arguments.clone(),

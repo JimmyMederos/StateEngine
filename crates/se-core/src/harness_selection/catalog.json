@@ -374,7 +374,10 @@
       "command": "grok",
       "arguments": [
         "--no-auto-update",
+        "--permission-mode",
+        "default",
         "agent",
+        "--no-leader",
         "stdio"
       ],
       "environment": [

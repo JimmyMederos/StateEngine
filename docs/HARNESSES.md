@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity) apply
+that advertise a `thought_level` config option (such as Antigravity and Grok) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -101,7 +101,23 @@ StateEngine passes `--cli_dir_name stateengine-default` and enforces
 `mode = "default"` via ACP `session/set_mode` so personal CLI settings do not
 bypass approval prompts; Antigravity remains unavailable under `locked` because
 `agy` still loads repository/global hooks and plugins and permits silent `/tmp`
-writes. A protocol mode or saved StateEngine
+writes. For Grok under `default` and `full`, StateEngine passes
+`--permission-mode default` with `agent --no-leader stdio` so personal
+`~/.grok/config.toml` default permission modes (such as `bypassPermissions` or
+`dontAsk`) are overridden and Grok stays out of a shared background leader
+process while StateEngine's active preset decides each permission request
+(Grok still honors explicit allow/deny rules and hooks in user and project
+config; unmodified stock `[harnesses.grok]` entries saved by earlier versions
+with `["--no-auto-update", "agent", "stdio"]` automatically receive these flags
+at launch, while customized entries keep their own arguments).
+When Grok advertises standard `grok.com` or `xai.api_key` authentication and an
+interactive `grok login` session is absent or expired while `XAI_API_KEY` is
+set in the forwarded environment, StateEngine automatically authenticates with
+`xai.api_key` (API-key billing); OIDC single sign-on sessions (`GROK_OIDC_ISSUER`)
+stay on `grok login` rather than switching to API-key billing. Grok remains unavailable under `locked`
+because its built-in allowlist auto-runs `mkdir`, `touch`, and `web_search`
+and loads user/project configuration and hooks.
+A protocol mode or saved StateEngine
 profile does not establish OS containment.
 
 Agents that access files or terminals through their ACP client instead of directly can
