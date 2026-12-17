@@ -796,3 +796,77 @@ async fn hermes_config_only_open_and_late_edit_approval_policy_fail_closed() -> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn hermes_unmapped_mode_with_late_null_and_late_activation_removal_fail_closed() -> Check {
+    // 1. Unmapped required mode ("plan") + late edit_approval_policy=null must fail closed (never None == None).
+    let (_g1, cwd1) = temp_workspace("unmapped-null")?;
+    let (io1, s1) = init_hermes_session().await?;
+    let open1 = spawn_open(s1.clone(), cwd1, "plan")?;
+    let req1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "hermes-plan-1",
+            "modes": {"currentModeId": "plan", "availableModes": [{"id": "plan"}]}
+        }
+    }))?;
+    assert_eq!(open1.await??, "hermes-plan-1");
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "hermes-plan-1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": hermes_config_options(Value::Null, "default")
+            }
+        }
+    }))?;
+    let msg1 = wait_session_failure(&s1).await?;
+    assert!(
+        msg1.contains("no known mapping") && msg1.contains("edit_approval_policy"),
+        "msg1={msg1}"
+    );
+
+    // 2. Late valid edit_approval_policy="ask" activates mirror tracking, so subsequent removal fails closed.
+    let (_g2, cwd2) = temp_workspace("late-activate-remove")?;
+    let (io2, s2) = init_hermes_session().await?;
+    let open2 = spawn_open(s2.clone(), cwd2, "default")?;
+    let req2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2["id"],
+        "result": {
+            "sessionId": "hermes-late-ok-1",
+            "modes": hermes_modes("default")
+        }
+    }))?;
+    assert_eq!(open2.await??, "hermes-late-ok-1");
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "hermes-late-ok-1",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": hermes_config_options(json!("ask"), "default")
+            }
+        }
+    }))?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "hermes-late-ok-1",
+            "update": {"sessionUpdate": "config_option_update", "configOptions": []}
+        }
+    }))?;
+    let msg2 = wait_session_failure(&s2).await?;
+    assert!(
+        msg2.contains("cleared or omitted") && msg2.contains("edit_approval_policy"),
+        "msg2={msg2}"
+    );
+    Ok(())
+}

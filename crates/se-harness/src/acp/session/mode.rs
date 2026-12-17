@@ -164,19 +164,27 @@ fn observe_mirror_value(state: &mut State, mirror: ModeMirror, value: Option<&st
         ModePolicy::Switching {
             target,
             saw_mismatch,
-        } => {
-            let expected = mirror.expected_for(target);
-            if value != expected {
+        } => match mirror.expected_for(target) {
+            None => latch_mismatch(
+                saw_mismatch,
+                format!("mode config option {id:?} has no known mapping for mode {target:?}"),
+            ),
+            Some(expected) if value != Some(expected) => {
                 let detail = match value {
                     Some(v) => format!("mode config option {id:?} = {v:?} (expected {expected:?})"),
                     None => format!("cleared or omitted mode config option {id:?}"),
                 };
                 latch_mismatch(saw_mismatch, detail);
             }
-        }
+            Some(_) => {}
+        },
         ModePolicy::Enforced { required } => {
-            let expected = mirror.expected_for(required);
-            if value != expected {
+            let Some(expected) = mirror.expected_for(required) else {
+                return Err(mode_err(format!(
+                    "Configured native mode {required:?}, which has no known mapping for mode config option {id:?}. {MODE_RUNTIME_RECOVERY}"
+                )));
+            };
+            if value != Some(expected) {
                 let detail = match value {
                     Some(v) => format!(
                         "Configured native mode {required:?}, but mode config option {id:?} reported {v:?} (expected {expected:?}). {MODE_RUNTIME_RECOVERY}"
