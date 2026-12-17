@@ -4,7 +4,9 @@
 //! `Session::synchronize` / `close` never deadlock.
 use super::{
     Incoming, Message, auth_failure, failure,
-    permission::{PiMcpKind, PiPermission},
+    permission::{
+        MAX_AUDIT_ENTRY_BYTES, PendingPermission, PermissionDelivery, PiMcpKind, PiPermission,
+    },
     session::Session,
     state::{Cancellation, State, ready},
     wire::is_pi_auth_error,
@@ -160,8 +162,14 @@ impl Session {
             .get("aborted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if let Some(active) = state.phase.active() {
-            if !active.permissions.is_empty() {
+        if let Some(active) = state.phase.active_mut() {
+            let has_unresolved = active.permissions.values().any(|entry| {
+                matches!(
+                    entry.delivery,
+                    PermissionDelivery::Pending(_) | PermissionDelivery::Uncertain
+                )
+            });
+            if has_unresolved {
                 state.phase.fail(
                     failure(
                         "Pi settlement",
@@ -170,6 +178,16 @@ impl Session {
                     .body,
                 );
                 return Ok(());
+            }
+            for (_, entry) in std::mem::take(&mut active.permissions) {
+                if let PermissionDelivery::Delivering {
+                    confirmed,
+                    detail,
+                    slot,
+                } = entry.delivery
+                {
+                    active.turn.commit_audit_slot(slot, confirmed, detail);
+                }
             }
             if !aborted && let Some(err_msg) = active.turn.last_error.as_deref() {
                 let sanitized = crate::acp::sanitize_summary(err_msg);
@@ -281,7 +299,11 @@ impl Session {
                 "permission request arrived without an active turn",
             )
         })?;
-        if active.permissions.values().any(|p| p.ui_id == perm.ui_id) {
+        if active
+            .permissions
+            .values()
+            .any(|p| p.perm.ui_id == perm.ui_id)
+        {
             return Err(failure(
                 "Pi permission",
                 "duplicate pending permission request identity",
@@ -316,7 +338,14 @@ impl Session {
                 if matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
                     && active.permissions.len() < MAX_PENDING_PERMISSIONS
                 {
-                    active.permissions.insert(req_num, perm);
+                    let slot = active.turn.reserve_audit_slot(MAX_AUDIT_ENTRY_BYTES)?;
+                    active.permissions.insert(
+                        req_num,
+                        PendingPermission {
+                            perm,
+                            delivery: PermissionDelivery::Pending(slot),
+                        },
+                    );
                     Ok(None)
                 } else {
                     let refusal = perm.describe_refusal(reason);

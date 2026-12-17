@@ -255,41 +255,44 @@ pub(super) fn extract_message_text(message: &Value) -> String {
     }
 }
 
-pub(super) struct AuditReservation {
-    bytes: usize,
-    detail: String,
+pub(super) struct AuditSlot {
+    reserved_bytes: usize,
 }
 
 impl PiTurn {
-    /// Reserves byte and item capacity before an approval/cancel wire write so
-    /// post-delivery audit recording is infallible.
-    pub fn reserve_audit(&mut self, detail: String) -> Result<AuditReservation> {
-        let add = detail
-            .len()
+    /// Reserves bounded byte and item capacity when a permission is admitted as
+    /// pending so later approval, denial, cancellation, or fast settlement can
+    /// commit the audit record infallibly.
+    pub fn reserve_audit_slot(&mut self, max_text_bytes: usize) -> Result<AuditSlot> {
+        let reserved_bytes = max_text_bytes
             .checked_add(std::mem::size_of::<TurnItem>())
             .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
-        self.count(add)?;
+        self.count(reserved_bytes)?;
         self.reserved_items = self.reserved_items.saturating_add(1);
-        Ok(AuditReservation { bytes: add, detail })
+        Ok(AuditSlot { reserved_bytes })
     }
 
-    pub fn release_audit(&mut self, reservation: AuditReservation) {
-        self.bytes = self.bytes.saturating_sub(reservation.bytes);
+    pub fn release_audit_slot(&mut self, slot: AuditSlot) {
+        self.bytes = self.bytes.saturating_sub(slot.reserved_bytes);
         self.reserved_items = self.reserved_items.saturating_sub(1);
     }
 
-    pub fn commit_reserved_approval(&mut self, reservation: AuditReservation) {
+    pub fn commit_audit_slot(&mut self, slot: AuditSlot, approved: bool, detail: String) {
+        let actual = detail.len().saturating_add(std::mem::size_of::<TurnItem>());
+        self.bytes = self
+            .bytes
+            .saturating_sub(slot.reserved_bytes)
+            .saturating_add(actual.min(slot.reserved_bytes));
         self.reserved_items = self.reserved_items.saturating_sub(1);
-        let index = self.approvals.len();
-        self.approvals.push(reservation.detail);
-        self.order.push(TurnItem::Approval { index });
-    }
-
-    pub fn commit_reserved_refusal(&mut self, reservation: AuditReservation) {
-        self.reserved_items = self.reserved_items.saturating_sub(1);
-        let index = self.refusals.len();
-        self.refusals.push(reservation.detail);
-        self.order.push(TurnItem::Refusal { index });
+        if approved {
+            let index = self.approvals.len();
+            self.approvals.push(detail);
+            self.order.push(TurnItem::Approval { index });
+        } else {
+            let index = self.refusals.len();
+            self.refusals.push(detail);
+            self.order.push(TurnItem::Refusal { index });
+        }
     }
 }
 
@@ -298,19 +301,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audit_reservation_enforces_item_ceiling_before_commit_and_releases_on_cancel() -> Result<()>
-    {
+    fn audit_slot_reserves_item_ceiling_before_commit_and_releases_cleanly() -> Result<()> {
         let mut turn = PiTurn::new(1, "k".into(), "hi".into())?;
         for _ in 0..(MAX_TURN_ITEMS - 1) {
             turn.record_refusal("r".into())?;
         }
-        let res = turn.reserve_audit("final".into())?;
-        // Reserved slot prevents another item from stealing the remaining slot.
+        let slot = turn.reserve_audit_slot(256)?;
         assert!(turn.record_refusal("overflow".into()).is_err());
-        turn.release_audit(res);
-        // Releasing restores the slot so a subsequent reservation + infallible commit succeeds.
-        let res2 = turn.reserve_audit("approved".into())?;
-        turn.commit_reserved_approval(res2);
+        turn.release_audit_slot(slot);
+        let slot2 = turn.reserve_audit_slot(256)?;
+        turn.commit_audit_slot(slot2, true, "approved".into());
         assert_eq!(turn.order.len(), MAX_TURN_ITEMS);
         assert_eq!(turn.approvals.as_slice(), ["approved"]);
         Ok(())

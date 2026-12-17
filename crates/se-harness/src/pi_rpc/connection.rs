@@ -239,12 +239,15 @@ impl Connection {
 
     fn fail(&self, body: ErrorBody) {
         let _ = self.transport.record_failure(body.clone());
-        if let Ok(mut guard) = self.pending.lock() {
-            let pending = std::mem::take(&mut *guard);
-            drop(guard);
-            for (_, waiter) in pending {
-                let _ = waiter.reply.send(Err(SeError::from(body.clone())));
-            }
+        let pending = {
+            let mut guard = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for (_, waiter) in pending {
+            let _ = waiter.reply.send(Err(SeError::from(body.clone())));
         }
     }
 

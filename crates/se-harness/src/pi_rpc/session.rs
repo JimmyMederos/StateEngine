@@ -144,7 +144,12 @@ impl Session {
             live_stderr_issue: transport.live_stderr_issue,
             current_mode: state.current_mode.clone(),
             permissions: retained
-                .map(|a| a.permissions.values().map(|p| p.view.clone()).collect())
+                .map(|a| {
+                    a.permissions
+                        .values()
+                        .map(|p| p.perm.view.clone())
+                        .collect()
+                })
                 .unwrap_or_default(),
             completed: state.completed.iter().map(|c| c.request).collect(),
             provisional_text: retained.map(|a| a.turn.preview()),
@@ -414,6 +419,7 @@ impl Session {
                 Ok(id)
             }
             Err(err) => {
+                let _ = self.synchronize(deadline).await;
                 self.record_failure(err.body.clone());
                 Err(OfferFailure::uncertain(err))
             }
@@ -577,7 +583,7 @@ impl Session {
                 active
                     .permissions
                     .values()
-                    .map(|p| &p.view)
+                    .map(|p| &p.perm.view)
                     .collect::<Vec<_>>()
             );
             (active.turn.input_key.clone(), prefix)

@@ -314,19 +314,23 @@ impl PiPermission {
     }
 
     pub fn describe_refusal(&self, reason: &str) -> String {
-        match summary::describe_refused_tool_prioritized(&self.tool, &self.prioritized_targets) {
-            Some(detail) => format!("{reason} {detail}"),
-            None => reason.to_owned(),
-        }
+        let text =
+            match summary::describe_refused_tool_prioritized(&self.tool, &self.prioritized_targets)
+            {
+                Some(detail) => format!("{reason} {detail}"),
+                None => reason.to_owned(),
+            };
+        crate::tool_capture::redact::cap_utf8(&text, MAX_AUDIT_ENTRY_BYTES)
     }
 
     pub fn describe_approval(&self, reason: Option<&str>) -> String {
         let base =
             summary::describe_approved_tool_prioritized(&self.tool, &self.prioritized_targets);
-        match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        let text = match reason.map(str::trim).filter(|s| !s.is_empty()) {
             Some(note) => format!("{base} ({})", crate::acp::sanitize_summary(note)),
             None => base,
-        }
+        };
+        crate::tool_capture::redact::cap_utf8(&text, MAX_AUDIT_ENTRY_BYTES)
     }
 }
 
@@ -376,4 +380,21 @@ impl PiPermission {
         }
         PiMcpKind::Other
     }
+}
+
+pub(super) const MAX_AUDIT_ENTRY_BYTES: usize = 2048;
+
+pub(super) enum PermissionDelivery {
+    Pending(super::turn::AuditSlot),
+    Delivering {
+        confirmed: bool,
+        detail: String,
+        slot: super::turn::AuditSlot,
+    },
+    Uncertain,
+}
+
+pub(super) struct PendingPermission {
+    pub perm: PiPermission,
+    pub delivery: PermissionDelivery,
 }

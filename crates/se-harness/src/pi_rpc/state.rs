@@ -3,7 +3,7 @@ use super::{
     auth_failure,
     extension::validate_session_id,
     failure,
-    permission::PiPermission,
+    permission::PendingPermission,
     turn::{PiTurn, extract_message_text},
 };
 use crate::acp::{
@@ -66,7 +66,7 @@ impl OpenPhase {
 pub(super) struct ActiveTurn {
     pub turn: PiTurn,
     pub started: std::time::Instant,
-    pub permissions: BTreeMap<u64, PiPermission>,
+    pub permissions: BTreeMap<u64, PendingPermission>,
     pub cancelling: Cancellation,
 }
 

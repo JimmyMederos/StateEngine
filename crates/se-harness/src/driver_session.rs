@@ -188,11 +188,8 @@ pub(crate) fn encode_incarnation(
         "owner": record.owner,
     });
     if let Some(path) = session.observe()?.transcript_path {
-        use sha2::{Digest, Sha256};
-        let encoded = serde_json::to_vec(&path)
-            .map_err(|e| se_core::scope::unreadable("ACP binding", &e.to_string()))?;
         obj["transcript_path_sha256"] =
-            serde_json::json!(se_types::hex_lower(&Sha256::digest(&encoded)));
+            serde_json::json!(crate::observation::capture::transcript_path_digest(&path)?);
     }
     serde_json::to_vec(&obj).map_err(|e| se_core::scope::unreadable("ACP binding", &e.to_string()))
 }

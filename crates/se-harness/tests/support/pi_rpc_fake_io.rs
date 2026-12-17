@@ -24,6 +24,7 @@ pub struct FakeIoState {
     stdout: VecDeque<StreamRead>,
     stderr: VecDeque<StreamRead>,
     fail_next_write: Option<(u32, &'static str)>,
+    hold_next_write: Option<Arc<Notify>>,
     finished: bool,
     closed: bool,
 }
@@ -43,6 +44,7 @@ impl FakeIo {
                 stdout: VecDeque::new(),
                 stderr: VecDeque::new(),
                 fail_next_write: None,
+                hold_next_write: None,
                 finished: false,
                 closed: false,
             }),
@@ -72,6 +74,13 @@ impl FakeIo {
         if let Ok(mut s) = self.lock() {
             s.fail_next_write = Some((completed_bytes, reason));
         }
+    }
+    pub fn hold_next_write(&self) -> Arc<Notify> {
+        let gate = Arc::new(Notify::new());
+        if let Ok(mut s) = self.lock() {
+            s.hold_next_write = Some(gate.clone());
+        }
+        gate
     }
     pub fn eof(&self) {
         if let Ok(mut s) = self.lock() {
@@ -151,19 +160,24 @@ impl ProviderIoPlatform for FakeIo {
         _: CallContext,
     ) -> se_harness::HostFuture<'a, StreamWrite> {
         Box::pin(async move {
-            let mut s = self.lock()?;
-            if let Some((completed, reason)) = s.fail_next_write.take() {
-                return Ok(StreamWrite {
-                    completed_bytes: completed,
-                    failure: Some(se_core::scope::unreadable("fake write", reason).body),
-                });
-            }
             let len = bytes.len() as u32;
             let value: Value = serde_json::from_slice(&bytes)
                 .map_err(|e| se_core::scope::unreadable("json", &e.to_string()))?;
-            s.writes.push(value);
-            drop(s);
+            let hold = {
+                let mut s = self.lock()?;
+                if let Some((completed, reason)) = s.fail_next_write.take() {
+                    return Ok(StreamWrite {
+                        completed_bytes: completed,
+                        failure: Some(se_core::scope::unreadable("fake write", reason).body),
+                    });
+                }
+                s.writes.push(value);
+                s.hold_next_write.take()
+            };
             self.write_notify.notify_waiters();
+            if let Some(gate) = hold {
+                gate.notified().await;
+            }
             Ok(StreamWrite {
                 completed_bytes: len,
                 failure: None,

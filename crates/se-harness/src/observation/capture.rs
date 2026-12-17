@@ -166,9 +166,7 @@ fn verify_acp(plan: &AgentObservationPlan, evidence: &SourceEvidence) -> Result<
         .path
         .as_ref()
         .map(|p| {
-            serde_json::to_vec(p)
-                .map(|b| se_types::hex_lower(&Sha256::digest(&b)))
-                .map_err(|_| invalid("the original protocol transcript path"))
+            transcript_path_digest(p).map_err(|_| invalid("the original protocol transcript path"))
         })
         .transpose()?;
     if actual_hash.as_deref() != expected_hash {
@@ -190,4 +188,10 @@ fn verify_acp(plan: &AgentObservationPlan, evidence: &SourceEvidence) -> Result<
         ));
     }
     Ok(())
+}
+
+pub(crate) fn transcript_path_digest(path: &se_types::NativePath) -> Result<String> {
+    let encoded = serde_json::to_vec(path)
+        .map_err(|e| se_core::scope::unreadable("ACP binding", &e.to_string()))?;
+    Ok(se_types::hex_lower(&Sha256::digest(&encoded)))
 }
