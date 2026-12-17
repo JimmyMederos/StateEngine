@@ -324,8 +324,8 @@ impl Session {
                 state.available_modes = None;
                 state.mode_mirror = None;
                 state.duplicate_mode_option = false;
-                state.thought_level = None;
-                state.model_option = None;
+                state.thought_level = crate::acp::config_options::SelectOptionSlot::Absent;
+                state.model_option = crate::acp::config_options::SelectOptionSlot::Absent;
                 state.selected_model = None;
                 state.context = None;
                 state.replay.clear();

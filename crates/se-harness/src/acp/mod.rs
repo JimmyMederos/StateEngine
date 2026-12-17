@@ -1,6 +1,7 @@
 //! ACP v1 client transport. The coordinator retains native process ownership;
 //! protocol replies cannot prove process exit or durable input acceptance.
 pub(crate) mod client;
+mod config_options;
 mod connection;
 mod offer;
 mod permission;

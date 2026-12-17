@@ -119,13 +119,7 @@ enum ModePolicy {
     },
 }
 
-#[derive(Clone, Debug)]
-struct SelectConfigOption {
-    id: String,
-    current_value: Option<String>,
-    choices: Vec<String>,
-    choices_complete: bool,
-}
+use super::config_options::SelectOptionSlot;
 
 #[derive(Default)]
 struct State {
@@ -138,8 +132,8 @@ struct State {
     available_modes: Option<Vec<String>>,
     mode_mirror: Option<mode::ActiveModeMirror>,
     duplicate_mode_option: bool,
-    thought_level: Option<SelectConfigOption>,
-    model_option: Option<SelectConfigOption>,
+    thought_level: SelectOptionSlot,
+    model_option: SelectOptionSlot,
     selected_model: Option<String>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,

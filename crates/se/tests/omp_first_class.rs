@@ -55,7 +55,7 @@ impl Drop for TempRoot {
 const FAKE_OMP: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 
-dump = os.environ.get("TEST_OMP_TRACE")
+dump = os.environ.get("TEST_OMP_TRACE") or (os.path.join(os.getcwd(), ".omp-legacy-trace.json") if os.path.exists(os.path.join(os.getcwd(), ".want-legacy-trace")) else None)
 outside = os.environ.get("TEST_OMP_OUTSIDE_FILE", "/tmp/omp-outside.txt")
 inside = os.environ.get("TEST_OMP_INSIDE_FILE", "inside.txt")
 fail_auth = os.environ.get("TEST_OMP_FAIL_AUTH") == "1"
@@ -737,20 +737,36 @@ fn omp_persisted_absolute_legacy_descriptor_upgrades_on_launch() -> Check {
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     let bin = temp.path().join("bin");
-    fs::create_dir_all(&home)?;
     fs::create_dir_all(&repo)?;
+    fs::write(repo.join(".want-legacy-trace"), "1\n")?;
     install_fake_omp(&bin)?;
-    let abs_omp = bin.join("omp");
-    let toml = format!(
-        r#"
-version = 1
 
-[profiles.default]
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["init", "--harness", "omp", "--preset", "default"],
+        &[],
+    )?;
+    assert!(ok, "init failed: stdout={stdout} stderr={stderr}");
 
-[profiles.full]
-preset = "full"
-
-[harnesses.omp]
+    // Rewrite [harnesses.omp] to the exact untouched legacy descriptor persisted by
+    // pre-PR-27 `se init --harness omp` (resolved absolute path, ["acp"], 10-var env, mode = "").
+    let cfg_path = home.join("config.toml");
+    let cfg_text = fs::read_to_string(&cfg_path)?;
+    let mut kept = Vec::new();
+    let mut in_omp = false;
+    for line in cfg_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_omp = trimmed == "[harnesses.omp]" || trimmed.starts_with("[harnesses.omp.");
+        }
+        if !in_omp {
+            kept.push(line);
+        }
+    }
+    let legacy_block = format!(
+        r#"[harnesses.omp]
 driver = "acp-stdio"
 command = "{}"
 arguments = ["acp"]
@@ -775,14 +791,34 @@ mode = ""
 arguments = []
 mode = ""
 "#,
-        abs_omp.display()
+        bin.join("omp").display()
     );
-    let cfg: ConfigFile = toml::from_str(&toml)?;
-    for profile in ["default", "full"] {
-        let s = cfg.acp_settings(Some("omp"), profile)?;
-        assert_eq!(s.arguments, vec!["acp", "--approval-mode", "always-ask"]);
-        assert_eq!(s.mode, "default");
-        assert_eq!(s.environment.len(), 10);
-    }
+    fs::write(
+        &cfg_path,
+        format!("{}\n\n{}", kept.join("\n"), legacy_block),
+    )?;
+    let _ = run_se(&home, &repo, &bin, &["down"], &[])?;
+
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "legacy-check", "--detach"],
+        &[],
+    )?;
+    assert!(ok, "legacy launch failed: stdout={stdout} stderr={stderr}");
+
+    let trace = repo.join(".omp-legacy-trace.json");
+    let t = wait_trace_json(&trace, |v| {
+        v["methods"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|e| e["method"] == "session/prompt"))
+    })?;
+    assert_eq!(
+        t["argv"],
+        serde_json::json!(["acp", "--approval-mode", "always-ask"]),
+        "persisted absolute legacy omp descriptor must launch with --approval-mode always-ask; trace={t}"
+    );
+    let _ = run_se(&home, &repo, &bin, &["stop", "main"], &[])?;
     Ok(())
 }

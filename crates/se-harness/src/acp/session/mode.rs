@@ -1,5 +1,6 @@
 //! ACP session mode policy, Hermes mode-mirror verification, and `configOptions` parsing.
 use super::*;
+use crate::acp::config_options::{SelectOptionSlot, parse_select_options};
 
 pub(super) const MODE_LAUNCH_RECOVERY: &str = "Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered.";
 pub(super) const MODE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.";
@@ -90,66 +91,6 @@ pub(super) struct ConfigModeDetail {
 pub(super) enum ConfigModeOption {
     Absent,
     Present(ConfigModeDetail),
-}
-
-pub(super) fn matches_select_option(id: &str, entry: &Value, target: &str) -> bool {
-    let kind_ok = match entry.get("category") {
-        Some(Value::String(cat)) => cat == target,
-        None | Some(Value::Null) => id == target,
-        Some(_) => false,
-    };
-    let type_ok = match entry.get("type") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(kind)) => kind == "select",
-        Some(_) => false,
-    };
-    kind_ok && type_ok
-}
-
-pub(super) fn parse_select_option_values(entry: &Value) -> (Vec<String>, bool) {
-    const CAP: usize = 4096;
-    let Some(items) = entry.get("options").and_then(Value::as_array) else {
-        return (Vec::new(), false);
-    };
-    let mut values = Vec::new();
-    let mut complete = !items.is_empty();
-    for item in items {
-        let slice = match item.get("options").and_then(Value::as_array) {
-            Some(group) => {
-                complete &= !group.is_empty();
-                group.as_slice()
-            }
-            None => std::slice::from_ref(item),
-        };
-        for opt in slice {
-            match opt
-                .get("value")
-                .and_then(Value::as_str)
-                .and_then(|v| valid_id(v).ok())
-            {
-                Some(v) if values.len() < CAP => values.push(v.to_owned()),
-                _ => complete = false,
-            }
-        }
-    }
-    let ok = complete && !values.is_empty();
-    (values, ok)
-}
-
-fn parse_select_option(entry: &Value, id: &str) -> Option<SelectConfigOption> {
-    let valid = valid_id(id).ok()?;
-    let current_value = entry
-        .get("currentValue")
-        .and_then(Value::as_str)
-        .and_then(|v| valid_id(v).ok())
-        .map(str::to_owned);
-    let (choices, choices_complete) = parse_select_option_values(entry);
-    Some(SelectConfigOption {
-        id: valid.to_owned(),
-        current_value,
-        choices,
-        choices_complete,
-    })
 }
 
 fn parse_complete_option_values(entry: &Value) -> Option<Vec<String>> {
@@ -302,8 +243,8 @@ pub(super) fn update_config_options(
         Some(Value::Array(items)) => items,
         other => {
             if other.is_some() || require_array {
-                state.thought_level = None;
-                state.model_option = None;
+                state.thought_level = SelectOptionSlot::Absent;
+                state.model_option = SelectOptionSlot::Absent;
                 if policy == ModeOptionPolicy::Enforce
                     && let Some(active) = state.mode_mirror.as_ref()
                 {
@@ -313,31 +254,16 @@ pub(super) fn update_config_options(
             return Ok(ConfigModeOption::Absent);
         }
     };
+    let (found_thought, found_model) = parse_select_options(options);
     let track_hermes_edit = state.is_hermes_agent() || state.mode_mirror.is_some();
     let hermes_id = ModeMirror::HermesEditApproval.id();
-    let mut found_thought = None;
-    let mut saw_thought = false;
-    let mut found_model = None;
-    let mut saw_model = false;
     let mut found_mode = ConfigModeOption::Absent;
     let mut saw_duplicate_mode = false;
-    for (idx, entry) in options.iter().enumerate() {
+    for entry in options {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
         let category = entry.get("category").and_then(Value::as_str);
-        if idx < 64 && matches_select_option(id, entry, "thought_level") {
-            found_thought = (!saw_thought)
-                .then(|| parse_select_option(entry, id))
-                .flatten();
-            saw_thought = true;
-        }
-        if idx < 64 && matches_select_option(id, entry, "model") {
-            found_model = (!saw_model)
-                .then(|| parse_select_option(entry, id))
-                .flatten();
-            saw_model = true;
-        }
         if category == Some("mode") || id == "mode" || (track_hermes_edit && id == hermes_id) {
             if !matches!(found_mode, ConfigModeOption::Absent) {
                 saw_duplicate_mode = true;
