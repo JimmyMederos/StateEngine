@@ -339,12 +339,12 @@ async fn pi_rpc_pump_error_drains_and_partial_approval_write_marks_uncertain() -
     wait_until_cond(|| Ok(!s2.pending_approvals()?.is_empty())).await?;
     let req_id = s2.pending_approvals()?[0].harness_request_id.clone();
     io2.script_next_write(Some((4, "partial pipe write")), false);
-    assert_eq!(io2.scripted_write_hits(), 0);
     assert!(
         s2.resolve_approval(&req_id, ApprovalDecision::Approve, None, cx()?)
             .await
             .is_err()
     );
+    assert_eq!(io2.scripted_write_hits(), 1);
     assert!(s2.observe()?.failure.is_some());
     assert!(s2.pending_approvals()?.is_empty());
     io2.eof();

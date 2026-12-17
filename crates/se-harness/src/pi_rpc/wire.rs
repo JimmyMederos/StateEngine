@@ -342,7 +342,11 @@ impl Frames {
                         }
                         let decoded =
                             decode(line).map(|env| FrameOutcome::Envelope(env, line.len()));
-                        buf.clear();
+                        if buf.capacity() > MAX_OUTBOUND_FRAME {
+                            *buf = Vec::new();
+                        } else {
+                            buf.clear();
+                        }
                         let failed = decoded.is_err();
                         result.push(decoded);
                         if failed {

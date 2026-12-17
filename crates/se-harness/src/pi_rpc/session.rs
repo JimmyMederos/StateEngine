@@ -130,9 +130,11 @@ impl Session {
             .map(|d| d.events_queued)
             .unwrap_or(0);
         if let Ok(mut state) = self.state.lock() {
-            if state.processed >= target {
+            if let Some((existing_target, _)) = &mut state.deferred_failure {
+                *existing_target = (*existing_target).max(target);
+            } else if state.processed >= target {
                 state.phase.fail(body);
-            } else if state.deferred_failure.is_none() {
+            } else {
                 state.deferred_failure = Some((target, body));
             }
         }

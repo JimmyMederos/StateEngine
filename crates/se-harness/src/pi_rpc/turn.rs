@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 const MAX_TURN_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TURN_ITEMS: usize = 2048;
+const MAX_TOOL_PAYLOAD_BYTES: usize = 256 * 1024;
 
 pub(super) struct PiTurn {
     pub request: u64,
@@ -86,7 +87,7 @@ impl PiTurn {
         let text = extract_message_text(message);
         if !text.is_empty() {
             let base_bytes = self.bytes.saturating_sub(self.stream_text.len());
-            self.push_assistant_chunks(&text, base_bytes, true)?;
+            self.push_assistant_chunks(&text, base_bytes, text.len())?;
             self.stream_text.clear();
         } else if !self.stream_text.is_empty() {
             self.flush_stream()?;
@@ -110,20 +111,16 @@ impl PiTurn {
         &mut self,
         text: &str,
         base_bytes: usize,
-        charge_text_bytes: bool,
+        extra_text_bytes: usize,
     ) -> Result<()> {
         let chunks = split_utf8_chunks(text, se_types::Body::MAX_BYTES);
         let item_bytes = chunks
             .len()
             .checked_mul(std::mem::size_of::<TurnItem>())
             .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
-        let add_bytes = if charge_text_bytes {
-            text.len()
-                .checked_add(item_bytes)
-                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?
-        } else {
-            item_bytes
-        };
+        let add_bytes = extra_text_bytes
+            .checked_add(item_bytes)
+            .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
         let next_bytes = self.check_capacity(base_bytes, add_bytes, chunks.len())?;
         self.bytes = next_bytes;
         for chunk in chunks {
@@ -160,13 +157,26 @@ impl PiTurn {
         } else {
             ("tool_call", "in_progress", "rawInput", payload.get("args"))
         };
+        let bounded_val = match val {
+            Some(v) => {
+                let raw_len = serde_json::to_vec(v)
+                    .map_err(|_| failure("Pi tool", "tool payload serialization failed"))?
+                    .len();
+                if raw_len > MAX_TOOL_PAYLOAD_BYTES {
+                    json!({"omitted": true, "bytes": raw_len})
+                } else {
+                    v.clone()
+                }
+            }
+            None => Value::Null,
+        };
         let update = json!({
             "sessionUpdate": variant,
             "toolCallId": id,
             "title": name,
             "kind": pi_tool_kind(name),
             "status": status,
-            field: val.cloned().unwrap_or(Value::Null),
+            field: bounded_val,
         });
         let size = serde_json::to_vec(&update)
             .map_err(|_| failure("Pi tool", "tool update serialization failed"))?
@@ -249,7 +259,7 @@ impl PiTurn {
         if !self.stream_text.is_empty() {
             // Streamed text bytes were already charged by `push_text_delta`.
             let leftover = std::mem::take(&mut self.stream_text);
-            if let Err(err) = self.push_assistant_chunks(&leftover, self.bytes, false) {
+            if let Err(err) = self.push_assistant_chunks(&leftover, self.bytes, 0) {
                 self.stream_text = leftover;
                 return Err(err);
             }

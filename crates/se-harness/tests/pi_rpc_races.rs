@@ -68,7 +68,7 @@ async fn pi_rpc_prompt_timeout_with_queued_confirm_and_reply_preserves_reply() -
         None,
     )
     .await?;
-    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(120));
+    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(400));
     let offer = tokio::spawn({
         let s = session.clone();
         async move { s.prompt("k-timeout".into(), "hello".into(), short_cx).await }
@@ -421,7 +421,7 @@ async fn pi_rpc_native_refusal_write_error_drains_queued_reply() -> Check {
         None,
     )
     .await?;
-    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(120));
+    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(400));
     let offer = tokio::spawn({
         let s = session.clone();
         async move {
@@ -540,8 +540,9 @@ async fn pi_rpc_five_mib_stream_passes_body_capture_and_resume_replay() -> Check
         }))?;
         full_reply.push_str(&piece);
     }
-    // Emit a full 5 MiB assistant `message_end` through the wire reader to prove
-    // `MAX_INBOUND_FRAME` + `commit_assistant_message` UTF-8 splitting end-to-end.
+    // Emit a full 5 MiB assistant `message_end` with a distinct suffix through the wire
+    // reader to prove `MAX_INBOUND_FRAME` + `commit_assistant_message` replaced provisional text.
+    full_reply.push_str("-finalized-suffix");
     io.emit(json!({
         "type": "message_end",
         "message": {
@@ -554,9 +555,12 @@ async fn pi_rpc_five_mib_stream_passes_body_capture_and_resume_replay() -> Check
     wait_until_cond(|| Ok(session.completed(req_id).is_ok())).await?;
     let done = session.completed(req_id)?;
     assert_eq!(done.messages.len(), 6);
+    let mut reconstructed = String::new();
     for msg in &done.messages {
         se_types::Body::new(msg.text.clone())?;
+        reconstructed.push_str(&msg.text);
     }
+    assert_eq!(reconstructed, full_reply);
     session.close(cx()?).await?;
 
     let mut expected = vec![se_harness::acp::CapturedMessage {
@@ -645,6 +649,117 @@ async fn pi_rpc_message_end_overflow_preserves_provisional_stream() -> Check {
         .ok_or("missing interrupted_prefix")?;
     assert_eq!(key, "k-msg-over");
     assert_eq!(prefix["provisional_stream"], "buffered text must survive");
+    session.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_second_deferred_failure_extends_drain_target() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("extend-target")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-sid",
+        None,
+    )
+    .await?;
+    let short_cx = CallContext::new(Generation::new(1)?, Duration::from_millis(400));
+    let offer = tokio::spawn({
+        let s = session.clone();
+        async move { s.prompt("k-extend".into(), "hello".into(), short_cx).await }
+    });
+    let _req = io.write(2).await?;
+
+    // 1. Block first auto-confirm and queue `select` (events_queued = 2).
+    let gate = io.script_next_write(None, true).ok_or("missing gate")?;
+    emit_confirm(&io, "se-pi-guard:test", "ui-read", "read", "c-r", json!({}))?;
+    let _auto_ack = io.write(3).await?;
+    io.emit(json!({
+        "type": "extension_ui_request",
+        "id": "ui-select",
+        "method": "select",
+        "title": "Choose",
+        "options": ["a"]
+    }))?;
+    io.wait_stdout_drained().await?;
+
+    // 2. Prompt ack times out while target = 2 (before `message_end` arrives).
+    assert!(offer.await?.is_err());
+
+    // 3. Queue `message_end` (seq = 3) and EOF BEFORE releasing the held writer.
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "arrived after timeout before release"}], "stopReason": "toolUse"}}))?;
+    io.eof();
+    io.wait_stdout_drained().await?;
+
+    // 4. Release gate: failed `select` cancel must extend deferred target to 3 so `message_end` records.
+    gate.notify_one();
+    session.drain_stream(&cx()?).await?;
+    let (key, prefix) = session
+        .interrupted_prefix()?
+        .ok_or("missing interrupted_prefix")?;
+    assert_eq!(key, "k-extend");
+    assert_eq!(
+        prefix["messages"][0]["text"],
+        "arrived after timeout before release"
+    );
+    session.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_two_five_mib_tool_results_and_five_mib_stream_only_succeed() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("large-tools-stream")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-tools",
+        None,
+    )
+    .await?;
+    let req_id = start_prompt(&io, &session, 2, "k-tools", "run big tools").await?;
+    // Two 5 MiB tool results (10 MiB total > 8 MiB turn bound) must be bounded in `record_tool`
+    // instead of failing the turn.
+    let big_result = "R".repeat(5 * 1024 * 1024);
+    for idx in 1..=2 {
+        io.emit(json!({
+            "type": "tool_execution_end",
+            "toolCallId": format!("big-{idx}"),
+            "toolName": "read",
+            "isError": false,
+            "result": {"content": [{"type": "text", "text": big_result}]}
+        }))?;
+    }
+    // Also exercise 5 MiB stream-only flush (no `message_end`) in the same turn.
+    io.emit(json!({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "delta": "x"}
+    }))?;
+    let piece = "\u{00e9}".repeat(256 * 1024); // 512 KiB of 2-byte UTF-8 chars
+    let mut expected = String::from("x");
+    for _ in 0..10 {
+        io.emit(json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": piece}
+        }))?;
+        expected.push_str(&piece);
+    }
+    io.emit(json!({"type": "agent_settled", "aborted": false}))?;
+    wait_until_cond(|| Ok(session.completed(req_id).is_ok())).await?;
+    let done = session.completed(req_id)?;
+    assert_eq!(done.tools.len(), 2);
+    assert_eq!(done.tools[0]["rawOutput"]["omitted"], true);
+    assert_eq!(done.tools[1]["rawOutput"]["omitted"], true);
+    assert_eq!(done.messages.len(), 6);
+    let mut reassembled = String::new();
+    for msg in &done.messages {
+        se_types::Body::new(msg.text.clone())?;
+        reassembled.push_str(&msg.text);
+    }
+    assert_eq!(reassembled, expected);
     session.close(cx()?).await?;
     Ok(())
 }
