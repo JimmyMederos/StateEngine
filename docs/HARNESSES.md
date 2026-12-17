@@ -143,6 +143,16 @@ readback. Oh My Pi remains unavailable under `locked` because
 `--approval-mode always-ask` auto-allows read-tier tools, user or project
 `tools.approval` rules override `--approval-mode`, and Oh My Pi loads user and
 project extensions, skills, rules, and config.
+For Muse Code (`muse`) under `default` and `full`, StateEngine launches
+`muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
+launcher updates), appends `--model {model}` when a model is saved, and
+enforces `mode = "promptUnmatched"` via ACP `session/set_mode` so unmatched
+actions ask ACP permission rather than running under Muse's `onRequest` default.
+Explicit user (`~/.config/muse/settings.json`) and project permission rules can
+still auto-approve matching tools under `default` and `full`. Muse Code remains
+unavailable under `locked` because `denyUnmatched` still honors user and project
+permission rules, read tools and bundled skills remain active, and network
+sandboxing depends on host sandbox setup.
 A protocol mode or saved StateEngine
 profile does not establish OS containment.
 
@@ -218,7 +228,7 @@ disabled, omit `--resume` for a fresh conversation.
 `se init --harness NAME` selects `claude`, `codex` or `grapt` without a
 configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
 `opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `cursor`, `grok`,
-`omp` or `deepseek`, init detects the installed
+`muse`, `omp` or `deepseek`, init detects the installed
 executable and any package entrypoint, then saves the shared protocol descriptor
 automatically. Missing or unreadable installations refuse
 with their actual cause and a native setup link. Init does not install software or
@@ -237,11 +247,14 @@ keys from its own `cline auth` sign-in, so only its configuration and data direc
 overrides, `CLINE_DIR` and `CLINE_DATA_DIR`, are listed. Likewise `antigravity`
 lists `GEMINI_API_KEY` and its Google Cloud project settings, `cursor` lists
 `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, `grok` lists `XAI_API_KEY`, its
-`GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override, `omp` lists its provider keys and `PI_CODING_AGENT_DIR`, and
+`GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override, `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and `MUSE_INSTALL_DIR`, `omp` lists its provider keys and `PI_CODING_AGENT_DIR`, and
 `deepseek` lists `DEEPSEEK_API_KEY` and `DSH_HOME`. The `cursor` preset launches
 `cursor-agent`, because the shorter `agent` command can also belong to Grok. On
-Windows, `omp` expects its default prebuilt executable rather than the Bun package
-install. The `deepseek` agent offers `session/resume` but not `session/load`, and
+Windows, `muse` resolves its installed `muse.cmd` launcher via `.muse-version`
+to the active `muse-bin-<version>.exe` image (if Muse later updates itself
+outside StateEngine and removes that versioned binary, point
+`[harnesses.muse].command` to `"muse"` or the new binary), and `omp` expects its
+default prebuilt executable rather than the Bun package install. The `deepseek` agent offers `session/resume` but not `session/load`, and
 `--resume` needs `session/load`, so `deepseek` conversations always start fresh.
 StateEngine saves the names,
 never values, and you can add or remove names there; an entry saved by an earlier init

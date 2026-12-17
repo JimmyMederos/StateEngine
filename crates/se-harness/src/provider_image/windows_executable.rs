@@ -88,6 +88,9 @@ pub(crate) fn resolve_package(
     let Some(stem) = path.file_stem() else {
         return Ok(None);
     };
+    if provider == Some(Provider::Acp) && stem.eq_ignore_ascii_case("muse") {
+        return Ok(muse_launcher_image(path)?.map(|image| (image, None)));
+    }
     let (command, packages, title, layout): (&str, &[&str], &str, PackageImage) = match provider {
         Some(Provider::Codex) if stem.eq_ignore_ascii_case("codex") => {
             ("codex", &["@openai/codex"], "Codex", PackageImage::Vendor)
@@ -313,4 +316,76 @@ fn grok_canonical_bin_dir(
     let profile = user_profile.filter(|v| !v.is_empty())?;
     let dir = PathBuf::from(profile);
     dir.is_absolute().then(|| dir.join(".grok/bin"))
+}
+
+fn muse_launcher_image(path: &Path) -> io::Result<Option<PathBuf>> {
+    let valid_ext = path.extension().is_none_or(|ext| {
+        ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("bat")
+            || ext.eq_ignore_ascii_case("ps1")
+    });
+    if !valid_ext {
+        return Ok(None);
+    }
+    let mut launcher = file(path)?;
+    if path.extension().is_none() {
+        for extension in ["cmd", "bat", "ps1"] {
+            launcher |= file(&path.with_extension(extension))?;
+        }
+    }
+    let Some(prefix) = launcher.then(|| path.parent()).flatten() else {
+        return Ok(None);
+    };
+    muse_image(prefix)
+}
+
+fn muse_image(prefix: &Path) -> io::Result<Option<PathBuf>> {
+    let canonical_prefix = match fs::canonicalize(prefix) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let canonical_version = match fs::canonicalize(canonical_prefix.join(".muse-version")) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !canonical_version.starts_with(&canonical_prefix) {
+        return Err(invalid("Muse version file escapes its directory"));
+    }
+    let bytes = se_proc::file_access::read_bounded_regular_file(&canonical_version, 128)?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| invalid("Muse version file is not valid UTF-8"))?;
+    let version = text.trim();
+    if !is_valid_muse_version(version) {
+        return Err(invalid("Muse version file contains an invalid version"));
+    }
+    contained_native_image(
+        &canonical_prefix,
+        Path::new(&format!("muse-bin-{version}.exe")),
+    )
+}
+
+fn is_ascii_digits(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Match Muse Code's launcher version grammar: `^[0-9]+\.[0-9]+\.[0-9]+-R[0-9]+(\.[0-9]+)?$`.
+fn is_valid_muse_version(version: &str) -> bool {
+    let Some((semver, release)) = version.split_once("-R") else {
+        return false;
+    };
+    let mut nums = semver.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (nums.next(), nums.next(), nums.next(), nums.next())
+    else {
+        return false;
+    };
+    if !is_ascii_digits(major) || !is_ascii_digits(minor) || !is_ascii_digits(patch) {
+        return false;
+    }
+    match release.split_once('.') {
+        Some((rev, sub)) => is_ascii_digits(rev) && is_ascii_digits(sub),
+        None => is_ascii_digits(release),
+    }
 }

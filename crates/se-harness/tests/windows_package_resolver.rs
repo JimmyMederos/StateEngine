@@ -461,3 +461,140 @@ fn grok_postinstall_home_resolution_and_containment() -> Check {
         Ok(())
     })
 }
+
+#[test]
+fn muse_windows_shims_resolve_versioned_native_executable() -> Check {
+    fixture(|root| {
+        for version in ["1.5.0-R11039.1", "1.5.0-R11039"] {
+            put(root, ".muse-version", format!("{version}\n").as_bytes())?;
+            let payload = put(
+                root,
+                &format!("muse-bin-{version}.exe"),
+                b"MZ native-header fixture",
+            )?;
+            let expected = fs::canonicalize(&payload)?;
+            #[cfg(windows)]
+            let expected = se_proc::canonicalize_path(&expected)?;
+
+            for extension in ["cmd", "bat", "ps1"] {
+                let shim = put(
+                    root,
+                    &format!("muse.{extension}"),
+                    b"synthetic script launcher",
+                )?;
+                assert_eq!(
+                    windows_executable::resolve(&shim, Some(Provider::Acp))?,
+                    Some(expected.clone())
+                );
+                assert_eq!(
+                    windows_executable::resolve(&root.join("muse"), Some(Provider::Acp))?,
+                    Some(expected.clone())
+                );
+                assert_eq!(
+                    windows_executable::resolve(&shim, Some(Provider::Claude))?,
+                    None
+                );
+                assert_eq!(windows_executable::resolve(&shim, None)?, None);
+                fs::remove_file(shim)?;
+            }
+
+            let non_launcher = put(root, "muse.txt", b"notes")?;
+            assert_eq!(
+                windows_executable::resolve(&non_launcher, Some(Provider::Acp))?,
+                None
+            );
+            fs::remove_file(non_launcher)?;
+            fs::remove_file(&payload)?;
+        }
+
+        // Direct native muse.exe takes precedence over shim + .muse-version.
+        put(root, "muse.cmd", b"@echo off\n")?;
+        put(root, ".muse-version", b"1.5.0-R11039.1\n")?;
+        let direct = put(root, "muse.exe", b"MZ native-header fixture")?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("muse"), Some(Provider::Acp))?,
+            Some(direct)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn muse_windows_resolver_rejects_invalid_versions_escapes_and_non_pe() -> Check {
+    fixture(|root| {
+        let shim = put(root, "muse.cmd", b"@echo off\n")?;
+        // Missing .muse-version returns None.
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))?,
+            None
+        );
+
+        // Missing target binary for a valid version returns None.
+        put(root, ".muse-version", b"1.5.0-R11039.1\n")?;
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))?,
+            None
+        );
+
+        // Non-PE muse-bin-*.exe fails closed with InvalidData.
+        put(root, "muse-bin-1.5.0-R11039.1.exe", b"not-a-pe")?;
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))
+                .err()
+                .ok_or("non-PE muse binary accepted")?
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_file(root.join("muse-bin-1.5.0-R11039.1.exe"))?;
+
+        // Invalid, traversal, lowercase-r, oversized, and non-UTF-8 version files fail closed.
+        for bad in [
+            b"".as_slice(),
+            b"../evil",
+            b"1.5.0-r11039.1",
+            b"1.5.0-R11039.1.2",
+            b"1.5.0-R11039.",
+            &[0xff, 0xfe],
+            &[b'1'; 129],
+        ] {
+            put(root, ".muse-version", bad)?;
+            assert_eq!(
+                windows_executable::resolve(&shim, Some(Provider::Acp))
+                    .err()
+                    .ok_or("invalid .muse-version accepted")?
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+
+        // Symlink escapes for both .muse-version and muse-bin-*.exe fail closed.
+        #[cfg(unix)]
+        {
+            let outside_ver = put(root, "outside/ver", b"1.5.0-R11039.1\n")?;
+            let outside_exe = put(root, "outside/evil.exe", b"MZ native-header fixture")?;
+            let dir_ver = root.join("esc-ver");
+            let shim_ver = put(&dir_ver, "muse.cmd", b"@echo off\n")?;
+            std::os::unix::fs::symlink(&outside_ver, dir_ver.join(".muse-version"))?;
+            assert_eq!(
+                windows_executable::resolve(&shim_ver, Some(Provider::Acp))
+                    .err()
+                    .ok_or("escaping .muse-version symlink accepted")?
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+
+            let dir_exe = root.join("esc-exe");
+            let shim_exe = put(&dir_exe, "muse.cmd", b"@echo off\n")?;
+            put(&dir_exe, ".muse-version", b"1.5.0-R11039.1\n")?;
+            std::os::unix::fs::symlink(&outside_exe, dir_exe.join("muse-bin-1.5.0-R11039.1.exe"))?;
+            assert_eq!(
+                windows_executable::resolve(&shim_exe, Some(Provider::Acp))
+                    .err()
+                    .ok_or("escaping muse-bin symlink accepted")?
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        Ok(())
+    })
+}
