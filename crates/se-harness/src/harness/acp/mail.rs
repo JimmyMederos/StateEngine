@@ -25,12 +25,12 @@ impl AcpHarness {
         {
             return Err(unsent(error("mail requires the exact idle conversation")));
         }
-        // The existing durable offer receipt has an eight-KiB byte bound.
-        // Check the longest possible request ID before crossing stdio.
-        if crate::acp::prompt_frame_bytes(u64::MAX, conversation.as_str(), text.as_str())
-            .map_err(unsent)?
-            > 8192
-        {
+        let frame_bytes = |id| {
+            binding
+                .session
+                .prompt_frame_bytes(id, conversation.as_str(), text.as_str())
+        };
+        if frame_bytes(u64::MAX).map_err(unsent)? > 8192 {
             return Err(unsent(error(
                 "mail frame exceeds the eight-KiB offer bound",
             )));
@@ -39,17 +39,14 @@ impl AcpHarness {
             .session
             .prompt_tracked(key.into(), text.as_str().into(), cx)
             .await
-            .map_err(|failure| InputFailure {
-                error: failure.error,
-                completed_bytes: failure.completed_bytes,
+            .map_err(|f| InputFailure {
+                error: f.error,
+                completed_bytes: f.completed_bytes,
             })?;
-        // The write has completed; a later accounting failure cannot turn it
-        // back into a not-sent offer.
-        crate::acp::prompt_frame_bytes(id, conversation.as_str(), text.as_str()).map_err(|error| {
-            InputFailure {
-                error,
-                completed_bytes: None,
-            }
+        // The write has completed; a later accounting failure cannot turn it back into not-sent.
+        frame_bytes(id).map_err(|error| InputFailure {
+            error,
+            completed_bytes: None,
         })
     }
 }

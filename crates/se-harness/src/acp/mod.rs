@@ -4,10 +4,10 @@ pub(crate) mod client;
 mod config_options;
 mod connection;
 mod offer;
-mod permission;
+pub(crate) mod permission;
 pub(crate) use permission::sanitize_summary;
-mod session;
-mod turn;
+pub(crate) mod session;
+pub(crate) mod turn;
 mod wire;
 
 pub(crate) use connection::until;

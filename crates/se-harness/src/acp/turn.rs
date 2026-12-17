@@ -74,7 +74,7 @@ pub struct ProvisionalText {
     pub total_bytes: u64,
     pub omitted_bytes: u64,
 }
-pub(super) struct Turn {
+pub(crate) struct Turn {
     pub request: Option<u64>,
     pub input_key: String,
     pub input: String,

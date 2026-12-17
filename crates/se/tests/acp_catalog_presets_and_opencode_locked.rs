@@ -163,7 +163,7 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
         let perms = &preset.descriptor.permissions;
         assert!(perms.contains_key("default"), "{name} missing default");
         assert!(perms.contains_key("full"), "{name} missing full");
-        if name == "opencode" {
+        if matches!(name.as_str(), "opencode" | "pi") {
             assert!(perms.contains_key("locked"), "{name} missing locked");
         } else {
             assert!(
@@ -185,6 +185,15 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
             .get("OPENCODE_CONFIG_PROJECT_DISABLE")
             .map(String::as_str),
         Some("1")
+    );
+    let pi = presets.get("pi").ok_or("pi preset missing")?;
+    let pi_locked = pi.descriptor.permissions.get("locked").ok_or("pi locked")?;
+    assert_eq!(
+        pi_locked.arguments,
+        vec![
+            "--no-skills".to_string(),
+            "--no-prompt-templates".to_string()
+        ]
     );
     assert_eq!(
         oc_locked

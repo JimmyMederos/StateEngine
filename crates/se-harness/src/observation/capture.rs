@@ -150,11 +150,28 @@ fn verify(evidence: &SourceEvidence, deadline: Instant) -> Result<()> {
 // Structured protocol facts are committed by the owned adapter, not a vendor file.
 // A later load still has to match the complete committed text before new input.
 fn verify_acp(plan: &AgentObservationPlan, evidence: &SourceEvidence) -> Result<()> {
-    if evidence.path.is_some() || evidence.length == 0 || evidence.sha256.is_none() {
+    if evidence.length == 0 || evidence.sha256.is_none() {
         return Err(invalid("the original complete structured protocol range"));
     }
     let source: serde_json::Value = serde_json::from_slice(&evidence.incarnation)
         .map_err(|_| invalid("the original protocol binding"))?;
+    let expected_hash = source
+        .get("transcript_path_sha256")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| invalid("the original protocol transcript path digest"))
+        })
+        .transpose()?;
+    let actual_hash = evidence
+        .path
+        .as_ref()
+        .map(|p| {
+            transcript_path_digest(p).map_err(|_| invalid("the original protocol transcript path"))
+        })
+        .transpose()?;
+    if actual_hash.as_deref() != expected_hash {
+        return Err(invalid("the original complete structured protocol range"));
+    }
     let identity = plan
         .identity
         .as_ref()
@@ -171,4 +188,10 @@ fn verify_acp(plan: &AgentObservationPlan, evidence: &SourceEvidence) -> Result<
         ));
     }
     Ok(())
+}
+
+pub(crate) fn transcript_path_digest(path: &se_types::NativePath) -> Result<String> {
+    let encoded = serde_json::to_vec(path)
+        .map_err(|e| se_core::scope::unreadable("ACP binding", &e.to_string()))?;
+    Ok(se_types::hex_lower(&Sha256::digest(&encoded)))
 }

@@ -516,5 +516,61 @@
       "name": "@deepseek-ai/dsh",
       "bin": "dsh"
     }
+  },
+  "pi": {
+    "title": "Pi",
+    "setup_url": "https://github.com/earendil-works/pi",
+    "descriptor": {
+      "driver": "pi-rpc",
+      "command": "node",
+      "arguments": [
+        "--mode",
+        "rpc",
+        "--offline",
+        "--no-approve"
+      ],
+      "model_arguments": [
+        "--model",
+        "{model}"
+      ],
+      "environment": [
+        "PI_CODING_AGENT_DIR",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_OAUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "XAI_API_KEY",
+        "GROQ_API_KEY",
+        "MISTRAL_API_KEY",
+        "CEREBRAS_API_KEY",
+        "DEEPSEEK_API_KEY"
+      ],
+      "permissions": {
+        "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "locked": {
+          "arguments": [
+            "--no-skills",
+            "--no-prompt-templates"
+          ],
+          "environment": {},
+          "mode": ""
+        }
+      }
+    },
+    "package": {
+      "name": "@earendil-works/pi-coding-agent",
+      "bin": "pi"
+    }
   }
 }

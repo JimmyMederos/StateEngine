@@ -17,6 +17,7 @@ enum CaptureGroup {
 struct CaptureTarget<'a> {
     conversation: &'a se_types::ProviderSessionId,
     incarnation: &'a [u8],
+    transcript_path: Option<se_types::NativePath>,
     source: se_store::RecordId,
     admission: &'a se_store::Admission,
     final_capture: bool,
@@ -59,19 +60,14 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let binding = bound(work.binding.as_ref().ok_or_else(|| {
-            if work.custody.releasing || work.custody.released {
-                se_core::scope::unreadable(
-                    "ACP capture",
-                    "ownership released without an exit witness; live protocol source unavailable",
-                )
+            let reason = if work.custody.releasing || work.custody.released {
+                "ownership released without an exit witness; live protocol source unavailable"
             } else if work.custody.witness.is_none() {
-                se_core::scope::unreadable(
-                    "ACP capture",
-                    "the host restarted while the provider was still running; live protocol source unavailable without an exit witness",
-                )
+                "the host restarted while the provider was still running; live protocol source unavailable without an exit witness"
             } else {
-                se_core::scope::unreadable("ACP capture", se_types::ACP_LIVE_SOURCE_UNAVAILABLE)
-            }
+                se_types::ACP_LIVE_SOURCE_UNAVAILABLE
+            };
+            se_core::scope::unreadable("ACP capture", reason)
         })?)?
         .clone();
         // A released scope's survivors may hold its output open forever, so its
@@ -89,11 +85,10 @@ impl LaunchCoordinator {
             None => "The owner released this session, whose native provider may still be running,",
         };
         let observation = binding.session.observe()?;
-        let conversation = se_types::ProviderSessionId::new(
-            observation
-                .conversation
-                .ok_or_else(|| error("ACP capture", "conversation absent"))?,
-        )?;
+        let conv = observation
+            .conversation
+            .ok_or_else(|| error("ACP capture", "conversation absent"))?;
+        let conversation = se_types::ProviderSessionId::new(conv)?;
         let source = work
             .capture
             .source
@@ -104,6 +99,7 @@ impl LaunchCoordinator {
         let target = CaptureTarget {
             conversation: &conversation,
             incarnation: &incarnation,
+            transcript_path: observation.transcript_path.clone(),
             source,
             admission: &admission,
             final_capture,
@@ -159,6 +155,7 @@ impl LaunchCoordinator {
                 native_identity: binding.identity.clone(),
                 conversation: target.conversation.clone(),
                 incarnation: target.incarnation.to_vec(),
+                transcript_path: target.transcript_path.clone(),
                 recovery_owner: target.final_capture.then(|| work.meta.owner.clone()),
                 source: target.source,
                 position,
@@ -233,6 +230,7 @@ struct ItemCapture {
     native_identity: crate::SessionIdentity,
     conversation: se_types::ProviderSessionId,
     incarnation: Vec<u8>,
+    transcript_path: Option<se_types::NativePath>,
     recovery_owner: Option<se_types::HumanId>,
     source: se_store::RecordId,
     position: Position,
@@ -339,7 +337,7 @@ impl ItemCapture {
     }
     fn evidence(&self) -> se_store::SourceEvidence {
         se_store::SourceEvidence {
-            path: None,
+            path: self.transcript_path.clone(),
             incarnation: self.incarnation.clone(),
             offset: self.position.offset,
             length: self.position.length,

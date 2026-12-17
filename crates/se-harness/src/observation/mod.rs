@@ -8,7 +8,7 @@ use std::time::Instant;
 mod approval;
 mod background;
 pub use background::{busy, row as background};
-mod capture;
+pub(crate) mod capture;
 mod native;
 pub mod output;
 mod plan;
