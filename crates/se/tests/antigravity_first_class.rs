@@ -1,10 +1,11 @@
 #![cfg(target_os = "linux")]
 //! End-to-end CLI tests for first-class Antigravity (`agy acp`) support:
-//! - `se init --harness antigravity --preset locked --model ...`
+//! - `se init --harness antigravity --preset default --model test-model`
 //! - `se config set agent.main.reasoning_effort high`
-//! - `--cli_dir_name stateengine-locked`, `-32000` `authenticate("gemini-api-key")` retry,
+//! - `--cli_dir_name stateengine-default`, `-32000` `authenticate("gemini-api-key")` retry,
 //!   `"auto"` -> `"default"` `session/set_mode`, `session/set_model`, and `thought_level`
-//! - unauthenticated `-32000` surfaces Antigravity `agy login` / `GEMINI_API_KEY` remedy
+//! - `se init --harness antigravity --preset locked` fails closed
+//! - unauthenticated `-32000` (and ambient GCP env without `AGY_ADC_AUTH`) surfaces `agy login` remedy
 
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
@@ -92,6 +93,8 @@ for line in sys.stdin:
         if params.get("methodId") == "gemini-api-key" and os.environ.get("GEMINI_API_KEY"):
             authed = True
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        elif params.get("methodId") == "agent-platform":
+            resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "failed to load Application Default Credentials"}}
         else:
             resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "Authentication required"}}
     elif method == "session/new":
@@ -172,9 +175,13 @@ fn isolated_se(
         "CODEX_THREAD_ID",
         "CODEX_CI",
         "GEMINI_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
         "AGY_ADC_AUTH",
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "TEST_AGY_TRACE",
     ] {
         cmd.env_remove(key);
     }
@@ -208,6 +215,14 @@ fn run_json(
     Ok(serde_json::from_str(&stdout)?)
 }
 
+fn install_fake_agy(bin_dir: &Path) -> Check {
+    fs::create_dir_all(bin_dir)?;
+    let agy_bin = bin_dir.join("agy");
+    fs::write(&agy_bin, FAKE_ANTIGRAVITY)?;
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 fn wait_and_assert_trace(trace: &Path) -> Check {
     let deadline = Instant::now() + Duration::from_secs(15);
     let observed: Value = loop {
@@ -230,7 +245,7 @@ fn wait_and_assert_trace(trace: &Path) -> Check {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(argv, vec!["acp", "--cli_dir_name", "stateengine-locked"]);
+    assert_eq!(argv, vec!["acp", "--cli_dir_name", "stateengine-default"]);
 
     let methods = observed["methods"].as_array().ok_or("methods array")?;
     let names: Vec<&str> = methods
@@ -251,23 +266,20 @@ fn wait_and_assert_trace(trace: &Path) -> Check {
     );
     assert_eq!(methods[2]["params"]["methodId"], "gemini-api-key");
     assert_eq!(methods[4]["params"]["modeId"], "default");
-    assert_eq!(methods[5]["params"]["modelId"], "gemini-4-neon");
+    assert_eq!(methods[5]["params"]["modelId"], "test-model");
     assert_eq!(methods[6]["params"]["configId"], "thought_level");
     assert_eq!(methods[6]["params"]["value"], "high");
     Ok(())
 }
 
 #[test]
-fn antigravity_locked_launch_authenticates_switches_mode_and_applies_model_and_effort() -> Check {
-    let root = TempRoot::new("antigravity-locked-e2e")?;
+fn antigravity_default_launch_authenticates_switches_mode_and_applies_model_and_effort() -> Check {
+    let root = TempRoot::new("antigravity-default-e2e")?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     let bin_dir = root.path().join("bin");
     fs::create_dir_all(&repo)?;
-    fs::create_dir_all(&bin_dir)?;
-    let agy_bin = bin_dir.join("agy");
-    fs::write(&agy_bin, FAKE_ANTIGRAVITY)?;
-    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700))?;
+    install_fake_agy(&bin_dir)?;
 
     let trace = root.path().join("agy_trace.json");
     let _init = run_json(
@@ -281,9 +293,9 @@ fn antigravity_locked_launch_authenticates_switches_mode_and_applies_model_and_e
             "--harness",
             "antigravity",
             "--preset",
-            "locked",
+            "default",
             "--model",
-            "gemini-4-neon",
+            "test-model",
         ],
         &[],
     )?;
@@ -319,17 +331,41 @@ fn antigravity_locked_launch_authenticates_switches_mode_and_applies_model_and_e
 }
 
 #[test]
-fn antigravity_unauthenticated_launch_surfaces_agy_login_remedy() -> Check {
+fn antigravity_locked_fails_closed_and_unauth_surfaces_login_remedy_even_with_ambient_gcp_env()
+-> Check {
     let root = TempRoot::new("antigravity-unauth-e2e")?;
-    let home = root.path().join("home");
     let repo = root.path().join("repo");
     let bin_dir = root.path().join("bin");
     fs::create_dir_all(&repo)?;
-    fs::create_dir_all(&bin_dir)?;
-    let agy_bin = bin_dir.join("agy");
-    fs::write(&agy_bin, FAKE_ANTIGRAVITY)?;
-    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700))?;
+    install_fake_agy(&bin_dir)?;
 
+    let locked_home = root.path().join("home-locked");
+    let mut locked_init = isolated_se(&locked_home, &repo, &bin_dir)?;
+    locked_init.args([
+        "init",
+        "--repo",
+        &repo.display().to_string(),
+        "--harness",
+        "antigravity",
+        "--preset",
+        "locked",
+    ]);
+    let locked_out = locked_init.output()?;
+    assert!(
+        !locked_out.status.success(),
+        "antigravity --preset locked must fail closed"
+    );
+    let locked_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&locked_out.stdout),
+        String::from_utf8_lossy(&locked_out.stderr)
+    );
+    assert!(
+        locked_text.contains("[harnesses.antigravity.permissions.locked]"),
+        "expected missing locked mapping error:\n{locked_text}"
+    );
+
+    let home = root.path().join("home");
     let _init = run_json(
         &home,
         &repo,
@@ -343,8 +379,17 @@ fn antigravity_unauthenticated_launch_surfaces_agy_login_remedy() -> Check {
         ],
         &[],
     )?;
-    let _up = run_json(&home, &repo, &bin_dir, &["up"], &[])?;
-
+    // Ambient GCP vars without AGY_ADC_AUTH=true must NOT hijack auth into failing ADC.
+    let _up = run_json(
+        &home,
+        &repo,
+        &bin_dir,
+        &["up"],
+        &[
+            ("GOOGLE_CLOUD_PROJECT", "ambient-project"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+        ],
+    )?;
     let mut launch = isolated_se(&home, &repo, &bin_dir)?;
     launch.args(["launch", "main", "--detach"]);
     let out = launch.output()?;
@@ -359,5 +404,32 @@ fn antigravity_unauthenticated_launch_surfaces_agy_login_remedy() -> Check {
         "expected Antigravity auth remedy in output:\n{combined}"
     );
     let _down = run_json(&home, &repo, &bin_dir, &["down"], &[])?;
+
+    // Explicit AGY_ADC_AUTH=true whose authenticate fails with -32603 also gets the login remedy.
+    let _up_adc = run_json(
+        &home,
+        &repo,
+        &bin_dir,
+        &["up"],
+        &[
+            ("AGY_ADC_AUTH", "true"),
+            ("GOOGLE_CLOUD_PROJECT", "ambient-project"),
+            ("GOOGLE_CLOUD_LOCATION", "us-central1"),
+        ],
+    )?;
+    let mut launch_adc = isolated_se(&home, &repo, &bin_dir)?;
+    launch_adc.args(["launch", "main", "--detach"]);
+    let out_adc = launch_adc.output()?;
+    assert!(!out_adc.status.success(), "failed ADC auth must fail");
+    let combined_adc = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_adc.stdout),
+        String::from_utf8_lossy(&out_adc.stderr)
+    );
+    assert!(
+        combined_adc.contains("agy login") && combined_adc.contains("AGY_ADC_AUTH=true"),
+        "expected Antigravity auth remedy on failed ADC authenticate:\n{combined_adc}"
+    );
+    let _down2 = run_json(&home, &repo, &bin_dir, &["down"], &[])?;
     Ok(())
 }

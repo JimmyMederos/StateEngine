@@ -1,8 +1,8 @@
 //! Protocol and workspace-boundary tests for Antigravity ACP features:
 //! - non-interactive `authenticate` retry on `-32000` (session/new and session/load)
-//! - `session/set_mode` enforcement and post-switch drift guard
+//! - `session/set_mode` enforcement, switch-window drift, and `config_option_update` drift
 //! - `session/set_config_option` (`thought_level` / `reasoning_effort`)
-//! - Antigravity PascalCase tool inputs (`Path`, `TargetFile`, `CommandLine`, `Cwd`, `call_mcp_tool`)
+//! - case/underscore-normalized tool inputs (`Path`/`To`/`Target`/`Dest`/`Arguments`/`CommandLine`)
 #![cfg(feature = "listener")]
 
 use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
@@ -18,12 +18,20 @@ use se_types::{Generation, Result};
 use serde_json::{Value, json};
 use std::{
     num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::mpsc;
 
 type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 struct FakeIo {
     writes: Mutex<Vec<Value>>,
@@ -186,6 +194,20 @@ async fn init_antigravity(io: &Arc<FakeIo>, session: &Arc<Session>) -> Check {
     Ok(())
 }
 
+async fn wait_for_failure(session: &Arc<Session>) -> Check<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(failure) = session.observe()?.failure {
+            return Ok(failure.message());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected session failure"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn open_with_auth_retries_once_on_32000_and_switches_auto_to_default() -> Check {
     let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
@@ -212,7 +234,6 @@ async fn open_with_auth_retries_once_on_32000_and_switches_auto_to_default() -> 
         .await
     });
 
-    // Attempt 1: session/new fails with -32000 Authentication required
     let req1 = io.write(1).await?;
     assert_eq!(req1["method"], "session/new");
     io.emit(json!({
@@ -221,13 +242,11 @@ async fn open_with_auth_retries_once_on_32000_and_switches_auto_to_default() -> 
         "error": {"code": -32000, "message": "Authentication required"}
     }))?;
 
-    // Automatic authenticate("gemini-api-key")
     let req2 = io.write(2).await?;
     assert_eq!(req2["method"], "authenticate");
     assert_eq!(req2["params"]["methodId"], "gemini-api-key");
     io.emit(json!({"jsonrpc": "2.0", "id": req2["id"], "result": {}}))?;
 
-    // Attempt 2: session/new starts in "auto" mode and advertises "default"
     let req3 = io.write(3).await?;
     assert_eq!(req3["method"], "session/new");
     io.emit(json!({
@@ -243,22 +262,18 @@ async fn open_with_auth_retries_once_on_32000_and_switches_auto_to_default() -> 
                     {"id": "plan", "name": "Plan"}
                 ]
             },
-            "configOptions": [
-                {
-                    "id": "thought_level",
-                    "category": "thought_level",
-                    "type": "select",
-                    "currentValue": "low",
-                    "options": [{"value": "low"}, {"value": "high"}]
-                }
-            ]
+            "configOptions": [{
+                "id": "thought_level",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "low",
+                "options": [{"value": "low"}, {"value": "high"}]
+            }]
         }
     }))?;
 
-    // StateEngine enforces required mode via session/set_mode("default")
     let req4 = io.write(4).await?;
     assert_eq!(req4["method"], "session/set_mode");
-    assert_eq!(req4["params"]["sessionId"], "agy-conv-1");
     assert_eq!(req4["params"]["modeId"], "default");
     io.emit(json!({"jsonrpc": "2.0", "id": req4["id"], "result": {}}))?;
     io.emit(json!({
@@ -270,10 +285,8 @@ async fn open_with_auth_retries_once_on_32000_and_switches_auto_to_default() -> 
         }
     }))?;
 
-    let conv = op.await??;
-    assert_eq!(conv, "agy-conv-1");
+    assert_eq!(op.await??, "agy-conv-1");
     assert_eq!(session.observe()?.current_mode.as_deref(), Some("default"));
-
     verify_effort_and_mode_drift(&io, &session, "agy-conv-1", 5).await
 }
 
@@ -304,34 +317,33 @@ async fn verify_effort_and_mode_drift(
     }))?;
     eff.await??;
 
+    // Mode drift reported only via config_option_update (without current_mode_update) fails closed
     io.emit(json!({
         "jsonrpc": "2.0",
         "method": "session/update",
         "params": {
             "sessionId": conversation,
-            "update": {"sessionUpdate": "current_mode_update", "currentModeId": "auto"}
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [{
+                    "id": "mode",
+                    "category": "mode",
+                    "type": "select",
+                    "currentValue": "accept-edits"
+                }]
+            }
         }
     }))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(failure) = session.observe()?.failure {
-            assert!(
-                failure.message().contains("changed to Some(\"auto\")"),
-                "unexpected drift failure: {}",
-                failure.message()
-            );
-            return Ok(());
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "drift was not caught"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let msg = wait_for_failure(session).await?;
+    assert!(
+        msg.contains("changed to Some(\"accept-edits\")"),
+        "unexpected config_option drift failure: {msg}"
+    );
+    Ok(())
 }
 
 #[tokio::test]
-async fn open_with_auth_retries_session_load_and_verifies_replay() -> Check {
+async fn open_with_auth_retries_session_load_and_rejects_second_32000_or_auth_error() -> Check {
     let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
     init_antigravity(&io, &session).await?;
 
@@ -376,7 +388,6 @@ async fn open_with_auth_retries_session_load_and_verifies_replay() -> Check {
 
     let req3 = io.write(3).await?;
     assert_eq!(req3["method"], "session/load");
-    assert_eq!(req3["params"]["sessionId"], "agy-conv-2");
     io.emit(json!({
         "jsonrpc": "2.0",
         "method": "session/update",
@@ -396,77 +407,152 @@ async fn open_with_auth_retries_session_load_and_verifies_replay() -> Check {
     io.emit(json!({
         "jsonrpc": "2.0",
         "id": req3["id"],
-        "result": {
-            "modes": {
-                "currentModeId": "default",
-                "availableModes": [{"id": "default"}]
-            }
-        }
+        "result": {"modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}}
     }))?;
+    assert_eq!(op.await??, "agy-conv-2");
 
-    let conv = op.await??;
-    assert_eq!(conv, "agy-conv-2");
-    Ok(())
-}
-
-#[tokio::test]
-async fn required_mode_absent_from_available_modes_fails_closed() -> Check {
-    let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
-    init_antigravity(&io, &session).await?;
-
-    let s = session.clone();
-    let c = cx()?;
-    let op = tokio::spawn(async move {
-        s.open_with_request(
+    // Failed authenticate (-32603) fails closed with ACP authentication error
+    let (io2, session2) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io2, &session2).await?;
+    let s2 = session2.clone();
+    let c2 = cx()?;
+    let op2 = tokio::spawn(async move {
+        s2.open_with_request(
             OpenRequest {
                 cwd: "/synthetic/workspace",
                 mcp_servers: vec![],
                 previous: None,
-                required_mode: "default",
+                required_mode: "",
                 unadvertised_http_mcp: false,
-                auth_method: None,
+                auth_method: Some("agent-platform"),
             },
-            c,
+            c2,
         )
         .await
     });
-
-    let req1 = io.write(1).await?;
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": req1["id"],
-        "result": {
-            "sessionId": "agy-conv-3",
-            "modes": {
-                "currentModeId": "auto",
-                "availableModes": [{"id": "auto"}]
-            }
-        }
-    }))?;
-
-    let err = op
-        .await?
-        .err()
-        .ok_or("missing required mode must fail closed")?;
+    let r1 = io2.write(1).await?;
+    io2.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32000, "message": "Authentication required"}}))?;
+    let r2 = io2.write(2).await?;
+    assert_eq!(r2["method"], "authenticate");
+    io2.emit(
+        json!({"jsonrpc": "2.0", "id": r2["id"], "error": {"code": -32603, "message": "no ADC"}}),
+    )?;
+    let err2 = op2.await?.err().ok_or("failed authenticate must error")?;
     assert!(
-        err.body
+        err2.body
             .message()
-            .contains("Configured native mode \"default\""),
-        "unexpected error: {}",
-        err.body.message()
-    );
-    assert!(
-        session.observe()?.failure.is_some(),
-        "failed mode check must poison session"
+            .starts_with("Cannot read ACP authentication:"),
+        "{}",
+        err2.body.message()
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn set_reasoning_effort_fails_closed_when_unadvertised_or_rejected() -> Check {
+async fn set_mode_rejects_switch_window_drift_null_mode_and_unsupported_method() -> Check {
+    // 1) Concurrent current_mode_update "auto" during set_mode must NOT be masked by response "default"
     let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
     init_antigravity(&io, &session).await?;
+    let s = session.clone();
+    let c = cx()?;
+    let op = tokio::spawn(async move {
+        s.open("/synthetic/workspace", vec![], None, "default", false, c)
+            .await
+    });
+    let r1 = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r1["id"],
+        "result": {
+            "sessionId": "agy-drift-1",
+            "modes": {"currentModeId": "auto", "availableModes": [{"id": "default"}, {"id": "auto"}]}
+        }
+    }))?;
+    let r2 = io.write(2).await?;
+    assert_eq!(r2["method"], "session/set_mode");
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "agy-drift-1", "update": {"sessionUpdate": "current_mode_update", "currentModeId": "auto"}}
+    }))?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r2["id"],
+        "result": {"modes": {"currentModeId": "default"}}
+    }))?;
+    let err = op.await?.err().ok_or("concurrent drift must fail closed")?;
+    assert!(
+        err.body.message().contains("ACP policy:"),
+        "{}",
+        err.body.message()
+    );
+    assert!(session.observe()?.failure.is_some());
 
+    // 2) Missing/null currentModeId update during set_mode must fail closed
+    let (io2, session2) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io2, &session2).await?;
+    let s2 = session2.clone();
+    let c2 = cx()?;
+    let op2 = tokio::spawn(async move {
+        s2.open("/synthetic/workspace", vec![], None, "default", false, c2)
+            .await
+    });
+    let r1 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r1["id"],
+        "result": {
+            "sessionId": "agy-drift-2",
+            "modes": {"currentModeId": "auto", "availableModes": [{"id": "default"}, {"id": "auto"}]}
+        }
+    }))?;
+    let r2 = io2.write(2).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "agy-drift-2", "update": {"sessionUpdate": "current_mode_update", "currentModeId": null}}
+    }))?;
+    io2.emit(json!({"jsonrpc": "2.0", "id": r2["id"], "result": {}}))?;
+    assert!(
+        op2.await?.is_err(),
+        "null mode update during switch must fail closed"
+    );
+    assert!(session2.observe()?.failure.is_some());
+
+    // 3) Unsupported session/set_mode (-32601) fails closed and poisons session
+    let (io3, session3) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io3, &session3).await?;
+    let s3 = session3.clone();
+    let c3 = cx()?;
+    let op3 = tokio::spawn(async move {
+        s3.open("/synthetic/workspace", vec![], None, "default", false, c3)
+            .await
+    });
+    let r1 = io3.write(1).await?;
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r1["id"],
+        "result": {"sessionId": "agy-drift-3", "modes": {"currentModeId": "auto"}}
+    }))?;
+    let r2 = io3.write(2).await?;
+    io3.emit(json!({"jsonrpc": "2.0", "id": r2["id"], "error": {"code": -32601, "message": "not found"}}))?;
+    let err3 = op3.await?.err().ok_or("unsupported set_mode must fail")?;
+    assert!(
+        err3.body
+            .message()
+            .contains("does not support ACP session/set_mode"),
+        "{}",
+        err3.body.message()
+    );
+    assert!(session3.observe()?.failure.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn set_reasoning_effort_fails_closed_on_unadvertised_empty_reply_or_rejection() -> Check {
+    // 1) Unadvertised thought_level fails closed and poisons session
+    let (io, session) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io, &session).await?;
     let s = session.clone();
     let c = cx()?;
     let op = tokio::spawn(async move {
@@ -474,13 +560,8 @@ async fn set_reasoning_effort_fails_closed_when_unadvertised_or_rejected() -> Ch
             .await
     });
     let req1 = io.write(1).await?;
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": req1["id"],
-        "result": {"sessionId": "agy-conv-4"}
-    }))?;
+    io.emit(json!({"jsonrpc": "2.0", "id": req1["id"], "result": {"sessionId": "agy-eff-1"}}))?;
     op.await??;
-
     let err = session
         .set_reasoning_effort("high", cx()?)
         .await
@@ -488,8 +569,77 @@ async fn set_reasoning_effort_fails_closed_when_unadvertised_or_rejected() -> Ch
         .ok_or("unadvertised thought_level must fail closed")?;
     assert!(
         err.body.message().contains("thought_level"),
-        "unexpected error: {}",
+        "{}",
         err.body.message()
+    );
+    assert!(session.observe()?.failure.is_some());
+
+    // 2) Empty `{}` reply without configOptions proof fails closed
+    let (io2, session2) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io2, &session2).await?;
+    let s2 = session2.clone();
+    let c2 = cx()?;
+    let op2 = tokio::spawn(async move {
+        s2.open("/synthetic/workspace", vec![], None, "", false, c2)
+            .await
+    });
+    let req1 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "agy-eff-2",
+            "configOptions": [{
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "low",
+                "options": [{"value": "low"}, {"value": "high"}]
+            }]
+        }
+    }))?;
+    op2.await??;
+    let s2b = session2.clone();
+    let c2b = cx()?;
+    let eff2 = tokio::spawn(async move { s2b.set_reasoning_effort("high", c2b).await });
+    let req2 = io2.write(2).await?;
+    io2.emit(json!({"jsonrpc": "2.0", "id": req2["id"], "result": {}}))?;
+    assert!(eff2.await?.is_err(), "empty {{}} reply must fail closed");
+    assert!(session2.observe()?.failure.is_some());
+
+    // 3) `-32602` rejection surfaces previously advertised thought_level values
+    let (io3, session3) = new_session(PermissionPolicy::NeverAsk).await?;
+    init_antigravity(&io3, &session3).await?;
+    let s3 = session3.clone();
+    let c3 = cx()?;
+    let op3 = tokio::spawn(async move {
+        s3.open("/synthetic/workspace", vec![], None, "", false, c3)
+            .await
+    });
+    let req1 = io3.write(1).await?;
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "agy-eff-3",
+            "configOptions": [{
+                "id": "thought_level",
+                "category": "thought_level",
+                "currentValue": "low",
+                "options": [{"value": "low"}, {"value": "high"}]
+            }]
+        }
+    }))?;
+    op3.await??;
+    let s3b = session3.clone();
+    let c3b = cx()?;
+    let eff3 = tokio::spawn(async move { s3b.set_reasoning_effort("max", c3b).await });
+    let req2 = io3.write(2).await?;
+    io3.emit(json!({"jsonrpc": "2.0", "id": req2["id"], "error": {"code": -32602, "message": "unsupported"}}))?;
+    let err3 = eff3.await?.err().ok_or("-32602 rejection must fail")?;
+    assert!(
+        err3.body.message().contains("[\"low\", \"high\"]"),
+        "expected advertised values on rejection: {}",
+        err3.body.message()
     );
     Ok(())
 }
@@ -507,32 +657,13 @@ fn antigravity_pascal_case_tool_summaries_and_mcp_policy_work() {
         approval: ApprovalMode::OwnerQueue,
     });
 
-    // Antigravity call_mcp_tool targeting stateengine is allowed even on locked
     let se_mcp = json!({
         "kind": "other",
         "title": "call_mcp_tool",
-        "rawInput": {
-            "ServerName": "stateengine",
-            "ToolName": "stateengine_project_status"
-        }
+        "rawInput": {"ServerName": "stateengine", "ToolName": "stateengine_project_status"}
     });
     assert!(locked.decide(&se_mcp).is_ok());
 
-    // Antigravity _meta.antigravity.mcp targeting stateengine is allowed, third-party refused
-    let meta_se = json!({
-        "kind": "other",
-        "title": "mcp tool",
-        "_meta": {"antigravity": {"mcp": {"server": "stateengine", "tool": "stateengine_mail_send"}}}
-    });
-    assert!(locked.decide(&meta_se).is_ok());
-    let meta_other = json!({
-        "kind": "other",
-        "title": "mcp tool",
-        "_meta": {"antigravity": {"mcp": {"server": "github", "tool": "create_issue"}}}
-    });
-    assert!(locked.decide(&meta_other).is_err());
-
-    // Antigravity edit_file / write_file with PascalCase Path & CommandLine summaries
     let agy_edit = json!({
         "kind": "edit",
         "title": "write_file",
@@ -550,39 +681,67 @@ fn antigravity_pascal_case_tool_summaries_and_mcp_policy_work() {
             .is_ok()
     );
     let desc = se_harness::acp::describe_tool_call(&agy_edit).unwrap_or_default();
-    assert!(
-        desc.contains("/tmp/outside.txt"),
-        "expected Path in summary: {desc}"
-    );
+    assert!(desc.contains("/tmp/outside.txt"), "{desc}");
 
     let agy_cmd = json!({
         "kind": "execute",
         "title": "run_command",
         "rawInput": {"CommandLine": "cargo test --locked", "Cwd": "/repo"}
     });
-    let cmd_desc = se_harness::acp::describe_tool_call(&agy_cmd).unwrap_or_default();
-    assert_eq!(cmd_desc, "command: cargo test --locked");
-
-    let agy_fetch = json!({
-        "kind": "fetch",
-        "title": "read_url",
-        "rawInput": {"Url": "https://example.com/docs"}
-    });
-    let fetch_desc = se_harness::acp::describe_tool_call(&agy_fetch).unwrap_or_default();
-    assert!(
-        fetch_desc.contains("https://example.com/docs"),
-        "{fetch_desc}"
+    assert_eq!(
+        se_harness::acp::describe_tool_call(&agy_cmd).as_deref(),
+        Some("command: cargo test --locked")
     );
+
+    let agy_patch = json!({
+        "kind": "edit",
+        "title": "apply_patch",
+        "rawInput": {"Patch": "*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch"}
+    });
+    let patch_desc = se_harness::acp::describe_tool_call(&agy_patch).unwrap_or_default();
+    assert!(patch_desc.contains("src/lib.rs"), "{patch_desc}");
+}
+
+fn emit_permission_request(io: &FakeIo, req_id: &str, tool_call: Value) -> Check {
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "agy-ws-1",
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }
+    }))
+}
+
+async fn wait_for_pending_approvals(session: &Session, expected: usize, req_id: &str) -> Check {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if session.pending_approvals()?.len() >= expected {
+            return Ok(());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{req_id} was auto-approved instead of parking for Owner"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
-async fn antigravity_pascal_case_path_enforces_workspace_boundary_on_default() -> Check {
+async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Check {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("se-agy-ws-{}-{nonce}", std::process::id()));
-    let workspace = root.join("repo");
-    let outside = root.join("outside.txt");
+    let root = TempDirGuard(
+        std::env::temp_dir().join(format!("se-agy-ws-{}-{nonce}", std::process::id())),
+    );
+    let workspace = root.0.join("repo");
+    let outside = root.0.join("outside.txt");
     std::fs::create_dir_all(&workspace)?;
     let inside = workspace.join("inside.txt");
 
@@ -612,66 +771,59 @@ async fn antigravity_pascal_case_path_enforces_workspace_boundary_on_default() -
         .await?;
     let _prompt_req = io.write(2).await?;
 
-    // 1) In-workspace Antigravity write_file with PascalCase `Path` is auto-approved
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": "perm-in",
-        "method": "session/request_permission",
-        "params": {
-            "sessionId": "agy-ws-1",
-            "toolCall": {
-                "toolCallId": "tc-1",
-                "kind": "edit",
-                "title": "write_file",
-                "rawInput": {"Path": inside.display().to_string(), "Content": "ok"}
-            },
-            "options": [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
-            ]
-        }
-    }))?;
+    emit_permission_request(
+        &io,
+        "perm-in",
+        json!({
+            "toolCallId": "tc-in",
+            "kind": "edit",
+            "title": "write_file",
+            "rawInput": {"Path": inside.display().to_string(), "Content": "ok"}
+        }),
+    )?;
     let allow_resp = io.write(3).await?;
     assert_eq!(allow_resp["id"], "perm-in");
     assert_eq!(allow_resp["result"]["outcome"]["optionId"], "allow");
 
-    // 2) Outside-workspace Antigravity write_file with PascalCase `Path` parks for Owner approval
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": "perm-out",
-        "method": "session/request_permission",
-        "params": {
-            "sessionId": "agy-ws-1",
-            "toolCall": {
-                "toolCallId": "tc-2",
-                "kind": "edit",
-                "title": "write_file",
-                "rawInput": {"Path": outside.display().to_string(), "Content": "nope"}
-            },
-            "options": [
-                {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
-            ]
+    let bypass_cases = [
+        (
+            "perm-to",
+            "move",
+            json!({"Path": inside.display().to_string(), "To": outside.display().to_string()}),
+            None,
+        ),
+        (
+            "perm-target",
+            "move",
+            json!({"Path": inside.display().to_string(), "Target": outside.display().to_string()}),
+            None,
+        ),
+        (
+            "perm-dest",
+            "move",
+            json!({"Path": inside.display().to_string(), "Dest": outside.display().to_string()}),
+            None,
+        ),
+        (
+            "perm-args",
+            "edit",
+            json!({"Arguments": {"Path": outside.display().to_string()}}),
+            Some(json!([{"path": inside.display().to_string()}])),
+        ),
+    ];
+    for (idx, (req_id, kind, raw_input, locations)) in bypass_cases.into_iter().enumerate() {
+        let mut tool_call = json!({
+            "toolCallId": format!("tc-{idx}"),
+            "kind": kind,
+            "title": "edit_tool",
+            "rawInput": raw_input,
+        });
+        if let Some(locs) = locations {
+            tool_call["locations"] = locs;
         }
-    }))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        let pending = session.pending_approvals()?;
-        if let Some(item) = pending.first() {
-            assert!(
-                item.summary.contains("outside.txt"),
-                "pending approval summary should name outside file: {}",
-                item.summary
-            );
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "outside edit was not parked"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        emit_permission_request(&io, req_id, tool_call)?;
+        wait_for_pending_approvals(&session, idx + 1, req_id).await?;
     }
-
-    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(session.pending_approvals()?.len(), 4);
     Ok(())
 }

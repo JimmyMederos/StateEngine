@@ -261,8 +261,13 @@ impl Session {
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         )?;
-        if state.opening && state.provisional_conversation.is_none() {
-            state.provisional_conversation = Some(id.into());
+        if let OpenPhase::Opening {
+            provisional_conversation,
+            ..
+        } = &mut state.open
+            && provisional_conversation.is_none()
+        {
+            *provisional_conversation = Some(id.into());
         }
         session_matches(&state, &params)?;
         let update = params
@@ -270,11 +275,17 @@ impl Session {
             .ok_or_else(|| failure("ACP update", "update absent"))?;
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update") => update_mode(&mut state, update)?,
-            Some("config_option_update") => update_config_options(&mut state, update),
+            Some("config_option_update") => update_config_options(&mut state, update, true)?,
             Some("usage_update") => update_usage(&mut state, update),
             _ => {}
         }
-        if state.loading.is_some() {
+        if matches!(
+            state.open,
+            OpenPhase::Opening {
+                loading: Some(_),
+                ..
+            }
+        ) {
             update_history(&mut state, update)?;
         } else if let Some(active) = state.active.as_mut() {
             active.update(update)?;
@@ -293,16 +304,23 @@ impl Session {
     fn response(&self, id: u64, method: &str, outcome: Result<Value>) -> Result<()> {
         if matches!(method, "session/new" | "session/load")
             && let Err(ref err) = outcome
-            && crate::acp::wire::is_protocol_error(err, crate::acp::wire::AUTH_REQUIRED_CODE)
+            && crate::acp::wire::is_auth_required_error(err)
         {
             let mut state = self.lock()?;
-            if state.auth_retry_allowed {
-                state.opening = false;
-                state.loading = None;
+            if matches!(
+                state.open,
+                OpenPhase::Opening {
+                    auth_retry_allowed: true,
+                    ..
+                }
+            ) {
+                state.open = OpenPhase::Idle;
+                state.current_mode = None;
+                state.available_modes = None;
+                state.thought_level = None;
+                state.context = None;
                 state.replay.clear();
                 state.replay_bytes = 0;
-                state.provisional_conversation = None;
-                state.auth_retry_allowed = false;
                 return Ok(());
             }
         }
@@ -312,7 +330,9 @@ impl Session {
         match method {
             "initialize" => response_initialize(&mut state, result)?,
             "session/new" | "session/load" => response_session(&mut state, method, result)?,
-            "session/set_config_option" => update_config_options(&mut state, &result),
+            "session/set_model" | "session/set_config_option" => {
+                update_config_options(&mut state, &result, true)?;
+            }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
                 response_prompt(&mut state, id, result)?;
@@ -324,44 +344,91 @@ impl Session {
     }
 }
 
-fn update_mode(state: &mut State, update: &Value) -> Result<()> {
-    let mode = update.get("currentModeId").and_then(Value::as_str);
+fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> {
     if let Some(mode) = mode {
         valid_id(mode)?;
     }
-    if state.switching_mode {
-        state.observed_mode_during_switch = mode.map(str::to_owned);
-    }
-    if state
-        .required_mode
-        .as_deref()
-        .is_some_and(|required| Some(required) != mode)
-    {
-        return Err(failure(
-            "ACP policy",
-            format!(
-                "Configured native mode {:?}, but the agent changed to {:?}. The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.",
-                state.required_mode, mode
-            ),
-        ));
+    match &mut state.mode_policy {
+        ModePolicy::Unconstrained => {}
+        ModePolicy::Switching {
+            target,
+            saw_mismatch,
+        } => {
+            if mode != Some(target.as_str()) {
+                *saw_mismatch = Some(mode.map(str::to_owned));
+            }
+        }
+        ModePolicy::Enforced { required } => {
+            if mode != Some(required.as_str()) {
+                return Err(failure(
+                    "ACP policy",
+                    format!(
+                        "Configured native mode {:?}, but the agent changed to {:?}. The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.",
+                        Some(required.as_str()),
+                        mode
+                    ),
+                ));
+            }
+        }
     }
     state.current_mode = mode.map(str::to_owned);
     Ok(())
 }
 
-fn update_config_options(state: &mut State, container: &Value) {
+fn update_mode(state: &mut State, update: &Value) -> Result<()> {
+    let mode = update.get("currentModeId").and_then(Value::as_str);
+    observe_mode(state, mode)
+}
+
+fn update_config_options(
+    state: &mut State,
+    container: &Value,
+    enforce_mode_option: bool,
+) -> Result<()> {
     let Some(options) = container.get("configOptions").and_then(Value::as_array) else {
-        return;
+        return Ok(());
     };
-    state.thought_level_config_id = options.iter().take(64).find_map(|entry| {
-        let id = entry.get("id").and_then(Value::as_str)?;
+    let mut found_thought = None;
+    let mut found_mode = None;
+    for entry in options.iter().take(64) {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
         let category = entry.get("category").and_then(Value::as_str);
-        if category == Some("thought_level") || id == "thought_level" {
-            valid_id(id).ok().map(str::to_owned)
-        } else {
-            None
+        if found_thought.is_none()
+            && (category == Some("thought_level") || id == "thought_level")
+            && let Ok(valid) = valid_id(id)
+        {
+            let current_value = entry
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .and_then(|v| valid_id(v).ok())
+                .map(str::to_owned);
+            let choices = entry
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(32)
+                .filter_map(|opt| opt.get("value").and_then(Value::as_str))
+                .filter_map(|v| valid_id(v).ok().map(str::to_owned))
+                .collect();
+            found_thought = Some(ThoughtLevelOption {
+                id: valid.to_owned(),
+                current_value,
+                choices,
+            });
         }
-    });
+        if enforce_mode_option && found_mode.is_none() && (category == Some("mode") || id == "mode")
+        {
+            found_mode = Some(entry.get("currentValue").and_then(Value::as_str));
+        }
+    }
+    state.thought_level = found_thought;
+    if let Some(mode) = found_mode {
+        observe_mode(state, mode)?;
+    }
+    Ok(())
 }
 
 /// `used` is what the session's context holds and `size` its whole window; both
@@ -472,9 +539,14 @@ fn response_initialize(state: &mut State, result: Value) -> Result<()> {
 }
 
 fn response_session(state: &mut State, method: &str, result: Value) -> Result<()> {
-    if !state.opening {
+    let OpenPhase::Opening {
+        provisional_conversation,
+        loading,
+        ..
+    } = &state.open
+    else {
         return Err(failure("ACP session", "unexpected session response"));
-    }
+    };
     let conversation = if method == "session/new" {
         valid_id(
             result
@@ -484,13 +556,11 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
         )?
         .to_owned()
     } else {
-        state
-            .provisional_conversation
+        provisional_conversation
             .clone()
             .ok_or_else(|| failure("ACP resume", "original conversation absent"))?
     };
-    if state
-        .provisional_conversation
+    if provisional_conversation
         .as_ref()
         .is_some_and(|v| v != &conversation)
     {
@@ -499,7 +569,7 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
             "response and update identities differ",
         ));
     }
-    if let Some(expected) = state.loading.as_ref()
+    if let Some(expected) = loading.as_ref()
         && !same_history(expected, &state.replay)
     {
         return Err(failure(
@@ -524,14 +594,11 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
                 .filter_map(|id| valid_id(id).ok().map(str::to_owned))
                 .collect()
         });
-    update_config_options(state, &result);
+    update_config_options(state, &result, false)?;
     state.current_mode = mode.map(str::to_owned);
-    state.auth_retry_allowed = false;
-    state.loading = None;
     state.replay.clear();
     state.replay_bytes = 0;
-    state.opening = false;
-    state.conversation = Some(conversation);
+    state.open = OpenPhase::Established { conversation };
 
     Ok(())
 }

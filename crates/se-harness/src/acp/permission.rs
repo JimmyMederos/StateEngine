@@ -389,10 +389,9 @@ fn is_stateengine_mcp_tool(tool: &Value, allow_qualified_label: bool) -> bool {
             .and_then(Value::as_object)
             .and_then(match_meta_mcp_server)
             .or_else(|| {
-                meta.get("antigravity")
-                    .or_else(|| meta.get("gemini-cli"))
+                meta.get("gemini-cli")
                     .and_then(Value::as_object)
-                    .and_then(|vendor| vendor.get("mcp"))
+                    .and_then(|gemini| gemini.get("mcp"))
                     .and_then(Value::as_object)
                     .and_then(match_meta_mcp_server)
             })

@@ -73,25 +73,72 @@ enum Cancellation {
     Written,
 }
 #[derive(Default)]
+enum OpenPhase {
+    #[default]
+    Idle,
+    Opening {
+        provisional_conversation: Option<String>,
+        loading: Option<Vec<ExpectedTurn>>,
+        auth_retry_allowed: bool,
+    },
+    Established {
+        conversation: String,
+    },
+}
+
+impl OpenPhase {
+    fn conversation(&self) -> Option<&str> {
+        match self {
+            Self::Established { conversation } => Some(conversation.as_str()),
+            Self::Idle | Self::Opening { .. } => None,
+        }
+    }
+    fn expected_session(&self) -> Option<&str> {
+        match self {
+            Self::Established { conversation } => Some(conversation.as_str()),
+            Self::Opening {
+                provisional_conversation,
+                ..
+            } => provisional_conversation.as_deref(),
+            Self::Idle => None,
+        }
+    }
+}
+
+#[derive(Default)]
+enum ModePolicy {
+    #[default]
+    Unconstrained,
+    Switching {
+        target: String,
+        saw_mismatch: Option<Option<String>>,
+    },
+    Enforced {
+        required: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ThoughtLevelOption {
+    id: String,
+    current_value: Option<String>,
+    choices: Vec<String>,
+}
+
+#[derive(Default)]
 struct State {
     permission_refusal: Option<PermissionRefusal>,
     handshake: Handshake,
     auth_methods: Vec<String>,
-    auth_retry_allowed: bool,
-    required_mode: Option<String>,
+    mode_policy: ModePolicy,
     current_mode: Option<String>,
     available_modes: Option<Vec<String>>,
-    switching_mode: bool,
-    observed_mode_during_switch: Option<String>,
-    thought_level_config_id: Option<String>,
+    thought_level: Option<ThoughtLevelOption>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,
-    conversation: Option<String>,
-    opening: bool,
-    loading: Option<Vec<ExpectedTurn>>,
+    open: OpenPhase,
     replay: Vec<CapturedMessage>,
     replay_bytes: usize,
-    provisional_conversation: Option<String>,
     active: Option<Turn>,
     completed: Vec<CompletedTurn>,
     used_keys: BTreeSet<String>,
@@ -188,7 +235,7 @@ impl Session {
         Ok(Observation {
             policy_notice: self.policy.notice(),
             permission_refusal: state.permission_refusal.clone(),
-            conversation: state.conversation.clone(),
+            conversation: state.open.conversation().map(str::to_owned),
             active_input: state.active.as_ref().map(|v| v.input_key.clone()),
             active_flushable: state.active.as_ref().map_or(0, Turn::flushable_order_len),
             cancelling: state.cancelling != Cancellation::None,
@@ -282,8 +329,9 @@ impl Session {
                 return Err(failure("ACP input", "The connection's 4096-input budget is exhausted. Stop the agent normally, then launch it again to resume the saved conversation on a fresh connection.").into());
             }
             let id = state
-                .conversation
-                .clone()
+                .open
+                .conversation()
+                .map(str::to_owned)
                 .ok_or_else(|| failure("ACP input", "No loaded conversation exists. Launch the agent and wait for readiness before offering this input."))?;
             let turn = Turn::new(key.clone(), text.clone())?;
             let prior_phase = state.phase_started;
@@ -358,8 +406,9 @@ impl Session {
             state.cancelling = Cancellation::Requested;
             (
                 state
-                    .conversation
-                    .clone()
+                    .open
+                    .conversation()
+                    .map(str::to_owned)
                     .ok_or_else(|| failure("ACP cancellation", "conversation absent"))?,
                 state
                     .permissions
@@ -599,7 +648,7 @@ fn valid_id(id: &str) -> Result<&str> {
 /// A client call names the open conversation exactly; none is admitted before
 /// the agent has established one.
 fn established(state: &State, params: &Value) -> Result<()> {
-    let expected = state.conversation.as_deref().ok_or_else(|| {
+    let expected = state.open.conversation().ok_or_else(|| {
         failure(
             "ACP session",
             "no conversation is established yet, so no client call is admitted",
@@ -614,11 +663,7 @@ fn established(state: &State, params: &Value) -> Result<()> {
     Ok(())
 }
 fn session_matches(state: &State, params: &Value) -> Result<()> {
-    let expected = state
-        .conversation
-        .as_ref()
-        .or(state.provisional_conversation.as_ref());
-    if expected.map(String::as_str) != params.get("sessionId").and_then(Value::as_str) {
+    if state.open.expected_session() != params.get("sessionId").and_then(Value::as_str) {
         return Err(failure(
             "ACP session",
             "update or request belongs to another conversation",

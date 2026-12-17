@@ -2,52 +2,33 @@
 use serde_json::{Map, Value};
 use std::{collections::BTreeSet, path::Path};
 
-pub(crate) const PATH_KEYS: [&str; 15] = [
-    "filePath",
-    "file_path",
-    "path",
+/// Canonical lowercased, underscore-stripped path keys shared with tool summaries.
+pub(crate) const PATH_KEYS_NORM: [&str; 8] = [
     "filepath",
-    "target_file",
+    "path",
+    "targetfile",
     "filename",
-    "old_path",
-    "new_path",
-    "notebook_path",
-    "notebookPath",
-    "Path",
-    "TargetFile",
-    "AbsolutePath",
-    "FilePath",
-    "NotebookPath",
+    "oldpath",
+    "newpath",
+    "notebookpath",
+    "absolutepath",
 ];
 
-const BASE_DIR_KEYS: [&str; 12] = [
+const BASE_DIR_KEYS_NORM: [&str; 7] = [
     "cwd",
     "workdir",
-    "working_dir",
-    "workingDirectory",
-    "working_directory",
-    "baseDir",
-    "base_dir",
-    "rootDir",
-    "root_dir",
+    "workingdir",
+    "workingdirectory",
+    "basedir",
+    "rootdir",
     "root",
-    "Cwd",
-    "WorkingDirectory",
 ];
 
-const TARGET_DIR_KEYS: [&str; 7] = [
-    "directory",
-    "parentDir",
-    "parent_dir",
-    "dir",
-    "Directory",
-    "DirectoryPath",
-    "ParentDir",
-];
+const TARGET_DIR_KEYS_NORM: [&str; 4] = ["directory", "directorypath", "parentdir", "dir"];
 
-const TARGET_MOVE_KEYS: [&str; 20] = [
-    "oldPath",
-    "newPath",
+const TARGET_MOVE_KEYS_NORM: [&str; 12] = [
+    "oldpath",
+    "newpath",
     "source",
     "destination",
     "from",
@@ -56,17 +37,29 @@ const TARGET_MOVE_KEYS: [&str; 20] = [
     "dest",
     "dst",
     "src",
-    "target_path",
-    "targetPath",
-    "destination_path",
-    "destinationPath",
-    "OldPath",
-    "NewPath",
-    "Source",
-    "Destination",
-    "TargetPath",
-    "DestinationPath",
+    "targetpath",
+    "destinationpath",
 ];
+
+/// Compare `raw` against a canonical lowercase underscore-free key name.
+pub(crate) fn eq_key_norm(raw: &str, canonical: &str) -> bool {
+    let mut norm = raw
+        .bytes()
+        .filter(|b| *b != b'_')
+        .map(|b| b.to_ascii_lowercase());
+    let mut target = canonical.bytes();
+    loop {
+        match (norm.next(), target.next()) {
+            (Some(a), Some(b)) if a == b => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+pub(crate) fn matches_any_norm(raw: &str, canonicals: &[&str]) -> bool {
+    canonicals.iter().any(|c| eq_key_norm(raw, c))
+}
 
 /// Outcome of extracting target file paths from an ACP tool call for
 /// workspace-containment policy checks. Unparseable or unrecognized shapes
@@ -280,14 +273,14 @@ pub(crate) fn extract_target_paths(tool: &Value) -> TargetExtraction {
         if !collect_strict_object(obj, &mut acc) {
             return TargetExtraction::Unverifiable;
         }
-        if let Some(args) = obj.get("arguments")
-            && !args.is_null()
-        {
-            let Some(args_obj) = args.as_object() else {
-                return TargetExtraction::Unverifiable;
-            };
-            if !collect_strict_object(args_obj, &mut acc) {
-                return TargetExtraction::Unverifiable;
+        for (key, args) in obj {
+            if eq_key_norm(key, "arguments") && !args.is_null() {
+                let Some(args_obj) = args.as_object() else {
+                    return TargetExtraction::Unverifiable;
+                };
+                if !collect_strict_object(args_obj, &mut acc) {
+                    return TargetExtraction::Unverifiable;
+                }
             }
         }
     }
@@ -403,10 +396,8 @@ fn collect_key_group(
     dest: &mut UniquePaths,
 ) -> Option<bool> {
     let mut found = false;
-    for key in keys {
-        if let Some(val) = obj.get(*key)
-            && !val.is_null()
-        {
+    for (key, val) in obj {
+        if matches_any_norm(key, keys) && !val.is_null() {
             let s = val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
             dest.push(s);
             found = true;
@@ -416,17 +407,15 @@ fn collect_key_group(
 }
 
 fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool {
-    if collect_key_group(obj, &PATH_KEYS, &mut acc.targets).is_none()
-        || collect_key_group(obj, &TARGET_MOVE_KEYS, &mut acc.targets).is_none()
-        || collect_key_group(obj, &TARGET_DIR_KEYS, &mut acc.target_dirs).is_none()
-        || collect_key_group(obj, &BASE_DIR_KEYS, &mut acc.bases).is_none()
+    if collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets).is_none()
+        || collect_key_group(obj, &TARGET_MOVE_KEYS_NORM, &mut acc.targets).is_none()
+        || collect_key_group(obj, &TARGET_DIR_KEYS_NORM, &mut acc.target_dirs).is_none()
+        || collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases).is_none()
     {
         return false;
     }
-    for key in ["paths", "files", "Paths", "Files"] {
-        if let Some(val) = obj.get(key)
-            && !val.is_null()
-        {
+    for (key, val) in obj {
+        if matches_any_norm(key, &["paths", "files"]) && !val.is_null() {
             let Some(arr) = val.as_array() else {
                 return false;
             };
@@ -436,11 +425,7 @@ fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool 
                 }
             }
         }
-    }
-    for key in ["patchText", "patch", "diff", "Patch", "Diff"] {
-        if let Some(val) = obj.get(key)
-            && !val.is_null()
-        {
+        if matches_any_norm(key, &["patchtext", "patch", "diff"]) && !val.is_null() {
             let Some(patch) = val.as_str() else {
                 return false;
             };
@@ -467,16 +452,16 @@ fn collect_array_path_item(item: &Value, acc: &mut Extracted) -> bool {
     let Some(obj) = item.as_object() else {
         return false;
     };
-    let Some(f_path) = collect_key_group(obj, &PATH_KEYS, &mut acc.targets) else {
+    let Some(f_path) = collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets) else {
         return false;
     };
-    let Some(f_move) = collect_key_group(obj, &TARGET_MOVE_KEYS, &mut acc.targets) else {
+    let Some(f_move) = collect_key_group(obj, &TARGET_MOVE_KEYS_NORM, &mut acc.targets) else {
         return false;
     };
-    let Some(f_dir) = collect_key_group(obj, &TARGET_DIR_KEYS, &mut acc.target_dirs) else {
+    let Some(f_dir) = collect_key_group(obj, &TARGET_DIR_KEYS_NORM, &mut acc.target_dirs) else {
         return false;
     };
-    if collect_key_group(obj, &BASE_DIR_KEYS, &mut acc.bases).is_none() {
+    if collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases).is_none() {
         return false;
     }
     f_path || f_move || f_dir

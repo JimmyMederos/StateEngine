@@ -150,7 +150,8 @@ are supported by config get/set and agent add flags (hyphenated on the CLI).
 Set the model_provider before its base_url/wire_api; clear those route fields before
 clearing the provider name. null inherits the native default. New values apply on
 the next launch, never change shared defaults, and contain no credentials. Codex
-supports these fields; Claude supports reasoning_effort only. MCP agent creation
+supports these fields; Claude and ACP harnesses that advertise thought_level
+support reasoning_effort only. MCP agent creation
 uses provider_settings with these underscore-separated keys.
 General file-setting writes are not supported by these commands. Permission
 profiles live in your data home's config.toml; a saved named profile is required

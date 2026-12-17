@@ -5,15 +5,11 @@ use serde_json::{Map, Value};
 
 pub(crate) const RAW_COMMAND_KEYS: [&str; 3] = ["command", "CommandLine", "cmd"];
 
-use super::workspace_targets::{PATH_KEYS, UniquePaths, extract_patch_paths};
+use super::workspace_targets::{
+    PATH_KEYS_NORM, UniquePaths, extract_patch_paths, matches_any_norm,
+};
 
-const DISPLAY_DIR_KEYS: [&str; 5] = [
-    "directory",
-    "parentDir",
-    "Directory",
-    "DirectoryPath",
-    "ParentDir",
-];
+const DISPLAY_DIR_KEYS_NORM: [&str; 3] = ["directory", "directorypath", "parentdir"];
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
@@ -312,8 +308,9 @@ fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
             }
         }
     }
-    for key in ["patchText", "patch"] {
-        if let Some(patch) = raw.get(key).and_then(Value::as_str).map(str::trim)
+    for (key, value) in raw {
+        if matches_any_norm(key, &["patchtext", "patch", "diff"])
+            && let Some(patch) = value.as_str().map(str::trim)
             && !patch.is_empty()
         {
             let files = extract_patch_paths(patch);
@@ -339,14 +336,18 @@ fn describe_code_or_patch(raw: &Map<String, Value>) -> Option<String> {
 fn collect_paths(tool: &Value) -> Vec<String> {
     let mut out = UniquePaths::new();
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
-        for key in PATH_KEYS {
-            if let Some(val) = raw.get(key).and_then(Value::as_str) {
+        for (key, value) in raw {
+            if matches_any_norm(key, &PATH_KEYS_NORM)
+                && let Some(val) = value.as_str()
+            {
                 out.push(val);
             }
         }
         if out.list.is_empty() {
-            for key in DISPLAY_DIR_KEYS {
-                if let Some(val) = raw.get(key).and_then(Value::as_str) {
+            for (key, value) in raw {
+                if matches_any_norm(key, &DISPLAY_DIR_KEYS_NORM)
+                    && let Some(val) = value.as_str()
+                {
                     out.push(val);
                 }
             }

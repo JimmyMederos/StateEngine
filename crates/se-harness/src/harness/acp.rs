@@ -140,25 +140,37 @@ fn env_truthy(settings: &se_config::config_policy::harness::InvocationSettings, 
 }
 
 /// Choose a non-interactive ACP `authenticate` method backed by the harness's
-/// explicitly forwarded environment. Never triggers interactive browser or
-/// terminal login flows automatically.
+/// explicitly forwarded environment. Explicit `AGY_ADC_AUTH=true` takes priority
+/// over `GEMINI_API_KEY`; ambient `GOOGLE_CLOUD_*` variables alone never trigger
+/// ADC authentication. Never triggers interactive browser/terminal login flows.
 fn select_env_auth_method(
     advertised: &[String],
     settings: &se_config::config_policy::harness::InvocationSettings,
 ) -> Option<&'static str> {
+    if advertised.iter().any(|id| id == "agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
+        return Some("agent-platform");
+    }
     if advertised.iter().any(|id| id == "gemini-api-key")
         && env_non_empty(settings, "GEMINI_API_KEY")
     {
         return Some("gemini-api-key");
     }
-    if advertised.iter().any(|id| id == "agent-platform")
-        && (env_truthy(settings, "AGY_ADC_AUTH")
-            || (env_non_empty(settings, "GOOGLE_CLOUD_PROJECT")
-                && env_non_empty(settings, "GOOGLE_CLOUD_LOCATION")))
-    {
-        return Some("agent-platform");
-    }
     None
+}
+
+fn looks_like_antigravity(harness: Option<&str>, advertised_auth: &[String]) -> bool {
+    harness == Some("antigravity")
+        || (advertised_auth.iter().any(|id| id == "oauth-personal")
+            && advertised_auth.iter().any(|id| id == "gemini-api-key")
+            && advertised_auth.iter().any(|id| id == "agent-platform"))
+}
+
+fn is_open_auth_failure(err: &SeError) -> bool {
+    crate::acp::is_auth_required_error(err)
+        || err
+            .body
+            .message()
+            .starts_with("Cannot read ACP authentication:")
 }
 impl AcpHarness {
     pub fn new(
@@ -286,8 +298,8 @@ impl AcpHarness {
         {
             Ok(conversation) => conversation,
             Err(mut err) => {
-                if request.profile.harness.as_deref() == Some("antigravity")
-                    && err.body.message().contains("protocol error -32000;")
+                if looks_like_antigravity(request.profile.harness.as_deref(), &auth_methods)
+                    && is_open_auth_failure(&err)
                 {
                     err.body = err.body.with_remedy(se_types::Remedy {
                         text: "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.".into(),

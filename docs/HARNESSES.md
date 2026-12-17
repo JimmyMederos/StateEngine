@@ -63,8 +63,10 @@ destructive `--yes` operations still require an interactive human terminal.
 
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
-`provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max);
-the Codex routing and context fields are refused for other providers.
+`provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
+that advertise a `thought_level` config option (such as Antigravity) apply
+`reasoning_effort` through ACP `session/set_config_option`; the Codex routing
+and context fields are refused for other providers.
 
 Profiles containing these overrides require a version of StateEngine that supports
 them. Older readers refuse those profiles rather than drop settings.
@@ -94,7 +96,12 @@ Only an explicitly named bypass profile with `approval = "never"` approves every
 unconditionally. For Gemini CLI under `default` and `full`, StateEngine sets
 `GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
 loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
-Gemini remains unavailable under `locked`). A protocol mode or saved StateEngine
+Gemini remains unavailable under `locked`). For Antigravity under `default`,
+StateEngine passes `--cli_dir_name stateengine-default` and enforces
+`mode = "default"` via ACP `session/set_mode` so personal CLI settings do not
+bypass approval prompts; Antigravity remains unavailable under `locked` because
+`agy` still loads repository/global hooks and plugins and permits silent `/tmp`
+writes. A protocol mode or saved StateEngine
 profile does not establish OS containment.
 
 Agents that access files or terminals through their ACP client instead of directly can

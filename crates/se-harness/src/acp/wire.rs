@@ -148,6 +148,10 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
 pub(super) const AUTH_REQUIRED_CODE: i64 = -32000;
 pub(super) const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
+pub(crate) fn is_auth_required_error(err: &se_types::SeError) -> bool {
+    is_protocol_error(err, AUTH_REQUIRED_CODE)
+}
+
 pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {
     err.body
         .message()

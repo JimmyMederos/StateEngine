@@ -333,14 +333,6 @@
           "arguments": [],
           "environment": {},
           "mode": ""
-        },
-        "locked": {
-          "arguments": [
-            "--cli_dir_name",
-            "stateengine-locked"
-          ],
-          "environment": {},
-          "mode": "default"
         }
       }
     },

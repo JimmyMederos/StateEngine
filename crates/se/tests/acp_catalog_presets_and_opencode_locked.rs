@@ -163,7 +163,7 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
         let perms = &preset.descriptor.permissions;
         assert!(perms.contains_key("default"), "{name} missing default");
         assert!(perms.contains_key("full"), "{name} missing full");
-        if matches!(name.as_str(), "opencode" | "antigravity") {
+        if name == "opencode" {
             assert!(perms.contains_key("locked"), "{name} missing locked");
         } else {
             assert!(
@@ -693,16 +693,10 @@ fn assert_antigravity_catalog_preset(
             .any(|v| v == "GOOGLE_APPLICATION_CREDENTIALS"),
         "antigravity must forward GOOGLE_APPLICATION_CREDENTIALS"
     );
-    let ag_locked = antigravity
-        .descriptor
-        .permissions
-        .get("locked")
-        .ok_or("antigravity locked")?;
-    assert_eq!(
-        ag_locked.arguments,
-        vec!["--cli_dir_name", "stateengine-locked"]
+    assert!(
+        !antigravity.descriptor.permissions.contains_key("locked"),
+        "antigravity must remain fail-closed without locked until hooks/plugins/tmp writes can be disabled"
     );
-    assert_eq!(ag_locked.mode, "default");
     let ag_default = antigravity
         .descriptor
         .permissions
@@ -720,6 +714,5 @@ fn assert_antigravity_catalog_preset(
         .ok_or("antigravity full")?;
     assert!(ag_full.arguments.is_empty());
     assert!(ag_full.mode.is_empty());
-
     Ok(())
 }

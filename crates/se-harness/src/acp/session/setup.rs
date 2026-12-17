@@ -17,7 +17,7 @@ struct PreparedOpen {
     params: Value,
     retry_auth: Option<String>,
     previous_id: Option<String>,
-    previous_replay: Option<Vec<CapturedMessage>>,
+    retry_replay: Option<Vec<CapturedMessage>>,
 }
 
 impl Session {
@@ -66,34 +66,40 @@ impl Session {
         let cwd = request.cwd;
         let prepared = self.prepare_open(request)?;
         if let Err(reason) = self.client.bind(cwd, until).await {
-            self.clear_opening_state();
+            self.reset_idle_if_opening()?;
             return Err(failure(
                 "ACP workspace",
                 format!("{reason}; no session was requested"),
             ));
         }
+        let call_cx = match remaining(&cx, until) {
+            Ok(call_cx) => call_cx,
+            Err(err) => {
+                self.reset_idle_if_opening()?;
+                return Err(err);
+            }
+        };
         let first = self
             .connection
-            .request(
-                prepared.method,
-                prepared.params.clone(),
-                remaining(&cx, until)?,
-            )
+            .request(prepared.method, prepared.params.clone(), call_cx)
             .await;
         if let Err(err) = first {
-            self.retry_open_with_auth(&prepared, err, &cx, until)
-                .await?;
+            self.retry_open_with_auth(prepared, err, &cx, until).await?;
         }
         self.synchronize(until).await?;
         let conversation = {
             let state = self.lock()?;
             ready(&state)?;
-            state.conversation.clone().ok_or_else(|| {
-                failure(
-                    "ACP session",
-                    "session response did not establish its identity",
-                )
-            })?
+            state
+                .open
+                .conversation()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    failure(
+                        "ACP session",
+                        "session response did not establish its identity",
+                    )
+                })?
         };
         if let Some(required) = target_mode {
             self.enforce_required_mode(required, &conversation, &cx, until)
@@ -106,14 +112,9 @@ impl Session {
         if let Some(method_id) = request.auth_method {
             valid_id(method_id)?;
         }
-        let previous_id = request.previous.as_ref().map(|(id, _)| (*id).to_owned());
-        let previous_replay = request.previous.map(|(_, expected)| expected);
         let mut state = self.lock()?;
         ready(&state)?;
-        if state.handshake != Handshake::Initialized
-            || state.opening
-            || state.conversation.is_some()
-        {
+        if state.handshake != Handshake::Initialized || !matches!(state.open, OpenPhase::Idle) {
             return Err(failure(
                 "ACP session",
                 "initialize one unused connection before opening",
@@ -134,93 +135,111 @@ impl Session {
             .auth_method
             .filter(|m| state.auth_methods.iter().any(|advertised| advertised == m))
             .map(str::to_owned);
-        state.auth_retry_allowed = retry_auth.is_some();
-        state.opening = true;
-        let (method, params) = match (&previous_id, &previous_replay) {
-            (Some(id), Some(expected)) => {
-                if state
-                    .capabilities
-                    .get("loadSession")
-                    .and_then(Value::as_bool)
-                    != Some(true)
-                {
-                    state.opening = false;
-                    state.auth_retry_allowed = false;
-                    return Err(failure(
-                        "ACP resume",
-                        "The agent does not advertise loadSession. Omit --resume to start a separate conversation, or configure an agent that can load the saved conversation. No new input was offered.",
-                    ));
+        let (method, params, provisional_conversation, loading, previous_id, retry_replay) =
+            match request.previous {
+                Some((id, expected)) => {
+                    if state
+                        .capabilities
+                        .get("loadSession")
+                        .and_then(Value::as_bool)
+                        != Some(true)
+                    {
+                        return Err(failure(
+                            "ACP resume",
+                            "The agent does not advertise loadSession. Omit --resume to start a separate conversation, or configure an agent that can load the saved conversation. No new input was offered.",
+                        ));
+                    }
+                    valid_id(id)?;
+                    let retry_replay = retry_auth.is_some().then(|| expected.clone());
+                    (
+                        "session/load",
+                        json!({"sessionId":id,"cwd":request.cwd,"mcpServers":request.mcp_servers}),
+                        Some(id.to_owned()),
+                        Some(normalize_expected(expected)),
+                        Some(id.to_owned()),
+                        retry_replay,
+                    )
                 }
-                valid_id(id)?;
-                state.provisional_conversation = Some(id.clone());
-                state.loading = Some(normalize_expected(expected.clone()));
-                (
-                    "session/load",
-                    json!({"sessionId":id,"cwd":request.cwd,"mcpServers":request.mcp_servers}),
-                )
-            }
-            _ => (
-                "session/new",
-                json!({"cwd":request.cwd,"mcpServers":request.mcp_servers}),
-            ),
+                None => (
+                    "session/new",
+                    json!({"cwd":request.cwd,"mcpServers":request.mcp_servers}),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
+        state.open = OpenPhase::Opening {
+            provisional_conversation,
+            loading,
+            auth_retry_allowed: retry_auth.is_some(),
         };
         Ok(PreparedOpen {
             method,
             params,
             retry_auth,
             previous_id,
-            previous_replay,
+            retry_replay,
         })
     }
 
-    fn clear_opening_state(&self) {
-        if let Ok(mut state) = self.lock() {
-            state.opening = false;
-            state.loading = None;
-            state.provisional_conversation = None;
-            state.auth_retry_allowed = false;
+    fn reset_idle_if_opening(&self) -> Result<()> {
+        let mut state = self.lock()?;
+        if matches!(state.open, OpenPhase::Opening { .. }) {
+            state.open = OpenPhase::Idle;
+        }
+        Ok(())
+    }
+
+    fn fail_and_return(&self, err: SeError) -> SeError {
+        match self.fail(err.body.clone()) {
+            Ok(()) => err,
+            Err(poison) => poison,
         }
     }
 
     async fn retry_open_with_auth(
         &self,
-        prepared: &PreparedOpen,
+        prepared: PreparedOpen,
         err: SeError,
         cx: &CallContext,
         until: tokio::time::Instant,
     ) -> Result<()> {
-        let Some(auth_id) = prepared.retry_auth.as_deref() else {
+        let Some(auth_id) = prepared.retry_auth else {
             return Err(err);
         };
-        if !crate::acp::wire::is_protocol_error(&err, crate::acp::wire::AUTH_REQUIRED_CODE) {
+        if !crate::acp::wire::is_auth_required_error(&err) {
             return Err(err);
         }
         self.synchronize(until).await?;
         ready(&*self.lock()?)?;
-        self.connection
-            .request(
-                "authenticate",
-                json!({"methodId": auth_id}),
-                remaining(cx, until)?,
-            )
-            .await?;
+        let auth_cx = remaining(cx, until)?;
+        if let Err(auth_err) = self
+            .connection
+            .request("authenticate", json!({"methodId": auth_id}), auth_cx)
+            .await
+        {
+            return Err(self.fail_and_return(failure(
+                "ACP authentication",
+                format!(
+                    "Automatic ACP authentication via {auth_id:?} failed: {}",
+                    auth_err.body.message()
+                ),
+            )));
+        }
         self.synchronize(until).await?;
+        let retry_cx = remaining(cx, until)?;
         {
             let mut state = self.lock()?;
             ready(&state)?;
-            state.auth_retry_allowed = false;
-            state.opening = true;
-            if let (Some(id), Some(expected)) = (&prepared.previous_id, &prepared.previous_replay) {
-                state.provisional_conversation = Some(id.clone());
-                state.loading = Some(normalize_expected(expected.clone()));
-            }
+            state.open = OpenPhase::Opening {
+                provisional_conversation: prepared.previous_id,
+                loading: prepared.retry_replay.map(normalize_expected),
+                auth_retry_allowed: false,
+            };
         }
         self.connection
-            .request(
-                prepared.method,
-                prepared.params.clone(),
-                remaining(cx, until)?,
-            )
+            .request(prepared.method, prepared.params, retry_cx)
             .await?;
         Ok(())
     }
@@ -236,7 +255,7 @@ impl Session {
             let mut state = self.lock()?;
             ready(&state)?;
             if state.current_mode.as_deref() == Some(required.as_str()) {
-                state.required_mode = Some(required);
+                state.mode_policy = ModePolicy::Enforced { required };
                 return Ok(());
             }
             if let Some(modes) = state.available_modes.as_ref()
@@ -250,32 +269,41 @@ impl Session {
                     ),
                 );
                 drop(state);
-                let _ = self.fail(err.body.clone());
-                return Err(err);
+                return Err(self.fail_and_return(err));
             }
-            state.switching_mode = true;
-            state.observed_mode_during_switch = None;
+            state.mode_policy = ModePolicy::Switching {
+                target: required.clone(),
+                saw_mismatch: None,
+            };
             (state.current_mode.clone(), state.available_modes.clone())
+        };
+        let switch_cx = match remaining(cx, until) {
+            Ok(switch_cx) => switch_cx,
+            Err(err) => return Err(self.fail_and_return(err)),
         };
         let switched = self
             .connection
             .request(
                 "session/set_mode",
                 json!({"sessionId": conversation, "modeId": required}),
-                remaining(cx, until)?,
+                switch_cx,
             )
             .await;
         match switched {
             Ok(result) => {
-                self.synchronize(until).await?;
+                if let Err(err) = self.synchronize(until).await {
+                    return Err(self.fail_and_return(err));
+                }
                 let mut state = self.lock()?;
-                state.switching_mode = false;
                 ready(&state)?;
-                let reported = result
+                let response_mode = result
                     .pointer("/modes/currentModeId")
-                    .and_then(Value::as_str)
-                    .or(state.observed_mode_during_switch.as_deref());
-                if let Some(got) = reported
+                    .and_then(Value::as_str);
+                let update_mismatch = match &state.mode_policy {
+                    ModePolicy::Switching { saw_mismatch, .. } => saw_mismatch.clone(),
+                    _ => None,
+                };
+                if let Some(got) = response_mode
                     && got != required
                 {
                     let err = failure(
@@ -285,17 +313,23 @@ impl Session {
                         ),
                     );
                     drop(state);
-                    let _ = self.fail(err.body.clone());
-                    return Err(err);
+                    return Err(self.fail_and_return(err));
+                }
+                if let Some(drifted) = update_mismatch {
+                    let err = failure(
+                        "ACP policy",
+                        format!(
+                            "Configured native mode {required:?}, but the agent emitted mode {drifted:?} during session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
+                        ),
+                    );
+                    drop(state);
+                    return Err(self.fail_and_return(err));
                 }
                 state.current_mode = Some(required.clone());
-                state.required_mode = Some(required);
+                state.mode_policy = ModePolicy::Enforced { required };
                 Ok(())
             }
             Err(err) => {
-                if let Ok(mut state) = self.lock() {
-                    state.switching_mode = false;
-                }
                 let detail = if crate::acp::wire::is_protocol_error(
                     &err,
                     crate::acp::wire::METHOD_NOT_FOUND_CODE,
@@ -309,9 +343,7 @@ impl Session {
                         err.body.message()
                     )
                 };
-                let policy_err = failure("ACP policy", detail);
-                let _ = self.fail(policy_err.body.clone());
-                Err(policy_err)
+                Err(self.fail_and_return(failure("ACP policy", detail)))
             }
         }
     }
@@ -325,9 +357,13 @@ impl Session {
         let conversation = {
             let state = self.lock()?;
             ready(&state)?;
-            state.conversation.clone().ok_or_else(|| {
-                failure("ACP model", "open a conversation before setting its model")
-            })?
+            state
+                .open
+                .conversation()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    failure("ACP model", "open a conversation before setting its model")
+                })?
         };
         if let Err(err) = self
             .connection
@@ -339,14 +375,14 @@ impl Session {
             .await
         {
             if crate::acp::wire::is_protocol_error(&err, crate::acp::wire::METHOD_NOT_FOUND_CODE) {
-                return Err(failure(
+                return Err(self.fail_and_return(failure(
                     "ACP model",
                     format!(
                         "The selected harness does not support ACP session/set_model for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
                     ),
-                ));
+                )));
             }
-            return Err(err);
+            return Err(self.fail_and_return(err));
         }
         self.synchronize(until).await?;
         ready(&*self.lock()?)?;
@@ -359,73 +395,117 @@ impl Session {
         let _input = tokio::time::timeout_at(until, self.input.lock())
             .await
             .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
-        let (conversation, config_id) = {
+        let (conversation, spec) = {
             let state = self.lock()?;
             ready(&state)?;
-            let conversation = state.conversation.clone().ok_or_else(|| {
-                failure(
-                    "ACP reasoning_effort",
-                    "open a conversation before setting its reasoning effort",
-                )
-            })?;
-            let config_id = state.thought_level_config_id.clone().ok_or_else(|| {
-                failure(
+            let conversation = state
+                .open
+                .conversation()
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    failure(
+                        "ACP reasoning_effort",
+                        "open a conversation before setting its reasoning effort",
+                    )
+                })?;
+            let Some(spec) = state.thought_level.clone() else {
+                drop(state);
+                return Err(self.fail_and_return(failure(
                     "ACP reasoning_effort",
                     format!(
                         "The selected harness does not advertise a thought_level config option for reasoning_effort {effort:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
                     ),
-                )
-            })?;
-            (conversation, config_id)
+                )));
+            };
+            (conversation, spec)
         };
         let result = match self
             .connection
             .request(
                 "session/set_config_option",
-                json!({"sessionId": conversation, "configId": config_id, "value": effort}),
+                json!({"sessionId": conversation, "configId": spec.id, "value": effort}),
                 remaining(&cx, until)?,
             )
             .await
         {
             Ok(result) => result,
             Err(err) => {
-                if crate::acp::wire::is_protocol_error(
+                let message = if crate::acp::wire::is_protocol_error(
                     &err,
                     crate::acp::wire::METHOD_NOT_FOUND_CODE,
                 ) {
-                    return Err(failure(
-                        "ACP reasoning_effort",
-                        format!(
-                            "The selected harness does not support ACP session/set_config_option for reasoning_effort {effort:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
-                        ),
-                    ));
-                }
-                return Err(err);
+                    format!(
+                        "The selected harness does not support ACP session/set_config_option for reasoning_effort {effort:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
+                    )
+                } else if !spec.choices.is_empty() {
+                    format!(
+                        "The agent rejected reasoning_effort {effort:?} (advertised values: {:?}): {}. Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch.",
+                        spec.choices,
+                        err.body.message()
+                    )
+                } else {
+                    return Err(self.fail_and_return(err));
+                };
+                return Err(self.fail_and_return(failure("ACP reasoning_effort", message)));
             }
         };
-        self.synchronize(until).await?;
-        ready(&*self.lock()?)?;
-        if let Some(options) = result.get("configOptions").and_then(Value::as_array)
-            && let Some(entry) = options
-                .iter()
-                .find(|v| v.get("id").and_then(Value::as_str) == Some(config_id.as_str()))
-            && let Some(current) = entry.get("currentValue").and_then(Value::as_str)
-            && current != effort
-        {
-            let choices: Vec<&str> = entry
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|opt| opt.get("value").and_then(Value::as_str))
-                .collect();
-            return Err(failure(
-                "ACP reasoning_effort",
-                format!(
-                    "Configured reasoning_effort {effort:?}, but the agent reported {current:?} (advertised values: {choices:?}). Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch."
-                ),
-            ));
+        if let Err(err) = self.synchronize(until).await {
+            return Err(self.fail_and_return(err));
         }
-        Ok(())
+        let state = self.lock()?;
+        ready(&state)?;
+        verify_thought_level_applied(&result, &spec.id, effort, state.thought_level.as_ref())
+            .map_err(|err| {
+                drop(state);
+                self.fail_and_return(err)
+            })
     }
+}
+
+fn verify_thought_level_applied(
+    result: &Value,
+    config_id: &str,
+    effort: &str,
+    observed: Option<&ThoughtLevelOption>,
+) -> Result<()> {
+    let response_entry = result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .and_then(|options| {
+            options
+                .iter()
+                .take(64)
+                .find(|v| v.get("id").and_then(Value::as_str) == Some(config_id))
+        });
+    let response_current = response_entry
+        .and_then(|entry| entry.get("currentValue").and_then(Value::as_str))
+        .and_then(|v| valid_id(v).ok());
+    let observed_current = observed
+        .filter(|spec| spec.id == config_id)
+        .and_then(|spec| spec.current_value.as_deref());
+    let choices: Vec<&str> = response_entry
+        .and_then(|entry| entry.get("options").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
+        .take(32)
+        .filter_map(|opt| opt.get("value").and_then(Value::as_str))
+        .filter_map(|v| valid_id(v).ok())
+        .collect();
+    let advertised: Vec<&str> = if !choices.is_empty() {
+        choices
+    } else {
+        observed
+            .map(|spec| spec.choices.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    };
+    if response_current != Some(effort) || observed_current != Some(effort) {
+        let reported = response_current.or(observed_current);
+        return Err(failure(
+            "ACP reasoning_effort",
+            format!(
+                "Configured reasoning_effort {effort:?}, but the agent reported {reported:?} (advertised values: {advertised:?}). Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch."
+            ),
+        ));
+    }
+    Ok(())
 }
