@@ -8,7 +8,7 @@
     "se-core": 31982,
     "se-store": 35888,
     "se": 29595,
-    "se-harness": 34407,
+    "se-harness": 34525,
     "se-native-proc": 18219,
     "se-state-files": 10923,
     "se-remote-host": 9048,
@@ -165,6 +165,6 @@
     "crates/se-host/src/remote/client": 342,
     "crates/se-host/src/process/status": 339,
     "crates/se-harness/src/tool_capture": 2408,
-    "crates/se-harness/src/pi_rpc": 3414
+    "crates/se-harness/src/pi_rpc": 3532
   }
 }

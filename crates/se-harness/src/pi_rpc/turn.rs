@@ -210,12 +210,26 @@ impl PiTurn {
         }
     }
 
-    pub fn seal(mut self, stop_reason: String) -> Result<CompletedTurn> {
-        let leftover = std::mem::take(&mut self.stream_text);
-        if !leftover.is_empty() {
-            self.push_assistant_text(leftover)?;
+    /// Flushes any buffered streaming text into a finalized assistant message.
+    /// Checks turn bounds before mutating `stream_text` so an overflow leaves
+    /// the active turn and its provisional text intact for interrupted capture.
+    pub fn flush_stream(&mut self) -> Result<()> {
+        if !self.stream_text.is_empty() {
+            let add = self.stream_text.len() + std::mem::size_of::<TurnItem>();
+            self.count(add)?;
+            let leftover = std::mem::take(&mut self.stream_text);
+            let index = self.messages.len();
+            self.messages.push(CapturedMessage {
+                role: "assistant".into(),
+                text: leftover,
+            });
+            self.order.push(TurnItem::Message { index });
         }
-        Ok(CompletedTurn {
+        Ok(())
+    }
+
+    pub fn into_completed(self, stop_reason: String) -> CompletedTurn {
+        CompletedTurn {
             request: self.request,
             input_key: self.input_key,
             input: self.input,
@@ -226,7 +240,7 @@ impl PiTurn {
             unrecognized: Vec::new(),
             order: self.order,
             stop_reason,
-        })
+        }
     }
 
     pub fn interrupted_prefix(&self) -> Value {
@@ -255,21 +269,26 @@ pub(super) fn extract_message_text(message: &Value) -> String {
     }
 }
 
+#[must_use]
 pub(super) struct AuditSlot {
+    max_text_bytes: usize,
     reserved_bytes: usize,
 }
 
 impl PiTurn {
     /// Reserves bounded byte and item capacity when a permission is admitted as
-    /// pending so later approval, denial, cancellation, or fast settlement can
-    /// commit the audit record infallibly.
+    /// pending so later approval, denial, cancellation, or deferred settlement
+    /// can commit the audit record infallibly.
     pub fn reserve_audit_slot(&mut self, max_text_bytes: usize) -> Result<AuditSlot> {
         let reserved_bytes = max_text_bytes
             .checked_add(std::mem::size_of::<TurnItem>())
             .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
         self.count(reserved_bytes)?;
         self.reserved_items = self.reserved_items.saturating_add(1);
-        Ok(AuditSlot { reserved_bytes })
+        Ok(AuditSlot {
+            max_text_bytes,
+            reserved_bytes,
+        })
     }
 
     pub fn release_audit_slot(&mut self, slot: AuditSlot) {
@@ -278,11 +297,9 @@ impl PiTurn {
     }
 
     pub fn commit_audit_slot(&mut self, slot: AuditSlot, approved: bool, detail: String) {
-        let actual = detail.len().saturating_add(std::mem::size_of::<TurnItem>());
-        self.bytes = self
-            .bytes
-            .saturating_sub(slot.reserved_bytes)
-            .saturating_add(actual.min(slot.reserved_bytes));
+        let detail = crate::tool_capture::redact::cap_utf8(&detail, slot.max_text_bytes);
+        let actual = detail.len() + std::mem::size_of::<TurnItem>();
+        self.bytes = self.bytes.saturating_sub(slot.reserved_bytes) + actual;
         self.reserved_items = self.reserved_items.saturating_sub(1);
         if approved {
             let index = self.approvals.len();
@@ -301,18 +318,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audit_slot_reserves_item_ceiling_before_commit_and_releases_cleanly() -> Result<()> {
+    fn audit_slot_reserves_item_ceiling_before_commit_and_enforces_byte_cap() -> Result<()> {
         let mut turn = PiTurn::new(1, "k".into(), "hi".into())?;
         for _ in 0..(MAX_TURN_ITEMS - 1) {
             turn.record_refusal("r".into())?;
         }
-        let slot = turn.reserve_audit_slot(256)?;
+        let slot = turn.reserve_audit_slot(16)?;
         assert!(turn.record_refusal("overflow".into()).is_err());
         turn.release_audit_slot(slot);
-        let slot2 = turn.reserve_audit_slot(256)?;
-        turn.commit_audit_slot(slot2, true, "approved".into());
+        let slot2 = turn.reserve_audit_slot(16)?;
+        turn.commit_audit_slot(slot2, true, "0123456789abcdefghijklmnopqrstuvwxyz".into());
         assert_eq!(turn.order.len(), MAX_TURN_ITEMS);
-        assert_eq!(turn.approvals.as_slice(), ["approved"]);
+        assert!(turn.approvals[0].len() <= 16);
         Ok(())
     }
 }

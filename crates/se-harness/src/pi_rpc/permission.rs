@@ -398,3 +398,11 @@ pub(super) struct PendingPermission {
     pub perm: PiPermission,
     pub delivery: PermissionDelivery,
 }
+
+impl PendingPermission {
+    pub fn view(&self) -> PermissionView {
+        let mut view = self.perm.view.clone();
+        view.response_uncertain = matches!(self.delivery, PermissionDelivery::Uncertain);
+        view
+    }
+}

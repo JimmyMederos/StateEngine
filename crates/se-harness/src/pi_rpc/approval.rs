@@ -1,11 +1,12 @@
 //! Owner approval resolution and pending-approval cancellation for Pi RPC
 //! sessions. Pending permissions hold a pre-reserved `AuditSlot` from admission
 //! and transition through `PermissionDelivery::Delivering` before wire writes
-//! so fast Pi settlement cannot race approval removal and audit commits are
-//! infallible.
+//! so settlement waits until wire confirmation and audit commits are infallible.
 use super::{
-    Session, failure,
-    permission::PermissionDelivery,
+    Session,
+    events::settle_active,
+    failure,
+    permission::{PendingPermission, PermissionDelivery},
     session::remaining,
     state::{Cancellation, ready},
     wait_until,
@@ -18,6 +19,11 @@ use crate::{
 use se_types::Result;
 use serde_json::{Map, json};
 
+enum DeliveryStart {
+    Started(String),
+    Skipped,
+}
+
 impl Session {
     pub async fn cancel(&self, cx: CallContext) -> Result<()> {
         let deadline = until(&cx)?;
@@ -28,7 +34,7 @@ impl Session {
             "input queue remains owned",
         )
         .await?;
-        let pending_ui: Vec<(u64, String, String)> = {
+        let pending_ui: Vec<(u64, String)> = {
             let mut state = self.lock()?;
             let Some(active) = state.phase.active_mut() else {
                 return Ok(());
@@ -44,19 +50,14 @@ impl Session {
                 .permissions
                 .iter()
                 .filter(|(_, p)| matches!(p.delivery, PermissionDelivery::Pending(_)))
-                .map(|(&id, p)| {
-                    (
-                        id,
-                        p.perm.ui_id.clone(),
-                        p.perm.describe_refusal("Cancelled before approval:"),
-                    )
-                })
+                .map(|(&id, p)| (id, p.perm.describe_refusal("Cancelled before approval:")))
                 .collect()
         };
-        for (id, ui_id, detail) in pending_ui {
-            if !self.begin_delivery(id, false, detail)? {
+        for (id, detail) in pending_ui {
+            let DeliveryStart::Started(ui_id) = self.begin_delivery(id, false, detail, false)?
+            else {
                 continue;
-            }
+            };
             let reply = json!({
                 "type": "extension_ui_response",
                 "id": ui_id,
@@ -78,6 +79,10 @@ impl Session {
                     return Err(err.error);
                 }
             }
+        }
+        if self.lock()?.phase.active().is_none() {
+            self.signal();
+            return Ok(());
         }
         let abort_res = match remaining(&cx, deadline) {
             Ok(rem) => self.connection.request("abort", Map::new(), rem).await,
@@ -131,46 +136,22 @@ impl Session {
             "input queue remains owned",
         )
         .await?;
-        let (ui_id, confirmed) = {
-            let mut state = self.lock()?;
+        let (confirmed, detail) = {
+            let state = self.lock()?;
             ready(&state)?;
             let active = state
                 .phase
-                .active_mut()
+                .active()
                 .ok_or_else(|| failure("Pi approval", "no active turn owns this approval"))?;
             let entry = active
                 .permissions
-                .get_mut(&id)
+                .get(&id)
                 .ok_or_else(|| failure("Pi approval", "approval request is not pending"))?;
-            let (confirmed, detail) = match decision {
-                ApprovalDecision::Approve => (true, entry.perm.describe_approval(reason)),
-                ApprovalDecision::Deny => {
-                    let note = reason
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|n| format!("Denied by Owner ({}):", crate::acp::sanitize_summary(n)))
-                        .unwrap_or_else(|| "Denied by Owner:".into());
-                    (false, entry.perm.describe_refusal(&note))
-                }
-            };
-            let prev = std::mem::replace(&mut entry.delivery, PermissionDelivery::Uncertain);
-            match prev {
-                PermissionDelivery::Pending(slot) => {
-                    entry.delivery = PermissionDelivery::Delivering {
-                        confirmed,
-                        detail,
-                        slot,
-                    };
-                }
-                other => {
-                    entry.delivery = other;
-                    return Err(failure(
-                        "Pi approval",
-                        "approval delivery is already uncertain; do not replay",
-                    ));
-                }
-            }
-            (entry.perm.ui_id.clone(), confirmed)
+            describe_decision(entry, decision, reason)
+        };
+        let DeliveryStart::Started(ui_id) = self.begin_delivery(id, confirmed, detail, true)?
+        else {
+            return Err(failure("Pi approval", "approval request is not pending"));
         };
         let rem = match remaining(&cx, deadline) {
             Ok(rem) => rem,
@@ -197,13 +178,30 @@ impl Session {
         }
     }
 
-    fn begin_delivery(&self, id: u64, confirmed: bool, detail: String) -> Result<bool> {
+    fn begin_delivery(
+        &self,
+        id: u64,
+        confirmed: bool,
+        detail: String,
+        strict: bool,
+    ) -> Result<DeliveryStart> {
         let mut state = self.lock()?;
+        if strict {
+            ready(&state)?;
+        }
         let Some(active) = state.phase.retained_turn_mut() else {
-            return Ok(false);
+            return if strict {
+                Err(failure("Pi approval", "no active turn owns this approval"))
+            } else {
+                Ok(DeliveryStart::Skipped)
+            };
         };
         let Some(entry) = active.permissions.get_mut(&id) else {
-            return Ok(false);
+            return if strict {
+                Err(failure("Pi approval", "approval request is not pending"))
+            } else {
+                Ok(DeliveryStart::Skipped)
+            };
         };
         let prev = std::mem::replace(&mut entry.delivery, PermissionDelivery::Uncertain);
         match prev {
@@ -213,41 +211,72 @@ impl Session {
                     detail,
                     slot,
                 };
-                Ok(true)
+                Ok(DeliveryStart::Started(entry.perm.ui_id.clone()))
             }
             other => {
                 entry.delivery = other;
-                Ok(false)
+                if strict {
+                    Err(failure(
+                        "Pi approval",
+                        "approval delivery is already uncertain; do not replay",
+                    ))
+                } else {
+                    Ok(DeliveryStart::Skipped)
+                }
             }
         }
     }
 
     fn finish_delivery(&self, id: u64) -> Result<()> {
         let mut state = self.lock()?;
-        if let Some(active) = state.phase.retained_turn_mut()
-            && let Some(entry) = active.permissions.remove(&id)
-            && let PermissionDelivery::Delivering {
-                confirmed,
-                detail,
-                slot,
-            } = entry.delivery
-        {
-            active.turn.commit_audit_slot(slot, confirmed, detail);
+        let deferred = if let Some(active) = state.phase.retained_turn_mut() {
+            if let Some(entry) = active.permissions.remove(&id) {
+                match entry.delivery {
+                    PermissionDelivery::Delivering {
+                        confirmed,
+                        detail,
+                        slot,
+                    } => active.turn.commit_audit_slot(slot, confirmed, detail),
+                    PermissionDelivery::Pending(slot) => active.turn.release_audit_slot(slot),
+                    PermissionDelivery::Uncertain => {}
+                }
+            }
+            if active.permissions.is_empty() {
+                active.deferred_settlement.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(aborted) = deferred {
+            settle_active(&self.connection, &mut state, aborted);
         }
         Ok(())
     }
 
     fn restore_pending_delivery(&self, id: u64) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(active) = state.phase.retained_turn_mut()
-            && let Some(entry) = active.permissions.get_mut(&id)
-        {
-            let prev = std::mem::replace(&mut entry.delivery, PermissionDelivery::Uncertain);
-            entry.delivery = match prev {
-                PermissionDelivery::Delivering { slot, .. } => PermissionDelivery::Pending(slot),
-                other => other,
+        if let Ok(mut state) = self.state.lock() {
+            let deferred = if let Some(active) = state.phase.retained_turn_mut() {
+                if let Some(entry) = active.permissions.get_mut(&id) {
+                    let prev =
+                        std::mem::replace(&mut entry.delivery, PermissionDelivery::Uncertain);
+                    entry.delivery = match prev {
+                        PermissionDelivery::Delivering { slot, .. } => {
+                            PermissionDelivery::Pending(slot)
+                        }
+                        other => other,
+                    };
+                }
+                active.deferred_settlement.take()
+            } else {
+                None
             };
+            if let Some(aborted) = deferred {
+                settle_active(&self.connection, &mut state, aborted);
+            }
         }
+        self.signal();
     }
 
     fn handle_delivery_error(&self, id: u64, err: &OfferFailure) {
@@ -256,13 +285,18 @@ impl Session {
             return;
         }
         if let Ok(mut state) = self.state.lock() {
-            if let Some(active) = state.phase.retained_turn_mut()
-                && let Some(entry) = active.permissions.get_mut(&id)
-            {
-                entry.perm.view.response_uncertain = true;
-                let prev = std::mem::replace(&mut entry.delivery, PermissionDelivery::Uncertain);
-                if let PermissionDelivery::Delivering { slot, .. } = prev {
-                    active.turn.release_audit_slot(slot);
+            if let Some(active) = state.phase.retained_turn_mut() {
+                active.deferred_settlement = None;
+                if let Some(entry) = active.permissions.get_mut(&id) {
+                    let prev =
+                        std::mem::replace(&mut entry.delivery, PermissionDelivery::Uncertain);
+                    match prev {
+                        PermissionDelivery::Delivering { slot, .. }
+                        | PermissionDelivery::Pending(slot) => {
+                            active.turn.release_audit_slot(slot);
+                        }
+                        PermissionDelivery::Uncertain => {}
+                    }
                 }
             }
             state.phase.fail(err.error.body.clone());
@@ -278,5 +312,23 @@ impl Session {
             active.cancelling = Cancellation::None;
         }
         self.signal();
+    }
+}
+
+fn describe_decision(
+    entry: &PendingPermission,
+    decision: ApprovalDecision,
+    reason: Option<&str>,
+) -> (bool, String) {
+    match decision {
+        ApprovalDecision::Approve => (true, entry.perm.describe_approval(reason)),
+        ApprovalDecision::Deny => {
+            let note = reason
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("Denied by Owner ({}):", crate::acp::sanitize_summary(n)))
+                .unwrap_or_else(|| "Denied by Owner:".into());
+            (false, entry.perm.describe_refusal(&note))
+        }
     }
 }

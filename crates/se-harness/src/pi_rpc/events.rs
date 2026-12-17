@@ -34,12 +34,17 @@ impl Session {
                 biased;
                 maybe = receiver.recv() => {
                     let Some(incoming) = maybe else {
+                        if let Ok(mut state) = self.lock() {
+                            state.flush_deferred_failure(true);
+                        }
                         self.mirror_transport_failure(true);
+                        self.signal();
                         break;
                     };
                     let outcome = self.handle_message(incoming.message).await;
                     if let Ok(mut state) = self.lock() {
                         state.processed = incoming.sequence;
+                        state.flush_deferred_failure(false);
                     }
                     if let Err(err) = outcome
                         && !self.closing.load(Ordering::Acquire)
@@ -143,7 +148,7 @@ impl Session {
                     state.current_mode = Some(level.to_owned());
                 }
             }
-            "agent_settled" => self.handle_agent_settled(&mut state, payload)?,
+            "agent_settled" => self.handle_agent_settled(&mut state, payload),
             "extension_error" => {
                 let msg = payload
                     .get("error")
@@ -157,60 +162,12 @@ impl Session {
         Ok(())
     }
 
-    fn handle_agent_settled(&self, state: &mut State, payload: &Value) -> Result<()> {
+    fn handle_agent_settled(&self, state: &mut State, payload: &Value) {
         let aborted = payload
             .get("aborted")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if let Some(active) = state.phase.active_mut() {
-            let has_unresolved = active.permissions.values().any(|entry| {
-                matches!(
-                    entry.delivery,
-                    PermissionDelivery::Pending(_) | PermissionDelivery::Uncertain
-                )
-            });
-            if has_unresolved {
-                state.phase.fail(
-                    failure(
-                        "Pi settlement",
-                        "Pi settled while tool permission requests remained unresolved",
-                    )
-                    .body,
-                );
-                return Ok(());
-            }
-            for (_, entry) in std::mem::take(&mut active.permissions) {
-                if let PermissionDelivery::Delivering {
-                    confirmed,
-                    detail,
-                    slot,
-                } = entry.delivery
-                {
-                    active.turn.commit_audit_slot(slot, confirmed, detail);
-                }
-            }
-            if !aborted && let Some(err_msg) = active.turn.last_error.as_deref() {
-                let sanitized = crate::acp::sanitize_summary(err_msg);
-                let err = if is_pi_auth_error(err_msg) {
-                    auth_failure("Pi turn", sanitized)
-                } else {
-                    failure("Pi turn", sanitized)
-                };
-                state.phase.fail(err.body);
-                return Ok(());
-            }
-        }
-        if let Some(active) = state.phase.take_active() {
-            let stop = if aborted || active.cancelling != Cancellation::None {
-                "cancelled"
-            } else {
-                "end_turn"
-            };
-            let completed = active.turn.seal(stop.into())?;
-            state.completed.push(completed);
-            self.connection.clear_live_stderr();
-        }
-        Ok(())
+        settle_active(&self.connection, state, aborted);
     }
 
     async fn handle_ui_request(&self, id: String, method: &str, payload: &Value) -> Result<()> {
@@ -376,4 +333,57 @@ fn extract_context_usage(
         used,
         Some(size),
     ))
+}
+
+pub(super) fn settle_active(connection: &super::Connection, state: &mut State, aborted: bool) {
+    let Some(active) = state.phase.active_mut() else {
+        return;
+    };
+    let has_unresolved = active.permissions.values().any(|entry| {
+        matches!(
+            entry.delivery,
+            PermissionDelivery::Pending(_) | PermissionDelivery::Uncertain
+        )
+    });
+    if has_unresolved {
+        state.phase.fail(
+            failure(
+                "Pi settlement",
+                "Pi settled while tool permission requests remained unresolved",
+            )
+            .body,
+        );
+        return;
+    }
+    if !active.permissions.is_empty() {
+        // Every remaining entry is `Delivering`; defer settlement until the
+        // in-flight wire write confirms or fails.
+        active.deferred_settlement = Some(aborted);
+        return;
+    }
+    if !aborted && let Some(err_msg) = active.turn.last_error.as_deref() {
+        let sanitized = crate::acp::sanitize_summary(err_msg);
+        let err = if is_pi_auth_error(err_msg) {
+            auth_failure("Pi turn", sanitized)
+        } else {
+            failure("Pi turn", sanitized)
+        };
+        state.phase.fail(err.body);
+        return;
+    }
+    if let Err(err) = active.turn.flush_stream() {
+        state.phase.fail(err.body);
+        return;
+    }
+    if let Some(active) = state.phase.take_active() {
+        let stop = if aborted || active.cancelling != Cancellation::None {
+            "cancelled"
+        } else {
+            "end_turn"
+        };
+        state
+            .completed
+            .push(active.turn.into_completed(stop.into()));
+        connection.clear_live_stderr();
+    }
 }

@@ -123,6 +123,22 @@ impl Session {
         self.signal();
     }
 
+    pub(super) fn defer_failure_after_queued(&self, body: ErrorBody) {
+        let target = self
+            .connection
+            .diagnostics()
+            .map(|d| d.events_queued)
+            .unwrap_or(0);
+        if let Ok(mut state) = self.state.lock() {
+            if state.processed >= target {
+                state.phase.fail(body);
+            } else if state.deferred_failure.is_none() {
+                state.deferred_failure = Some((target, body));
+            }
+        }
+        self.signal();
+    }
+
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
         Ok(self.lock()?.context)
     }
@@ -147,13 +163,13 @@ impl Session {
                 .map(|a| {
                     a.permissions
                         .values()
-                        .map(|p| p.perm.view.clone())
+                        .map(super::permission::PendingPermission::view)
                         .collect()
                 })
                 .unwrap_or_default(),
             completed: state.completed.iter().map(|c| c.request).collect(),
             provisional_text: retained.map(|a| a.turn.preview()),
-            failure: state.phase.failure().cloned().or(transport.failure),
+            failure: state.effective_failure().cloned().or(transport.failure),
             processed: state.processed,
         })
     }
@@ -338,6 +354,7 @@ impl Session {
             started: std::time::Instant::now(),
             permissions: BTreeMap::new(),
             cancelling: Cancellation::None,
+            deferred_settlement: None,
         });
         state.permission_refusal = None;
         Ok(id)
@@ -401,17 +418,22 @@ impl Session {
             Ok(data) => {
                 if data.get("disposition").and_then(Value::as_str) == Some("handled") {
                     if let Err(err) = self.synchronize(deadline).await {
-                        self.record_failure(err.body.clone());
+                        self.defer_failure_after_queued(err.body.clone());
                         return Err(OfferFailure::uncertain(err));
                     }
                     let mut state = self.lock().map_err(OfferFailure::uncertain)?;
+                    if let Some(active) = state.phase.active_mut()
+                        && let Err(err) = active.turn.flush_stream()
+                    {
+                        state.phase.fail(err.body.clone());
+                        drop(state);
+                        self.signal();
+                        return Err(OfferFailure::uncertain(err));
+                    }
                     if let Some(active) = state.phase.take_active() {
-                        state.completed.push(
-                            active
-                                .turn
-                                .seal("end_turn".into())
-                                .map_err(OfferFailure::uncertain)?,
-                        );
+                        state
+                            .completed
+                            .push(active.turn.into_completed("end_turn".into()));
                     }
                     drop(state);
                     self.signal();
@@ -419,8 +441,7 @@ impl Session {
                 Ok(id)
             }
             Err(err) => {
-                let _ = self.synchronize(deadline).await;
-                self.record_failure(err.body.clone());
+                self.defer_failure_after_queued(err.body.clone());
                 Err(OfferFailure::uncertain(err))
             }
         }
@@ -583,7 +604,7 @@ impl Session {
                 active
                     .permissions
                     .values()
-                    .map(|p| &p.perm.view)
+                    .map(super::permission::PendingPermission::view)
                     .collect::<Vec<_>>()
             );
             (active.turn.input_key.clone(), prefix)

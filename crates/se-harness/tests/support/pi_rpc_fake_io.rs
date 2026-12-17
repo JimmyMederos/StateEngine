@@ -19,12 +19,17 @@ use tokio::sync::Notify;
 
 pub type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+struct HeldWrite {
+    gate: Arc<Notify>,
+    fail: Option<(u32, &'static str)>,
+}
+
 pub struct FakeIoState {
     writes: Vec<Value>,
     stdout: VecDeque<StreamRead>,
     stderr: VecDeque<StreamRead>,
     fail_next_write: Option<(u32, &'static str)>,
-    hold_next_write: Option<Arc<Notify>>,
+    hold_next_write: Option<HeldWrite>,
     finished: bool,
     closed: bool,
 }
@@ -78,7 +83,24 @@ impl FakeIo {
     pub fn hold_next_write(&self) -> Arc<Notify> {
         let gate = Arc::new(Notify::new());
         if let Ok(mut s) = self.lock() {
-            s.hold_next_write = Some(gate.clone());
+            s.hold_next_write = Some(HeldWrite {
+                gate: gate.clone(),
+                fail: None,
+            });
+        }
+        gate
+    }
+    pub fn hold_next_write_and_fail(
+        &self,
+        completed_bytes: u32,
+        reason: &'static str,
+    ) -> Arc<Notify> {
+        let gate = Arc::new(Notify::new());
+        if let Ok(mut s) = self.lock() {
+            s.hold_next_write = Some(HeldWrite {
+                gate: gate.clone(),
+                fail: Some((completed_bytes, reason)),
+            });
         }
         gate
     }
@@ -175,8 +197,14 @@ impl ProviderIoPlatform for FakeIo {
                 s.hold_next_write.take()
             };
             self.write_notify.notify_waiters();
-            if let Some(gate) = hold {
+            if let Some(HeldWrite { gate, fail }) = hold {
                 gate.notified().await;
+                if let Some((completed, reason)) = fail {
+                    return Ok(StreamWrite {
+                        completed_bytes: completed,
+                        failure: Some(se_core::scope::unreadable("fake write", reason).body),
+                    });
+                }
             }
             Ok(StreamWrite {
                 completed_bytes: len,
@@ -386,4 +414,8 @@ pub async fn wait_until_cond(mut f: impl FnMut() -> Check<bool>) -> Check {
     })
     .await??;
     Ok(())
+}
+
+pub fn cx_with_timeout(timeout: Duration) -> Result<CallContext> {
+    Ok(CallContext::new(Generation::new(1)?, timeout))
 }

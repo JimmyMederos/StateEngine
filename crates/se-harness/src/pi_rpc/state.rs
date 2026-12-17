@@ -68,6 +68,7 @@ pub(super) struct ActiveTurn {
     pub started: std::time::Instant,
     pub permissions: BTreeMap<u64, PendingPermission>,
     pub cancelling: Cancellation,
+    pub deferred_settlement: Option<bool>,
 }
 
 #[derive(Default)]
@@ -157,12 +158,29 @@ pub(super) struct State {
     pub used_keys: BTreeSet<String>,
     pub next_permission: u64,
     pub processed: u64,
+    pub deferred_failure: Option<(u64, ErrorBody)>,
+}
+
+impl State {
+    pub(super) fn effective_failure(&self) -> Option<&ErrorBody> {
+        self.phase
+            .failure()
+            .or_else(|| self.deferred_failure.as_ref().map(|(_, b)| b))
+    }
+
+    pub(super) fn flush_deferred_failure(&mut self, drained: bool) {
+        if let Some((target, _)) = self.deferred_failure
+            && (drained || self.processed >= target)
+            && let Some((_, body)) = self.deferred_failure.take()
+        {
+            self.phase.fail(body);
+        }
+    }
 }
 
 pub(super) fn ready(state: &State) -> Result<()> {
     state
-        .phase
-        .failure()
+        .effective_failure()
         .map_or(Ok(()), |b| Err(SeError::from(b.clone())))
 }
 
