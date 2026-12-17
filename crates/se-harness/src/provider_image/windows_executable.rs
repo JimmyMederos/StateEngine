@@ -11,6 +11,7 @@ enum PackageImage {
     Vendor,
     DeclaredBin,
     OpenCodePlatform,
+    GrokPlatform,
 }
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -103,6 +104,12 @@ pub(crate) fn resolve_package(
             "OpenCode",
             PackageImage::OpenCodePlatform,
         ),
+        Some(Provider::Acp) if stem.eq_ignore_ascii_case("grok") => (
+            "grok",
+            &["@xai-official/grok"],
+            "Grok",
+            PackageImage::GrokPlatform,
+        ),
         _ => return Ok(None),
     };
     let mut launcher = file(path)?;
@@ -131,6 +138,7 @@ pub(crate) fn resolve_package(
             PackageImage::OpenCodePlatform => {
                 opencode_image(&package, package_name, command, &metadata)?
             }
+            PackageImage::GrokPlatform => grok_image(&package, command, &metadata)?,
         };
         if let Some(image) = image {
             return Ok(Some((image, Some(package))));
@@ -228,4 +236,68 @@ fn opencode_image(
             .iter()
             .map(move |suffix| base.join(format!("{prefix}-{suffix}/bin/opencode.exe")))
     }))
+}
+
+fn grok_image(
+    package: &Path,
+    command: &str,
+    metadata: &serde_json::Value,
+) -> io::Result<Option<PathBuf>> {
+    grok_image_with_homes(
+        package,
+        command,
+        metadata,
+        std::env::var_os("GROK_HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
+
+fn grok_image_with_homes(
+    package: &Path,
+    command: &str,
+    metadata: &serde_json::Value,
+    grok_home: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(image) = declared_image(package, command, metadata)? {
+        return Ok(Some(image));
+    }
+    let platform = if cfg!(target_arch = "x86_64") {
+        "grok-win32-x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "grok-win32-arm64"
+    } else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    for base in [
+        Some(package.join("node_modules/@xai-official")),
+        package.parent().map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        candidates.push(base.join(format!("{platform}/bin/grok.exe")));
+    }
+    if let Some(canonical) = grok_canonical_bin(grok_home, user_profile) {
+        candidates.push(canonical);
+    }
+    first_native_image(candidates)
+}
+
+/// Canonical `grok.exe` location written by `@xai-official/grok`'s postinstall
+/// script on Windows (`$GROK_HOME/bin/grok.exe`, else `$USERPROFILE/.grok/bin/grok.exe`).
+/// Non-absolute paths are ignored; an explicit non-empty `GROK_HOME` never falls
+/// back to `USERPROFILE`.
+pub(crate) fn grok_canonical_bin(
+    grok_home: Option<std::ffi::OsString>,
+    user_profile: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(home) = grok_home.filter(|v| !v.is_empty()) {
+        let dir = PathBuf::from(home);
+        return dir.is_absolute().then(|| dir.join("bin/grok.exe"));
+    }
+    let profile = user_profile.filter(|v| !v.is_empty())?;
+    let dir = PathBuf::from(profile);
+    dir.is_absolute().then(|| dir.join(".grok/bin/grok.exe"))
 }

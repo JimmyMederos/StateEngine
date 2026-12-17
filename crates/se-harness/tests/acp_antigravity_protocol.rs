@@ -10,8 +10,8 @@ use se_harness::{
     CallContext, HostFuture, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
     SessionIdentity, StreamRead, StreamWrite,
     acp::{
-        CapturedMessage, Connection, OpenRequest, PermissionPolicy, Session, WorkspaceAccess,
-        WorkspaceCheck,
+        CapturedMessage, Connection, OpenAuth, OpenRequest, PermissionPolicy, Session,
+        WorkspaceAccess, WorkspaceCheck,
     },
 };
 use se_types::{Generation, Result};
@@ -227,7 +227,7 @@ async fn open_with_auth_retries_once_on_32000_and_switches_auto_to_default() -> 
                 previous: None,
                 required_mode: "default",
                 unadvertised_http_mcp: false,
-                auth_method: Some("gemini-api-key"),
+                auth_method: OpenAuth::Advertised("gemini-api-key"),
             },
             c,
         )
@@ -367,7 +367,7 @@ async fn open_with_auth_retries_session_load_and_rejects_second_32000_or_auth_er
                 previous: Some(("agy-conv-2", expected)),
                 required_mode: "default",
                 unadvertised_http_mcp: false,
-                auth_method: Some("gemini-api-key"),
+                auth_method: OpenAuth::Advertised("gemini-api-key"),
             },
             c,
         )
@@ -424,7 +424,7 @@ async fn open_with_auth_retries_session_load_and_rejects_second_32000_or_auth_er
                 previous: None,
                 required_mode: "",
                 unadvertised_http_mcp: false,
-                auth_method: Some("agent-platform"),
+                auth_method: OpenAuth::Advertised("agent-platform"),
             },
             c2,
         )
@@ -461,7 +461,7 @@ async fn verify_second_32000_does_not_loop() -> Check {
                 previous: None,
                 required_mode: "",
                 unadvertised_http_mcp: false,
-                auth_method: Some("gemini-api-key"),
+                auth_method: OpenAuth::Advertised("gemini-api-key"),
             },
             c,
         )

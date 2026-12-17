@@ -142,20 +142,26 @@ fn env_truthy(settings: &se_config::config_policy::harness::InvocationSettings, 
 /// Choose a non-interactive ACP `authenticate` method backed by the harness's
 /// explicitly forwarded environment. Explicit `AGY_ADC_AUTH=true` takes priority
 /// over `GEMINI_API_KEY`; ambient `GOOGLE_CLOUD_*` variables alone never trigger
-/// ADC authentication. Never triggers interactive browser/terminal login flows.
+/// ADC authentication. For Grok Build, `XAI_API_KEY` selects `"xai.api_key"`
+/// even when `initialize.authMethods` omits it. Never triggers interactive
+/// browser or terminal login flows.
 fn select_env_auth_method(
+    harness: Option<&str>,
     advertised: &[String],
     settings: &se_config::config_policy::harness::InvocationSettings,
-) -> Option<&'static str> {
+) -> crate::acp::OpenAuth<'static> {
     if advertised.iter().any(|id| id == "agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
-        return Some("agent-platform");
+        return crate::acp::OpenAuth::Advertised("agent-platform");
     }
     if advertised.iter().any(|id| id == "gemini-api-key")
         && env_non_empty(settings, "GEMINI_API_KEY")
     {
-        return Some("gemini-api-key");
+        return crate::acp::OpenAuth::Advertised("gemini-api-key");
     }
-    None
+    if looks_like_grok(harness, advertised) && env_non_empty(settings, "XAI_API_KEY") {
+        return crate::acp::OpenAuth::AllowUnadvertised("xai.api_key");
+    }
+    crate::acp::OpenAuth::None
 }
 
 fn looks_like_antigravity(harness: Option<&str>, advertised_auth: &[String]) -> bool {
@@ -163,6 +169,27 @@ fn looks_like_antigravity(harness: Option<&str>, advertised_auth: &[String]) -> 
         || (advertised_auth.iter().any(|id| id == "oauth-personal")
             && advertised_auth.iter().any(|id| id == "gemini-api-key")
             && advertised_auth.iter().any(|id| id == "agent-platform"))
+}
+
+fn looks_like_grok(harness: Option<&str>, advertised_auth: &[String]) -> bool {
+    harness == Some("grok")
+        || advertised_auth
+            .iter()
+            .any(|id| matches!(id.as_str(), "grok.com" | "xai.api_key"))
+}
+
+fn open_auth_remedy(harness: Option<&str>, advertised_auth: &[String]) -> Option<&'static str> {
+    if looks_like_antigravity(harness, advertised_auth) {
+        Some(
+            "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.",
+        )
+    } else if looks_like_grok(harness, advertised_auth) {
+        Some(
+            "Sign in to Grok with `grok login` in your own terminal, or set XAI_API_KEY and restart the host, then retry launch.",
+        )
+    } else {
+        None
+    }
 }
 
 fn is_open_auth_failure(err: &SeError) -> bool {
@@ -280,7 +307,8 @@ impl AcpHarness {
             .to_str()
             .ok_or_else(|| error("protocol cwd is not UTF-8"))?;
         let auth_methods = session.auth_methods()?;
-        let auth_method = select_env_auth_method(&auth_methods, settings);
+        let auth_method =
+            select_env_auth_method(request.profile.harness.as_deref(), &auth_methods, settings);
         let conversation = match session
             .open_with_request(
                 crate::acp::OpenRequest {
@@ -297,11 +325,12 @@ impl AcpHarness {
         {
             Ok(conversation) => conversation,
             Err(mut err) => {
-                if looks_like_antigravity(request.profile.harness.as_deref(), &auth_methods)
-                    && is_open_auth_failure(&err)
+                if is_open_auth_failure(&err)
+                    && let Some(text) =
+                        open_auth_remedy(request.profile.harness.as_deref(), &auth_methods)
                 {
                     err.body = err.body.with_remedy(se_types::Remedy {
-                        text: "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.".into(),
+                        text: text.into(),
                         command: Some(se_types::Cmd::Manual),
                     });
                 }

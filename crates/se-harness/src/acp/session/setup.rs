@@ -2,6 +2,20 @@
 //! enforcement, model selection, and `thought_level` configuration.
 use super::*;
 
+/// Non-interactive ACP `authenticate` fallback attempted once when
+/// `session/new` or `session/load` fails with `-32000` (authentication required).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OpenAuth<'a> {
+    #[default]
+    None,
+    /// Retry with `method_id` only when `initialize.authMethods` advertises it.
+    Advertised(&'a str),
+    /// Retry with `method_id` even when `initialize.authMethods` omits it
+    /// (for example Grok Build, which omits `"xai.api_key"` unless an API base
+    /// URL flag is passed).
+    AllowUnadvertised(&'a str),
+}
+
 /// Parameters for opening or resuming an ACP session.
 pub struct OpenRequest<'a> {
     pub cwd: &'a str,
@@ -9,7 +23,7 @@ pub struct OpenRequest<'a> {
     pub previous: Option<(&'a str, Vec<CapturedMessage>)>,
     pub required_mode: &'a str,
     pub unadvertised_http_mcp: bool,
-    pub auth_method: Option<&'a str>,
+    pub auth_method: OpenAuth<'a>,
 }
 
 struct PreparedOpen {
@@ -39,7 +53,7 @@ impl Session {
                 previous,
                 required_mode,
                 unadvertised_http_mcp,
-                auth_method: None,
+                auth_method: OpenAuth::None,
             },
             cx,
         )
@@ -109,8 +123,11 @@ impl Session {
     }
 
     fn prepare_open(&self, request: OpenRequest<'_>) -> Result<PreparedOpen> {
-        if let Some(method_id) = request.auth_method {
-            valid_id(method_id)?;
+        match request.auth_method {
+            OpenAuth::None => {}
+            OpenAuth::Advertised(method_id) | OpenAuth::AllowUnadvertised(method_id) => {
+                valid_id(method_id)?;
+            }
         }
         let mut state = self.lock()?;
         ready(&state)?;
@@ -131,10 +148,15 @@ impl Session {
                 "The agent did not advertise authenticated HTTP MCP support. Set unadvertised_http_mcp = true in the selected [harnesses.NAME] entry to accept this agent's unadvertised HTTP MCP, or configure command and arguments in the selected [harnesses.NAME] entry, or providers.acp.command and acp.arguments for a legacy agent, to an ACP v1 agent with HTTP MCP support, then retry launch.",
             ));
         }
-        let retry_auth = request
-            .auth_method
-            .filter(|m| state.auth_methods.iter().any(|advertised| advertised == m))
-            .map(str::to_owned);
+        let retry_auth = match request.auth_method {
+            OpenAuth::None => None,
+            OpenAuth::Advertised(method_id) => state
+                .auth_methods
+                .iter()
+                .any(|advertised| advertised == method_id)
+                .then(|| method_id.to_owned()),
+            OpenAuth::AllowUnadvertised(method_id) => Some(method_id.to_owned()),
+        };
         let (method, params, provisional_conversation, loading, previous_id, retry_replay) =
             match request.previous {
                 Some((id, expected)) => {

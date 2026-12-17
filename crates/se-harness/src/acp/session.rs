@@ -16,7 +16,7 @@ use crate::CallContext;
 use replay::{ExpectedTurn, append, normalize_expected, same_history};
 use se_types::{ErrorBody, Result, SeError};
 use serde_json::{Value, json};
-pub use setup::OpenRequest;
+pub use setup::{OpenAuth, OpenRequest};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{

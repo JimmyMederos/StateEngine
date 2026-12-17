@@ -327,3 +327,81 @@ fn opencode_native_exe_takes_precedence_over_shim() -> Check {
         Ok(())
     })
 }
+
+#[test]
+fn grok_windows_shims_resolve_packaged_native_executable() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "node_modules/@xai-official/grok/package.json",
+            br#"{"name":"@xai-official/grok","version":"1.0.0-test","bin":{"grok":"bin/grok"}}"#,
+        )?;
+        let plat = if cfg!(target_arch = "aarch64") {
+            "grok-win32-arm64"
+        } else {
+            "grok-win32-x64"
+        };
+        let payload = put(
+            root,
+            &format!("node_modules/@xai-official/{plat}/bin/grok.exe"),
+            b"MZ native-header fixture",
+        )?;
+        let expected = if cfg!(windows) {
+            se_proc::canonicalize_path(&payload)?
+        } else {
+            payload
+        };
+        for extension in ["cmd", "ps1"] {
+            let shim = put(
+                root,
+                &format!("grok.{extension}"),
+                b"synthetic script launcher",
+            )?;
+            assert_eq!(
+                windows_executable::resolve(&shim, Some(Provider::Acp))?,
+                Some(expected.clone())
+            );
+            assert_eq!(
+                windows_executable::resolve(&root.join("grok"), Some(Provider::Acp))?,
+                Some(expected.clone())
+            );
+            fs::remove_file(shim)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn grok_native_exe_takes_precedence_over_shim_and_canonical_home_rules() -> Check {
+    fixture(|root| {
+        put(root, "grok.cmd", b"@echo off\n")?;
+        let image = put(root, "grok.exe", b"MZ native-header fixture")?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("grok"), Some(Provider::Acp))?,
+            Some(image)
+        );
+
+        let abs_home = root.join("custom-grok-home");
+        let abs_profile = root.join("user-profile");
+        assert_eq!(
+            windows_executable::grok_canonical_bin(
+                Some(abs_home.as_os_str().to_owned()),
+                Some(abs_profile.as_os_str().to_owned()),
+            ),
+            Some(abs_home.join("bin/grok.exe"))
+        );
+        assert_eq!(
+            windows_executable::grok_canonical_bin(
+                Some(std::ffi::OsString::from("relative/grok")),
+                Some(abs_profile.as_os_str().to_owned()),
+            ),
+            None,
+            "explicit non-absolute GROK_HOME must not fall back to USERPROFILE"
+        );
+        assert_eq!(
+            windows_executable::grok_canonical_bin(None, Some(abs_profile.as_os_str().to_owned()),),
+            Some(abs_profile.join(".grok/bin/grok.exe"))
+        );
+        Ok(())
+    })
+}
