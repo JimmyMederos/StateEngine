@@ -761,11 +761,40 @@ mode = ""
 [harnesses.grok.permissions.full]
 arguments = []
 mode = ""
+
+[profiles.full]
+sandbox = "workspace-write"
+preset = "full"
 "#,
     )?;
     assert_eq!(
         legacy.acp_settings(Some("grok"), "default")?.arguments,
         EXPECTED_GROK_ARGV
+    );
+    assert_eq!(
+        legacy.acp_settings(Some("grok"), "full")?.arguments,
+        EXPECTED_GROK_ARGV
+    );
+
+    let split_custom: ConfigFile = toml::from_str(
+        r#"
+version = 1
+
+[harnesses.grok]
+driver = "acp-stdio"
+command = "grok"
+arguments = ["--no-auto-update"]
+
+[harnesses.grok.permissions.default]
+arguments = ["agent", "stdio"]
+mode = ""
+"#,
+    )?;
+    assert_eq!(
+        split_custom
+            .acp_settings(Some("grok"), "default")?
+            .arguments,
+        vec!["--no-auto-update", "agent", "stdio"]
     );
 
     let custom: ConfigFile = toml::from_str(
