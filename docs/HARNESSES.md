@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity, Grok, and Hermes) apply
+that advertise a `thought_level` config option (such as Antigravity, Grok, Hermes, and Oh My Pi) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -125,6 +125,24 @@ and an empty stock `default`/`full` permission table automatically enforce
 `mode = "default"` and select models through ACP `session/set_model`); Hermes remains unavailable
 under `locked` because ordinary non-dangerous shell commands and web search run
 without prompting and Hermes loads user/project configuration, skills, and hooks.
+For Oh My Pi (`omp`) under `default` and `full`, StateEngine launches
+`omp acp --approval-mode always-ask` and enforces `mode = "default"` so write
+and command tools ask ACP permission by default rather than running under Oh My Pi's
+`yolo` default (unmodified legacy stock `[harnesses.omp]` entries saved by earlier
+versions with `command = "omp"` or a resolved absolute `omp` / `omp.exe` path,
+`arguments = ["acp"]`, empty `model_arguments`/`model_environment`, the stock
+10-variable `environment` allowlist, and an empty stock `default`/`full`
+permission table automatically upgrade to `--approval-mode always-ask` and
+`mode = "default"` without altering their environment allowlist). Both user
+(`~/.omp`) and project (`<repo>/.omp/config.yml`) `tools.approval` rules, as well
+as project extensions and tools, can still auto-approve tools under `default` and
+`full`. When any ACP harness returns `-32601` (Method not found) to
+`session/set_model` and advertises a valid `model` select config option (including
+Oh My Pi), StateEngine falls back to ACP `session/set_config_option` and verifies
+readback. Oh My Pi remains unavailable under `locked` because
+`--approval-mode always-ask` auto-allows read-tier tools, user or project
+`tools.approval` rules override `--approval-mode`, and Oh My Pi loads user and
+project extensions, skills, rules, and config.
 A protocol mode or saved StateEngine
 profile does not establish OS containment.
 

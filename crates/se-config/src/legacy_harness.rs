@@ -20,12 +20,45 @@ const HERMES_LEGACY_STOCK_ENV: [&str; 6] = [
     "OPENAI_BASE_URL",
 ];
 
-fn is_legacy_stock_hermes_env(environment: &[String]) -> bool {
-    environment.len() == HERMES_LEGACY_STOCK_ENV.len()
-        && HERMES_LEGACY_STOCK_ENV.iter().all(|expected| {
+const OMP_STOCK_ARGS: [&str; 3] = ["acp", "--approval-mode", "always-ask"];
+
+const OMP_LEGACY_STOCK_ENV: [&str; 10] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "PI_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
+    "OMP_PROFILE",
+];
+
+fn is_stock_omp_command(command: &str) -> bool {
+    if command == "omp" {
+        return true;
+    }
+    let bytes = command.as_bytes();
+    let is_abs = command.starts_with('/')
+        || command.starts_with(r"\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'));
+    if !is_abs {
+        return false;
+    }
+    let file_name = command.rsplit(['/', '\\']).next().unwrap_or("");
+    file_name == "omp" || file_name.eq_ignore_ascii_case("omp.exe")
+}
+
+fn is_exact_env_set(environment: &[String], expected: &[&str]) -> bool {
+    environment.len() == expected.len()
+        && expected.iter().all(|name| {
             environment
                 .iter()
-                .any(|actual| actual.eq_ignore_ascii_case(expected))
+                .any(|actual| actual.eq_ignore_ascii_case(name))
         })
 }
 
@@ -49,12 +82,26 @@ pub(crate) fn upgrade_stock_settings(
         && descriptor.arguments == ["acp"]
         && descriptor.model_arguments.is_empty()
         && descriptor.model_environment.as_deref() == Some("HERMES_MODEL")
-        && is_legacy_stock_hermes_env(&descriptor.environment)
+        && is_exact_env_set(&descriptor.environment, &HERMES_LEGACY_STOCK_ENV)
         && permission.arguments.is_empty()
         && permission.environment.is_empty()
         && permission.mode.is_empty()
     {
         settings.mode = "default".into();
         settings.model_environment = None;
+    } else if name == "omp"
+        && uses_stock_slot
+        && matches!(preset_name, "default" | "full")
+        && is_stock_omp_command(&descriptor.command)
+        && descriptor.arguments == ["acp"]
+        && descriptor.model_arguments.is_empty()
+        && descriptor.model_environment.is_none()
+        && is_exact_env_set(&descriptor.environment, &OMP_LEGACY_STOCK_ENV)
+        && permission.arguments.is_empty()
+        && permission.environment.is_empty()
+        && permission.mode.is_empty()
+    {
+        settings.arguments = OMP_STOCK_ARGS.into_iter().map(str::to_owned).collect();
+        settings.mode = "default".into();
     }
 }

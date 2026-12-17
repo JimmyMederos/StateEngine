@@ -1,6 +1,7 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
 use super::mode::{ModeOptionPolicy, apply_open_modes, update_config_options, update_mode};
 use super::*;
+use crate::acp::config_options::SelectOptionSlot;
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
         // Frames read while a reply to the agent is being written. Taking them
@@ -324,12 +325,21 @@ impl Session {
                 state.available_modes = None;
                 state.mode_mirror = None;
                 state.duplicate_mode_option = false;
-                state.thought_level = None;
+                state.thought_level = SelectOptionSlot::Absent;
+                state.model_option = SelectOptionSlot::Absent;
+                state.selected_model = None;
                 state.context = None;
                 state.replay.clear();
                 state.replay_bytes = 0;
                 return Ok(());
             }
+        }
+        if method == "session/set_model"
+            && let Err(ref err) = outcome
+            && crate::acp::wire::is_protocol_error(err, crate::acp::wire::METHOD_NOT_FOUND_CODE)
+            && self.lock()?.failure.is_none()
+        {
+            return Ok(());
         }
         let result = outcome?;
         let mut state = self.lock()?;

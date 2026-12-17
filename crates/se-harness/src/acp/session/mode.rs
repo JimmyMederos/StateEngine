@@ -1,5 +1,6 @@
 //! ACP session mode policy, Hermes mode-mirror verification, and `configOptions` parsing.
 use super::*;
+use crate::acp::config_options::{SelectOptionSlot, parse_select_options, sync_selected_model};
 
 pub(super) const MODE_LAUNCH_RECOVERY: &str = "Select an advertised mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered.";
 pub(super) const MODE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.";
@@ -90,18 +91,6 @@ pub(super) struct ConfigModeDetail {
 pub(super) enum ConfigModeOption {
     Absent,
     Present(ConfigModeDetail),
-}
-
-pub(super) fn parse_option_values(entry: &Value, cap: usize) -> Vec<String> {
-    entry
-        .get("options")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(cap)
-        .filter_map(|opt| opt.get("value").and_then(Value::as_str))
-        .filter_map(|v| valid_id(v).ok().map(str::to_owned))
-        .collect()
 }
 
 fn parse_complete_option_values(entry: &Value) -> Option<Vec<String>> {
@@ -253,41 +242,31 @@ pub(super) fn update_config_options(
     let options = match container.get("configOptions") {
         Some(Value::Array(items)) => items,
         other => {
-            if (other.is_some() || require_array)
-                && policy == ModeOptionPolicy::Enforce
-                && let Some(active) = state.mode_mirror.as_ref()
-            {
-                observe_mirror_value(state, active.kind, None)?;
+            if other.is_some() || require_array {
+                state.thought_level = SelectOptionSlot::Absent;
+                state.model_option = SelectOptionSlot::Absent;
+                if let Some(selected) = state.selected_model.as_mut() {
+                    selected.observed = None;
+                }
+                if policy == ModeOptionPolicy::Enforce
+                    && let Some(active) = state.mode_mirror.as_ref()
+                {
+                    observe_mirror_value(state, active.kind, None)?;
+                }
             }
             return Ok(ConfigModeOption::Absent);
         }
     };
+    let (found_thought, found_model) = parse_select_options(options);
     let track_hermes_edit = state.is_hermes_agent() || state.mode_mirror.is_some();
     let hermes_id = ModeMirror::HermesEditApproval.id();
-    let mut found_thought = None;
     let mut found_mode = ConfigModeOption::Absent;
     let mut saw_duplicate_mode = false;
-    for (idx, entry) in options.iter().enumerate() {
+    for entry in options {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             continue;
         };
         let category = entry.get("category").and_then(Value::as_str);
-        if idx < 64
-            && found_thought.is_none()
-            && (category == Some("thought_level") || id == "thought_level")
-            && let Ok(valid) = valid_id(id)
-        {
-            let current_value = entry
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .and_then(|v| valid_id(v).ok())
-                .map(str::to_owned);
-            found_thought = Some(ThoughtLevelOption {
-                id: valid.to_owned(),
-                current_value,
-                choices: parse_option_values(entry, 32),
-            });
-        }
         if category == Some("mode") || id == "mode" || (track_hermes_edit && id == hermes_id) {
             if !matches!(found_mode, ConfigModeOption::Absent) {
                 saw_duplicate_mode = true;
@@ -304,6 +283,10 @@ pub(super) fn update_config_options(
         }
     }
     state.thought_level = found_thought;
+    state.model_option = found_model;
+    if let Some(selected) = state.selected_model.as_mut() {
+        sync_selected_model(options, selected, &state.model_option);
+    }
     if saw_duplicate_mode {
         state.duplicate_mode_option = true;
         if policy == ModeOptionPolicy::Enforce {

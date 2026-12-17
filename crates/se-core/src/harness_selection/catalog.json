@@ -413,7 +413,9 @@
       "driver": "acp-stdio",
       "command": "omp",
       "arguments": [
-        "acp"
+        "acp",
+        "--approval-mode",
+        "always-ask"
       ],
       "environment": [
         "ANTHROPIC_API_KEY",
@@ -425,18 +427,19 @@
         "DEEPSEEK_API_KEY",
         "PI_CONFIG_DIR",
         "PI_CODING_AGENT_DIR",
-        "OMP_PROFILE"
+        "OMP_PROFILE",
+        "PI_PROFILE"
       ],
       "permissions": {
         "default": {
           "arguments": [],
           "environment": {},
-          "mode": ""
+          "mode": "default"
         },
         "full": {
           "arguments": [],
           "environment": {},
-          "mode": ""
+          "mode": "default"
         }
       }
     },
