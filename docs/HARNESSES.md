@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity and Grok) apply
+that advertise a `thought_level` config option (such as Antigravity, Grok, and Hermes) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -116,7 +116,14 @@ set in the forwarded environment, StateEngine automatically authenticates with
 `xai.api_key` (API-key billing); OIDC single sign-on sessions (`GROK_OIDC_ISSUER`)
 stay on `grok login` rather than switching to API-key billing. Grok remains unavailable under `locked`
 because its built-in allowlist auto-runs `mkdir`, `touch`, and `web_search`
-and loads user/project configuration and hooks.
+and loads user/project configuration and hooks. For Hermes under `default` and
+`full`, StateEngine enforces `mode = "default"` (`edit_approval_policy = "ask"`)
+via ACP `session/set_mode` so file writes and multi-file patches ask permission
+(unmodified stock `[harnesses.hermes]` entries saved by earlier versions with
+`arguments = ["acp"]` and an empty mode automatically enforce `mode = "default"`
+and select models through ACP `session/set_model`); Hermes remains unavailable
+under `locked` because ordinary non-dangerous shell commands and web search run
+without prompting and Hermes loads user/project configuration, skills, and hooks.
 A protocol mode or saved StateEngine
 profile does not establish OS containment.
 

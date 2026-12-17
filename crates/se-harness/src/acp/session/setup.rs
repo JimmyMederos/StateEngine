@@ -293,6 +293,9 @@ impl Session {
                 drop(state);
                 return Err(self.fail_and_return(err));
             }
+            if let Some(disjoint) = state.disjoint_config_mode.as_mut() {
+                disjoint.observed_during_switch = None;
+            }
             state.mode_policy = ModePolicy::Switching {
                 target: required.clone(),
                 saw_mismatch: None,
@@ -316,39 +319,14 @@ impl Session {
                 if let Err(err) = self.synchronize(until).await {
                     return Err(self.fail_and_return(err));
                 }
-                let mut state = self.lock()?;
-                ready(&state)?;
-                let response_mode = result
-                    .pointer("/modes/currentModeId")
-                    .and_then(Value::as_str);
-                let update_mismatch = match &state.mode_policy {
-                    ModePolicy::Switching { saw_mismatch, .. } => saw_mismatch.clone(),
-                    _ => None,
+                let outcome = {
+                    let mut state = self.lock()?;
+                    ready(&state)?;
+                    finish_mode_switch(&mut state, &result, required)
                 };
-                if let Some(got) = response_mode
-                    && got != required
-                {
-                    let err = failure(
-                        "ACP policy",
-                        format!(
-                            "Configured native mode {required:?}, but the agent reported {got:?} after session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
-                        ),
-                    );
-                    drop(state);
+                if let Err(err) = outcome {
                     return Err(self.fail_and_return(err));
                 }
-                if let Some(drifted) = update_mismatch {
-                    let err = failure(
-                        "ACP policy",
-                        format!(
-                            "Configured native mode {required:?}, but the agent emitted mode {drifted:?} during session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
-                        ),
-                    );
-                    drop(state);
-                    return Err(self.fail_and_return(err));
-                }
-                state.current_mode = Some(required.clone());
-                state.mode_policy = ModePolicy::Enforced { required };
                 Ok(())
             }
             Err(err) => {
@@ -576,9 +554,156 @@ pub(super) enum ModeOptionPolicy {
     Enforce,
 }
 
+pub(super) struct ConfigModeDetail {
+    pub id: String,
+    pub current_value: Option<String>,
+    pub choices: Vec<String>,
+}
+
 pub(super) enum ConfigModeOption {
     Absent,
-    Present(Option<String>),
+    Present(ConfigModeDetail),
+}
+
+fn finish_mode_switch(state: &mut State, result: &Value, required: String) -> Result<()> {
+    let response_mode = result
+        .pointer("/modes/currentModeId")
+        .and_then(Value::as_str);
+    if let Some(got) = response_mode
+        && got != required
+    {
+        return Err(failure(
+            "ACP policy",
+            format!(
+                "Configured native mode {required:?}, but the agent reported {got:?} after session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
+            ),
+        ));
+    }
+    if let ModePolicy::Switching {
+        saw_mismatch: Some(drifted),
+        ..
+    } = &state.mode_policy
+    {
+        return Err(failure(
+            "ACP policy",
+            format!(
+                "Configured native mode {required:?}, but the agent emitted mode {drifted:?} during session/set_mode. Select its reported mode or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, then retry launch. No input was offered."
+            ),
+        ));
+    }
+    if let Some(disjoint) = state.disjoint_config_mode.as_mut() {
+        match disjoint.observed_during_switch.take() {
+            Some(None) => {
+                let id = disjoint.id.clone();
+                return Err(failure(
+                    "ACP policy",
+                    format!(
+                        "Configured native mode {required:?}, but the agent cleared mode config option {id:?} during session/set_mode."
+                    ),
+                ));
+            }
+            Some(Some(val)) => disjoint.expected = Some(val),
+            None => disjoint.expected = None,
+        }
+    }
+    state.current_mode = Some(required.clone());
+    state.mode_policy = ModePolicy::Enforced { required };
+    Ok(())
+}
+
+pub(super) fn is_disjoint_mode_namespace(
+    mode: &str,
+    available_modes: Option<&[String]>,
+    config_mode: &ConfigModeDetail,
+) -> bool {
+    let Some(avail) = available_modes else {
+        return false;
+    };
+    let Some(current) = config_mode.current_value.as_deref() else {
+        return false;
+    };
+    !avail.is_empty()
+        && !config_mode.choices.is_empty()
+        && avail.iter().any(|a| a == mode)
+        && config_mode.choices.iter().any(|c| c == current)
+        && !config_mode
+            .choices
+            .iter()
+            .any(|c| avail.iter().any(|a| a == c))
+}
+
+fn observe_disjoint_config_mode(state: &mut State, value: Option<&str>) -> Result<()> {
+    if let Some(v) = value {
+        valid_id(v)?;
+    }
+    let Some(disjoint) = state.disjoint_config_mode.as_mut() else {
+        return Ok(());
+    };
+    match &state.mode_policy {
+        ModePolicy::Unconstrained => {
+            disjoint.expected = value.map(str::to_owned);
+        }
+        ModePolicy::Switching { .. } => {
+            disjoint.observed_during_switch = Some(value.map(str::to_owned));
+        }
+        ModePolicy::Enforced { required } => {
+            let Some(observed) = value else {
+                return Err(failure(
+                    "ACP policy",
+                    format!(
+                        "Configured native mode {required:?}, but the agent cleared mode config option {:?}.",
+                        disjoint.id
+                    ),
+                ));
+            };
+            match disjoint.expected.as_deref() {
+                None => disjoint.expected = Some(observed.to_owned()),
+                Some(expected) if expected == observed => {}
+                Some(expected) => {
+                    return Err(failure(
+                        "ACP policy",
+                        format!(
+                            "Configured native mode {required:?}, but mode config option {:?} changed from {expected:?} to {observed:?}.",
+                            disjoint.id
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_select_choices(entry: &Value) -> Vec<String> {
+    entry
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(32)
+        .filter_map(|opt| opt.get("value").and_then(Value::as_str))
+        .filter_map(|v| valid_id(v).ok().map(str::to_owned))
+        .collect()
+}
+
+fn parse_strict_mode_choices(entry: &Value) -> Vec<String> {
+    let Some(items) = entry.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if items.is_empty() || items.len() > 64 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(v) = item.get("value").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        let Ok(valid) = valid_id(v) else {
+            return Vec::new();
+        };
+        out.push(valid.to_owned());
+    }
+    out
 }
 
 pub(super) fn update_config_options(
@@ -605,37 +730,48 @@ pub(super) fn update_config_options(
                 .and_then(Value::as_str)
                 .and_then(|v| valid_id(v).ok())
                 .map(str::to_owned);
-            let choices = entry
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(32)
-                .filter_map(|opt| opt.get("value").and_then(Value::as_str))
-                .filter_map(|v| valid_id(v).ok().map(str::to_owned))
-                .collect();
             found_thought = Some(ThoughtLevelOption {
                 id: valid.to_owned(),
                 current_value,
-                choices,
+                choices: parse_select_choices(entry),
             });
         }
-        if matches!(found_mode, ConfigModeOption::Absent)
-            && (category == Some("mode") || id == "mode")
-        {
-            found_mode = ConfigModeOption::Present(
-                entry
+        if category == Some("mode") || id == "mode" {
+            if !matches!(found_mode, ConfigModeOption::Absent) {
+                return Err(failure(
+                    "ACP session",
+                    "response configOptions contains duplicate mode entries",
+                ));
+            }
+            found_mode = ConfigModeOption::Present(ConfigModeDetail {
+                id: id.to_owned(),
+                current_value: entry
                     .get("currentValue")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-            );
+                choices: parse_strict_mode_choices(entry),
+            });
         }
     }
     state.thought_level = found_thought;
-    if policy == ModeOptionPolicy::Enforce
-        && let ConfigModeOption::Present(mode) = &found_mode
-    {
-        observe_mode(state, mode.as_deref())?;
+    if policy == ModeOptionPolicy::Enforce {
+        match &found_mode {
+            ConfigModeOption::Present(mode) => {
+                if state
+                    .disjoint_config_mode
+                    .as_ref()
+                    .is_some_and(|d| d.id == mode.id)
+                {
+                    observe_disjoint_config_mode(state, mode.current_value.as_deref())?;
+                } else {
+                    observe_mode(state, mode.current_value.as_deref())?;
+                }
+            }
+            ConfigModeOption::Absent if state.disjoint_config_mode.is_some() => {
+                observe_disjoint_config_mode(state, None)?;
+            }
+            ConfigModeOption::Absent => {}
+        }
     }
     Ok(found_mode)
 }

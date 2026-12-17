@@ -125,6 +125,18 @@ struct ThoughtLevelOption {
     choices: Vec<String>,
 }
 
+/// Tracks a `configOptions` entry with `category == "mode"` whose advertised
+/// option namespace is strictly disjoint from `modes.availableModes` (for
+/// example Hermes Agent's `edit_approval_policy` values `ask` /
+/// `workspace_session` / `session` alongside `modes` `default` /
+/// `accept_edits` / `dont_ask`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DisjointConfigMode {
+    id: String,
+    expected: Option<String>,
+    observed_during_switch: Option<Option<String>>,
+}
+
 #[derive(Default)]
 struct State {
     permission_refusal: Option<PermissionRefusal>,
@@ -133,6 +145,7 @@ struct State {
     mode_policy: ModePolicy,
     current_mode: Option<String>,
     available_modes: Option<Vec<String>>,
+    disjoint_config_mode: Option<DisjointConfigMode>,
     thought_level: Option<ThoughtLevelOption>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,

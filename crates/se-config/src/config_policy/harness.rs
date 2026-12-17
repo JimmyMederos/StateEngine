@@ -205,14 +205,33 @@ impl ConfigFile {
             arguments.extend(permission.arguments.clone());
             arguments
         };
+        let stock_permission = explicit.is_none() || matches!(profile, "default" | "full");
+        let legacy_stock_hermes = name == "hermes"
+            && descriptor.arguments == ["acp"]
+            && permission.arguments.is_empty()
+            && permission.mode.is_empty()
+            && matches!(preset_name, "default" | "full")
+            && stock_permission;
+        let mode = if legacy_stock_hermes {
+            "default".into()
+        } else {
+            permission.mode.clone()
+        };
+        let model_environment = if legacy_stock_hermes
+            && descriptor.model_environment.as_deref() == Some("HERMES_MODEL")
+        {
+            None
+        } else {
+            descriptor.model_environment.clone()
+        };
         Ok(InvocationSettings {
             arguments,
             model_arguments: descriptor.model_arguments.clone(),
             environment: descriptor.environment.clone(),
             values: permission.environment.clone(),
-            model_environment: descriptor.model_environment.clone(),
+            model_environment,
             unadvertised_http_mcp: descriptor.unadvertised_http_mcp,
-            mode: permission.mode.clone(),
+            mode,
         })
     }
 }

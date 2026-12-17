@@ -1,5 +1,8 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
-use super::setup::{ConfigModeOption, ModeOptionPolicy, update_config_options, update_mode};
+use super::setup::{
+    ConfigModeOption, ModeOptionPolicy, is_disjoint_mode_namespace, update_config_options,
+    update_mode,
+};
 use super::*;
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
@@ -322,6 +325,7 @@ impl Session {
                 state.open = OpenPhase::Idle;
                 state.current_mode = None;
                 state.available_modes = None;
+                state.disjoint_config_mode = None;
                 state.thought_level = None;
                 state.context = None;
                 state.replay.clear();
@@ -512,22 +516,40 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
                 .filter_map(|id| valid_id(id).ok().map(str::to_owned))
                 .collect()
         });
-    let config_mode = match update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)? {
-        ConfigModeOption::Present(value) => value,
-        ConfigModeOption::Absent => None,
-    };
-    if let Some(cm) = config_mode.as_deref() {
-        valid_id(cm)?;
-        if let Some(m) = mode
-            && m != cm
-        {
-            return Err(failure(
-                "ACP session",
-                "response modes and mode config option disagree",
-            ));
+    state.disjoint_config_mode = None;
+    let config_mode = update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)?;
+    state.current_mode = match (mode, config_mode) {
+        (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),
+        (None, ConfigModeOption::Absent) => None,
+        (None, ConfigModeOption::Present(cm)) => {
+            if let Some(value) = cm.current_value.as_deref() {
+                valid_id(value)?;
+            }
+            cm.current_value
         }
-    }
-    state.current_mode = mode.map(str::to_owned).or(config_mode);
+        (Some(m), ConfigModeOption::Present(cm)) => {
+            if let Some(value) = cm.current_value.as_deref() {
+                valid_id(value)?;
+            }
+            if cm.current_value.as_deref() == Some(m) {
+                Some(m.to_owned())
+            } else if valid_id(&cm.id).is_ok()
+                && is_disjoint_mode_namespace(m, state.available_modes.as_deref(), &cm)
+            {
+                state.disjoint_config_mode = Some(DisjointConfigMode {
+                    id: cm.id,
+                    expected: cm.current_value,
+                    observed_during_switch: None,
+                });
+                Some(m.to_owned())
+            } else {
+                return Err(failure(
+                    "ACP session",
+                    "response modes and mode config option disagree",
+                ));
+            }
+        }
+    };
     state.replay.clear();
     state.replay_bytes = 0;
     state.open = OpenPhase::Established { conversation };

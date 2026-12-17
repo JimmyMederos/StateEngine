@@ -183,6 +183,10 @@ fn looks_like_grok(harness: Option<&str>, advertised_auth: &[String]) -> bool {
             .any(|id| matches!(id.as_str(), "grok.com" | "xai.api_key"))
 }
 
+fn looks_like_hermes(harness: Option<&str>, advertised_auth: &[String]) -> bool {
+    harness == Some("hermes") || advertised_auth.iter().any(|id| id == "hermes-setup")
+}
+
 fn open_auth_remedy(harness: Option<&str>, advertised_auth: &[String]) -> Option<&'static str> {
     if looks_like_antigravity(harness, advertised_auth) {
         Some(
@@ -191,6 +195,10 @@ fn open_auth_remedy(harness: Option<&str>, advertised_auth: &[String]) -> Option
     } else if looks_like_grok(harness, advertised_auth) {
         Some(
             "Sign in to Grok with `grok login` in your own terminal, or set XAI_API_KEY and restart the host, then retry launch.",
+        )
+    } else if looks_like_hermes(harness, advertised_auth) {
+        Some(
+            "Configure a provider for Hermes with `hermes model` (or `hermes acp --setup`) in your own terminal, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY and restart the host, then retry launch.",
         )
     } else {
         None

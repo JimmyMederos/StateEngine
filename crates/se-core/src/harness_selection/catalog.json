@@ -92,23 +92,27 @@
       "environment": [
         "HERMES_HOME",
         "HERMES_MODEL",
+        "HERMES_INFERENCE_PROVIDER",
         "OPENROUTER_API_KEY",
+        "OPENROUTER_BASE_URL",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
-        "OPENAI_BASE_URL"
+        "OPENAI_BASE_URL",
+        "CUSTOM_BASE_URL",
+        "GEMINI_API_KEY",
+        "XAI_API_KEY"
       ],
-      "model_environment": "HERMES_MODEL",
       "unadvertised_http_mcp": true,
       "permissions": {
         "default": {
           "arguments": [],
           "environment": {},
-          "mode": ""
+          "mode": "default"
         },
         "full": {
           "arguments": [],
           "environment": {},
-          "mode": ""
+          "mode": "default"
         }
       }
     },
