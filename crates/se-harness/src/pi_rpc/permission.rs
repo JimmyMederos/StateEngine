@@ -329,3 +329,49 @@ impl PiPermission {
         }
     }
 }
+
+pub(super) enum PiMcpKind {
+    OwnedStateEngine,
+    ExternalOrDecoy,
+    NotMcp,
+}
+
+fn is_bare_se_tool(rest: &str) -> bool {
+    rest.len() > "stateengine_".len()
+        && rest.starts_with("stateengine_")
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+impl PiPermission {
+    /// Classifies MCP tools against this launch's unique `se_<hex>` server
+    /// name so a user-configured `"stateengine"` server in `~/.pi/agent/mcp.json`
+    /// cannot match the legacy static prefix in `acp::permission`.
+    pub(super) fn classify_mcp(&self, expected_server: &str) -> PiMcpKind {
+        let title = self
+            .tool
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let owned_prefix = format!("mcp__{expected_server}__");
+        if let Some(rest) = title.strip_prefix(&owned_prefix) {
+            return if is_bare_se_tool(rest) {
+                PiMcpKind::OwnedStateEngine
+            } else {
+                PiMcpKind::ExternalOrDecoy
+            };
+        }
+        if title.starts_with("mcp__")
+            || title.starts_with("mcp_")
+            || title.starts_with("stateengine/")
+            || title.starts_with("stateengine:")
+            || title.starts_with("stateengine.")
+            || title.starts_with("stateengine_")
+        {
+            return PiMcpKind::ExternalOrDecoy;
+        }
+        PiMcpKind::NotMcp
+    }
+}

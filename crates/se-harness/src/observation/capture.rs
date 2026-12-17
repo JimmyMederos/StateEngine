@@ -150,11 +150,19 @@ fn verify(evidence: &SourceEvidence, deadline: Instant) -> Result<()> {
 // Structured protocol facts are committed by the owned adapter, not a vendor file.
 // A later load still has to match the complete committed text before new input.
 fn verify_acp(plan: &AgentObservationPlan, evidence: &SourceEvidence) -> Result<()> {
-    if evidence.path.is_some() || evidence.length == 0 || evidence.sha256.is_none() {
+    if evidence.length == 0 || evidence.sha256.is_none() {
         return Err(invalid("the original complete structured protocol range"));
     }
     let source: serde_json::Value = serde_json::from_slice(&evidence.incarnation)
         .map_err(|_| invalid("the original protocol binding"))?;
+    let expected_path: Option<se_types::NativePath> = source
+        .get("transcript_path")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|_| invalid("the original protocol transcript path"))?;
+    if evidence.path != expected_path {
+        return Err(invalid("the original complete structured protocol range"));
+    }
     let identity = plan
         .identity
         .as_ref()

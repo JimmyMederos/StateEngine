@@ -402,6 +402,25 @@ fn pi_default_executes_real_guard_approves_outside_and_resumes() -> Check {
 
 #[cfg(target_os = "linux")]
 fn verify_pi_resume_and_forget(home: &Path, repo: &Path, bin: &Path, trace_path: &Path) -> Check {
+    let (code, st_out, st_err) = se_cmd(home, repo, bin, &["status", "--json"])?;
+    assert_eq!(code, 0, "status after stop failed:\n{st_out}\n{st_err}");
+    assert!(
+        !st_out.contains("unverifiable"),
+        "stopped Pi conversation must verify cleanly in se status, got:\n{st_out}"
+    );
+    let st: Value = serde_json::from_str(&st_out)?;
+    let main_row = st["agents"]["items"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|a| a["name"] == "main"))
+        .ok_or_else(|| format!("missing main agent in se status:\n{st_out}"))?;
+    assert_eq!(
+        main_row["conversation"]["state"], "saved",
+        "stopped Pi conversation must report saved:\n{main_row}"
+    );
+    assert_eq!(
+        main_row["resume"]["ready"], true,
+        "stopped Pi conversation must report resume.ready == true:\n{main_row}"
+    );
     let (code, out, err) = se_cmd(
         home,
         repo,

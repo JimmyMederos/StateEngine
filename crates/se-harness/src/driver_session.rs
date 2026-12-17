@@ -170,3 +170,25 @@ pub(crate) fn attach_replay(
         se_types::Read::Unknown { what } => Err(err(what)),
     }
 }
+
+pub(crate) fn encode_incarnation(
+    session: &DriverSession,
+    request: &crate::HarnessRequest,
+    conversation: &se_types::ProviderSessionId,
+    record: &se_proc::ProcessRecord,
+) -> Result<Vec<u8>> {
+    let mut obj = serde_json::json!({
+        "schema": "se.acp-completed-source/v1",
+        "project": request.identity.project,
+        "agent": request.identity.agent,
+        "session": request.identity.session,
+        "conversation": conversation,
+        "lifecycle": record.lifecycle,
+        "root": record.root,
+        "owner": record.owner,
+    });
+    if let Some(path) = session.observe()?.transcript_path {
+        obj["transcript_path"] = serde_json::json!(path);
+    }
+    serde_json::to_vec(&obj).map_err(|e| se_core::scope::unreadable("ACP binding", &e.to_string()))
+}

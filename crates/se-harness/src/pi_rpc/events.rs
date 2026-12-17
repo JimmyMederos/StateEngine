@@ -4,7 +4,7 @@
 //! `Session::synchronize` / `close` never deadlock.
 use super::{
     Incoming, Message, auth_failure, failure,
-    permission::PiPermission,
+    permission::{PiMcpKind, PiPermission},
     session::Session,
     state::{Cancellation, State, ready},
     wire::is_pi_auth_error,
@@ -25,17 +25,45 @@ const MAX_PENDING_PERMISSIONS: usize = 32;
 
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
-        while let Some(incoming) = receiver.recv().await {
-            let outcome = self.handle_message(incoming.message).await;
-            if let Ok(mut state) = self.lock() {
-                state.processed = incoming.sequence;
+        let mut transport_updates = self.connection.subscribe();
+        let mut transport_open = true;
+        loop {
+            tokio::select! {
+                maybe = receiver.recv() => {
+                    let Some(incoming) = maybe else {
+                        self.mirror_transport_failure();
+                        break;
+                    };
+                    let outcome = self.handle_message(incoming.message).await;
+                    if let Ok(mut state) = self.lock() {
+                        state.processed = incoming.sequence;
+                    }
+                    if let Err(err) = outcome
+                        && !self.closing.load(Ordering::Acquire)
+                    {
+                        self.record_failure(err.body);
+                    }
+                    self.signal();
+                }
+                changed = transport_updates.changed(), if transport_open => {
+                    if changed.is_err() {
+                        transport_open = false;
+                    }
+                    self.mirror_transport_failure();
+                    self.signal();
+                }
             }
-            if let Err(err) = outcome
-                && !self.closing.load(Ordering::Acquire)
-            {
-                let _ = self.fail(err.body);
-            }
-            self.signal();
+        }
+    }
+
+    fn mirror_transport_failure(&self) {
+        if self.closing.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(diag) = self.connection.diagnostics()
+            && let Some(body) = diag.failure
+        {
+            self.record_failure(body);
         }
     }
 
@@ -191,9 +219,27 @@ impl Session {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut perm = PiPermission::from_guard_message(0, id.clone(), message);
-        let ws = perm.check_workspace(&self.client, self.policy).await;
-        perm.prioritized_targets = ws.outside_targets;
-        let decision = self.policy.decide_with_workspace(&perm.tool, ws.check);
+        let decision = match perm.classify_mcp(&self.mcp_server_name) {
+            PiMcpKind::OwnedStateEngine => match self.policy {
+                PermissionPolicy::Refuse => Err("Refused by non-interactive permission policy:"),
+                PermissionPolicy::NeverAsk
+                | PermissionPolicy::Preset(_)
+                | PermissionPolicy::PresetWithApproval(_) => Ok(()),
+            },
+            PiMcpKind::ExternalOrDecoy => match self.policy {
+                PermissionPolicy::NeverAsk => Ok(()),
+                PermissionPolicy::Refuse
+                | PermissionPolicy::Preset(_)
+                | PermissionPolicy::PresetWithApproval(_) => {
+                    Err("External MCP tool requires approval:")
+                }
+            },
+            PiMcpKind::NotMcp => {
+                let ws = perm.check_workspace(&self.client, self.policy).await;
+                perm.prioritized_targets = ws.outside_targets;
+                self.policy.decide_with_workspace(&perm.tool, ws.check)
+            }
+        };
         let immediate = self.admit_permission_decision(perm, decision)?;
         self.signal();
         if let Some(confirmed) = immediate {

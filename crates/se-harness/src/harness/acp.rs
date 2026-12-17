@@ -469,17 +469,12 @@ impl Harness for AcpHarness {
                 }
             };
             let conversation = ProviderSessionId::new(conversation)?;
-            let incarnation = serde_json::to_vec(&json!({
-                "schema": "se.acp-completed-source/v1",
-                "project": request.identity.project,
-                "agent": request.identity.agent,
-                "session": request.identity.session,
-                "conversation": conversation,
-                "lifecycle": attach.record.lifecycle,
-                "root": attach.record.root,
-                "owner": attach.record.owner
-            }))
-            .map_err(error)?;
+            let incarnation = crate::driver_session::encode_incarnation(
+                &binding.session,
+                &request,
+                &conversation,
+                &attach.record,
+            )?;
             *binding
                 .incarnation
                 .lock()

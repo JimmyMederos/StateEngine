@@ -1,25 +1,15 @@
 //! In-process protocol tests for the native Pi RPC (`pi --mode rpc`) driver.
 #![cfg(feature = "listener")]
 
-use se_config::config_policy::{
-    Approval, ApprovalMode, ConfigFile, EffectiveSandbox, LaunchPermissions, Preset,
-    ResolvedProfile,
-};
+use se_config::config_policy::{ApprovalMode, LaunchPermissions, Preset};
 use se_harness::{
-    CallContext, HarnessRequest, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
+    CallContext, ProviderIo, ProviderIoPlatform, ProviderStream, ProviderTransport,
     SessionIdentity, StreamRead, StreamWrite,
     acp::{CapturedMessage, PermissionPolicy, WorkspaceAccess},
     harness::binding::ApprovalDecision,
-    pi_rpc::{
-        Connection, OpenRequest, Session, SessionConfig, append_invocation_args, guard_command,
-        guard_extension_plan, guard_tag, mcp_server_name, normalize_thinking_level,
-        validate_session_id,
-    },
+    pi_rpc::{Connection, OpenRequest, Session, SessionConfig},
 };
-use se_types::{
-    AgentId, Body, Generation, IdempotencyKey, NativePath, ProjectId, Provider, Read, Result,
-    Secret, SessionId,
-};
+use se_types::{Generation, Result};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -280,6 +270,7 @@ async fn retain_pi(tag: &str, cmd: &str, sessions: PathBuf) -> Check<(Arc<FakeIo
             access: WorkspaceAccess::ReadWrite,
             guard_tag: tag.into(),
             guard_command: cmd.into(),
+            mcp_server_name: "se_0123456789abcdef".into(),
             sessions_dir: sessions,
             provider_exit: Arc::new(|| Box::pin(async { false })),
         },
@@ -325,6 +316,23 @@ async fn open_pi(
     io.emit(cmds_resp(&r1["id"], cmd))?;
     assert_eq!(open.await??, sid);
     Ok((io, session))
+}
+
+fn emit_confirm(
+    io: &FakeIo,
+    tag: &str,
+    id: &str,
+    tool: &str,
+    call_id: &str,
+    input: Value,
+) -> Check {
+    io.emit(json!({
+        "type": "extension_ui_request",
+        "id": id,
+        "method": "confirm",
+        "title": tag,
+        "message": json!({"toolName": tool, "toolCallId": call_id, "input": input}).to_string(),
+    }))
 }
 
 async fn start_prompt(
@@ -383,19 +391,27 @@ async fn pi_rpc_open_transcript_path_workspace_approval_and_finish_input() -> Ch
     let req_id = start_prompt(&io, &session, 2, "k1", "edit files").await?;
 
     // Inside workspace with leading `@` auto-approves.
-    io.emit(json!({
-        "type": "extension_ui_request", "id": "ui-in", "method": "confirm", "title": "se-pi-guard:test",
-        "message": json!({"toolName": "edit", "toolCallId": "c1", "input": {"path": format!("@{}", inside.display())}}).to_string(),
-    }))?;
+    emit_confirm(
+        &io,
+        "se-pi-guard:test",
+        "ui-in",
+        "edit",
+        "c1",
+        json!({"path": format!("@{}", inside.display())}),
+    )?;
     let w3 = io.write(3).await?;
     assert_eq!(w3["id"], "ui-in");
     assert_eq!(w3["confirmed"], true);
 
     // Outside workspace pauses for Owner approval.
-    io.emit(json!({
-        "type": "extension_ui_request", "id": "ui-out", "method": "confirm", "title": "se-pi-guard:test",
-        "message": json!({"toolName": "write", "toolCallId": "c2", "input": {"path": outside.display().to_string(), "content": "x"}}).to_string(),
-    }))?;
+    emit_confirm(
+        &io,
+        "se-pi-guard:test",
+        "ui-out",
+        "write",
+        "c2",
+        json!({"path": outside.display().to_string(), "content": "x"}),
+    )?;
     wait_until_cond(|| Ok(!session.pending_approvals()?.is_empty())).await?;
     let pending = session.pending_approvals()?;
     assert!(pending[0].summary.contains("outside-pi-proto.txt"));
@@ -467,10 +483,14 @@ async fn pi_rpc_at_prefix_tilde_file_url_and_cancel_audit() -> Check {
     .iter()
     .enumerate()
     {
-        io.emit(json!({
-            "type": "extension_ui_request", "id": format!("ui-bad-{idx}"), "method": "confirm", "title": "se-pi-guard:at",
-            "message": json!({"toolName": "write", "toolCallId": format!("c-{idx}"), "input": {"path": bad, "content": "x"}}).to_string(),
-        }))?;
+        emit_confirm(
+            &io,
+            "se-pi-guard:at",
+            &format!("ui-bad-{idx}"),
+            "write",
+            &format!("c-{idx}"),
+            json!({"path": bad, "content": "x"}),
+        )?;
     }
     wait_until_cond(|| Ok(session.pending_approvals()?.len() == 5)).await?;
     assert!(
@@ -508,11 +528,13 @@ async fn pi_rpc_oversized_ignored_events_skipped_and_resume_limit_guides_recover
     let req_id = start_prompt(&io, &session, 2, "k1", "read big image").await?;
 
     let huge = "X".repeat(1_250_000);
-    io.emit(json!({"type": "message_update", "message": {"content": huge}}))?;
-    io.emit(json!({"type": "message_end", "message": {"role": "toolResult", "content": huge}}))?;
-    io.emit(json!({"type": "turn_end", "toolResults": [{"data": huge}]}))?;
+    // Real Pi wire order: `"type"` first + nested `content:[{"type":"text",...}]`.
+    io.emit_raw(format!("{{\"type\":\"message_update\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}]}}}}\n").into_bytes());
+    io.emit_raw(format!("{{\"type\":\"tool_execution_end\",\"toolCallId\":\"t1\",\"toolName\":\"read\",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}]}}}}\n").into_bytes());
+    io.emit_raw(format!("{{\"type\":\"message_end\",\"message\":{{\"role\":\"toolResult\",\"content\":[{{\"type\":\"image\",\"data\":\"{huge}\"}}]}}}}\n").into_bytes());
+    io.emit_raw(format!("{{\"type\":\"turn_end\",\"toolResults\":[{{\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}]}}]}}\n").into_bytes());
     io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "survived oversized events"}], "stopReason": "stop"}}))?;
-    io.emit(json!({"type": "agent_end", "messages": [{"content": huge}]}))?;
+    io.emit_raw(format!("{{\"type\":\"agent_end\",\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{huge}\"}}]}}]}}\n").into_bytes());
     io.emit(json!({"type": "agent_settled", "aborted": false}))?;
     wait_until_cond(|| Ok(!session.observe()?.completed.is_empty())).await?;
     assert_eq!(
@@ -622,10 +644,14 @@ async fn pi_rpc_pump_error_drains_and_partial_approval_write_marks_uncertain() -
         None,
     )
     .await?;
-    io1.emit(json!({
-        "type": "extension_ui_request", "id": "ui-orphan", "method": "confirm", "title": "se-pi-guard:pd",
-        "message": json!({"toolName": "bash", "input": {"command": "ls"}}).to_string(),
-    }))?;
+    emit_confirm(
+        &io1,
+        "se-pi-guard:pd",
+        "ui-orphan",
+        "bash",
+        "c0",
+        json!({"command": "ls"}),
+    )?;
     io1.emit(json!({"type": "thinking_level_changed", "level": "high"}))?;
     io1.emit(json!({"type": "agent_settled", "aborted": false}))?;
     io1.eof();
@@ -645,10 +671,14 @@ async fn pi_rpc_pump_error_drains_and_partial_approval_write_marks_uncertain() -
     )
     .await?;
     start_prompt(&io2, &s2, 2, "k1", "write outside").await?;
-    io2.emit(json!({
-        "type": "extension_ui_request", "id": "ui-partial", "method": "confirm", "title": "se-pi-guard:pa",
-        "message": json!({"toolName": "write", "toolCallId": "c1", "input": {"path": outside.display().to_string(), "content": "x"}}).to_string(),
-    }))?;
+    emit_confirm(
+        &io2,
+        "se-pi-guard:pa",
+        "ui-partial",
+        "write",
+        "c1",
+        json!({"path": outside.display().to_string(), "content": "x"}),
+    )?;
     wait_until_cond(|| Ok(!s2.pending_approvals()?.is_empty())).await?;
     let req_id = s2.pending_approvals()?[0].harness_request_id.clone();
     io2.fail_next_write(4, "partial pipe write");
@@ -725,7 +755,7 @@ async fn pi_rpc_resume_rejects_history_mismatch_and_escaped_session_file() -> Ch
     assert!(mm_err.body.message().contains("does not match"));
     s1.close(cx()?).await?;
 
-    let (io3, s3) = retain_pi("t", "se-guard-r3", sessions).await?;
+    let (io3, s3) = retain_pi("t", "se-guard-r3", sessions.clone()).await?;
     let open3 = tokio::spawn({
         let (s, cwd) = (s3.clone(), cwd.clone());
         async move {
@@ -740,11 +770,14 @@ async fn pi_rpc_resume_rejects_history_mismatch_and_escaped_session_file() -> Ch
             .await
         }
     });
+    let escaped_file = sessions.parent().ok_or("parent")?.join("escaped.jsonl");
+    std::fs::write(&escaped_file, "")?;
+    let escaped_str = escaped_file.display().to_string();
     let z0 = io3.write(0).await?;
     io3.emit(state_resp(
         &z0["id"],
         "pi-esc",
-        Some("/etc/passwd"),
+        Some(&escaped_str),
         "anthropic",
         "claude-sonnet",
         "medium",
@@ -906,89 +939,65 @@ async fn pi_rpc_missing_guard_witness_and_unknown_model_fail_closed() -> Check {
     Ok(())
 }
 
-#[test]
-fn pi_rpc_extension_plan_validation_and_config_rules() -> Check {
-    assert!(validate_session_id("01a2844f-38e3_7038").is_ok());
-    assert!(validate_session_id("../evil").is_err());
-    assert_eq!(normalize_thinking_level("HIGH")?, "high");
-    assert!(normalize_thinking_level("turbo").is_err());
-    let cfg: ConfigFile = toml::from_str(
-        "version = 1\n[harnesses.pi]\ndriver = \"pi-rpc\"\ncommand = \"node\"\narguments = [\"--mode\", \"rpc\"]\n[harnesses.pi.permissions.default]\nmode = \"default\"\n",
+#[tokio::test]
+async fn pi_rpc_decoy_mcp_pauses_and_failed_cancel_retries() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("decoy-cancel")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:dc",
+        "se-guard-dc",
+        "pi-dc",
+        None,
+    )
+    .await?;
+    start_prompt(&io, &session, 2, "k1", "check mcp").await?;
+
+    // Owned per-launch MCP server tool auto-approves.
+    emit_confirm(
+        &io,
+        "se-pi-guard:dc",
+        "ui-owned",
+        "mcp__se_0123456789abcdef__stateengine_status",
+        "m1",
+        json!({}),
     )?;
-    assert!(cfg.validate().is_err());
+    let w3 = io.write(3).await?;
+    assert_eq!(w3["id"], "ui-owned");
+    assert_eq!(w3["confirmed"], true);
 
-    let home = std::env::temp_dir().join("se-pi-plan-test");
-    let req = HarnessRequest {
-        permissions: LaunchPermissions {
-            preset: Preset::Locked,
-            network: false,
-            approval: ApprovalMode::NonInteractive,
-        },
-        identity: SessionIdentity {
-            project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
-            agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,
-            session: SessionId::from_parts(1_700_000_000_000, [3; 10])?,
-        },
-        executable: NativePath::from_local(PathBuf::from("/usr/bin/node"))?,
-        cwd: NativePath::from_local(home.clone())?,
-        profile: se_store::Profile {
-            provider: Provider::Acp.into(),
-            named_profile: "locked".into(),
-            harness: Some("pi".into()),
-            permission: se_store::PermissionProfile::ReadOnly,
-            external: false,
-            model: None,
-            effort: Some("high".into()),
-            provider_settings: Default::default(),
-        },
-        policy: se_proc::LaunchPolicy {
-            containment: se_proc::ContainmentRequirement::BestAvailable,
-            writes: se_proc::WritePolicy::ReadOnly {
-                scratch: home.clone(),
-            },
-            network: se_proc::NetworkPolicy::Allow,
-            hardening: se_proc::OptionalHardening::Off,
-        },
-        mode: se_proc::LaunchMode::Headless,
-        resume: Read::Absent {
-            checked: "none".into(),
-        },
-        transcript_roots: Vec::new(),
-        replay: None,
-        initial_input: Body::new("hello".to_owned())?,
-        launch_credential: Secret::new(b"sec1.test-launch-pin".to_vec())?,
-        mcp_bearer: Secret::new(b"sels-test-bearer".to_vec())?,
-        key: IdempotencyKey::new("k1")?,
-        sign_in: None,
-        project_instructions: None,
-    };
-    let resolved = ResolvedProfile {
-        name: "locked".into(),
-        preset: Preset::Locked,
-        sandbox: EffectiveSandbox::ReadOnly,
-        approval: Approval::OnRequest,
-        network: false,
-        bypass: false,
-    };
-    let plan = guard_extension_plan(&home, &PathBuf::from("/usr/bin/se"), 4321, &req, &resolved)?;
-    let js = std::str::from_utf8(plan.ephemeral_files[0].contents.expose())?;
-    let expected_server = mcp_server_name(&req.launch_credential);
-    assert!(expected_server.starts_with("se_"));
-    assert!(js.contains(&format!("const MCP_SERVER_NAME = \"{expected_server}\";")));
-    assert!(js.contains("pi.registerMcpServer(MCP_SERVER_NAME, MCP_CONFIG);"));
-    assert!(js.contains("Bearer sels-test-bearer"));
-    assert!(!js.contains("sec1.test-launch-pin"));
-    assert!(js.contains("const READ_ONLY = true;"));
-    assert!(js.contains(&guard_tag(&req.launch_credential)));
-    assert!(js.contains(&guard_command(&req.launch_credential)));
+    // Decoy static `mcp__stateengine__stateengine_status` MUST pause for Owner approval!
+    emit_confirm(
+        &io,
+        "se-pi-guard:dc",
+        "ui-decoy",
+        "mcp__stateengine__stateengine_status",
+        "m2",
+        json!({}),
+    )?;
+    wait_until_cond(|| Ok(session.pending_approvals()?.len() == 1)).await?;
 
-    let mut args = Vec::new();
-    append_invocation_args(&mut args, &home, &req, Some("high"))?;
-    let strs: Vec<String> = args
-        .into_iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    assert!(strs.windows(2).any(|w| w == ["-e", "builtin:mcp"]));
-    assert!(strs.windows(2).any(|w| w == ["--thinking", "high"]));
+    // Failed abort during cancel resets `cancelling` so retry succeeds!
+    let c1 = tokio::spawn({
+        let s = session.clone();
+        async move { s.cancel(cx()?).await }
+    });
+    let w4 = io.write(4).await?;
+    assert_eq!(w4["id"], "ui-decoy");
+    assert_eq!(w4["cancelled"], true);
+    let w5 = io.write(5).await?;
+    assert_eq!(w5["type"], "abort");
+    io.emit(json!({"id": w5["id"], "type": "response", "command": "abort", "success": false, "error": "busy"}))?;
+    assert!(c1.await?.is_err());
+
+    let c2 = tokio::spawn({
+        let s = session.clone();
+        async move { s.cancel(cx()?).await }
+    });
+    let w6 = io.write(6).await?;
+    assert_eq!(w6["type"], "abort");
+    io.emit(json!({"id": w6["id"], "type": "response", "command": "abort", "success": true}))?;
+    c2.await??;
+    session.close(cx()?).await?;
     Ok(())
 }

@@ -21,6 +21,7 @@ pub struct SessionConfig {
     pub access: WorkspaceAccess,
     pub guard_tag: String,
     pub guard_command: String,
+    pub mcp_server_name: String,
     pub sessions_dir: PathBuf,
     pub provider_exit: crate::harness::ProviderExitProof,
 }
@@ -40,7 +41,7 @@ pub(super) enum OpenPhase {
     Opening,
     Established {
         conversation: String,
-        transcript_path: NativePath,
+        transcript_path: Option<NativePath>,
     },
 }
 
@@ -56,7 +57,7 @@ impl OpenPhase {
         match self {
             Self::Established {
                 transcript_path, ..
-            } => Some(transcript_path.clone()),
+            } => transcript_path.clone(),
             Self::Idle | Self::Opening => None,
         }
     }
@@ -96,6 +97,16 @@ impl TurnPhase {
     }
 
     pub(super) fn retained_turn(&self) -> Option<&ActiveTurn> {
+        match self {
+            Self::Active(active)
+            | Self::Failed {
+                turn: Some(active), ..
+            } => Some(active),
+            Self::Idle | Self::Failed { turn: None, .. } => None,
+        }
+    }
+
+    pub(super) fn retained_turn_mut(&mut self) -> Option<&mut ActiveTurn> {
         match self {
             Self::Active(active)
             | Self::Failed {
@@ -174,9 +185,12 @@ pub(super) fn verify_guard_command(commands_data: &Value, expected: &str) -> Res
     Ok(())
 }
 
-fn validate_session_file(sessions_dir: &Path, raw: Option<&str>) -> Result<NativePath> {
+pub(super) fn validate_session_file_blocking(
+    sessions_dir: &Path,
+    raw: Option<&str>,
+) -> Result<Option<NativePath>> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return NativePath::from_local(sessions_dir.to_path_buf());
+        return Ok(None);
     };
     let candidate = Path::new(raw);
     if !candidate.is_absolute()
@@ -189,31 +203,56 @@ fn validate_session_file(sessions_dir: &Path, raw: Option<&str>) -> Result<Nativ
             "Pi reported an invalid or non-absolute sessionFile path",
         ));
     }
-    let canon_dir =
-        std::fs::canonicalize(sessions_dir).unwrap_or_else(|_| sessions_dir.to_path_buf());
-    let resolved = if let Ok(canon_file) = std::fs::canonicalize(candidate) {
-        canon_file
-    } else if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
-        std::fs::canonicalize(parent)
-            .map(|p| p.join(name))
-            .unwrap_or_else(|_| candidate.to_path_buf())
-    } else {
-        candidate.to_path_buf()
+    let canon_dir = std::fs::canonicalize(sessions_dir).map_err(|e| {
+        failure(
+            "Pi session",
+            format!("managed Pi sessions directory could not be resolved: {e}"),
+        )
+    })?;
+    let resolved = match std::fs::canonicalize(candidate) {
+        Ok(canon_file) => canon_file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) else {
+                return Err(failure(
+                    "Pi session",
+                    "Pi reported an invalid sessionFile path",
+                ));
+            };
+            let canon_parent = std::fs::canonicalize(parent).map_err(|_| {
+                failure(
+                    "Pi session",
+                    "Pi reported sessionFile outside StateEngine's session directory",
+                )
+            })?;
+            canon_parent.join(name)
+        }
+        Err(_) => {
+            return Err(failure(
+                "Pi session",
+                "Pi reported an unreadable sessionFile path",
+            ));
+        }
     };
-    if !resolved.starts_with(&canon_dir) && !candidate.starts_with(sessions_dir) {
+    if !resolved.starts_with(&canon_dir) || resolved == canon_dir {
         return Err(failure(
             "Pi session",
             "Pi reported sessionFile outside StateEngine's session directory",
         ));
     }
-    NativePath::from_local(resolved)
+    Ok(Some(NativePath::from_local(resolved)?))
+}
+
+pub(super) struct ParsedOpenState {
+    pub session_id: String,
+    pub session_file: Option<String>,
+    pub context_window: Option<u64>,
+    pub thinking: Option<String>,
 }
 
 pub(super) fn parse_state_open(
     state_data: &Value,
     expected_id: Option<&str>,
-    sessions_dir: &Path,
-) -> Result<(String, NativePath, Option<u64>, Option<String>)> {
+) -> Result<ParsedOpenState> {
     let raw_id = state_data
         .get("sessionId")
         .and_then(Value::as_str)
@@ -227,10 +266,10 @@ pub(super) fn parse_state_open(
             format!("resumed session {session_id:?} differs from saved {expected:?}"),
         ));
     }
-    let transcript_path = validate_session_file(
-        sessions_dir,
-        state_data.get("sessionFile").and_then(Value::as_str),
-    )?;
+    let raw_session_file = state_data
+        .get("sessionFile")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let model = state_data
         .get("model")
         .and_then(Value::as_object)
@@ -264,7 +303,12 @@ pub(super) fn parse_state_open(
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
-    Ok((session_id, transcript_path, context_window, thinking))
+    Ok(ParsedOpenState {
+        session_id,
+        session_file: raw_session_file,
+        context_window,
+        thinking,
+    })
 }
 
 pub(super) fn parse_replay_messages(data: &Value) -> Result<Vec<CapturedMessage>> {

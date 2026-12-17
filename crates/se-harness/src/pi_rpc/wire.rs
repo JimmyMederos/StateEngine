@@ -1,8 +1,7 @@
 //! Strict LF-delimited JSONL framing for Pi's `pi --mode rpc` wire protocol.
-//! Scans chunks in slices and stream-skips oversized non-control events
-//! (`agent_end`, `turn_end`, `message_update`, `tool_execution_update`,
-//! `tool_execution_end`, and `toolResult` `message_end`) in O(1) memory while
-//! failing closed on oversized control frames.
+//! Scans chunks in slices and stream-skips oversized non-control events using a
+//! streaming top-level JSON tokenizer in O(1) memory (immune to key order and
+//! nested `"type"` fields), while failing closed on oversized control frames.
 use super::{auth_failure, failure};
 use se_types::Result;
 use serde_json::{Value, json};
@@ -10,7 +9,7 @@ use serde_json::{Value, json};
 pub(super) const MAX_FRAME: usize = 1024 * 1024;
 pub(super) const MAX_REPLAY_FRAME: usize = 16 * 1024 * 1024;
 const MAX_SKIPPED_FRAME: usize = 256 * 1024 * 1024;
-const SKIP_WINDOW_BYTES: usize = 2048;
+const MAX_SCANNED_TOKEN: usize = 64;
 const REQUEST_PREFIX: &str = "se-";
 
 pub(super) enum Envelope {
@@ -71,11 +70,208 @@ pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// O(1)-memory streaming JSON tokenizer that reads ONLY top-level `"type"`
+/// (depth 1) and `"message"."role"` (depth 2 under `"message"`), completely
+/// ignoring nested `"type"` fields inside content arrays or string values.
+#[derive(Default, Eq, PartialEq)]
+enum ScanPhase {
+    #[default]
+    Pending,
+    Active,
+    Invalid,
+}
+
+#[derive(Default)]
+enum StringState {
+    #[default]
+    Outside,
+    Inside {
+        escape: bool,
+        buf: Option<String>,
+        dirty: bool,
+    },
+}
+
+#[derive(Default)]
+struct LevelState {
+    in_object: bool,
+    expecting_key: bool,
+    waiting_colon: bool,
+    current_key: Option<String>,
+}
+
+#[derive(Default)]
+struct TopLevelScanner {
+    phase: ScanPhase,
+    depth: usize,
+    string: StringState,
+    levels: [LevelState; 3],
+    top_type: Option<String>,
+    message_role: Option<String>,
+}
+
+impl TopLevelScanner {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.phase == ScanPhase::Invalid {
+                return;
+            }
+            if matches!(self.string, StringState::Inside { .. }) {
+                self.feed_string_byte(b);
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if self.phase == ScanPhase::Pending {
+                if b != b'{' {
+                    self.phase = ScanPhase::Invalid;
+                    return;
+                }
+                self.phase = ScanPhase::Active;
+                self.depth = 1;
+                self.levels[1].in_object = true;
+                self.levels[1].expecting_key = true;
+                continue;
+            }
+            self.feed_structural_byte(b);
+        }
+    }
+
+    fn feed_string_byte(&mut self, b: u8) {
+        let finished = match &mut self.string {
+            StringState::Inside { escape, buf, dirty } => {
+                if *escape {
+                    *escape = false;
+                    *dirty = true;
+                    false
+                } else if b == b'\\' {
+                    *escape = true;
+                    *dirty = true;
+                    false
+                } else if b == b'"' {
+                    true
+                } else {
+                    if let Some(text) = buf.as_mut() {
+                        if text.len() < MAX_SCANNED_TOKEN && b.is_ascii() {
+                            text.push(b as char);
+                        } else {
+                            *dirty = true;
+                        }
+                    }
+                    false
+                }
+            }
+            StringState::Outside => false,
+        };
+        if finished {
+            let prev = std::mem::take(&mut self.string);
+            if let StringState::Inside { buf, dirty, .. } = prev {
+                self.finish_string(buf.filter(|_| !dirty));
+            }
+        }
+    }
+
+    fn feed_structural_byte(&mut self, b: u8) {
+        match b {
+            b'"' => {
+                let want = matches!(self.depth, 1 | 2)
+                    && (self.levels[self.depth].expecting_key
+                        || (!self.levels[self.depth].waiting_colon
+                            && ((self.depth == 1
+                                && self.levels[1].current_key.as_deref() == Some("type"))
+                                || (self.depth == 2
+                                    && self.levels[1].current_key.as_deref() == Some("message")
+                                    && self.levels[2].current_key.as_deref() == Some("role")))));
+                self.string = StringState::Inside {
+                    escape: false,
+                    buf: want.then(String::new),
+                    dirty: false,
+                };
+            }
+            b':' if self.depth <= 2 => self.levels[self.depth].waiting_colon = false,
+            b',' if self.depth <= 2 => {
+                let lvl = &mut self.levels[self.depth];
+                lvl.current_key = None;
+                lvl.waiting_colon = false;
+                lvl.expecting_key = lvl.in_object;
+            }
+            b'{' | b'[' => {
+                self.depth = self.depth.saturating_add(1);
+                if self.depth <= 2 {
+                    let is_obj = b == b'{';
+                    self.levels[self.depth] = LevelState {
+                        in_object: is_obj,
+                        expecting_key: is_obj,
+                        waiting_colon: false,
+                        current_key: None,
+                    };
+                }
+            }
+            b'}' | b']' => {
+                if self.depth == 0 {
+                    self.phase = ScanPhase::Invalid;
+                    return;
+                }
+                if self.depth <= 2 {
+                    self.levels[self.depth] = LevelState::default();
+                }
+                self.depth -= 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_string(&mut self, value: Option<String>) {
+        if self.depth == 1 {
+            if self.levels[1].expecting_key {
+                self.levels[1].current_key = value;
+                self.levels[1].expecting_key = false;
+                self.levels[1].waiting_colon = true;
+            } else if self.levels[1].current_key.as_deref() == Some("type")
+                && self.top_type.is_none()
+            {
+                self.top_type = value;
+            }
+        } else if self.depth == 2 {
+            if self.levels[2].expecting_key {
+                self.levels[2].current_key = value;
+                self.levels[2].expecting_key = false;
+                self.levels[2].waiting_colon = true;
+            } else if self.levels[1].current_key.as_deref() == Some("message")
+                && self.levels[2].current_key.as_deref() == Some("role")
+                && self.message_role.is_none()
+            {
+                self.message_role = value;
+            }
+        }
+    }
+
+    fn is_skippable(&self) -> bool {
+        if self.phase != ScanPhase::Active
+            || matches!(self.string, StringState::Inside { .. })
+            || self.depth != 0
+        {
+            return false;
+        }
+        match self.top_type.as_deref() {
+            Some(
+                "agent_end"
+                | "turn_end"
+                | "message_update"
+                | "tool_execution_update"
+                | "tool_execution_end",
+            ) => true,
+            Some("message_end") => self.message_role.as_deref() == Some("toolResult"),
+            _ => false,
+        }
+    }
+}
+
 enum FrameBuf {
     Collecting(Vec<u8>),
     Skipping {
-        prefix: Vec<u8>,
-        suffix: Vec<u8>,
+        scanner: TopLevelScanner,
         total_bytes: usize,
         limit: usize,
     },
@@ -85,22 +281,6 @@ impl Default for FrameBuf {
     fn default() -> Self {
         Self::Collecting(Vec::new())
     }
-}
-
-fn push_suffix(suffix: &mut Vec<u8>, chunk: &[u8]) {
-    if chunk.len() >= SKIP_WINDOW_BYTES {
-        suffix.clear();
-        suffix.extend_from_slice(&chunk[chunk.len() - SKIP_WINDOW_BYTES..]);
-        return;
-    }
-    let overflow = suffix
-        .len()
-        .saturating_add(chunk.len())
-        .saturating_sub(SKIP_WINDOW_BYTES);
-    if overflow > 0 {
-        suffix.drain(..overflow);
-    }
-    suffix.extend_from_slice(chunk);
 }
 
 #[derive(Default)]
@@ -121,18 +301,12 @@ impl Frames {
             match &mut self.0 {
                 FrameBuf::Collecting(buf) => {
                     if buf.len().saturating_add(seg.len()) > max_frame {
-                        let mut prefix = Vec::with_capacity(SKIP_WINDOW_BYTES);
-                        let take_buf = buf.len().min(SKIP_WINDOW_BYTES);
-                        prefix.extend_from_slice(&buf[..take_buf]);
-                        let rem = SKIP_WINDOW_BYTES.saturating_sub(prefix.len());
-                        prefix.extend_from_slice(&seg[..seg.len().min(rem)]);
-                        let mut suffix = Vec::with_capacity(SKIP_WINDOW_BYTES);
-                        push_suffix(&mut suffix, buf);
-                        push_suffix(&mut suffix, seg);
+                        let mut scanner = TopLevelScanner::default();
+                        scanner.feed(buf);
+                        scanner.feed(seg);
                         let total_bytes = buf.len().saturating_add(seg.len());
                         self.0 = FrameBuf::Skipping {
-                            prefix,
-                            suffix,
+                            scanner,
                             total_bytes,
                             limit: max_frame,
                         };
@@ -168,16 +342,11 @@ impl Frames {
                     }
                 }
                 FrameBuf::Skipping {
-                    prefix,
-                    suffix,
+                    scanner,
                     total_bytes,
                     limit,
                 } => {
-                    let rem = SKIP_WINDOW_BYTES.saturating_sub(prefix.len());
-                    if rem > 0 {
-                        prefix.extend_from_slice(&seg[..seg.len().min(rem)]);
-                    }
-                    push_suffix(suffix, seg);
+                    scanner.feed(seg);
                     *total_bytes = total_bytes.saturating_add(seg.len());
                     let cap = *limit;
                     if *total_bytes > MAX_SKIPPED_FRAME {
@@ -200,16 +369,10 @@ impl Frames {
 
     fn finish_skipped(&mut self) -> Result<FrameOutcome> {
         let prev = std::mem::replace(&mut self.0, FrameBuf::Collecting(Vec::new()));
-        let FrameBuf::Skipping {
-            prefix,
-            suffix,
-            limit,
-            ..
-        } = prev
-        else {
+        let FrameBuf::Skipping { scanner, limit, .. } = prev else {
             return Ok(FrameOutcome::SkippedOversized);
         };
-        if is_skippable_oversized_frame(&prefix, &suffix) {
+        if scanner.is_skippable() {
             Ok(FrameOutcome::SkippedOversized)
         } else {
             Err(oversized_error(limit))
@@ -242,48 +405,6 @@ fn oversized_error(max_frame: usize) -> se_types::SeError {
         "Pi RPC frame",
         format!("{max_frame}-byte frame bound exceeded; incomplete frame not accepted"),
     )
-}
-
-fn extract_json_str_field<'a>(window: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("\"{key}\"");
-    let start = window.rfind(&needle)? + needle.len();
-    let rest = window[start..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let value = &rest[..end];
-    (!value.contains('\\')).then_some(value)
-}
-
-fn is_skippable_oversized_frame(prefix: &[u8], suffix: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(prefix);
-    let tail = String::from_utf8_lossy(suffix);
-    if !head.trim_start().starts_with('{') {
-        return false;
-    }
-    // Never skip control frames (responses, extension UI requests, settlement).
-    let head_type = extract_json_str_field(&head, "type");
-    let tail_type = extract_json_str_field(&tail, "type");
-    for kind in [head_type, tail_type].into_iter().flatten() {
-        if matches!(kind, "response" | "extension_ui_request" | "agent_settled") {
-            return false;
-        }
-    }
-    let kind = head_type.or(tail_type);
-    match kind {
-        Some(
-            "agent_end"
-            | "turn_end"
-            | "message_update"
-            | "tool_execution_update"
-            | "tool_execution_end",
-        ) => true,
-        Some("message_end") => {
-            extract_json_str_field(&head, "role") == Some("toolResult")
-                || extract_json_str_field(&tail, "role") == Some("toolResult")
-        }
-        _ => false,
-    }
 }
 
 fn bounded_str<'a>(
