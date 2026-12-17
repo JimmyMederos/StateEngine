@@ -45,20 +45,31 @@ impl PiTurn {
         })
     }
 
-    fn count(&mut self, add: usize) -> Result<()> {
-        let next = self
-            .bytes
-            .checked_add(add)
+    fn check_capacity(
+        &self,
+        base_bytes: usize,
+        add_bytes: usize,
+        add_items: usize,
+    ) -> Result<usize> {
+        let next_bytes = base_bytes
+            .checked_add(add_bytes)
             .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
-        if next > MAX_TURN_BYTES
-            || self.order.len().saturating_add(self.reserved_items) >= MAX_TURN_ITEMS
-        {
+        let next_items = self
+            .order
+            .len()
+            .saturating_add(self.reserved_items)
+            .saturating_add(add_items);
+        if next_bytes > MAX_TURN_BYTES || next_items > MAX_TURN_ITEMS {
             return Err(failure(
                 "Pi turn",
                 "turn exceeded capture bounds; stop and start a fresh turn",
             ));
         }
-        self.bytes = next;
+        Ok(next_bytes)
+    }
+
+    fn count(&mut self, add: usize) -> Result<()> {
+        self.bytes = self.check_capacity(self.bytes, add, 1)?;
         Ok(())
     }
 
@@ -66,18 +77,37 @@ impl PiTurn {
         if delta.is_empty() {
             return Ok(());
         }
-        self.count(delta.len())?;
+        self.bytes = self.check_capacity(self.bytes, delta.len(), 0)?;
         self.stream_text.push_str(delta);
         Ok(())
     }
 
     pub fn commit_assistant_message(&mut self, message: &Value) -> Result<()> {
         let text = extract_message_text(message);
-        let streamed = std::mem::take(&mut self.stream_text);
-        self.bytes = self.bytes.saturating_sub(streamed.len());
-        let final_text = if !text.is_empty() { text } else { streamed };
-        if !final_text.is_empty() {
-            self.push_assistant_text(final_text)?;
+        if !text.is_empty() {
+            let chunks = split_utf8_chunks(&text, se_types::Body::MAX_BYTES);
+            let item_bytes = chunks
+                .len()
+                .checked_mul(std::mem::size_of::<TurnItem>())
+                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
+            let add_bytes = text
+                .len()
+                .checked_add(item_bytes)
+                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
+            let base_bytes = self.bytes.saturating_sub(self.stream_text.len());
+            let next_bytes = self.check_capacity(base_bytes, add_bytes, chunks.len())?;
+            self.stream_text.clear();
+            self.bytes = next_bytes;
+            for chunk in chunks {
+                let index = self.messages.len();
+                self.messages.push(CapturedMessage {
+                    role: "assistant".into(),
+                    text: chunk.to_owned(),
+                });
+                self.order.push(TurnItem::Message { index });
+            }
+        } else if !self.stream_text.is_empty() {
+            self.flush_stream()?;
         }
         let stop_reason = message.get("stopReason").and_then(Value::as_str);
         let error_msg = message
@@ -91,17 +121,6 @@ impl PiTurn {
             // auto-retried a transient rate limit) clears any prior retry error.
             self.last_error = None;
         }
-        Ok(())
-    }
-
-    fn push_assistant_text(&mut self, text: String) -> Result<()> {
-        self.count(text.len() + std::mem::size_of::<TurnItem>())?;
-        let index = self.messages.len();
-        self.messages.push(CapturedMessage {
-            role: "assistant".into(),
-            text,
-        });
-        self.order.push(TurnItem::Message { index });
         Ok(())
     }
 
@@ -215,15 +234,22 @@ impl PiTurn {
     /// the active turn and its provisional text intact for interrupted capture.
     pub fn flush_stream(&mut self) -> Result<()> {
         if !self.stream_text.is_empty() {
+            let chunk_count = split_utf8_chunks(&self.stream_text, se_types::Body::MAX_BYTES).len();
+            let item_bytes = chunk_count
+                .checked_mul(std::mem::size_of::<TurnItem>())
+                .ok_or_else(|| failure("Pi turn", "turn byte count overflow"))?;
             // Streamed text bytes were already charged by `push_text_delta`.
-            self.count(std::mem::size_of::<TurnItem>())?;
+            let next_bytes = self.check_capacity(self.bytes, item_bytes, chunk_count)?;
             let leftover = std::mem::take(&mut self.stream_text);
-            let index = self.messages.len();
-            self.messages.push(CapturedMessage {
-                role: "assistant".into(),
-                text: leftover,
-            });
-            self.order.push(TurnItem::Message { index });
+            self.bytes = next_bytes;
+            for chunk in split_utf8_chunks(&leftover, se_types::Body::MAX_BYTES) {
+                let index = self.messages.len();
+                self.messages.push(CapturedMessage {
+                    role: "assistant".into(),
+                    text: chunk.to_owned(),
+                });
+                self.order.push(TurnItem::Message { index });
+            }
         }
         Ok(())
     }
@@ -313,6 +339,20 @@ impl PiTurn {
     }
 }
 
+fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    while offset < text.len() {
+        let mut end = offset.saturating_add(max_bytes).min(text.len());
+        while end > offset && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(&text[offset..end]);
+        offset = end;
+    }
+    chunks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,16 +374,26 @@ mod tests {
     }
 
     #[test]
-    fn flush_stream_does_not_double_count_streamed_bytes() -> Result<()> {
+    fn flush_stream_splits_large_utf8_stream_into_body_bounded_chunks() -> Result<()> {
         let mut turn = PiTurn::new(1, "k".into(), "hi".into())?;
-        let chunk = "a".repeat(1024 * 1024);
-        for _ in 0..5 {
+        // Leading 1-byte 'x' forces 1 MiB Body::MAX_BYTES cuts to land inside a 2-byte UTF-8 char.
+        turn.push_text_delta("x")?;
+        let chunk = "\u{00e9}".repeat(256 * 1024); // 512 KiB of 2-byte UTF-8 chars
+        let mut expected = String::from("x");
+        for _ in 0..10 {
             turn.push_text_delta(&chunk)?;
+            expected.push_str(&chunk);
         }
         turn.flush_stream()?;
         let completed = turn.into_completed("end_turn".into());
-        assert_eq!(completed.messages.len(), 1);
-        assert_eq!(completed.messages[0].text.len(), 5 * 1024 * 1024);
+        assert_eq!(completed.messages.len(), 6);
+        let mut reassembled = String::new();
+        for msg in &completed.messages {
+            assert!(msg.text.len() <= se_types::Body::MAX_BYTES);
+            se_types::Body::new(msg.text.clone())?;
+            reassembled.push_str(&msg.text);
+        }
+        assert_eq!(reassembled, expected);
         Ok(())
     }
 }

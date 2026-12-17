@@ -231,14 +231,25 @@ impl Session {
         };
         let immediate = self.admit_permission_decision(perm, decision)?;
         self.signal();
-        if let Some(confirmed) = immediate {
-            self.connection
+        if let Some(confirmed) = immediate
+            && let Err(err) = self
+                .connection
                 .send_notification_tracked(
                     &json!({"type": "extension_ui_response", "id": id, "confirmed": confirmed}),
                     ui_cx,
                 )
                 .await
-                .map_err(|e| e.error)?;
+        {
+            let defer = (!confirmed && self.lock().is_ok_and(|s| s.deferred_failure.is_some()))
+                || self
+                    .connection
+                    .diagnostics()
+                    .is_ok_and(|d| d.failure.is_some() || d.stdout_terminal);
+            if defer {
+                self.defer_failure_after_queued(err.error.body);
+                return Ok(());
+            }
+            return Err(err.error);
         }
         Ok(())
     }

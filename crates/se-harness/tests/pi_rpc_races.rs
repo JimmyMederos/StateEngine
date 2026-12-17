@@ -16,7 +16,12 @@ use pi_rpc_fake_io::{
 use se_harness::{CallContext, harness::binding::ApprovalDecision};
 use se_types::Generation;
 use serde_json::json;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    future::Future,
+    path::PathBuf,
+    task::{Context, Waker},
+    time::Duration,
+};
 
 #[tokio::test]
 async fn pi_rpc_unacked_prompt_crash_preserves_queued_reply() -> Check {
@@ -152,18 +157,34 @@ async fn pi_rpc_deferred_settlement_and_in_flight_capture_boundary() -> Check {
         io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "done fast"}], "stopReason": "stop"}}))?;
         io.emit(json!({"type": "agent_settled", "aborted": false}))?;
         io.eof();
+        io.wait_stdout_drained().await?;
         wait_until_cond(|| Ok(session.observe()?.processed >= before + 2)).await?;
-        // Settlement is deferred AND interrupted_prefix refuses to snapshot an in-flight approval.
+        // EOF is established and events are drained, yet settlement stays deferred and
+        // interrupted_prefix refuses specifically because approval delivery is in flight.
         assert!(session.completed(req_id).is_err());
-        assert!(session.interrupted_prefix().is_err());
+        let ip_err = session
+            .interrupted_prefix()
+            .err()
+            .ok_or("expected in-flight interrupted_prefix refusal")?;
+        assert!(
+            ip_err
+                .to_string()
+                .contains("approval delivery is still in flight"),
+            "unexpected error: {ip_err}"
+        );
 
-        let drain = tokio::spawn({
-            let s = session.clone();
-            async move { s.drain_stream(&cx()?).await }
-        });
+        let drain_cx = cx()?;
+        let drain_fut = session.drain_stream(&drain_cx);
+        tokio::pin!(drain_fut);
+        // Poll drain_stream after EOF while delivery is still held: it MUST stay Pending.
+        let mut poll_cx = Context::from_waker(Waker::noop());
+        assert!(drain_fut.as_mut().poll(&mut poll_cx).is_pending());
+        tokio::task::yield_now().await;
+        assert!(drain_fut.as_mut().poll(&mut poll_cx).is_pending());
+
         gate.notify_one();
         resolve.await??;
-        drain.await??;
+        drain_fut.await?;
         let done = session.completed(req_id)?;
         assert_eq!(done.stop_reason, "end_turn");
         assert!(done.approvals.iter().any(|a| a.contains("fast pi")));
@@ -382,6 +403,182 @@ async fn pi_rpc_admission_reserves_audit_capacity_so_cancel_never_strands_at_lim
     )?;
     wait_until_cond(|| Ok(session.observe()?.failure.is_some())).await?;
     assert!(session.pending_approvals()?.is_empty());
+    session.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_failed_refusal_write_after_eof_still_drains_queued_reply() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("eof-refusal-fail")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-sid",
+        None,
+    )
+    .await?;
+    let offer = tokio::spawn({
+        let s = session.clone();
+        async move { s.prompt("k-eof-ref".into(), "hello".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    let gate = io.script_next_write(None, true).ok_or("missing gate")?;
+    emit_confirm(&io, "se-pi-guard:test", "ui-read", "read", "c-r", json!({}))?;
+    let _auto_ack = io.write(3).await?;
+    let outside = PathBuf::from(&cwd).join("../outside-eof.txt");
+    emit_confirm(
+        &io,
+        "se-pi-guard:test",
+        "ui-queued",
+        "write",
+        "c-q",
+        json!({"path": outside.to_string_lossy()}),
+    )?;
+    io.emit(json!({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "reply survived broken refusal pipe"}], "stopReason": "toolUse"}}))?;
+    io.eof();
+    io.wait_stdout_drained().await?;
+    assert!(offer.await?.is_err());
+
+    io.script_next_write(Some((0, "broken pipe")), false);
+    gate.notify_one();
+    session.drain_stream(&cx()?).await?;
+    let (key, prefix) = session
+        .interrupted_prefix()?
+        .ok_or("missing interrupted_prefix")?;
+    assert_eq!(key, "k-eof-ref");
+    assert_eq!(
+        prefix["messages"][0]["text"],
+        "reply survived broken refusal pipe"
+    );
+    session.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_five_mib_stream_passes_body_capture_and_resume_replay() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("five-mib-replay")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions.clone(),
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-5m",
+        None,
+    )
+    .await?;
+    let req_id = start_prompt(&io, &session, 2, "k-5m", "stream big").await?;
+    // Leading 1-byte 'x' forces every 1 MiB Body::MAX_BYTES cut across a 2-byte UTF-8 char.
+    io.emit(json!({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "delta": "x"}
+    }))?;
+    let piece = "\u{00e9}".repeat(256 * 1024); // 512 KiB of 2-byte UTF-8 chars
+    let mut full_reply = String::from("x");
+    for _ in 0..10 {
+        io.emit(json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": piece}
+        }))?;
+        full_reply.push_str(&piece);
+    }
+    io.emit(json!({"type": "agent_settled", "aborted": false}))?;
+    wait_until_cond(|| Ok(session.completed(req_id).is_ok())).await?;
+    let done = session.completed(req_id)?;
+    assert_eq!(done.messages.len(), 6);
+    for msg in &done.messages {
+        se_types::Body::new(msg.text.clone())?;
+    }
+    session.close(cx()?).await?;
+
+    let mut expected = vec![se_harness::acp::CapturedMessage {
+        role: "user".into(),
+        text: "stream big".into(),
+    }];
+    expected.extend(done.messages);
+    let (io2, session2) =
+        pi_rpc_fake_io::retain_pi("se-pi-guard:test", "se-guard-test", sessions).await?;
+    let open = tokio::spawn({
+        let (s, cwd) = (session2.clone(), cwd.clone());
+        async move {
+            s.open(
+                se_harness::pi_rpc::OpenRequest {
+                    cwd: &cwd,
+                    previous: Some(("pi-5m", expected)),
+                    thinking_level: None,
+                },
+                cx()?,
+            )
+            .await
+        }
+    });
+    let r0 = io2.write(0).await?;
+    io2.emit(pi_rpc_fake_io::state_resp(
+        &r0["id"],
+        "pi-5m",
+        None,
+        "anthropic",
+        "claude-sonnet",
+        "medium",
+    ))?;
+    let r1 = io2.write(1).await?;
+    io2.emit(pi_rpc_fake_io::cmds_resp(&r1["id"], "se-guard-test"))?;
+    let r2 = io2.write(2).await?;
+    assert_eq!(r2["type"], "get_messages");
+    io2.emit(json!({
+        "id": r2["id"],
+        "type": "response",
+        "command": "get_messages",
+        "success": true,
+        "data": {"messages": [
+            {"role": "user", "content": "stream big"},
+            {"role": "assistant", "content": [{"type": "text", "text": full_reply}]}
+        ]}
+    }))?;
+    assert_eq!(open.await??, "pi-5m");
+    session2.close(cx()?).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_rpc_message_end_overflow_preserves_provisional_stream() -> Check {
+    let (_g, cwd, sessions) = temp_workspace("msg-overflow")?;
+    let (io, session) = open_pi(
+        &cwd,
+        sessions,
+        "se-pi-guard:test",
+        "se-guard-test",
+        "pi-sid",
+        None,
+    )
+    .await?;
+    start_prompt(&io, &session, 2, "k-msg-over", "fill to limit").await?;
+    for i in 0..2048 {
+        io.emit(json!({
+            "type": "tool_execution_start",
+            "toolCallId": format!("mo-{i}"),
+            "toolName": "read",
+            "args": {}
+        }))?;
+    }
+    io.emit(json!({
+        "type": "message_update",
+        "assistantMessageEvent": {"type": "text_delta", "delta": "buffered text must survive"}
+    }))?;
+    io.emit(json!({
+        "type": "message_end",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "final text overflows item limit"}], "stopReason": "stop"}
+    }))?;
+    wait_until_cond(|| Ok(session.observe()?.failure.is_some())).await?;
+    io.eof();
+    session.drain_stream(&cx()?).await?;
+    let (key, prefix) = session
+        .interrupted_prefix()?
+        .ok_or("missing interrupted_prefix")?;
+    assert_eq!(key, "k-msg-over");
+    assert_eq!(prefix["provisional_stream"], "buffered text must survive");
     session.close(cx()?).await?;
     Ok(())
 }

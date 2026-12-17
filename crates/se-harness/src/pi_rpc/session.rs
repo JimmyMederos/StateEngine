@@ -602,14 +602,16 @@ impl Session {
         let eof_settled = transport.stdout_complete
             || state.phase.failure().is_some()
             || transport.failure.is_some();
-        if !transport.stdout_terminal
-            || !eof_settled
-            || state.processed < transport.events_queued
-            || state.has_in_flight_delivery()
-        {
+        if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
             return Err(failure(
                 "Pi interrupted capture",
                 "complete stream drain is unproved",
+            ));
+        }
+        if state.has_in_flight_delivery() {
+            return Err(failure(
+                "Pi interrupted capture",
+                "approval delivery is still in flight",
             ));
         }
         Ok(state.phase.retained_turn().map(|active| {

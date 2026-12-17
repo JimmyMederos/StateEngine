@@ -168,7 +168,6 @@ impl Session {
         match self.connection.send_notification_tracked(&reply, rem).await {
             Ok(()) => {
                 self.finish_delivery(id)?;
-                self.signal();
                 Ok(())
             }
             Err(err) => {
