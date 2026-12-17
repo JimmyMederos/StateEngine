@@ -1,8 +1,8 @@
-//! Async stdio connection for `pi --mode rpc`, keeping stdout and stderr
-//! continuously drained while correlating command responses and UI replies.
+//! Async stdio connection for `pi --mode rpc`, matching ACP's zero-wake
+//! timeout retry, ordered writes, uncertain-write preservation, and clean shutdown.
 use super::{
     failure, wait_until,
-    wire::{self, Envelope, Frames, request_id},
+    wire::{self, Envelope, Frames, MAX_FRAME, MAX_REPLAY_FRAME, request_id},
 };
 use crate::{
     CallContext, ProviderIoPlatform, ProviderStream, ProviderTransport, StreamRead,
@@ -15,7 +15,7 @@ use std::{
     num::NonZeroU32,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -56,12 +56,23 @@ struct Pending {
     reply: oneshot::Sender<Result<Value>>,
 }
 
+pub(super) struct FrameLimitGuard<'a> {
+    conn: &'a Connection,
+}
+
+impl Drop for FrameLimitGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.max_frame.store(MAX_FRAME, Ordering::Release);
+    }
+}
+
 pub struct Connection {
     io: Arc<dyn ProviderIoPlatform>,
     transport: Arc<ProviderTransport>,
     generation: Generation,
     next: AtomicU64,
     closing: AtomicBool,
+    max_frame: AtomicUsize,
     pending: Mutex<BTreeMap<u64, Pending>>,
     diagnostics: Mutex<Diagnostics>,
     events: Mutex<Option<mpsc::Sender<Incoming>>>,
@@ -84,6 +95,7 @@ impl Connection {
             generation,
             next: AtomicU64::new(1),
             closing: AtomicBool::new(false),
+            max_frame: AtomicUsize::new(MAX_FRAME),
             pending: Mutex::new(BTreeMap::new()),
             diagnostics: Mutex::new(Diagnostics::default()),
             events: Mutex::new(Some(events)),
@@ -116,8 +128,17 @@ impl Connection {
         self.generation
     }
 
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
     pub(super) fn next_id(&self) -> u64 {
         self.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn allow_replay_frame(&self) -> FrameLimitGuard<'_> {
+        self.max_frame.store(MAX_REPLAY_FRAME, Ordering::Release);
+        FrameLimitGuard { conn: self }
     }
 
     fn diag(&self) -> Result<std::sync::MutexGuard<'_, Diagnostics>> {
@@ -143,6 +164,16 @@ impl Connection {
         }) {
             self.changed.send_modify(|v| *v = v.wrapping_add(1));
         }
+    }
+
+    fn require_open(&self) -> Result<()> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(failure("Pi RPC connection", "connection is closing"));
+        }
+        if let Some(body) = self.diagnostics()?.failure {
+            return Err(SeError::from(body));
+        }
+        Ok(())
     }
 
     pub async fn request(
@@ -173,12 +204,7 @@ impl Connection {
             error,
             completed_bytes: Some(0),
         };
-        if self.closing.load(Ordering::Acquire) {
-            return Err(unsent(failure("Pi RPC request", "connection is closing")));
-        }
-        if let Some(body) = self.diagnostics().map_err(unsent)?.failure {
-            return Err(unsent(SeError::from(body)));
-        }
+        self.require_open().map_err(unsent)?;
         fields.insert("id".into(), Value::String(request_id(id)));
         fields.insert("type".into(), Value::String(command.into()));
         let frame = wire::encode(&Value::Object(fields)).map_err(unsent)?;
@@ -208,91 +234,105 @@ impl Connection {
         frame: Vec<u8>,
         cx: CallContext,
     ) -> std::result::Result<(), OfferFailure> {
-        let deadline = until(&cx).map_err(|error| OfferFailure {
+        let unsent = |error| OfferFailure {
             error,
             completed_bytes: Some(0),
-        })?;
-        let owned = Arc::clone(self);
-        let (done_tx, done_rx) = oneshot::channel();
-        {
-            let mut writes = self.writes.lock().await;
-            while writes.try_join_next().is_some() {}
-            writes.spawn(async move {
-                let _guard = owned.writer.lock().await;
-                let expected = frame.len();
-                let outcome = match owned.io.write(&owned.transport, frame, cx).await {
-                    Ok(w) if w.failure.is_none() && w.completed_bytes as usize == expected => {
-                        Ok(())
-                    }
-                    Ok(w) => {
-                        let body = w
-                            .failure
-                            .unwrap_or_else(|| failure("Pi RPC write", "short frame write").body);
-                        let _ = owned.fail(body.clone());
-                        Err(OfferFailure {
-                            error: SeError::from(body),
-                            completed_bytes: Some(w.completed_bytes),
-                        })
-                    }
-                    Err(error) => {
-                        let _ = owned.fail(error.body.clone());
-                        Err(OfferFailure {
-                            error,
-                            completed_bytes: Some(0),
-                        })
-                    }
-                };
-                let _ = done_tx.send(outcome);
-            });
+        };
+        let deadline = until(&cx).map_err(unsent)?;
+        self.require_open().map_err(unsent)?;
+        let mut jobs = wait_until(
+            deadline,
+            self.writes.lock(),
+            "Pi RPC write",
+            "writer queue is busy",
+        )
+        .await
+        .map_err(unsent)?;
+        while let Some(joined) = jobs.try_join_next() {
+            if joined.is_err() {
+                let err = failure("Pi RPC writer", "owned writer panicked");
+                let _ = self.fail(err.body.clone());
+                return Err(unsent(err));
+            }
         }
+        if jobs.len() >= 128 {
+            let err = failure("Pi RPC writer", "128 owned writes remain unsettled");
+            let _ = self.fail(err.body.clone());
+            return Err(unsent(err));
+        }
+        // Acquire writer order lock BEFORE spawning so scheduler order never splices frames.
+        let serial = wait_until(
+            deadline,
+            self.writer.clone().lock_owned(),
+            "Pi RPC write",
+            "deadline before native write",
+        )
+        .await
+        .map_err(unsent)?;
+        self.require_open().map_err(unsent)?;
+        let (done_tx, done_rx) = oneshot::channel();
+        let owned = Arc::clone(self);
+        jobs.spawn(async move {
+            let _serial = serial;
+            let expected = frame.len();
+            let outcome = match owned.io.write(&owned.transport, frame, cx).await {
+                Ok(w) if w.failure.is_none() && w.completed_bytes as usize == expected => Ok(()),
+                Ok(w) => {
+                    let body = w
+                        .failure
+                        .unwrap_or_else(|| failure("Pi RPC write", "short frame write").body);
+                    let _ = owned.fail(body.clone());
+                    Err(OfferFailure {
+                        error: SeError::from(body),
+                        completed_bytes: Some(w.completed_bytes),
+                    })
+                }
+                Err(error) => {
+                    let _ = owned.fail(error.body.clone());
+                    Err(OfferFailure::uncertain(error))
+                }
+            };
+            let _ = done_tx.send(outcome);
+        });
+        drop(jobs);
         wait_until(deadline, done_rx, "Pi RPC write", "timed out writing frame")
             .await
-            .map_err(|error| OfferFailure {
-                error,
-                completed_bytes: None,
-            })?
-            .map_err(|_| OfferFailure {
-                error: failure("Pi RPC write", "write task terminated unexpectedly"),
-                completed_bytes: None,
+            .map_err(OfferFailure::uncertain)?
+            .map_err(|_| {
+                OfferFailure::uncertain(failure("Pi RPC write", "write task terminated"))
             })?
     }
 
-    pub async fn drain_stream(&self, cx: &CallContext) -> Result<()> {
-        let deadline = until(cx)?;
-        let mut rx = self.changed.subscribe();
-        while !self.diagnostics()?.stdout_terminal {
-            if wait_until(
-                deadline,
-                rx.changed(),
-                "Pi RPC drain",
-                "timed out waiting for stdout EOF",
-            )
-            .await?
-            .is_err()
-            {
-                break;
-            }
+    pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
+        let deadline = until(&cx)?;
+        join_set(&self.writes, deadline, "Pi RPC write join").await?;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(failure(
+                "Pi RPC stop",
+                "wait bound expired before stdin close",
+            ));
         }
-        Ok(())
+        self.io
+            .finish_input(&self.transport, CallContext::new(self.generation, left))
+            .await
     }
 
     pub async fn close(&self, cx: CallContext) -> Result<()> {
-        self.closing.store(true, Ordering::Release);
         let deadline = until(&cx)?;
-        let _ = self.io.close(&self.transport, cx).await;
-        let _ = tokio::time::timeout_at(deadline, async {
-            let mut writes = self.writes.lock().await;
-            writes.abort_all();
-            while writes.join_next().await.is_some() {}
-            let mut readers = self.readers.lock().await;
-            readers.abort_all();
-            while readers.join_next().await.is_some() {}
-        })
-        .await;
+        self.closing.store(true, Ordering::Release);
+        self.fail(failure("Pi RPC connection", "the host closed this connection").body)?;
+        join_set(&self.writes, deadline, "Pi RPC write close").await?;
+        let left = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(|| failure("Pi RPC close", "wait bound expired before transport close"))?;
+        self.io
+            .close(&self.transport, CallContext::new(self.generation, left))
+            .await?;
+        join_set(&self.readers, deadline, "Pi RPC reader close").await?;
         if let Ok(mut tx) = self.events.lock() {
             *tx = None;
         }
-        let _ = self.fail(failure("Pi RPC connection", "connection closed").body);
         Ok(())
     }
 
@@ -323,15 +363,19 @@ impl Connection {
     async fn drain(&self, stream: ProviderStream) -> Result<()> {
         let mut frames = Frames::default();
         loop {
-            let read_cx = CallContext::new(self.generation, Duration::from_secs(300));
+            let read_cx = CallContext::new(self.generation, Duration::from_secs(24 * 60 * 60));
             let (bytes, terminal) = match self
                 .io
                 .read(&self.transport, stream, READ_CHUNK, read_cx)
-                .await?
+                .await
             {
-                StreamRead::Bytes(bytes) => (bytes, None),
-                StreamRead::Eof => (Vec::new(), Some(None)),
-                StreamRead::Failed { bytes, error } => (bytes, Some(Some(error))),
+                Ok(StreamRead::Bytes(bytes)) => (bytes, None),
+                Ok(StreamRead::Eof) => (Vec::new(), Some(None)),
+                Ok(StreamRead::Failed { bytes, error }) => (bytes, Some(Some(error))),
+                Err(err) if matches!(err.body.detail(), se_types::Detail::DeadlineExceeded(_)) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
             };
             if stream == ProviderStream::Error {
                 if let Some(done) = self.record_stderr(&bytes, terminal)? {
@@ -339,7 +383,8 @@ impl Connection {
                 }
                 continue;
             }
-            for frame in frames.feed(&bytes) {
+            let limit = self.max_frame.load(Ordering::Acquire);
+            for frame in frames.feed(&bytes, limit) {
                 let (env, length) = frame?;
                 self.receive(env, length).await?;
             }
@@ -506,6 +551,25 @@ impl Connection {
         }
         Ok(())
     }
+}
+
+async fn join_set(
+    jobs: &tokio::sync::Mutex<JoinSet<()>>,
+    deadline: tokio::time::Instant,
+    subject: &str,
+) -> Result<()> {
+    let mut jobs = wait_until(deadline, jobs.lock(), subject, "owned tasks are still busy").await?;
+    while let Some(res) = wait_until(
+        deadline,
+        jobs.join_next(),
+        subject,
+        "owned task remains busy",
+    )
+    .await?
+    {
+        res.map_err(|_| failure(subject, "owned stream task panicked"))?;
+    }
+    Ok(())
 }
 
 fn append_stderr_tail(tail: &mut Vec<u8>, bytes: &[u8]) {

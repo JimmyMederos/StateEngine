@@ -98,19 +98,26 @@ impl Session {
                 }
             }
             "agent_settled" => {
+                if !state.permissions.is_empty() {
+                    state.failure = Some(
+                        failure(
+                            "Pi settlement",
+                            "Pi settled while tool permission requests remained unresolved",
+                        )
+                        .body,
+                    );
+                    state.phase_started = None;
+                    state.cancelling = Cancellation::None;
+                    return Ok(());
+                }
                 let aborted = payload
                     .get("aborted")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if let Some(active) = state.active.take() {
-                    let had_text = !active.messages.is_empty() || !active.stream_text.is_empty();
-                    let last_error = active.last_error.clone();
-                    if !had_text
-                        && !aborted
-                        && let Some(err_msg) = last_error
-                    {
-                        let sanitized = crate::acp::sanitize_summary(&err_msg);
-                        let err = if is_pi_auth_error(&err_msg) {
+                    if !aborted && let Some(err_msg) = active.last_error.as_deref() {
+                        let sanitized = crate::acp::sanitize_summary(err_msg);
+                        let err = if is_pi_auth_error(err_msg) {
                             auth_failure("Pi turn", sanitized)
                         } else {
                             failure("Pi turn", sanitized)
@@ -143,7 +150,6 @@ impl Session {
     }
 
     async fn handle_ui_request(&self, id: String, method: &str, payload: &Value) -> Result<()> {
-        // Fire-and-forget UI notifications expect no response per RPC spec.
         if matches!(
             method,
             "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text"
@@ -164,6 +170,7 @@ impl Session {
                 )
                 .await;
         }
+        self.check_permission_slot(&id)?;
         let message = payload
             .get("message")
             .and_then(Value::as_str)
@@ -175,66 +182,96 @@ impl Session {
             .await;
         perm.prioritized_targets = ws.outside_targets;
         let decision = self.policy.decide_with_workspace(&perm.tool, ws.check);
-        let immediate: Option<bool> = {
-            let mut state = self.lock()?;
-            ready(&state)?;
-            state.next_permission = state
-                .next_permission
-                .checked_add(1)
-                .ok_or_else(|| failure("Pi permission", "identity space exhausted"))?;
-            let req_num = state.next_permission;
-            perm.view.request = req_num;
-            if state.cancelling != Cancellation::None {
-                let refusal = perm
-                    .describe_refusal("Cancellation owns this prompt; this tool call was refused.");
-                if let Some(active) = state.active.as_mut() {
-                    active.record_refusal(refusal.clone())?;
-                }
-                state.permission_refusal = Some(PermissionRefusal {
-                    request: req_num,
-                    reason: refusal,
-                });
-                Some(false)
-            } else {
-                match decision {
-                    Ok(()) => Some(true),
-                    Err(reason) => {
-                        perm.policy_reason = Some(reason);
-                        let can_park =
-                            matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
-                                && state.permissions.len() < MAX_PENDING_PERMISSIONS;
-                        if can_park {
-                            state.permissions.insert(req_num, perm);
-                            None
-                        } else {
-                            let refusal = perm.describe_refusal(reason);
-                            if let Some(active) = state.active.as_mut() {
-                                active.record_refusal(refusal.clone())?;
-                            }
-                            state.permission_refusal = Some(PermissionRefusal {
-                                request: req_num,
-                                reason: refusal,
-                            });
-                            Some(false)
-                        }
-                    }
-                }
-            }
-        };
+        let immediate = self.admit_permission_decision(perm, decision)?;
         self.signal();
         if let Some(confirmed) = immediate {
             self.connection
                 .send_ui_response(
-                    json!({
-                        "type": "extension_ui_response",
-                        "id": id,
-                        "confirmed": confirmed,
-                    }),
+                    json!({"type": "extension_ui_response", "id": id, "confirmed": confirmed}),
                     ui_cx,
                 )
                 .await?;
         }
         Ok(())
+    }
+
+    fn check_permission_slot(&self, id: &str) -> Result<()> {
+        let state = self.lock()?;
+        ready(&state)?;
+        if state.active.is_none() {
+            return Err(failure(
+                "Pi permission",
+                "permission request arrived without an active turn",
+            ));
+        }
+        if state.permissions.values().any(|p| p.ui_id == id) {
+            return Err(failure(
+                "Pi permission",
+                "duplicate pending permission request identity",
+            ));
+        }
+        Ok(())
+    }
+
+    fn admit_permission_decision(
+        &self,
+        mut perm: PiPermission,
+        decision: std::result::Result<(), &'static str>,
+    ) -> Result<Option<bool>> {
+        let mut state = self.lock()?;
+        ready(&state)?;
+        if state.active.is_none() {
+            return Err(failure(
+                "Pi permission",
+                "active turn settled while evaluating permission",
+            ));
+        }
+        if state.permissions.values().any(|p| p.ui_id == perm.ui_id) {
+            return Err(failure(
+                "Pi permission",
+                "duplicate pending permission request identity",
+            ));
+        }
+        state.next_permission = state
+            .next_permission
+            .checked_add(1)
+            .ok_or_else(|| failure("Pi permission", "identity space exhausted"))?;
+        let req_num = state.next_permission;
+        perm.view.request = req_num;
+        if state.cancelling != Cancellation::None {
+            let refusal =
+                perm.describe_refusal("Cancellation owns this prompt; this tool call was refused.");
+            if let Some(active) = state.active.as_mut() {
+                active.record_refusal(refusal.clone())?;
+            }
+            state.permission_refusal = Some(PermissionRefusal {
+                request: req_num,
+                reason: refusal,
+            });
+            return Ok(Some(false));
+        }
+        match decision {
+            Ok(()) => Ok(Some(true)),
+            Err(reason) => {
+                perm.policy_reason = Some(reason);
+                if matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
+                    && state.permissions.len() < MAX_PENDING_PERMISSIONS
+                {
+                    state.permissions.insert(req_num, perm);
+                    Ok(None)
+                } else {
+                    let refusal = perm.describe_refusal(reason);
+                    if let Some(active) = state.active.as_mut() {
+                        active.record_refusal(refusal.clone())?;
+                    }
+                    state.permission_refusal = Some(PermissionRefusal {
+                        request: req_num,
+                        reason: refusal,
+                    });
+                    Ok(Some(false))
+                }
+            }
+        }
     }
 }
 

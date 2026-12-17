@@ -166,7 +166,8 @@ under `default`, edits and writes inside the project workspace auto-approve whil
 paths outside the workspace pause for Owner approval (`se approve` / `se deny`)
 or fail closed non-interactively; under `locked`, `--no-skills --no-prompt-templates`
 are added, active tools are narrowed to `read`, `grep`, `find`, `ls` and
-StateEngine MCP tools, and mutating or shell tool calls are refused. Resume
+StateEngine MCP tools, and mutating or shell tool calls are refused
+non-interactively (or paused for Owner approval when Owner approval is active). Resume
 passes `--session <sessionId>` inside StateEngine's managed `pi-sessions`
 directory and verifies the returned `get_messages` transcript against the latest
 captured exchange before offering new input. A protocol mode or saved StateEngine

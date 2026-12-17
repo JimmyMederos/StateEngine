@@ -1,5 +1,5 @@
-//! Retained Pi RPC conversation with serialized prompt admission, replay
-//! verification on resume, and Owner-mediated tool approvals.
+//! Retained Pi RPC conversation with serialized prompt admission, guard
+//! witness verification, replay verification, and Owner-mediated tool approvals.
 use super::{
     Connection, Incoming, auth_failure,
     extension::{normalize_thinking_level, validate_session_id},
@@ -91,6 +91,7 @@ pub struct Session {
     pub(super) closing: AtomicBool,
     pub(super) policy: PermissionPolicy,
     pub(super) guard_tag: String,
+    guard_command: String,
     owner_wake: OnceLock<Arc<tokio::sync::Notify>>,
     provider_exit: crate::harness::ProviderExitProof,
     pub(super) client: Client,
@@ -103,6 +104,7 @@ impl Session {
         policy: PermissionPolicy,
         access: WorkspaceAccess,
         guard_tag: String,
+        guard_command: String,
         provider_exit: crate::harness::ProviderExitProof,
     ) -> Arc<Self> {
         let session = Arc::new(Self {
@@ -114,6 +116,7 @@ impl Session {
             closing: AtomicBool::new(false),
             policy,
             guard_tag,
+            guard_command,
             owner_wake: OnceLock::new(),
             provider_exit,
             client: Client::new(access, false),
@@ -247,11 +250,18 @@ impl Session {
         };
         let (session_id, context_window, mut thinking) =
             parse_state_open(&state_data, req.previous.as_ref().map(|(id, _)| *id))?;
+        let commands = self
+            .connection
+            .request("get_commands", Map::new(), remaining(cx, deadline)?)
+            .await?;
+        verify_guard_command(&commands, &self.guard_command)?;
         if let Some((_, expected_replay)) = req.previous {
+            let _replay_guard = self.connection.allow_replay_frame();
             let msgs = self
                 .connection
                 .request("get_messages", Map::new(), remaining(cx, deadline)?)
                 .await?;
+            drop(_replay_guard);
             if !same_history(
                 &normalize_expected(expected_replay),
                 &parse_replay_messages(&msgs)?,
@@ -279,8 +289,17 @@ impl Session {
                     .and_then(Value::as_str)
                     .filter(|v| !v.is_empty())
                     .map(str::to_owned);
+                if thinking.as_deref() != Some(wanted) {
+                    return Err(failure(
+                        "Pi thinking level",
+                        format!(
+                            "Pi did not apply requested thinking level {wanted:?} (reported {thinking:?})"
+                        ),
+                    ));
+                }
             }
         }
+        self.synchronize(deadline).await?;
         {
             let mut state = self.lock()?;
             ready(&state)?;
@@ -306,15 +325,30 @@ impl Session {
         if state.open.conversation().is_none() {
             return Err(failure("Pi prompt", "session is not open"));
         }
-        if state.active.is_some() || state.cancelling != Cancellation::None {
-            return Err(failure("Pi prompt", "another turn is already active"));
+        if state.active.is_some()
+            || state.cancelling != Cancellation::None
+            || state.completed.len() >= 4
+            || !state.permissions.is_empty()
+        {
+            return Err(failure(
+                "Pi input",
+                "prior input, capture, or permission remains unsettled",
+            ));
         }
-        if !state.used_keys.insert(key.to_owned()) {
-            return Err(failure("Pi prompt", "duplicate input key"));
+        if state.used_keys.contains(key) {
+            return Err(failure("Pi input", "duplicate input key"));
+        }
+        if state.used_keys.len() >= 4096 {
+            return Err(failure(
+                "Pi input",
+                "the connection's 4096-input budget is exhausted; stop and resume on a fresh connection",
+            ));
         }
         let id = self.connection.next_id();
+        state.used_keys.insert(key.to_owned());
         state.active = Some(PiTurn::new(id, key.to_owned(), text.to_owned())?);
         state.phase_started = Some(std::time::Instant::now());
+        state.permission_refusal = None;
         Ok(id)
     }
 
@@ -376,17 +410,12 @@ impl Session {
         match outcome {
             Ok(data) => {
                 if data.get("disposition").and_then(Value::as_str) == Some("handled") {
-                    let mut state = self.lock().map_err(|error| OfferFailure {
-                        error,
-                        completed_bytes: None,
-                    })?;
+                    let mut state = self.lock().map_err(OfferFailure::uncertain)?;
                     if let Some(turn) = state.active.take() {
-                        state
-                            .completed
-                            .push(turn.seal("end_turn".into()).map_err(|error| OfferFailure {
-                                error,
-                                completed_bytes: None,
-                            })?);
+                        state.completed.push(
+                            turn.seal("end_turn".into())
+                                .map_err(OfferFailure::uncertain)?,
+                        );
                         state.phase_started = None;
                     }
                     drop(state);
@@ -405,94 +434,149 @@ impl Session {
                     err
                 };
                 let _ = self.fail(err.body.clone());
-                Err(OfferFailure {
-                    error: err,
-                    completed_bytes: None,
-                })
+                Err(OfferFailure::uncertain(err))
             }
         }
     }
 
     pub async fn cancel(&self, cx: CallContext) -> Result<()> {
         let deadline = until(&cx)?;
-        let (has_active, ui_ids): (bool, Vec<String>) = {
+        let _input = wait_until(
+            deadline,
+            self.input.lock(),
+            "Pi cancellation",
+            "input queue remains owned",
+        )
+        .await?;
+        let pending_ui: Vec<(u64, String)> = {
             let mut state = self.lock()?;
-            let has_active = state.active.is_some();
-            if has_active && state.cancelling == Cancellation::None {
-                state.cancelling = Cancellation::Requested;
+            if state.active.is_none() {
+                return Ok(());
             }
-            let ids = state
+            if state.cancelling != Cancellation::None {
+                return Err(failure(
+                    "Pi cancellation",
+                    "original cancellation remains owned; observe its outcome without replay",
+                ));
+            }
+            state.cancelling = Cancellation::Requested;
+            state
                 .permissions
-                .values()
-                .map(|p| p.ui_id.clone())
-                .collect();
-            state.permissions.clear();
-            (has_active, ids)
+                .iter()
+                .map(|(req, p)| (*req, p.ui_id.clone()))
+                .collect()
         };
         self.signal();
-        for ui_id in ui_ids {
-            let _ = self
-                .connection
+        for (req, ui_id) in pending_ui {
+            self.connection
                 .send_ui_response(
                     json!({"type": "extension_ui_response", "id": ui_id, "cancelled": true}),
                     remaining(&cx, deadline)?,
                 )
-                .await;
+                .await?;
+            self.lock()?.permissions.remove(&req);
         }
-        if has_active && self.lock()?.active.is_some() {
-            let _ = self
-                .connection
-                .request("abort", Map::new(), remaining(&cx, deadline)?)
-                .await;
-        }
-        if let Ok(mut state) = self.lock()
-            && state.cancelling == Cancellation::Requested
-        {
-            state.cancelling = if state.active.is_some() {
-                Cancellation::Written
-            } else {
-                Cancellation::None
-            };
-        }
+        self.connection
+            .request("abort", Map::new(), remaining(&cx, deadline)?)
+            .await?;
+        let mut state = self.lock()?;
+        state.cancelling = if state.active.is_some() {
+            Cancellation::Written
+        } else {
+            Cancellation::None
+        };
+        drop(state);
         self.signal();
         Ok(())
     }
 
     pub async fn finish_input(&self, cx: CallContext) -> Result<()> {
-        let deadline = until(&cx)?;
-        let mut rx = self.changed.subscribe();
-        while {
-            let state = self.lock()?;
-            state.active.is_some() && state.failure.is_none()
-        } {
-            if wait_until(
-                deadline,
-                rx.changed(),
-                "Pi stop",
-                "timed out waiting for active turn to settle",
-            )
-            .await?
-            .is_err()
-            {
-                break;
-            }
-        }
-        Ok(())
+        self.connection.finish_input(cx).await
     }
 
     pub async fn drain_stream(&self, cx: &CallContext) -> Result<()> {
-        self.connection.drain_stream(cx).await
+        let deadline = until(cx)?;
+        let mut changed = self.connection.subscribe();
+        loop {
+            let obs = self.connection.diagnostics()?;
+            if obs.stdout_terminal {
+                self.synchronize(deadline).await?;
+                if !obs.stdout_complete {
+                    return self.fail(
+                        failure("Pi capture", "stdout did not reach a complete protocol EOF").body,
+                    );
+                }
+                return Ok(());
+            }
+            wait_until(
+                deadline,
+                changed.changed(),
+                "Pi drain",
+                "stdout still owned after wait bound",
+            )
+            .await?
+            .map_err(|_| failure("Pi drain", "stream observation closed"))?;
+        }
     }
 
     pub async fn close(&self, cx: CallContext) -> Result<()> {
-        self.closing.store(true, Ordering::Release);
         let deadline = until(&cx)?;
-        let _ = self.client.close(deadline).await;
-        let closed = self.connection.close(cx).await;
-        if let Some(handle) = self.pump.lock().await.take() {
-            let _ = tokio::time::timeout_at(deadline, handle).await;
+        let now = tokio::time::Instant::now();
+        let client_close = self
+            .client
+            .close(now + deadline.saturating_duration_since(now) / 2)
+            .await;
+        let transport_close = self.finish_transport_close(cx, deadline).await;
+        match (client_close, transport_close) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(reason), Ok(())) => Err(failure("Pi close", reason)),
+            (Ok(()), Err(err)) => Err(err),
+            (Err(reason), Err(err)) => Err(failure(
+                "Pi close",
+                format!("{err}; client cleanup also failed: {reason}"),
+            )),
         }
-        closed
+    }
+
+    async fn finish_transport_close(
+        &self,
+        cx: CallContext,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        self.connection.close(remaining(&cx, deadline)?).await?;
+        self.synchronize(deadline).await?;
+        self.closing.store(true, Ordering::Release);
+        self.signal();
+        let mut pump = wait_until(
+            deadline,
+            self.pump.lock(),
+            "Pi close",
+            "update-task join remains busy",
+        )
+        .await?;
+        if let Some(task) = pump.as_mut() {
+            wait_until(deadline, task, "Pi close", "update task remains retained")
+                .await?
+                .map_err(|_| failure("Pi close", "update task panicked"))?;
+        }
+        *pump = None;
+        Ok(())
+    }
+
+    async fn synchronize(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let target = self.connection.diagnostics()?.events_queued;
+        let mut changed = self.changed.subscribe();
+        while self.lock()?.processed < target {
+            wait_until(
+                deadline,
+                changed.changed(),
+                "Pi updates",
+                "queued updates remain unprocessed",
+            )
+            .await?
+            .map_err(|_| failure("Pi updates", "observer closed"))?;
+        }
+        Ok(())
     }
 
     pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>> {
@@ -563,12 +647,13 @@ impl Session {
 
     pub fn acknowledge(&self, request: u64) -> Result<()> {
         let mut state = self.lock()?;
-        let pos = state
-            .completed
-            .iter()
-            .position(|t| t.request == request)
-            .ok_or_else(|| failure("Pi capture", "completed turn is absent"))?;
-        state.completed.remove(pos);
+        if state.completed.first().is_none_or(|v| v.request != request) {
+            return Err(failure(
+                "Pi capture",
+                "acknowledge only the original first completed turn",
+            ));
+        }
+        state.completed.remove(0);
         drop(state);
         self.signal();
         Ok(())
@@ -592,11 +677,27 @@ impl Session {
     }
 
     pub fn interrupted_prefix(&self) -> Result<Option<(String, Value)>> {
-        Ok(self
-            .lock()?
-            .active
-            .as_ref()
-            .map(|a| (a.input_key.clone(), a.interrupted_prefix())))
+        let transport = self.connection.diagnostics()?;
+        let state = self.lock()?;
+        let eof_settled = transport.stdout_complete || state.failure.is_some();
+        if !transport.stdout_terminal || !eof_settled || state.processed < transport.events_queued {
+            return Err(failure(
+                "Pi interrupted capture",
+                "complete stream drain is unproved",
+            ));
+        }
+        Ok(state.active.as_ref().map(|turn| {
+            let mut prefix = turn.interrupted_prefix();
+            prefix["failure"] = json!(state.failure.as_ref().or(transport.failure.as_ref()));
+            prefix["permissions"] = json!(
+                state
+                    .permissions
+                    .values()
+                    .map(|p| &p.view)
+                    .collect::<Vec<_>>()
+            );
+            (turn.input_key.clone(), prefix)
+        }))
     }
 }
 
@@ -617,6 +718,25 @@ fn remaining(cx: &CallContext, deadline: tokio::time::Instant) -> Result<CallCon
         timeout: left,
         cancellation: cx.cancellation.clone(),
     })
+}
+
+fn verify_guard_command(commands_data: &Value, expected: &str) -> Result<()> {
+    let found = commands_data
+        .get("commands")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter().any(|entry| {
+                entry.get("name").and_then(Value::as_str) == Some(expected)
+                    && entry.get("source").and_then(Value::as_str) == Some("extension")
+            })
+        });
+    if !found {
+        return Err(failure(
+            "Pi guard",
+            "Pi did not register StateEngine's permission guard extension; verify @earendil-works/pi-coding-agent supports extensions and built-in MCP",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_state_open(

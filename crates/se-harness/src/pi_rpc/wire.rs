@@ -4,6 +4,7 @@ use se_types::Result;
 use serde_json::{Value, json};
 
 pub(super) const MAX_FRAME: usize = 1024 * 1024;
+pub(super) const MAX_REPLAY_FRAME: usize = 16 * 1024 * 1024;
 const REQUEST_PREFIX: &str = "se-";
 
 pub(super) enum Envelope {
@@ -63,7 +64,7 @@ pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
 pub(super) struct Frames(Vec<u8>);
 
 impl Frames {
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Result<(Envelope, usize)>> {
+    pub fn feed(&mut self, bytes: &[u8], max_frame: usize) -> Vec<Result<(Envelope, usize)>> {
         let mut result = Vec::new();
         for &byte in bytes {
             if byte == b'\n' {
@@ -80,8 +81,13 @@ impl Frames {
                     break;
                 }
             } else {
-                if self.0.len() == MAX_FRAME {
-                    result.push(Err(failure("Pi RPC frame", "one-MiB frame bound exceeded")));
+                if self.0.len() >= max_frame {
+                    result.push(Err(failure(
+                        "Pi RPC frame",
+                        format!(
+                            "{max_frame}-byte frame bound exceeded; incomplete frame not accepted"
+                        ),
+                    )));
                     break;
                 }
                 self.0.push(byte);

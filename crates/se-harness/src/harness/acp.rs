@@ -230,6 +230,7 @@ impl AcpHarness {
                 let (connection, incoming) =
                     crate::pi_rpc::Connection::open(self.io.clone(), transport, generation).await;
                 let tag = crate::pi_rpc::guard_tag(&request.launch_credential);
+                let cmd = crate::pi_rpc::guard_command(&request.launch_credential);
                 DriverSession::PiRpc(
                     crate::pi_rpc::Session::retain(
                         connection,
@@ -237,6 +238,7 @@ impl AcpHarness {
                         policy,
                         access,
                         tag,
+                        cmd,
                         provider_exit,
                     )
                     .await,

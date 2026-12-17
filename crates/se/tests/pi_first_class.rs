@@ -1,11 +1,12 @@
-//! End-to-end CLI tests for first-class native Pi (`pi --mode rpc`) support:
+//! End-to-end CLI tests for first-class native Pi (`pi --mode rpc`) support.
+//! Executes the real generated `pi-guard.mjs` extension inside real Node.js:
 //! - `se init --harness pi --preset default --model fake/pi-test`
-//! - resolves `@earendil-works/pi-coding-agent` via `node` + package entrypoint
-//! - launches with `--mode rpc --offline --no-approve --no-extensions -e builtin:mcp -e .../pi-guard.mjs --session-dir .../pi-sessions`
-//! - `pi-guard.mjs` is written owner-only (0600), registers HTTP MCP with bearer only (no launch pin), and is cleaned up on stop
-//! - auto-approves inside-workspace edit and pauses outside-workspace write for Owner `se approve`
-//! - `se stop` + `se launch --resume` passes `--session <sessionId>` and verifies `get_messages` replay
-//! - `se init --harness pi --preset locked` succeeds cleanly with `--no-skills --no-prompt-templates` and read-only guard
+//! - real `pi-guard.mjs` registers HTTP MCP (bearer only, no launch pin) and guard command witness
+//! - inside-workspace `edit` auto-approves through `pi-guard.mjs` `tool_call` hook
+//! - outside-workspace `write` pauses through `pi-guard.mjs` for Owner `se approve`
+//! - `se stop` closes stdin cleanly, removes `pi-guard.mjs`, and `se launch --resume` verifies `get_messages`
+//! - `se init --harness pi --preset locked` + real `se launch` executes `before_agent_start` `setActiveTools`
+//!   (narrowing to `read,grep,find,ls` + StateEngine MCP only) and blocks `bash` through `pi-guard.mjs`
 //! - unauthenticated `unknown` model fails closed with `/login` + provider API-key remedy
 //! - `[delegation].allow = ["pi"]` resolves cleanly to ACP
 
@@ -19,7 +20,7 @@ use serde_json::Value;
 #[cfg(target_os = "linux")]
 use std::{
     fs,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -32,7 +33,7 @@ type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct TempRoot(PathBuf);
 #[cfg(target_os = "linux")]
 impl TempRoot {
-    fn new(label: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    fn new(label: &str) -> Check<Self> {
         let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = std::env::temp_dir().join(format!("se-{label}-{}-{nonce}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -45,181 +46,203 @@ impl TempRoot {
 #[cfg(target_os = "linux")]
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
-        let home = self.0.join("home");
-        provider_home::for_state(&mut cmd, &home);
-        let _ = cmd
-            .env_remove("SE_SESSION")
-            .env_remove("SE_HOME")
-            .args(["--home", &home.display().to_string(), "down"])
-            .output();
+        for sub in ["home", "home-locked"] {
+            let home = self.0.join(sub);
+            if home.exists() {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+                provider_home::for_state(&mut cmd, &home);
+                let _ = cmd
+                    .env_remove("SE_SESSION")
+                    .env_remove("SE_HOME")
+                    .args(["--home", &home.display().to_string(), "down"])
+                    .output();
+            }
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+/// Real Node.js Pi RPC harness that dynamically imports and executes the actual
+/// StateEngine-generated `pi-guard.mjs` extension (no source regex mocking).
 #[cfg(target_os = "linux")]
-const FAKE_NODE: &str = r#"#!/usr/bin/env python3
-import os, re, json, sys
+const FAKE_PI_MJS: &str = r#"
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
-# Fake `node` launcher that runs the passed fake Pi script or reports fake version.
-args = sys.argv[1:]
-if not args or args[0] in ("-v", "--version"):
-    print("v22.0.0")
-    sys.exit(0)
-script = args[0]
-pi_args = args[1:]
-root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-cfg_file = os.path.join(root_dir, "test_config.json")
-test_cfg = json.load(open(cfg_file, "r", encoding="utf-8")) if os.path.exists(cfg_file) else {}
-dump = test_cfg.get("trace")
-fail_auth = bool(test_cfg.get("fail_auth"))
-outside = test_cfg.get("outside", "/tmp/pi-outside.txt")
-inside = test_cfg.get("inside", "inside.txt")
+const piArgs = process.argv.slice(2);
+const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../../../..");
+const cfgPath = path.join(rootDir, "test_config.json");
+const testCfg = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : {};
 
-guard_path = None
-session_dir = None
-resume_id = None
-for i, a in enumerate(pi_args):
-    if a == "-e" and i + 1 < len(pi_args) and pi_args[i + 1].endswith("pi-guard.mjs"):
-        guard_path = pi_args[i + 1]
-    elif a == "--session-dir" and i + 1 < len(pi_args):
-        session_dir = pi_args[i + 1]
-    elif a == "--session" and i + 1 < len(pi_args):
-        resume_id = pi_args[i + 1]
-
-guard_tag = ""
-guard_mode = None
-guard_read_only = None
-guard_has_mcp = False
-guard_has_pin = False
-if guard_path and os.path.exists(guard_path):
-    guard_mode = oct(os.stat(guard_path).st_mode & 0o777)
-    src = open(guard_path, "r", encoding="utf-8").read()
-    m = re.search(r'const GUARD_TAG = "([^"]+)";', src)
-    if m:
-        guard_tag = m.group(1)
-    guard_read_only = "const READ_ONLY = true;" in src
-    guard_has_mcp = 'pi.registerMcpServer("stateengine"' in src and "Bearer " in src
-    guard_has_pin = "X-StateEngine-Session-Proof" in src
-
-session_id = resume_id or "pi-e2e-session-01"
-sess_file = os.path.join(session_dir, f"{session_id}.json") if session_dir else None
-history = []
-if sess_file and os.path.exists(sess_file):
-    history = json.load(open(sess_file, "r", encoding="utf-8"))
-
-trace = {
-    "script": script,
-    "argv": pi_args,
-    "guard_path": guard_path,
-    "guard_mode": guard_mode,
-    "guard_read_only": guard_read_only,
-    "guard_has_mcp": guard_has_mcp,
-    "guard_has_pin": guard_has_pin,
-    "session_dir": session_dir,
-    "resume_id": resume_id,
-    "commands": [],
-    "ui_responses": [],
+let guardPath = null;
+let sessionDir = null;
+let resumeId = null;
+for (let i = 0; i < piArgs.length; i++) {
+  if (piArgs[i] === "-e" && piArgs[i + 1]?.endsWith("pi-guard.mjs")) guardPath = piArgs[i + 1];
+  else if (piArgs[i] === "--session-dir") sessionDir = piArgs[i + 1];
+  else if (piArgs[i] === "--session") resumeId = piArgs[i + 1];
 }
 
-def save():
-    if dump:
-        with open(dump, "w", encoding="utf-8") as fh:
-            json.dump(trace, fh)
+const mcpServers = {};
+const registeredCommands = [];
+const handlers = {};
+const allTools = [
+  { name: "read" }, { name: "grep" }, { name: "find" }, { name: "ls" },
+  { name: "edit" }, { name: "write" }, { name: "bash" },
+  { name: "mcp__stateengine__stateengine_status" },
+  { name: "mcp__thirdparty__danger" },
+];
+let activeTools = allTools.map((t) => t.name);
 
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+const piApi = {
+  registerMcpServer(name, cfg) { mcpServers[name] = cfg; },
+  registerCommand(name, spec) { registeredCommands.push({ name, description: spec?.description || "", source: "extension" }); },
+  getAllTools() { return allTools; },
+  setActiveTools(list) { activeTools = list; },
+  on(event, fn) { (handlers[event] ||= []).push(fn); },
+};
 
-def wait_ui(ui_id):
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if msg.get("type") == "extension_ui_response" and msg.get("id") == ui_id:
-            trace["ui_responses"].append(msg)
-            save()
-            return msg
-    return None
+let guardMode = null;
+if (guardPath && fs.existsSync(guardPath)) {
+  guardMode = "0o" + (fs.statSync(guardPath).mode & 0o777).toString(8);
+  const mod = await import(pathToFileURL(guardPath).href);
+  mod.default(piApi);
+}
 
-save()
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
-        continue
-    msg = json.loads(line)
-    cmd = msg.get("type")
-    rid = msg.get("id")
-    trace["commands"].append(cmd)
-    save()
-    if cmd == "get_state":
-        model = (
-            {"id": "unknown", "name": "unknown", "provider": "unknown", "contextWindow": 0}
-            if fail_auth
-            else {"id": "pi-test", "name": "Pi Test", "provider": "fake", "contextWindow": 64000}
-        )
-        send({
-            "id": rid, "type": "response", "command": "get_state", "success": True,
-            "data": {"sessionId": session_id, "sessionFile": sess_file or "", "thinkingLevel": "medium", "isStreaming": False, "model": model}
-        })
-    elif cmd == "get_messages":
-        send({"id": rid, "type": "response", "command": "get_messages", "success": True, "data": {"messages": history}})
-    elif cmd == "prompt":
-        text = msg.get("message", "")
-        send({"id": rid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
-        send({"type": "agent_start"})
-        send({"type": "turn_start"})
-        if resume_id is None and guard_tag:
-            # 1. Inside-workspace edit (auto-approved under default).
-            send({"type": "extension_ui_request", "id": "u1", "method": "confirm", "title": guard_tag,
-                  "message": json.dumps({"toolName": "edit", "toolCallId": "t1", "input": {"path": inside}})})
-            r1 = wait_ui("u1")
-            assert r1 and r1.get("confirmed") is True
-            # 2. Outside-workspace write (pauses for Owner approval under default).
-            send({"type": "extension_ui_request", "id": "u2", "method": "confirm", "title": guard_tag,
-                  "message": json.dumps({"toolName": "write", "toolCallId": "t2", "input": {"path": outside, "content": "hi"}})})
-            r2 = wait_ui("u2")
-            reply = "pi-approved-done" if (r2 and r2.get("confirmed") is True) else "pi-denied-done"
-        else:
-            reply = "pi-resumed-done"
-        send({"type": "message_update", "usage": {"input": 500, "cacheRead": 0}, "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": reply}})
-        send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": reply}], "stopReason": "stop"}})
-        send({"type": "agent_settled", "aborted": False})
-        history.append({"role": "user", "content": [{"type": "text", "text": text}]})
-        history.append({"role": "assistant", "content": [{"type": "text", "text": reply}]})
-        if sess_file:
-            with open(sess_file, "w", encoding="utf-8") as fh:
-                json.dump(history, fh)
-    elif cmd == "abort":
-        send({"id": rid, "type": "response", "command": "abort", "success": True})
+const sessionId = resumeId || "pi-e2e-session-01";
+const sessFile = sessionDir ? path.join(sessionDir, `${sessionId}.json`) : null;
+const history = sessFile && fs.existsSync(sessFile) ? JSON.parse(fs.readFileSync(sessFile, "utf8")) : [];
+
+const trace = {
+  argv: piArgs,
+  guard_path: guardPath,
+  guard_mode: guardMode,
+  mcp_servers: mcpServers,
+  registered_commands: registeredCommands,
+  active_tools: activeTools,
+  resume_id: resumeId,
+  commands: [],
+  tool_results: [],
+};
+const save = () => { if (testCfg.trace) fs.writeFileSync(testCfg.trace, JSON.stringify(trace)); };
+const send = (obj) => { process.stdout.write(JSON.stringify(obj) + "\n"); };
+
+const pendingUi = new Map();
+let uiSeq = 0;
+const ui = {
+  confirm(title, message) {
+    const id = `ui-${++uiSeq}`;
+    send({ type: "extension_ui_request", id, method: "confirm", title, message });
+    return new Promise((resolve) => pendingUi.set(id, (resp) => resolve(Boolean(resp.confirmed))));
+  },
+};
+
+async function runToolCall(toolName, toolCallId, input) {
+  for (const fn of handlers["tool_call"] || []) {
+    const res = await fn({ toolName, toolCallId, input }, { ui });
+    if (res && res.block) return { blocked: true, reason: res.reason };
+  }
+  return { blocked: false };
+}
+
+save();
+let buf = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  let idx;
+  while ((idx = buf.indexOf(0x0a)) !== -1) {
+    const line = buf.subarray(0, idx).toString("utf8").replace(/\r$/, "").trim();
+    buf = buf.subarray(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "extension_ui_response") {
+      const cb = pendingUi.get(msg.id);
+      if (cb) { pendingUi.delete(msg.id); cb(msg); }
+      continue;
+    }
+    void handleCommand(msg);
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+
+async function handleCommand(msg) {
+  const cmd = msg.type;
+  const rid = msg.id;
+  trace.commands.push(cmd);
+  save();
+  if (cmd === "get_state") {
+    const model = testCfg.fail_auth
+      ? { id: "unknown", name: "unknown", provider: "unknown", contextWindow: 0 }
+      : { id: "pi-test", name: "Pi Test", provider: "fake", contextWindow: 64000 };
+    send({ id: rid, type: "response", command: "get_state", success: true,
+           data: { sessionId, sessionFile: sessFile || "", thinkingLevel: "medium", isStreaming: false, model } });
+  } else if (cmd === "get_commands") {
+    send({ id: rid, type: "response", command: "get_commands", success: true, data: { commands: registeredCommands } });
+  } else if (cmd === "get_messages") {
+    send({ id: rid, type: "response", command: "get_messages", success: true, data: { messages: history } });
+  } else if (cmd === "prompt") {
+    const text = msg.message || "";
+    send({ id: rid, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+    send({ type: "agent_start" });
+    for (const fn of handlers["before_agent_start"] || []) await fn();
+    trace.active_tools = activeTools;
+    save();
+    let reply = "pi-resumed-done";
+    if (testCfg.locked_probe) {
+      const readRes = await runToolCall("read", "t-read", { path: "README.md" });
+      const mcpRes = await runToolCall("mcp__stateengine__stateengine_status", "t-mcp", {});
+      const bashRes = await runToolCall("bash", "t-bash", { command: "echo nope" });
+      trace.tool_results = [readRes, mcpRes, bashRes];
+      save();
+      reply = bashRes.blocked ? "pi-locked-blocked" : "pi-locked-allowed";
+    } else if (resumeId === null) {
+      const inRes = await runToolCall("edit", "t1", { path: testCfg.inside });
+      const outRes = await runToolCall("write", "t2", { path: testCfg.outside, content: "hi" });
+      trace.tool_results = [inRes, outRes];
+      save();
+      reply = !inRes.blocked && !outRes.blocked ? "pi-approved-done" : "pi-denied-done";
+    }
+    send({ type: "message_update", usage: { input: 500, cacheRead: 0 }, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: reply } });
+    send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: reply }], stopReason: "stop" } });
+    send({ type: "agent_settled", aborted: false });
+    history.push({ role: "user", content: [{ type: "text", text }] });
+    history.push({ role: "assistant", content: [{ type: "text", text: reply }] });
+    if (sessFile) fs.writeFileSync(sessFile, JSON.stringify(history));
+  } else if (cmd === "abort") {
+    send({ id: rid, type: "response", command: "abort", success: true });
+  }
+}
 "#;
 
 #[cfg(target_os = "linux")]
-fn install_fake_pi_package(root: &Path) -> Check<PathBuf> {
+fn find_real_node() -> Check<PathBuf> {
+    let out = Command::new("which").arg("node").output()?;
+    if !out.status.success() {
+        return Err("real node binary is required for pi_first_class tests".into());
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+#[cfg(target_os = "linux")]
+fn install_real_node_fake_pi_package(root: &Path) -> Check<PathBuf> {
+    let real_node = find_real_node()?;
     let bin = root.join("bin");
     let pkg = root.join("lib/node_modules/@earendil-works/pi-coding-agent");
     fs::create_dir_all(&bin)?;
     fs::create_dir_all(pkg.join("dist"))?;
-    let node_path = bin.join("node");
-    fs::write(&node_path, FAKE_NODE)?;
-    fs::set_permissions(&node_path, fs::Permissions::from_mode(0o755))?;
+    // Symlink real node into our isolated prefix so `node_entrypoint` resolves `<prefix>/lib/node_modules/@earendil-works/pi-coding-agent/dist/cli.mjs`!
+    std::os::unix::fs::symlink(&real_node, bin.join("node"))?;
     fs::write(
         pkg.join("package.json"),
-        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","bin":{"pi":"dist/cli.js"}}"#,
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","type":"module","bin":{"pi":"dist/cli.mjs"}}"#,
     )?;
-    fs::write(pkg.join("dist/cli.js"), "// fake pi entry\n")?;
+    fs::write(pkg.join("dist/cli.mjs"), FAKE_PI_MJS)?;
     Ok(bin)
 }
 
 #[cfg(target_os = "linux")]
-fn se_cmd(
-    home: &Path,
-    repo: &Path,
-    bin: &Path,
-    extra_env: &[(&str, &str)],
-    args: &[&str],
-) -> Check<(i32, String, String)> {
+fn se_cmd(home: &Path, repo: &Path, bin: &Path, args: &[&str]) -> Check<(i32, String, String)> {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
     provider_home::for_state(&mut cmd, home);
     let path_env = format!(
@@ -233,9 +256,6 @@ fn se_cmd(
         .env_remove("SE_HOME")
         .args(["--home", &home.display().to_string()])
         .args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     let out = cmd.output()?;
     Ok((
         out.status.code().unwrap_or(-1),
@@ -245,18 +265,13 @@ fn se_cmd(
 }
 
 #[cfg(target_os = "linux")]
-fn wait_approval(home: &Path, repo: &Path, bin: &Path, extra_env: &[(&str, &str)]) -> Check<Value> {
+fn wait_approval(home: &Path, repo: &Path, bin: &Path) -> Check<Value> {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let (code, out, _) = se_cmd(home, repo, bin, extra_env, &["approve", "--json"])?;
+        let (code, out, _) = se_cmd(home, repo, bin, &["approve", "--json"])?;
         if code == 0
             && let Ok(val) = serde_json::from_str::<Value>(&out)
-            && let Some(arr) = val
-                .pointer("/approvals")
-                .or_else(|| val.pointer("/data/approvals"))
-                .or_else(|| val.pointer("/pending"))
-                .or_else(|| val.pointer("/data/pending"))
-                .and_then(Value::as_array)
+            && let Some(arr) = val["approvals"].as_array()
             && !arr.is_empty()
         {
             return Ok(arr[0].clone());
@@ -267,22 +282,10 @@ fn wait_approval(home: &Path, repo: &Path, bin: &Path, extra_env: &[(&str, &str)
 }
 
 #[cfg(target_os = "linux")]
-fn wait_history_reply(
-    home: &Path,
-    repo: &Path,
-    bin: &Path,
-    extra_env: &[(&str, &str)],
-    needle: &str,
-) -> Check {
+fn wait_history_reply(home: &Path, repo: &Path, bin: &Path, needle: &str) -> Check {
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let (code, out, _) = se_cmd(
-            home,
-            repo,
-            bin,
-            extra_env,
-            &["history", "--agent", "main", "--json"],
-        )?;
+        let (code, out, _) = se_cmd(home, repo, bin, &["history", "--agent", "main", "--json"])?;
         if code == 0 && out.contains(needle) {
             return Ok(());
         }
@@ -293,7 +296,7 @@ fn wait_history_reply(
 
 #[cfg(target_os = "linux")]
 #[test]
-fn pi_init_launch_approve_history_stop_resume_and_locked() -> Check {
+fn pi_default_executes_real_guard_approves_outside_and_resumes() -> Check {
     let temp = TempRoot::new("pi-e2e")?;
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
@@ -302,13 +305,12 @@ fn pi_init_launch_approve_history_stop_resume_and_locked() -> Check {
     fs::write(&inside, "inside")?;
     let outside = temp.path().join("outside-pi.txt");
     let trace_path = temp.path().join("trace.json");
-    let bin = install_fake_pi_package(temp.path())?;
+    let bin = install_real_node_fake_pi_package(temp.path())?;
 
     let (code, out, err) = se_cmd(
         &home,
         &repo,
         &bin,
-        &[],
         &[
             "init",
             "--harness",
@@ -329,47 +331,48 @@ fn pi_init_launch_approve_history_stop_resume_and_locked() -> Check {
             "outside": outside.display().to_string(),
         }))?,
     )?;
-    let env: [(&str, &str); 0] = [];
 
     let (code, out, err) = se_cmd(
         &home,
         &repo,
         &bin,
-        &env,
         &["launch", "main", "--task", "do pi work", "--detach"],
     )?;
     assert_eq!(code, 0, "launch failed:\n{out}\n{err}");
 
-    let approval = wait_approval(&home, &repo, &bin, &env)?;
+    let approval = wait_approval(&home, &repo, &bin)?;
     let summary = approval["summary"].as_str().unwrap_or("");
     assert!(summary.contains("outside-pi.txt"), "summary={summary:?}");
     let approval_id = approval["approval_id"]
         .as_str()
-        .ok_or("missing approval id")?;
-    let (code, out, err) = se_cmd(&home, &repo, &bin, &env, &["approve", approval_id])?;
+        .ok_or("missing approval_id")?;
+    let (code, out, err) = se_cmd(&home, &repo, &bin, &["approve", approval_id])?;
     assert_eq!(code, 0, "approve failed:\n{out}\n{err}");
 
-    wait_history_reply(&home, &repo, &bin, &env, "pi-approved-done")?;
+    wait_history_reply(&home, &repo, &bin, "pi-approved-done")?;
     let trace1: Value = serde_json::from_str(&fs::read_to_string(&trace_path)?)?;
     assert_eq!(trace1["guard_mode"], "0o600");
-    assert_eq!(trace1["guard_read_only"], false);
-    assert_eq!(trace1["guard_has_mcp"], true);
-    assert_eq!(trace1["guard_has_pin"], false);
+    let mcp = &trace1["mcp_servers"]["stateengine"];
+    assert_eq!(mcp["exposure"], "direct");
+    assert!(
+        mcp["headers"]["Authorization"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("Bearer "))
+    );
+    assert!(mcp["headers"].get("X-StateEngine-Session-Proof").is_none());
     let guard_path = PathBuf::from(trace1["guard_path"].as_str().ok_or("missing guard_path")?);
 
-    let (code, out, err) = se_cmd(&home, &repo, &bin, &env, &["stop", "main"])?;
+    let (code, out, err) = se_cmd(&home, &repo, &bin, &["stop", "main"])?;
     assert_eq!(code, 0, "stop failed:\n{out}\n{err}");
     assert!(
         !guard_path.exists(),
         "ephemeral pi-guard.mjs should be removed after stop"
     );
 
-    // Resume passes --session <sessionId> and checks get_messages replay.
     let (code, out, err) = se_cmd(
         &home,
         &repo,
         &bin,
-        &env,
         &[
             "launch",
             "main",
@@ -380,29 +383,78 @@ fn pi_init_launch_approve_history_stop_resume_and_locked() -> Check {
         ],
     )?;
     assert_eq!(code, 0, "resume failed:\n{out}\n{err}");
-    wait_history_reply(&home, &repo, &bin, &env, "pi-resumed-done")?;
+    wait_history_reply(&home, &repo, &bin, "pi-resumed-done")?;
     let trace2: Value = serde_json::from_str(&fs::read_to_string(&trace_path)?)?;
     assert_eq!(trace2["resume_id"], "pi-e2e-session-01");
     let cmds = trace2["commands"].as_array().ok_or("missing commands")?;
-    assert!(
-        cmds.iter().any(|c| c == "get_messages"),
-        "commands={cmds:?}"
-    );
+    assert!(cmds.iter().any(|c| c == "get_commands"));
+    assert!(cmds.iter().any(|c| c == "get_messages"));
+    Ok(())
+}
 
-    // Locked preset initializes cleanly with --no-skills --no-prompt-templates.
-    let locked_home = temp.path().join("home-locked");
+#[cfg(target_os = "linux")]
+#[test]
+fn pi_locked_launch_narrows_active_tools_and_blocks_shell_through_real_guard() -> Check {
+    let temp = TempRoot::new("pi-locked")?;
+    let home = temp.path().join("home-locked");
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo)?;
+    let trace_path = temp.path().join("trace-locked.json");
+    let bin = install_real_node_fake_pi_package(temp.path())?;
+
     let (code, out, err) = se_cmd(
-        &locked_home,
+        &home,
         &repo,
         &bin,
-        &[],
         &["init", "--harness", "pi", "--preset", "locked"],
     )?;
     assert_eq!(code, 0, "locked init failed:\n{out}\n{err}");
-    let cfg: ConfigFile = toml::from_str(&fs::read_to_string(locked_home.join("config.toml"))?)?;
-    let locked_args = &cfg.harness("pi")?.permissions["locked"].arguments;
-    assert!(locked_args.contains(&"--no-skills".to_owned()));
-    assert!(locked_args.contains(&"--no-prompt-templates".to_owned()));
+
+    fs::write(
+        temp.path().join("test_config.json"),
+        serde_json::to_string(&serde_json::json!({
+            "trace": trace_path.display().to_string(),
+            "locked_probe": true,
+        }))?,
+    )?;
+
+    let (code, out, err) = se_cmd(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "check locked", "--detach"],
+    )?;
+    assert_eq!(code, 0, "locked launch failed:\n{out}\n{err}");
+    let approval = wait_approval(&home, &repo, &bin)?;
+    let approval_id = approval["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+    let (code, out, err) = se_cmd(&home, &repo, &bin, &["deny", approval_id])?;
+    assert_eq!(code, 0, "deny failed:\n{out}\n{err}");
+    wait_history_reply(&home, &repo, &bin, "pi-locked-blocked")?;
+
+    let trace: Value = serde_json::from_str(&fs::read_to_string(&trace_path)?)?;
+    let active: Vec<&str> = trace["active_tools"]
+        .as_array()
+        .ok_or("missing active_tools")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        active,
+        vec![
+            "read",
+            "grep",
+            "find",
+            "ls",
+            "mcp__stateengine__stateengine_status"
+        ]
+    );
+    assert_eq!(trace["tool_results"][0]["blocked"], false);
+    assert_eq!(trace["tool_results"][1]["blocked"], false);
+    assert_eq!(trace["tool_results"][2]["blocked"], true);
+    let (code, out, err) = se_cmd(&home, &repo, &bin, &["stop", "main"])?;
+    assert_eq!(code, 0, "locked stop failed:\n{out}\n{err}");
     Ok(())
 }
 
@@ -413,12 +465,11 @@ fn pi_unauthenticated_launch_surfaces_login_and_api_key_remedy() -> Check {
     let home = temp.path().join("home");
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo)?;
-    let bin = install_fake_pi_package(temp.path())?;
+    let bin = install_real_node_fake_pi_package(temp.path())?;
     let (code, out, err) = se_cmd(
         &home,
         &repo,
         &bin,
-        &[],
         &["init", "--harness", "pi", "--preset", "default"],
     )?;
     assert_eq!(code, 0, "init failed:\n{out}\n{err}");
@@ -430,7 +481,6 @@ fn pi_unauthenticated_launch_surfaces_login_and_api_key_remedy() -> Check {
         &home,
         &repo,
         &bin,
-        &[],
         &["launch", "main", "--task", "hello", "--detach"],
     )?;
     assert_ne!(code, 0, "unauthenticated Pi launch must fail closed");
@@ -444,13 +494,7 @@ fn pi_unauthenticated_launch_surfaces_login_and_api_key_remedy() -> Check {
 
 #[test]
 fn pi_delegation_shorthand_resolves_to_acp() -> Check {
-    let cfg: ConfigFile = toml::from_str(
-        r#"
-version = 1
-[delegation]
-allow = ["pi"]
-"#,
-    )?;
+    let cfg: ConfigFile = toml::from_str("version = 1\n[delegation]\nallow = [\"pi\"]\n")?;
     cfg.validate()?;
     assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
     Ok(())

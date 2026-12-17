@@ -10,7 +10,7 @@ mod wire;
 
 pub use connection::{Connection, Incoming, Message};
 pub use extension::{
-    PI_GUARD_FILENAME, append_invocation_args, guard_extension_plan, guard_tag,
+    PI_GUARD_FILENAME, append_invocation_args, guard_command, guard_extension_plan, guard_tag,
     normalize_thinking_level, sessions_directory, validate_session_id,
 };
 pub use session::{OpenRequest, Session};
