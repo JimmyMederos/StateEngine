@@ -1,4 +1,5 @@
 //! Inbound protocol state transitions; no streamed prefix is a sealed turn.
+use super::setup::{ConfigModeOption, ModeOptionPolicy, update_config_options, update_mode};
 use super::*;
 impl Session {
     pub(super) async fn consume(self: Arc<Self>, mut receiver: mpsc::Receiver<Incoming>) {
@@ -348,105 +349,6 @@ impl Session {
     }
 }
 
-fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> {
-    if let Some(mode) = mode {
-        valid_id(mode)?;
-    }
-    match &mut state.mode_policy {
-        ModePolicy::Unconstrained => {}
-        ModePolicy::Switching {
-            target,
-            saw_mismatch,
-        } => {
-            if mode != Some(target.as_str()) {
-                *saw_mismatch = Some(mode.map(str::to_owned));
-            }
-        }
-        ModePolicy::Enforced { required } => {
-            if mode != Some(required.as_str()) {
-                return Err(failure(
-                    "ACP policy",
-                    format!(
-                        "Configured native mode {:?}, but the agent changed to {:?}. The original input remains owned; inspect its captured outcome before stopping normally. Update or omit mode in [harnesses.NAME.permissions.PROFILE], or acp.mode for a legacy agent, for the next launch.",
-                        Some(required.as_str()),
-                        mode
-                    ),
-                ));
-            }
-        }
-    }
-    state.current_mode = mode.map(str::to_owned);
-    Ok(())
-}
-
-fn update_mode(state: &mut State, update: &Value) -> Result<()> {
-    let mode = update.get("currentModeId").and_then(Value::as_str);
-    observe_mode(state, mode)
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum ModeOptionPolicy {
-    ObserveOnly,
-    Enforce,
-}
-
-fn update_config_options(
-    state: &mut State,
-    container: &Value,
-    policy: ModeOptionPolicy,
-) -> Result<Option<Option<String>>> {
-    let Some(options) = container.get("configOptions").and_then(Value::as_array) else {
-        return Ok(None);
-    };
-    let mut found_thought = None;
-    let mut found_mode: Option<Option<String>> = None;
-    for entry in options.iter().take(64) {
-        let Some(id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let category = entry.get("category").and_then(Value::as_str);
-        if found_thought.is_none()
-            && (category == Some("thought_level") || id == "thought_level")
-            && let Ok(valid) = valid_id(id)
-        {
-            let current_value = entry
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .and_then(|v| valid_id(v).ok())
-                .map(str::to_owned);
-            let choices = entry
-                .get("options")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .take(32)
-                .filter_map(|opt| opt.get("value").and_then(Value::as_str))
-                .filter_map(|v| valid_id(v).ok().map(str::to_owned))
-                .collect();
-            found_thought = Some(ThoughtLevelOption {
-                id: valid.to_owned(),
-                current_value,
-                choices,
-            });
-        }
-        if found_mode.is_none() && (category == Some("mode") || id == "mode") {
-            found_mode = Some(
-                entry
-                    .get("currentValue")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            );
-        }
-    }
-    state.thought_level = found_thought;
-    if policy == ModeOptionPolicy::Enforce
-        && let Some(mode) = found_mode.as_ref()
-    {
-        observe_mode(state, mode.as_deref())?;
-    }
-    Ok(found_mode)
-}
-
 /// `used` is what the session's context holds and `size` its whole window; both
 /// are required, so an update missing either reports nothing.
 fn update_usage(state: &mut State, update: &Value) {
@@ -610,8 +512,10 @@ fn response_session(state: &mut State, method: &str, result: Value) -> Result<()
                 .filter_map(|id| valid_id(id).ok().map(str::to_owned))
                 .collect()
         });
-    let config_mode =
-        update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)?.flatten();
+    let config_mode = match update_config_options(state, &result, ModeOptionPolicy::ObserveOnly)? {
+        ConfigModeOption::Present(value) => value,
+        ConfigModeOption::Absent => None,
+    };
     if let Some(cm) = config_mode.as_deref() {
         valid_id(cm)?;
         if let Some(m) = mode

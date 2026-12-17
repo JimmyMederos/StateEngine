@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 const RAW_COMMAND_KEYS_NORM: [&str; 3] = ["command", "commandline", "cmd"];
 
 use super::workspace_targets::{
-    PATCH_KEYS_NORM, UniquePaths, collect_display_targets, eq_key_norm, matches_any_norm,
+    PATCH_KEYS_NORM, UniquePaths, eq_key_norm, inspect_target_paths, matches_any_norm,
 };
 
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
@@ -209,9 +209,49 @@ pub(crate) fn describe_tool_call_prioritized(
     describe_tool_call_inner(tool, prioritized).map(|s| cap_utf8(&s, MAX_DETAIL_BYTES))
 }
 
+fn format_target_paths(
+    kind: Option<&str>,
+    label: Option<&str>,
+    has_patch: bool,
+    prioritized: &[String],
+    display_paths: &[String],
+) -> Option<String> {
+    let mut paths = UniquePaths::new();
+    for p in prioritized {
+        paths.push(p);
+    }
+    for p in display_paths {
+        paths.push(p);
+    }
+    if paths.list.is_empty() {
+        return None;
+    }
+    let prefix = if has_patch {
+        "patch".to_owned()
+    } else {
+        action_prefix(kind, label, "file")
+    };
+    let joined = join_capped(&paths.list, 4);
+    let clean = sanitize_refusal_detail(&joined);
+    (!clean.is_empty()).then(|| format!("{prefix}: {clean}"))
+}
+
 fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<String> {
     let kind = trimmed_str(tool, "kind");
     let label = trimmed_str(tool, "title").or_else(|| trimmed_str(tool, "name"));
+    let inspected = inspect_target_paths(tool);
+
+    if !prioritized.is_empty()
+        && let Some(summary) = format_target_paths(
+            kind,
+            label,
+            inspected.has_patch,
+            prioritized,
+            &inspected.display_paths,
+        )
+    {
+        return Some(summary);
+    }
 
     if let Some(cmd) = raw_command(tool).or_else(|| {
         (kind == Some("execute"))
@@ -230,25 +270,14 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
         return Some(summary);
     }
 
-    let targets = collect_display_targets(tool);
-    let mut paths = UniquePaths::new();
-    for p in prioritized {
-        paths.push(p);
-    }
-    for p in &targets.paths {
-        paths.push(p);
-    }
-    if !paths.list.is_empty() {
-        let prefix = if targets.has_patch {
-            "patch".to_owned()
-        } else {
-            action_prefix(kind, label, "file")
-        };
-        let joined = join_capped(&paths.list, 4);
-        let clean = sanitize_refusal_detail(&joined);
-        if !clean.is_empty() {
-            return Some(format!("{prefix}: {clean}"));
-        }
+    if let Some(summary) = format_target_paths(
+        kind,
+        label,
+        inspected.has_patch,
+        &[],
+        &inspected.display_paths,
+    ) {
+        return Some(summary);
     }
 
     if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
@@ -281,12 +310,19 @@ fn describe_tool_call_inner(tool: &Value, prioritized: &[String]) -> Option<Stri
 
 /// Build a sanitized, secret-scrubbed, bounded summary of a refused tool call.
 pub fn describe_refused_tool(tool: &Value) -> Option<String> {
-    describe_tool_call(tool).map(|detail| format!("Refused {detail}"))
+    describe_refused_tool_prioritized(tool, &[])
+}
+
+pub(crate) fn describe_refused_tool_prioritized(
+    tool: &Value,
+    prioritized: &[String],
+) -> Option<String> {
+    describe_tool_call_prioritized(tool, prioritized).map(|detail| format!("Refused {detail}"))
 }
 
 /// Build a sanitized, secret-scrubbed, bounded summary of an approved tool call.
-pub(crate) fn describe_approved_tool(tool: &Value) -> String {
-    match describe_tool_call(tool) {
+pub(crate) fn describe_approved_tool_prioritized(tool: &Value, prioritized: &[String]) -> String {
+    match describe_tool_call_prioritized(tool, prioritized) {
         Some(detail) => format!("Approved by Owner ({detail})"),
         None => "Approved by Owner.".to_owned(),
     }

@@ -352,14 +352,17 @@ impl Permission {
     /// Combine the policy reason with a sanitized, bounded summary of the
     /// refused command or tool so operators see what was refused.
     pub fn describe_refusal(&self, reason: &str) -> String {
-        match describe::describe_refused_tool(&self.display_tool) {
+        match describe::describe_refused_tool_prioritized(
+            &self.display_tool,
+            &self.prioritized_targets,
+        ) {
             Some(detail) => format!("{reason} {detail}"),
             None => reason.to_owned(),
         }
     }
     /// Sanitized, bounded audit summary of an Owner-approved tool call.
     pub fn describe_approval(&self) -> String {
-        describe::describe_approved_tool(&self.display_tool)
+        describe::describe_approved_tool_prioritized(&self.display_tool, &self.prioritized_targets)
     }
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {

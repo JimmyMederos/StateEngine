@@ -427,8 +427,8 @@ fn antigravity_locked_fails_closed_and_unauth_surfaces_login_remedy_even_with_am
     let _ = fs::remove_file(&marker);
     let set_mode = set_mode?;
     assert!(
-        !set_mode.contains("agy login"),
-        "session/set_mode -32000 must not attach agy login remedy:\n{set_mode}"
+        set_mode.contains("rejected session/set_mode") && !set_mode.contains("agy login"),
+        "session/set_mode -32000 must report mode rejection without agy login remedy:\n{set_mode}"
     );
     Ok(())
 }

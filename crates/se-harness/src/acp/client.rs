@@ -59,12 +59,13 @@ impl Refusal {
 
 pub(crate) type Outcome = Result<Value, Refusal>;
 
-/// The client side of one ACP conversation.
+/// Result of checking a tool call's target paths against the bound workspace.
 pub(super) struct WorkspaceOutcome {
     pub(super) check: super::permission::WorkspaceCheck,
     pub(super) outside_targets: Vec<String>,
 }
 
+/// The client side of one ACP conversation.
 pub(super) struct Client {
     /// Whether this session's profile permits workspace writes.
     access: WorkspaceAccess,
@@ -200,9 +201,7 @@ impl Client {
         tool: &Value,
     ) -> WorkspaceOutcome {
         use super::permission::WorkspaceCheck;
-        use crate::tool_capture::workspace_targets::{
-            TargetExtraction, collect_display_targets, extract_target_paths,
-        };
+        use crate::tool_capture::workspace_targets::inspect_target_paths;
         if !policy.needs_workspace_check(tool) {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::NotRequired,
@@ -214,14 +213,19 @@ impl Client {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()));
-        let (verified, candidates) = match extract_target_paths(tool) {
-            TargetExtraction::Verified(paths) => (true, paths),
-            TargetExtraction::Unverifiable => (false, collect_display_targets(tool).paths),
-        };
+        let inspected = inspect_target_paths(tool);
+        let verified = inspected.verified;
+        let fallback_targets: Vec<String> = inspected
+            .display_paths
+            .into_iter()
+            .chain(inspected.candidates.iter().cloned())
+            .take(4)
+            .collect();
+        let candidates = inspected.candidates;
         let Some(workspace) = workspace else {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: candidates.into_iter().take(4).collect(),
+                outside_targets: fallback_targets,
             };
         };
         let check = tokio::task::spawn_blocking(move || {
@@ -242,7 +246,7 @@ impl Client {
             },
             _ => WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: Vec::new(),
+                outside_targets: fallback_targets,
             },
         }
     }

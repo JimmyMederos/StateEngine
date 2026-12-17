@@ -63,12 +63,15 @@ pub(crate) fn matches_any_norm(raw: &str, canonicals: &[&str]) -> bool {
     canonicals.iter().any(|c| eq_key_norm(raw, c))
 }
 
-/// Outcome of extracting target file paths from an ACP tool call for
-/// workspace-containment policy checks. Unparseable or unrecognized shapes
-/// return `Unverifiable` so callers fail closed.
-pub(crate) enum TargetExtraction {
-    Verified(Vec<String>),
-    Unverifiable,
+/// Unified result of a single walk over an ACP tool call: carries whether
+/// strict enforcement verified every recognized field, all resolved candidates
+/// for containment checks, and human-facing display paths without losing
+/// base or directory context on unverifiable shapes.
+pub(crate) struct TargetInspection {
+    pub(crate) verified: bool,
+    pub(crate) candidates: Vec<String>,
+    pub(crate) display_paths: Vec<String>,
+    pub(crate) has_patch: bool,
 }
 
 pub(crate) struct UniquePaths {
@@ -97,6 +100,7 @@ struct Extracted {
     target_dirs: UniquePaths,
     bases: UniquePaths,
     saw_patch: bool,
+    strict_ok: bool,
 }
 
 impl Extracted {
@@ -106,6 +110,7 @@ impl Extracted {
             target_dirs: UniquePaths::new(),
             bases: UniquePaths::new(),
             saw_patch: false,
+            strict_ok: true,
         }
     }
 }
@@ -261,76 +266,72 @@ fn push_prefixed_diff(out: &mut UniquePaths, raw: &str, prefix: &str, strict: bo
     Some(())
 }
 
-/// Extract target file/directory paths from recognized ACP tool call fields for
-/// workspace-containment policy checks. Fails closed (`Unverifiable`) when a
-/// recognized path-bearing field cannot be parsed or no target path is present.
-pub(crate) fn extract_target_paths(tool: &Value) -> TargetExtraction {
+/// Walk an ACP tool call once to produce both strict verification status and
+/// resolved target paths for containment checks and Owner approval summaries.
+pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
     let mut acc = Extracted::new();
     if let Some(raw) = tool.get("rawInput")
         && !raw.is_null()
     {
-        let Some(obj) = raw.as_object() else {
-            return TargetExtraction::Unverifiable;
-        };
-        if !collect_strict_object(obj, &mut acc) {
-            return TargetExtraction::Unverifiable;
-        }
-        for (key, args) in obj {
-            if eq_key_norm(key, "arguments") && !args.is_null() {
-                let Some(args_obj) = args.as_object() else {
-                    return TargetExtraction::Unverifiable;
-                };
-                if !collect_strict_object(args_obj, &mut acc) {
-                    return TargetExtraction::Unverifiable;
+        if let Some(obj) = raw.as_object() {
+            collect_object(obj, &mut acc);
+            for (key, args) in obj {
+                if eq_key_norm(key, "arguments") && !args.is_null() {
+                    if let Some(args_obj) = args.as_object() {
+                        collect_object(args_obj, &mut acc);
+                    } else {
+                        acc.strict_ok = false;
+                    }
                 }
             }
+        } else {
+            acc.strict_ok = false;
         }
     }
     if let Some(locs_val) = tool.get("locations")
         && !locs_val.is_null()
     {
-        let Some(locs) = locs_val.as_array() else {
-            return TargetExtraction::Unverifiable;
-        };
-        for loc in locs {
-            let Some(val) = loc.get("path").and_then(Value::as_str).map(str::trim) else {
-                return TargetExtraction::Unverifiable;
-            };
-            if val.is_empty() {
-                return TargetExtraction::Unverifiable;
+        if let Some(locs) = locs_val.as_array() {
+            for loc in locs {
+                match loc.get("path").and_then(Value::as_str).map(str::trim) {
+                    Some(val) if !val.is_empty() => acc.targets.push(val),
+                    _ => acc.strict_ok = false,
+                }
             }
-            acc.targets.push(val);
+        } else {
+            acc.strict_ok = false;
         }
     }
     if let Some(content_val) = tool.get("content")
         && !content_val.is_null()
     {
-        let Some(content) = content_val.as_array() else {
-            return TargetExtraction::Unverifiable;
-        };
-        for item in content {
-            if item.get("type").and_then(Value::as_str) == Some("diff") {
-                let Some(val) = item.get("path").and_then(Value::as_str).map(str::trim) else {
-                    return TargetExtraction::Unverifiable;
-                };
-                if val.is_empty() {
-                    return TargetExtraction::Unverifiable;
-                }
-                if acc.saw_patch && val.contains(", ") {
-                    for part in val.split(", ") {
-                        let p = part.trim();
-                        if p.is_empty() {
-                            return TargetExtraction::Unverifiable;
+        if let Some(content) = content_val.as_array() {
+            for item in content {
+                if item.get("type").and_then(Value::as_str) == Some("diff") {
+                    match item.get("path").and_then(Value::as_str).map(str::trim) {
+                        Some(val) if !val.is_empty() => {
+                            if acc.saw_patch && val.contains(", ") {
+                                for part in val.split(", ") {
+                                    let p = part.trim();
+                                    if p.is_empty() {
+                                        acc.strict_ok = false;
+                                    } else {
+                                        acc.targets.push(p);
+                                    }
+                                }
+                            } else {
+                                acc.targets.push(val);
+                            }
                         }
-                        acc.targets.push(p);
+                        _ => acc.strict_ok = false,
                     }
-                } else {
-                    acc.targets.push(val);
                 }
             }
+        } else {
+            acc.strict_ok = false;
         }
     }
-    finalize_extracted(acc)
+    finalize_inspection(acc)
 }
 
 fn is_relative_target(path: &str) -> bool {
@@ -353,230 +354,160 @@ fn push_joined(out: &mut UniquePaths, base: &str, rel: &str) -> bool {
 
 /// Resolve relative target directories against base directories (`cwd`,
 /// `workdir`, ...), then resolve relative targets against both base and target
-/// directories. Base directories alone never satisfy the non-empty target check.
-fn finalize_extracted(acc: Extracted) -> TargetExtraction {
+/// directories. Base directories alone never satisfy `verified` or populate
+/// `display_paths`, while remaining in `candidates` so containment checks
+/// surface them when an edit carries only a base directory.
+fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
     if acc.targets.list.is_empty() && acc.target_dirs.list.is_empty() {
-        return TargetExtraction::Unverifiable;
+        acc.strict_ok = false;
     }
-    let mut out = UniquePaths::new();
+    let mut candidates = UniquePaths::new();
+    let mut display = UniquePaths::new();
     for base in &acc.bases.list {
-        out.push(base);
+        candidates.push(base);
     }
     let mut resolved_dirs = UniquePaths::new();
     for td in &acc.target_dirs.list {
         resolved_dirs.push(td);
-        out.push(td);
+        candidates.push(td);
         if is_relative_target(td) {
             for base in &acc.bases.list {
-                if !push_joined(&mut resolved_dirs, base, td) || !push_joined(&mut out, base, td) {
-                    return TargetExtraction::Unverifiable;
+                if !push_joined(&mut resolved_dirs, base, td)
+                    || !push_joined(&mut candidates, base, td)
+                {
+                    acc.strict_ok = false;
                 }
             }
         }
     }
     for target in &acc.targets.list {
-        out.push(target);
+        candidates.push(target);
         if is_relative_target(target) {
             for base in &acc.bases.list {
-                if !push_joined(&mut out, base, target) {
-                    return TargetExtraction::Unverifiable;
+                if !push_joined(&mut candidates, base, target) {
+                    acc.strict_ok = false;
+                } else {
+                    let _ = push_joined(&mut display, base, target);
                 }
             }
             for dir in &resolved_dirs.list {
-                if !push_joined(&mut out, dir, target) {
-                    return TargetExtraction::Unverifiable;
+                if !push_joined(&mut candidates, dir, target) {
+                    acc.strict_ok = false;
+                } else {
+                    let _ = push_joined(&mut display, dir, target);
                 }
             }
         }
+        display.push(target);
     }
-    TargetExtraction::Verified(out.list)
+    if acc.targets.list.is_empty() {
+        for dir in &resolved_dirs.list {
+            display.push(dir);
+        }
+    }
+    TargetInspection {
+        verified: acc.strict_ok,
+        candidates: candidates.list,
+        display_paths: display.list,
+        has_patch: acc.saw_patch,
+    }
 }
 
 fn collect_key_group(
     obj: &Map<String, Value>,
     keys: &[&str],
     dest: &mut UniquePaths,
-) -> Option<bool> {
+    strict_ok: &mut bool,
+) -> bool {
     let mut found = false;
     for (key, val) in obj {
         if matches_any_norm(key, keys) && !val.is_null() {
-            let s = val.as_str().map(str::trim).filter(|s| !s.is_empty())?;
-            dest.push(s);
-            found = true;
+            match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => {
+                    dest.push(s);
+                    found = true;
+                }
+                None => *strict_ok = false,
+            }
         }
     }
-    Some(found)
+    found
 }
 
-fn collect_strict_object(obj: &Map<String, Value>, acc: &mut Extracted) -> bool {
-    if collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets).is_none()
-        || collect_key_group(obj, &TARGET_MOVE_KEYS_NORM, &mut acc.targets).is_none()
-        || collect_key_group(obj, &TARGET_DIR_KEYS_NORM, &mut acc.target_dirs).is_none()
-        || collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases).is_none()
-    {
-        return false;
-    }
+fn collect_object(obj: &Map<String, Value>, acc: &mut Extracted) {
+    let _ = collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets, &mut acc.strict_ok);
+    let _ = collect_key_group(
+        obj,
+        &TARGET_MOVE_KEYS_NORM,
+        &mut acc.targets,
+        &mut acc.strict_ok,
+    );
+    let _ = collect_key_group(
+        obj,
+        &TARGET_DIR_KEYS_NORM,
+        &mut acc.target_dirs,
+        &mut acc.strict_ok,
+    );
+    let _ = collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases, &mut acc.strict_ok);
     for (key, val) in obj {
         if matches_any_norm(key, &["paths", "files"]) && !val.is_null() {
-            let Some(arr) = val.as_array() else {
-                return false;
-            };
-            for item in arr {
-                if !collect_array_path_item(item, acc) {
-                    return false;
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    collect_array_path_item(item, acc);
                 }
+            } else {
+                acc.strict_ok = false;
             }
         }
         if matches_any_norm(key, &PATCH_KEYS_NORM) && !val.is_null() {
-            let Some(patch) = val.as_str() else {
-                return false;
-            };
-            let Some(parsed) = parse_patch_paths(patch, true) else {
-                return false;
-            };
-            if parsed.is_empty() {
-                return false;
-            }
-            acc.saw_patch = true;
-            for p in parsed {
-                acc.targets.push(&p);
-            }
-        }
-    }
-    true
-}
-
-fn collect_array_path_item(item: &Value, acc: &mut Extracted) -> bool {
-    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-        acc.targets.push(s);
-        return true;
-    }
-    let Some(obj) = item.as_object() else {
-        return false;
-    };
-    let Some(f_path) = collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets) else {
-        return false;
-    };
-    let Some(f_move) = collect_key_group(obj, &TARGET_MOVE_KEYS_NORM, &mut acc.targets) else {
-        return false;
-    };
-    let Some(f_dir) = collect_key_group(obj, &TARGET_DIR_KEYS_NORM, &mut acc.target_dirs) else {
-        return false;
-    };
-    if collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases).is_none() {
-        return false;
-    }
-    f_path || f_move || f_dir
-}
-
-/// Best-effort display targets collected with the same normalized key set and
-/// traversal rules used by `extract_target_paths`, so approval summaries cannot
-/// hide outside targets recognized by enforcement.
-pub(crate) struct DisplayTargets {
-    pub(crate) paths: Vec<String>,
-    pub(crate) has_patch: bool,
-}
-
-pub(crate) fn collect_display_targets(tool: &Value) -> DisplayTargets {
-    let mut targets = UniquePaths::new();
-    let mut dirs = UniquePaths::new();
-    let mut has_patch = false;
-    if let Some(raw) = tool.get("rawInput").and_then(Value::as_object) {
-        collect_display_object(raw, &mut targets, &mut dirs, &mut has_patch);
-        for (key, args) in raw {
-            if eq_key_norm(key, "arguments")
-                && let Some(args_obj) = args.as_object()
-            {
-                collect_display_object(args_obj, &mut targets, &mut dirs, &mut has_patch);
-            }
-        }
-    }
-    for loc in tool
-        .get("locations")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(val) = loc.get("path").and_then(Value::as_str) {
-            targets.push(val);
-        }
-    }
-    for item in tool
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if item.get("type").and_then(Value::as_str) == Some("diff")
-            && let Some(val) = item.get("path").and_then(Value::as_str)
-        {
-            if has_patch && val.contains(", ") {
-                for part in val.split(", ") {
-                    targets.push(part);
+            if let Some(patch) = val.as_str() {
+                if !patch.trim().is_empty() {
+                    acc.saw_patch = true;
+                }
+                match parse_patch_paths(patch, true) {
+                    Some(parsed) if !parsed.is_empty() => {
+                        for p in parsed {
+                            acc.targets.push(&p);
+                        }
+                    }
+                    _ => {
+                        acc.strict_ok = false;
+                        for p in extract_patch_paths(patch) {
+                            acc.targets.push(&p);
+                        }
+                    }
                 }
             } else {
-                targets.push(val);
-            }
-        }
-    }
-    let paths = if targets.list.is_empty() {
-        dirs.list
-    } else {
-        targets.list
-    };
-    DisplayTargets { paths, has_patch }
-}
-
-fn collect_display_object(
-    obj: &Map<String, Value>,
-    targets: &mut UniquePaths,
-    dirs: &mut UniquePaths,
-    has_patch: &mut bool,
-) {
-    for (key, val) in obj {
-        if matches_any_norm(key, &PATH_KEYS_NORM) || matches_any_norm(key, &TARGET_MOVE_KEYS_NORM) {
-            if let Some(s) = val.as_str() {
-                targets.push(s);
-            }
-        } else if matches_any_norm(key, &TARGET_DIR_KEYS_NORM) {
-            if let Some(s) = val.as_str() {
-                dirs.push(s);
-            }
-        } else if matches_any_norm(key, &["paths", "files"]) {
-            if let Some(arr) = val.as_array() {
-                for item in arr {
-                    collect_display_array_item(item, targets, dirs);
-                }
-            }
-        } else if matches_any_norm(key, &PATCH_KEYS_NORM)
-            && let Some(patch) = val.as_str()
-            && !patch.trim().is_empty()
-        {
-            *has_patch = true;
-            for p in extract_patch_paths(patch) {
-                targets.push(&p);
+                acc.strict_ok = false;
             }
         }
     }
 }
 
-fn collect_display_array_item(item: &Value, targets: &mut UniquePaths, dirs: &mut UniquePaths) {
-    if let Some(s) = item.as_str() {
-        targets.push(s);
+fn collect_array_path_item(item: &Value, acc: &mut Extracted) {
+    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        acc.targets.push(s);
         return;
     }
     let Some(obj) = item.as_object() else {
+        acc.strict_ok = false;
         return;
     };
-    for (key, val) in obj {
-        if matches_any_norm(key, &PATH_KEYS_NORM) || matches_any_norm(key, &TARGET_MOVE_KEYS_NORM) {
-            if let Some(s) = val.as_str() {
-                targets.push(s);
-            }
-        } else if matches_any_norm(key, &TARGET_DIR_KEYS_NORM)
-            && let Some(s) = val.as_str()
-        {
-            dirs.push(s);
-        }
+    let f_path = collect_key_group(obj, &PATH_KEYS_NORM, &mut acc.targets, &mut acc.strict_ok);
+    let f_move = collect_key_group(
+        obj,
+        &TARGET_MOVE_KEYS_NORM,
+        &mut acc.targets,
+        &mut acc.strict_ok,
+    );
+    let f_dir = collect_key_group(
+        obj,
+        &TARGET_DIR_KEYS_NORM,
+        &mut acc.target_dirs,
+        &mut acc.strict_ok,
+    );
+    let _ = collect_key_group(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases, &mut acc.strict_ok);
+    if !(f_path || f_move || f_dir) {
+        acc.strict_ok = false;
     }
 }

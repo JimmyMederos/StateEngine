@@ -773,52 +773,85 @@ async fn wait_for_pending_approvals(session: &Session, expected: usize, req_id: 
 fn outside_bypass_cases(
     in_str: &str,
     out_str: &str,
-) -> Vec<(&'static str, &'static str, Value, Option<Value>)> {
+    out_dir: &str,
+) -> Vec<(&'static str, &'static str, Value, Option<Value>, String)> {
     vec![
         (
             "perm-to",
             "move",
             json!({"Path": in_str, "To": out_str}),
             None,
+            out_str.to_owned(),
         ),
         (
             "perm-target",
             "move",
             json!({"Path": in_str, "Target": out_str}),
             None,
+            out_str.to_owned(),
         ),
         (
             "perm-dest",
             "move",
             json!({"Path": in_str, "Dest": out_str}),
             None,
+            out_str.to_owned(),
         ),
         (
             "perm-args",
             "edit",
             json!({"Arguments": {"Path": out_str}}),
             Some(json!([{"path": in_str}])),
+            out_str.to_owned(),
         ),
         (
             "perm-diff-nohdr",
             "edit",
             json!({"path": out_str, "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
             None,
+            out_str.to_owned(),
         ),
         (
             "perm-diff-insidehdr",
             "edit",
             json!({"path": out_str, "diff": "--- a/inside.txt\n+++ b/inside.txt\n@@ -1 +1 @@\n-old\n+new\n"}),
             None,
+            out_str.to_owned(),
         ),
         (
             "perm-many-paths",
             "move",
-            json!({
-                "paths": ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"],
-                "To": out_str
-            }),
+            json!({"paths": ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", out_str]}),
             None,
+            out_str.to_owned(),
+        ),
+        (
+            "perm-cmd-path",
+            "edit",
+            json!({"command": "create", "path": out_str}),
+            None,
+            out_str.to_owned(),
+        ),
+        (
+            "perm-code-path",
+            "edit",
+            json!({"code": "fn main() {}", "path": out_str}),
+            None,
+            out_str.to_owned(),
+        ),
+        (
+            "perm-dir-diff",
+            "edit",
+            json!({"directory": out_dir, "path": "f.txt", "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
+            None,
+            out_dir.to_owned(),
+        ),
+        (
+            "perm-cwd-diff",
+            "edit",
+            json!({"cwd": out_dir, "path": "f.txt", "diff": "@@ -1 +1 @@\n-old\n+new\n"}),
+            None,
+            out_dir.to_owned(),
         ),
     ]
 }
@@ -878,9 +911,14 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
 
     let in_str = inside.display().to_string();
     let out_str = outside.display().to_string();
-    let bypass_cases = outside_bypass_cases(&in_str, &out_str);
+    let out_dir = root.0.join("outside-dir");
+    std::fs::create_dir_all(&out_dir)?;
+    let out_dir_str = out_dir.display().to_string();
+    let bypass_cases = outside_bypass_cases(&in_str, &out_str, &out_dir_str);
     let total = bypass_cases.len();
-    for (idx, (req_id, kind, raw_input, locations)) in bypass_cases.into_iter().enumerate() {
+    let mut expected_needles = Vec::with_capacity(total);
+    for (idx, (req_id, kind, raw_input, locations, needle)) in bypass_cases.into_iter().enumerate()
+    {
         let mut tool_call = json!({
             "toolCallId": format!("tc-{idx}"),
             "kind": kind,
@@ -892,13 +930,14 @@ async fn mixed_pascal_case_and_arguments_keys_enforce_workspace_boundary() -> Ch
         }
         emit_permission_request(&io, req_id, tool_call)?;
         wait_for_pending_approvals(&session, idx + 1, req_id).await?;
+        expected_needles.push((req_id, needle));
     }
     let pending = session.pending_approvals()?;
     assert_eq!(pending.len(), total);
-    for approval in &pending {
+    for (approval, (req_id, needle)) in pending.iter().zip(&expected_needles) {
         assert!(
-            approval.summary.contains(&out_str),
-            "approval {} summary hid outside path {out_str}: {}",
+            approval.summary.contains(needle),
+            "approval {req_id} ({}) summary hid outside target {needle}: {}",
             approval.harness_request_id,
             approval.summary
         );
