@@ -35,6 +35,24 @@ const OMP_LEGACY_STOCK_ENV: [&str; 10] = [
     "OMP_PROFILE",
 ];
 
+fn is_stock_omp_command(command: &str) -> bool {
+    if command == "omp" {
+        return true;
+    }
+    let bytes = command.as_bytes();
+    let is_abs = command.starts_with('/')
+        || command.starts_with(r"\\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'));
+    if !is_abs {
+        return false;
+    }
+    let file_name = command.rsplit(['/', '\\']).next().unwrap_or("");
+    file_name == "omp" || file_name.eq_ignore_ascii_case("omp.exe")
+}
+
 fn is_exact_env_set(environment: &[String], expected: &[&str]) -> bool {
     environment.len() == expected.len()
         && expected.iter().all(|name| {
@@ -74,7 +92,7 @@ pub(crate) fn upgrade_stock_settings(
     } else if name == "omp"
         && uses_stock_slot
         && matches!(preset_name, "default" | "full")
-        && descriptor.command == "omp"
+        && is_stock_omp_command(&descriptor.command)
         && descriptor.arguments == ["acp"]
         && descriptor.model_arguments.is_empty()
         && descriptor.model_environment.is_none()

@@ -326,6 +326,7 @@ impl Session {
                 state.duplicate_mode_option = false;
                 state.thought_level = None;
                 state.model_option = None;
+                state.selected_model = None;
                 state.context = None;
                 state.replay.clear();
                 state.replay_bytes = 0;

@@ -389,8 +389,12 @@ fn omp_init_locked_fails_closed() -> Check {
     );
     let combined = format!("{stdout}\n{stderr}");
     assert!(
-        combined.contains("locked") && combined.contains("omp"),
-        "expected clear locked refusal, got: {combined}"
+        combined.contains("locked")
+            && combined.contains("omp")
+            && (combined.contains("permission")
+                || combined.contains("mapping")
+                || combined.contains("unsupported")),
+        "expected preset permission refusal, got: {combined}"
     );
     Ok(())
 }
@@ -724,5 +728,61 @@ fn init_omp_agent(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) ->
         env,
     )?;
     assert!(ok, "config set failed: stdout={stdout} stderr={stderr}");
+    Ok(())
+}
+
+#[test]
+fn omp_persisted_absolute_legacy_descriptor_upgrades_on_launch() -> Check {
+    let temp = TempRoot::new("omp-abs-legacy")?;
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let bin = temp.path().join("bin");
+    fs::create_dir_all(&home)?;
+    fs::create_dir_all(&repo)?;
+    install_fake_omp(&bin)?;
+    let abs_omp = bin.join("omp");
+    let toml = format!(
+        r#"
+version = 1
+
+[profiles.default]
+
+[profiles.full]
+preset = "full"
+
+[harnesses.omp]
+driver = "acp-stdio"
+command = "{}"
+arguments = ["acp"]
+environment = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_OAUTH_TOKEN",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "XAI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "PI_CONFIG_DIR",
+  "PI_CODING_AGENT_DIR",
+  "OMP_PROFILE",
+]
+
+[harnesses.omp.permissions.default]
+arguments = []
+mode = ""
+
+[harnesses.omp.permissions.full]
+arguments = []
+mode = ""
+"#,
+        abs_omp.display()
+    );
+    let cfg: ConfigFile = toml::from_str(&toml)?;
+    for profile in ["default", "full"] {
+        let s = cfg.acp_settings(Some("omp"), profile)?;
+        assert_eq!(s.arguments, vec!["acp", "--approval-mode", "always-ask"]);
+        assert_eq!(s.mode, "default");
+        assert_eq!(s.environment.len(), 10);
+    }
     Ok(())
 }

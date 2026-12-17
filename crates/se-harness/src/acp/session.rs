@@ -124,6 +124,7 @@ struct SelectConfigOption {
     id: String,
     current_value: Option<String>,
     choices: Vec<String>,
+    choices_complete: bool,
 }
 
 #[derive(Default)]
@@ -139,6 +140,7 @@ struct State {
     duplicate_mode_option: bool,
     thought_level: Option<SelectConfigOption>,
     model_option: Option<SelectConfigOption>,
+    selected_model: Option<String>,
     context: Option<crate::harness::context_usage::ContextUsage>,
     capabilities: Value,
     open: OpenPhase,

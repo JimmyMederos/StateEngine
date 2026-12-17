@@ -1,6 +1,9 @@
 //! Session opening, non-interactive `authenticate` retry, required-mode
 //! enforcement, model selection, and `thought_level` configuration.
-use super::mode::{MODE_LAUNCH_RECOVERY, finish_mode_switch, mode_err, parse_option_values};
+use super::mode::{
+    MODE_LAUNCH_RECOVERY, finish_mode_switch, matches_select_option, mode_err,
+    parse_select_option_values,
+};
 use super::*;
 
 /// Non-interactive ACP `authenticate` fallback attempted once when
@@ -375,15 +378,17 @@ impl Session {
             .await
             .map_err(|_| failure("ACP input queue", "original admission deadline expired"))?;
         let conversation = {
-            let state = self.lock()?;
+            let mut state = self.lock()?;
             ready(&state)?;
-            state
+            let id = state
                 .open
                 .conversation()
                 .map(str::to_owned)
                 .ok_or_else(|| {
                     failure("ACP model", "open a conversation before setting its model")
-                })?
+                })?;
+            state.selected_model = None;
+            id
         };
         if let Err(err) = self
             .connection
@@ -395,91 +400,52 @@ impl Session {
             .await
         {
             if crate::acp::wire::is_protocol_error(&err, crate::acp::wire::METHOD_NOT_FOUND_CODE) {
-                return self
-                    .set_model_via_config_option(&conversation, model, &cx, until)
-                    .await;
+                self.synchronize(until)
+                    .await
+                    .map_err(|err| self.fail_and_return(err))?;
+                let spec = {
+                    let state = self.lock()?;
+                    ready(&state)?;
+                    state.model_option.clone()
+                };
+                let Some(spec) = spec else {
+                    return Err(self.fail_and_return(failure(
+                        "ACP model",
+                        format!(
+                            "The selected harness does not support ACP session/set_model and advertised no model config option for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
+                        ),
+                    )));
+                };
+                self.apply_select_option(
+                    &conversation,
+                    model,
+                    &spec,
+                    SelectOptionKind::Model,
+                    &cx,
+                    until,
+                )
+                .await?;
+                let mut state = self.lock()?;
+                ready(&state)?;
+                state.selected_model = Some(model.to_owned());
+                return Ok(());
             }
             return Err(self.fail_and_return(err));
         }
         self.synchronize(until)
             .await
             .map_err(|err| self.fail_and_return(err))?;
-        ready(&*self.lock()?)?;
-        Ok(())
-    }
-
-    async fn set_model_via_config_option(
-        &self,
-        conversation: &str,
-        model: &str,
-        cx: &CallContext,
-        until: tokio::time::Instant,
-    ) -> Result<()> {
-        if let Err(err) = self.synchronize(until).await {
-            return Err(self.fail_and_return(err));
-        }
-        let spec = {
-            let state = self.lock()?;
-            ready(&state)?;
-            let Some(spec) = state.model_option.clone() else {
-                drop(state);
-                return Err(self.fail_and_return(failure(
-                    "ACP model",
-                    format!(
-                        "The selected harness does not support ACP session/set_model for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
-                    ),
-                )));
-            };
-            spec
-        };
-        let result = match self
-            .connection
-            .request(
-                "session/set_config_option",
-                json!({"sessionId": conversation, "configId": spec.id, "value": model}),
-                remaining(cx, until).map_err(|err| self.fail_and_return(err))?,
-            )
-            .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                let message = if crate::acp::wire::is_protocol_error(
-                    &err,
-                    crate::acp::wire::METHOD_NOT_FOUND_CODE,
-                ) {
-                    format!(
-                        "The selected harness does not support ACP session/set_model or session/set_config_option for model {model:?}. Omit --model to use its native default, or configure a {{model}} argv slot or model_environment in its harness descriptor, then retry launch."
-                    )
-                } else if !spec.choices.is_empty() {
-                    format!(
-                        "The agent rejected model {model:?} (advertised values: {:?}): {}. Select an advertised model or omit --model to use its native default, then retry launch.",
-                        spec.choices,
-                        err.body.message()
-                    )
-                } else {
-                    return Err(self.fail_and_return(err));
-                };
-                return Err(self.fail_and_return(failure("ACP model", message)));
-            }
-        };
-        if let Err(err) = self.synchronize(until).await {
-            return Err(self.fail_and_return(err));
-        }
-        let state = self.lock()?;
+        let mut state = self.lock()?;
         ready(&state)?;
-        verify_select_option_applied(
-            &result,
-            &spec.id,
-            model,
-            state.model_option.as_ref(),
-            "ACP model",
-            "model",
-            "Select one of those values or omit --model to use the harness default, then retry launch.",
-        )
-        .map_err(|err| {
-            drop(state);
-            self.fail_and_return(err)
-        })
+        if state
+            .model_option
+            .as_ref()
+            .and_then(|o| o.current_value.as_deref())
+            == Some(model)
+        {
+            state.selected_model = Some(model.to_owned());
+        }
+        Ok(())
     }
 
     pub async fn set_reasoning_effort(&self, effort: &str, cx: CallContext) -> Result<()> {
@@ -491,7 +457,7 @@ impl Session {
         let (conversation, spec) = {
             let state = self.lock()?;
             ready(&state)?;
-            let conversation = state
+            let id = state
                 .open
                 .conversation()
                 .map(str::to_owned)
@@ -501,65 +467,177 @@ impl Session {
                         "open a conversation before setting its reasoning effort",
                     )
                 })?;
-            let Some(spec) = state.thought_level.clone() else {
-                drop(state);
-                return Err(self.fail_and_return(failure(
-                    "ACP reasoning_effort",
+            (id, state.thought_level.clone())
+        };
+        let Some(spec) = spec else {
+            return Err(self.fail_and_return(failure(
+                "ACP reasoning_effort",
+                format!(
+                    "The selected harness does not advertise a thought_level config option for reasoning_effort {effort:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
+                ),
+            )));
+        };
+        self.apply_select_option(
+            &conversation,
+            effort,
+            &spec,
+            SelectOptionKind::ThoughtLevel,
+            &cx,
+            until,
+        )
+        .await?;
+        let state = self.lock()?;
+        ready(&state)?;
+        if let Some(expected) = state.selected_model.as_deref() {
+            let actual = state
+                .model_option
+                .as_ref()
+                .and_then(|o| o.current_value.as_deref());
+            if actual != Some(expected) {
+                let err = failure(
+                    "ACP model",
                     format!(
-                        "The selected harness does not advertise a thought_level config option for reasoning_effort {effort:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
+                        "Setting reasoning_effort {effort:?} changed the selected model from {expected:?} to {actual:?}. Choose a compatible model and reasoning_effort pair, then retry launch."
+                    ),
+                );
+                drop(state);
+                return Err(self.fail_and_return(err));
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_select_option(
+        &self,
+        conversation: &str,
+        value: &str,
+        spec: &SelectConfigOption,
+        kind: SelectOptionKind,
+        cx: &CallContext,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
+        if kind == SelectOptionKind::Model {
+            if !spec.choices_complete {
+                return Err(self.fail_and_return(failure(
+                    kind.subject(),
+                    format!(
+                        "The agent advertised an incomplete or invalid model config option and cannot verify model {value:?}. {}",
+                        kind.recovery()
                     ),
                 )));
-            };
-            (conversation, spec)
-        };
+            }
+            if !spec.choices.iter().any(|choice| choice == value) {
+                return Err(self.fail_and_return(failure(
+                    kind.subject(),
+                    format!(
+                        "The agent does not advertise model {value:?} (advertised values: {}). {}",
+                        format_choices(&spec.choices),
+                        kind.recovery()
+                    ),
+                )));
+            }
+        }
         let result = match self
             .connection
             .request(
                 "session/set_config_option",
-                json!({"sessionId": conversation, "configId": spec.id, "value": effort}),
-                remaining(&cx, until).map_err(|err| self.fail_and_return(err))?,
+                json!({"sessionId": conversation, "configId": spec.id, "value": value}),
+                remaining(cx, until).map_err(|err| self.fail_and_return(err))?,
             )
             .await
         {
             Ok(result) => result,
             Err(err) => {
-                let message = if crate::acp::wire::is_protocol_error(
+                let msg = if crate::acp::wire::is_protocol_error(
                     &err,
                     crate::acp::wire::METHOD_NOT_FOUND_CODE,
                 ) {
                     format!(
-                        "The selected harness does not support ACP session/set_config_option for reasoning_effort {effort:?}. Clear it with `se config set agent.<AGENT>.reasoning_effort null` to use the harness default, then retry launch."
+                        "The selected harness does not support ACP {} for {} {value:?}. {}",
+                        kind.unsupported_rpc(),
+                        kind.label(),
+                        kind.recovery()
                     )
                 } else if !spec.choices.is_empty() {
                     format!(
-                        "The agent rejected reasoning_effort {effort:?} (advertised values: {:?}): {}. Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch.",
-                        spec.choices,
-                        err.body.message()
+                        "The agent rejected {} {value:?} (advertised values: {}): {}. {}",
+                        kind.label(),
+                        format_choices(&spec.choices),
+                        err.body.message(),
+                        kind.recovery()
                     )
                 } else {
                     return Err(self.fail_and_return(err));
                 };
-                return Err(self.fail_and_return(failure("ACP reasoning_effort", message)));
+                return Err(self.fail_and_return(failure(kind.subject(), msg)));
             }
         };
-        if let Err(err) = self.synchronize(until).await {
-            return Err(self.fail_and_return(err));
-        }
+        self.synchronize(until)
+            .await
+            .map_err(|err| self.fail_and_return(err))?;
         let state = self.lock()?;
         ready(&state)?;
-        verify_select_option_applied(
-            &result,
-            &spec.id,
-            effort,
-            state.thought_level.as_ref(),
-            "ACP reasoning_effort",
-            "reasoning_effort",
-            "Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch.",
-        )
-        .map_err(|err| {
+        let observed = match kind {
+            SelectOptionKind::Model => state.model_option.as_ref(),
+            SelectOptionKind::ThoughtLevel => state.thought_level.as_ref(),
+        };
+        verify_select_option_applied(&result, &spec.id, value, observed, kind).map_err(|err| {
             drop(state);
             self.fail_and_return(err)
         })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SelectOptionKind {
+    Model,
+    ThoughtLevel,
+}
+
+impl SelectOptionKind {
+    const fn subject(self) -> &'static str {
+        match self {
+            Self::Model => "ACP model",
+            Self::ThoughtLevel => "ACP reasoning_effort",
+        }
+    }
+    const fn category(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::ThoughtLevel => "thought_level",
+        }
+    }
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::ThoughtLevel => "reasoning_effort",
+        }
+    }
+    const fn unsupported_rpc(self) -> &'static str {
+        match self {
+            Self::Model => "session/set_model or session/set_config_option",
+            Self::ThoughtLevel => "session/set_config_option",
+        }
+    }
+    const fn recovery(self) -> &'static str {
+        match self {
+            Self::Model => {
+                "Select an advertised model or omit --model to use the harness default, then retry launch."
+            }
+            Self::ThoughtLevel => {
+                "Select one of those values or clear reasoning_effort with `se config set agent.<AGENT>.reasoning_effort null`, then retry launch."
+            }
+        }
+    }
+}
+
+fn format_choices(choices: &[String]) -> String {
+    const CAP: usize = 32;
+    let shown: Vec<&str> = choices.iter().take(CAP).map(String::as_str).collect();
+    if choices.len() > CAP {
+        format!("{shown:?} ({} total)", choices.len())
+    } else {
+        format!("{shown:?}")
     }
 }
 
@@ -568,18 +646,16 @@ fn verify_select_option_applied(
     config_id: &str,
     expected: &str,
     observed: Option<&SelectConfigOption>,
-    subject: &str,
-    label: &str,
-    recovery: &str,
+    kind: SelectOptionKind,
 ) -> Result<()> {
     let response_entry = result
         .get("configOptions")
         .and_then(Value::as_array)
         .and_then(|options| {
-            options
-                .iter()
-                .take(64)
-                .find(|v| v.get("id").and_then(Value::as_str) == Some(config_id))
+            options.iter().take(64).find(|entry| {
+                entry.get("id").and_then(Value::as_str) == Some(config_id)
+                    && matches_select_option(config_id, entry, kind.category())
+            })
         });
     let response_current = response_entry
         .and_then(|entry| entry.get("currentValue").and_then(Value::as_str))
@@ -587,22 +663,24 @@ fn verify_select_option_applied(
     let observed_current = observed
         .filter(|spec| spec.id == config_id)
         .and_then(|spec| spec.current_value.as_deref());
-    let choices = response_entry
-        .map(|entry| parse_option_values(entry, 32))
+    let (choices, _) = response_entry
+        .map(parse_select_option_values)
         .unwrap_or_default();
-    let advertised: Vec<&str> = if !choices.is_empty() {
-        choices.iter().map(String::as_str).collect()
+    let advertised = if !choices.is_empty() {
+        format_choices(&choices)
     } else {
         observed
-            .map(|spec| spec.choices.iter().map(String::as_str).collect())
-            .unwrap_or_default()
+            .map(|spec| format_choices(&spec.choices))
+            .unwrap_or_else(|| "[]".into())
     };
     if response_current != Some(expected) || observed_current != Some(expected) {
         let reported = response_current.or(observed_current);
         return Err(failure(
-            subject,
+            kind.subject(),
             format!(
-                "Configured {label} {expected:?}, but the agent reported {reported:?} (advertised values: {advertised:?}). {recovery}"
+                "Configured {} {expected:?}, but the agent reported {reported:?} (advertised values: {advertised}). {}",
+                kind.label(),
+                kind.recovery()
             ),
         ));
     }

@@ -85,7 +85,7 @@ fn omp_config_options(mode: &str, model: &str, thinking: &str, models: &[&str]) 
     ])
 }
 
-async fn init_omp_session() -> Check<(Arc<FakeIo>, Arc<Session>)> {
+async fn new_session() -> Check<(Arc<FakeIo>, Arc<Session>)> {
     let io = FakeIo::new();
     let (connection, incoming) = Connection::open(
         io.clone(),
@@ -106,6 +106,11 @@ async fn init_omp_session() -> Check<(Arc<FakeIo>, Arc<Session>)> {
         Arc::new(|| Box::pin(async { false })),
     )
     .await;
+    Ok((io, session))
+}
+
+async fn init_omp_session() -> Check<(Arc<FakeIo>, Arc<Session>)> {
+    let (io, session) = new_session().await?;
     let init = tokio::spawn({
         let session = session.clone();
         async move { session.initialize(cx()?).await }
@@ -260,10 +265,12 @@ async fn omp_model_fallback_rejects_mismatched_readback_and_missing_option() -> 
         .await?
         .err()
         .ok_or("mismatched model readback must fail closed")?;
+    let msg1 = err1.body.message();
     assert!(
-        err1.body.message().contains("claude-sonnet-4"),
-        "err={}",
-        err1.body.message()
+        msg1.contains("reported")
+            && msg1.contains("claude-haiku-4")
+            && msg1.contains("claude-sonnet-4"),
+        "err={msg1}"
     );
 
     // 2. -32601 without advertised model config option must fail closed.
@@ -331,5 +338,259 @@ async fn omp_model_fallback_selects_model_past_32_item_display_cap() -> Check {
         "result": {"configOptions": omp_config_options("default", target, "off", &refs)}
     }))?;
     set_model.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn omp_reasoning_effort_reverting_selected_model_fails_closed() -> Check {
+    let (_guard, cwd) = temp_workspace("model-revert")?;
+    let (io, session) = init_omp_session().await?;
+    let models = ["openai/gpt-5.4", "anthropic/claude-sonnet-4"];
+
+    let open = spawn_open(session.clone(), cwd, "default")?;
+    let new_req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new_req["id"],
+        "result": {
+            "sessionId": "omp-revert-1",
+            "modes": omp_modes("default"),
+            "configOptions": omp_config_options("default", models[0], "off", &models)
+        }
+    }))?;
+    assert_eq!(open.await??, "omp-revert-1");
+
+    let set_model = tokio::spawn({
+        let session = session.clone();
+        async move { session.set_model(models[1], cx()?).await }
+    });
+    let r1 = io.write(2).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let r2 = io.write(3).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r2["id"],
+        "result": {"configOptions": omp_config_options("default", models[1], "off", &models)}
+    }))?;
+    set_model.await??;
+
+    // Agent applies thinking=high but silently reverts model back to models[0].
+    let set_eff = tokio::spawn({
+        let session = session.clone();
+        async move { session.set_reasoning_effort("high", cx()?).await }
+    });
+    let r3 = io.write(4).await?;
+    assert_eq!(r3["params"]["configId"], "thinking");
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r3["id"],
+        "result": {"configOptions": omp_config_options("default", models[0], "high", &models)}
+    }))?;
+    let err = set_eff
+        .await?
+        .err()
+        .ok_or("model revert during reasoning_effort must fail closed")?;
+    let msg = err.body.message();
+    assert!(
+        msg.contains("anthropic/claude-sonnet-4") && msg.contains("openai/gpt-5.4"),
+        "err={msg}"
+    );
+    assert!(session.observe()?.failure.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_fallback_rejects_invalid_and_stale_selectors() -> Check {
+    // 1. Conflicting category and non-select type are rejected; malformed update clears stale selector.
+    let (_g1, cwd1) = temp_workspace("bad-selector")?;
+    let (io1, s1) = init_omp_session().await?;
+    let open1 = spawn_open(s1.clone(), cwd1, "default")?;
+    let new1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new1["id"],
+        "result": {
+            "sessionId": "omp-bad-1",
+            "modes": omp_modes("default"),
+            "configOptions": [
+                {"id": "model", "category": "thought_level", "type": "select", "currentValue": "low", "options": [{"value": "low"}]},
+                {"id": "other_model", "category": "model", "type": "boolean", "currentValue": "a", "options": [{"value": "a"}]}
+            ]
+        }
+    }))?;
+    assert_eq!(open1.await??, "omp-bad-1");
+    let set1 = tokio::spawn({
+        let s1 = s1.clone();
+        async move { s1.set_model("low", cx()?).await }
+    });
+    let r1 = io1.write(2).await?;
+    io1.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let err1 = set1
+        .await?
+        .err()
+        .ok_or("invalid selectors must not match")?;
+    assert!(
+        err1.body
+            .message()
+            .contains("advertised no model config option"),
+        "err={}",
+        err1.body.message()
+    );
+
+    // 2. Malformed config_option_update clears previously valid model_option.
+    let (_g2, cwd2) = temp_workspace("stale-clear")?;
+    let (io2, s2) = init_omp_session().await?;
+    let open2 = spawn_open(s2.clone(), cwd2, "default")?;
+    let new2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new2["id"],
+        "result": {
+            "sessionId": "omp-stale-2",
+            "modes": omp_modes("default"),
+            "configOptions": omp_config_options("default", "openai/gpt-5.4", "off", &["openai/gpt-5.4"])
+        }
+    }))?;
+    assert_eq!(open2.await??, "omp-stale-2");
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "omp-stale-2",
+            "update": {"sessionUpdate": "config_option_update", "configOptions": "malformed"}
+        }
+    }))?;
+    let set2 = tokio::spawn({
+        let s2 = s2.clone();
+        async move { s2.set_model("openai/gpt-5.4", cx()?).await }
+    });
+    let r2 = io2.write(2).await?;
+    io2.emit(json!({"jsonrpc": "2.0", "id": r2["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let err2 = set2.await?.err().ok_or("stale selector must be cleared")?;
+    assert!(
+        err2.body
+            .message()
+            .contains("advertised no model config option"),
+        "err={}",
+        err2.body.message()
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_fallback_rejects_unadvertised_model_before_rpc() -> Check {
+    // Unadvertised model fails closed BEFORE sending session/set_config_option.
+    let (_g3, cwd3) = temp_workspace("unadvertised")?;
+    let (io3, s3) = init_omp_session().await?;
+    let open3 = spawn_open(s3.clone(), cwd3, "default")?;
+    let new3 = io3.write(1).await?;
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new3["id"],
+        "result": {
+            "sessionId": "omp-unadv-3",
+            "modes": omp_modes("default"),
+            "configOptions": omp_config_options("default", "openai/gpt-5.4", "off", &["openai/gpt-5.4"])
+        }
+    }))?;
+    assert_eq!(open3.await??, "omp-unadv-3");
+    let set3 = tokio::spawn({
+        let s3 = s3.clone();
+        async move { s3.set_model("anthropic/not-listed", cx()?).await }
+    });
+    let r3 = io3.write(2).await?;
+    io3.emit(json!({"jsonrpc": "2.0", "id": r3["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let err3 = set3
+        .await?
+        .err()
+        .ok_or("unadvertised model must fail closed")?;
+    assert!(
+        err3.body.message().contains("does not advertise model"),
+        "err={}",
+        err3.body.message()
+    );
+    assert!(s3.observe()?.failure.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn generic_acp_harness_grouped_model_options_and_error_poisoning() -> Check {
+    // Non-omp ACP agent advertising grouped model select options.
+    let (_g1, cwd1) = temp_workspace("grouped-model")?;
+    let (io1, s1) = new_session().await?;
+    let init = tokio::spawn({
+        let s1 = s1.clone();
+        async move { s1.initialize(cx()?).await }
+    });
+    let init_req = io1.write(0).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": init_req["id"],
+        "result": {"protocolVersion": 1, "agentInfo": {"name": "other-acp", "version": "1.0.0"}}
+    }))?;
+    init.await??;
+    let grouped = json!([{
+        "id": "model_selector",
+        "category": "model",
+        "type": "select",
+        "currentValue": "alpha/v1",
+        "options": [
+            {"group": "alpha", "name": "Alpha", "options": [{"value": "alpha/v1", "name": "V1"}]},
+            {"group": "beta", "name": "Beta", "options": [{"value": "beta/v2", "name": "V2"}]}
+        ]
+    }]);
+    let open1 = spawn_open(s1.clone(), cwd1, "")?;
+    let new1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": new1["id"],
+        "result": {"sessionId": "other-1", "configOptions": grouped}
+    }))?;
+    assert_eq!(open1.await??, "other-1");
+
+    let set_ok = tokio::spawn({
+        let s1 = s1.clone();
+        async move { s1.set_model("beta/v2", cx()?).await }
+    });
+    let r1 = io1.write(2).await?;
+    assert_eq!(r1["method"], "session/set_model");
+    io1.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let r2 = io1.write(3).await?;
+    assert_eq!(r2["method"], "session/set_config_option");
+    assert_eq!(r2["params"]["configId"], "model_selector");
+    assert_eq!(r2["params"]["value"], "beta/v2");
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r2["id"],
+        "result": {"configOptions": [{
+            "id": "model_selector",
+            "category": "model",
+            "type": "select",
+            "currentValue": "beta/v2",
+            "options": grouped[0]["options"]
+        }]}
+    }))?;
+    set_ok.await??;
+
+    // A set_config_option error after -32601 must poison the session.
+    let set_err = tokio::spawn({
+        let s1 = s1.clone();
+        async move { s1.set_model("alpha/v1", cx()?).await }
+    });
+    let r3 = io1.write(4).await?;
+    io1.emit(json!({"jsonrpc": "2.0", "id": r3["id"], "error": {"code": -32601, "message": "Method not found"}}))?;
+    let r4 = io1.write(5).await?;
+    io1.emit(json!({"jsonrpc": "2.0", "id": r4["id"], "error": {"code": -32602, "message": "provider disabled"}}))?;
+    let err = set_err
+        .await?
+        .err()
+        .ok_or("set_config_option rejection must fail")?;
+    assert!(
+        err.body.message().contains("rejected model") && err.body.message().contains("-32602"),
+        "err={}",
+        err.body.message()
+    );
+    assert!(s1.observe()?.failure.is_some());
     Ok(())
 }
