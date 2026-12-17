@@ -597,9 +597,17 @@ async fn non_mirror_enforced_harness_ignores_null_config_options() -> Check {
         "id": req["id"],
         "result": {
             "sessionId": "other-null-1",
-            "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}
+            "modes": {
+                "currentModeId": "plan",
+                "availableModes": [{"id": "plan"}, {"id": "default"}]
+            }
         }
     }))?;
+    let set_mode = io.write(2).await?;
+    assert_eq!(set_mode["method"], "session/set_mode");
+    io.emit(
+        json!({"jsonrpc": "2.0", "id": set_mode["id"], "result": {"configOptions": Value::Null}}),
+    )?;
     assert_eq!(open.await??, "other-null-1");
     io.emit(json!({
         "jsonrpc": "2.0",
@@ -613,7 +621,7 @@ async fn non_mirror_enforced_harness_ignores_null_config_options() -> Check {
         let session = session.clone();
         async move { session.set_model("m1", cx()?).await }
     });
-    let set_m = io.write(2).await?;
+    let set_m = io.write(3).await?;
     io.emit(
         json!({"jsonrpc": "2.0", "id": set_m["id"], "result": {"configOptions": Value::Null}}),
     )?;
@@ -624,15 +632,12 @@ async fn non_mirror_enforced_harness_ignores_null_config_options() -> Check {
 
 #[tokio::test]
 async fn truncated_available_modes_overlapping_mode_and_empty_array_drop_fail_closed() -> Check {
-    // 1. Over-64 availableModes blocks mirror detection even on Hermes.
+    // 1. Over-64 availableModes (all recognized IDs) blocks mirror detection even on Hermes.
     let (_g1, cwd1) = temp_workspace("trunc-modes")?;
     let (io1, s1) = init_hermes_session().await?;
     let open1 = spawn_open(s1.clone(), cwd1, "default")?;
     let req1 = io1.write(1).await?;
-    let mut modes: Vec<Value> = vec![json!({"id": "default"})];
-    for i in 0..64 {
-        modes.push(json!({"id": format!("extra_{i}")}));
-    }
+    let modes: Vec<Value> = (0..65).map(|_| json!({"id": "default"})).collect();
     io1.emit(json!({
         "jsonrpc": "2.0",
         "id": req1["id"],
@@ -697,5 +702,32 @@ async fn truncated_available_modes_overlapping_mode_and_empty_array_drop_fail_cl
     }))?;
     let msg = wait_session_failure(&s3).await?;
     assert!(msg.contains("edit_approval_policy"), "msg={msg}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hermes_equal_string_edit_approval_policy_cannot_bypass_mirror() -> Check {
+    let (_guard, cwd) = temp_workspace("equal-str-bypass")?;
+    let (io, session) = init_hermes_session().await?;
+    let open = spawn_open(session.clone(), cwd, "default")?;
+    let req = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "sessionId": "hermes-eq-1",
+            "modes": hermes_modes("default"),
+            "configOptions": hermes_config_options(json!("default"), "default")
+        }
+    }))?;
+    let err = open
+        .await?
+        .err()
+        .ok_or("Hermes default + edit_approval_policy=default must fail closed")?;
+    assert!(
+        err.body.message().contains("disagree"),
+        "err={}",
+        err.body.message()
+    );
     Ok(())
 }

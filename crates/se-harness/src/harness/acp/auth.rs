@@ -79,7 +79,7 @@ pub(super) fn open_auth_remedy(
         )
     } else if harness == Some("hermes") || has("hermes-setup") {
         Some(
-            "Configure a provider for Hermes with `hermes model` (or `hermes acp --setup`) in your own terminal, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or XAI_API_KEY and restart the host, then retry launch.",
+            "Configure a provider for Hermes with `hermes model` (or `hermes acp --setup`) in your own terminal, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY (or another provider key forwarded in [harnesses.hermes].environment) and restart the host, then retry launch.",
         )
     } else {
         None

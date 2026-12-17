@@ -594,6 +594,7 @@ version = 1
 driver = "acp-stdio"
 command = "hermes"
 arguments = ["acp"]
+environment = ["HERMES_HOME", "HERMES_MODEL", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
 model_environment = "HERMES_MODEL"
 unadvertised_http_mcp = true
 
@@ -614,8 +615,13 @@ preset = "full"
         let settings = legacy.acp_settings(Some("hermes"), profile)?;
         assert_eq!(settings.mode, "default");
         assert_eq!(settings.model_environment, None);
-        assert!(settings.environment.iter().any(|k| k == "GEMINI_API_KEY"));
-        assert!(settings.environment.iter().any(|k| k == "XAI_API_KEY"));
+        assert_eq!(settings.environment.len(), 6);
+        assert!(
+            !settings
+                .environment
+                .iter()
+                .any(|k| k == "GEMINI_API_KEY" || k == "XAI_API_KEY")
+        );
     }
 
     let custom: ConfigFile = toml::from_str(
@@ -662,6 +668,7 @@ version = 1
 driver = "acp-stdio"
 command = "hermes"
 arguments = ["acp"]
+environment = ["HERMES_HOME", "HERMES_MODEL", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
 model_environment = "HERMES_MODEL"
 unadvertised_http_mcp = true
 
@@ -685,7 +692,8 @@ approval = "on-request"
 
 #[test]
 fn hermes_custom_descriptors_are_not_upgraded() -> Check {
-    // Custom command, non-empty permission.environment, or custom model_environment must stay untouched.
+    // Custom command, non-empty permission.environment, custom model_environment,
+    // or empty/trimmed env allowlists must stay completely untouched.
     for (label, cfg_toml, expected_model_env) in [
         (
             "custom-cmd",
@@ -695,6 +703,7 @@ version = 1
 driver = "acp-stdio"
 command = "/usr/local/bin/my-hermes"
 arguments = ["acp"]
+environment = ["HERMES_HOME", "HERMES_MODEL", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
 model_environment = "HERMES_MODEL"
 [harnesses.hermes.permissions.default]
 arguments = []
@@ -710,6 +719,7 @@ version = 1
 driver = "acp-stdio"
 command = "hermes"
 arguments = ["acp"]
+environment = ["HERMES_HOME", "HERMES_MODEL", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
 model_environment = "HERMES_MODEL"
 [harnesses.hermes.permissions.default]
 arguments = []
@@ -726,6 +736,7 @@ version = 1
 driver = "acp-stdio"
 command = "hermes"
 arguments = ["acp"]
+environment = ["HERMES_HOME", "HERMES_MODEL", "OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"]
 model_environment = "CUSTOM_MODEL"
 [harnesses.hermes.permissions.default]
 arguments = []
@@ -733,14 +744,51 @@ mode = ""
 "#,
             Some("CUSTOM_MODEL"),
         ),
+        (
+            "empty-env-allowlist",
+            r#"
+version = 1
+[harnesses.hermes]
+driver = "acp-stdio"
+command = "hermes"
+arguments = ["acp"]
+environment = []
+model_environment = "HERMES_MODEL"
+[harnesses.hermes.permissions.default]
+arguments = []
+mode = ""
+"#,
+            Some("HERMES_MODEL"),
+        ),
+        (
+            "trimmed-env-allowlist",
+            r#"
+version = 1
+[harnesses.hermes]
+driver = "acp-stdio"
+command = "hermes"
+arguments = ["acp"]
+environment = ["HERMES_HOME", "OPENROUTER_API_KEY"]
+model_environment = "HERMES_MODEL"
+[harnesses.hermes.permissions.default]
+arguments = []
+mode = ""
+"#,
+            Some("HERMES_MODEL"),
+        ),
     ] {
         let cfg: ConfigFile = toml::from_str(cfg_toml)?;
+        let expected_env = cfg.harness("hermes")?.environment.clone();
         let s = cfg.acp_settings(Some("hermes"), "default")?;
         assert_eq!(s.mode, "", "{label} must preserve empty mode");
         assert_eq!(
             s.model_environment.as_deref(),
             expected_model_env,
             "{label}"
+        );
+        assert_eq!(
+            s.environment, expected_env,
+            "{label} must preserve env allowlist"
         );
     }
     Ok(())

@@ -369,21 +369,33 @@ pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> 
             if let Some(v) = cm.current_value.as_deref() {
                 valid_id(v)?;
             }
-            if cm.current_value.as_deref() == Some(m) {
-                Some(m.to_owned())
-            } else if !state.duplicate_mode_option
-                && let Some(kind) = ModeMirror::detect(
-                    state.is_hermes_agent(),
-                    m,
-                    state.available_modes.as_deref(),
-                    modes_complete,
-                    &cm,
-                )
-            {
-                state.mode_mirror = Some(ActiveModeMirror {
-                    kind,
-                    value: cm.current_value,
-                });
+            let is_hermes_mirror =
+                state.is_hermes_agent() && cm.id == ModeMirror::HermesEditApproval.id();
+            if is_hermes_mirror {
+                if !state.duplicate_mode_option
+                    && let Some(kind) = ModeMirror::detect(
+                        true,
+                        m,
+                        state.available_modes.as_deref(),
+                        modes_complete,
+                        &cm,
+                    )
+                {
+                    state.mode_mirror = Some(ActiveModeMirror {
+                        kind,
+                        value: cm.current_value,
+                    });
+                    Some(m.to_owned())
+                } else {
+                    return Err(failure(
+                        "ACP session",
+                        format!(
+                            "response modes and mode config option disagree (modes={m:?}, {}={:?}). Check the harness version or descriptor in config.toml. {MODE_LAUNCH_RECOVERY}",
+                            cm.id, cm.current_value
+                        ),
+                    ));
+                }
+            } else if cm.current_value.as_deref() == Some(m) {
                 Some(m.to_owned())
             } else {
                 return Err(failure(

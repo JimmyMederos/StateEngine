@@ -11,13 +11,23 @@ const GROK_STOCK_ARGS: [&str; 6] = [
     "stdio",
 ];
 
-const HERMES_ADDED_ENV: [&str; 5] = [
-    "HERMES_INFERENCE_PROVIDER",
-    "OPENROUTER_BASE_URL",
-    "CUSTOM_BASE_URL",
-    "GEMINI_API_KEY",
-    "XAI_API_KEY",
+const HERMES_LEGACY_STOCK_ENV: [&str; 6] = [
+    "HERMES_HOME",
+    "HERMES_MODEL",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
 ];
+
+fn is_legacy_stock_hermes_env(environment: &[String]) -> bool {
+    environment.len() == HERMES_LEGACY_STOCK_ENV.len()
+        && HERMES_LEGACY_STOCK_ENV.iter().all(|expected| {
+            environment
+                .iter()
+                .any(|actual| actual.eq_ignore_ascii_case(expected))
+        })
+}
 
 pub(crate) fn upgrade_stock_settings(
     name: &str,
@@ -39,20 +49,12 @@ pub(crate) fn upgrade_stock_settings(
         && descriptor.arguments == ["acp"]
         && descriptor.model_arguments.is_empty()
         && descriptor.model_environment.as_deref() == Some("HERMES_MODEL")
+        && is_legacy_stock_hermes_env(&descriptor.environment)
         && permission.arguments.is_empty()
         && permission.environment.is_empty()
         && permission.mode.is_empty()
     {
         settings.mode = "default".into();
         settings.model_environment = None;
-        for key in HERMES_ADDED_ENV {
-            if !settings
-                .environment
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(key))
-            {
-                settings.environment.push(key.into());
-            }
-        }
     }
 }
