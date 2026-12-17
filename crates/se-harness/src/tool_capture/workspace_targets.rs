@@ -188,6 +188,7 @@ fn parse_star_header(
     line: &str,
     trimmed: &str,
     out: &mut GroupedTargets,
+    parsed_any: &mut bool,
     strict_ok: &mut bool,
 ) -> bool {
     let Some(rest) = trimmed.strip_prefix("***") else {
@@ -203,17 +204,17 @@ fn parse_star_header(
                 || a.eq_ignore_ascii_case("delete"))
                 && b.eq_ignore_ascii_case("file")
             {
-                push_patch_candidate(out, value, strict_ok);
+                push_patch_candidate(out, value, parsed_any, strict_ok);
                 return true;
             }
             if a.eq_ignore_ascii_case("move") && b.eq_ignore_ascii_case("to") {
-                push_patch_candidate(out, value, strict_ok);
+                push_patch_candidate(out, value, parsed_any, strict_ok);
                 return true;
             }
             if a.eq_ignore_ascii_case("move") && b.eq_ignore_ascii_case("file") {
                 if let Some((lhs, rhs)) = value.split_once("->") {
-                    push_patch_candidate(out, lhs, strict_ok);
-                    push_patch_candidate(out, rhs, strict_ok);
+                    push_patch_candidate(out, lhs, parsed_any, strict_ok);
+                    push_patch_candidate(out, rhs, parsed_any, strict_ok);
                 } else {
                     *strict_ok = false;
                 }
@@ -222,9 +223,13 @@ fn parse_star_header(
         }
     }
     let words: Vec<&str> = rest.split_whitespace().collect();
-    if words.len() == 2
+    if (words.len() == 2
         && (words[0].eq_ignore_ascii_case("begin") || words[0].eq_ignore_ascii_case("end"))
-        && words[1].eq_ignore_ascii_case("patch")
+        && words[1].eq_ignore_ascii_case("patch"))
+        || (words.len() == 3
+            && words[0].eq_ignore_ascii_case("end")
+            && words[1].eq_ignore_ascii_case("of")
+            && words[2].eq_ignore_ascii_case("file"))
     {
         return true;
     }
@@ -239,10 +244,10 @@ fn parse_star_header(
 /// `display` while keeping both raw and stripped forms in `forms` so real
 /// `a/` or `b/` directories are never mischecked.
 fn parse_patch_into(patch: &str, out: &mut GroupedTargets, strict_ok: &mut bool) {
-    let before = out.list.len();
+    let mut parsed_any = false;
     for line in patch.lines() {
         let trimmed = line.trim();
-        if parse_star_header(line, trimmed, out, strict_ok) {
+        if parse_star_header(line, trimmed, out, &mut parsed_any, strict_ok) {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("diff --git ") {
@@ -251,8 +256,8 @@ fn parse_patch_into(patch: &str, out: &mut GroupedTargets, strict_ok: &mut bool)
                 *strict_ok = false;
                 continue;
             }
-            push_prefixed_diff(out, parts[0], "a/", strict_ok);
-            push_prefixed_diff(out, parts[1], "b/", strict_ok);
+            push_prefixed_diff(out, parts[0], "a/", &mut parsed_any, strict_ok);
+            push_prefixed_diff(out, parts[1], "b/", &mut parsed_any, strict_ok);
             continue;
         }
         if let Some((prefix, rest)) = trimmed
@@ -269,7 +274,7 @@ fn parse_patch_into(patch: &str, out: &mut GroupedTargets, strict_ok: &mut bool)
             if path.is_empty() || path == "/dev/null" {
                 continue;
             }
-            push_prefixed_diff(out, path, prefix, strict_ok);
+            push_prefixed_diff(out, path, prefix, &mut parsed_any, strict_ok);
             continue;
         }
         if let Some(rest) = trimmed
@@ -278,15 +283,20 @@ fn parse_patch_into(patch: &str, out: &mut GroupedTargets, strict_ok: &mut bool)
             .or_else(|| trimmed.strip_prefix("copy from "))
             .or_else(|| trimmed.strip_prefix("copy to "))
         {
-            push_patch_candidate(out, rest, strict_ok);
+            push_patch_candidate(out, rest, &mut parsed_any, strict_ok);
         }
     }
-    if out.list.len() == before {
+    if !parsed_any {
         *strict_ok = false;
     }
 }
 
-fn push_patch_candidate(out: &mut GroupedTargets, raw: &str, strict_ok: &mut bool) {
+fn push_patch_candidate(
+    out: &mut GroupedTargets,
+    raw: &str,
+    parsed_any: &mut bool,
+    strict_ok: &mut bool,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "/dev/null" {
         *strict_ok = false;
@@ -297,9 +307,16 @@ fn push_patch_candidate(out: &mut GroupedTargets, raw: &str, strict_ok: &mut boo
         return;
     }
     out.push(trimmed);
+    *parsed_any = true;
 }
 
-fn push_prefixed_diff(out: &mut GroupedTargets, raw: &str, prefix: &str, strict_ok: &mut bool) {
+fn push_prefixed_diff(
+    out: &mut GroupedTargets,
+    raw: &str,
+    prefix: &str,
+    parsed_any: &mut bool,
+    strict_ok: &mut bool,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "/dev/null" {
         return;
@@ -309,10 +326,16 @@ fn push_prefixed_diff(out: &mut GroupedTargets, raw: &str, prefix: &str, strict_
         return;
     }
     if let Some(stripped) = trimmed.strip_prefix(prefix) {
-        out.push_with_form(stripped, trimmed);
+        if stripped.trim().is_empty() {
+            *strict_ok = false;
+            out.push(trimmed);
+        } else {
+            out.push_with_form(stripped, trimmed);
+        }
     } else {
         out.push(trimmed);
     }
+    *parsed_any = true;
 }
 
 /// Walk an ACP tool call once to produce both strict verification status and
@@ -490,39 +513,18 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
     }
 }
 
-fn collect_target_keys(
+fn collect_keys(
     obj: &Map<String, Value>,
     keys: &[&str],
-    dest: &mut GroupedTargets,
     strict_ok: &mut bool,
+    mut push: impl FnMut(&str),
 ) -> bool {
     let mut found = false;
     for (key, val) in obj {
         if matches_any_norm(key, keys) && !val.is_null() {
             match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(s) => {
-                    dest.push(s);
-                    found = true;
-                }
-                None => *strict_ok = false,
-            }
-        }
-    }
-    found
-}
-
-fn collect_dir_keys(
-    obj: &Map<String, Value>,
-    keys: &[&str],
-    dest: &mut UniquePaths,
-    strict_ok: &mut bool,
-) -> bool {
-    let mut found = false;
-    for (key, val) in obj {
-        if matches_any_norm(key, keys) && !val.is_null() {
-            match val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(s) => {
-                    dest.push(s);
+                    push(s);
                     found = true;
                 }
                 None => *strict_ok = false,
@@ -533,20 +535,18 @@ fn collect_dir_keys(
 }
 
 fn collect_object(obj: &Map<String, Value>, acc: &mut Extracted) {
-    let _ = collect_target_keys(obj, &PATH_KEYS_NORM, &mut acc.targets, &mut acc.strict_ok);
-    let _ = collect_target_keys(
-        obj,
-        &TARGET_MOVE_KEYS_NORM,
-        &mut acc.targets,
-        &mut acc.strict_ok,
-    );
-    let _ = collect_dir_keys(
-        obj,
-        &TARGET_DIR_KEYS_NORM,
-        &mut acc.target_dirs,
-        &mut acc.strict_ok,
-    );
-    let _ = collect_dir_keys(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases, &mut acc.strict_ok);
+    let _ = collect_keys(obj, &PATH_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.targets.push(s)
+    });
+    let _ = collect_keys(obj, &TARGET_MOVE_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.targets.push(s)
+    });
+    let _ = collect_keys(obj, &TARGET_DIR_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.target_dirs.push(s)
+    });
+    let _ = collect_keys(obj, &BASE_DIR_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.bases.push(s)
+    });
     for (key, val) in obj {
         if matches_any_norm(key, &["paths", "files"]) && !val.is_null() {
             if let Some(arr) = val.as_array() {
@@ -579,20 +579,18 @@ fn collect_array_path_item(item: &Value, acc: &mut Extracted) {
         acc.strict_ok = false;
         return;
     };
-    let f_path = collect_target_keys(obj, &PATH_KEYS_NORM, &mut acc.targets, &mut acc.strict_ok);
-    let f_move = collect_target_keys(
-        obj,
-        &TARGET_MOVE_KEYS_NORM,
-        &mut acc.targets,
-        &mut acc.strict_ok,
-    );
-    let f_dir = collect_dir_keys(
-        obj,
-        &TARGET_DIR_KEYS_NORM,
-        &mut acc.target_dirs,
-        &mut acc.strict_ok,
-    );
-    let _ = collect_dir_keys(obj, &BASE_DIR_KEYS_NORM, &mut acc.bases, &mut acc.strict_ok);
+    let f_path = collect_keys(obj, &PATH_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.targets.push(s)
+    });
+    let f_move = collect_keys(obj, &TARGET_MOVE_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.targets.push(s)
+    });
+    let f_dir = collect_keys(obj, &TARGET_DIR_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.target_dirs.push(s)
+    });
+    let _ = collect_keys(obj, &BASE_DIR_KEYS_NORM, &mut acc.strict_ok, |s| {
+        acc.bases.push(s)
+    });
     if !(f_path || f_move || f_dir) {
         acc.strict_ok = false;
     }

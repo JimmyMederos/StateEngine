@@ -573,6 +573,15 @@ fn shape_and_path_escape_cases(
                 "rawInput": {"files": [{"cwd": outside_dir.display().to_string(), "filePath": "evil.txt"}]}
             }),
         ),
+        // Bare `a/` or `b/` diff headers fail closed instead of silently disappearing.
+        (
+            226,
+            json!({
+                "toolCallId": "bare-diff-prefix",
+                "kind": "edit",
+                "rawInput": {"diff": "--- a/\n+++ b/\n@@ -1 +1 @@\n-old\n+new\n"}
+            }),
+        ),
     ]
 }
 
@@ -655,6 +664,33 @@ async fn acp_default_allows_safe_in_workspace_shapes() -> Check {
         }),
     )
     .await?;
+
+    // In-workspace path + matching unified diff, apply_patch with *** End of File,
+    // and duplicate diff across rawInput + arguments must all stay auto-approved.
+    let same_diff = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    for (id, tool) in [
+        (
+            207u64,
+            json!({"toolCallId": "path-and-diff", "kind": "edit", "rawInput": {"path": "a.rs", "diff": same_diff}}),
+        ),
+        (
+            208,
+            json!({
+                "toolCallId": "apply-patch-eof",
+                "kind": "edit",
+                "rawInput": {
+                    "files": ["a.rs"],
+                    "patch": "*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+new\n*** End of File\n*** End Patch"
+                }
+            }),
+        ),
+        (
+            209,
+            json!({"toolCallId": "dup-diff-args", "kind": "edit", "rawInput": {"diff": same_diff, "arguments": {"diff": same_diff}}}),
+        ),
+    ] {
+        assert_auto_approved(&f, &mut write_idx, id, tool).await?;
+    }
 
     f.emit(json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}}))?;
     let _ = (&mut prompt).await??;

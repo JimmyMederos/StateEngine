@@ -231,25 +231,37 @@ impl Client {
                 outside_targets: fallback_targets,
             };
         };
+        let has_cmd = crate::tool_capture::summary::has_raw_command_key(tool);
         let check = tokio::task::spawn_blocking(move || {
             let mut any_outside = false;
             let mut outside = UniquePaths::new();
             for target in &inspected.targets {
-                let mut target_outside_form = None;
+                let mut first_outside = None;
+                let mut display_checked = false;
+                let mut display_outside = false;
                 for p in &target.check_paths {
+                    let is_display = p == &target.display;
+                    if is_display {
+                        display_checked = true;
+                    }
                     if !workspace.contains_target_path(p) {
                         any_outside = true;
-                        if target_outside_form.is_none() {
-                            target_outside_form = Some(p.as_str());
+                        if is_display {
+                            display_outside = true;
+                        }
+                        if first_outside.is_none() {
+                            first_outside = Some(p.as_str());
                         }
                     }
                 }
-                if let Some(first_outside) = target_outside_form {
-                    if !workspace.contains_target_path(&target.display) {
-                        outside.push(&target.display);
+                if let Some(outside_form) = first_outside {
+                    let use_display = display_outside
+                        || (!display_checked && !workspace.contains_target_path(&target.display));
+                    outside.push(if use_display {
+                        &target.display
                     } else {
-                        outside.push(first_outside);
-                    }
+                        outside_form
+                    });
                 }
             }
             let mut outside_bases = UniquePaths::new();
@@ -259,7 +271,7 @@ impl Client {
                     outside_bases.push(base);
                 }
             }
-            if outside.list.is_empty() {
+            if outside.list.is_empty() || has_cmd {
                 for base in &outside_bases.list {
                     outside.push(base);
                 }
