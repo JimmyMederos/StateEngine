@@ -197,22 +197,11 @@ impl Session {
                 .pointer("/toolCall/toolCallId")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 512);
-            let copilot_server = state
-                .is_copilot_agent()
-                .then(|| state.attached_stateengine_server.clone())
-                .flatten();
+            permission.stateengine_mcp =
+                resolve_stateengine_mcp_identity(&state, &permission.view.tool, tool);
             if let Some(active) = state.active.as_mut() {
                 permission.display_tool =
                     crate::acp::permission::enrich_tool_call(&permission.view.tool, &active.tools);
-                if let Some(server) = copilot_server.as_deref() {
-                    permission.verified_stateengine_mcp =
-                        crate::acp::permission::is_verified_copilot_stateengine_mcp(
-                            Some(server),
-                            &permission.view.tool,
-                            tool,
-                            &active.tools,
-                        );
-                }
                 if let Some(tool) = tool {
                     active.permission_tool(tool)?;
                 }
@@ -307,8 +296,8 @@ impl Session {
         ) {
             update_history(&mut state, update)?;
         } else if state.active.is_some() {
-            let copilot_notice = state.is_copilot_agent()
-                && crate::acp::config_options::is_copilot_ephemeral_notice(update);
+            let copilot_notice =
+                state.is_copilot_agent() && crate::acp::turn::is_copilot_ephemeral_notice(update);
             if let Some(active) = state.active.as_mut() {
                 if copilot_notice {
                     active.record_unrecognized(update)?;
@@ -719,4 +708,23 @@ fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
             "no active prompt, duplicate request or permission bound exceeded",
         )
     })
+}
+
+fn resolve_stateengine_mcp_identity(
+    state: &State,
+    tool_value: &Value,
+    tool_call_id: Option<&str>,
+) -> crate::acp::permission::StateEngineMcpIdentity {
+    if !state.is_copilot_agent() {
+        return crate::acp::permission::StateEngineMcpIdentity::GenericHeuristic;
+    }
+    let verified = state.active.as_ref().is_some_and(|active| {
+        crate::acp::permission::is_verified_copilot_stateengine_mcp(
+            state.attached_stateengine_server.as_deref(),
+            tool_value,
+            tool_call_id,
+            &active.tools,
+        )
+    });
+    crate::acp::permission::StateEngineMcpIdentity::CorrelatedOnly { verified }
 }

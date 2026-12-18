@@ -139,6 +139,14 @@ pub(super) fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> 
             }
         }
     }
+    if state.copilot_permissions == CopilotPermissionsPolicy::Enforced
+        && mode == Some(crate::acp::config_options::COPILOT_AUTOPILOT_MODE)
+    {
+        return Err(mode_err(format!(
+            "Copilot switched to {:?} under a non-bypass profile. {MODE_RUNTIME_RECOVERY}",
+            crate::acp::config_options::COPILOT_AUTOPILOT_MODE
+        )));
+    }
     state.current_mode = mode.map(str::to_owned);
     Ok(())
 }
@@ -224,10 +232,11 @@ pub(super) fn finish_mode_switch(
         active.value = active.kind.expected_for(&required).map(str::to_owned);
     }
     state.mode_policy = ModePolicy::Enforced { required };
-    if result
-        .get("configOptions")
-        .is_some_and(|v| !v.is_null() || state.mode_mirror.is_some())
-    {
+    if result.get("configOptions").is_some_and(|v| {
+        !v.is_null()
+            || state.mode_mirror.is_some()
+            || state.copilot_permissions != CopilotPermissionsPolicy::Unconstrained
+    }) {
         let _ = update_config_options(state, result, ModeOptionPolicy::Enforce, false)?;
     }
     Ok(())
@@ -241,13 +250,18 @@ fn update_copilot_allow_all(
     if !state.is_copilot_agent() {
         return Ok(());
     }
-    state.copilot_allow_all = options.map_or(
+    let observed = options.map_or(
         AllowAllSlot::Absent,
         crate::acp::config_options::parse_allow_all,
     );
+    crate::acp::config_options::record_allow_all(
+        state.copilot_permissions,
+        &mut state.copilot_allow_all,
+        observed,
+    );
     if policy == ModeOptionPolicy::Enforce {
         crate::acp::config_options::observe_allow_all(
-            &mut state.copilot_permissions,
+            state.copilot_permissions,
             &state.copilot_allow_all,
         )?;
     }
@@ -378,8 +392,6 @@ pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> 
     });
     state.mode_mirror = None;
     state.duplicate_mode_option = false;
-    state.copilot_allow_all = AllowAllSlot::Absent;
-    state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
     let config_mode = update_config_options(state, result, ModeOptionPolicy::ObserveOnly, false)?;
     state.current_mode = match (mode, config_mode) {
         (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),

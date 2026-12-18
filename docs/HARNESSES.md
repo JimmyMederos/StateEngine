@@ -147,12 +147,16 @@ For GitHub Copilot (`copilot`) under `default` and `full`, StateEngine launches
 `copilot --no-auto-update --acp` with `COPILOT_AUTO_UPDATE=false` (disabling
 automatic CLI and plugin updates), appends `--model {model}` when a model is saved,
 enforces `mode = "https://agentclientprotocol.com/protocol/session-modes#agent"` via
-ACP `session/set_mode`, and enforces Copilot's `allow_all` permission option to `"off"`
-(Manual) via ACP `session/set_config_option` on both new and resumed sessions so
-persisted Allow-All or Assisted states cannot bypass StateEngine permission checks.
-StateEngine attaches its authenticated MCP server under a unique per-launch
-`stateengine_<hex>` server name so a user-configured `"stateengine"` entry in
-`~/.copilot/mcp-config.json` cannot shadow StateEngine or spoof its MCP permissions.
+ACP `session/set_mode`, and under every non-bypass profile enforces Copilot's
+`allow_all` permission option to `"off"` (Manual) via ACP `session/set_config_option`
+on both new and resumed sessions (refusing `autopilot` and failing closed if `allow_all`
+is absent, ambiguous, or unconfirmed) so persisted Allow-All or Assisted states cannot
+bypass StateEngine permission checks. StateEngine attaches its authenticated MCP server
+under a unique per-launch `stateengine_<hex>` server name and verifies Copilot MCP
+permissions exclusively against that server's correlated `tool_call` update (disabling
+generic title/label heuristics) so neither a decoy `"stateengine"` entry in
+`~/.copilot/mcp-config.json` nor a third-party MCP tool with a crafted title can spoof
+StateEngine's MCP permissions.
 Saved repository/user allow rules (`~/.copilot/permissions-config.json`), user and
 repository hooks, plugins, and built-in GitHub MCP servers still apply under `default`
 and `full`, so GitHub Copilot remains unavailable under `locked`.

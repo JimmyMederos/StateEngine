@@ -349,7 +349,7 @@ pub(super) const COPILOT_AUTOPILOT_MODE: &str =
 pub(super) const COPILOT_ALLOW_ALL_ID: &str = "allow_all";
 pub(super) const COPILOT_ALLOW_ALL_OFF: &str = "off";
 
-const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permission mode (allow_all = off) or update [harnesses.copilot.permissions.PROFILE] in config.toml, then retry launch. No input was offered.";
+const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permission mode (allow_all = off) under this non-bypass profile, or select a named bypass profile with approval = \"never\" in config.toml, then retry launch. No input was offered.";
 const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -364,14 +364,8 @@ pub(super) enum AllowAllSlot {
 pub(super) enum CopilotPermissionsPolicy {
     #[default]
     Unconstrained,
-    Switching,
-    Enforced {
-        must_remain_present: bool,
-    },
-}
-
-pub(super) fn requires_copilot_manual_permissions(is_copilot: bool, required_mode: &str) -> bool {
-    is_copilot && !required_mode.is_empty() && required_mode != COPILOT_AUTOPILOT_MODE
+    Negotiating,
+    Enforced,
 }
 
 pub(super) fn parse_allow_all(options: &[Value]) -> AllowAllSlot {
@@ -400,22 +394,29 @@ pub(super) fn parse_allow_all(options: &[Value]) -> AllowAllSlot {
     }
 }
 
+/// Merge a new `allow_all` observation while preserving sticky ambiguity across
+/// open/mode negotiation so a transient duplicate or conflicting permissions
+/// option cannot be masked by a subsequent update.
+pub(super) fn record_allow_all(
+    policy: CopilotPermissionsPolicy,
+    slot: &mut AllowAllSlot,
+    observed: AllowAllSlot,
+) {
+    if policy == CopilotPermissionsPolicy::Negotiating && *slot == AllowAllSlot::Ambiguous {
+        return;
+    }
+    *slot = observed;
+}
+
 pub(super) fn observe_allow_all(
-    policy: &mut CopilotPermissionsPolicy,
+    policy: CopilotPermissionsPolicy,
     slot: &AllowAllSlot,
 ) -> Result<()> {
-    let CopilotPermissionsPolicy::Enforced {
-        must_remain_present,
-    } = policy
-    else {
+    if policy != CopilotPermissionsPolicy::Enforced {
         return Ok(());
-    };
+    }
     match slot {
-        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
-            *must_remain_present = true;
-            Ok(())
-        }
-        AllowAllSlot::Absent if !*must_remain_present => Ok(()),
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => Ok(()),
         AllowAllSlot::Absent => Err(failure(
             "ACP policy",
             format!(
@@ -437,23 +438,37 @@ pub(super) fn observe_allow_all(
     }
 }
 
+pub(super) fn reject_copilot_autopilot_for_non_bypass(
+    required_mode: Option<&str>,
+    current_mode: Option<&str>,
+) -> Result<()> {
+    if required_mode == Some(COPILOT_AUTOPILOT_MODE) || current_mode == Some(COPILOT_AUTOPILOT_MODE)
+    {
+        return Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot mode {COPILOT_AUTOPILOT_MODE:?} enables Allow-All and cannot be used under a non-bypass profile. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn plan_copilot_allow_all_open(
     policy: &mut CopilotPermissionsPolicy,
     slot: &AllowAllSlot,
 ) -> Result<bool> {
     match slot {
         AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
-            *policy = CopilotPermissionsPolicy::Enforced {
-                must_remain_present: true,
-            };
+            *policy = CopilotPermissionsPolicy::Enforced;
             Ok(false)
         }
-        AllowAllSlot::Absent => {
-            *policy = CopilotPermissionsPolicy::Enforced {
-                must_remain_present: false,
-            };
-            Ok(false)
-        }
+        AllowAllSlot::Absent => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot did not advertise permission config option {COPILOT_ALLOW_ALL_ID:?}; cannot confirm manual permissions ({COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
         AllowAllSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
@@ -461,7 +476,7 @@ pub(super) fn plan_copilot_allow_all_open(
             ),
         )),
         AllowAllSlot::Present(_) => {
-            *policy = CopilotPermissionsPolicy::Switching;
+            *policy = CopilotPermissionsPolicy::Negotiating;
             Ok(true)
         }
     }
@@ -473,9 +488,7 @@ pub(super) fn finish_copilot_allow_all_switch(
 ) -> Result<()> {
     match slot {
         AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
-            *policy = CopilotPermissionsPolicy::Enforced {
-                must_remain_present: true,
-            };
+            *policy = CopilotPermissionsPolicy::Enforced;
             Ok(())
         }
         AllowAllSlot::Ambiguous => Err(failure(
@@ -506,20 +519,6 @@ pub(super) fn copilot_allow_all_switch_rejected(reason: &str) -> se_types::SeErr
             "Copilot refused setting permission config option {COPILOT_ALLOW_ALL_ID:?} to {COPILOT_ALLOW_ALL_OFF:?} ({reason}). {COPILOT_LAUNCH_RECOVERY}"
         ),
     )
-}
-
-/// GitHub Copilot renders live-only `session.info` / `session.warning` notices
-/// (such as `"Info: /path/to/file"` during file writes) as `agent_message_chunk`
-/// frames without a `messageId`, and never persists or replays them on
-/// `session/load`. Real Copilot assistant replies always carry `messageId`.
-pub(super) fn is_copilot_ephemeral_notice(update: &Value) -> bool {
-    update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
-        && update.get("messageId").is_none()
-        && update.pointer("/content/type").and_then(Value::as_str) == Some("text")
-        && update
-            .pointer("/content/text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.starts_with("Info: ") || t.starts_with("Warning: "))
 }
 
 pub(super) fn format_choices(choices: &[String]) -> String {

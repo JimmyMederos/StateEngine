@@ -223,8 +223,7 @@ impl AcpHarness {
     ) -> Result<String> {
         let http_mcp = session.supports_http_mcp(settings.unadvertised_http_mcp)?;
         let server_name = if session.is_copilot()? {
-            let tag = uuid::Uuid::new_v4().simple().to_string();
-            format!("stateengine_{}", &tag[..8])
+            format!("stateengine_{:08x}", uuid::Uuid::new_v4().as_u128() as u32)
         } else {
             "stateengine".to_owned()
         };

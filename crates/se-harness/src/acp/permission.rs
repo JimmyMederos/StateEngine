@@ -41,6 +41,19 @@ pub enum WorkspaceCheck {
     OutsideOrUnverified,
 }
 
+/// How StateEngine verifies whether an ACP permission request belongs to
+/// StateEngine's own authenticated MCP server.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum StateEngineMcpIdentity {
+    /// Standard ACP harnesses: inspect adapter `_meta` or qualified labels.
+    #[default]
+    GenericHeuristic,
+    /// GitHub Copilot: trust only correlation against the session's unique
+    /// per-launch `stateengine_<8hex>` server; never fall back to labels or
+    /// `call_mcp_tool` `rawInput` fields.
+    CorrelatedOnly { verified: bool },
+}
+
 /// Answers permission RPCs; this does not establish a filesystem or network
 /// sandbox. Construct this from the saved profile, never a protocol suggestion.
 #[derive(Clone, Copy)]
@@ -112,13 +125,17 @@ impl PermissionPolicy {
         tool: &Value,
         workspace: WorkspaceCheck,
     ) -> std::result::Result<(), &'static str> {
-        self.decide_with_workspace_and_mcp(tool, workspace, false)
+        self.decide_with_workspace_and_mcp(
+            tool,
+            workspace,
+            StateEngineMcpIdentity::GenericHeuristic,
+        )
     }
     pub(super) fn decide_with_workspace_and_mcp(
         self,
         tool: &Value,
         workspace: WorkspaceCheck,
-        verified_stateengine_mcp: bool,
+        mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
         use se_config::config_policy::Preset;
         let permissions = match self {
@@ -131,9 +148,13 @@ impl PermissionPolicy {
             Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
         };
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
-        if matches!(kind, "other" | "execute")
-            && !describe::has_raw_command_key(tool)
-            && (verified_stateengine_mcp || is_stateengine_mcp_tool(tool, kind == "other"))
+        let is_se_mcp = match mcp_identity {
+            StateEngineMcpIdentity::GenericHeuristic => {
+                is_stateengine_mcp_tool(tool, kind == "other")
+            }
+            StateEngineMcpIdentity::CorrelatedOnly { verified } => verified,
+        };
+        if matches!(kind, "other" | "execute") && !describe::has_raw_command_key(tool) && is_se_mcp
         {
             return Ok(());
         }
@@ -200,7 +221,7 @@ pub(super) struct Permission {
     pub display_tool: Value,
     pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
-    pub verified_stateengine_mcp: bool,
+    pub stateengine_mcp: StateEngineMcpIdentity,
     pub policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
 }
@@ -256,7 +277,7 @@ impl Permission {
                 response_uncertain: false,
             },
             tool_call_id: None,
-            verified_stateengine_mcp: false,
+            stateengine_mcp: StateEngineMcpIdentity::GenericHeuristic,
             policy_reason: None,
             requested_at_us,
         })
@@ -269,11 +290,8 @@ impl Permission {
         if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
             return false;
         }
-        match policy.decide_with_workspace_and_mcp(
-            &self.view.tool,
-            workspace,
-            self.verified_stateengine_mcp,
-        ) {
+        match policy.decide_with_workspace_and_mcp(&self.view.tool, workspace, self.stateengine_mcp)
+        {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
@@ -289,7 +307,7 @@ impl Permission {
         let (kinds, reason): (&[&str], _) = match policy.decide_with_workspace_and_mcp(
             &self.view.tool,
             workspace,
-            self.verified_stateengine_mcp,
+            self.stateengine_mcp,
         ) {
             // An approval covers this one call. A persistent allow would
             // change the harness's own future policy, so it is not chosen.

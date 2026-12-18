@@ -119,12 +119,12 @@ impl Session {
                     )
                 })?
         };
-        if let Some(required) = target_mode {
-            self.enforce_required_mode(required.clone(), &conversation, &cx, until)
-                .await?;
-            self.enforce_copilot_manual_permissions(&required, &conversation, &cx, until)
+        if let Some(required) = target_mode.clone() {
+            self.enforce_required_mode(required, &conversation, &cx, until)
                 .await?;
         }
+        self.enforce_copilot_manual_permissions(target_mode.as_deref(), &conversation, &cx, until)
+            .await?;
         Ok(conversation)
     }
 
@@ -197,8 +197,22 @@ impl Session {
                     None,
                 ),
             };
+        let copilot_manual =
+            !matches!(self.policy, PermissionPolicy::NeverAsk) && state.is_copilot_agent();
+        if copilot_manual {
+            crate::acp::config_options::reject_copilot_autopilot_for_non_bypass(
+                (!request.required_mode.is_empty()).then_some(request.required_mode),
+                None,
+            )?;
+        }
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
+        state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
+        state.copilot_permissions = if copilot_manual {
+            CopilotPermissionsPolicy::Negotiating
+        } else {
+            CopilotPermissionsPolicy::Unconstrained
+        };
         state.open = OpenPhase::Opening {
             provisional_conversation,
             loading,
@@ -217,6 +231,8 @@ impl Session {
         let mut state = self.lock()?;
         if matches!(state.open, OpenPhase::Opening { .. }) {
             state.open = OpenPhase::Idle;
+            state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
+            state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
         }
         Ok(())
     }
@@ -262,6 +278,7 @@ impl Session {
         {
             let mut state = self.lock()?;
             ready(&state)?;
+            state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
             state.open = OpenPhase::Opening {
                 provisional_conversation: prepared.previous_id,
                 loading: prepared.retry_replay.map(normalize_expected),
@@ -377,17 +394,27 @@ impl Session {
 
     async fn enforce_copilot_manual_permissions(
         &self,
-        required_mode: &str,
+        required_mode: Option<&str>,
         conversation: &str,
         cx: &CallContext,
         until: tokio::time::Instant,
     ) -> Result<()> {
         use crate::acp::config_options as co;
+        if matches!(self.policy, PermissionPolicy::NeverAsk) {
+            return Ok(());
+        }
         let needs_switch = {
             let mut state = self.lock()?;
             ready(&state)?;
-            if !co::requires_copilot_manual_permissions(state.is_copilot_agent(), required_mode) {
+            if !state.is_copilot_agent() {
                 return Ok(());
+            }
+            if let Err(err) = co::reject_copilot_autopilot_for_non_bypass(
+                required_mode,
+                state.current_mode.as_deref(),
+            ) {
+                drop(state);
+                return Err(self.fail_and_return(err));
             }
             let slot = state.copilot_allow_all.clone();
             match co::plan_copilot_allow_all_open(&mut state.copilot_permissions, &slot) {
