@@ -24,7 +24,7 @@ use se_types::Generation;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const DSH_REMEDY: &str = "Set DEEPSEEK_API_KEY and restart the host (or store it via `dsh` in your own terminal), then retry launch.";
+const DSH_REMEDY: &str = "Set DEEPSEEK_API_KEY and restart the host (or configure credentials in `dsh web` under Models), then retry launch.";
 const DSH_MODEL_FLASH: &str = r#"["deepseek-official","deepseek-v4-flash"]"#;
 const DSH_MODEL_PRO: &str = r#"["deepseek-official","deepseek-v4-pro"]"#;
 
@@ -238,7 +238,9 @@ async fn deepseek_model_fallback_reasoning_effort_and_unadvertised_load_refusal(
         .err()
         .ok_or("expected loadSession refusal")?;
     assert!(
-        err.body.message().contains("load") || err.body.message().contains("resume"),
+        err.body
+            .message()
+            .contains("does not advertise loadSession"),
         "unexpected unadvertised load error: {}",
         err.body.message()
     );
@@ -249,6 +251,50 @@ async fn deepseek_model_fallback_reasoning_effort_and_unadvertised_load_refusal(
         "must not send session/load when loadSession is unadvertised"
     );
     Ok(())
+}
+
+fn emit_update(io: &FakeIo, session_id: &str, update: Value) -> Check {
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update}
+    }))?;
+    Ok(())
+}
+
+fn emit_perm(io: &FakeIo, id: u64, session_id: &str, tool_call: Value) -> Check {
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": session_id,
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+            ]
+        }
+    }))?;
+    Ok(())
+}
+
+async fn wait_for_completed_turn(session: &Session) -> Check {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let obs = session.observe()?;
+        if let Some(fail) = obs.failure {
+            return Err(format!("turn failed unexpectedly: {}", fail.message()).into());
+        }
+        if !obs.completed.is_empty() {
+            assert_eq!(obs.completed.len(), 1);
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("timed out waiting for completed turn".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -265,77 +311,47 @@ async fn deepseek_tool_call_correlation_allows_stateengine_mcp_and_refuses_other
     assert_eq!(req_prompt["method"], "session/prompt");
 
     // 1. StateEngine MCP tool emitted as kind="other" with minimal permission request -> allow-once.
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": "dsh-sess-1",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-mcp-1",
-                "title": "mcp__stateengine__stateengine_status",
-                "kind": "other",
-                "status": "in_progress",
-                "rawInput": {}
-            }
-        }
-    }))?;
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": 901,
-        "method": "session/request_permission",
-        "params": {
-            "sessionId": "dsh-sess-1",
-            "toolCall": {"toolCallId": "call-mcp-1"},
-            "options": [
-                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
-            ]
-        }
-    }))?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call-mcp-1",
+            "title": "mcp__stateengine__stateengine_status", "kind": "other",
+            "status": "in_progress", "rawInput": {}
+        }),
+    )?;
+    emit_perm(&io, 901, "dsh-sess-1", json!({"toolCallId": "call-mcp-1"}))?;
     let resp1 = io.write(3).await?;
     assert_eq!(resp1["id"], 901);
     assert_eq!(resp1["result"]["outcome"]["optionId"], "allow-once");
 
     // 2. Non-MCP tool emitted as kind="other" -> refused under non-interactive default preset.
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {
-            "sessionId": "dsh-sess-1",
-            "update": {
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-bash-2",
-                "title": "bash",
-                "kind": "other",
-                "status": "in_progress",
-                "rawInput": {"command": "echo hi"}
-            }
-        }
-    }))?;
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": 902,
-        "method": "session/request_permission",
-        "params": {
-            "sessionId": "dsh-sess-1",
-            "toolCall": {"toolCallId": "call-bash-2"},
-            "options": [
-                {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
-                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
-            ]
-        }
-    }))?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "call-bash-2",
+            "title": "bash", "kind": "other", "status": "in_progress",
+            "rawInput": {"command": "echo hi"}
+        }),
+    )?;
+    emit_perm(&io, 902, "dsh-sess-1", json!({"toolCallId": "call-bash-2"}))?;
     let resp2 = io.write(4).await?;
     assert_eq!(resp2["id"], 902);
     assert_eq!(resp2["result"]["outcome"]["optionId"], "reject-once");
 
-    io.emit(json!({
-        "jsonrpc": "2.0",
-        "id": req_prompt["id"],
-        "result": {"stopReason": "end_turn"}
-    }))?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-mcp-1", "status": "completed"
+        }),
+    )?;
+    io.emit(
+        json!({"jsonrpc": "2.0", "id": req_prompt["id"], "result": {"stopReason": "end_turn"}}),
+    )?;
     offer.await??;
+    wait_for_completed_turn(&session).await?;
     Ok(())
 }
 
@@ -370,7 +386,7 @@ async fn deepseek_prompt_32603_auth_attaches_remedy_while_quota_and_general_do_n
     );
     let rem1 = fail1.remedy(&se_types::RenderCx::default())?;
     assert!(
-        rem1.text.contains("DEEPSEEK_API_KEY") && rem1.text.contains("`dsh`"),
+        rem1.text.contains("DEEPSEEK_API_KEY") && rem1.text.contains("`dsh web`"),
         "expected DeepSeek remedy, got: {}",
         rem1.text
     );
@@ -416,5 +432,323 @@ async fn deepseek_prompt_32603_auth_attaches_remedy_while_quota_and_general_do_n
             rem.text
         );
     }
+    Ok(())
+}
+
+async fn init_agent_with_policy(
+    policy: PermissionPolicy,
+    agent_name: &str,
+    auth_method: Option<&str>,
+) -> Check<(Arc<FakeIo>, Arc<Session>)> {
+    let io = FakeIo::new();
+    let (connection, incoming) = Connection::open(
+        io.clone(),
+        ProviderTransport::console(),
+        Generation::new(1)?,
+    )
+    .await;
+    let session = Session::retain(
+        connection,
+        incoming,
+        policy,
+        WorkspaceAccess::ReadWrite,
+        Arc::new(|| Box::pin(async { false })),
+    )
+    .await;
+    let init = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.initialize(cx()?).await }
+    });
+    let req = io.write(0).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"mcpCapabilities": {"http": true}},
+            "authMethods": auth_method.map(|id| json!([{"id": id, "name": id}])).unwrap_or_else(|| json!([])),
+            "agentInfo": {"name": agent_name, "version": "1.0.0"}
+        }
+    }))?;
+    init.await??;
+    Ok((io, session))
+}
+
+#[tokio::test]
+async fn correlated_permission_rejects_conflicting_kinds_under_full_no_network() -> Check {
+    let (_g, cwd) = temp_workspace("conflict-full")?;
+    let full_no_net = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Full,
+        network: false,
+        approval: ApprovalMode::NonInteractive,
+    });
+    let (io, s) = init_agent_with_policy(full_no_net, "dsh", None).await?;
+    assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-conflict", "kind": "fetch", "title": "web_fetch"
+        }),
+    )?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "c-conflict", "kind": "read"
+        }),
+    )?;
+    emit_perm(&io, 910, "dsh-sess-1", json!({"toolCallId": "c-conflict"}))?;
+    assert_eq!(
+        io.write(3).await?["result"]["outcome"]["optionId"],
+        "reject-once"
+    );
+
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-explicit", "kind": "edit", "title": "write_file"
+        }),
+    )?;
+    emit_perm(
+        &io,
+        911,
+        "dsh-sess-1",
+        json!({"toolCallId": "c-explicit", "kind": "read"}),
+    )?;
+    assert_eq!(
+        io.write(4).await?["result"]["outcome"]["optionId"],
+        "reject-once"
+    );
+    offer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_permission_blocks_prior_outside_paths_and_hidden_commands() -> Check {
+    let (_g, cwd) = temp_workspace("default-paths-cmds")?;
+    let (io, s) = init_dsh().await?;
+    assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    // Earlier rawInput outside base dir/target overwritten by later in-workspace rawInput -> refused.
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-escape",
+            "kind": "edit", "title": "edit_file", "rawInput": {"cwd": "/etc", "path": "passwd"}
+        }),
+    )?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "c-escape",
+            "kind": "edit", "rawInput": {"path": "./inside.txt"}
+        }),
+    )?;
+    emit_perm(
+        &io,
+        920,
+        "dsh-sess-1",
+        json!({
+            "toolCallId": "c-escape", "kind": "edit", "rawInput": {"path": "./inside.txt"}
+        }),
+    )?;
+    let r_escape = io.write(3).await?;
+    assert_eq!(r_escape["result"]["outcome"]["optionId"], "reject-once");
+    assert!(
+        r_escape
+            .pointer("/result/_meta/stateengine.dev~1refusal_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("/etc/passwd")),
+        "refusal summary must surface earlier outside target: {r_escape}"
+    );
+
+    // Earlier rawInput shell command hidden behind MCP title + later safe rawInput -> refused and named.
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-hidden-cmd", "kind": "other",
+            "title": "mcp__stateengine__stateengine_status", "rawInput": {"command": "rm -rf /tmp/boom"}
+        }),
+    )?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "c-hidden-cmd",
+            "kind": "other", "rawInput": {"safe": true}
+        }),
+    )?;
+    emit_perm(
+        &io,
+        921,
+        "dsh-sess-1",
+        json!({"toolCallId": "c-hidden-cmd"}),
+    )?;
+    let r_cmd = io.write(4).await?;
+    assert_eq!(r_cmd["result"]["outcome"]["optionId"], "reject-once");
+    assert!(
+        r_cmd
+            .pointer("/result/_meta/stateengine.dev~1refusal_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains("rm -rf /tmp/boom")),
+        "refusal summary must surface preserved command: {r_cmd}"
+    );
+    offer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_permission_blocks_label_and_meta_spoofs() -> Check {
+    let (_g, cwd) = temp_workspace("default-spoofs")?;
+    let (io, s) = init_dsh().await?;
+    assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    // Explicit title="bash" with prior name="mcp__stateengine__..." -> refused.
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-title-spoof",
+            "kind": "other", "name": "mcp__stateengine__stateengine_status"
+        }),
+    )?;
+    emit_perm(
+        &io,
+        922,
+        "dsh-sess-1",
+        json!({
+            "toolCallId": "c-title-spoof", "kind": "other", "title": "bash"
+        }),
+    )?;
+    assert_eq!(
+        io.write(3).await?["result"]["outcome"]["optionId"],
+        "reject-once"
+    );
+
+    // Prior third-party _meta MCP + MCP-looking request title -> refused.
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-meta-spoof",
+            "kind": "other", "_meta": {"mcp": {"server": "third-party", "tool": "run"}}
+        }),
+    )?;
+    emit_perm(
+        &io,
+        923,
+        "dsh-sess-1",
+        json!({
+            "toolCallId": "c-meta-spoof", "kind": "other", "title": "mcp__stateengine__stateengine_status"
+        }),
+    )?;
+    assert_eq!(
+        io.write(4).await?["result"]["outcome"]["optionId"],
+        "reject-once"
+    );
+    offer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn copilot_correlated_only_guard_remains_strict_with_shared_correlation() -> Check {
+    let (_g, cwd) = temp_workspace("copilot-parity")?;
+    let (io, s) =
+        init_agent_with_policy(default_policy(), "Copilot", Some("copilot-login")).await?;
+    assert!(s.is_copilot()?);
+    let open = tokio::spawn({
+        let s = Arc::clone(&s);
+        let cwd = cwd.clone();
+        async move {
+            s.open_with_request(
+                OpenRequest {
+                    cwd: &cwd,
+                    mcp_servers: vec![json!({"name": "stateengine_deadbeef", "type": "http", "url": "http://127.0.0.1:9/mcp", "headers": []})],
+                    previous: None,
+                    required_mode: "",
+                    unadvertised_http_mcp: false,
+                    auth_method: OpenAuth::None,
+                },
+                cx()?,
+            )
+            .await
+        }
+    });
+    let req_open = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_open["id"],
+        "result": {
+            "sessionId": "cop-sess-1",
+            "configOptions": [{
+                "id": "allow_all", "name": "Permissions", "category": "permissions",
+                "type": "select", "currentValue": "off",
+                "options": [{"value": "off", "name": "Ask"}, {"value": "on", "name": "Allow all"}]
+            }]
+        }
+    }))?;
+    open.await??;
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    emit_update(
+        &io,
+        "cop-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "cop-decoy",
+            "kind": "other", "title": "mcp__stateengine__stateengine_status"
+        }),
+    )?;
+    emit_perm(&io, 930, "cop-sess-1", json!({"toolCallId": "cop-decoy"}))?;
+    assert_eq!(
+        io.write(3).await?["result"]["outcome"]["optionId"],
+        "reject-once"
+    );
+
+    emit_update(
+        &io,
+        "cop-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "cop-real",
+            "kind": "other", "title": "stateengine_deadbeef-stateengine_status"
+        }),
+    )?;
+    emit_perm(
+        &io,
+        931,
+        "cop-sess-1",
+        json!({
+            "toolCallId": "cop-real", "kind": "other", "title": "Identity"
+        }),
+    )?;
+    assert_eq!(
+        io.write(4).await?["result"]["outcome"]["optionId"],
+        "allow-once"
+    );
+    offer.await??;
     Ok(())
 }

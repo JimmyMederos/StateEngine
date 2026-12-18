@@ -2,7 +2,9 @@
 //! response is never retried as another approval.
 use super::failure;
 use crate::tool_capture::summary as describe;
-pub(crate) use describe::{correlate_policy_tool, enrich_tool_call, sanitize_summary};
+pub(crate) use describe::{
+    CorrelatedTool, correlate_tool_call, inspect_correlated_targets, sanitize_summary,
+};
 pub use describe::{describe_refused_tool, describe_tool_call};
 use se_types::Result;
 use serde::Serialize;
@@ -137,6 +139,18 @@ impl PermissionPolicy {
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
+        self.decide_correlated(
+            &CorrelatedTool::from_uncorrelated(tool.clone()),
+            workspace,
+            mcp_identity,
+        )
+    }
+    pub(super) fn decide_correlated(
+        self,
+        correlated: &CorrelatedTool,
+        workspace: WorkspaceCheck,
+        mcp_identity: StateEngineMcpIdentity,
+    ) -> std::result::Result<(), &'static str> {
         use se_config::config_policy::Preset;
         let permissions = match self {
             Self::NeverAsk => return Ok(()),
@@ -147,14 +161,24 @@ impl PermissionPolicy {
             }
             Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
         };
+        if correlated.conflicting_evidence {
+            return Err(
+                "Tool call metadata conflicted across protocol updates; refusing automatic approval.",
+            );
+        }
+        let tool = &correlated.tool;
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         let is_se_mcp = match mcp_identity {
             StateEngineMcpIdentity::GenericHeuristic => {
-                is_stateengine_mcp_tool(tool, kind == "other")
+                !correlated.prior_non_stateengine_mcp
+                    && is_stateengine_mcp_tool(tool, kind == "other")
             }
             StateEngineMcpIdentity::CorrelatedOnly { verified } => verified,
         };
-        if matches!(kind, "other" | "execute") && !describe::has_raw_command_key(tool) && is_se_mcp
+        if matches!(kind, "other" | "execute")
+            && !correlated.has_raw_command_key
+            && !describe::has_raw_command_key(tool)
+            && is_se_mcp
         {
             return Ok(());
         }
@@ -218,8 +242,7 @@ pub struct PermissionView {
 pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
-    pub display_tool: Value,
-    pub policy_tool: Value,
+    pub correlated: CorrelatedTool,
     pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
     pub stateengine_mcp: StateEngineMcpIdentity,
@@ -269,8 +292,7 @@ impl Permission {
             .unwrap_or(0);
         Ok(Self {
             id,
-            display_tool: tool.clone(),
-            policy_tool: tool.clone(),
+            correlated: CorrelatedTool::from_uncorrelated(tool.clone()),
             prioritized_targets: Vec::new(),
             view: PermissionView {
                 request: number,
@@ -292,11 +314,7 @@ impl Permission {
         if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
             return false;
         }
-        match policy.decide_with_workspace_and_mcp(
-            &self.policy_tool,
-            workspace,
-            self.stateengine_mcp,
-        ) {
+        match policy.decide_correlated(&self.correlated, workspace, self.stateengine_mcp) {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
@@ -309,16 +327,13 @@ impl Permission {
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) = match policy.decide_with_workspace_and_mcp(
-            &self.policy_tool,
-            workspace,
-            self.stateengine_mcp,
-        ) {
-            // An approval covers this one call. A persistent allow would
-            // change the harness's own future policy, so it is not chosen.
-            Ok(()) => (&["allow_once"], None),
-            Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
-        };
+        let (kinds, reason): (&[&str], _) =
+            match policy.decide_correlated(&self.correlated, workspace, self.stateengine_mcp) {
+                // An approval covers this one call. A persistent allow would
+                // change the harness's own future policy, so it is not chosen.
+                Ok(()) => (&["allow_once"], None),
+                Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
+            };
         for kind in kinds {
             if let Some(option) = self.view.options.iter().find(|v| v.kind == *kind) {
                 return (selected(&option.id), reason);
@@ -373,19 +388,22 @@ impl Permission {
         None
     }
     pub fn tool_label(&self) -> String {
-        describe::tool_label(&self.display_tool)
+        describe::tool_label(&self.correlated.tool)
     }
     pub fn summary(&self) -> String {
-        let raw =
-            describe::describe_tool_call_prioritized(&self.display_tool, &self.prioritized_targets)
-                .unwrap_or_else(|| {
-                    let fallback = self
-                        .display_tool
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool call");
-                    describe::sanitize_refusal_detail(fallback)
-                });
+        let raw = describe::describe_tool_call_prioritized(
+            &self.correlated.tool,
+            &self.prioritized_targets,
+        )
+        .unwrap_or_else(|| {
+            let fallback = self
+                .correlated
+                .tool
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool call");
+            describe::sanitize_refusal_detail(fallback)
+        });
         let line = se_types::terminal::line(&raw);
         crate::tool_capture::redact::cap_utf8(&line, crate::tool_capture::redact::MAX_DETAIL_BYTES)
     }
@@ -393,7 +411,7 @@ impl Permission {
     /// refused command or tool so operators see what was refused.
     pub fn describe_refusal(&self, reason: &str) -> String {
         match describe::describe_refused_tool_prioritized(
-            &self.display_tool,
+            &self.correlated.tool,
             &self.prioritized_targets,
         ) {
             Some(detail) => format!("{reason} {detail}"),
@@ -402,7 +420,10 @@ impl Permission {
     }
     /// Sanitized, bounded audit summary of an Owner-approved tool call.
     pub fn describe_approval(&self) -> String {
-        describe::describe_approved_tool_prioritized(&self.display_tool, &self.prioritized_targets)
+        describe::describe_approved_tool_prioritized(
+            &self.correlated.tool,
+            &self.prioritized_targets,
+        )
     }
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
@@ -429,29 +450,44 @@ fn cancelled() -> Value {
 /// never consulted for arbitrary tools; it is inspected only when the adapter's
 /// own `title` proves the call is the built-in `call_mcp_tool` dispatcher and
 /// `ServerName` names `"stateengine"` explicitly.
+pub(crate) fn meta_mcp_verdict(obj: &serde_json::Map<String, Value>) -> Option<bool> {
+    let meta = obj.get("_meta").and_then(Value::as_object)?;
+    if let Some(matched) = meta
+        .get("mcp")
+        .and_then(Value::as_object)
+        .and_then(match_meta_mcp_server)
+        .or_else(|| {
+            meta.get("gemini-cli")
+                .and_then(Value::as_object)
+                .and_then(|gemini| gemini.get("mcp"))
+                .and_then(Value::as_object)
+                .and_then(match_meta_mcp_server)
+        })
+    {
+        return Some(matched);
+    }
+    meta.get("claudeCode")
+        .and_then(Value::as_object)
+        .and_then(|cc| cc.get("toolName"))
+        .and_then(Value::as_str)
+        .map(is_qualified_stateengine_tool)
+}
+
+pub(crate) fn is_stateengine_mcp_label(raw: &str) -> bool {
+    is_qualified_stateengine_tool(raw) || raw.trim().eq_ignore_ascii_case("call_mcp_tool")
+}
+
+pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
+    let get = |a, b| raw.get(a).or_else(|| raw.get(b)).and_then(Value::as_str);
+    Some((
+        get("ServerName", "server_name")?,
+        get("ToolName", "tool_name")?,
+    ))
+}
+
 fn is_stateengine_mcp_tool(tool: &Value, allow_qualified_label: bool) -> bool {
-    if let Some(meta) = tool.get("_meta").and_then(Value::as_object) {
-        if let Some(matched) = meta
-            .get("mcp")
-            .and_then(Value::as_object)
-            .and_then(match_meta_mcp_server)
-            .or_else(|| {
-                meta.get("gemini-cli")
-                    .and_then(Value::as_object)
-                    .and_then(|gemini| gemini.get("mcp"))
-                    .and_then(Value::as_object)
-                    .and_then(match_meta_mcp_server)
-            })
-        {
-            return matched;
-        }
-        if tool
-            .pointer("/_meta/claudeCode/toolName")
-            .and_then(Value::as_str)
-            .is_some_and(is_qualified_stateengine_tool)
-        {
-            return true;
-        }
+    if let Some(matched) = tool.as_object().and_then(meta_mcp_verdict) {
+        return matched;
     }
     let label = |pred: fn(&str) -> bool| {
         ["name", "title"]
@@ -464,10 +500,9 @@ fn is_stateengine_mcp_tool(tool: &Value, allow_qualified_label: bool) -> bool {
     }
     if label(|v| v.trim().eq_ignore_ascii_case("call_mcp_tool"))
         && let Some(raw) = tool.get("rawInput").and_then(Value::as_object)
+        && let Some((server, tool_name)) = call_mcp_tool_target(raw)
     {
-        let get = |a, b| raw.get(a).or_else(|| raw.get(b)).and_then(Value::as_str);
-        return get("ServerName", "server_name").is_some_and(is_stateengine_server_name)
-            && get("ToolName", "tool_name").is_some_and(is_bare_stateengine_tool);
+        return is_stateengine_server_name(server) && is_bare_stateengine_tool(tool_name);
     }
     false
 }

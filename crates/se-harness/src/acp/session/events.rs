@@ -169,24 +169,50 @@ impl Session {
             }
         }
     }
-    async fn handle_permission_request(&self, id: Value, params: Value) -> Result<()> {
-        let mut permission = {
-            let state = self.lock()?;
-            ready(&state)?;
-            session_matches(&state, &params)?;
-            ensure_permission_slot(&state, &id)?;
-            let mut parsed = Permission::parse(0, id, &params)?;
-            if let Some(active) = state.active.as_ref() {
-                parsed.policy_tool =
-                    crate::acp::permission::correlate_policy_tool(&parsed.view.tool, &active.tools);
-            }
-            parsed
+    fn prepare_permission_request(
+        &self,
+        id: Value,
+        params: &Value,
+    ) -> Result<(
+        Permission,
+        crate::tool_capture::workspace_targets::TargetInspection,
+    )> {
+        let state = self.lock()?;
+        ready(&state)?;
+        session_matches(&state, params)?;
+        ensure_permission_slot(&state, &id)?;
+        let mut parsed = Permission::parse(0, id, params)?;
+        let inspected = if let Some(active) = state.active.as_ref() {
+            parsed.correlated =
+                crate::acp::permission::correlate_tool_call(&parsed.view.tool, &active.tools);
+            crate::acp::permission::inspect_correlated_targets(&parsed.view.tool, &active.tools)
+        } else {
+            crate::tool_capture::workspace_targets::inspect_target_paths(&parsed.view.tool)
         };
+        Ok((parsed, inspected))
+    }
+    async fn handle_permission_request(&self, id: Value, params: Value) -> Result<()> {
+        let (mut permission, inspected) = self.prepare_permission_request(id, &params)?;
+        let fallback_display: Vec<String> = inspected.display_paths().into_iter().take(4).collect();
         let ws_outcome = self
             .client
-            .check_tool_workspace(self.policy, &permission.policy_tool)
+            .check_tool_workspace_inspected(
+                self.policy,
+                &permission.correlated.tool,
+                permission.correlated.has_raw_command_key,
+                inspected,
+            )
             .await;
-        permission.prioritized_targets = ws_outcome.outside_targets;
+        permission.prioritized_targets = if !ws_outcome.outside_targets.is_empty() {
+            ws_outcome.outside_targets
+        } else if !permission.correlated.has_raw_command_key
+            && permission.view.tool.get("locations").is_none()
+            && permission.view.tool.get("content").is_none()
+        {
+            fallback_display
+        } else {
+            Vec::new()
+        };
         let ws = ws_outcome.check;
         let immediate = {
             let mut state = self.lock()?;
@@ -204,12 +230,10 @@ impl Session {
                 .filter(|v| !v.is_empty() && v.len() <= 512);
             permission.stateengine_mcp =
                 resolve_stateengine_mcp_identity(&state, &permission.view.tool, tool);
-            if let Some(active) = state.active.as_mut() {
-                permission.display_tool =
-                    crate::acp::permission::enrich_tool_call(&permission.view.tool, &active.tools);
-                if let Some(tool) = tool {
-                    active.permission_tool(tool)?;
-                }
+            if let Some(active) = state.active.as_mut()
+                && let Some(tool) = tool
+            {
+                active.permission_tool(tool)?;
             }
             permission.tool_call_id = tool.map(str::to_owned);
             let should_park = state.cancelling == Cancellation::None

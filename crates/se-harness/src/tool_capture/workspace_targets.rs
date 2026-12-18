@@ -341,16 +341,32 @@ fn push_prefixed_diff(
 /// Walk an ACP tool call once to produce both strict verification status and
 /// grouped real targets for containment checks and Owner approval summaries.
 pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
+    inspect_target_paths_chain(std::iter::once(tool))
+}
+
+/// Walk a correlated sequence of ACP tool call frames in one pass without
+/// cloning JSON arrays so earlier `rawInput`, `locations`, or `content` targets
+/// and base directories cannot disappear before workspace verification.
+pub(crate) fn inspect_target_paths_chain<'a>(
+    tools: impl IntoIterator<Item = &'a Value>,
+) -> TargetInspection {
     let mut acc = Extracted::new();
+    for tool in tools {
+        inspect_into(tool, &mut acc);
+    }
+    finalize_inspection(acc)
+}
+
+fn inspect_into(tool: &Value, acc: &mut Extracted) {
     if let Some(raw) = tool.get("rawInput")
         && !raw.is_null()
     {
         if let Some(obj) = raw.as_object() {
-            collect_object(obj, &mut acc);
+            collect_object(obj, acc);
             for (key, args) in obj {
                 if eq_key_norm(key, "arguments") && !args.is_null() {
                     if let Some(args_obj) = args.as_object() {
-                        collect_object(args_obj, &mut acc);
+                        collect_object(args_obj, acc);
                     } else {
                         acc.strict_ok = false;
                     }
@@ -403,7 +419,6 @@ pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
             acc.strict_ok = false;
         }
     }
-    finalize_inspection(acc)
 }
 
 fn is_relative_target(path: &str) -> bool {

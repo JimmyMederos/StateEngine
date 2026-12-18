@@ -200,8 +200,21 @@ impl Client {
         policy: super::permission::PermissionPolicy,
         tool: &Value,
     ) -> WorkspaceOutcome {
+        let inspected = crate::tool_capture::workspace_targets::inspect_target_paths(tool);
+        let has_cmd = crate::tool_capture::summary::has_raw_command_key(tool);
+        self.check_tool_workspace_inspected(policy, tool, has_cmd, inspected)
+            .await
+    }
+
+    pub(crate) async fn check_tool_workspace_inspected(
+        &self,
+        policy: super::permission::PermissionPolicy,
+        tool: &Value,
+        has_cmd: bool,
+        inspected: crate::tool_capture::workspace_targets::TargetInspection,
+    ) -> WorkspaceOutcome {
         use super::permission::WorkspaceCheck;
-        use crate::tool_capture::workspace_targets::{UniquePaths, inspect_target_paths};
+        use crate::tool_capture::workspace_targets::UniquePaths;
         if !policy.needs_workspace_check(tool) {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::NotRequired,
@@ -213,7 +226,6 @@ impl Client {
             .lock()
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()));
-        let inspected = inspect_target_paths(tool);
         let verified = inspected.verified;
         let mut fallback = UniquePaths::new();
         for t in &inspected.targets {
@@ -231,7 +243,6 @@ impl Client {
                 outside_targets: fallback_targets,
             };
         };
-        let has_cmd = crate::tool_capture::summary::has_raw_command_key(tool);
         let check = tokio::task::spawn_blocking(move || {
             let mut any_outside = false;
             let mut outside = UniquePaths::new();

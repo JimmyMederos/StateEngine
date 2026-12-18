@@ -148,7 +148,7 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
 pub(super) const AUTH_REQUIRED_CODE: i64 = -32000;
 pub(super) const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
-pub(super) fn is_auth_failure(err: &se_types::SeError) -> bool {
+pub(crate) fn is_auth_failure(err: &se_types::SeError) -> bool {
     err.body.message().starts_with("Cannot read ACP operation:")
         && err
             .body

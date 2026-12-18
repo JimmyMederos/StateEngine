@@ -625,8 +625,8 @@ fn deepseek_first_class_init_launch_model_effort_approval_and_no_resume() -> Che
     assert!(!ok, "resume must refuse when loadSession is unadvertised");
     let combined = format!("{out}{err}");
     assert!(
-        combined.contains("load") || combined.contains("resume"),
-        "expected honest load/resume refusal, got: {combined}"
+        combined.contains("does not advertise loadSession"),
+        "expected exact unadvertised loadSession refusal, got: {combined}"
     );
     assert_dsh_trace(&trace)?;
     Ok(())
@@ -661,7 +661,7 @@ fn deepseek_unauthenticated_prompt_surfaces_remedy_gated_on_forwarded_env() -> C
     );
     let status = wait_for_status_contains(&home, &repo, &bin, &[], "authentication-required")?;
     assert!(
-        status.contains("DEEPSEEK_API_KEY") && status.contains("`dsh`"),
+        status.contains("DEEPSEEK_API_KEY") && status.contains("`dsh web`"),
         "expected DeepSeek DEEPSEEK_API_KEY remedy in status: {status}"
     );
     // Drop only DEEPSEEK_API_KEY via typed ConfigFile edit and verify remedy omits it.
@@ -689,8 +689,8 @@ fn deepseek_unauthenticated_prompt_surfaces_remedy_gated_on_forwarded_env() -> C
     assert!(ok, "second launch failed before prompt: {out}{err}");
     let status2 = wait_for_status_contains(&home, &repo, &bin, &[], "authentication-required")?;
     assert!(
-        status2.contains("`dsh`") && !status2.contains("DEEPSEEK_API_KEY"),
-        "expected dsh remedy without DEEPSEEK_API_KEY when unforwarded: {status2}"
+        status2.contains("`dsh web`") && !status2.contains("DEEPSEEK_API_KEY"),
+        "expected dsh web remedy without DEEPSEEK_API_KEY when unforwarded: {status2}"
     );
     Ok(())
 }

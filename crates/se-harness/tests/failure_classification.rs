@@ -153,4 +153,19 @@ fn deepseek_missing_api_key_rpc_error_classifies_as_authentication() {
         None,
     );
     assert_eq!(cat, FailureCategory::Authentication);
+    for benign in [
+        "no API key required for local model",
+        "no API key for openai, skipping optional provider",
+    ] {
+        assert_eq!(
+            classify_rpc_error(-32603, Some(benign), None),
+            FailureCategory::General,
+            "benign message must not trigger authentication failure: {benign}"
+        );
+        assert_eq!(
+            classify_live_stderr(benign.as_bytes()),
+            None,
+            "benign stderr must not latch authentication issue: {benign}"
+        );
+    }
 }

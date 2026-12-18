@@ -8,7 +8,7 @@ pub(crate) mod permission;
 pub(crate) use permission::sanitize_summary;
 pub(crate) mod session;
 pub(crate) mod turn;
-mod wire;
+pub(crate) mod wire;
 
 pub(crate) use connection::until;
 pub use connection::{Connection, Diagnostics, Incoming, Message};
