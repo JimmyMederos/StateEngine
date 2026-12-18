@@ -19,7 +19,6 @@ pub use permission::{
 };
 pub use session::{Observation, OpenAuth, OpenRequest, Session};
 pub use turn::{ActiveProgress, CapturedMessage, CompletedTurn, ProvisionalText, TurnItem};
-pub(crate) use wire::is_auth_required_error;
 
 pub use crate::network_env::{NETWORK_ENVIRONMENT, network_environment};
 

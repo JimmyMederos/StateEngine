@@ -78,6 +78,8 @@ trace_path = os.environ.get("TEST_DEVIN_TRACE", "")
 hist_path = os.environ.get("TEST_DEVIN_HISTORY", "")
 outside = os.environ.get("TEST_DEVIN_OUTSIDE_FILE", "/tmp/devin-outside.txt")
 fail_prompt_auth = os.environ.get("TEST_DEVIN_FAIL_PROMPT_AUTH") == "1"
+quota_file = os.environ.get("TEST_DEVIN_OPEN_QUOTA_FILE", "")
+fail_open_quota = open(quota_file, "r", encoding="utf-8").read().strip() if quota_file and os.path.exists(quota_file) else ""
 
 mode = "bypass"
 perm_id = 500
@@ -194,6 +196,9 @@ while True:
         })
     elif method == "session/new":
         cwd_bound = params.get("cwd", "")
+        if fail_open_quota == "new":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Quota exceeded for today"}})
+            continue
         record("session/new", {
             "persist_on_create": (params.get("_meta") or {}).get("cognition.ai/persistOnCreate"),
             "mcp_server_names": [s.get("name") for s in (params.get("mcpServers") or []) if isinstance(s, dict)],
@@ -211,6 +216,9 @@ while True:
     elif method == "session/load":
         cwd_bound = params.get("cwd", "")
         sid = params.get("sessionId", "devin-session-1")
+        if fail_open_quota == "load":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Quota exceeded for today"}})
+            continue
         mode = "bypass"
         saved = []
         if hist_path and os.path.exists(hist_path):
@@ -365,7 +373,7 @@ fn expose_trace_env(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) 
     let cfg = fs::read_to_string(home.join("config.toml"))?;
     let updated = cfg.replace(
         "\"WINDSURF_API_KEY\"",
-        "\"WINDSURF_API_KEY\", \"TEST_DEVIN_TRACE\", \"TEST_DEVIN_HISTORY\", \"TEST_DEVIN_OUTSIDE_FILE\", \"TEST_DEVIN_FAIL_PROMPT_AUTH\"",
+        "\"WINDSURF_API_KEY\", \"TEST_DEVIN_TRACE\", \"TEST_DEVIN_HISTORY\", \"TEST_DEVIN_OUTSIDE_FILE\", \"TEST_DEVIN_FAIL_PROMPT_AUTH\", \"TEST_DEVIN_OPEN_QUOTA_FILE\"",
     );
     assert_ne!(cfg, updated, "config.toml must include WINDSURF_API_KEY");
     fs::write(home.join("config.toml"), updated)?;
@@ -641,6 +649,78 @@ fn devin_unauthenticated_prompt_32000_surfaces_login_remedy() -> Check {
     assert!(
         combined.contains("devin auth login") && combined.contains("--force-manual-token-flow"),
         "expected Devin login remedy, got: {combined}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devin_quota_32000_on_open_and_load_preserves_usage_limit_remedy() -> Check {
+    let root = TempRoot::new("devin-open-quota")?;
+    let repo = root.path().join("repo");
+    let bin = root.path().join("bin");
+    let home = root.path().join("home");
+    let quota_file = root.path().join("quota-mode.txt");
+    let history = root.path().join("history.json");
+    fs::create_dir_all(&repo)?;
+    install_fake_devin(&bin)?;
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["init", "--harness", "devin", "--preset", "default"],
+        &[],
+    )?;
+    assert!(ok, "init failed:\n{stdout}\n{stderr}");
+    let q_str = quota_file.to_string_lossy().into_owned();
+    let h_str = history.to_string_lossy().into_owned();
+    let env = [
+        ("TEST_DEVIN_OPEN_QUOTA_FILE", q_str.as_str()),
+        ("TEST_DEVIN_HISTORY", h_str.as_str()),
+    ];
+    expose_trace_env(&home, &repo, &bin, &env)?;
+
+    fs::write(&quota_file, "new")?;
+    let (ok_new, out_new, err_new) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "hi", "--detach"],
+        &env,
+    )?;
+    assert!(!ok_new, "quota -32000 on session/new must fail launch");
+    let text_new = format!("{out_new}\n{err_new}");
+    assert!(
+        text_new.contains("usage or rate limit") && !text_new.contains("devin auth login"),
+        "session/new quota -32000 must preserve usage-limit remedy, got: {text_new}"
+    );
+
+    fs::write(&quota_file, "")?;
+    let (ok_seed, out_seed, err_seed) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "seed turn", "--detach"],
+        &env,
+    )?;
+    assert!(ok_seed, "seed launch failed:\n{out_seed}\n{err_seed}");
+    wait_for_history_text(&home, &repo, &bin, "resumed reply", Duration::from_secs(15))?;
+    let (ok_stop, out_stop, err_stop) = run_se(&home, &repo, &bin, &["stop", "main"], &env)?;
+    assert!(ok_stop, "stop failed:\n{out_stop}\n{err_stop}");
+
+    fs::write(&quota_file, "load")?;
+    let (ok_load, out_load, err_load) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--resume", "--task", "resume", "--detach"],
+        &env,
+    )?;
+    assert!(!ok_load, "quota -32000 on session/load must fail launch");
+    let text_load = format!("{out_load}\n{err_load}");
+    assert!(
+        text_load.contains("usage or rate limit") && !text_load.contains("devin auth login"),
+        "session/load quota -32000 must preserve usage-limit remedy, got: {text_load}"
     );
     Ok(())
 }

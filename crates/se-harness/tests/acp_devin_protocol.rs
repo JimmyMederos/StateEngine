@@ -390,3 +390,80 @@ async fn devin_quota_32000_prompt_error_preserves_usage_limit_remedy() -> Check 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn devin_quota_32000_open_and_load_preserve_usage_limit_without_auth_retry() -> Check {
+    for (label, previous) in [
+        ("quota-open", None),
+        (
+            "quota-load",
+            Some((
+                "saved-devin-q".to_owned(),
+                vec![CapturedMessage {
+                    role: "user".into(),
+                    text: "hello".into(),
+                }],
+            )),
+        ),
+    ] {
+        let (_g, cwd) = temp_workspace(label)?;
+        let (io, s) = init_devin(true).await?;
+        s.set_auth_remedy(DEVIN_LOGIN_REMEDY)?;
+        let open = tokio::spawn({
+            let s = Arc::clone(&s);
+            let cwd = cwd.clone();
+            let context = cx()?;
+            async move {
+                let prev_ref = previous
+                    .as_ref()
+                    .map(|(id, msgs)| (id.as_str(), msgs.clone()));
+                s.open_with_request(
+                    OpenRequest {
+                        cwd: &cwd,
+                        mcp_servers: Vec::new(),
+                        previous: prev_ref,
+                        required_mode: "accept-edits",
+                        unadvertised_http_mcp: false,
+                        auth_method: OpenAuth::Advertised("devin-browser"),
+                    },
+                    context,
+                )
+                .await
+            }
+        });
+        let req = io.write(1).await?;
+        let expected_method = if label == "quota-open" {
+            "session/new"
+        } else {
+            "session/load"
+        };
+        assert_eq!(req["method"], expected_method);
+        io.emit(json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "error": {"code": -32000, "message": "Quota exceeded for today"}
+        }))?;
+        let Err(err) = open.await? else {
+            return Err(format!("{label}: quota -32000 must fail open").into());
+        };
+        assert!(
+            err.body.message().contains("usage, quota, or rate limit"),
+            "{label}: expected UsageLimit summary, got: {}",
+            err.body.message()
+        );
+        let remedy = err.body.remedy(&se_types::RenderCx::default())?;
+        assert!(
+            !remedy.text.contains("devin auth login")
+                && remedy.text.contains("usage or rate limit"),
+            "{label}: expected usage-limit remedy, got: {}",
+            remedy.text
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), io.write(2))
+                .await
+                .is_err(),
+            "{label}: quota -32000 must not trigger an authenticate retry"
+        );
+    }
+    Ok(())
+}

@@ -106,10 +106,8 @@ pub(super) fn is_open_auth_failure(err: &SeError) -> bool {
     let msg = err.body.message();
     msg.starts_with("Cannot read ACP authentication:")
         || (msg.starts_with("Cannot read ACP operation:")
-            && (crate::acp::is_auth_required_error(err)
-                || msg.contains(
-                    crate::harness::failure_class::FailureCategory::Authentication.summary(),
-                )))
+            && msg
+                .contains(crate::harness::failure_class::FailureCategory::Authentication.summary()))
 }
 
 #[cfg(test)]

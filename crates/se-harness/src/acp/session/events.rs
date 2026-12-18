@@ -357,8 +357,6 @@ impl Session {
             && let Err(mut err) = outcome
         {
             if crate::acp::wire::is_auth_required_error(&err)
-                && crate::harness::failure_class::classify_error_body(&err.body)
-                    == crate::harness::failure_class::FailureCategory::Authentication
                 && let Some(text) = self.lock()?.auth_remedy
             {
                 err.body = err.body.with_remedy(se_types::Remedy {
