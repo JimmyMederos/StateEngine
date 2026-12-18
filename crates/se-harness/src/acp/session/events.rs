@@ -353,6 +353,19 @@ impl Session {
         {
             return Ok(());
         }
+        if method == "session/prompt"
+            && let Err(mut err) = outcome
+        {
+            if crate::acp::wire::is_auth_required_error(&err)
+                && let Some(text) = self.lock()?.auth_remedy
+            {
+                err.body = err.body.with_remedy(se_types::Remedy {
+                    text: text.into(),
+                    command: Some(se_types::Cmd::Manual),
+                });
+            }
+            return Err(err);
+        }
         let result = outcome?;
         let mut state = self.lock()?;
         ready(&state)?;

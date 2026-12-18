@@ -160,6 +160,22 @@ StateEngine's MCP permissions.
 Saved repository/user allow rules (`~/.copilot/permissions-config.json`), user and
 repository hooks, plugins, and built-in GitHub MCP servers still apply under `default`
 and `full`, so GitHub Copilot remains unavailable under `locked`.
+For Devin (`devin`) under `default` and `full`, StateEngine launches
+`devin acp --process-model in-process` (keeping the local agent inside the
+StateEngine-managed process tree with no detached background `devin daemon`),
+appends `--model {model}` when a model is saved, passes
+`_meta["cognition.ai/persistOnCreate"] = true` when advertised so idle sessions can be
+resumed via `session/load`, and enforces `mode = "accept-edits"` (Devin's Code mode:
+workspace edits without pausing, shell commands and outside-workspace writes routed
+through ACP `session/request_permission`) via ACP `session/set_mode` on both new and
+resumed sessions so a persisted `bypass` or `smart` mode cannot bypass StateEngine
+permission checks. `DEVIN_PERMISSION_MODE` is intentionally excluded from the forwarded
+environment allowlist. Sign in with `devin auth login` (or
+`devin auth login --force-manual-token-flow` over SSH); unauthenticated sessions fail
+with JSON-RPC `-32000` and surface that recovery command. Devin loads user/project
+rules, skills, plugins, and MCP servers from `~/.config/devin/` and `~/.devin/` and
+auto-approves workspace edits in `accept-edits`, so Devin remains unavailable under
+`locked`.
 For Muse Code (`muse`) under `default` and `full`, StateEngine launches
 `muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
 launcher updates), appends `--model {model}` when a model is saved, and
