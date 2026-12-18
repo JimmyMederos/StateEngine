@@ -388,7 +388,7 @@ pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> 
     let config_mode = update_config_options(state, result, ModeOptionPolicy::ObserveOnly, false)?;
     state.current_mode = match (mode, config_mode) {
         (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),
-        (None, ConfigModeOption::Absent) => None,
+        (None, ConfigModeOption::Absent) => state.current_mode.take(),
         (None, ConfigModeOption::Present(cm)) => {
             if let Some(v) = cm.current_value.as_deref() {
                 valid_id(v)?;

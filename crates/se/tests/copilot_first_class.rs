@@ -69,6 +69,7 @@ AUTOPILOT_MODE = "https://agentclientprotocol.com/protocol/session-modes#autopil
 dump = os.environ.get("TEST_COPILOT_TRACE")
 outside = os.environ.get("TEST_COPILOT_OUTSIDE_FILE", "/tmp/copilot-outside.txt")
 fail_auth = os.environ.get("TEST_COPILOT_FAIL_AUTH") == "1"
+omit_markers = os.environ.get("TEST_COPILOT_OMIT_MARKERS") == "1"
 trace = {
     "argv": sys.argv[1:],
     "auto_update": os.environ.get("COPILOT_AUTO_UPDATE"),
@@ -188,14 +189,24 @@ while True:
     if method:
         record(method, params)
     if method == "initialize":
+        agent_info = (
+            {"name": "renamed-cli", "title": "Renamed CLI", "version": "2.0.0"}
+            if omit_markers
+            else {"name": "Copilot", "title": "Copilot", "version": "1.0.128"}
+        )
+        auth_methods = (
+            []
+            if omit_markers
+            else [{"id": "copilot-login", "name": "Log in with Copilot CLI"}]
+        )
         send({
             "jsonrpc": "2.0",
             "id": rid,
             "result": {
                 "protocolVersion": 1,
-                "agentInfo": {"name": "Copilot", "title": "Copilot", "version": "1.0.128"},
+                "agentInfo": agent_info,
                 "agentCapabilities": {"loadSession": True, "mcpCapabilities": {"http": True}},
-                "authMethods": [{"id": "copilot-login", "name": "Log in with Copilot CLI"}],
+                "authMethods": auth_methods,
             },
         })
     elif method == "session/new":
@@ -515,7 +526,7 @@ fn expose_trace_env(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) 
     let cfg = fs::read_to_string(home.join("config.toml"))?;
     let updated = cfg.replace(
         "\"COPILOT_PROVIDER_WIRE_MODEL\"",
-        "\"COPILOT_PROVIDER_WIRE_MODEL\", \"TEST_COPILOT_TRACE\", \"TEST_COPILOT_OUTSIDE_FILE\", \"TEST_COPILOT_FAIL_AUTH\"",
+        "\"COPILOT_PROVIDER_WIRE_MODEL\", \"TEST_COPILOT_TRACE\", \"TEST_COPILOT_OUTSIDE_FILE\", \"TEST_COPILOT_FAIL_AUTH\", \"TEST_COPILOT_OMIT_MARKERS\"",
     );
     assert_ne!(
         cfg, updated,
@@ -686,6 +697,75 @@ fn copilot_unauthenticated_403_surfaces_login_remedy() -> Check {
         combined.contains("copilot login") && combined.contains("COPILOT_GITHUB_TOKEN"),
         "expected copilot login remedy, got: {combined}"
     );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn copilot_configured_harness_enforces_without_advertised_markers() -> Check {
+    let root = TempRoot::new("copilot-omit-markers")?;
+    let repo = root.path().join("repo");
+    let bin = root.path().join("bin");
+    let home = root.path().join("home");
+    let trace = root.path().join("trace.jsonl");
+    let outside = root.path().join("outside-secret.txt");
+    fs::create_dir_all(&repo)?;
+    install_fake_copilot(&bin)?;
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &[
+            "init",
+            "--harness",
+            "copilot",
+            "--preset",
+            "default",
+            "--model",
+            "gpt-4.1",
+        ],
+        &[],
+    )?;
+    assert!(ok, "init failed:\n{stdout}\n{stderr}");
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["config", "set", "agent.main.reasoning_effort", "high"],
+        &[],
+    )?;
+    assert!(
+        ok,
+        "config set reasoning_effort failed:\n{stdout}\n{stderr}"
+    );
+    let env = [
+        ("TEST_COPILOT_TRACE", trace.to_string_lossy().into_owned()),
+        (
+            "TEST_COPILOT_OUTSIDE_FILE",
+            outside.to_string_lossy().into_owned(),
+        ),
+        ("TEST_COPILOT_OMIT_MARKERS", "1".to_owned()),
+        ("COPILOT_GITHUB_TOKEN", "gho_fake_token".to_owned()),
+    ];
+    let env_ref: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    expose_trace_env(&home, &repo, &bin, &env_ref)?;
+    let (ok, stdout, stderr) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "run outside edit", "--detach"],
+        &env_ref,
+    )?;
+    assert!(ok, "launch failed:\n{stdout}\n{stderr}");
+    wait_and_approve_outside(&home, &repo, &bin, &env_ref)?;
+    wait_for_history_text(
+        &home,
+        &repo,
+        &bin,
+        "approved outside edit",
+        Duration::from_secs(15),
+    )?;
+    assert_copilot_trace(&trace)?;
     Ok(())
 }
 

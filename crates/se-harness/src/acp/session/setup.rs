@@ -206,6 +206,7 @@ impl Session {
         }
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
+        state.current_mode = None;
         state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
         state.copilot_permissions = initial_copilot;
         state.open = OpenPhase::Opening {
@@ -234,6 +235,7 @@ impl Session {
         let mut state = self.lock()?;
         if matches!(state.open, OpenPhase::Opening { .. }) {
             state.open = OpenPhase::Idle;
+            state.current_mode = None;
             state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
             state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
         }
@@ -281,6 +283,7 @@ impl Session {
         {
             let mut state = self.lock()?;
             ready(&state)?;
+            state.current_mode = None;
             state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
             state.copilot_permissions = self.initial_copilot_permissions(&state);
             state.open = OpenPhase::Opening {

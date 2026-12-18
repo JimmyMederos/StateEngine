@@ -349,7 +349,7 @@ pub(super) const COPILOT_AUTOPILOT_MODE: &str =
 pub(super) const COPILOT_ALLOW_ALL_ID: &str = "allow_all";
 pub(super) const COPILOT_ALLOW_ALL_OFF: &str = "off";
 
-const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permission mode (allow_all = off), set mode to \"https://agentclientprotocol.com/protocol/session-modes#agent\" under this non-bypass profile, or select a named bypass profile with approval = \"never\" in config.toml, then retry launch. No input was offered.";
+const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permissions (allow_all = off). In [harnesses.copilot.permissions.PROFILE], set mode to \"https://agentclientprotocol.com/protocol/session-modes#agent\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
 const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
