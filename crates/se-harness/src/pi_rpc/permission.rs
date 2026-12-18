@@ -261,10 +261,17 @@ impl PiPermission {
         let mut changed = false;
         let normalized = normalize_value(&self.tool, false, &mut unverifiable, &mut changed);
         if !unverifiable.is_empty() {
+            let truncated =
+                crate::tool_capture::workspace_targets::inspect_target_paths(&self.tool).truncated
+                    || (changed
+                        && crate::tool_capture::workspace_targets::inspect_target_paths(
+                            &normalized,
+                        )
+                        .truncated);
             return WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: unverifiable,
-                truncated: false,
+                outside_targets: if truncated { Vec::new() } else { unverifiable },
+                truncated,
             };
         }
         let raw = client.check_tool_workspace(policy, &self.tool).await;
