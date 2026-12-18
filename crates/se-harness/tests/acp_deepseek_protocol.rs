@@ -869,13 +869,20 @@ async fn correlated_permission_allows_antigravity_mcp_and_bounds_id_and_expansio
 
 #[tokio::test]
 async fn owner_queue_refuses_truncated_over_limit_targets_outright_with_reason() -> Check {
+    for preset in [Preset::Default, Preset::Locked] {
+        assert_owner_queue_refuses_truncated_targets(preset).await?;
+    }
+    Ok(())
+}
+
+async fn assert_owner_queue_refuses_truncated_targets(preset: Preset) -> Check {
     let (_g, cwd) = temp_workspace("owner-trunc")?;
-    let owner_default = PermissionPolicy::PresetWithApproval(LaunchPermissions {
-        preset: Preset::Default,
+    let owner_policy = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+        preset,
         network: false,
         approval: ApprovalMode::OwnerQueue,
     });
-    let (io, s) = init_agent_with_policy(owner_default, "dsh", None).await?;
+    let (io, s) = init_agent_with_policy(owner_policy, "dsh", None).await?;
     assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
     let offer = tokio::spawn({
         let s = Arc::clone(&s);

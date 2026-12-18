@@ -721,3 +721,75 @@ async fn pi_rpc_full_allows_external_mcp_and_reader_failure_keeps_queued_reply()
     session.close(cx()?).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn pi_rpc_owner_queue_refuses_truncated_over_limit_targets_outright() -> Check {
+    for preset in [Preset::Default, Preset::Locked] {
+        let (_g, cwd, sessions) = temp_workspace("pi-owner-trunc")?;
+        let policy = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+            preset,
+            network: false,
+            approval: ApprovalMode::OwnerQueue,
+        });
+        let (io, session) =
+            retain_pi_policy(policy, "se-pi-guard:trunc", "se-guard-trunc", sessions).await?;
+        let open = tokio::spawn({
+            let session = session.clone();
+            let cwd = cwd.clone();
+            async move {
+                session
+                    .open(
+                        OpenRequest {
+                            cwd: &cwd,
+                            previous: None,
+                            thinking_level: None,
+                        },
+                        cx()?,
+                    )
+                    .await
+            }
+        });
+        let r0 = io.write(0).await?;
+        io.emit(state_resp(
+            &r0["id"],
+            "pi-trunc-1",
+            None,
+            "anthropic",
+            "claude-sonnet",
+            "medium",
+        ))?;
+        let r1 = io.write(1).await?;
+        io.emit(cmds_resp(&r1["id"], "se-guard-trunc"))?;
+        open.await??;
+
+        let _req_id = start_prompt(&io, &session, 2, "k1", "edit many").await?;
+        let mut paths: Vec<String> = (0..599).map(|i| format!("./file_{i}.txt")).collect();
+        paths.push("/etc/passwd".into());
+        emit_confirm(
+            &io,
+            "se-pi-guard:trunc",
+            "ui-trunc",
+            "edit",
+            "c-trunc",
+            json!({"paths": paths}),
+        )?;
+        let reply = io.write(3).await?;
+        assert_eq!(reply["id"], "ui-trunc");
+        assert_eq!(reply["confirmed"], false);
+        assert!(
+            session.pending_approvals()?.is_empty(),
+            "Pi over-limit truncated request must not park for blind Owner approval ({preset:?})"
+        );
+        let refusal = session
+            .observe()?
+            .permission_refusal
+            .ok_or("missing permission_refusal")?;
+        assert!(
+            refusal.reason.contains("512-path verification limit")
+                && refusal.reason.contains("truncated"),
+            "Pi refusal must name target-list truncation ({preset:?}): {}",
+            refusal.reason
+        );
+    }
+    Ok(())
+}

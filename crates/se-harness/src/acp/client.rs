@@ -220,7 +220,7 @@ impl Client {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::NotRequired,
                 outside_targets: Vec::new(),
-                truncated: false,
+                truncated: inspected.truncated,
             };
         }
         let workspace = self
@@ -262,7 +262,7 @@ impl Client {
             },
             Ok(Ok((_, outside))) => WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: outside,
+                outside_targets: if truncated { Vec::new() } else { outside },
                 truncated,
             },
             _ => WorkspaceOutcome {

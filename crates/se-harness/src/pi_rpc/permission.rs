@@ -176,6 +176,7 @@ fn normalize_value(
 pub(super) struct PiPermission {
     pub ui_id: String,
     pub tool: Value,
+    pub targets_truncated: bool,
     pub prioritized_targets: Vec<String>,
     pub view: PermissionView,
     pub policy_reason: Option<&'static str>,
@@ -240,6 +241,7 @@ impl PiPermission {
                 response_uncertain: false,
             },
             tool,
+            targets_truncated: false,
             prioritized_targets: Vec::new(),
             policy_reason: None,
             requested_at_us,

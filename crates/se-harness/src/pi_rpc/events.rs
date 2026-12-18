@@ -240,8 +240,13 @@ impl Session {
             },
             PiMcpKind::Other => {
                 let ws = perm.check_workspace(&self.client, self.policy).await;
+                perm.targets_truncated = ws.truncated;
                 perm.prioritized_targets = ws.outside_targets;
-                self.policy.decide_with_workspace(&perm.tool, ws.check)
+                if ws.truncated && !matches!(self.policy, PermissionPolicy::NeverAsk) {
+                    Err(crate::acp::permission::TRUNCATED_TARGETS_REFUSAL)
+                } else {
+                    self.policy.decide_with_workspace(&perm.tool, ws.check)
+                }
             }
         };
         let immediate = self.admit_permission_decision(perm, decision)?;
@@ -334,7 +339,8 @@ impl Session {
             Ok(()) => Ok(Some(true)),
             Err(reason) => {
                 perm.policy_reason = Some(reason);
-                if matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
+                if !perm.targets_truncated
+                    && matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
                     && active.permissions.len() < MAX_PENDING_PERMISSIONS
                 {
                     let slot = active.turn.reserve_audit_slot(MAX_AUDIT_ENTRY_BYTES)?;

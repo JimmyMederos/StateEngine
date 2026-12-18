@@ -12,6 +12,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Refusal reason shared by ACP and Pi RPC when target inspection exceeds
+/// `workspace_targets::MAX_CHECK_PATHS`.
+pub(crate) const TRUNCATED_TARGETS_REFUSAL: &str =
+    "Tool call exceeded the 512-path verification limit; target list truncated and refused.";
+
 /// Whether the ACP client advertises and answers `fs/write_text_file` inside
 /// the session's workspace. Derived from the saved profile's sandbox, never
 /// from a protocol suggestion. This bounds only StateEngine's client callbacks.
@@ -191,9 +196,7 @@ impl PermissionPolicy {
                 );
             }
             PolicyPreBlock::TargetsTruncated => {
-                return Err(
-                    "Tool call exceeded the 512-path verification limit; target list truncated and refused.",
-                );
+                return Err(TRUNCATED_TARGETS_REFUSAL);
             }
         }
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
