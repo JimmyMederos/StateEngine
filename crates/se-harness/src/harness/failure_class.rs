@@ -158,6 +158,7 @@ const TEXT_RULES: &[(FailureCategory, &[&str])] = &[
             "invalid api key",
             "invalid_api_key",
             "missing api key",
+            "no api key",
             "expired token",
             "token expired",
             "invalid token",

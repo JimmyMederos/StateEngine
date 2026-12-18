@@ -175,11 +175,16 @@ impl Session {
             ready(&state)?;
             session_matches(&state, &params)?;
             ensure_permission_slot(&state, &id)?;
-            Permission::parse(0, id, &params)?
+            let mut parsed = Permission::parse(0, id, &params)?;
+            if let Some(active) = state.active.as_ref() {
+                parsed.policy_tool =
+                    crate::acp::permission::correlate_policy_tool(&parsed.view.tool, &active.tools);
+            }
+            parsed
         };
         let ws_outcome = self
             .client
-            .check_tool_workspace(self.policy, &permission.view.tool)
+            .check_tool_workspace(self.policy, &permission.policy_tool)
             .await;
         permission.prioritized_targets = ws_outcome.outside_targets;
         let ws = ws_outcome.check;
@@ -356,7 +361,7 @@ impl Session {
         if method == "session/prompt"
             && let Err(mut err) = outcome
         {
-            if crate::acp::wire::is_auth_required_error(&err)
+            if crate::acp::wire::is_auth_failure(&err)
                 && let Some(text) = self.lock()?.auth_remedy
             {
                 err.body = err.body.with_remedy(se_types::Remedy {

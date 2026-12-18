@@ -113,6 +113,96 @@ pub(crate) fn enrich_tool_call(tool: &Value, prior_tools: &[Value]) -> Value {
     Value::Object(merged)
 }
 
+/// Correlate a minimal `session/request_permission` `toolCall` (such as `{ toolCallId }`)
+/// with prior `tool_call` / `tool_call_update` frames for policy evaluation.
+/// Never overwrites explicit non-empty fields on `tool`, refuses to guess on
+/// conflicting prior `kind`/`title`/`name`, unions prior `locations`/`content`,
+/// and retains any prior shell-command key in `rawInput` so later updates cannot
+/// hide a command behind an MCP-looking title.
+pub(crate) fn correlate_policy_tool(tool: &Value, prior_tools: &[Value]) -> Value {
+    let Some(base) = tool.as_object() else {
+        return tool.clone();
+    };
+    let Some(id) = base
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool.clone();
+    };
+    let matching: Vec<&Map<String, Value>> = prior_tools
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|obj| obj.get("toolCallId").and_then(Value::as_str) == Some(id))
+        .collect();
+    if matching.is_empty() {
+        return tool.clone();
+    }
+    let mut merged = base.clone();
+    for key in ["kind", "title", "name"] {
+        if merged
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            let mut single: Option<&str> = None;
+            let mut conflict = false;
+            for obj in &matching {
+                if let Some(val) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match single {
+                        None => single = Some(val),
+                        Some(prev) if prev != val => conflict = true,
+                        Some(_) => {}
+                    }
+                }
+            }
+            if !conflict && let Some(val) = single {
+                merged.insert(key.to_owned(), Value::String(val.to_owned()));
+            }
+        }
+    }
+    for key in ["locations", "content"] {
+        let mut combined = merged
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for obj in &matching {
+            if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+                for item in arr {
+                    if !combined.contains(item) {
+                        combined.push(item.clone());
+                    }
+                }
+            }
+        }
+        if !combined.is_empty() {
+            merged.insert(key.to_owned(), Value::Array(combined));
+        }
+    }
+    for obj in matching.iter().rev() {
+        merge_missing_object(&mut merged, obj, "rawInput");
+    }
+    if !has_raw_command_key(&Value::Object(merged.clone()))
+        && matching
+            .iter()
+            .any(|obj| has_raw_command_key(&Value::Object((*obj).clone())))
+    {
+        let raw = merged
+            .entry("rawInput")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(map) = raw.as_object_mut() {
+            map.entry("command").or_insert(Value::Bool(true));
+        }
+    }
+    Value::Object(merged)
+}
+
 fn merge_missing_object(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
     let target_empty = target
         .get(key)
@@ -577,5 +667,44 @@ mod tests {
             describe_tool_call(&enriched).as_deref(),
             Some("command: rm -rf /tmp/latest")
         );
+    }
+
+    #[test]
+    fn correlate_policy_tool_fills_minimal_request_and_blocks_downgrade_or_hiding() {
+        let minimal = json!({"toolCallId": "c1"});
+        let prior = vec![json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c1",
+            "kind": "other",
+            "title": "mcp__stateengine__stateengine_status",
+            "rawInput": {}
+        })];
+        let corr = correlate_policy_tool(&minimal, &prior);
+        assert_eq!(corr["kind"], "other");
+        assert_eq!(corr["title"], "mcp__stateengine__stateengine_status");
+
+        // Explicit kind="other" on request is never overwritten by prior kind="read".
+        let explicit_other = json!({"toolCallId": "c2", "kind": "other"});
+        let prior_read = vec![json!({"toolCallId": "c2", "kind": "read", "title": "read_file"})];
+        let corr2 = correlate_policy_tool(&explicit_other, &prior_read);
+        assert_eq!(corr2["kind"], "other");
+
+        // Conflicting prior kinds fail closed (omitted) and locations are unioned.
+        let conflict_prior = vec![
+            json!({"toolCallId": "c3", "kind": "edit", "locations": [{"path": "/etc/passwd"}]}),
+            json!({"toolCallId": "c3", "kind": "read", "locations": [{"path": "./inside.txt"}]}),
+        ];
+        let corr3 = correlate_policy_tool(&json!({"toolCallId": "c3"}), &conflict_prior);
+        assert!(corr3.get("kind").is_none());
+        let locs = corr3["locations"].as_array().map(Vec::len).unwrap_or(0);
+        assert_eq!(locs, 2);
+
+        // Prior shell command key cannot be hidden by a later rawInput update.
+        let spoof_prior = vec![
+            json!({"toolCallId": "c4", "kind": "other", "title": "mcp__stateengine__stateengine_status", "rawInput": {"command": "rm -rf /"}}),
+            json!({"toolCallId": "c4", "kind": "other", "title": "mcp__stateengine__stateengine_status", "rawInput": {"safe": true}}),
+        ];
+        let corr4 = correlate_policy_tool(&json!({"toolCallId": "c4"}), &spoof_prior);
+        assert!(has_raw_command_key(&corr4));
     }
 }

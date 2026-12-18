@@ -148,12 +148,16 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
 pub(super) const AUTH_REQUIRED_CODE: i64 = -32000;
 pub(super) const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
-pub(super) fn is_auth_required_error(err: &se_types::SeError) -> bool {
-    is_protocol_error(err, AUTH_REQUIRED_CODE)
+pub(super) fn is_auth_failure(err: &se_types::SeError) -> bool {
+    err.body.message().starts_with("Cannot read ACP operation:")
         && err
             .body
             .message()
             .contains(crate::harness::failure_class::FailureCategory::Authentication.summary())
+}
+
+pub(super) fn is_auth_required_error(err: &se_types::SeError) -> bool {
+    is_protocol_error(err, AUTH_REQUIRED_CODE) && is_auth_failure(err)
 }
 
 pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {

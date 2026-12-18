@@ -2,8 +2,8 @@
 //! response is never retried as another approval.
 use super::failure;
 use crate::tool_capture::summary as describe;
+pub(crate) use describe::{correlate_policy_tool, enrich_tool_call, sanitize_summary};
 pub use describe::{describe_refused_tool, describe_tool_call};
-pub(crate) use describe::{enrich_tool_call, sanitize_summary};
 use se_types::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -219,6 +219,7 @@ pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
     pub display_tool: Value,
+    pub policy_tool: Value,
     pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
     pub stateengine_mcp: StateEngineMcpIdentity,
@@ -269,6 +270,7 @@ impl Permission {
         Ok(Self {
             id,
             display_tool: tool.clone(),
+            policy_tool: tool.clone(),
             prioritized_targets: Vec::new(),
             view: PermissionView {
                 request: number,
@@ -290,8 +292,11 @@ impl Permission {
         if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
             return false;
         }
-        match policy.decide_with_workspace_and_mcp(&self.view.tool, workspace, self.stateengine_mcp)
-        {
+        match policy.decide_with_workspace_and_mcp(
+            &self.policy_tool,
+            workspace,
+            self.stateengine_mcp,
+        ) {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
@@ -305,7 +310,7 @@ impl Permission {
         workspace: WorkspaceCheck,
     ) -> (Value, Option<&'static str>) {
         let (kinds, reason): (&[&str], _) = match policy.decide_with_workspace_and_mcp(
-            &self.view.tool,
+            &self.policy_tool,
             workspace,
             self.stateengine_mcp,
         ) {

@@ -142,3 +142,15 @@ fn wrong_model_errors_classify_as_model_unavailable_and_general_mentions_model()
         );
     }
 }
+
+#[test]
+fn deepseek_missing_api_key_rpc_error_classifies_as_authentication() {
+    let cat = classify_rpc_error(
+        -32603,
+        Some(
+            "Internal error: turn failed: llm-deepseek: no API key for provider route \"deepseek-official\"; export DEEPSEEK_API_KEY in the launching environment",
+        ),
+        None,
+    );
+    assert_eq!(cat, FailureCategory::Authentication);
+}
