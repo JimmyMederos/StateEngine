@@ -1,10 +1,11 @@
 //! Permission choices stay attached to their original request. An uncertain
 //! response is never retried as another approval.
+pub(crate) use super::correlate::{
+    CorrelatedTool, correlate_tool_call, inspect_correlated_targets,
+};
 use super::failure;
 use crate::tool_capture::summary as describe;
-pub(crate) use describe::{
-    CorrelatedTool, correlate_tool_call, inspect_correlated_targets, sanitize_summary,
-};
+pub(crate) use describe::sanitize_summary;
 pub use describe::{describe_refused_tool, describe_tool_call};
 use se_types::Result;
 use serde::Serialize;
@@ -139,15 +140,29 @@ impl PermissionPolicy {
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
-        self.decide_correlated(
-            &CorrelatedTool::from_uncorrelated(tool.clone()),
-            workspace,
-            mcp_identity,
-        )
+        self.decide_core(tool, false, false, false, workspace, mcp_identity)
     }
     pub(super) fn decide_correlated(
         self,
         correlated: &CorrelatedTool,
+        workspace: WorkspaceCheck,
+        mcp_identity: StateEngineMcpIdentity,
+    ) -> std::result::Result<(), &'static str> {
+        self.decide_core(
+            &correlated.tool,
+            correlated.conflicting_evidence,
+            correlated.has_raw_command_key,
+            correlated.prior_non_stateengine_mcp,
+            workspace,
+            mcp_identity,
+        )
+    }
+    fn decide_core(
+        self,
+        tool: &Value,
+        conflicting_evidence: bool,
+        has_raw_command_key: bool,
+        prior_non_stateengine_mcp: bool,
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
@@ -161,22 +176,20 @@ impl PermissionPolicy {
             }
             Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
         };
-        if correlated.conflicting_evidence {
+        if conflicting_evidence {
             return Err(
                 "Tool call metadata conflicted across protocol updates; refusing automatic approval.",
             );
         }
-        let tool = &correlated.tool;
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         let is_se_mcp = match mcp_identity {
             StateEngineMcpIdentity::GenericHeuristic => {
-                !correlated.prior_non_stateengine_mcp
-                    && is_stateengine_mcp_tool(tool, kind == "other")
+                !prior_non_stateengine_mcp && is_stateengine_mcp_tool(tool, kind == "other")
             }
             StateEngineMcpIdentity::CorrelatedOnly { verified } => verified,
         };
         if matches!(kind, "other" | "execute")
-            && !correlated.has_raw_command_key
+            && !has_raw_command_key
             && !describe::has_raw_command_key(tool)
             && is_se_mcp
         {

@@ -206,7 +206,7 @@ pub(super) fn is_open_auth_failure(err: &SeError) -> bool {
     err.body
         .message()
         .starts_with("Cannot read ACP authentication:")
-        || crate::acp::wire::is_auth_failure(err)
+        || crate::acp::is_auth_failure(err)
 }
 
 #[cfg(test)]

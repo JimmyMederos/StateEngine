@@ -573,7 +573,7 @@ async fn correlated_permission_blocks_prior_outside_paths_and_hidden_commands() 
         r_escape
             .pointer("/result/_meta/stateengine.dev~1refusal_reason")
             .and_then(Value::as_str)
-            .is_some_and(|s| s.contains("/etc/passwd")),
+            .is_some_and(|s| s.contains("/etc/passwd") || s.contains("/etc\\passwd")),
         "refusal summary must surface earlier outside target: {r_escape}"
     );
 
@@ -748,6 +748,120 @@ async fn copilot_correlated_only_guard_remains_strict_with_shared_correlation() 
     assert_eq!(
         io.write(4).await?["result"]["outcome"]["optionId"],
         "allow-once"
+    );
+    offer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_permission_allows_refined_non_mcp_titles_under_full() -> Check {
+    let (_g, cwd) = temp_workspace("refined-full")?;
+    let full_policy = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Full,
+        network: false,
+        approval: ApprovalMode::NonInteractive,
+    });
+    let (io, s) = init_agent_with_policy(full_policy, "dsh", None).await?;
+    assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "c-refine", "kind": "other", "title": "Read"
+        }),
+    )?;
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "c-refine", "kind": "other", "title": "Read src/lib.rs"
+        }),
+    )?;
+    emit_perm(&io, 940, "dsh-sess-1", json!({"toolCallId": "c-refine"}))?;
+    assert_eq!(
+        io.write(3).await?["result"]["outcome"]["optionId"],
+        "allow-once"
+    );
+    offer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn correlated_permission_allows_antigravity_mcp_and_bounds_id_and_expansion() -> Check {
+    let (_g, cwd) = temp_workspace("agy-and-bound")?;
+    let (io, s) = init_dsh().await?;
+    assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    let agy_tool = json!({
+        "toolCallId": "agy-exec-1",
+        "kind": "execute",
+        "name": "call_mcp_tool",
+        "title": "MCP Tool stateengine_whoami",
+        "rawInput": {"ServerName": "stateengine_d5ab74ab", "ToolName": "stateengine_whoami", "Arguments": {}}
+    });
+    let mut agy_update = agy_tool.clone();
+    if let Some(map) = agy_update.as_object_mut() {
+        map.insert("sessionUpdate".into(), json!("tool_call"));
+    }
+    emit_update(&io, "dsh-sess-1", agy_update)?;
+    emit_perm(&io, 941, "dsh-sess-1", agy_tool)?;
+    assert_eq!(
+        io.write(3).await?["result"]["outcome"]["optionId"],
+        "allow-once"
+    );
+
+    // Exact toolCallId mismatch: padded ID must not inherit earlier MCP label.
+    emit_update(
+        &io,
+        "dsh-sess-1",
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": "exact-1", "kind": "other",
+            "title": "mcp__stateengine__stateengine_status"
+        }),
+    )?;
+    emit_perm(&io, 942, "dsh-sess-1", json!({"toolCallId": " exact-1 "}))?;
+    assert_eq!(
+        io.write(4).await?["result"]["outcome"]["optionId"],
+        "reject-once"
+    );
+
+    // Expansion ceiling: 30 distinct in-workspace bases x 30 relative files = 900 > 512 -> fail closed.
+    for i in 0..30 {
+        let update_kind = if i == 0 {
+            "tool_call"
+        } else {
+            "tool_call_update"
+        };
+        emit_update(
+            &io,
+            "dsh-sess-1",
+            json!({
+                "sessionUpdate": update_kind, "toolCallId": "c-bomb", "kind": "edit",
+                "rawInput": {"cwd": format!("./dir{i}"), "path": format!("file{i}.txt")}
+            }),
+        )?;
+    }
+    emit_perm(
+        &io,
+        943,
+        "dsh-sess-1",
+        json!({
+            "toolCallId": "c-bomb", "kind": "edit", "rawInput": {"path": "ok.txt"}
+        }),
+    )?;
+    assert_eq!(
+        io.write(5).await?["result"]["outcome"]["optionId"],
+        "reject-once"
     );
     offer.await??;
     Ok(())
