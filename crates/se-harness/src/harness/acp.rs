@@ -245,7 +245,8 @@ impl AcpHarness {
         if let Some(text) = auth_remedy {
             session.set_auth_remedy(text)?;
         }
-        let auth_method = select_env_auth_method(&auth_methods, settings);
+        let auth_method =
+            select_env_auth_method(request.profile.harness.as_deref(), &auth_methods, settings);
         let conversation = match session
             .open_with_request(
                 crate::acp::OpenRequest {

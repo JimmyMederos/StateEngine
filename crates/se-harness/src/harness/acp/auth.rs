@@ -33,25 +33,86 @@ fn env_truthy(settings: &InvocationSettings, key: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AuthHarness {
+    Antigravity,
+    Grok,
+    Hermes,
+    Muse,
+    Omp,
+    Copilot,
+    Devin,
+    Cline,
+    Droid,
+}
+
+fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Option<AuthHarness> {
+    if let Some(name) = harness {
+        if name == "antigravity" {
+            return Some(AuthHarness::Antigravity);
+        } else if name == "grok" {
+            return Some(AuthHarness::Grok);
+        } else if name == "hermes" {
+            return Some(AuthHarness::Hermes);
+        } else if name == "muse" {
+            return Some(AuthHarness::Muse);
+        } else if name == "omp" {
+            return Some(AuthHarness::Omp);
+        } else if name.eq_ignore_ascii_case("copilot") {
+            return Some(AuthHarness::Copilot);
+        } else if name.eq_ignore_ascii_case("devin") {
+            return Some(AuthHarness::Devin);
+        } else if name.eq_ignore_ascii_case("cline") {
+            return Some(AuthHarness::Cline);
+        } else if name.eq_ignore_ascii_case("droid") {
+            return Some(AuthHarness::Droid);
+        }
+    }
+    let has = |id: &str| advertised.iter().any(|a| a == id);
+    if has("oauth-personal") && has("gemini-api-key") && has("agent-platform") {
+        Some(AuthHarness::Antigravity)
+    } else if has("grok.com") || has("xai.api_key") {
+        Some(AuthHarness::Grok)
+    } else if has("hermes-setup") {
+        Some(AuthHarness::Hermes)
+    } else if has("muse-login") {
+        Some(AuthHarness::Muse)
+    } else if has("copilot-login") {
+        Some(AuthHarness::Copilot)
+    } else if has("devin-browser") {
+        Some(AuthHarness::Devin)
+    } else if has("cline") || has("cline-pass") {
+        Some(AuthHarness::Cline)
+    } else if has("factory-api-key") {
+        Some(AuthHarness::Droid)
+    } else {
+        None
+    }
+}
+
 /// Choose a non-interactive ACP `authenticate` method backed by the harness's
-/// explicitly forwarded environment. Explicit `AGY_ADC_AUTH=true` takes priority
-/// over `GEMINI_API_KEY`; ambient `GOOGLE_CLOUD_*` variables alone never trigger
-/// ADC authentication. For Grok Build, `XAI_API_KEY` selects `"xai.api_key"`
-/// when the agent advertises `"xai.api_key"` or `"grok.com"` (Grok omits
-/// `"xai.api_key"` unless an API base URL override is passed). Never triggers
-/// interactive browser or terminal login flows.
+/// explicitly forwarded environment. When a known harness is configured, only
+/// that harness's own non-interactive auth methods may be selected so
+/// conflicting advertised methods and forwarded keys cannot pick another
+/// provider's method. Never triggers interactive browser or terminal login flows.
 pub(super) fn select_env_auth_method(
+    harness: Option<&str>,
     advertised: &[String],
     settings: &InvocationSettings,
 ) -> crate::acp::OpenAuth<'static> {
     let has = |id: &str| advertised.iter().any(|a| a == id);
-    if has("agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
-        return crate::acp::OpenAuth::Advertised("agent-platform");
+    let configured = canonical_auth_harness(harness, &[]);
+    if matches!(configured, None | Some(AuthHarness::Antigravity)) {
+        if has("agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
+            return crate::acp::OpenAuth::Advertised("agent-platform");
+        }
+        if has("gemini-api-key") && env_non_empty(settings, "GEMINI_API_KEY") {
+            return crate::acp::OpenAuth::Advertised("gemini-api-key");
+        }
     }
-    if has("gemini-api-key") && env_non_empty(settings, "GEMINI_API_KEY") {
-        return crate::acp::OpenAuth::Advertised("gemini-api-key");
-    }
-    if env_non_empty(settings, "XAI_API_KEY") {
+    if matches!(configured, None | Some(AuthHarness::Grok))
+        && env_non_empty(settings, "XAI_API_KEY")
+    {
         if has("xai.api_key") {
             return crate::acp::OpenAuth::Advertised("xai.api_key");
         }
@@ -59,47 +120,13 @@ pub(super) fn select_env_auth_method(
             return crate::acp::OpenAuth::AllowUnadvertised("xai.api_key");
         }
     }
+    if matches!(configured, None | Some(AuthHarness::Droid))
+        && has("factory-api-key")
+        && env_non_empty(settings, "FACTORY_API_KEY")
+    {
+        return crate::acp::OpenAuth::Advertised("factory-api-key");
+    }
     crate::acp::OpenAuth::None
-}
-
-fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Option<&'static str> {
-    if let Some(name) = harness {
-        if name == "antigravity" {
-            return Some("antigravity");
-        } else if name == "grok" {
-            return Some("grok");
-        } else if name == "hermes" {
-            return Some("hermes");
-        } else if name == "muse" {
-            return Some("muse");
-        } else if name == "omp" {
-            return Some("omp");
-        } else if name.eq_ignore_ascii_case("copilot") {
-            return Some("copilot");
-        } else if name.eq_ignore_ascii_case("devin") {
-            return Some("devin");
-        } else if name.eq_ignore_ascii_case("cline") {
-            return Some("cline");
-        }
-    }
-    let has = |id: &str| advertised.iter().any(|a| a == id);
-    if has("oauth-personal") && has("gemini-api-key") && has("agent-platform") {
-        Some("antigravity")
-    } else if has("grok.com") || has("xai.api_key") {
-        Some("grok")
-    } else if has("hermes-setup") {
-        Some("hermes")
-    } else if has("muse-login") {
-        Some("muse")
-    } else if has("copilot-login") {
-        Some("copilot")
-    } else if has("devin-browser") {
-        Some("devin")
-    } else if has("cline") || has("cline-pass") {
-        Some("cline")
-    } else {
-        None
-    }
 }
 
 pub(super) fn open_auth_remedy(
@@ -108,28 +135,28 @@ pub(super) fn open_auth_remedy(
     forwarded_env: &[String],
 ) -> Option<&'static str> {
     match canonical_auth_harness(harness, advertised)? {
-        "antigravity" => Some(
+        AuthHarness::Antigravity => Some(
             "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.",
         ),
-        "grok" => Some(
+        AuthHarness::Grok => Some(
             "Sign in to Grok with `grok login` in your own terminal, or set XAI_API_KEY and restart the host, then retry launch.",
         ),
-        "hermes" => Some(
+        AuthHarness::Hermes => Some(
             "Configure a provider for Hermes with `hermes model` (or `hermes acp --setup`) in your own terminal, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY (or another provider key forwarded in [harnesses.hermes].environment) and restart the host, then retry launch.",
         ),
-        "muse" => Some(
+        AuthHarness::Muse => Some(
             "Sign in to Muse Code with `muse login` (or `muse auth set --api-key-stdin`) in your own terminal, or set META_API_KEY and restart the host, then retry launch.",
         ),
-        "omp" => Some(
+        AuthHarness::Omp => Some(
             "Sign in to Oh My Pi with `omp login` (or `omp setup`) in your own terminal, or set ANTHROPIC_API_KEY, ANTHROPIC_OAUTH_TOKEN, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, XAI_API_KEY, or DEEPSEEK_API_KEY (or another provider key forwarded in [harnesses.omp].environment) and restart the host, then retry launch.",
         ),
-        "copilot" => Some(
+        AuthHarness::Copilot => Some(
             "Sign in to GitHub Copilot with `copilot login` in your own terminal (or set COPILOT_GITHUB_TOKEN or GH_TOKEN, or configure a BYOK provider with COPILOT_PROVIDER_BASE_URL and COPILOT_MODEL) and restart the host, then retry launch.",
         ),
-        "devin" => Some(
+        AuthHarness::Devin => Some(
             "Sign in to Devin with `devin auth login` (or `devin auth login --force-manual-token-flow` over SSH) in your own terminal, then retry launch.",
         ),
-        "cline" => {
+        AuthHarness::Cline => {
             if forwarded_env
                 .iter()
                 .any(|v| v.eq_ignore_ascii_case("CLINE_API_KEY"))
@@ -141,7 +168,20 @@ pub(super) fn open_auth_remedy(
                 Some("Sign in to Cline with `cline auth` in your own terminal, then retry launch.")
             }
         }
-        _ => None,
+        AuthHarness::Droid => {
+            if forwarded_env
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("FACTORY_API_KEY"))
+            {
+                Some(
+                    "Sign in to Factory Droid with `droid` in your own terminal (or set FACTORY_API_KEY and restart the host), then retry launch.",
+                )
+            } else {
+                Some(
+                    "Sign in to Factory Droid with `droid` in your own terminal, then retry launch.",
+                )
+            }
+        }
     }
 }
 
@@ -166,16 +206,24 @@ mod tests {
         }
     }
 
+    fn settings_with_factory_key(val: &str) -> InvocationSettings {
+        InvocationSettings {
+            environment: vec!["FACTORY_API_KEY".into()],
+            values: BTreeMap::from([("FACTORY_API_KEY".into(), val.into())]),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn non_grok_harnesses_with_xai_key_never_select_grok_auth() {
         let settings = settings_with_xai_key();
         let unrelated = vec!["oauth-personal".into(), "openai-api-key".into()];
         assert_eq!(
-            select_env_auth_method(&unrelated, &settings),
+            select_env_auth_method(None, &unrelated, &settings),
             crate::acp::OpenAuth::None
         );
         assert_eq!(
-            select_env_auth_method(&[], &settings),
+            select_env_auth_method(None, &[], &settings),
             crate::acp::OpenAuth::None
         );
     }
@@ -184,12 +232,62 @@ mod tests {
     fn grok_advertised_methods_select_advertised_or_unadvertised_xai_key() {
         let settings = settings_with_xai_key();
         assert_eq!(
-            select_env_auth_method(&["grok.com".into()], &settings),
+            select_env_auth_method(None, &["grok.com".into()], &settings),
             crate::acp::OpenAuth::AllowUnadvertised("xai.api_key")
         );
         assert_eq!(
-            select_env_auth_method(&["xai.api_key".into(), "grok.com".into()], &settings),
+            select_env_auth_method(None, &["xai.api_key".into(), "grok.com".into()], &settings),
             crate::acp::OpenAuth::Advertised("xai.api_key")
+        );
+    }
+
+    #[test]
+    fn factory_api_key_requires_advertised_method_and_non_empty_value() {
+        let settings = settings_with_factory_key("fk-test-token");
+        let empty = settings_with_factory_key("");
+        let unrelated = vec!["device-pairing".into()];
+        let droid = vec!["device-pairing".into(), "factory-api-key".into()];
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &unrelated, &settings),
+            crate::acp::OpenAuth::None
+        );
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &droid, &empty),
+            crate::acp::OpenAuth::None
+        );
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &droid, &settings),
+            crate::acp::OpenAuth::Advertised("factory-api-key")
+        );
+    }
+
+    #[test]
+    fn configured_droid_never_selects_other_provider_auth_methods() {
+        let conflicting = InvocationSettings {
+            environment: vec!["GEMINI_API_KEY".into(), "XAI_API_KEY".into()],
+            values: BTreeMap::from([
+                ("GEMINI_API_KEY".into(), "gem-test".into()),
+                ("XAI_API_KEY".into(), "xai-test".into()),
+            ]),
+            ..Default::default()
+        };
+        let advertised = vec![
+            "gemini-api-key".into(),
+            "xai.api_key".into(),
+            "factory-api-key".into(),
+        ];
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &advertised, &conflicting),
+            crate::acp::OpenAuth::None
+        );
+        let mut with_factory = conflicting;
+        with_factory.environment.push("FACTORY_API_KEY".into());
+        with_factory
+            .values
+            .insert("FACTORY_API_KEY".into(), "fk-test".into());
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &advertised, &with_factory),
+            crate::acp::OpenAuth::Advertised("factory-api-key")
         );
     }
 
@@ -201,5 +299,17 @@ mod tests {
         let with_key =
             open_auth_remedy(Some("cline"), &adv, &["CLINE_API_KEY".into()]).unwrap_or("");
         assert!(with_key.contains("cline auth") && with_key.contains("CLINE_API_KEY"));
+    }
+
+    #[test]
+    fn configured_droid_remedy_wins_over_conflicting_advertised_auth_methods() {
+        let adv = vec!["copilot-login".into()];
+        let no_key = open_auth_remedy(Some("droid"), &adv, &[]).unwrap_or("");
+        assert!(no_key.contains("`droid`") && !no_key.contains("FACTORY_API_KEY"));
+        let with_key =
+            open_auth_remedy(Some("droid"), &adv, &["FACTORY_API_KEY".into()]).unwrap_or("");
+        assert!(with_key.contains("`droid`") && with_key.contains("FACTORY_API_KEY"));
+        let inferred = open_auth_remedy(None, &["factory-api-key".into()], &[]).unwrap_or("");
+        assert!(inferred.contains("`droid`") && !inferred.contains("FACTORY_API_KEY"));
     }
 }
