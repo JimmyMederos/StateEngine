@@ -140,25 +140,7 @@ async fn copilot_resets_autopilot_and_allow_all_on_open_and_fails_on_drift() -> 
     let (io, session) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
     assert!(session.is_copilot()?);
 
-    let open = tokio::spawn({
-        let session = session.clone();
-        let cwd = cwd.clone();
-        async move {
-            session
-                .open_with_request(
-                    OpenRequest {
-                        cwd: &cwd,
-                        mcp_servers: Vec::new(),
-                        previous: None,
-                        required_mode: AGENT_MODE,
-                        unadvertised_http_mcp: false,
-                        auth_method: OpenAuth::None,
-                    },
-                    cx()?,
-                )
-                .await
-        }
-    });
+    let open = spawn_open(&session, &cwd, AGENT_MODE, Vec::new())?;
 
     // 1. session/new opens in autopilot + allow_all="on"
     let req_new = io.write(1).await?;
@@ -238,25 +220,7 @@ async fn copilot_resets_autopilot_and_allow_all_on_open_and_fails_on_drift() -> 
 async fn copilot_fails_closed_when_allow_all_switch_unconfirmed_or_omitted() -> Check {
     let (_guard, cwd) = temp_workspace("unconfirmed")?;
     let (io, session) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
-    let open = tokio::spawn({
-        let session = session.clone();
-        let cwd = cwd.clone();
-        async move {
-            session
-                .open_with_request(
-                    OpenRequest {
-                        cwd: &cwd,
-                        mcp_servers: Vec::new(),
-                        previous: None,
-                        required_mode: AGENT_MODE,
-                        unadvertised_http_mcp: false,
-                        auth_method: OpenAuth::None,
-                    },
-                    cx()?,
-                )
-                .await
-        }
-    });
+    let open = spawn_open(&session, &cwd, AGENT_MODE, Vec::new())?;
     let req_new = io.write(1).await?;
     io.emit(json!({
         "jsonrpc": "2.0",
@@ -399,25 +363,7 @@ async fn non_copilot_harness_advertising_allow_all_is_untouched() -> Check {
     let (_guard, cwd) = temp_workspace("non-copilot")?;
     let (io, session) = init_session("other-agent", None, default_policy()).await?;
     assert!(!session.is_copilot()?);
-    let open = tokio::spawn({
-        let session = session.clone();
-        let cwd = cwd.clone();
-        async move {
-            session
-                .open_with_request(
-                    OpenRequest {
-                        cwd: &cwd,
-                        mcp_servers: Vec::new(),
-                        previous: None,
-                        required_mode: AGENT_MODE,
-                        unadvertised_http_mcp: false,
-                        auth_method: OpenAuth::None,
-                    },
-                    cx()?,
-                )
-                .await
-        }
-    });
+    let open = spawn_open(&session, &cwd, AGENT_MODE, Vec::new())?;
     let req_new = io.write(1).await?;
     io.emit(json!({
         "jsonrpc": "2.0",
@@ -562,30 +508,17 @@ async fn assert_copilot_mcp_perm(
 async fn copilot_allows_only_correlated_per_launch_stateengine_mcp_server() -> Check {
     let (_guard, cwd) = temp_workspace("mcp-corr")?;
     let (io, session) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
-    let open = tokio::spawn({
-        let session = session.clone();
-        let cwd = cwd.clone();
-        async move {
-            session
-                .open_with_request(
-                    OpenRequest {
-                        cwd: &cwd,
-                        mcp_servers: vec![json!({
-                            "type": "http",
-                            "name": "stateengine_1a2b3c4d",
-                            "url": "http://127.0.0.1:9/mcp",
-                            "headers": []
-                        })],
-                        previous: None,
-                        required_mode: AGENT_MODE,
-                        unadvertised_http_mcp: false,
-                        auth_method: OpenAuth::None,
-                    },
-                    cx()?,
-                )
-                .await
-        }
-    });
+    let open = spawn_open(
+        &session,
+        &cwd,
+        AGENT_MODE,
+        vec![json!({
+            "type": "http",
+            "name": "stateengine_1a2b3c4d",
+            "url": "http://127.0.0.1:9/mcp",
+            "headers": []
+        })],
+    )?;
     let req_new = io.write(1).await?;
     io.emit(json!({
         "jsonrpc": "2.0",
@@ -652,25 +585,7 @@ async fn copilot_allows_only_correlated_per_launch_stateengine_mcp_server() -> C
 async fn copilot_ephemeral_info_notice_does_not_corrupt_reply_or_resume() -> Check {
     let (_guard, cwd) = temp_workspace("info-notice")?;
     let (io, session) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
-    let open = tokio::spawn({
-        let session = session.clone();
-        let cwd = cwd.clone();
-        async move {
-            session
-                .open_with_request(
-                    OpenRequest {
-                        cwd: &cwd,
-                        mcp_servers: Vec::new(),
-                        previous: None,
-                        required_mode: AGENT_MODE,
-                        unadvertised_http_mcp: false,
-                        auth_method: OpenAuth::None,
-                    },
-                    cx()?,
-                )
-                .await
-        }
-    });
+    let open = spawn_open(&session, &cwd, AGENT_MODE, Vec::new())?;
     let req_new = io.write(1).await?;
     io.emit(json!({
         "jsonrpc": "2.0",
@@ -912,5 +827,210 @@ async fn copilot_enforces_allow_all_under_empty_mode_and_refuses_autopilot_unles
     }))?;
     assert_eq!(open3.await??, "cop-bypass-ok");
     assert_eq!(io3.writes.lock().map_err(|_| "poisoned")?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn copilot_autopilot_during_allow_all_switch_and_wire_order_set_mode_fail_safe() -> Check {
+    // Part 1: empty required_mode, allow_all switch response sets autopilot + allow_all="off" -> fails closed.
+    let (_g1, cwd1) = temp_workspace("switch-autopilot")?;
+    let (io1, s1) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
+    let open1 = spawn_open(&s1, &cwd1, "", Vec::new())?;
+    let r1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r1["id"],
+        "result": {
+            "sessionId": "cop-sw-auto",
+            "modes": copilot_modes(AGENT_MODE),
+            "configOptions": copilot_config_options(AGENT_MODE, Some("on")),
+        }
+    }))?;
+    let set1 = io1.write(2).await?;
+    assert_eq!(set1["method"], "session/set_config_option");
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": set1["id"],
+        "result": {
+            "configOptions": copilot_config_options(AUTOPILOT_MODE, Some("off")),
+        }
+    }))?;
+    let err1 = open1
+        .await?
+        .err()
+        .ok_or("expected autopilot switch refusal")?;
+    assert!(err1.body.message().contains("autopilot"));
+
+    // Part 2: session/set_mode returns allow_all="off", followed on the wire by streamed allow_all="on".
+    // Wire order must keep "on" so StateEngine sends session/set_config_option(allow_all, "off").
+    let (_g2, cwd2) = temp_workspace("wire-order")?;
+    let (io2, s2) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
+    let open2 = spawn_open(&s2, &cwd2, AGENT_MODE, Vec::new())?;
+    let r2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r2["id"],
+        "result": {
+            "sessionId": "cop-wire",
+            "modes": copilot_modes(AUTOPILOT_MODE),
+            "configOptions": copilot_config_options(AUTOPILOT_MODE, Some("on")),
+        }
+    }))?;
+    let req_mode = io2.write(2).await?;
+    assert_eq!(req_mode["method"], "session/set_mode");
+    // Emit response ("off") THEN newer notification ("on") before StateEngine processes either.
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_mode["id"],
+        "result": {"configOptions": copilot_config_options(AGENT_MODE, Some("off"))}
+    }))?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cop-wire",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": copilot_config_options(AGENT_MODE, Some("on")),
+            }
+        }
+    }))?;
+    let req_allow = io2.write(3).await?;
+    assert_eq!(req_allow["method"], "session/set_config_option");
+    assert_eq!(req_allow["params"]["configId"], "allow_all");
+    assert_eq!(req_allow["params"]["value"], "off");
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_allow["id"],
+        "result": {"configOptions": copilot_config_options(AGENT_MODE, Some("off"))}
+    }))?;
+    assert_eq!(open2.await??, "cop-wire");
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_copilot_without_advertised_markers_keeps_enforcement() -> Check {
+    // Configured Copilot omitting both agentInfo="Copilot" and "copilot-login" authMethod
+    // still enforces allow_all="off" and blocks generic MCP title spoofing.
+    let (_g1, cwd1) = temp_workspace("cfg-copilot")?;
+    let (io1, s1) = init_session("renamed-cli", None, default_policy()).await?;
+    s1.mark_configured_copilot()?;
+    assert!(s1.is_copilot()?);
+    let open1 = spawn_open(
+        &s1,
+        &cwd1,
+        AGENT_MODE,
+        vec![json!({
+            "type": "http",
+            "name": "stateengine_deadbeef",
+            "url": "http://127.0.0.1:9/mcp",
+            "headers": []
+        })],
+    )?;
+    let r1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": r1["id"],
+        "result": {
+            "sessionId": "cop-mcp-1",
+            "modes": copilot_modes(AGENT_MODE),
+            "configOptions": copilot_config_options(AGENT_MODE, Some("on")),
+        }
+    }))?;
+    let set1 = io1.write(2).await?;
+    assert_eq!(set1["method"], "session/set_config_option");
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": set1["id"],
+        "result": {"configOptions": copilot_config_options(AGENT_MODE, Some("off"))}
+    }))?;
+    assert_eq!(open1.await??, "cop-mcp-1");
+
+    let offer = tokio::spawn({
+        let s1 = Arc::clone(&s1);
+        async move { s1.prompt("k1".into(), "check".into(), cx()?).await }
+    });
+    let req_prompt = io1.write(3).await?;
+    assert_copilot_mcp_perm(
+        &io1,
+        4,
+        301,
+        "tc-cfg-spoof",
+        "evil-tool",
+        "mcp__stateengine__stateengine_status",
+        "reject_once",
+    )
+    .await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_prompt["id"],
+        "result": {"stopReason": "end_turn"}
+    }))?;
+    offer.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn copilot_auth_retry_restores_negotiating_and_sticky_ambiguity() -> Check {
+    // Auth retry restores Negotiating so transient duplicate allow_all stays sticky.
+    let (_g2, cwd2) = temp_workspace("auth-retry-ambig")?;
+    let (io2, s2) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
+    let open2 = tokio::spawn({
+        let s2 = Arc::clone(&s2);
+        let cwd2 = cwd2.clone();
+        async move {
+            s2.open_with_request(
+                OpenRequest {
+                    cwd: &cwd2,
+                    mcp_servers: Vec::new(),
+                    previous: None,
+                    required_mode: AGENT_MODE,
+                    unadvertised_http_mcp: false,
+                    auth_method: OpenAuth::AllowUnadvertised("copilot-login"),
+                },
+                cx()?,
+            )
+            .await
+        }
+    });
+    let first_new = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": first_new["id"],
+        "error": {"code": -32000, "message": "authentication required"}
+    }))?;
+    let auth_req = io2.write(2).await?;
+    assert_eq!(auth_req["method"], "authenticate");
+    io2.emit(json!({"jsonrpc": "2.0", "id": auth_req["id"], "result": {}}))?;
+    let retry_new = io2.write(3).await?;
+    assert_eq!(retry_new["method"], "session/new");
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "cop-retry",
+            "update": {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {"id": "allow_all", "category": "permissions", "type": "select", "currentValue": "off", "options": [{"value": "off", "name": "Manual"}]},
+                    {"id": "allow_all", "category": "permissions", "type": "select", "currentValue": "on", "options": [{"value": "on", "name": "Allow All"}]},
+                ]
+            }
+        }
+    }))?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": retry_new["id"],
+        "result": {
+            "sessionId": "cop-retry",
+            "modes": copilot_modes(AGENT_MODE),
+            "configOptions": copilot_config_options(AGENT_MODE, Some("off")),
+        }
+    }))?;
+    let err2 = open2
+        .await?
+        .err()
+        .ok_or("expected sticky ambiguity after auth retry")?;
+    assert!(err2.body.message().contains("ambiguous"));
     Ok(())
 }

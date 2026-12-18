@@ -197,9 +197,8 @@ impl Session {
                     None,
                 ),
             };
-        let copilot_manual =
-            !matches!(self.policy, PermissionPolicy::NeverAsk) && state.is_copilot_agent();
-        if copilot_manual {
+        let initial_copilot = self.initial_copilot_permissions(&state);
+        if initial_copilot == CopilotPermissionsPolicy::Negotiating {
             crate::acp::config_options::reject_copilot_autopilot_for_non_bypass(
                 (!request.required_mode.is_empty()).then_some(request.required_mode),
                 None,
@@ -208,11 +207,7 @@ impl Session {
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
         state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
-        state.copilot_permissions = if copilot_manual {
-            CopilotPermissionsPolicy::Negotiating
-        } else {
-            CopilotPermissionsPolicy::Unconstrained
-        };
+        state.copilot_permissions = initial_copilot;
         state.open = OpenPhase::Opening {
             provisional_conversation,
             loading,
@@ -225,6 +220,14 @@ impl Session {
             previous_id,
             retry_replay,
         })
+    }
+
+    fn initial_copilot_permissions(&self, state: &State) -> CopilotPermissionsPolicy {
+        if !matches!(self.policy, PermissionPolicy::NeverAsk) && state.is_copilot_agent() {
+            CopilotPermissionsPolicy::Negotiating
+        } else {
+            CopilotPermissionsPolicy::Unconstrained
+        }
     }
 
     fn reset_idle_if_opening(&self) -> Result<()> {
@@ -279,6 +282,7 @@ impl Session {
             let mut state = self.lock()?;
             ready(&state)?;
             state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
+            state.copilot_permissions = self.initial_copilot_permissions(&state);
             state.open = OpenPhase::Opening {
                 provisional_conversation: prepared.previous_id,
                 loading: prepared.retry_replay.map(normalize_expected),
@@ -442,8 +446,14 @@ impl Session {
         let outcome = {
             let mut state = self.lock()?;
             ready(&state)?;
-            let slot = state.copilot_allow_all.clone();
-            co::finish_copilot_allow_all_switch(&mut state.copilot_permissions, &slot)
+            co::reject_copilot_autopilot_for_non_bypass(
+                required_mode,
+                state.current_mode.as_deref(),
+            )
+            .and_then(|()| {
+                let slot = state.copilot_allow_all.clone();
+                co::finish_copilot_allow_all_switch(&mut state.copilot_permissions, &slot)
+            })
         };
         outcome.map_err(|err| self.fail_and_return(err))
     }

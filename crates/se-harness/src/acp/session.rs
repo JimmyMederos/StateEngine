@@ -127,6 +127,7 @@ struct State {
     permission_refusal: Option<PermissionRefusal>,
     handshake: Handshake,
     agent_name: Option<String>,
+    configured_copilot: bool,
     auth_methods: Vec<String>,
     mode_policy: ModePolicy,
     current_mode: Option<String>,
@@ -162,7 +163,8 @@ impl State {
             })
     }
     fn is_copilot_agent(&self) -> bool {
-        self.auth_methods.iter().any(|id| id == "copilot-login")
+        self.configured_copilot
+            || self.auth_methods.iter().any(|id| id == "copilot-login")
             || self
                 .agent_name
                 .as_deref()
@@ -238,6 +240,13 @@ impl Session {
         ready(&state)?;
         Ok(state.auth_methods.clone())
     }
+    pub fn mark_configured_copilot(&self) -> Result<()> {
+        let mut state = self.lock()?;
+        ready(&state)?;
+        state.configured_copilot = true;
+        Ok(())
+    }
+
     pub fn is_copilot(&self) -> Result<bool> {
         let state = self.lock()?;
         ready(&state)?;

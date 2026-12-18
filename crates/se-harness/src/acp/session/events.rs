@@ -363,6 +363,20 @@ impl Session {
                 let _ =
                     update_config_options(&mut state, &result, ModeOptionPolicy::Enforce, false)?;
             }
+            "session/set_mode" => {
+                if result.get("configOptions").is_some_and(|v| {
+                    !v.is_null()
+                        || state.mode_mirror.is_some()
+                        || state.copilot_permissions != CopilotPermissionsPolicy::Unconstrained
+                }) {
+                    let _ = update_config_options(
+                        &mut state,
+                        &result,
+                        ModeOptionPolicy::Enforce,
+                        false,
+                    )?;
+                }
+            }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
                 response_prompt(&mut state, id, result)?;

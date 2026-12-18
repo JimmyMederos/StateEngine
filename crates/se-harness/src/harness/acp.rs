@@ -222,6 +222,14 @@ impl AcpHarness {
         remaining: &impl Fn() -> CallContext,
     ) -> Result<String> {
         let http_mcp = session.supports_http_mcp(settings.unadvertised_http_mcp)?;
+        if request
+            .profile
+            .harness
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
+        {
+            session.mark_configured_copilot()?;
+        }
         let server_name = if session.is_copilot()? {
             format!("stateengine_{:08x}", uuid::Uuid::new_v4().as_u128() as u32)
         } else {

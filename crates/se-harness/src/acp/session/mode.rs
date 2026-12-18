@@ -232,13 +232,6 @@ pub(super) fn finish_mode_switch(
         active.value = active.kind.expected_for(&required).map(str::to_owned);
     }
     state.mode_policy = ModePolicy::Enforced { required };
-    if result.get("configOptions").is_some_and(|v| {
-        !v.is_null()
-            || state.mode_mirror.is_some()
-            || state.copilot_permissions != CopilotPermissionsPolicy::Unconstrained
-    }) {
-        let _ = update_config_options(state, result, ModeOptionPolicy::Enforce, false)?;
-    }
     Ok(())
 }
 
