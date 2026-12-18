@@ -422,10 +422,7 @@
         }
       }
     },
-    "package": {
-      "name": "droid",
-      "bin": "droid"
-    }
+    "package": null
   },
   "copilot": {
     "title": "GitHub Copilot",

@@ -226,8 +226,19 @@ while True:
         if not os.environ.get("FACTORY_API_KEY") or (require_auth_rpc and not authed):
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required: set FACTORY_API_KEY"}})
             continue
+        servers = [s for s in (params.get("mcpServers") or []) if isinstance(s, dict)]
         record("session/new", {
-            "mcp_server_names": [s.get("name") for s in (params.get("mcpServers") or []) if isinstance(s, dict)],
+            "mcp_servers": [
+                {
+                    "name": s.get("name"),
+                    "type": s.get("type"),
+                    "has_auth_header": any(
+                        isinstance(h, dict) and str(h.get("name", "")).lower() == "authorization" and bool(h.get("value"))
+                        for h in (s.get("headers") or [])
+                    ),
+                }
+                for s in servers
+            ],
         })
         send({
             "jsonrpc": "2.0",
@@ -244,6 +255,21 @@ while True:
         if not os.environ.get("FACTORY_API_KEY") or (require_auth_rpc and not authed):
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required: set FACTORY_API_KEY"}})
             continue
+        servers = [s for s in (params.get("mcpServers") or []) if isinstance(s, dict)]
+        record("session/load", {
+            "sessionId": sid,
+            "mcp_servers": [
+                {
+                    "name": s.get("name"),
+                    "type": s.get("type"),
+                    "has_auth_header": any(
+                        isinstance(h, dict) and str(h.get("name", "")).lower() == "authorization" and bool(h.get("value"))
+                        for h in (s.get("headers") or [])
+                    ),
+                }
+                for s in servers
+            ],
+        })
         mode = "auto-high"
         saved = []
         if hist_path and os.path.exists(hist_path):
@@ -376,17 +402,25 @@ fn wait_for_pending_approval(
     repo: &Path,
     bin_dir: &Path,
     extra_env: &[(&str, &str)],
+    expected_target: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (ok, stdout, _) = run_se(home, repo, bin_dir, extra_env, &["approve", "--json"])?;
         if ok
             && let Ok(val) = serde_json::from_str::<Value>(&stdout)
-            && let Some(id) = val
-                .pointer("/approvals/0/approval_id")
+            && let Some(entry) = val.pointer("/approvals/0")
+            && let Some(id) = entry
+                .get("approval_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         {
+            assert_eq!(entry.get("tool").and_then(Value::as_str), Some("edit"));
+            let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
+            assert!(
+                summary.contains(expected_target),
+                "expected pending approval summary to name outside path {expected_target:?}, got: {summary:?}"
+            );
             return Ok(id);
         }
         if Instant::now() >= deadline {
@@ -472,11 +506,25 @@ fn assert_droid_trace(trace: &Path) -> Check {
         .iter()
         .find(|e| e["kind"] == "session/new")
         .ok_or("missing session/new event")?;
+    let has_http_se = |ev: &Value| {
+        ev["payload"]["mcp_servers"].as_array().is_some_and(|arr| {
+            arr.iter().any(|s| {
+                s["name"] == "stateengine" && s["type"] == "http" && s["has_auth_header"] == true
+            })
+        })
+    };
     assert!(
-        new_ev["payload"]["mcp_server_names"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|v| v == "stateengine")),
-        "expected stateengine HTTP MCP attached: {new_ev}"
+        has_http_se(new_ev),
+        "expected authenticated HTTP stateengine MCP on session/new: {new_ev}"
+    );
+    let load_ev = events
+        .iter()
+        .find(|e| e["kind"] == "session/load")
+        .ok_or("missing session/load event on resume")?;
+    assert_eq!(load_ev["payload"]["sessionId"], "droid-session-1");
+    assert!(
+        has_http_se(load_ev),
+        "expected authenticated HTTP stateengine MCP on session/load: {load_ev}"
     );
     let modes: Vec<&str> = events
         .iter()
@@ -561,7 +609,8 @@ fn droid_first_class_init_launch_model_reasoning_approve_and_resume() -> Check {
         "expected FACTORY_SESSIONS_HOME in saved config.toml"
     );
     fs::write(&cfg_path, patched)?;
-    let _ = run_se(&home, &repo, &bin, &env, &["down"])?;
+    let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["down"])?;
+    assert!(ok, "down failed: {out}{err}");
     let (ok, out, err) = run_se(
         &home,
         &repo,
@@ -578,7 +627,7 @@ fn droid_first_class_init_launch_model_reasoning_approve_and_resume() -> Check {
         &["launch", "main", "--task", "approve-outside", "--detach"],
     )?;
     assert!(ok, "launch failed: {out}{err}");
-    let req_id = wait_for_pending_approval(&home, &repo, &bin, &env)?;
+    let req_id = wait_for_pending_approval(&home, &repo, &bin, &env, &outside_s)?;
     let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["approve", &req_id])?;
     assert!(ok, "approve failed: {out}{err}");
     wait_for_history_contains(&home, &repo, &bin, &env, "perms:allow_once,allow_once")?;
@@ -636,14 +685,28 @@ fn droid_unauthenticated_32000_surfaces_remedy_gated_on_forwarded_env() -> Check
     );
     // Strip FACTORY_API_KEY from [harnesses.droid].environment and verify remedy omits it.
     let cfg_path = home.join("config.toml");
-    let updated = fs::read_to_string(&cfg_path)?
-        .lines()
-        .filter(|l| !l.contains("\"FACTORY_API_KEY\""))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
+    let raw_cfg = fs::read_to_string(&cfg_path)?;
+    let mut cfg: ConfigFile = toml::from_str(&raw_cfg)?;
+    let droid_env = &mut cfg
+        .harnesses
+        .get_mut("droid")
+        .ok_or("missing droid harness in config.toml")?
+        .environment;
+    let before = droid_env.len();
+    droid_env.retain(|v| v != "FACTORY_API_KEY");
+    assert_eq!(
+        droid_env.len() + 1,
+        before,
+        "expected FACTORY_API_KEY in droid env"
+    );
+    assert!(
+        droid_env.iter().any(|v| v == "FACTORY_API_BASE_URL"),
+        "removing FACTORY_API_KEY must preserve other forwarded env vars"
+    );
+    let updated = toml::to_string(&cfg)?;
     fs::write(&cfg_path, updated)?;
-    let _ = run_se(&home, &repo, &bin, &[], &["down"])?;
+    let (ok, out, err) = run_se(&home, &repo, &bin, &[], &["down"])?;
+    assert!(ok, "down failed: {out}{err}");
     let (ok2, out2, err2) = run_se(
         &home,
         &repo,

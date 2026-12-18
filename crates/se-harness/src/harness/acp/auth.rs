@@ -33,39 +33,6 @@ fn env_truthy(settings: &InvocationSettings, key: &str) -> bool {
         })
 }
 
-/// Choose a non-interactive ACP `authenticate` method backed by the harness's
-/// explicitly forwarded environment. Explicit `AGY_ADC_AUTH=true` takes priority
-/// over `GEMINI_API_KEY`; ambient `GOOGLE_CLOUD_*` variables alone never trigger
-/// ADC authentication. For Grok Build, `XAI_API_KEY` selects `"xai.api_key"`
-/// when the agent advertises `"xai.api_key"` or `"grok.com"` (Grok omits
-/// `"xai.api_key"` unless an API base URL override is passed). For Factory Droid,
-/// `FACTORY_API_KEY` selects `"factory-api-key"` when advertised. Never triggers
-/// interactive browser or terminal login flows.
-pub(super) fn select_env_auth_method(
-    advertised: &[String],
-    settings: &InvocationSettings,
-) -> crate::acp::OpenAuth<'static> {
-    let has = |id: &str| advertised.iter().any(|a| a == id);
-    if has("agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
-        return crate::acp::OpenAuth::Advertised("agent-platform");
-    }
-    if has("gemini-api-key") && env_non_empty(settings, "GEMINI_API_KEY") {
-        return crate::acp::OpenAuth::Advertised("gemini-api-key");
-    }
-    if env_non_empty(settings, "XAI_API_KEY") {
-        if has("xai.api_key") {
-            return crate::acp::OpenAuth::Advertised("xai.api_key");
-        }
-        if has("grok.com") {
-            return crate::acp::OpenAuth::AllowUnadvertised("xai.api_key");
-        }
-    }
-    if has("factory-api-key") && env_non_empty(settings, "FACTORY_API_KEY") {
-        return crate::acp::OpenAuth::Advertised("factory-api-key");
-    }
-    crate::acp::OpenAuth::None
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AuthHarness {
     Antigravity,
@@ -121,6 +88,45 @@ fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Optio
     } else {
         None
     }
+}
+
+/// Choose a non-interactive ACP `authenticate` method backed by the harness's
+/// explicitly forwarded environment. When a known harness is configured, only
+/// that harness's own non-interactive auth methods may be selected so
+/// conflicting advertised methods and forwarded keys cannot pick another
+/// provider's method. Never triggers interactive browser or terminal login flows.
+pub(super) fn select_env_auth_method(
+    harness: Option<&str>,
+    advertised: &[String],
+    settings: &InvocationSettings,
+) -> crate::acp::OpenAuth<'static> {
+    let has = |id: &str| advertised.iter().any(|a| a == id);
+    let configured = canonical_auth_harness(harness, &[]);
+    if matches!(configured, None | Some(AuthHarness::Antigravity)) {
+        if has("agent-platform") && env_truthy(settings, "AGY_ADC_AUTH") {
+            return crate::acp::OpenAuth::Advertised("agent-platform");
+        }
+        if has("gemini-api-key") && env_non_empty(settings, "GEMINI_API_KEY") {
+            return crate::acp::OpenAuth::Advertised("gemini-api-key");
+        }
+    }
+    if matches!(configured, None | Some(AuthHarness::Grok))
+        && env_non_empty(settings, "XAI_API_KEY")
+    {
+        if has("xai.api_key") {
+            return crate::acp::OpenAuth::Advertised("xai.api_key");
+        }
+        if has("grok.com") {
+            return crate::acp::OpenAuth::AllowUnadvertised("xai.api_key");
+        }
+    }
+    if matches!(configured, None | Some(AuthHarness::Droid))
+        && has("factory-api-key")
+        && env_non_empty(settings, "FACTORY_API_KEY")
+    {
+        return crate::acp::OpenAuth::Advertised("factory-api-key");
+    }
+    crate::acp::OpenAuth::None
 }
 
 pub(super) fn open_auth_remedy(
@@ -213,11 +219,11 @@ mod tests {
         let settings = settings_with_xai_key();
         let unrelated = vec!["oauth-personal".into(), "openai-api-key".into()];
         assert_eq!(
-            select_env_auth_method(&unrelated, &settings),
+            select_env_auth_method(None, &unrelated, &settings),
             crate::acp::OpenAuth::None
         );
         assert_eq!(
-            select_env_auth_method(&[], &settings),
+            select_env_auth_method(None, &[], &settings),
             crate::acp::OpenAuth::None
         );
     }
@@ -226,11 +232,11 @@ mod tests {
     fn grok_advertised_methods_select_advertised_or_unadvertised_xai_key() {
         let settings = settings_with_xai_key();
         assert_eq!(
-            select_env_auth_method(&["grok.com".into()], &settings),
+            select_env_auth_method(None, &["grok.com".into()], &settings),
             crate::acp::OpenAuth::AllowUnadvertised("xai.api_key")
         );
         assert_eq!(
-            select_env_auth_method(&["xai.api_key".into(), "grok.com".into()], &settings),
+            select_env_auth_method(None, &["xai.api_key".into(), "grok.com".into()], &settings),
             crate::acp::OpenAuth::Advertised("xai.api_key")
         );
     }
@@ -242,15 +248,45 @@ mod tests {
         let unrelated = vec!["device-pairing".into()];
         let droid = vec!["device-pairing".into(), "factory-api-key".into()];
         assert_eq!(
-            select_env_auth_method(&unrelated, &settings),
+            select_env_auth_method(Some("droid"), &unrelated, &settings),
             crate::acp::OpenAuth::None
         );
         assert_eq!(
-            select_env_auth_method(&droid, &empty),
+            select_env_auth_method(Some("droid"), &droid, &empty),
             crate::acp::OpenAuth::None
         );
         assert_eq!(
-            select_env_auth_method(&droid, &settings),
+            select_env_auth_method(Some("droid"), &droid, &settings),
+            crate::acp::OpenAuth::Advertised("factory-api-key")
+        );
+    }
+
+    #[test]
+    fn configured_droid_never_selects_other_provider_auth_methods() {
+        let conflicting = InvocationSettings {
+            environment: vec!["GEMINI_API_KEY".into(), "XAI_API_KEY".into()],
+            values: BTreeMap::from([
+                ("GEMINI_API_KEY".into(), "gem-test".into()),
+                ("XAI_API_KEY".into(), "xai-test".into()),
+            ]),
+            ..Default::default()
+        };
+        let advertised = vec![
+            "gemini-api-key".into(),
+            "xai.api_key".into(),
+            "factory-api-key".into(),
+        ];
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &advertised, &conflicting),
+            crate::acp::OpenAuth::None
+        );
+        let mut with_factory = conflicting;
+        with_factory.environment.push("FACTORY_API_KEY".into());
+        with_factory
+            .values
+            .insert("FACTORY_API_KEY".into(), "fk-test".into());
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &advertised, &with_factory),
             crate::acp::OpenAuth::Advertised("factory-api-key")
         );
     }

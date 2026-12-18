@@ -843,6 +843,7 @@ fn cline_npm_package_resolves_nested_hoisted_and_rejects_escape() -> Check {
         Ok(())
     })
 }
+
 fn droid_platform() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "cli-win32-arm64"
@@ -926,6 +927,47 @@ fn droid_npm_packages_resolve_nested_hoisted_and_reject_escape() -> Check {
                 .ok_or("escaping droid.exe symlink accepted")?;
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn droid_ambiguous_multi_package_install_is_refused() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "node_modules/droid/package.json",
+            br#"{"name":"droid","version":"1.37.0","bin":{"droid":"bin/droid"}}"#,
+        )?;
+        put(
+            root,
+            "node_modules/@factory/cli/package.json",
+            br#"{"name":"@factory/cli","version":"1.37.0","bin":{"droid":"bin/droid"}}"#,
+        )?;
+        let shim = put(root, "droid.cmd", b"@echo off\n")?;
+        // Both packages resolve to the same hoisted platform binary -> allowed.
+        let hoisted = put(
+            root,
+            &format!("node_modules/@factory/{}/bin/droid.exe", droid_platform()),
+            b"MZ native-header fixture",
+        )?;
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))?,
+            Some(se_proc::canonicalize_path(&hoisted)?)
+        );
+        // Adding a distinct nested binary under node_modules/droid makes the install ambiguous -> refused.
+        put(
+            root,
+            &format!(
+                "node_modules/droid/node_modules/@factory/{}/bin/droid.exe",
+                droid_platform()
+            ),
+            b"MZ native-header fixture",
+        )?;
+        let err = windows_executable::resolve(&shim, Some(Provider::Acp))
+            .err()
+            .ok_or("ambiguous droid + @factory/cli install accepted")?;
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         Ok(())
     })
 }

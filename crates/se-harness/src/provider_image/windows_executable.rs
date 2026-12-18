@@ -217,6 +217,17 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
     let Some(prefix) = launcher.parent() else {
         return Ok(None);
     };
+    resolve_packaged_image(prefix, command, packages, title, layout)
+}
+
+fn resolve_packaged_image(
+    prefix: &Path,
+    command: &str,
+    packages: &[&str],
+    title: &str,
+    layout: PackageImage,
+) -> io::Result<Option<ResolvedImage>> {
+    let mut resolved: Option<ResolvedImage> = None;
     for &package_name in packages {
         let Some(package) = super::package_roots::unique_installed_root(prefix, package_name)?
         else {
@@ -240,16 +251,24 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
             PackageImage::DroidPlatform => droid_image(&package, command, &metadata)?,
         };
         if let Some(executable) = image {
-            return Ok(Some(ResolvedImage {
-                executable,
-                package: Some(package),
-                setup_command: None,
-                #[cfg(windows)]
-                custody: None,
-            }));
+            if let Some(existing) = &resolved {
+                if existing.executable != executable {
+                    return Err(invalid(format!(
+                        "{title} installation is ambiguous across multiple packages"
+                    )));
+                }
+            } else {
+                resolved = Some(ResolvedImage {
+                    executable,
+                    package: Some(package),
+                    setup_command: None,
+                    #[cfg(windows)]
+                    custody: None,
+                });
+            }
         }
     }
-    Ok(None)
+    Ok(resolved)
 }
 
 fn declared_image(
