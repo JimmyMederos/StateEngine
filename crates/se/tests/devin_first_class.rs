@@ -564,6 +564,10 @@ fn assert_devin_trace(trace: &Path) -> Check {
         .find(|v| v["kind"] == "session/new")
         .ok_or("missing session/new")?;
     assert_eq!(new_req["payload"]["persist_on_create"], true);
+    assert_eq!(
+        new_req["payload"]["mcp_server_names"],
+        serde_json::json!(["stateengine"])
+    );
     let set_modes: Vec<&Value> = lines
         .iter()
         .filter(|v| v["kind"] == "session/set_mode")

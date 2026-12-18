@@ -347,3 +347,46 @@ async fn devin_non_auth_prompt_error_omits_login_remedy() -> Check {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn devin_quota_32000_prompt_error_preserves_usage_limit_remedy() -> Check {
+    let (_g, cwd) = temp_workspace("quota-32000")?;
+    let (io, s) = init_devin(true).await?;
+    s.set_auth_remedy(DEVIN_LOGIN_REMEDY)?;
+    let open = spawn_open(&s, &cwd, None)?;
+    let req_new = io.write(1).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_new["id"],
+        "result": {
+            "sessionId": "devin-quota-1",
+            "modes": devin_modes("accept-edits"),
+            "configOptions": devin_config_options("accept-edits"),
+        }
+    }))?;
+    open.await??;
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k-q".into(), "work".into(), cx()?).await }
+    });
+    let req_p = io.write(2).await?;
+    io.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req_p["id"],
+        "error": {"code": -32000, "message": "Quota exceeded for today"}
+    }))?;
+    offer.await??;
+    let fail = wait_for_failure(&s).await?;
+    assert!(
+        fail.message().contains("usage, quota, or rate limit"),
+        "expected UsageLimit summary, got: {}",
+        fail.message()
+    );
+    let remedy = fail.remedy(&se_types::RenderCx::default())?;
+    assert!(
+        !remedy.text.contains("devin auth login") && remedy.text.contains("usage or rate limit"),
+        "quota -32000 must preserve usage-limit remedy, got: {}",
+        remedy.text
+    );
+    Ok(())
+}
