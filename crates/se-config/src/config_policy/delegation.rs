@@ -24,6 +24,7 @@ const KNOWN_ACP_HARNESSES: &[&str] = &[
     "cursor",
     "deepseek",
     "devin",
+    "droid",
     "gemini",
     "goose",
     "grok",

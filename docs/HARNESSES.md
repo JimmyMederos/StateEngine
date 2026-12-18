@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity, Copilot, Grok, Hermes, and Oh My Pi) apply
+that advertise a `thought_level` config option (such as Antigravity, Copilot, Factory Droid, Grok, Hermes, and Oh My Pi) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -191,6 +191,7 @@ at `3.0.77`) does not advertise `mcpCapabilities.http` and does not connect to A
 / `cline mcp add`). Cline remains unavailable under `locked` because `plan` mode still
 enables shell (`Bash`), `WebFetch`, and `spawn_agent`, and Cline loads user/project
 hooks, skills, plugins, and `cline_mcp_settings.json`.
+For Factory Droid (`droid`) under `default` and `full`, StateEngine launches `droid acp` with `FACTORY_DROID_AUTO_UPDATE_ENABLED=false` (disabling automatic updates), enforces `mode = "normal"` via ACP `session/set_mode` on both new and resumed sessions (resetting Droid's `auto-medium` default and any `.factory/settings.json` autonomy override down to `normal` so edits and shell commands ask ACP permission), sets a saved model via ACP `session/set_model`, sets `reasoning_effort` via `session/set_config_option`, and attaches StateEngine's authenticated HTTP MCP server. When `FACTORY_API_KEY` is set in the forwarded environment, StateEngine authenticates non-interactively via `factory-api-key`; otherwise sign in with `droid` in your own terminal. Under `default` and `full`, `normal` mode still auto-approves read operations and Factory Droid loads user and project `.factory/` hooks, skills, droids, MCP servers, `AGENTS.md`, and `REVIEW.md` unless folder trust is required, so Factory Droid remains unavailable under `locked`.
 For Muse Code (`muse`) under `default` and `full`, StateEngine launches
 `muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
 launcher updates), appends `--model {model}` when a model is saved, and
@@ -293,7 +294,7 @@ disabled, omit `--resume` for a fresh conversation.
 
 `se init --harness NAME` selects `claude`, `codex` or `grapt` without a
 configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
-`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `copilot`, `devin`, `cursor`, `grok`,
+`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `copilot`, `devin`, `droid`, `cursor`, `grok`,
 `muse`, `pi`, `omp` or `deepseek`, init detects the installed
 executable and any package entrypoint, then saves the shared protocol descriptor
 automatically. Missing or unreadable installations refuse
@@ -316,7 +317,7 @@ lists `GEMINI_API_KEY` and its Google Cloud project settings, `copilot` lists
 `GH_HOST`, `COPILOT_MODEL`, `COPILOT_OFFLINE`, and Copilot's BYOK provider variables
 (`COPILOT_PROVIDERS_CONFIG` and `COPILOT_PROVIDER_*`), `devin` lists
 `DEVIN_MODEL`, `DEVIN_REFUSAL_FALLBACK`, `DEVIN_SESSIONS_DIR`, `DEVIN_SESSION_STORE`, and
-`WINDSURF_API_KEY`, `cursor` lists
+`WINDSURF_API_KEY`, `droid` lists `FACTORY_API_KEY`, `FACTORY_API_BASE_URL`, `FACTORY_APP_BASE_URL`, `FACTORY_HOME_OVERRIDE`, and `FACTORY_SESSIONS_HOME`, `cursor` lists
 `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, `grok` lists `XAI_API_KEY`, its
 `GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override,
 `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and
@@ -328,6 +329,7 @@ install or an npm global `@github/copilot` install (`@github/copilot-win32-<arch
 `se init --harness cline` resolves either a standalone `cline.exe` or an npm global
 `cline` install (`@cline/cli-windows-<arch>/bin/cline.exe`, falling back to `node` +
 `cline/bin/cline`),
+`se init --harness droid` resolves either a standalone `droid.exe` or an npm global `droid` / `@factory/cli` install (`@factory/cli-win32-<arch>/bin/droid.exe`),
 `se init --harness muse` saves the installed `muse.cmd` launcher path
 and resolves `.muse-version` to the active `muse-bin-<version>.exe` image on
 each launch so Muse self-updates keep working, and `omp` expects its default

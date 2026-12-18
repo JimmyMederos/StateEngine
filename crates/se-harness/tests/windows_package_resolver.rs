@@ -843,3 +843,89 @@ fn cline_npm_package_resolves_nested_hoisted_and_rejects_escape() -> Check {
         Ok(())
     })
 }
+fn droid_platform() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "cli-win32-arm64"
+    } else {
+        "cli-win32-x64"
+    }
+}
+
+#[test]
+fn droid_npm_packages_resolve_nested_hoisted_and_reject_escape() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "node_modules/droid/package.json",
+            br#"{"name":"droid","version":"1.37.0","bin":{"droid":"bin/droid"}}"#,
+        )?;
+        let shim = put(root, "droid.cmd", b"@echo off\n")?;
+        let nested = put(
+            root,
+            &format!(
+                "node_modules/droid/node_modules/@factory/{}/bin/droid.exe",
+                droid_platform()
+            ),
+            b"MZ native-header fixture",
+        )?;
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))?,
+            Some(se_proc::canonicalize_path(&nested)?)
+        );
+        fs::remove_file(&nested)?;
+        let hoisted = put(
+            root,
+            &format!("node_modules/@factory/{}/bin/droid.exe", droid_platform()),
+            b"MZ native-header fixture",
+        )?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("droid"), Some(Provider::Acp))?,
+            Some(se_proc::canonicalize_path(&hoisted)?)
+        );
+        // Scoped @factory/cli install also resolves hoisted sibling platform package.
+        let scoped_root = root.join("scoped-droid");
+        put(
+            &scoped_root,
+            "node_modules/@factory/cli/package.json",
+            br#"{"name":"@factory/cli","version":"1.37.0","bin":{"droid":"bin/droid"}}"#,
+        )?;
+        let scoped_shim = put(&scoped_root, "droid.cmd", b"@echo off\n")?;
+        let scoped_hoisted = put(
+            &scoped_root,
+            &format!("node_modules/@factory/{}/bin/droid.exe", droid_platform()),
+            b"MZ native-header fixture",
+        )?;
+        assert_eq!(
+            windows_executable::resolve(&scoped_shim, Some(Provider::Acp))?,
+            Some(se_proc::canonicalize_path(&scoped_hoisted)?)
+        );
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Codex))?,
+            None
+        );
+        let direct = put(root, "droid.exe", b"MZ native-header fixture")?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("droid"), Some(Provider::Acp))?,
+            Some(direct)
+        );
+        #[cfg(unix)]
+        {
+            let esc_root = root.join("esc-droid");
+            put(
+                &esc_root,
+                "node_modules/droid/package.json",
+                br#"{"name":"droid","version":"1.37.0","bin":{"droid":"bin/droid"}}"#,
+            )?;
+            let esc_shim = put(&esc_root, "droid.cmd", b"@echo off\n")?;
+            let outside = put(root, "outside/evil.exe", b"MZ native-header fixture")?;
+            let bin_dir = esc_root.join(format!("node_modules/@factory/{}/bin", droid_platform()));
+            fs::create_dir_all(&bin_dir)?;
+            std::os::unix::fs::symlink(&outside, bin_dir.join("droid.exe"))?;
+            let err = windows_executable::resolve(&esc_shim, Some(Provider::Acp))
+                .err()
+                .ok_or("escaping droid.exe symlink accepted")?;
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        Ok(())
+    })
+}

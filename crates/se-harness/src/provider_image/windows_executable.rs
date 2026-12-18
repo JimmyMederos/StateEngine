@@ -14,6 +14,7 @@ enum PackageImage {
     GrokPlatform,
     CopilotPlatform,
     ClinePlatform,
+    DroidPlatform,
 }
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -202,6 +203,12 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
         Some(Provider::Acp) if stem.eq_ignore_ascii_case("cline") => {
             ("cline", &["cline"], "Cline", PackageImage::ClinePlatform)
         }
+        Some(Provider::Acp) if stem.eq_ignore_ascii_case("droid") => (
+            "droid",
+            &["droid", "@factory/cli"],
+            "Factory Droid",
+            PackageImage::DroidPlatform,
+        ),
         _ => return Ok(None),
     };
     let Some(launcher) = launcher_file(path, false)? else {
@@ -230,6 +237,7 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
             PackageImage::GrokPlatform => grok_image(&package, command, &metadata)?,
             PackageImage::CopilotPlatform => copilot_image(&package, command, &metadata)?,
             PackageImage::ClinePlatform => cline_image(&package, command, &metadata)?,
+            PackageImage::DroidPlatform => droid_image(&package, command, &metadata)?,
         };
         if let Some(executable) = image {
             return Ok(Some(ResolvedImage {
@@ -390,6 +398,23 @@ fn cline_image(
         "cli-windows-x64",
         "cli-windows-arm64",
         Path::new("bin/cline.exe"),
+    )
+}
+
+fn droid_image(
+    package: &Path,
+    command: &str,
+    metadata: &serde_json::Value,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(image) = declared_image(package, command, metadata)? {
+        return Ok(Some(image));
+    }
+    platform_package_image(
+        package,
+        "@factory",
+        "cli-win32-x64",
+        "cli-win32-arm64",
+        Path::new("bin/droid.exe"),
     )
 }
 

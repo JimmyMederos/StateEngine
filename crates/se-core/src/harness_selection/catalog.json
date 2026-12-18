@@ -389,6 +389,44 @@
     },
     "package": null
   },
+  "droid": {
+    "title": "Factory Droid",
+    "setup_url": "https://docs.factory.ai/cli/getting-started/overview",
+    "descriptor": {
+      "driver": "acp-stdio",
+      "command": "droid",
+      "arguments": [
+        "acp"
+      ],
+      "environment": [
+        "FACTORY_API_KEY",
+        "FACTORY_API_BASE_URL",
+        "FACTORY_APP_BASE_URL",
+        "FACTORY_HOME_OVERRIDE",
+        "FACTORY_SESSIONS_HOME"
+      ],
+      "permissions": {
+        "default": {
+          "arguments": [],
+          "environment": {
+            "FACTORY_DROID_AUTO_UPDATE_ENABLED": "false"
+          },
+          "mode": "normal"
+        },
+        "full": {
+          "arguments": [],
+          "environment": {
+            "FACTORY_DROID_AUTO_UPDATE_ENABLED": "false"
+          },
+          "mode": "normal"
+        }
+      }
+    },
+    "package": {
+      "name": "droid",
+      "bin": "droid"
+    }
+  },
   "copilot": {
     "title": "GitHub Copilot",
     "setup_url": "https://docs.github.com/en/copilot/how-tos/copilot-cli",
