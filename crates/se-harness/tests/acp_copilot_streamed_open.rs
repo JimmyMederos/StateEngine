@@ -150,7 +150,7 @@ async fn copilot_streamed_autopilot_during_open_and_resume_fails_closed_when_res
         .await?
         .err()
         .ok_or("expected streamed autopilot refusal on open")?;
-    assert!(err1.body.message().contains("autopilot"));
+    assert!(err1.body.message().contains("enables Allow-All"));
 
     // Part 2: session/load streams config_option_update(autopilot, allow_all="off"),
     // then responds `{}` without modes or configOptions -> must NOT clear streamed autopilot.
@@ -207,6 +207,94 @@ async fn copilot_streamed_autopilot_during_open_and_resume_fails_closed_when_res
         .await?
         .err()
         .ok_or("expected streamed autopilot refusal on resume")?;
-    assert!(err2.body.message().contains("autopilot"));
+    assert!(err2.body.message().contains("enables Allow-All"));
+    Ok(())
+}
+
+fn spawn_open(
+    session: &Arc<Session>,
+    cwd: &str,
+    required_mode: &'static str,
+) -> Check<tokio::task::JoinHandle<se_types::Result<String>>> {
+    let session = Arc::clone(session);
+    let cwd = cwd.to_owned();
+    let context = cx()?;
+    Ok(tokio::spawn(async move {
+        session
+            .open_with_request(
+                OpenRequest {
+                    cwd: &cwd,
+                    mcp_servers: Vec::new(),
+                    previous: None,
+                    required_mode,
+                    unadvertised_http_mcp: false,
+                    auth_method: OpenAuth::None,
+                },
+                context,
+            )
+            .await
+    }))
+}
+
+#[tokio::test]
+async fn copilot_streamed_duplicate_mode_and_current_mode_update_fail_closed() -> Check {
+    let dup_opts = json!([
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": AGENT_MODE, "options": [{"value": AGENT_MODE, "name": "Agent"}]},
+        {"id": "mode2", "category": "mode", "type": "select", "currentValue": AUTOPILOT_MODE, "options": [{"value": AUTOPILOT_MODE, "name": "Autopilot"}]},
+        {"id": "allow_all", "category": "permissions", "type": "select", "currentValue": "off", "options": [{"value": "off", "name": "Manual"}]},
+    ]);
+
+    // Part 1: streamed duplicate mode options + allow_all="off" under required AGENT_MODE.
+    let (_g1, cwd1) = temp_workspace("dup-required")?;
+    let (io1, s1) = init_copilot().await?;
+    let open1 = spawn_open(&s1, &cwd1, AGENT_MODE)?;
+    let r1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "cop-dup-1", "update": {"sessionUpdate": "config_option_update", "configOptions": dup_opts}}
+    }))?;
+    io1.emit(json!({"jsonrpc": "2.0", "id": r1["id"], "result": {"sessionId": "cop-dup-1"}}))?;
+    let err1 = open1
+        .await?
+        .err()
+        .ok_or("expected duplicate mode refusal")?;
+    assert!(err1.body.message().contains("duplicate mode"));
+
+    // Part 2: same streamed duplicate mode under empty required_mode -> also fails closed.
+    let (_g2, cwd2) = temp_workspace("dup-empty")?;
+    let (io2, s2) = init_copilot().await?;
+    let open2 = spawn_open(&s2, &cwd2, "")?;
+    let r2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "cop-dup-2", "update": {"sessionUpdate": "config_option_update", "configOptions": dup_opts}}
+    }))?;
+    io2.emit(json!({"jsonrpc": "2.0", "id": r2["id"], "result": {"sessionId": "cop-dup-2"}}))?;
+    let err2 = open2
+        .await?
+        .err()
+        .ok_or("expected duplicate mode refusal")?;
+    assert!(err2.body.message().contains("duplicate mode"));
+
+    // Part 3: streamed current_mode_update(autopilot) + allow_all="off" -> fails closed.
+    let (_g3, cwd3) = temp_workspace("stream-current-mode")?;
+    let (io3, s3) = init_copilot().await?;
+    let open3 = spawn_open(&s3, &cwd3, "")?;
+    let r3 = io3.write(1).await?;
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "cop-cm-3", "update": {"sessionUpdate": "current_mode_update", "currentModeId": AUTOPILOT_MODE}}
+    }))?;
+    io3.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "cop-cm-3", "update": {"sessionUpdate": "config_option_update", "configOptions": [{"id": "allow_all", "category": "permissions", "type": "select", "currentValue": "off", "options": [{"value": "off", "name": "Manual"}]}]}}
+    }))?;
+    io3.emit(json!({"jsonrpc": "2.0", "id": r3["id"], "result": {"sessionId": "cop-cm-3"}}))?;
+    let err3 = open3.await?.err().ok_or("expected autopilot refusal")?;
+    assert!(err3.body.message().contains("enables Allow-All"));
     Ok(())
 }

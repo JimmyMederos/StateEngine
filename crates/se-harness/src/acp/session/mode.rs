@@ -321,7 +321,13 @@ pub(super) fn update_config_options(
         state.duplicate_mode_option = true;
         if policy == ModeOptionPolicy::Enforce {
             match &mut state.mode_policy {
-                ModePolicy::Unconstrained => {}
+                ModePolicy::Unconstrained => {
+                    if state.copilot_permissions == CopilotPermissionsPolicy::Enforced {
+                        return Err(mode_err(format!(
+                            "Copilot emitted duplicate mode config options under a non-bypass profile. {MODE_RUNTIME_RECOVERY}"
+                        )));
+                    }
+                }
                 ModePolicy::Switching { saw_mismatch, .. } => {
                     latch_mismatch(saw_mismatch, "duplicate mode config options".into());
                     return Ok(found_mode);
@@ -383,8 +389,6 @@ pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> 
                 .as_ref()
                 .is_some_and(|parsed| parsed.len() == raw.len())
     });
-    state.mode_mirror = None;
-    state.duplicate_mode_option = false;
     let config_mode = update_config_options(state, result, ModeOptionPolicy::ObserveOnly, false)?;
     state.current_mode = match (mode, config_mode) {
         (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),

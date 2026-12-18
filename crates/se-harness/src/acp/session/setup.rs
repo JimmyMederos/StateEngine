@@ -206,9 +206,7 @@ impl Session {
         }
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
-        state.current_mode = None;
-        state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
-        state.copilot_permissions = initial_copilot;
+        reset_open_negotiation(&mut state, initial_copilot);
         state.open = OpenPhase::Opening {
             provisional_conversation,
             loading,
@@ -235,9 +233,7 @@ impl Session {
         let mut state = self.lock()?;
         if matches!(state.open, OpenPhase::Opening { .. }) {
             state.open = OpenPhase::Idle;
-            state.current_mode = None;
-            state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
-            state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
+            reset_open_negotiation(&mut state, CopilotPermissionsPolicy::Unconstrained);
         }
         Ok(())
     }
@@ -283,9 +279,8 @@ impl Session {
         {
             let mut state = self.lock()?;
             ready(&state)?;
-            state.current_mode = None;
-            state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
-            state.copilot_permissions = self.initial_copilot_permissions(&state);
+            let initial_copilot = self.initial_copilot_permissions(&state);
+            reset_open_negotiation(&mut state, initial_copilot);
             state.open = OpenPhase::Opening {
                 provisional_conversation: prepared.previous_id,
                 loading: prepared.retry_replay.map(normalize_expected),
@@ -416,6 +411,12 @@ impl Session {
             if !state.is_copilot_agent() {
                 return Ok(());
             }
+            if state.duplicate_mode_option {
+                drop(state);
+                return Err(self.fail_and_return(mode_err(format!(
+                    "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
+                ))));
+            }
             if let Err(err) = co::reject_copilot_autopilot_for_non_bypass(
                 required_mode,
                 state.current_mode.as_deref(),
@@ -449,14 +450,20 @@ impl Session {
         let outcome = {
             let mut state = self.lock()?;
             ready(&state)?;
-            co::reject_copilot_autopilot_for_non_bypass(
-                required_mode,
-                state.current_mode.as_deref(),
-            )
-            .and_then(|()| {
-                let slot = state.copilot_allow_all.clone();
-                co::finish_copilot_allow_all_switch(&mut state.copilot_permissions, &slot)
-            })
+            if state.duplicate_mode_option {
+                Err(mode_err(format!(
+                    "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
+                )))
+            } else {
+                co::reject_copilot_autopilot_for_non_bypass(
+                    required_mode,
+                    state.current_mode.as_deref(),
+                )
+                .and_then(|()| {
+                    let slot = state.copilot_allow_all.clone();
+                    co::finish_copilot_allow_all_switch(&mut state.copilot_permissions, &slot)
+                })
+            }
         };
         outcome.map_err(|err| self.fail_and_return(err))
     }
@@ -617,4 +624,12 @@ impl Session {
             self.fail_and_return(err)
         })
     }
+}
+
+fn reset_open_negotiation(state: &mut State, copilot_permissions: CopilotPermissionsPolicy) {
+    state.current_mode = None;
+    state.mode_mirror = None;
+    state.duplicate_mode_option = false;
+    state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
+    state.copilot_permissions = copilot_permissions;
 }
