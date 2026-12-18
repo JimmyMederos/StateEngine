@@ -12,6 +12,7 @@ enum PackageImage {
     DeclaredBin,
     OpenCodePlatform,
     GrokPlatform,
+    CopilotPlatform,
 }
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -191,6 +192,12 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
             "Grok",
             PackageImage::GrokPlatform,
         ),
+        Some(Provider::Acp) if stem.eq_ignore_ascii_case("copilot") => (
+            "copilot",
+            &["@github/copilot"],
+            "Copilot",
+            PackageImage::CopilotPlatform,
+        ),
         _ => return Ok(None),
     };
     let Some(launcher) = launcher_file(path, false)? else {
@@ -217,6 +224,7 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
                 opencode_image(&package, package_name, command, &metadata)?
             }
             PackageImage::GrokPlatform => grok_image(&package, command, &metadata)?,
+            PackageImage::CopilotPlatform => copilot_image(&package, command, &metadata)?,
         };
         if let Some(executable) = image {
             return Ok(Some(ResolvedImage {
@@ -310,6 +318,51 @@ fn opencode_image(
     }))
 }
 
+fn platform_package_image(
+    package: &Path,
+    scope: &str,
+    win_x64: &str,
+    win_arm64: &str,
+    relative: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let platform = if cfg!(target_arch = "x86_64") {
+        win_x64
+    } else if cfg!(target_arch = "aarch64") {
+        win_arm64
+    } else {
+        return Ok(None);
+    };
+    for base in [
+        Some(package.join(format!("node_modules/{scope}"))),
+        package.parent().map(Path::to_path_buf),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(image) = contained_native_image(&base.join(platform), relative)? {
+            return Ok(Some(image));
+        }
+    }
+    Ok(None)
+}
+
+fn copilot_image(
+    package: &Path,
+    command: &str,
+    metadata: &serde_json::Value,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(image) = declared_image(package, command, metadata)? {
+        return Ok(Some(image));
+    }
+    platform_package_image(
+        package,
+        "@github",
+        "copilot-win32-x64",
+        "copilot-win32-arm64",
+        Path::new("copilot.exe"),
+    )
+}
+
 fn grok_image(
     package: &Path,
     command: &str,
@@ -352,25 +405,14 @@ pub(crate) fn grok_image_with_homes(
     if let Some(image) = declared_image(package, command, metadata)? {
         return Ok(Some(image));
     }
-    let platform = if cfg!(target_arch = "x86_64") {
-        "grok-win32-x64"
-    } else if cfg!(target_arch = "aarch64") {
-        "grok-win32-arm64"
-    } else {
-        return Ok(None);
-    };
-    for base in [
-        Some(package.join("node_modules/@xai-official")),
-        package.parent().map(Path::to_path_buf),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(image) =
-            contained_native_image(&base.join(platform), Path::new("bin/grok.exe"))?
-        {
-            return Ok(Some(image));
-        }
+    if let Some(image) = platform_package_image(
+        package,
+        "@xai-official",
+        "grok-win32-x64",
+        "grok-win32-arm64",
+        Path::new("bin/grok.exe"),
+    )? {
+        return Ok(Some(image));
     }
     if let Some(bin_dir) = grok_canonical_bin_dir(grok_home, user_profile) {
         return contained_native_image(&bin_dir, Path::new("grok.exe"));

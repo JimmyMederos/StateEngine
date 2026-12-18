@@ -161,6 +161,7 @@ impl AcpHarness {
         &self,
         request: &HarnessRequest,
         http_mcp: bool,
+        server_name: &str,
     ) -> Result<Vec<serde_json::Value>> {
         if http_mcp && self.mcp_port != 0 {
             let bearer = std::str::from_utf8(request.mcp_bearer.expose())
@@ -169,7 +170,7 @@ impl AcpHarness {
                 .map_err(|_| error("session proof is not UTF-8"))?;
             return Ok(vec![json!({
                 "type": "http",
-                "name": "stateengine",
+                "name": server_name,
                 "url": format!("http://127.0.0.1:{}/mcp", self.mcp_port),
                 "headers": [
                     {"name": "Authorization", "value": format!("Bearer {bearer}")},
@@ -186,7 +187,7 @@ impl AcpHarness {
             .to_str()
             .ok_or_else(|| error("the state home path is not valid UTF-8"))?;
         Ok(vec![json!({
-            "name": "stateengine",
+            "name": server_name,
             "command": command,
             "args": ["mcp", "--stdio"],
             "env": [
@@ -221,7 +222,20 @@ impl AcpHarness {
         remaining: &impl Fn() -> CallContext,
     ) -> Result<String> {
         let http_mcp = session.supports_http_mcp(settings.unadvertised_http_mcp)?;
-        let servers = self.attach_servers(request, http_mcp)?;
+        if request
+            .profile
+            .harness
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
+        {
+            session.mark_configured_copilot()?;
+        }
+        let server_name = if session.is_copilot()? {
+            format!("stateengine_{:08x}", uuid::Uuid::new_v4().as_u128() as u32)
+        } else {
+            "stateengine".to_owned()
+        };
+        let servers = self.attach_servers(request, http_mcp, &server_name)?;
         let replay = attach_replay(request)?;
         let auth_methods = session.auth_methods()?;
         let auth_method = select_env_auth_method(&auth_methods, settings);

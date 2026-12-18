@@ -197,6 +197,8 @@ impl Session {
                 .pointer("/toolCall/toolCallId")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 512);
+            permission.stateengine_mcp =
+                resolve_stateengine_mcp_identity(&state, &permission.view.tool, tool);
             if let Some(active) = state.active.as_mut() {
                 permission.display_tool =
                     crate::acp::permission::enrich_tool_call(&permission.view.tool, &active.tools);
@@ -293,8 +295,16 @@ impl Session {
             }
         ) {
             update_history(&mut state, update)?;
-        } else if let Some(active) = state.active.as_mut() {
-            active.update(update)?;
+        } else if state.active.is_some() {
+            let copilot_notice =
+                state.is_copilot_agent() && crate::acp::turn::is_copilot_ephemeral_notice(update);
+            if let Some(active) = state.active.as_mut() {
+                if copilot_notice {
+                    active.record_unrecognized(update)?;
+                } else {
+                    active.update(update)?;
+                }
+            }
         } else if update
             .get("sessionUpdate")
             .and_then(Value::as_str)
@@ -325,6 +335,8 @@ impl Session {
                 state.available_modes = None;
                 state.mode_mirror = None;
                 state.duplicate_mode_option = false;
+                state.copilot_allow_all = AllowAllSlot::Absent;
+                state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
                 state.thought_level = SelectOptionSlot::Absent;
                 state.model_option = SelectOptionSlot::Absent;
                 state.selected_model = None;
@@ -350,6 +362,20 @@ impl Session {
             "session/set_model" | "session/set_config_option" => {
                 let _ =
                     update_config_options(&mut state, &result, ModeOptionPolicy::Enforce, false)?;
+            }
+            "session/set_mode" => {
+                if result.get("configOptions").is_some_and(|v| {
+                    !v.is_null()
+                        || state.mode_mirror.is_some()
+                        || state.copilot_permissions != CopilotPermissionsPolicy::Unconstrained
+                }) {
+                    let _ = update_config_options(
+                        &mut state,
+                        &result,
+                        ModeOptionPolicy::Enforce,
+                        false,
+                    )?;
+                }
             }
             "session/prompt" => {
                 check_empty_prompt_stderr(&state, &self.connection, &result)?;
@@ -696,4 +722,23 @@ fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
             "no active prompt, duplicate request or permission bound exceeded",
         )
     })
+}
+
+fn resolve_stateengine_mcp_identity(
+    state: &State,
+    tool_value: &Value,
+    tool_call_id: Option<&str>,
+) -> crate::acp::permission::StateEngineMcpIdentity {
+    if !state.is_copilot_agent() {
+        return crate::acp::permission::StateEngineMcpIdentity::GenericHeuristic;
+    }
+    let verified = state.active.as_ref().is_some_and(|active| {
+        crate::acp::permission::is_verified_copilot_stateengine_mcp(
+            state.attached_stateengine_server.as_deref(),
+            tool_value,
+            tool_call_id,
+            &active.tools,
+        )
+    });
+    crate::acp::permission::StateEngineMcpIdentity::CorrelatedOnly { verified }
 }

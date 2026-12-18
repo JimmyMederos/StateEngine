@@ -671,3 +671,76 @@ fn muse_setup_command_survives_version_rotation_and_utf8_bom() -> Check {
         Ok(())
     })
 }
+
+fn copilot_platform() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "copilot-win32-arm64"
+    } else {
+        "copilot-win32-x64"
+    }
+}
+
+#[test]
+fn copilot_npm_package_resolves_nested_hoisted_and_rejects_escape() -> Check {
+    fixture(|root| {
+        put(
+            root,
+            "node_modules/@github/copilot/package.json",
+            br#"{"name":"@github/copilot","version":"1.0.128","bin":{"copilot":"npm-loader.js"}}"#,
+        )?;
+        let shim = put(root, "copilot.cmd", b"@echo off\n")?;
+        let nested = put(
+            root,
+            &format!(
+                "node_modules/@github/copilot/node_modules/@github/{}/copilot.exe",
+                copilot_platform()
+            ),
+            b"MZ native-header fixture",
+        )?;
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Acp))?,
+            Some(se_proc::canonicalize_path(&nested)?)
+        );
+        // Removing nested falls back to hoisted sibling package under @github.
+        fs::remove_file(&nested)?;
+        let hoisted = put(
+            root,
+            &format!("node_modules/@github/{}/copilot.exe", copilot_platform()),
+            b"MZ native-header fixture",
+        )?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("copilot"), Some(Provider::Acp))?,
+            Some(se_proc::canonicalize_path(&hoisted)?)
+        );
+        // Non-ACP provider never resolves Copilot.
+        assert_eq!(
+            windows_executable::resolve(&shim, Some(Provider::Codex))?,
+            None
+        );
+        // Direct native copilot.exe takes precedence over npm shim.
+        let direct = put(root, "copilot.exe", b"MZ native-header fixture")?;
+        assert_eq!(
+            windows_executable::resolve(&root.join("copilot"), Some(Provider::Acp))?,
+            Some(direct)
+        );
+        #[cfg(unix)]
+        {
+            let esc_root = root.join("esc-copilot");
+            put(
+                &esc_root,
+                "node_modules/@github/copilot/package.json",
+                br#"{"name":"@github/copilot","version":"1.0.128","bin":{"copilot":"npm-loader.js"}}"#,
+            )?;
+            let esc_shim = put(&esc_root, "copilot.cmd", b"@echo off\n")?;
+            let outside = put(root, "outside/evil.exe", b"MZ native-header fixture")?;
+            let pkg_dir = esc_root.join(format!("node_modules/@github/{}", copilot_platform()));
+            fs::create_dir_all(&pkg_dir)?;
+            std::os::unix::fs::symlink(&outside, pkg_dir.join("copilot.exe"))?;
+            let err = windows_executable::resolve(&esc_shim, Some(Provider::Acp))
+                .err()
+                .ok_or("escaping copilot.exe symlink accepted")?;
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        Ok(())
+    })
+}

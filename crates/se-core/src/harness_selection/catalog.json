@@ -342,6 +342,57 @@
     },
     "package": null
   },
+  "copilot": {
+    "title": "GitHub Copilot",
+    "setup_url": "https://docs.github.com/en/copilot/how-tos/copilot-cli",
+    "descriptor": {
+      "driver": "acp-stdio",
+      "command": "copilot",
+      "arguments": [
+        "--no-auto-update",
+        "--acp"
+      ],
+      "environment": [
+        "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "COPILOT_HOME",
+        "COPILOT_GH_HOST",
+        "GH_HOST",
+        "COPILOT_MODEL",
+        "COPILOT_OFFLINE",
+        "COPILOT_PROVIDERS_CONFIG",
+        "COPILOT_PROVIDER_TYPE",
+        "COPILOT_PROVIDER_BASE_URL",
+        "COPILOT_PROVIDER_API_KEY",
+        "COPILOT_PROVIDER_BEARER_TOKEN",
+        "COPILOT_PROVIDER_WIRE_API",
+        "COPILOT_PROVIDER_MODEL_ID",
+        "COPILOT_PROVIDER_WIRE_MODEL"
+      ],
+      "permissions": {
+        "default": {
+          "arguments": [],
+          "environment": {
+            "COPILOT_AUTO_UPDATE": "false"
+          },
+          "mode": "https://agentclientprotocol.com/protocol/session-modes#agent"
+        },
+        "full": {
+          "arguments": [],
+          "environment": {
+            "COPILOT_AUTO_UPDATE": "false"
+          },
+          "mode": "https://agentclientprotocol.com/protocol/session-modes#agent"
+        }
+      },
+      "model_arguments": [
+        "--model",
+        "{model}"
+      ]
+    },
+    "package": null
+  },
   "cursor": {
     "title": "Cursor",
     "setup_url": "https://cursor.com/docs/cli/acp",

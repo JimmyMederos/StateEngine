@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity, Grok, Hermes, and Oh My Pi) apply
+that advertise a `thought_level` config option (such as Antigravity, Copilot, Grok, Hermes, and Oh My Pi) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -143,6 +143,23 @@ readback. Oh My Pi remains unavailable under `locked` because
 `--approval-mode always-ask` auto-allows read-tier tools, user or project
 `tools.approval` rules override `--approval-mode`, and Oh My Pi loads user and
 project extensions, skills, rules, and config.
+For GitHub Copilot (`copilot`) under `default` and `full`, StateEngine launches
+`copilot --no-auto-update --acp` with `COPILOT_AUTO_UPDATE=false` (disabling
+automatic CLI and plugin updates), appends `--model {model}` when a model is saved,
+enforces `mode = "https://agentclientprotocol.com/protocol/session-modes#agent"` via
+ACP `session/set_mode`, and under every non-bypass profile enforces Copilot's
+`allow_all` permission option to `"off"` (Manual) via ACP `session/set_config_option`
+on both new and resumed sessions (refusing `autopilot` and failing closed if `allow_all`
+is absent, ambiguous, or unconfirmed) so persisted Allow-All or Assisted states cannot
+bypass StateEngine permission checks. StateEngine attaches its authenticated MCP server
+under a unique per-launch `stateengine_<hex>` server name and verifies Copilot MCP
+permissions exclusively against that server's correlated `tool_call` update (disabling
+generic title/label heuristics) so neither a decoy `"stateengine"` entry in
+`~/.copilot/mcp-config.json` nor a third-party MCP tool with a crafted title can spoof
+StateEngine's MCP permissions.
+Saved repository/user allow rules (`~/.copilot/permissions-config.json`), user and
+repository hooks, plugins, and built-in GitHub MCP servers still apply under `default`
+and `full`, so GitHub Copilot remains unavailable under `locked`.
 For Muse Code (`muse`) under `default` and `full`, StateEngine launches
 `muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
 launcher updates), appends `--model {model}` when a model is saved, and
@@ -245,7 +262,7 @@ disabled, omit `--resume` for a fresh conversation.
 
 `se init --harness NAME` selects `claude`, `codex` or `grapt` without a
 configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
-`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `cursor`, `grok`,
+`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `copilot`, `cursor`, `grok`,
 `muse`, `pi`, `omp` or `deepseek`, init detects the installed
 executable and any package entrypoint, then saves the shared protocol descriptor
 automatically. Missing or unreadable installations refuse
@@ -263,14 +280,19 @@ names: the provider keys and settings it reads, such as `ANTHROPIC_API_KEY` or
 `KIMI_API_KEY`, `KIMI_BASE_URL`, `KIMI_MODEL_NAME` and `KIMI_SHARE_DIR`. Cline keeps
 keys from its own `cline auth` sign-in, so only its configuration and data directory
 overrides, `CLINE_DIR` and `CLINE_DATA_DIR`, are listed. Likewise `antigravity`
-lists `GEMINI_API_KEY` and its Google Cloud project settings, `cursor` lists
+lists `GEMINI_API_KEY` and its Google Cloud project settings, `copilot` lists
+`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_HOME`, `COPILOT_GH_HOST`,
+`GH_HOST`, `COPILOT_MODEL`, `COPILOT_OFFLINE`, and Copilot's BYOK provider variables
+(`COPILOT_PROVIDERS_CONFIG` and `COPILOT_PROVIDER_*`), `cursor` lists
 `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, `grok` lists `XAI_API_KEY`, its
 `GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override,
 `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and
 `MUSE_INSTALL_DIR`, `pi` and `omp` list their provider keys and `PI_CODING_AGENT_DIR`, and
 `deepseek` lists `DEEPSEEK_API_KEY` and `DSH_HOME`. The `cursor` preset launches
 `cursor-agent`, because the shorter `agent` command can also belong to Grok. On
-Windows, `se init --harness muse` saves the installed `muse.cmd` launcher path
+Windows, `se init --harness copilot` resolves either a standalone `copilot.exe`
+install or an npm global `@github/copilot` install (`@github/copilot-win32-<arch>/copilot.exe`),
+`se init --harness muse` saves the installed `muse.cmd` launcher path
 and resolves `.muse-version` to the active `muse-bin-<version>.exe` image on
 each launch so Muse self-updates keep working, and `omp` expects its default
 prebuilt executable rather than the Bun package install. The `deepseek` agent offers `session/resume` but not `session/load`, and

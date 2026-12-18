@@ -89,6 +89,10 @@ pub(super) fn open_auth_remedy(
         Some(
             "Sign in to Oh My Pi with `omp login` (or `omp setup`) in your own terminal, or set ANTHROPIC_API_KEY, ANTHROPIC_OAUTH_TOKEN, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, XAI_API_KEY, or DEEPSEEK_API_KEY (or another provider key forwarded in [harnesses.omp].environment) and restart the host, then retry launch.",
         )
+    } else if harness.is_some_and(|h| h.eq_ignore_ascii_case("copilot")) || has("copilot-login") {
+        Some(
+            "Sign in to GitHub Copilot with `copilot login` in your own terminal (or set COPILOT_GITHUB_TOKEN or GH_TOKEN, or configure a BYOK provider with COPILOT_PROVIDER_BASE_URL and COPILOT_MODEL) and restart the host, then retry launch.",
+        )
     } else {
         None
     }
@@ -98,7 +102,10 @@ pub(super) fn is_open_auth_failure(err: &SeError) -> bool {
     let msg = err.body.message();
     msg.starts_with("Cannot read ACP authentication:")
         || (msg.starts_with("Cannot read ACP operation:")
-            && crate::acp::is_auth_required_error(err))
+            && (crate::acp::is_auth_required_error(err)
+                || msg.contains(
+                    crate::harness::failure_class::FailureCategory::Authentication.summary(),
+                )))
 }
 
 #[cfg(test)]

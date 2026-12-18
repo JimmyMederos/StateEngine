@@ -74,6 +74,20 @@ pub struct ProvisionalText {
     pub total_bytes: u64,
     pub omitted_bytes: u64,
 }
+/// GitHub Copilot renders live-only `session.info` / `session.warning` notices
+/// (such as `"Info: /path/to/file"` during file writes) as `agent_message_chunk`
+/// frames without a `messageId`, and never persists or replays them on
+/// `session/load`. Real Copilot assistant replies always carry `messageId`.
+pub(crate) fn is_copilot_ephemeral_notice(update: &Value) -> bool {
+    update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+        && update.get("messageId").is_none()
+        && update.pointer("/content/type").and_then(Value::as_str) == Some("text")
+        && update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("Info: ") || t.starts_with("Warning: "))
+}
+
 pub(crate) struct Turn {
     pub request: Option<u64>,
     pub input_key: String,
@@ -333,6 +347,9 @@ impl Turn {
         self.tools.push(update.clone());
         self.last_message = None;
         Ok(())
+    }
+    pub(crate) fn record_unrecognized(&mut self, update: &Value) -> Result<()> {
+        self.unrecognized(update)
     }
     fn unrecognized(&mut self, update: &Value) -> Result<()> {
         let bytes = serde_json::to_vec(update)

@@ -344,6 +344,183 @@ pub(super) fn sync_selected_model(
         .map(str::to_owned);
 }
 
+pub(super) const COPILOT_AUTOPILOT_MODE: &str =
+    "https://agentclientprotocol.com/protocol/session-modes#autopilot";
+pub(super) const COPILOT_ALLOW_ALL_ID: &str = "allow_all";
+pub(super) const COPILOT_ALLOW_ALL_OFF: &str = "off";
+
+const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permissions (allow_all = off). In [harnesses.copilot.permissions.PROFILE], set mode to \"https://agentclientprotocol.com/protocol/session-modes#agent\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
+const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum AllowAllSlot {
+    #[default]
+    Absent,
+    Ambiguous,
+    Present(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum CopilotPermissionsPolicy {
+    #[default]
+    Unconstrained,
+    Negotiating,
+    Enforced,
+}
+
+pub(super) fn parse_allow_all(options: &[Value]) -> AllowAllSlot {
+    let dups = duplicate_option_ids(options);
+    let mut found: Option<Option<String>> = None;
+    for entry in options {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let category = entry.get("category").and_then(Value::as_str);
+        if id == COPILOT_ALLOW_ALL_ID || category == Some("permissions") {
+            if found.is_some() || id != COPILOT_ALLOW_ALL_ID || dups.contains(id) {
+                return AllowAllSlot::Ambiguous;
+            }
+            let current = entry
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .and_then(|v| valid_id(v).ok())
+                .map(str::to_owned);
+            found = Some(current);
+        }
+    }
+    match found {
+        None => AllowAllSlot::Absent,
+        Some(value) => AllowAllSlot::Present(value),
+    }
+}
+
+/// Merge a new `allow_all` observation while preserving sticky ambiguity across
+/// open/mode negotiation so a transient duplicate or conflicting permissions
+/// option cannot be masked by a subsequent update.
+pub(super) fn record_allow_all(
+    policy: CopilotPermissionsPolicy,
+    slot: &mut AllowAllSlot,
+    observed: AllowAllSlot,
+) {
+    if policy == CopilotPermissionsPolicy::Negotiating && *slot == AllowAllSlot::Ambiguous {
+        return;
+    }
+    *slot = observed;
+}
+
+pub(super) fn observe_allow_all(
+    policy: CopilotPermissionsPolicy,
+    slot: &AllowAllSlot,
+) -> Result<()> {
+    if policy != CopilotPermissionsPolicy::Enforced {
+        return Ok(());
+    }
+    match slot {
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => Ok(()),
+        AllowAllSlot::Absent => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot cleared or omitted permission config option {COPILOT_ALLOW_ALL_ID:?} (expected {COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_RUNTIME_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Ambiguous => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot emitted ambiguous or duplicate permission config options for {COPILOT_ALLOW_ALL_ID:?}. {COPILOT_RUNTIME_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Present(got) => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot permission config option {COPILOT_ALLOW_ALL_ID:?} changed to {got:?} (expected {COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_RUNTIME_RECOVERY}"
+            ),
+        )),
+    }
+}
+
+pub(super) fn reject_copilot_autopilot_for_non_bypass(
+    required_mode: Option<&str>,
+    current_mode: Option<&str>,
+) -> Result<()> {
+    if required_mode == Some(COPILOT_AUTOPILOT_MODE) || current_mode == Some(COPILOT_AUTOPILOT_MODE)
+    {
+        return Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot mode {COPILOT_AUTOPILOT_MODE:?} enables Allow-All and cannot be used under a non-bypass profile. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn plan_copilot_allow_all_open(
+    policy: &mut CopilotPermissionsPolicy,
+    slot: &AllowAllSlot,
+) -> Result<bool> {
+    match slot {
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
+            *policy = CopilotPermissionsPolicy::Enforced;
+            Ok(false)
+        }
+        AllowAllSlot::Absent => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot did not advertise permission config option {COPILOT_ALLOW_ALL_ID:?}; cannot confirm manual permissions ({COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Ambiguous => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot advertised ambiguous or duplicate permission config options for {COPILOT_ALLOW_ALL_ID:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Present(_) => {
+            *policy = CopilotPermissionsPolicy::Negotiating;
+            Ok(true)
+        }
+    }
+}
+
+pub(super) fn finish_copilot_allow_all_switch(
+    policy: &mut CopilotPermissionsPolicy,
+    slot: &AllowAllSlot,
+) -> Result<()> {
+    match slot {
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
+            *policy = CopilotPermissionsPolicy::Enforced;
+            Ok(())
+        }
+        AllowAllSlot::Ambiguous => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot returned ambiguous permission config options after setting {COPILOT_ALLOW_ALL_ID:?} = {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Absent => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot omitted permission config option {COPILOT_ALLOW_ALL_ID:?} after setting {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Present(got) => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot reported {COPILOT_ALLOW_ALL_ID:?} = {got:?} after requesting {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+    }
+}
+
+pub(super) fn copilot_allow_all_switch_rejected(reason: &str) -> se_types::SeError {
+    failure(
+        "ACP policy",
+        format!(
+            "Copilot refused setting permission config option {COPILOT_ALLOW_ALL_ID:?} to {COPILOT_ALLOW_ALL_OFF:?} ({reason}). {COPILOT_LAUNCH_RECOVERY}"
+        ),
+    )
+}
+
 pub(super) fn format_choices(choices: &[String]) -> String {
     const CAP: usize = 32;
     let shown: Vec<&str> = choices.iter().take(CAP).map(String::as_str).collect();
