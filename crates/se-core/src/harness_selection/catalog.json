@@ -342,6 +342,43 @@
     },
     "package": null
   },
+  "devin": {
+    "title": "Devin",
+    "setup_url": "https://docs.devin.ai/cli",
+    "descriptor": {
+      "driver": "acp-stdio",
+      "command": "devin",
+      "arguments": [
+        "acp",
+        "--process-model",
+        "in-process"
+      ],
+      "model_arguments": [
+        "--model",
+        "{model}"
+      ],
+      "environment": [
+        "DEVIN_MODEL",
+        "DEVIN_REFUSAL_FALLBACK",
+        "DEVIN_SESSIONS_DIR",
+        "DEVIN_SESSION_STORE",
+        "WINDSURF_API_KEY"
+      ],
+      "permissions": {
+        "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": "accept-edits"
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": "accept-edits"
+        }
+      }
+    },
+    "package": null
+  },
   "copilot": {
     "title": "GitHub Copilot",
     "setup_url": "https://docs.github.com/en/copilot/how-tos/copilot-cli",

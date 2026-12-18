@@ -148,8 +148,12 @@ fn decode(bytes: &[u8]) -> Result<Envelope> {
 pub(super) const AUTH_REQUIRED_CODE: i64 = -32000;
 pub(super) const METHOD_NOT_FOUND_CODE: i64 = -32601;
 
-pub(crate) fn is_auth_required_error(err: &se_types::SeError) -> bool {
+pub(super) fn is_auth_required_error(err: &se_types::SeError) -> bool {
     is_protocol_error(err, AUTH_REQUIRED_CODE)
+        && err
+            .body
+            .message()
+            .contains(crate::harness::failure_class::FailureCategory::Authentication.summary())
 }
 
 pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {
@@ -161,11 +165,16 @@ pub(super) fn is_protocol_error(err: &se_types::SeError, code: i64) -> bool {
 fn protocol_error(code: i64, error: &Value) -> se_types::SeError {
     // An agent can echo credentials from a rejected MCP request in its
     // message/data. Classify into a fixed category; never copy raw text.
-    let category = crate::harness::failure_class::classify_rpc_error(
+    let mut category = crate::harness::failure_class::classify_rpc_error(
         code,
         error.get("message").and_then(Value::as_str),
         error.get("data"),
     );
+    if code == AUTH_REQUIRED_CODE
+        && category == crate::harness::failure_class::FailureCategory::General
+    {
+        category = crate::harness::failure_class::FailureCategory::Authentication;
+    }
     let summary = category.summary();
     let mut err = failure(
         "ACP operation",

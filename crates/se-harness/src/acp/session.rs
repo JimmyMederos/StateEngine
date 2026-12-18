@@ -128,6 +128,7 @@ struct State {
     handshake: Handshake,
     agent_name: Option<String>,
     configured_copilot: bool,
+    auth_remedy: Option<&'static str>,
     auth_methods: Vec<String>,
     mode_policy: ModePolicy,
     current_mode: Option<String>,
@@ -244,6 +245,13 @@ impl Session {
         let mut state = self.lock()?;
         ready(&state)?;
         state.configured_copilot = true;
+        Ok(())
+    }
+
+    pub fn set_auth_remedy(&self, remedy: &'static str) -> Result<()> {
+        let mut state = self.lock()?;
+        ready(&state)?;
+        state.auth_remedy = Some(remedy);
         Ok(())
     }
 

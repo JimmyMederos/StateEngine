@@ -238,6 +238,10 @@ impl AcpHarness {
         let servers = self.attach_servers(request, http_mcp, &server_name)?;
         let replay = attach_replay(request)?;
         let auth_methods = session.auth_methods()?;
+        let auth_remedy = open_auth_remedy(request.profile.harness.as_deref(), &auth_methods);
+        if let Some(text) = auth_remedy {
+            session.set_auth_remedy(text)?;
+        }
         let auth_method = select_env_auth_method(&auth_methods, settings);
         let conversation = match session
             .open_with_request(
@@ -256,8 +260,7 @@ impl AcpHarness {
             Ok(conversation) => conversation,
             Err(mut err) => {
                 if is_open_auth_failure(&err)
-                    && let Some(text) =
-                        open_auth_remedy(request.profile.harness.as_deref(), &auth_methods)
+                    && let Some(text) = auth_remedy
                 {
                     err.body = err.body.with_remedy(se_types::Remedy {
                         text: text.into(),

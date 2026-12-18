@@ -160,6 +160,22 @@ StateEngine's MCP permissions.
 Saved repository/user allow rules (`~/.copilot/permissions-config.json`), user and
 repository hooks, plugins, and built-in GitHub MCP servers still apply under `default`
 and `full`, so GitHub Copilot remains unavailable under `locked`.
+For Devin (`devin`) under `default` and `full`, StateEngine launches
+`devin acp --process-model in-process` (keeping the local agent inside the
+StateEngine-managed process tree with no detached background `devin daemon`),
+appends `--model {model}` when a model is saved, passes
+`_meta["cognition.ai/persistOnCreate"] = true` when advertised so idle sessions can be
+resumed via `session/load`, and enforces `mode = "accept-edits"` (Devin's Code mode:
+workspace edits without pausing, shell commands and outside-workspace writes routed
+through ACP `session/request_permission`) via ACP `session/set_mode` on both new and
+resumed sessions so a persisted `bypass` or `smart` mode cannot bypass StateEngine
+permission checks. `DEVIN_PERMISSION_MODE` is intentionally excluded from the forwarded
+environment allowlist. Sign in with `devin auth login` (or
+`devin auth login --force-manual-token-flow` over SSH); unauthenticated sessions fail
+with JSON-RPC `-32000` and surface that recovery command. Devin loads user/project
+rules, skills, plugins, and MCP servers from `~/.config/devin/` and `~/.devin/` and
+auto-approves workspace edits in `accept-edits`, so Devin remains unavailable under
+`locked`.
 For Muse Code (`muse`) under `default` and `full`, StateEngine launches
 `muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
 launcher updates), appends `--model {model}` when a model is saved, and
@@ -262,7 +278,7 @@ disabled, omit `--resume` for a fresh conversation.
 
 `se init --harness NAME` selects `claude`, `codex` or `grapt` without a
 configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
-`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `copilot`, `cursor`, `grok`,
+`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `copilot`, `devin`, `cursor`, `grok`,
 `muse`, `pi`, `omp` or `deepseek`, init detects the installed
 executable and any package entrypoint, then saves the shared protocol descriptor
 automatically. Missing or unreadable installations refuse
@@ -283,7 +299,9 @@ overrides, `CLINE_DIR` and `CLINE_DATA_DIR`, are listed. Likewise `antigravity`
 lists `GEMINI_API_KEY` and its Google Cloud project settings, `copilot` lists
 `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_HOME`, `COPILOT_GH_HOST`,
 `GH_HOST`, `COPILOT_MODEL`, `COPILOT_OFFLINE`, and Copilot's BYOK provider variables
-(`COPILOT_PROVIDERS_CONFIG` and `COPILOT_PROVIDER_*`), `cursor` lists
+(`COPILOT_PROVIDERS_CONFIG` and `COPILOT_PROVIDER_*`), `devin` lists
+`DEVIN_MODEL`, `DEVIN_REFUSAL_FALLBACK`, `DEVIN_SESSIONS_DIR`, `DEVIN_SESSION_STORE`, and
+`WINDSURF_API_KEY`, `cursor` lists
 `CURSOR_API_KEY` and `CURSOR_AUTH_TOKEN`, `grok` lists `XAI_API_KEY`, its
 `GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override,
 `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and

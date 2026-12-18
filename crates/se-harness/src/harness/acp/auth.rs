@@ -93,6 +93,10 @@ pub(super) fn open_auth_remedy(
         Some(
             "Sign in to GitHub Copilot with `copilot login` in your own terminal (or set COPILOT_GITHUB_TOKEN or GH_TOKEN, or configure a BYOK provider with COPILOT_PROVIDER_BASE_URL and COPILOT_MODEL) and restart the host, then retry launch.",
         )
+    } else if harness.is_some_and(|h| h.eq_ignore_ascii_case("devin")) || has("devin-browser") {
+        Some(
+            "Sign in to Devin with `devin auth login` (or `devin auth login --force-manual-token-flow` over SSH) in your own terminal, then retry launch.",
+        )
     } else {
         None
     }
@@ -102,10 +106,8 @@ pub(super) fn is_open_auth_failure(err: &SeError) -> bool {
     let msg = err.body.message();
     msg.starts_with("Cannot read ACP authentication:")
         || (msg.starts_with("Cannot read ACP operation:")
-            && (crate::acp::is_auth_required_error(err)
-                || msg.contains(
-                    crate::harness::failure_class::FailureCategory::Authentication.summary(),
-                )))
+            && msg
+                .contains(crate::harness::failure_class::FailureCategory::Authentication.summary()))
 }
 
 #[cfg(test)]

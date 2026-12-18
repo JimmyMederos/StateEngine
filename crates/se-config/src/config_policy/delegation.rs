@@ -23,6 +23,7 @@ const KNOWN_ACP_HARNESSES: &[&str] = &[
     "copilot",
     "cursor",
     "deepseek",
+    "devin",
     "gemini",
     "goose",
     "grok",

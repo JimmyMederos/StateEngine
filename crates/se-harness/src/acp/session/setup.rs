@@ -188,14 +188,19 @@ impl Session {
                         retry_replay,
                     )
                 }
-                None => (
-                    "session/new",
-                    json!({"cwd":request.cwd,"mcpServers":request.mcp_servers}),
-                    None,
-                    None,
-                    None,
-                    None,
-                ),
+                None => {
+                    let mut params = json!({"cwd":request.cwd,"mcpServers":request.mcp_servers});
+                    if state
+                        .capabilities
+                        .get("_meta")
+                        .and_then(|meta| meta.get("cognition.ai/persistOnCreate"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        params["_meta"] = json!({"cognition.ai/persistOnCreate": true});
+                    }
+                    ("session/new", params, None, None, None, None)
+                }
             };
         let initial_copilot = self.initial_copilot_permissions(&state);
         if initial_copilot == CopilotPermissionsPolicy::Negotiating {
