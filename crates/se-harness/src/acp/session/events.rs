@@ -335,8 +335,8 @@ impl Session {
                 state.available_modes = None;
                 state.mode_mirror = None;
                 state.duplicate_mode_option = false;
-                state.copilot_allow_all = AllowAllSlot::Absent;
-                state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
+                state.manual_approval = ManualApprovalSlot::Absent;
+                state.manual_permissions = ManualPermissionsPolicy::Unconstrained;
                 state.thought_level = SelectOptionSlot::Absent;
                 state.model_option = SelectOptionSlot::Absent;
                 state.selected_model = None;
@@ -380,7 +380,7 @@ impl Session {
                 if result.get("configOptions").is_some_and(|v| {
                     !v.is_null()
                         || state.mode_mirror.is_some()
-                        || state.copilot_permissions != CopilotPermissionsPolicy::Unconstrained
+                        || state.manual_permissions != ManualPermissionsPolicy::Unconstrained
                 }) {
                     let _ = update_config_options(
                         &mut state,

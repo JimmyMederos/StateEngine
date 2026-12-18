@@ -62,43 +62,86 @@ pub(super) fn select_env_auth_method(
     crate::acp::OpenAuth::None
 }
 
+fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Option<&'static str> {
+    if let Some(name) = harness {
+        if name == "antigravity" {
+            return Some("antigravity");
+        } else if name == "grok" {
+            return Some("grok");
+        } else if name == "hermes" {
+            return Some("hermes");
+        } else if name == "muse" {
+            return Some("muse");
+        } else if name == "omp" {
+            return Some("omp");
+        } else if name.eq_ignore_ascii_case("copilot") {
+            return Some("copilot");
+        } else if name.eq_ignore_ascii_case("devin") {
+            return Some("devin");
+        } else if name.eq_ignore_ascii_case("cline") {
+            return Some("cline");
+        }
+    }
+    let has = |id: &str| advertised.iter().any(|a| a == id);
+    if has("oauth-personal") && has("gemini-api-key") && has("agent-platform") {
+        Some("antigravity")
+    } else if has("grok.com") || has("xai.api_key") {
+        Some("grok")
+    } else if has("hermes-setup") {
+        Some("hermes")
+    } else if has("muse-login") {
+        Some("muse")
+    } else if has("copilot-login") {
+        Some("copilot")
+    } else if has("devin-browser") {
+        Some("devin")
+    } else if has("cline") || has("cline-pass") {
+        Some("cline")
+    } else {
+        None
+    }
+}
+
 pub(super) fn open_auth_remedy(
     harness: Option<&str>,
     advertised: &[String],
+    forwarded_env: &[String],
 ) -> Option<&'static str> {
-    let has = |id: &str| advertised.iter().any(|a| a == id);
-    if harness == Some("antigravity")
-        || (has("oauth-personal") && has("gemini-api-key") && has("agent-platform"))
-    {
-        Some(
+    match canonical_auth_harness(harness, advertised)? {
+        "antigravity" => Some(
             "Sign in to Antigravity with `agy login` (or `agy acp --login` over SSH) in your own terminal, or set GEMINI_API_KEY (or AGY_ADC_AUTH=true with GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION) and restart the host, then retry launch.",
-        )
-    } else if harness == Some("grok") || has("grok.com") || has("xai.api_key") {
-        Some(
+        ),
+        "grok" => Some(
             "Sign in to Grok with `grok login` in your own terminal, or set XAI_API_KEY and restart the host, then retry launch.",
-        )
-    } else if harness == Some("hermes") || has("hermes-setup") {
-        Some(
+        ),
+        "hermes" => Some(
             "Configure a provider for Hermes with `hermes model` (or `hermes acp --setup`) in your own terminal, or set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY (or another provider key forwarded in [harnesses.hermes].environment) and restart the host, then retry launch.",
-        )
-    } else if harness == Some("muse") || has("muse-login") {
-        Some(
+        ),
+        "muse" => Some(
             "Sign in to Muse Code with `muse login` (or `muse auth set --api-key-stdin`) in your own terminal, or set META_API_KEY and restart the host, then retry launch.",
-        )
-    } else if harness == Some("omp") {
-        Some(
+        ),
+        "omp" => Some(
             "Sign in to Oh My Pi with `omp login` (or `omp setup`) in your own terminal, or set ANTHROPIC_API_KEY, ANTHROPIC_OAUTH_TOKEN, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, XAI_API_KEY, or DEEPSEEK_API_KEY (or another provider key forwarded in [harnesses.omp].environment) and restart the host, then retry launch.",
-        )
-    } else if harness.is_some_and(|h| h.eq_ignore_ascii_case("copilot")) || has("copilot-login") {
-        Some(
+        ),
+        "copilot" => Some(
             "Sign in to GitHub Copilot with `copilot login` in your own terminal (or set COPILOT_GITHUB_TOKEN or GH_TOKEN, or configure a BYOK provider with COPILOT_PROVIDER_BASE_URL and COPILOT_MODEL) and restart the host, then retry launch.",
-        )
-    } else if harness.is_some_and(|h| h.eq_ignore_ascii_case("devin")) || has("devin-browser") {
-        Some(
+        ),
+        "devin" => Some(
             "Sign in to Devin with `devin auth login` (or `devin auth login --force-manual-token-flow` over SSH) in your own terminal, then retry launch.",
-        )
-    } else {
-        None
+        ),
+        "cline" => {
+            if forwarded_env
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("CLINE_API_KEY"))
+            {
+                Some(
+                    "Sign in to Cline with `cline auth` in your own terminal (or set CLINE_API_KEY and restart the host), then retry launch.",
+                )
+            } else {
+                Some("Sign in to Cline with `cline auth` in your own terminal, then retry launch.")
+            }
+        }
+        _ => None,
     }
 }
 
@@ -148,5 +191,15 @@ mod tests {
             select_env_auth_method(&["xai.api_key".into(), "grok.com".into()], &settings),
             crate::acp::OpenAuth::Advertised("xai.api_key")
         );
+    }
+
+    #[test]
+    fn configured_cline_remedy_wins_over_conflicting_advertised_auth_methods() {
+        let adv = vec!["copilot-login".into()];
+        let no_key = open_auth_remedy(Some("cline"), &adv, &[]).unwrap_or("");
+        assert!(no_key.contains("cline auth") && !no_key.contains("CLINE_API_KEY"));
+        let with_key =
+            open_auth_remedy(Some("cline"), &adv, &["CLINE_API_KEY".into()]).unwrap_or("");
+        assert!(with_key.contains("cline auth") && with_key.contains("CLINE_API_KEY"));
     }
 }

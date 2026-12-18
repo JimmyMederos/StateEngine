@@ -139,7 +139,8 @@ pub(super) fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> 
             }
         }
     }
-    if state.copilot_permissions == CopilotPermissionsPolicy::Enforced
+    if state.manual_permissions
+        == ManualPermissionsPolicy::Enforced(ManualApprovalKind::CopilotAllowAll)
         && mode == Some(crate::acp::config_options::COPILOT_AUTOPILOT_MODE)
     {
         return Err(mode_err(format!(
@@ -235,27 +236,26 @@ pub(super) fn finish_mode_switch(
     Ok(())
 }
 
-fn update_copilot_allow_all(
+fn update_manual_approval(
     state: &mut State,
     options: Option<&[Value]>,
     policy: ModeOptionPolicy,
 ) -> Result<()> {
-    if !state.is_copilot_agent() {
+    let Some(kind) = state.manual_approval_kind() else {
         return Ok(());
-    }
-    let observed = options.map_or(
-        AllowAllSlot::Absent,
-        crate::acp::config_options::parse_allow_all,
-    );
-    crate::acp::config_options::record_allow_all(
-        state.copilot_permissions,
-        &mut state.copilot_allow_all,
+    };
+    let observed = options.map_or(ManualApprovalSlot::Absent, |items| {
+        crate::acp::config_options::parse_manual_approval(kind, items)
+    });
+    crate::acp::config_options::record_manual_approval(
+        state.manual_permissions,
+        &mut state.manual_approval,
         observed,
     );
     if policy == ModeOptionPolicy::Enforce {
-        crate::acp::config_options::observe_allow_all(
-            state.copilot_permissions,
-            &state.copilot_allow_all,
+        crate::acp::config_options::observe_manual_approval(
+            state.manual_permissions,
+            &state.manual_approval,
         )?;
     }
     Ok(())
@@ -276,7 +276,7 @@ pub(super) fn update_config_options(
                 if let Some(selected) = state.selected_model.as_mut() {
                     selected.observed = None;
                 }
-                update_copilot_allow_all(state, None, policy)?;
+                update_manual_approval(state, None, policy)?;
                 if policy == ModeOptionPolicy::Enforce
                     && let Some(active) = state.mode_mirror.as_ref()
                 {
@@ -287,7 +287,7 @@ pub(super) fn update_config_options(
         }
     };
     let (found_thought, found_model) = parse_select_options(options);
-    update_copilot_allow_all(state, Some(options), policy)?;
+    update_manual_approval(state, Some(options), policy)?;
     let track_hermes_edit = state.is_hermes_agent() || state.mode_mirror.is_some();
     let hermes_id = ModeMirror::HermesEditApproval.id();
     let mut found_mode = ConfigModeOption::Absent;
@@ -322,7 +322,9 @@ pub(super) fn update_config_options(
         if policy == ModeOptionPolicy::Enforce {
             match &mut state.mode_policy {
                 ModePolicy::Unconstrained => {
-                    if state.copilot_permissions == CopilotPermissionsPolicy::Enforced {
+                    if state.manual_permissions
+                        == ManualPermissionsPolicy::Enforced(ManualApprovalKind::CopilotAllowAll)
+                    {
                         return Err(mode_err(format!(
                             "Copilot emitted duplicate mode config options under a non-bypass profile. {MODE_RUNTIME_RECOVERY}"
                         )));

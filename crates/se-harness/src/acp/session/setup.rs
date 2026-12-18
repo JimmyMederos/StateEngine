@@ -123,7 +123,7 @@ impl Session {
             self.enforce_required_mode(required, &conversation, &cx, until)
                 .await?;
         }
-        self.enforce_copilot_manual_permissions(target_mode.as_deref(), &conversation, &cx, until)
+        self.enforce_manual_permissions(target_mode.as_deref(), &conversation, &cx, until)
             .await?;
         Ok(conversation)
     }
@@ -202,8 +202,10 @@ impl Session {
                     ("session/new", params, None, None, None, None)
                 }
             };
-        let initial_copilot = self.initial_copilot_permissions(&state);
-        if initial_copilot == CopilotPermissionsPolicy::Negotiating {
+        let initial_manual = self.initial_manual_permissions(&state);
+        if initial_manual
+            == ManualPermissionsPolicy::Negotiating(ManualApprovalKind::CopilotAllowAll)
+        {
             crate::acp::config_options::reject_copilot_autopilot_for_non_bypass(
                 (!request.required_mode.is_empty()).then_some(request.required_mode),
                 None,
@@ -211,7 +213,7 @@ impl Session {
         }
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
-        reset_open_negotiation(&mut state, initial_copilot);
+        reset_open_negotiation(&mut state, initial_manual);
         state.open = OpenPhase::Opening {
             provisional_conversation,
             loading,
@@ -226,11 +228,13 @@ impl Session {
         })
     }
 
-    fn initial_copilot_permissions(&self, state: &State) -> CopilotPermissionsPolicy {
-        if !matches!(self.policy, PermissionPolicy::NeverAsk) && state.is_copilot_agent() {
-            CopilotPermissionsPolicy::Negotiating
+    fn initial_manual_permissions(&self, state: &State) -> ManualPermissionsPolicy {
+        if !matches!(self.policy, PermissionPolicy::NeverAsk)
+            && let Some(kind) = state.manual_approval_kind()
+        {
+            ManualPermissionsPolicy::Negotiating(kind)
         } else {
-            CopilotPermissionsPolicy::Unconstrained
+            ManualPermissionsPolicy::Unconstrained
         }
     }
 
@@ -238,7 +242,7 @@ impl Session {
         let mut state = self.lock()?;
         if matches!(state.open, OpenPhase::Opening { .. }) {
             state.open = OpenPhase::Idle;
-            reset_open_negotiation(&mut state, CopilotPermissionsPolicy::Unconstrained);
+            reset_open_negotiation(&mut state, ManualPermissionsPolicy::Unconstrained);
         }
         Ok(())
     }
@@ -284,8 +288,8 @@ impl Session {
         {
             let mut state = self.lock()?;
             ready(&state)?;
-            let initial_copilot = self.initial_copilot_permissions(&state);
-            reset_open_negotiation(&mut state, initial_copilot);
+            let initial_manual = self.initial_manual_permissions(&state);
+            reset_open_negotiation(&mut state, initial_manual);
             state.open = OpenPhase::Opening {
                 provisional_conversation: prepared.previous_id,
                 loading: prepared.retry_replay.map(normalize_expected),
@@ -399,7 +403,7 @@ impl Session {
         }
     }
 
-    async fn enforce_copilot_manual_permissions(
+    async fn enforce_manual_permissions(
         &self,
         required_mode: Option<&str>,
         conversation: &str,
@@ -410,28 +414,30 @@ impl Session {
         if matches!(self.policy, PermissionPolicy::NeverAsk) {
             return Ok(());
         }
-        let needs_switch = {
+        let (kind, needs_switch) = {
             let mut state = self.lock()?;
             ready(&state)?;
-            if !state.is_copilot_agent() {
+            let Some(kind) = state.manual_approval_kind() else {
                 return Ok(());
+            };
+            if kind == ManualApprovalKind::CopilotAllowAll {
+                if state.duplicate_mode_option {
+                    drop(state);
+                    return Err(self.fail_and_return(mode_err(format!(
+                        "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
+                    ))));
+                }
+                if let Err(err) = co::reject_copilot_autopilot_for_non_bypass(
+                    required_mode,
+                    state.current_mode.as_deref(),
+                ) {
+                    drop(state);
+                    return Err(self.fail_and_return(err));
+                }
             }
-            if state.duplicate_mode_option {
-                drop(state);
-                return Err(self.fail_and_return(mode_err(format!(
-                    "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
-                ))));
-            }
-            if let Err(err) = co::reject_copilot_autopilot_for_non_bypass(
-                required_mode,
-                state.current_mode.as_deref(),
-            ) {
-                drop(state);
-                return Err(self.fail_and_return(err));
-            }
-            let slot = state.copilot_allow_all.clone();
-            match co::plan_copilot_allow_all_open(&mut state.copilot_permissions, &slot) {
-                Ok(switch) => switch,
+            let slot = state.manual_approval.clone();
+            match co::plan_manual_approval_open(kind, &mut state.manual_permissions, &slot) {
+                Ok(switch) => (kind, switch),
                 Err(err) => {
                     drop(state);
                     return Err(self.fail_and_return(err));
@@ -442,12 +448,15 @@ impl Session {
             return Ok(());
         }
         let set_cx = remaining(cx, until).map_err(|err| self.fail_and_return(err))?;
-        let params = json!({"sessionId": conversation, "configId": co::COPILOT_ALLOW_ALL_ID, "value": co::COPILOT_ALLOW_ALL_OFF});
+        let params = json!({"sessionId": conversation, "configId": kind.config_id(), "value": kind.expected_value()});
         self.connection
             .request("session/set_config_option", params, set_cx)
             .await
             .map_err(|err| {
-                self.fail_and_return(co::copilot_allow_all_switch_rejected(&err.body.message()))
+                self.fail_and_return(co::manual_approval_switch_rejected(
+                    kind,
+                    &err.body.message(),
+                ))
             })?;
         self.synchronize(until)
             .await
@@ -455,20 +464,24 @@ impl Session {
         let outcome = {
             let mut state = self.lock()?;
             ready(&state)?;
-            if state.duplicate_mode_option {
-                Err(mode_err(format!(
-                    "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
-                )))
+            let copilot_ok = if kind == ManualApprovalKind::CopilotAllowAll {
+                if state.duplicate_mode_option {
+                    Err(mode_err(format!(
+                        "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
+                    )))
+                } else {
+                    co::reject_copilot_autopilot_for_non_bypass(
+                        required_mode,
+                        state.current_mode.as_deref(),
+                    )
+                }
             } else {
-                co::reject_copilot_autopilot_for_non_bypass(
-                    required_mode,
-                    state.current_mode.as_deref(),
-                )
-                .and_then(|()| {
-                    let slot = state.copilot_allow_all.clone();
-                    co::finish_copilot_allow_all_switch(&mut state.copilot_permissions, &slot)
-                })
-            }
+                Ok(())
+            };
+            copilot_ok.and_then(|()| {
+                let slot = state.manual_approval.clone();
+                co::finish_manual_approval_switch(kind, &mut state.manual_permissions, &slot)
+            })
         };
         outcome.map_err(|err| self.fail_and_return(err))
     }
@@ -631,10 +644,10 @@ impl Session {
     }
 }
 
-fn reset_open_negotiation(state: &mut State, copilot_permissions: CopilotPermissionsPolicy) {
+fn reset_open_negotiation(state: &mut State, manual_permissions: ManualPermissionsPolicy) {
     state.current_mode = None;
     state.mode_mirror = None;
     state.duplicate_mode_option = false;
-    state.copilot_allow_all = crate::acp::config_options::AllowAllSlot::Absent;
-    state.copilot_permissions = copilot_permissions;
+    state.manual_approval = ManualApprovalSlot::Absent;
+    state.manual_permissions = manual_permissions;
 }

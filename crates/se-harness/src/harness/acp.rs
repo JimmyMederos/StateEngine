@@ -222,13 +222,12 @@ impl AcpHarness {
         remaining: &impl Fn() -> CallContext,
     ) -> Result<String> {
         let http_mcp = session.supports_http_mcp(settings.unadvertised_http_mcp)?;
-        if request
-            .profile
-            .harness
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
-        {
-            session.mark_configured_copilot()?;
+        if let Some(name) = request.profile.harness.as_deref() {
+            if name.eq_ignore_ascii_case("copilot") {
+                session.mark_configured_copilot()?;
+            } else if name.eq_ignore_ascii_case("cline") {
+                session.mark_configured_cline()?;
+            }
         }
         let server_name = if session.is_copilot()? {
             format!("stateengine_{:08x}", uuid::Uuid::new_v4().as_u128() as u32)
@@ -238,7 +237,11 @@ impl AcpHarness {
         let servers = self.attach_servers(request, http_mcp, &server_name)?;
         let replay = attach_replay(request)?;
         let auth_methods = session.auth_methods()?;
-        let auth_remedy = open_auth_remedy(request.profile.harness.as_deref(), &auth_methods);
+        let auth_remedy = open_auth_remedy(
+            request.profile.harness.as_deref(),
+            &auth_methods,
+            &settings.environment,
+        );
         if let Some(text) = auth_remedy {
             session.set_auth_remedy(text)?;
         }
