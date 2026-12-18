@@ -67,6 +67,14 @@ fn acp_rpc_errors_classify_quota_auth_and_protocol_without_echoing_secrets() {
     );
     assert_eq!(auth, FailureCategory::Authentication);
     assert_eq!(
+        classify_rpc_error(
+            -32000,
+            Some("Please log in to use Devin. Use `/login` to authenticate again."),
+            None,
+        ),
+        FailureCategory::Authentication
+    );
+    assert_eq!(
         classify_rpc_error(-32601, Some("Method not found"), None),
         FailureCategory::ProtocolError
     );

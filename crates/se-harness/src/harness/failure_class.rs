@@ -378,6 +378,7 @@ pub fn classify_rpc_error(
         }
     }
     match code {
+        -32000 => FailureCategory::Authentication,
         -32700 | -32600 | -32601 | -32602 => FailureCategory::ProtocolError,
         _ => FailureCategory::General,
     }

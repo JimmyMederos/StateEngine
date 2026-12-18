@@ -177,8 +177,6 @@ while True:
     rid = msg.get("id")
     method = msg.get("method")
     params = msg.get("params") or {}
-    if method:
-        record(method, params)
     if method == "initialize":
         send({
             "jsonrpc": "2.0",
@@ -196,6 +194,10 @@ while True:
         })
     elif method == "session/new":
         cwd_bound = params.get("cwd", "")
+        record("session/new", {
+            "persist_on_create": (params.get("_meta") or {}).get("cognition.ai/persistOnCreate"),
+            "mcp_server_names": [s.get("name") for s in (params.get("mcpServers") or []) if isinstance(s, dict)],
+        })
         send({"jsonrpc": "2.0", "method": "_cognition.ai/mcp/serversChanged", "params": {}})
         send({
             "jsonrpc": "2.0",
@@ -229,6 +231,7 @@ while True:
     elif method == "session/set_mode":
         mode = params.get("modeId", mode)
         sid = params.get("sessionId", "devin-session-1")
+        record("session/set_mode", {"modeId": mode})
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -560,10 +563,7 @@ fn assert_devin_trace(trace: &Path) -> Check {
         .iter()
         .find(|v| v["kind"] == "session/new")
         .ok_or("missing session/new")?;
-    assert_eq!(
-        new_req["payload"]["_meta"]["cognition.ai/persistOnCreate"],
-        true
-    );
+    assert_eq!(new_req["payload"]["persist_on_create"], true);
     let set_modes: Vec<&Value> = lines
         .iter()
         .filter(|v| v["kind"] == "session/set_mode")
@@ -630,6 +630,10 @@ fn devin_unauthenticated_prompt_32000_surfaces_login_remedy() -> Check {
         }
         thread::sleep(Duration::from_millis(120));
     };
+    assert!(
+        combined.contains("authentication-required"),
+        "expected authentication-required activity, got: {combined}"
+    );
     assert!(
         combined.contains("devin auth login") && combined.contains("--force-manual-token-flow"),
         "expected Devin login remedy, got: {combined}"

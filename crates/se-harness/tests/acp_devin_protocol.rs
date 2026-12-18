@@ -294,6 +294,12 @@ async fn devin_resume_resets_bypass_and_prompt_32000_attaches_login_remedy() -> 
     }))?;
     offer.await??;
     let fail = wait_for_failure(&s1).await?;
+    assert!(
+        fail.message()
+            .contains("authentication or sign-in required"),
+        "expected Authentication summary, got: {}",
+        fail.message()
+    );
     let remedy = fail.remedy(&se_types::RenderCx::default())?;
     assert!(
         remedy.text.contains("devin auth login")
