@@ -350,16 +350,30 @@ pub(super) const COPILOT_ALLOW_ALL_ID: &str = "allow_all";
 pub(super) const COPILOT_ALLOW_ALL_OFF: &str = "off";
 const CLINE_AUTO_APPROVE_ID: &str = "auto_approve";
 const CLINE_AUTO_APPROVE_OFF: &str = "false";
+const AMP_EXECUTION_ENV_ID: &str = "execution-environment";
+const AMP_EXECUTION_ENV_LOCAL: &str = "local";
+const AMP_PERMISSION_ID: &str = "permission";
+const AMP_PERMISSION_DEFAULT: &str = "default";
+
+const COPILOT_REQUIRED: &[(&str, &str)] = &[(COPILOT_ALLOW_ALL_ID, COPILOT_ALLOW_ALL_OFF)];
+const CLINE_REQUIRED: &[(&str, &str)] = &[(CLINE_AUTO_APPROVE_ID, CLINE_AUTO_APPROVE_OFF)];
+const AMP_REQUIRED: &[(&str, &str)] = &[
+    (AMP_EXECUTION_ENV_ID, AMP_EXECUTION_ENV_LOCAL),
+    (AMP_PERMISSION_ID, AMP_PERMISSION_DEFAULT),
+];
 
 const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permissions (allow_all = off). In [harnesses.copilot.permissions.PROFILE], set mode to \"https://agentclientprotocol.com/protocol/session-modes#agent\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
 const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
 const CLINE_LAUNCH_RECOVERY: &str = "Ensure Cline allows manual tool approval (auto_approve = false; pass --auto-approve false and avoid --yolo). In [harnesses.cline.permissions.PROFILE], set mode to \"act\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
 const CLINE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Keep --auto-approve false in [harnesses.cline] or select a named bypass profile for the next launch.";
+const AMP_LAUNCH_RECOVERY: &str = "Ensure Amp ACP exposes execution-environment = \"local\" and permission = \"default\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
+const AMP_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Keep Amp on local execution and default permissions (or select a named bypass profile) for the next launch.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ManualApprovalKind {
     CopilotAllowAll,
     ClineAutoApprove,
+    AmpLocalDefault,
 }
 
 impl ManualApprovalKind {
@@ -367,20 +381,15 @@ impl ManualApprovalKind {
         match self {
             Self::CopilotAllowAll => "Copilot",
             Self::ClineAutoApprove => "Cline",
+            Self::AmpLocalDefault => "Amp",
         }
     }
 
-    pub(super) const fn config_id(self) -> &'static str {
+    pub(super) const fn required_settings(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::CopilotAllowAll => COPILOT_ALLOW_ALL_ID,
-            Self::ClineAutoApprove => CLINE_AUTO_APPROVE_ID,
-        }
-    }
-
-    pub(super) const fn expected_value(self) -> &'static str {
-        match self {
-            Self::CopilotAllowAll => COPILOT_ALLOW_ALL_OFF,
-            Self::ClineAutoApprove => CLINE_AUTO_APPROVE_OFF,
+            Self::CopilotAllowAll => COPILOT_REQUIRED,
+            Self::ClineAutoApprove => CLINE_REQUIRED,
+            Self::AmpLocalDefault => AMP_REQUIRED,
         }
     }
 
@@ -388,6 +397,7 @@ impl ManualApprovalKind {
         match self {
             Self::CopilotAllowAll => COPILOT_LAUNCH_RECOVERY,
             Self::ClineAutoApprove => CLINE_LAUNCH_RECOVERY,
+            Self::AmpLocalDefault => AMP_LAUNCH_RECOVERY,
         }
     }
 
@@ -395,6 +405,7 @@ impl ManualApprovalKind {
         match self {
             Self::CopilotAllowAll => COPILOT_RUNTIME_RECOVERY,
             Self::ClineAutoApprove => CLINE_RUNTIME_RECOVERY,
+            Self::AmpLocalDefault => AMP_RUNTIME_RECOVERY,
         }
     }
 }
@@ -404,7 +415,7 @@ pub(super) enum ManualApprovalSlot {
     #[default]
     Absent,
     Ambiguous,
-    Present(Option<String>),
+    Present(Vec<Option<String>>),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -422,6 +433,7 @@ pub(super) fn parse_manual_approval(
     match kind {
         ManualApprovalKind::CopilotAllowAll => parse_copilot_allow_all(options),
         ManualApprovalKind::ClineAutoApprove => parse_cline_auto_approve(options),
+        ManualApprovalKind::AmpLocalDefault => parse_amp_local_default(options),
     }
 }
 
@@ -448,7 +460,7 @@ fn parse_copilot_allow_all(options: &[Value]) -> ManualApprovalSlot {
     }
     match found {
         None => ManualApprovalSlot::Absent,
-        Some(value) => ManualApprovalSlot::Present(value),
+        Some(value) => ManualApprovalSlot::Present(vec![value]),
     }
 }
 
@@ -479,7 +491,47 @@ fn parse_cline_auto_approve(options: &[Value]) -> ManualApprovalSlot {
     }
     match found {
         None => ManualApprovalSlot::Absent,
-        Some(value) => ManualApprovalSlot::Present(Some(value)),
+        Some(value) => ManualApprovalSlot::Present(vec![Some(value)]),
+    }
+}
+
+fn parse_amp_local_default(options: &[Value]) -> ManualApprovalSlot {
+    let dups = duplicate_option_ids(options);
+    let mut exec_env: Option<String> = None;
+    let mut perm: Option<String> = None;
+    for entry in options {
+        let id = entry.get("id").and_then(Value::as_str);
+        let category = entry.get("category").and_then(Value::as_str);
+        if category == Some("permissions") || (category == Some("mode") && id.is_none()) {
+            return ManualApprovalSlot::Ambiguous;
+        }
+        let target = match id {
+            Some(AMP_EXECUTION_ENV_ID) => &mut exec_env,
+            Some(AMP_PERMISSION_ID) => &mut perm,
+            _ if category == Some("mode") => return ManualApprovalSlot::Ambiguous,
+            _ => continue,
+        };
+        let Some(id_str) = id else {
+            return ManualApprovalSlot::Ambiguous;
+        };
+        if target.is_some()
+            || dups.contains(id_str)
+            || entry.get("type").and_then(Value::as_str) != Some("select")
+        {
+            return ManualApprovalSlot::Ambiguous;
+        }
+        let Some(current) = entry
+            .get("currentValue")
+            .and_then(Value::as_str)
+            .and_then(|v| valid_id(v).ok())
+        else {
+            return ManualApprovalSlot::Ambiguous;
+        };
+        *target = Some(current.to_owned());
+    }
+    match (exec_env, perm) {
+        (Some(env), Some(mode)) => ManualApprovalSlot::Present(vec![Some(env), Some(mode)]),
+        _ => ManualApprovalSlot::Absent,
     }
 }
 
@@ -499,6 +551,27 @@ pub(super) fn record_manual_approval(
     *slot = observed;
 }
 
+fn first_mismatch<'a>(
+    required: &[(&'static str, &'static str)],
+    values: &'a [Option<String>],
+) -> Option<(&'static str, &'static str, Option<&'a str>)> {
+    required
+        .iter()
+        .enumerate()
+        .find_map(|(idx, &(id, expected))| {
+            let got = values.get(idx).and_then(Option::as_deref);
+            (got != Some(expected)).then_some((id, expected, got))
+        })
+}
+
+fn format_required_settings(required: &[(&str, &str)]) -> String {
+    required
+        .iter()
+        .map(|(id, expected)| format!("{id:?} = {expected:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(super) fn observe_manual_approval(
     policy: ManualPermissionsPolicy,
     slot: &ManualApprovalSlot,
@@ -506,32 +579,33 @@ pub(super) fn observe_manual_approval(
     let ManualPermissionsPolicy::Enforced(kind) = policy else {
         return Ok(());
     };
-    let (title, id, expected, recovery) = (
+    let (title, required, recovery) = (
         kind.title(),
-        kind.config_id(),
-        kind.expected_value(),
+        kind.required_settings(),
         kind.runtime_recovery(),
     );
+    let summary = format_required_settings(required);
     match slot {
-        ManualApprovalSlot::Present(Some(value)) if value == expected => Ok(()),
+        ManualApprovalSlot::Present(values) if first_mismatch(required, values).is_none() => Ok(()),
         ManualApprovalSlot::Absent => Err(failure(
             "ACP policy",
-            format!(
-                "{title} cleared or omitted permission config option {id:?} (expected {expected:?}). {recovery}"
-            ),
+            format!("{title} cleared or omitted required config options ({summary}). {recovery}"),
         )),
         ManualApprovalSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
-                "{title} emitted ambiguous or duplicate permission config options for {id:?}. {recovery}"
+                "{title} emitted ambiguous or duplicate permission config options ({summary}). {recovery}"
             ),
         )),
-        ManualApprovalSlot::Present(got) => Err(failure(
-            "ACP policy",
-            format!(
-                "{title} permission config option {id:?} changed to {got:?} (expected {expected:?}). {recovery}"
-            ),
-        )),
+        ManualApprovalSlot::Present(values) => {
+            let (id, expected, got) = first_mismatch(required, values).unwrap_or(("", "", None));
+            Err(failure(
+                "ACP policy",
+                format!(
+                    "{title} permission config option {id:?} changed to {got:?} (expected {expected:?}). {recovery}"
+                ),
+            ))
+        }
     }
 }
 
@@ -555,34 +629,42 @@ pub(super) fn plan_manual_approval_open(
     kind: ManualApprovalKind,
     policy: &mut ManualPermissionsPolicy,
     slot: &ManualApprovalSlot,
-) -> Result<bool> {
-    let (title, id, expected, recovery) = (
+) -> Result<Vec<(&'static str, &'static str)>> {
+    let (title, required, recovery) = (
         kind.title(),
-        kind.config_id(),
-        kind.expected_value(),
+        kind.required_settings(),
         kind.launch_recovery(),
     );
+    let summary = format_required_settings(required);
     match slot {
-        ManualApprovalSlot::Present(Some(value)) if value == expected => {
-            *policy = ManualPermissionsPolicy::Enforced(kind);
-            Ok(false)
+        ManualApprovalSlot::Present(values) => {
+            let switches: Vec<(&'static str, &'static str)> = required
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &(id, expected))| {
+                    let got = values.get(idx).and_then(Option::as_deref);
+                    (got != Some(expected)).then_some((id, expected))
+                })
+                .collect();
+            if switches.is_empty() {
+                *policy = ManualPermissionsPolicy::Enforced(kind);
+            } else {
+                *policy = ManualPermissionsPolicy::Negotiating(kind);
+            }
+            Ok(switches)
         }
         ManualApprovalSlot::Absent => Err(failure(
             "ACP policy",
             format!(
-                "{title} did not advertise permission config option {id:?}; cannot confirm manual permissions ({expected:?}). {recovery}"
+                "{title} did not advertise required permission config options ({summary}). {recovery}"
             ),
         )),
         ManualApprovalSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
-                "{title} advertised ambiguous or duplicate permission config options for {id:?}. {recovery}"
+                "{title} advertised ambiguous or duplicate permission config options ({summary}). {recovery}"
             ),
         )),
-        ManualApprovalSlot::Present(_) => {
-            *policy = ManualPermissionsPolicy::Negotiating(kind);
-            Ok(true)
-        }
     }
 }
 
@@ -591,38 +673,45 @@ pub(super) fn finish_manual_approval_switch(
     policy: &mut ManualPermissionsPolicy,
     slot: &ManualApprovalSlot,
 ) -> Result<()> {
-    let (title, id, expected, recovery) = (
+    let (title, required, recovery) = (
         kind.title(),
-        kind.config_id(),
-        kind.expected_value(),
+        kind.required_settings(),
         kind.launch_recovery(),
     );
+    let summary = format_required_settings(required);
     match slot {
-        ManualApprovalSlot::Present(Some(value)) if value == expected => {
+        ManualApprovalSlot::Present(values) if first_mismatch(required, values).is_none() => {
             *policy = ManualPermissionsPolicy::Enforced(kind);
             Ok(())
         }
         ManualApprovalSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
-                "{title} returned ambiguous permission config options after setting {id:?} = {expected:?}. {recovery}"
+                "{title} returned ambiguous permission config options after setting {summary}. {recovery}"
             ),
         )),
         ManualApprovalSlot::Absent => Err(failure(
             "ACP policy",
             format!(
-                "{title} omitted permission config option {id:?} after setting {expected:?}. {recovery}"
+                "{title} omitted required permission config options after setting {summary}. {recovery}"
             ),
         )),
-        ManualApprovalSlot::Present(got) => Err(failure(
-            "ACP policy",
-            format!("{title} reported {id:?} = {got:?} after requesting {expected:?}. {recovery}"),
-        )),
+        ManualApprovalSlot::Present(values) => {
+            let (id, expected, got) = first_mismatch(required, values).unwrap_or(("", "", None));
+            Err(failure(
+                "ACP policy",
+                format!(
+                    "{title} reported {id:?} = {got:?} after requesting {expected:?}. {recovery}"
+                ),
+            ))
+        }
     }
 }
 
 pub(super) fn manual_approval_switch_rejected(
     kind: ManualApprovalKind,
+    config_id: &str,
+    expected: &str,
     reason: &str,
 ) -> se_types::SeError {
     failure(
@@ -630,8 +719,8 @@ pub(super) fn manual_approval_switch_rejected(
         format!(
             "{} refused setting permission config option {:?} to {:?} ({reason}). {}",
             kind.title(),
-            kind.config_id(),
-            kind.expected_value(),
+            config_id,
+            expected,
             kind.launch_recovery()
         ),
     )

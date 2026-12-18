@@ -414,7 +414,7 @@ impl Session {
         if matches!(self.policy, PermissionPolicy::NeverAsk) {
             return Ok(());
         }
-        let (kind, needs_switch) = {
+        let (kind, switches) = {
             let mut state = self.lock()?;
             ready(&state)?;
             let Some(kind) = state.manual_approval_kind() else {
@@ -437,27 +437,32 @@ impl Session {
             }
             let slot = state.manual_approval.clone();
             match co::plan_manual_approval_open(kind, &mut state.manual_permissions, &slot) {
-                Ok(switch) => (kind, switch),
+                Ok(switches) => (kind, switches),
                 Err(err) => {
                     drop(state);
                     return Err(self.fail_and_return(err));
                 }
             }
         };
-        if !needs_switch {
+        if switches.is_empty() {
             return Ok(());
         }
-        let set_cx = remaining(cx, until).map_err(|err| self.fail_and_return(err))?;
-        let params = json!({"sessionId": conversation, "configId": kind.config_id(), "value": kind.expected_value()});
-        self.connection
-            .request("session/set_config_option", params, set_cx)
-            .await
-            .map_err(|err| {
-                self.fail_and_return(co::manual_approval_switch_rejected(
-                    kind,
-                    &err.body.message(),
-                ))
-            })?;
+        for (config_id, expected) in switches {
+            let set_cx = remaining(cx, until).map_err(|err| self.fail_and_return(err))?;
+            let params =
+                json!({"sessionId": conversation, "configId": config_id, "value": expected});
+            self.connection
+                .request("session/set_config_option", params, set_cx)
+                .await
+                .map_err(|err| {
+                    self.fail_and_return(co::manual_approval_switch_rejected(
+                        kind,
+                        config_id,
+                        expected,
+                        &err.body.message(),
+                    ))
+                })?;
+        }
         self.synchronize(until)
             .await
             .map_err(|err| self.fail_and_return(err))?;

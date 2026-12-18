@@ -17,6 +17,7 @@ pub const DEFAULT_MAX_DEPTH: u32 = 2;
 pub const MAX_DELEGATION_DEPTH: u32 = 4;
 
 const KNOWN_ACP_HARNESSES: &[&str] = &[
+    "amp",
     "antigravity",
     "auggie",
     "cline",

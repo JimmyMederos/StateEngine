@@ -194,6 +194,16 @@ impl State {
             }
         }
     }
+    fn is_amp_agent(&self) -> bool {
+        match self.configured_manual {
+            Some(ManualApprovalKind::AmpLocalDefault) => true,
+            Some(_) => false,
+            None => self
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("amp-acp")),
+        }
+    }
     fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
         if let Some(kind) = self.configured_manual {
             return Some(kind);
@@ -202,6 +212,8 @@ impl State {
             Some(ManualApprovalKind::CopilotAllowAll)
         } else if self.is_cline_agent() {
             Some(ManualApprovalKind::ClineAutoApprove)
+        } else if self.is_amp_agent() {
+            Some(ManualApprovalKind::AmpLocalDefault)
         } else {
             None
         }
@@ -286,6 +298,12 @@ impl Session {
         let mut state = self.lock()?;
         ready(&state)?;
         state.configured_manual = Some(ManualApprovalKind::ClineAutoApprove);
+        Ok(())
+    }
+    pub fn mark_configured_amp(&self) -> Result<()> {
+        let mut state = self.lock()?;
+        ready(&state)?;
+        state.configured_manual = Some(ManualApprovalKind::AmpLocalDefault);
         Ok(())
     }
 

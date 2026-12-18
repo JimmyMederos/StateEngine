@@ -45,6 +45,7 @@ enum AuthHarness {
     Cline,
     Droid,
     DeepSeek,
+    Amp,
 }
 
 fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Option<AuthHarness> {
@@ -69,6 +70,8 @@ fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Optio
             return Some(AuthHarness::Droid);
         } else if name.eq_ignore_ascii_case("deepseek") {
             return Some(AuthHarness::DeepSeek);
+        } else if name.eq_ignore_ascii_case("amp") {
+            return Some(AuthHarness::Amp);
         }
     }
     let has = |id: &str| advertised.iter().any(|a| a == id);
@@ -128,6 +131,13 @@ pub(super) fn select_env_auth_method(
         && env_non_empty(settings, "FACTORY_API_KEY")
     {
         return crate::acp::OpenAuth::Advertised("factory-api-key");
+    }
+    // `"setup"` is a generic ACP auth ID, so select it only when Amp is explicitly configured.
+    if configured == Some(AuthHarness::Amp)
+        && has("setup")
+        && env_non_empty(settings, "AMP_API_KEY")
+    {
+        return crate::acp::OpenAuth::Advertised("setup");
     }
     crate::acp::OpenAuth::None
 }
@@ -196,6 +206,20 @@ pub(super) fn open_auth_remedy(
             } else {
                 Some(
                     "Configure your DeepSeek credentials in `dsh web` under Models, then retry launch.",
+                )
+            }
+        }
+        AuthHarness::Amp => {
+            if forwarded_env
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("AMP_API_KEY"))
+            {
+                Some(
+                    "Sign in to Amp with `amp login` (or `amp-acp --setup`) in your own terminal, or set AMP_API_KEY and restart the host, then retry launch.",
+                )
+            } else {
+                Some(
+                    "Sign in to Amp with `amp login` (or `amp-acp --setup`) in your own terminal, then retry launch.",
                 )
             }
         }
@@ -340,6 +364,43 @@ mod tests {
         let settings = settings_with_factory_key("fk-test");
         assert_eq!(
             select_env_auth_method(Some("deepseek"), &adv, &settings),
+            crate::acp::OpenAuth::None
+        );
+    }
+
+    #[test]
+    fn configured_amp_remedy_and_strict_setup_env_auth_isolation() {
+        let adv = vec!["copilot-login".into(), "setup".into()];
+        let no_key = open_auth_remedy(Some("amp"), &adv, &[]).unwrap_or("");
+        assert!(no_key.contains("amp login") && !no_key.contains("AMP_API_KEY"));
+        let with_key = open_auth_remedy(Some("amp"), &adv, &["AMP_API_KEY".into()]).unwrap_or("");
+        assert!(with_key.contains("amp login") && with_key.contains("AMP_API_KEY"));
+        let amp_settings = InvocationSettings {
+            environment: vec!["AMP_API_KEY".into()],
+            values: BTreeMap::from([("AMP_API_KEY".into(), "amp-test-key".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            select_env_auth_method(Some("amp"), &adv, &amp_settings),
+            crate::acp::OpenAuth::Advertised("setup")
+        );
+        // Unconfigured or other harnesses advertising "setup" must never pick Amp auth.
+        assert_eq!(
+            select_env_auth_method(None, &adv, &amp_settings),
+            crate::acp::OpenAuth::None
+        );
+        assert_eq!(
+            select_env_auth_method(Some("droid"), &adv, &amp_settings),
+            crate::acp::OpenAuth::None
+        );
+        // Configured amp must never pick another provider's method even if keys are forwarded.
+        let other = settings_with_factory_key("fk-test");
+        assert_eq!(
+            select_env_auth_method(
+                Some("amp"),
+                &["factory-api-key".into(), "setup".into()],
+                &other
+            ),
             crate::acp::OpenAuth::None
         );
     }

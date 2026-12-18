@@ -652,6 +652,36 @@
       "bin": "dsh"
     }
   },
+  "amp": {
+    "title": "Amp",
+    "setup_url": "https://ampcode.com",
+    "descriptor": {
+      "driver": "acp-stdio",
+      "command": "node",
+      "arguments": [],
+      "environment": [
+        "AMP_API_KEY",
+        "AMP_HOME",
+        "AMP_ACP_STATE_DIR"
+      ],
+      "permissions": {
+        "default": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        },
+        "full": {
+          "arguments": [],
+          "environment": {},
+          "mode": ""
+        }
+      }
+    },
+    "package": {
+      "name": "amp-acp",
+      "bin": "amp-acp"
+    }
+  },
   "pi": {
     "title": "Pi",
     "setup_url": "https://github.com/earendil-works/pi",

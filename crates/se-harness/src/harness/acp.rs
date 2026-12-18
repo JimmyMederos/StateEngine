@@ -227,6 +227,8 @@ impl AcpHarness {
                 session.mark_configured_copilot()?;
             } else if name.eq_ignore_ascii_case("cline") {
                 session.mark_configured_cline()?;
+            } else if name.eq_ignore_ascii_case("amp") {
+                session.mark_configured_amp()?;
             }
         }
         let server_name = if session.is_copilot()? {
