@@ -262,6 +262,7 @@ impl PiPermission {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
                 outside_targets: unverifiable,
+                truncated: false,
             };
         }
         let raw = client.check_tool_workspace(policy, &self.tool).await;
@@ -288,6 +289,7 @@ impl PiPermission {
         WorkspaceOutcome {
             check,
             outside_targets,
+            truncated: raw.truncated || norm.truncated,
         }
     }
 

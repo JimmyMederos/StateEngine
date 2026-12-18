@@ -866,3 +866,63 @@ async fn correlated_permission_allows_antigravity_mcp_and_bounds_id_and_expansio
     offer.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn owner_queue_refuses_truncated_over_limit_targets_outright_with_reason() -> Check {
+    let (_g, cwd) = temp_workspace("owner-trunc")?;
+    let owner_default = PermissionPolicy::PresetWithApproval(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        approval: ApprovalMode::OwnerQueue,
+    });
+    let (io, s) = init_agent_with_policy(owner_default, "dsh", None).await?;
+    assert_eq!(open_dsh_session(&io, &s, &cwd).await?, "dsh-sess-1");
+    let offer = tokio::spawn({
+        let s = Arc::clone(&s);
+        async move { s.prompt("k1".into(), "edit many".into(), cx()?).await }
+    });
+    let _req = io.write(2).await?;
+
+    // 30 in-workspace bases x 30 relative targets (>512 ceiling), followed by an outside target.
+    for i in 0..30 {
+        let update_kind = if i == 0 {
+            "tool_call"
+        } else {
+            "tool_call_update"
+        };
+        emit_update(
+            &io,
+            "dsh-sess-1",
+            json!({
+                "sessionUpdate": update_kind,
+                "toolCallId": "c-owner-bomb",
+                "kind": "edit",
+                "rawInput": {"cwd": format!("./dir{i}"), "path": format!("file{i}.txt")}
+            }),
+        )?;
+    }
+    emit_perm(
+        &io,
+        950,
+        "dsh-sess-1",
+        json!({
+            "toolCallId": "c-owner-bomb",
+            "kind": "edit",
+            "rawInput": {"path": "/etc/passwd"}
+        }),
+    )?;
+    let resp = io.write(3).await?;
+    assert_eq!(resp["result"]["outcome"]["optionId"], "reject-once");
+    assert!(
+        s.pending_approvals()?.is_empty(),
+        "over-limit truncated request must not park for blind Owner approval"
+    );
+    assert!(
+        resp.pointer("/result/_meta/stateengine.dev~1refusal_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.contains("512-path verification limit") && m.contains("truncated")),
+        "refusal metadata must name target-list truncation: {resp}"
+    );
+    offer.await??;
+    Ok(())
+}

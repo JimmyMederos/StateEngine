@@ -63,6 +63,7 @@ pub(crate) type Outcome = Result<Value, Refusal>;
 pub(crate) struct WorkspaceOutcome {
     pub(crate) check: super::permission::WorkspaceCheck,
     pub(crate) outside_targets: Vec<String>,
+    pub(crate) truncated: bool,
 }
 
 /// The client side of one ACP conversation.
@@ -219,6 +220,7 @@ impl Client {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::NotRequired,
                 outside_targets: Vec::new(),
+                truncated: false,
             };
         }
         let workspace = self
@@ -227,6 +229,7 @@ impl Client {
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|res| res.as_ref().ok().cloned()));
         let verified = inspected.verified;
+        let truncated = inspected.truncated;
         let mut fallback = UniquePaths::new();
         for t in &inspected.targets {
             fallback.push(&t.display);
@@ -240,70 +243,36 @@ impl Client {
         let Some(workspace) = workspace else {
             return WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: fallback_targets,
+                outside_targets: if truncated {
+                    Vec::new()
+                } else {
+                    fallback_targets
+                },
+                truncated,
             };
         };
         let check = tokio::task::spawn_blocking(move || {
-            let mut any_outside = false;
-            let mut outside = UniquePaths::new();
-            for target in &inspected.targets {
-                let mut first_outside = None;
-                let mut display_checked = false;
-                let mut display_outside = false;
-                for p in &target.check_paths {
-                    let is_display = p == &target.display;
-                    if is_display {
-                        display_checked = true;
-                    }
-                    if !workspace.contains_target_path(p) {
-                        any_outside = true;
-                        if is_display {
-                            display_outside = true;
-                        }
-                        if first_outside.is_none() {
-                            first_outside = Some(p.as_str());
-                        }
-                    }
-                }
-                if let Some(outside_form) = first_outside {
-                    let use_display = display_outside
-                        || (!display_checked && !workspace.contains_target_path(&target.display));
-                    outside.push(if use_display {
-                        &target.display
-                    } else {
-                        outside_form
-                    });
-                }
-            }
-            let mut outside_bases = UniquePaths::new();
-            for base in &inspected.base_dirs {
-                if !workspace.contains_target_path(base) {
-                    any_outside = true;
-                    outside_bases.push(base);
-                }
-            }
-            if outside.list.is_empty() || has_cmd {
-                for base in &outside_bases.list {
-                    outside.push(base);
-                }
-            }
-            (
-                any_outside,
-                outside.list.into_iter().take(4).collect::<Vec<_>>(),
-            )
+            check_targets_in_workspace(&workspace, &inspected, has_cmd)
         });
         match tokio::time::timeout(std::time::Duration::from_secs(5), check).await {
             Ok(Ok((false, _))) if verified => WorkspaceOutcome {
                 check: WorkspaceCheck::Contained,
                 outside_targets: Vec::new(),
+                truncated: false,
             },
             Ok(Ok((_, outside))) => WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
                 outside_targets: outside,
+                truncated,
             },
             _ => WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: fallback_targets,
+                outside_targets: if truncated {
+                    Vec::new()
+                } else {
+                    fallback_targets
+                },
+                truncated,
             },
         }
     }
@@ -358,4 +327,56 @@ impl Client {
             ))),
         }
     }
+}
+
+fn check_targets_in_workspace(
+    workspace: &fs::Workspace,
+    inspected: &crate::tool_capture::workspace_targets::TargetInspection,
+    has_cmd: bool,
+) -> (bool, Vec<String>) {
+    use crate::tool_capture::workspace_targets::UniquePaths;
+    let mut any_outside = false;
+    let mut outside = UniquePaths::new();
+    for target in &inspected.targets {
+        let mut first_outside = None;
+        let mut display_checked = false;
+        let mut display_outside = false;
+        for p in &target.check_paths {
+            let is_display = p == &target.display;
+            if is_display {
+                display_checked = true;
+            }
+            if !workspace.contains_target_path(p) {
+                any_outside = true;
+                if is_display {
+                    display_outside = true;
+                }
+                if first_outside.is_none() {
+                    first_outside = Some(p.as_str());
+                }
+            }
+        }
+        if let Some(outside_form) = first_outside {
+            let use_display = display_outside
+                || (!display_checked && !workspace.contains_target_path(&target.display));
+            outside.push(if use_display {
+                &target.display
+            } else {
+                outside_form
+            });
+        }
+    }
+    let mut outside_bases = UniquePaths::new();
+    for base in &inspected.base_dirs {
+        if !workspace.contains_target_path(base) {
+            any_outside = true;
+            outside_bases.push(base);
+        }
+    }
+    if outside.list.is_empty() || has_cmd {
+        for base in &outside_bases.list {
+            outside.push(base);
+        }
+    }
+    (any_outside, outside.list.into_iter().take(4).collect())
 }

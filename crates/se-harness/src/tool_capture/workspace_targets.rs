@@ -81,6 +81,7 @@ pub(crate) struct InspectedTarget {
 /// containment paths.
 pub(crate) struct TargetInspection {
     pub(crate) verified: bool,
+    pub(crate) truncated: bool,
     pub(crate) targets: Vec<InspectedTarget>,
     pub(crate) base_dirs: Vec<String>,
     pub(crate) has_patch: bool,
@@ -443,33 +444,39 @@ fn join_utf8_path(base: &str, rel: &str) -> Option<String> {
 /// the session lock. Exceeding this bound fails closed (`verified = false`).
 const MAX_CHECK_PATHS: usize = 512;
 
+struct PathBudget {
+    total: usize,
+    truncated: bool,
+}
+
 fn push_bounded(
     out: &mut UniquePaths,
     candidate: &str,
-    total: &mut usize,
+    budget: &mut PathBudget,
     strict_ok: &mut bool,
 ) -> bool {
     let before = out.list.len();
-    if *total >= MAX_CHECK_PATHS {
+    if budget.total >= MAX_CHECK_PATHS {
         *strict_ok = false;
+        budget.truncated = true;
         return false;
     }
     out.push(candidate);
     if out.list.len() > before {
-        *total += 1;
+        budget.total += 1;
     }
     true
 }
 
 fn resolve_target_dirs(
     acc: &mut Extracted,
-    total_paths: &mut usize,
+    budget: &mut PathBudget,
 ) -> (UniquePaths, Vec<InspectedTarget>) {
     let mut resolved_dirs = UniquePaths::new();
     let mut dir_records = Vec::new();
     'dirs: for td in &acc.target_dirs.list {
         let mut forms = UniquePaths::new();
-        if !push_bounded(&mut forms, td, total_paths, &mut acc.strict_ok) {
+        if !push_bounded(&mut forms, td, budget, &mut acc.strict_ok) {
             break 'dirs;
         }
         resolved_dirs.push(td);
@@ -481,7 +488,7 @@ fn resolve_target_dirs(
                     acc.strict_ok = false;
                     continue;
                 };
-                if !push_bounded(&mut forms, &joined, total_paths, &mut acc.strict_ok) {
+                if !push_bounded(&mut forms, &joined, budget, &mut acc.strict_ok) {
                     dir_records.push(InspectedTarget {
                         display,
                         check_paths: forms.list,
@@ -507,14 +514,17 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
     if acc.targets.list.is_empty() && acc.target_dirs.list.is_empty() {
         acc.strict_ok = false;
     }
-    let mut total_paths = 0usize;
+    let mut budget = PathBudget {
+        total: 0,
+        truncated: false,
+    };
     let mut base_dirs = UniquePaths::new();
     for base in &acc.bases.list {
-        if !push_bounded(&mut base_dirs, base, &mut total_paths, &mut acc.strict_ok) {
+        if !push_bounded(&mut base_dirs, base, &mut budget, &mut acc.strict_ok) {
             break;
         }
     }
-    let (resolved_dirs, dir_records) = resolve_target_dirs(&mut acc, &mut total_paths);
+    let (resolved_dirs, dir_records) = resolve_target_dirs(&mut acc, &mut budget);
 
     let mut targets = Vec::new();
     if acc.targets.list.is_empty() {
@@ -531,7 +541,7 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
             let mut check = UniquePaths::new();
             let mut capped = false;
             'forms: for form in &raw.forms.list {
-                if !push_bounded(&mut check, form, &mut total_paths, &mut acc.strict_ok) {
+                if !push_bounded(&mut check, form, &mut budget, &mut acc.strict_ok) {
                     capped = true;
                     break 'forms;
                 }
@@ -541,8 +551,7 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
                             acc.strict_ok = false;
                             continue;
                         };
-                        if !push_bounded(&mut check, &joined, &mut total_paths, &mut acc.strict_ok)
-                        {
+                        if !push_bounded(&mut check, &joined, &mut budget, &mut acc.strict_ok) {
                             capped = true;
                             break 'forms;
                         }
@@ -570,6 +579,7 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
     }
     TargetInspection {
         verified: acc.strict_ok,
+        truncated: budget.truncated,
         targets,
         base_dirs: base_dirs.list,
         has_patch: acc.saw_patch,

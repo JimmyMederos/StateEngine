@@ -140,19 +140,28 @@ impl PermissionPolicy {
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
-        self.decide_core(tool, false, false, false, workspace, mcp_identity)
+        self.decide_core(tool, DecisionFlags::default(), workspace, mcp_identity)
     }
     pub(super) fn decide_correlated(
         self,
         correlated: &CorrelatedTool,
+        targets_truncated: bool,
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
         self.decide_core(
             &correlated.tool,
-            correlated.conflicting_evidence,
-            correlated.has_raw_command_key,
-            correlated.prior_non_stateengine_mcp,
+            DecisionFlags {
+                pre_block: if correlated.conflicting_evidence {
+                    PolicyPreBlock::ConflictingEvidence
+                } else if targets_truncated {
+                    PolicyPreBlock::TargetsTruncated
+                } else {
+                    PolicyPreBlock::None
+                },
+                has_raw_command_key: correlated.has_raw_command_key,
+                prior_non_stateengine_mcp: correlated.prior_non_stateengine_mcp,
+            },
             workspace,
             mcp_identity,
         )
@@ -160,9 +169,7 @@ impl PermissionPolicy {
     fn decide_core(
         self,
         tool: &Value,
-        conflicting_evidence: bool,
-        has_raw_command_key: bool,
-        prior_non_stateengine_mcp: bool,
+        flags: DecisionFlags,
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
@@ -176,20 +183,28 @@ impl PermissionPolicy {
             }
             Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
         };
-        if conflicting_evidence {
-            return Err(
-                "Tool call metadata conflicted across protocol updates; refusing automatic approval.",
-            );
+        match flags.pre_block {
+            PolicyPreBlock::None => {}
+            PolicyPreBlock::ConflictingEvidence => {
+                return Err(
+                    "Tool call metadata conflicted across protocol updates; refusing automatic approval.",
+                );
+            }
+            PolicyPreBlock::TargetsTruncated => {
+                return Err(
+                    "Tool call exceeded the 512-path verification limit; target list truncated and refused.",
+                );
+            }
         }
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         let is_se_mcp = match mcp_identity {
             StateEngineMcpIdentity::GenericHeuristic => {
-                !prior_non_stateengine_mcp && is_stateengine_mcp_tool(tool, kind == "other")
+                !flags.prior_non_stateengine_mcp && is_stateengine_mcp_tool(tool, kind == "other")
             }
             StateEngineMcpIdentity::CorrelatedOnly { verified } => verified,
         };
         if matches!(kind, "other" | "execute")
-            && !has_raw_command_key
+            && !flags.has_raw_command_key
             && !describe::has_raw_command_key(tool)
             && is_se_mcp
         {
@@ -252,10 +267,26 @@ pub struct PermissionView {
     pub options: Vec<PermissionOption>,
     pub response_uncertain: bool,
 }
+#[derive(Clone, Copy, Default)]
+enum PolicyPreBlock {
+    #[default]
+    None,
+    ConflictingEvidence,
+    TargetsTruncated,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DecisionFlags {
+    pre_block: PolicyPreBlock,
+    has_raw_command_key: bool,
+    prior_non_stateengine_mcp: bool,
+}
+
 pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
     pub correlated: CorrelatedTool,
+    pub targets_truncated: bool,
     pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
     pub stateengine_mcp: StateEngineMcpIdentity,
@@ -306,6 +337,7 @@ impl Permission {
         Ok(Self {
             id,
             correlated: CorrelatedTool::from_uncorrelated(tool.clone()),
+            targets_truncated: false,
             prioritized_targets: Vec::new(),
             view: PermissionView {
                 request: number,
@@ -324,10 +356,18 @@ impl Permission {
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> bool {
-        if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
+        if self.targets_truncated
+            || !matches!(policy, PermissionPolicy::PresetWithApproval(_))
+            || !self.has_allow_once()
+        {
             return false;
         }
-        match policy.decide_correlated(&self.correlated, workspace, self.stateengine_mcp) {
+        match policy.decide_correlated(
+            &self.correlated,
+            self.targets_truncated,
+            workspace,
+            self.stateengine_mcp,
+        ) {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
@@ -340,13 +380,17 @@ impl Permission {
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) =
-            match policy.decide_correlated(&self.correlated, workspace, self.stateengine_mcp) {
-                // An approval covers this one call. A persistent allow would
-                // change the harness's own future policy, so it is not chosen.
-                Ok(()) => (&["allow_once"], None),
-                Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
-            };
+        let (kinds, reason): (&[&str], _) = match policy.decide_correlated(
+            &self.correlated,
+            self.targets_truncated,
+            workspace,
+            self.stateengine_mcp,
+        ) {
+            // An approval covers this one call. A persistent allow would
+            // change the harness's own future policy, so it is not chosen.
+            Ok(()) => (&["allow_once"], None),
+            Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
+        };
         for kind in kinds {
             if let Some(option) = self.view.options.iter().find(|v| v.kind == *kind) {
                 return (selected(&option.id), reason);

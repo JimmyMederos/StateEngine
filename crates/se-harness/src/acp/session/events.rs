@@ -203,9 +203,11 @@ impl Session {
                 inspected,
             )
             .await;
+        permission.targets_truncated = ws_outcome.truncated;
         permission.prioritized_targets = if !ws_outcome.outside_targets.is_empty() {
             ws_outcome.outside_targets
-        } else if !permission.correlated.has_raw_command_key
+        } else if !ws_outcome.truncated
+            && !permission.correlated.has_raw_command_key
             && permission.view.tool.get("locations").is_none()
             && permission.view.tool.get("content").is_none()
         {
