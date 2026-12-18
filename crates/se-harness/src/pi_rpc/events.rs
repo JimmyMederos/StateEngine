@@ -218,30 +218,39 @@ impl Session {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut perm = PiPermission::from_guard_message(0, id.clone(), message);
-        let decision = match perm.classify_mcp(&self.mcp_server_name) {
-            PiMcpKind::OwnedStateEngine => match self.policy {
-                PermissionPolicy::Refuse => Err("Refused by non-interactive permission policy."),
-                PermissionPolicy::NeverAsk
-                | PermissionPolicy::Preset(_)
-                | PermissionPolicy::PresetWithApproval(_) => Ok(()),
-            },
-            PiMcpKind::DecoyStateEngine => match self.policy {
-                PermissionPolicy::NeverAsk => Ok(()),
-                PermissionPolicy::Preset(p) | PermissionPolicy::PresetWithApproval(p)
-                    if p.preset == se_config::config_policy::Preset::Full =>
-                {
-                    Ok(())
-                }
-                PermissionPolicy::Refuse
-                | PermissionPolicy::Preset(_)
-                | PermissionPolicy::PresetWithApproval(_) => {
-                    Err("Non-owned StateEngine MCP tool requires approval or the Full preset.")
-                }
-            },
-            PiMcpKind::Other => {
-                let ws = perm.check_workspace(&self.client, self.policy).await;
-                perm.prioritized_targets = ws.outside_targets;
-                self.policy.decide_with_workspace(&perm.tool, ws.check)
+        let ws = perm.check_workspace(&self.client, self.policy).await;
+        perm.targets_truncated = ws.truncated;
+        perm.prioritized_targets = ws.outside_targets;
+        let decision = if ws.truncated
+            && !matches!(
+                self.policy,
+                PermissionPolicy::NeverAsk | PermissionPolicy::Refuse
+            ) {
+            Err(crate::acp::permission::TRUNCATED_TARGETS_REFUSAL)
+        } else {
+            match perm.classify_mcp(&self.mcp_server_name) {
+                PiMcpKind::OwnedStateEngine => match self.policy {
+                    PermissionPolicy::Refuse => {
+                        Err("Refused by non-interactive permission policy.")
+                    }
+                    PermissionPolicy::NeverAsk
+                    | PermissionPolicy::Preset(_)
+                    | PermissionPolicy::PresetWithApproval(_) => Ok(()),
+                },
+                PiMcpKind::DecoyStateEngine => match self.policy {
+                    PermissionPolicy::NeverAsk => Ok(()),
+                    PermissionPolicy::Preset(p) | PermissionPolicy::PresetWithApproval(p)
+                        if p.preset == se_config::config_policy::Preset::Full =>
+                    {
+                        Ok(())
+                    }
+                    PermissionPolicy::Refuse
+                    | PermissionPolicy::Preset(_)
+                    | PermissionPolicy::PresetWithApproval(_) => {
+                        Err("Non-owned StateEngine MCP tool requires approval or the Full preset.")
+                    }
+                },
+                PiMcpKind::Other => self.policy.decide_with_workspace(&perm.tool, ws.check),
             }
         };
         let immediate = self.admit_permission_decision(perm, decision)?;
@@ -334,7 +343,8 @@ impl Session {
             Ok(()) => Ok(Some(true)),
             Err(reason) => {
                 perm.policy_reason = Some(reason);
-                if matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
+                if !perm.targets_truncated
+                    && matches!(self.policy, PermissionPolicy::PresetWithApproval(_))
                     && active.permissions.len() < MAX_PENDING_PERMISSIONS
                 {
                     let slot = active.turn.reserve_audit_slot(MAX_AUDIT_ENTRY_BYTES)?;

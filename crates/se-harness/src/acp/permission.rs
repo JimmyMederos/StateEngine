@@ -1,13 +1,21 @@
 //! Permission choices stay attached to their original request. An uncertain
 //! response is never retried as another approval.
+pub(crate) use super::correlate::{
+    CorrelatedTool, correlate_tool_call, inspect_correlated_targets,
+};
 use super::failure;
 use crate::tool_capture::summary as describe;
+pub(crate) use describe::sanitize_summary;
 pub use describe::{describe_refused_tool, describe_tool_call};
-pub(crate) use describe::{enrich_tool_call, sanitize_summary};
 use se_types::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+
+/// Refusal reason shared by ACP and Pi RPC when target inspection exceeds
+/// `workspace_targets::MAX_CHECK_PATHS`.
+pub(crate) const TRUNCATED_TARGETS_REFUSAL: &str =
+    "Tool call exceeded the 512-path verification limit; target list truncated and refused.";
 
 /// Whether the ACP client advertises and answers `fs/write_text_file` inside
 /// the session's workspace. Derived from the saved profile's sandbox, never
@@ -137,6 +145,39 @@ impl PermissionPolicy {
         workspace: WorkspaceCheck,
         mcp_identity: StateEngineMcpIdentity,
     ) -> std::result::Result<(), &'static str> {
+        self.decide_core(tool, DecisionFlags::default(), workspace, mcp_identity)
+    }
+    pub(super) fn decide_correlated(
+        self,
+        correlated: &CorrelatedTool,
+        targets_truncated: bool,
+        workspace: WorkspaceCheck,
+        mcp_identity: StateEngineMcpIdentity,
+    ) -> std::result::Result<(), &'static str> {
+        self.decide_core(
+            &correlated.tool,
+            DecisionFlags {
+                pre_block: if correlated.conflicting_evidence {
+                    PolicyPreBlock::ConflictingEvidence
+                } else if targets_truncated {
+                    PolicyPreBlock::TargetsTruncated
+                } else {
+                    PolicyPreBlock::None
+                },
+                has_raw_command_key: correlated.has_raw_command_key,
+                prior_non_stateengine_mcp: correlated.prior_non_stateengine_mcp,
+            },
+            workspace,
+            mcp_identity,
+        )
+    }
+    fn decide_core(
+        self,
+        tool: &Value,
+        flags: DecisionFlags,
+        workspace: WorkspaceCheck,
+        mcp_identity: StateEngineMcpIdentity,
+    ) -> std::result::Result<(), &'static str> {
         use se_config::config_policy::Preset;
         let permissions = match self {
             Self::NeverAsk => return Ok(()),
@@ -147,14 +188,28 @@ impl PermissionPolicy {
             }
             Self::Preset(permissions) | Self::PresetWithApproval(permissions) => permissions,
         };
+        match flags.pre_block {
+            PolicyPreBlock::None => {}
+            PolicyPreBlock::ConflictingEvidence => {
+                return Err(
+                    "Tool call metadata conflicted across protocol updates; refusing automatic approval.",
+                );
+            }
+            PolicyPreBlock::TargetsTruncated => {
+                return Err(TRUNCATED_TARGETS_REFUSAL);
+            }
+        }
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         let is_se_mcp = match mcp_identity {
             StateEngineMcpIdentity::GenericHeuristic => {
-                is_stateengine_mcp_tool(tool, kind == "other")
+                !flags.prior_non_stateengine_mcp && is_stateengine_mcp_tool(tool, kind == "other")
             }
             StateEngineMcpIdentity::CorrelatedOnly { verified } => verified,
         };
-        if matches!(kind, "other" | "execute") && !describe::has_raw_command_key(tool) && is_se_mcp
+        if matches!(kind, "other" | "execute")
+            && !flags.has_raw_command_key
+            && !describe::has_raw_command_key(tool)
+            && is_se_mcp
         {
             return Ok(());
         }
@@ -215,10 +270,26 @@ pub struct PermissionView {
     pub options: Vec<PermissionOption>,
     pub response_uncertain: bool,
 }
+#[derive(Clone, Copy, Default)]
+enum PolicyPreBlock {
+    #[default]
+    None,
+    ConflictingEvidence,
+    TargetsTruncated,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DecisionFlags {
+    pre_block: PolicyPreBlock,
+    has_raw_command_key: bool,
+    prior_non_stateengine_mcp: bool,
+}
+
 pub(super) struct Permission {
     pub id: Value,
     pub view: PermissionView,
-    pub display_tool: Value,
+    pub correlated: CorrelatedTool,
+    pub targets_truncated: bool,
     pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
     pub stateengine_mcp: StateEngineMcpIdentity,
@@ -268,7 +339,8 @@ impl Permission {
             .unwrap_or(0);
         Ok(Self {
             id,
-            display_tool: tool.clone(),
+            correlated: CorrelatedTool::from_uncorrelated(tool.clone()),
+            targets_truncated: false,
             prioritized_targets: Vec::new(),
             view: PermissionView {
                 request: number,
@@ -287,11 +359,18 @@ impl Permission {
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> bool {
-        if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
+        if self.targets_truncated
+            || !matches!(policy, PermissionPolicy::PresetWithApproval(_))
+            || !self.has_allow_once()
+        {
             return false;
         }
-        match policy.decide_with_workspace_and_mcp(&self.view.tool, workspace, self.stateengine_mcp)
-        {
+        match policy.decide_correlated(
+            &self.correlated,
+            self.targets_truncated,
+            workspace,
+            self.stateengine_mcp,
+        ) {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
@@ -304,8 +383,9 @@ impl Permission {
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) = match policy.decide_with_workspace_and_mcp(
-            &self.view.tool,
+        let (kinds, reason): (&[&str], _) = match policy.decide_correlated(
+            &self.correlated,
+            self.targets_truncated,
             workspace,
             self.stateengine_mcp,
         ) {
@@ -368,19 +448,22 @@ impl Permission {
         None
     }
     pub fn tool_label(&self) -> String {
-        describe::tool_label(&self.display_tool)
+        describe::tool_label(&self.correlated.tool)
     }
     pub fn summary(&self) -> String {
-        let raw =
-            describe::describe_tool_call_prioritized(&self.display_tool, &self.prioritized_targets)
-                .unwrap_or_else(|| {
-                    let fallback = self
-                        .display_tool
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("tool call");
-                    describe::sanitize_refusal_detail(fallback)
-                });
+        let raw = describe::describe_tool_call_prioritized(
+            &self.correlated.tool,
+            &self.prioritized_targets,
+        )
+        .unwrap_or_else(|| {
+            let fallback = self
+                .correlated
+                .tool
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("tool call");
+            describe::sanitize_refusal_detail(fallback)
+        });
         let line = se_types::terminal::line(&raw);
         crate::tool_capture::redact::cap_utf8(&line, crate::tool_capture::redact::MAX_DETAIL_BYTES)
     }
@@ -388,7 +471,7 @@ impl Permission {
     /// refused command or tool so operators see what was refused.
     pub fn describe_refusal(&self, reason: &str) -> String {
         match describe::describe_refused_tool_prioritized(
-            &self.display_tool,
+            &self.correlated.tool,
             &self.prioritized_targets,
         ) {
             Some(detail) => format!("{reason} {detail}"),
@@ -397,7 +480,10 @@ impl Permission {
     }
     /// Sanitized, bounded audit summary of an Owner-approved tool call.
     pub fn describe_approval(&self) -> String {
-        describe::describe_approved_tool_prioritized(&self.display_tool, &self.prioritized_targets)
+        describe::describe_approved_tool_prioritized(
+            &self.correlated.tool,
+            &self.prioritized_targets,
+        )
     }
 }
 fn bounded(value: &Value, field: &str, cap: usize) -> Result<String> {
@@ -424,29 +510,44 @@ fn cancelled() -> Value {
 /// never consulted for arbitrary tools; it is inspected only when the adapter's
 /// own `title` proves the call is the built-in `call_mcp_tool` dispatcher and
 /// `ServerName` names `"stateengine"` explicitly.
+pub(crate) fn meta_mcp_verdict(obj: &serde_json::Map<String, Value>) -> Option<bool> {
+    let meta = obj.get("_meta").and_then(Value::as_object)?;
+    if let Some(matched) = meta
+        .get("mcp")
+        .and_then(Value::as_object)
+        .and_then(match_meta_mcp_server)
+        .or_else(|| {
+            meta.get("gemini-cli")
+                .and_then(Value::as_object)
+                .and_then(|gemini| gemini.get("mcp"))
+                .and_then(Value::as_object)
+                .and_then(match_meta_mcp_server)
+        })
+    {
+        return Some(matched);
+    }
+    meta.get("claudeCode")
+        .and_then(Value::as_object)
+        .and_then(|cc| cc.get("toolName"))
+        .and_then(Value::as_str)
+        .map(is_qualified_stateengine_tool)
+}
+
+pub(crate) fn is_stateengine_mcp_label(raw: &str) -> bool {
+    is_qualified_stateengine_tool(raw) || raw.trim().eq_ignore_ascii_case("call_mcp_tool")
+}
+
+pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
+    let get = |a, b| raw.get(a).or_else(|| raw.get(b)).and_then(Value::as_str);
+    Some((
+        get("ServerName", "server_name")?,
+        get("ToolName", "tool_name")?,
+    ))
+}
+
 fn is_stateengine_mcp_tool(tool: &Value, allow_qualified_label: bool) -> bool {
-    if let Some(meta) = tool.get("_meta").and_then(Value::as_object) {
-        if let Some(matched) = meta
-            .get("mcp")
-            .and_then(Value::as_object)
-            .and_then(match_meta_mcp_server)
-            .or_else(|| {
-                meta.get("gemini-cli")
-                    .and_then(Value::as_object)
-                    .and_then(|gemini| gemini.get("mcp"))
-                    .and_then(Value::as_object)
-                    .and_then(match_meta_mcp_server)
-            })
-        {
-            return matched;
-        }
-        if tool
-            .pointer("/_meta/claudeCode/toolName")
-            .and_then(Value::as_str)
-            .is_some_and(is_qualified_stateengine_tool)
-        {
-            return true;
-        }
+    if let Some(matched) = tool.as_object().and_then(meta_mcp_verdict) {
+        return matched;
     }
     let label = |pred: fn(&str) -> bool| {
         ["name", "title"]
@@ -459,10 +560,9 @@ fn is_stateengine_mcp_tool(tool: &Value, allow_qualified_label: bool) -> bool {
     }
     if label(|v| v.trim().eq_ignore_ascii_case("call_mcp_tool"))
         && let Some(raw) = tool.get("rawInput").and_then(Value::as_object)
+        && let Some((server, tool_name)) = call_mcp_tool_target(raw)
     {
-        let get = |a, b| raw.get(a).or_else(|| raw.get(b)).and_then(Value::as_str);
-        return get("ServerName", "server_name").is_some_and(is_stateengine_server_name)
-            && get("ToolName", "tool_name").is_some_and(is_bare_stateengine_tool);
+        return is_stateengine_server_name(server) && is_bare_stateengine_tool(tool_name);
     }
     false
 }

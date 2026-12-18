@@ -81,6 +81,7 @@ pub(crate) struct InspectedTarget {
 /// containment paths.
 pub(crate) struct TargetInspection {
     pub(crate) verified: bool,
+    pub(crate) truncated: bool,
     pub(crate) targets: Vec<InspectedTarget>,
     pub(crate) base_dirs: Vec<String>,
     pub(crate) has_patch: bool,
@@ -341,16 +342,32 @@ fn push_prefixed_diff(
 /// Walk an ACP tool call once to produce both strict verification status and
 /// grouped real targets for containment checks and Owner approval summaries.
 pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
+    inspect_target_paths_chain(std::iter::once(tool))
+}
+
+/// Walk a correlated sequence of ACP tool call frames in one pass without
+/// cloning JSON arrays so earlier `rawInput`, `locations`, or `content` targets
+/// and base directories cannot disappear before workspace verification.
+pub(crate) fn inspect_target_paths_chain<'a>(
+    tools: impl IntoIterator<Item = &'a Value>,
+) -> TargetInspection {
     let mut acc = Extracted::new();
+    for tool in tools {
+        inspect_into(tool, &mut acc);
+    }
+    finalize_inspection(acc)
+}
+
+fn inspect_into(tool: &Value, acc: &mut Extracted) {
     if let Some(raw) = tool.get("rawInput")
         && !raw.is_null()
     {
         if let Some(obj) = raw.as_object() {
-            collect_object(obj, &mut acc);
+            collect_object(obj, acc);
             for (key, args) in obj {
                 if eq_key_norm(key, "arguments") && !args.is_null() {
                     if let Some(args_obj) = args.as_object() {
-                        collect_object(args_obj, &mut acc);
+                        collect_object(args_obj, acc);
                     } else {
                         acc.strict_ok = false;
                     }
@@ -403,7 +420,6 @@ pub(crate) fn inspect_target_paths(tool: &Value) -> TargetInspection {
             acc.strict_ok = false;
         }
     }
-    finalize_inspection(acc)
 }
 
 fn is_relative_target(path: &str) -> bool {
@@ -423,33 +439,66 @@ fn join_utf8_path(base: &str, rel: &str) -> Option<String> {
 /// `check_paths` (raw, prefixed, and joined against `bases` and `target_dirs`).
 /// Base directories stay in `base_dirs` so containment always checks them
 /// without polluting `display_paths` when no target exists.
-fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
-    if acc.targets.list.is_empty() && acc.target_dirs.list.is_empty() {
-        acc.strict_ok = false;
+/// Upper bound on total expanded paths produced during target inspection so
+/// correlated histories cannot trigger quadratic base * target expansion under
+/// the session lock. Exceeding this bound fails closed (`verified = false`).
+const MAX_CHECK_PATHS: usize = 512;
+
+struct PathBudget {
+    total: usize,
+    truncated: bool,
+}
+
+fn push_bounded(
+    out: &mut UniquePaths,
+    candidate: &str,
+    budget: &mut PathBudget,
+    strict_ok: &mut bool,
+) -> bool {
+    let before = out.list.len();
+    if budget.total >= MAX_CHECK_PATHS {
+        *strict_ok = false;
+        budget.truncated = true;
+        return false;
     }
-    let mut base_dirs = UniquePaths::new();
-    for base in &acc.bases.list {
-        base_dirs.push(base);
+    out.push(candidate);
+    if out.list.len() > before {
+        budget.total += 1;
     }
+    true
+}
+
+fn resolve_target_dirs(
+    acc: &mut Extracted,
+    budget: &mut PathBudget,
+) -> (UniquePaths, Vec<InspectedTarget>) {
     let mut resolved_dirs = UniquePaths::new();
     let mut dir_records = Vec::new();
-    for td in &acc.target_dirs.list {
+    'dirs: for td in &acc.target_dirs.list {
         let mut forms = UniquePaths::new();
-        forms.push(td);
+        if !push_bounded(&mut forms, td, budget, &mut acc.strict_ok) {
+            break 'dirs;
+        }
         resolved_dirs.push(td);
         let mut display = td.clone();
         let mut joined_first = false;
         if is_relative_target(td) {
             for base in &acc.bases.list {
-                if let Some(joined) = join_utf8_path(base, td) {
-                    forms.push(&joined);
-                    resolved_dirs.push(&joined);
-                    if !joined_first {
-                        display = joined;
-                        joined_first = true;
-                    }
-                } else {
+                let Some(joined) = join_utf8_path(base, td) else {
                     acc.strict_ok = false;
+                    continue;
+                };
+                if !push_bounded(&mut forms, &joined, budget, &mut acc.strict_ok) {
+                    dir_records.push(InspectedTarget {
+                        display,
+                        check_paths: forms.list,
+                    });
+                    break 'dirs;
+                }
+                resolved_dirs.push(&joined);
+                if !joined_first {
+                    display = joined;
+                    joined_first = true;
                 }
             }
         }
@@ -458,6 +507,24 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
             check_paths: forms.list,
         });
     }
+    (resolved_dirs, dir_records)
+}
+
+fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
+    if acc.targets.list.is_empty() && acc.target_dirs.list.is_empty() {
+        acc.strict_ok = false;
+    }
+    let mut budget = PathBudget {
+        total: 0,
+        truncated: false,
+    };
+    let mut base_dirs = UniquePaths::new();
+    for base in &acc.bases.list {
+        if !push_bounded(&mut base_dirs, base, &mut budget, &mut acc.strict_ok) {
+            break;
+        }
+    }
+    let (resolved_dirs, dir_records) = resolve_target_dirs(&mut acc, &mut budget);
 
     let mut targets = Vec::new();
     if acc.targets.list.is_empty() {
@@ -470,23 +537,23 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
         }
         let primary_dir = dir_records.first().map(|d| d.display.as_str());
         let primary_base = acc.bases.list.first().map(String::as_str);
-        for raw in acc.targets.list {
+        'targets: for raw in acc.targets.list {
             let mut check = UniquePaths::new();
-            for form in &raw.forms.list {
-                check.push(form);
+            let mut capped = false;
+            'forms: for form in &raw.forms.list {
+                if !push_bounded(&mut check, form, &mut budget, &mut acc.strict_ok) {
+                    capped = true;
+                    break 'forms;
+                }
                 if is_relative_target(form) {
-                    for base in &acc.bases.list {
-                        if let Some(joined) = join_utf8_path(base, form) {
-                            check.push(&joined);
-                        } else {
+                    for prefix in acc.bases.list.iter().chain(resolved_dirs.list.iter()) {
+                        let Some(joined) = join_utf8_path(prefix, form) else {
                             acc.strict_ok = false;
-                        }
-                    }
-                    for dir in &resolved_dirs.list {
-                        if let Some(joined) = join_utf8_path(dir, form) {
-                            check.push(&joined);
-                        } else {
-                            acc.strict_ok = false;
+                            continue;
+                        };
+                        if !push_bounded(&mut check, &joined, &mut budget, &mut acc.strict_ok) {
+                            capped = true;
+                            break 'forms;
                         }
                     }
                 }
@@ -499,14 +566,20 @@ fn finalize_inspection(mut acc: Extracted) -> TargetInspection {
             } else {
                 raw.display
             };
-            targets.push(InspectedTarget {
-                display,
-                check_paths: check.list,
-            });
+            if !check.list.is_empty() {
+                targets.push(InspectedTarget {
+                    display,
+                    check_paths: check.list,
+                });
+            }
+            if capped {
+                break 'targets;
+            }
         }
     }
     TargetInspection {
         verified: acc.strict_ok,
+        truncated: budget.truncated,
         targets,
         base_dirs: base_dirs.list,
         has_patch: acc.saw_patch,

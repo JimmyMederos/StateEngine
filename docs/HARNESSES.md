@@ -64,7 +64,7 @@ destructive `--yes` operations still require an interactive human terminal.
 Endpoints must contain no credentials, query or fragment; authentication stays with
 the provider's own setup. MCP agent creation uses the same keys inside
 `provider_settings`. Claude supports `reasoning_effort` (low, medium, high or max), and ACP harnesses
-that advertise a `thought_level` config option (such as Antigravity, Copilot, Factory Droid, Grok, Hermes, and Oh My Pi) apply
+that advertise a `thought_level` config option (such as Antigravity, Copilot, DeepSeek, Factory Droid, Grok, Hermes, and Oh My Pi) apply
 `reasoning_effort` through ACP `session/set_config_option`; the Codex routing
 and context fields are refused for other providers.
 
@@ -192,6 +192,7 @@ at `3.0.77`) does not advertise `mcpCapabilities.http` and does not connect to A
 enables shell (`Bash`), `WebFetch`, and `spawn_agent`, and Cline loads user/project
 hooks, skills, plugins, and `cline_mcp_settings.json`.
 For Factory Droid (`droid`) under `default` and `full`, StateEngine launches `droid acp` with `FACTORY_DROID_AUTO_UPDATE_ENABLED=false` (disabling automatic updates), enforces `mode = "normal"` via ACP `session/set_mode` on both new and resumed sessions (resetting Droid's `auto-medium` default and any `.factory/settings.json` autonomy override to Droid's documented `normal` mode; StateEngine controls only the ACP `session/request_permission` requests Droid actually sends), sets a saved model via ACP `session/set_model`, sets `reasoning_effort` via `session/set_config_option`, and attaches StateEngine's authenticated HTTP MCP server. When `FACTORY_API_KEY` is set in the forwarded environment and Droid returns an authentication-required error, StateEngine retries non-interactively via ACP `authenticate` (`factory-api-key`); otherwise sign in with `droid` in your own terminal. Under `default` and `full`, `normal` mode still auto-approves read operations and Factory Droid loads user and project `.factory/` hooks, skills, droids, MCP servers, `AGENTS.md`, and `REVIEW.md` unless you set `FACTORY_REQUIRE_FOLDER_TRUST=1` in the host environment or add `--require-folder-trust` to `[harnesses.droid].arguments`, so Factory Droid remains unavailable under `locked`.
+For DeepSeek (`deepseek`, `@deepseek-ai/dsh`) under `default` and `full`, StateEngine launches `node <@deepseek-ai/dsh/lib/bin.js> --profile acp`, attaches StateEngine's authenticated HTTP MCP server, sets a saved model via ACP `session/set_config_option` (falling back after `dsh`'s `-32601` on `session/set_model`, using `dsh`'s grouped route values such as `["deepseek-official","deepseek-v4-flash"]`), and sets `reasoning_effort` via `session/set_config_option`. StateEngine controls only the ACP `session/request_permission` requests `dsh` sends (`dsh` reports tool calls with `kind = "other"`, so when `dsh` offers an `allow_once` option, non-MCP requests pause for Owner approval under `default` with `approval = "on-request"` and refuse in non-interactive mode, while `full` auto-allows them unless metadata conflicts or no `allow_once` option is offered). Missing-key prompt errors (`-32603`) surface the DeepSeek `DEEPSEEK_API_KEY` / `dsh web` recovery step. Upstream `dsh` advertises `session/resume` but not `loadSession`, so `--resume` refuses honestly and conversations start fresh. Because `dsh` loads its own filesystem, shell, web, subagent, and skill plugins, DeepSeek remains unavailable under `locked`.
 For Muse Code (`muse`) under `default` and `full`, StateEngine launches
 `muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
 launcher updates), appends `--model {model}` when a model is saved, and
@@ -322,7 +323,7 @@ lists `GEMINI_API_KEY` and its Google Cloud project settings, `copilot` lists
 `GROK_HOME` directory and its `GROK_CLI_CHAT_PROXY_BASE_URL` proxy override,
 `muse` lists `META_API_KEY`, `MUSE_AUTH_PATH`, `MUSE_CHANNEL`, and
 `MUSE_INSTALL_DIR`, `pi` and `omp` list their provider keys and `PI_CODING_AGENT_DIR`, and
-`deepseek` lists `DEEPSEEK_API_KEY` and `DSH_HOME`. The `cursor` preset launches
+`deepseek` lists `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DSH_HOME`, `DSH_AGENTS_HOME`, and `DSH_TELEMETRY_DISABLED`. The `cursor` preset launches
 `cursor-agent`, because the shorter `agent` command can also belong to Grok. On
 Windows, `se init --harness copilot` resolves either a standalone `copilot.exe`
 install or an npm global `@github/copilot` install (`@github/copilot-win32-<arch>/copilot.exe`),

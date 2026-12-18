@@ -142,3 +142,30 @@ fn wrong_model_errors_classify_as_model_unavailable_and_general_mentions_model()
         );
     }
 }
+
+#[test]
+fn deepseek_missing_api_key_rpc_error_classifies_as_authentication() {
+    let cat = classify_rpc_error(
+        -32603,
+        Some(
+            "Internal error: turn failed: llm-deepseek: no API key for provider route \"deepseek-official\"; export DEEPSEEK_API_KEY in the launching environment",
+        ),
+        None,
+    );
+    assert_eq!(cat, FailureCategory::Authentication);
+    for benign in [
+        "no API key required for local model",
+        "no API key for openai, skipping optional provider",
+    ] {
+        assert_eq!(
+            classify_rpc_error(-32603, Some(benign), None),
+            FailureCategory::General,
+            "benign message must not trigger authentication failure: {benign}"
+        );
+        assert_eq!(
+            classify_live_stderr(benign.as_bytes()),
+            None,
+            "benign stderr must not latch authentication issue: {benign}"
+        );
+    }
+}

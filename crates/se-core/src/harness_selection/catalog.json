@@ -631,7 +631,8 @@
         "DEEPSEEK_API_KEY",
         "DEEPSEEK_BASE_URL",
         "DSH_HOME",
-        "DSH_AGENTS_HOME"
+        "DSH_AGENTS_HOME",
+        "DSH_TELEMETRY_DISABLED"
       ],
       "permissions": {
         "default": {

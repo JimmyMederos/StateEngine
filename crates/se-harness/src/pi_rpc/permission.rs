@@ -176,6 +176,7 @@ fn normalize_value(
 pub(super) struct PiPermission {
     pub ui_id: String,
     pub tool: Value,
+    pub targets_truncated: bool,
     pub prioritized_targets: Vec<String>,
     pub view: PermissionView,
     pub policy_reason: Option<&'static str>,
@@ -240,6 +241,7 @@ impl PiPermission {
                 response_uncertain: false,
             },
             tool,
+            targets_truncated: false,
             prioritized_targets: Vec::new(),
             policy_reason: None,
             requested_at_us,
@@ -259,9 +261,17 @@ impl PiPermission {
         let mut changed = false;
         let normalized = normalize_value(&self.tool, false, &mut unverifiable, &mut changed);
         if !unverifiable.is_empty() {
+            let truncated =
+                crate::tool_capture::workspace_targets::inspect_target_paths(&self.tool).truncated
+                    || (changed
+                        && crate::tool_capture::workspace_targets::inspect_target_paths(
+                            &normalized,
+                        )
+                        .truncated);
             return WorkspaceOutcome {
                 check: WorkspaceCheck::OutsideOrUnverified,
-                outside_targets: unverifiable,
+                outside_targets: if truncated { Vec::new() } else { unverifiable },
+                truncated,
             };
         }
         let raw = client.check_tool_workspace(policy, &self.tool).await;
@@ -288,6 +298,7 @@ impl PiPermission {
         WorkspaceOutcome {
             check,
             outside_targets,
+            truncated: raw.truncated || norm.truncated,
         }
     }
 

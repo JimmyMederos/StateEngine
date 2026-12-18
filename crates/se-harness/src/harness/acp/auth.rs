@@ -44,6 +44,7 @@ enum AuthHarness {
     Devin,
     Cline,
     Droid,
+    DeepSeek,
 }
 
 fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Option<AuthHarness> {
@@ -66,6 +67,8 @@ fn canonical_auth_harness(harness: Option<&str>, advertised: &[String]) -> Optio
             return Some(AuthHarness::Cline);
         } else if name.eq_ignore_ascii_case("droid") {
             return Some(AuthHarness::Droid);
+        } else if name.eq_ignore_ascii_case("deepseek") {
+            return Some(AuthHarness::DeepSeek);
         }
     }
     let has = |id: &str| advertised.iter().any(|a| a == id);
@@ -182,15 +185,28 @@ pub(super) fn open_auth_remedy(
                 )
             }
         }
+        AuthHarness::DeepSeek => {
+            if forwarded_env
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("DEEPSEEK_API_KEY"))
+            {
+                Some(
+                    "Set DEEPSEEK_API_KEY and restart the host (or configure credentials in `dsh web` under Models), then retry launch.",
+                )
+            } else {
+                Some(
+                    "Configure your DeepSeek credentials in `dsh web` under Models, then retry launch.",
+                )
+            }
+        }
     }
 }
 
 pub(super) fn is_open_auth_failure(err: &SeError) -> bool {
-    let msg = err.body.message();
-    msg.starts_with("Cannot read ACP authentication:")
-        || (msg.starts_with("Cannot read ACP operation:")
-            && msg
-                .contains(crate::harness::failure_class::FailureCategory::Authentication.summary()))
+    err.body
+        .message()
+        .starts_with("Cannot read ACP authentication:")
+        || crate::acp::is_auth_failure(err)
 }
 
 #[cfg(test)]
@@ -311,5 +327,20 @@ mod tests {
         assert!(with_key.contains("`droid`") && with_key.contains("FACTORY_API_KEY"));
         let inferred = open_auth_remedy(None, &["factory-api-key".into()], &[]).unwrap_or("");
         assert!(inferred.contains("`droid`") && !inferred.contains("FACTORY_API_KEY"));
+    }
+
+    #[test]
+    fn configured_deepseek_remedy_and_env_auth_isolation() {
+        let adv = vec!["gemini-api-key".into(), "factory-api-key".into()];
+        let no_key = open_auth_remedy(Some("deepseek"), &adv, &[]).unwrap_or("");
+        assert!(no_key.contains("`dsh web`") && !no_key.contains("DEEPSEEK_API_KEY"));
+        let with_key =
+            open_auth_remedy(Some("deepseek"), &adv, &["DEEPSEEK_API_KEY".into()]).unwrap_or("");
+        assert!(with_key.contains("DEEPSEEK_API_KEY") && with_key.contains("`dsh web`"));
+        let settings = settings_with_factory_key("fk-test");
+        assert_eq!(
+            select_env_auth_method(Some("deepseek"), &adv, &settings),
+            crate::acp::OpenAuth::None
+        );
     }
 }

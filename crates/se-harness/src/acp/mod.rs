@@ -6,9 +6,11 @@ mod connection;
 mod offer;
 pub(crate) mod permission;
 pub(crate) use permission::sanitize_summary;
+mod correlate;
 pub(crate) mod session;
 pub(crate) mod turn;
 mod wire;
+pub(crate) use wire::is_auth_failure;
 
 pub(crate) use connection::until;
 pub use connection::{Connection, Diagnostics, Incoming, Message};

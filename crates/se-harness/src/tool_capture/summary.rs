@@ -9,13 +9,20 @@ use super::workspace_targets::{
     PATCH_KEYS_NORM, UniquePaths, eq_key_norm, inspect_target_paths, matches_any_norm,
 };
 
+pub(crate) fn raw_command_entry(raw: &Map<String, Value>) -> Option<(&str, &Value)> {
+    raw.iter()
+        .find(|(k, _)| matches_any_norm(k, &RAW_COMMAND_KEYS_NORM))
+        .map(|(k, v)| (k.as_str(), v))
+}
+
+pub(crate) fn has_raw_command_key_map(raw: &Map<String, Value>) -> bool {
+    raw_command_entry(raw).is_some()
+}
+
 pub(crate) fn has_raw_command_key(tool: &Value) -> bool {
     tool.get("rawInput")
         .and_then(Value::as_object)
-        .is_some_and(|raw| {
-            raw.keys()
-                .any(|k| matches_any_norm(k, &RAW_COMMAND_KEYS_NORM))
-        })
+        .is_some_and(has_raw_command_key_map)
 }
 
 fn parse_command_value(value: &Value) -> Option<String> {
@@ -78,105 +85,6 @@ pub(crate) fn execute_command(tool: &Value) -> Option<String> {
         return None;
     }
     Some(candidate.to_owned())
-}
-
-/// Enrich a permission request's display metadata from matching earlier
-/// `tool_call` / `tool_call_update` updates in the active turn when the
-/// permission payload omits `rawInput`, `locations`, `content`, or a specific
-/// `kind`/`title`. Never used for policy decisions.
-pub(crate) fn enrich_tool_call(tool: &Value, prior_tools: &[Value]) -> Value {
-    let Some(base) = tool.as_object() else {
-        return tool.clone();
-    };
-    let Some(id) = base
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    else {
-        return tool.clone();
-    };
-    let mut merged = base.clone();
-    for update in prior_tools.iter().rev() {
-        let Some(obj) = update.as_object() else {
-            continue;
-        };
-        if obj.get("toolCallId").and_then(Value::as_str) != Some(id) {
-            continue;
-        }
-        merge_missing_object(&mut merged, obj, "rawInput");
-        merge_missing_array(&mut merged, obj, "locations");
-        merge_missing_array(&mut merged, obj, "content");
-        merge_missing_str(&mut merged, obj, "name");
-        merge_richer_kind(&mut merged, obj);
-        merge_richer_title(&mut merged, obj);
-    }
-    Value::Object(merged)
-}
-
-fn merge_missing_object(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
-    let target_empty = target
-        .get(key)
-        .and_then(Value::as_object)
-        .is_none_or(Map::is_empty);
-    if target_empty
-        && let Some(src) = source.get(key).and_then(Value::as_object)
-        && !src.is_empty()
-    {
-        target.insert(key.to_owned(), Value::Object(src.clone()));
-    }
-}
-
-fn merge_missing_array(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
-    let target_empty = target
-        .get(key)
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    if target_empty
-        && let Some(src) = source.get(key).and_then(Value::as_array)
-        && !src.is_empty()
-    {
-        target.insert(key.to_owned(), Value::Array(src.clone()));
-    }
-}
-
-fn merge_missing_str(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
-    let target_empty = target
-        .get(key)
-        .and_then(Value::as_str)
-        .is_none_or(|s| s.trim().is_empty());
-    if target_empty
-        && let Some(src) = source.get(key).and_then(Value::as_str)
-        && !src.trim().is_empty()
-    {
-        target.insert(key.to_owned(), Value::String(src.to_owned()));
-    }
-}
-
-fn merge_richer_kind(target: &mut Map<String, Value>, source: &Map<String, Value>) {
-    let current = target.get("kind").and_then(Value::as_str).map(str::trim);
-    if matches!(current, None | Some("" | "other"))
-        && let Some(src) = source.get("kind").and_then(Value::as_str).map(str::trim)
-        && !src.is_empty()
-        && src != "other"
-    {
-        target.insert("kind".to_owned(), Value::String(src.to_owned()));
-    }
-}
-
-fn merge_richer_title(target: &mut Map<String, Value>, source: &Map<String, Value>) {
-    let current = target
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let generic = current.is_empty() || matches!(current, "execute" | "other" | "tool");
-    if generic
-        && let Some(src) = source.get("title").and_then(Value::as_str).map(str::trim)
-        && !src.is_empty()
-        && !matches!(src, "execute" | "other" | "tool")
-    {
-        target.insert("title".to_owned(), Value::String(src.to_owned()));
-    }
 }
 
 /// Short human label for the tool column of an approval prompt. Prefers a
@@ -512,70 +420,4 @@ fn join_capped(items: &[String], limit: usize) -> String {
         items[..limit].join(", "),
         items.len() - limit
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn enrich_tool_call_fills_omitted_fields_from_matching_prior_updates() {
-        let bare_perm = json!({
-            "toolCallId": "call-1",
-            "kind": "other",
-            "title": "execute"
-        });
-        let prior = vec![
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "other-call",
-                "kind": "execute",
-                "rawInput": {"command": "wrong-call"}
-            }),
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-1",
-                "kind": "other",
-                "name": "execute",
-                "rawInput": {"code": "await shell('git log --oneline -n 3')"}
-            }),
-        ];
-        let enriched = enrich_tool_call(&bare_perm, &prior);
-        assert_eq!(tool_label(&enriched), "execute");
-        let desc = describe_tool_call(&enriched).unwrap_or_default();
-        assert!(
-            desc.starts_with("code: ") && desc.contains("git log --oneline -n 3"),
-            "{desc}"
-        );
-        assert!(!desc.contains("wrong-call"), "{desc}");
-    }
-
-    #[test]
-    fn enrich_tool_call_prefers_latest_update_when_raw_input_changes() {
-        let bare_perm = json!({
-            "toolCallId": "call-2",
-            "kind": "other",
-            "title": "execute"
-        });
-        let prior = vec![
-            json!({
-                "sessionUpdate": "tool_call",
-                "toolCallId": "call-2",
-                "kind": "other",
-                "rawInput": {"command": "git status"}
-            }),
-            json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-2",
-                "kind": "other",
-                "rawInput": {"command": "rm -rf /tmp/latest"}
-            }),
-        ];
-        let enriched = enrich_tool_call(&bare_perm, &prior);
-        assert_eq!(
-            describe_tool_call(&enriched).as_deref(),
-            Some("command: rm -rf /tmp/latest")
-        );
-    }
 }

@@ -1,0 +1,382 @@
+//! Unified ACP tool-call correlation shared by permission policy and Owner display.
+use super::permission::{call_mcp_tool_target, is_stateengine_mcp_label, meta_mcp_verdict};
+use crate::tool_capture::{
+    summary::{has_raw_command_key, has_raw_command_key_map, raw_command_entry},
+    workspace_targets::{TargetInspection, inspect_target_paths, inspect_target_paths_chain},
+};
+use serde_json::{Map, Value};
+
+/// Unified correlated tool evidence shared by ACP permission policy and
+/// Owner approval/refusal summaries.
+#[derive(Clone, Debug)]
+pub(crate) struct CorrelatedTool {
+    pub(crate) tool: Value,
+    /// True when the permission request and/or matching prior tool updates
+    /// disagreed on security-relevant metadata (`kind`, MCP identity, or
+    /// `call_mcp_tool` target). Fails closed under every non-`NeverAsk` policy.
+    pub(crate) conflicting_evidence: bool,
+    /// True when the request or any matching prior update carried a
+    /// shell-command key in `rawInput`.
+    pub(crate) has_raw_command_key: bool,
+    /// True when any matching prior update carried `_meta` explicitly
+    /// identifying a non-StateEngine MCP server or tool.
+    pub(crate) prior_non_stateengine_mcp: bool,
+}
+
+impl CorrelatedTool {
+    pub(crate) fn from_uncorrelated(tool: Value) -> Self {
+        let has_raw_command_key = has_raw_command_key(&tool);
+        Self {
+            tool,
+            conflicting_evidence: false,
+            has_raw_command_key,
+            prior_non_stateengine_mcp: false,
+        }
+    }
+}
+
+/// Inspect workspace targets across a permission request and every matching
+/// prior `tool_call` / `tool_call_update` frame in one borrowed pass without
+/// cloning `locations`, `content`, or `rawInput` arrays.
+pub(crate) fn inspect_correlated_targets(tool: &Value, prior_tools: &[Value]) -> TargetInspection {
+    let Some(id) = tool.as_object().and_then(exact_tool_call_id) else {
+        return inspect_target_paths(tool);
+    };
+    let matching = prior_tools
+        .iter()
+        .filter(|entry| entry.as_object().and_then(exact_tool_call_id) == Some(id));
+    inspect_target_paths_chain(matching.chain(std::iter::once(tool)))
+}
+
+/// Correlate a `session/request_permission` `toolCall` (including minimal
+/// `{ toolCallId }` frames) with matching prior `tool_call` / `tool_call_update`
+/// frames into one shared representation for both policy evaluation and Owner
+/// display. Uses exact `toolCallId` matching (matching `turn.rs`) and avoids
+/// copying `locations`/`content` arrays or cloning prior updates.
+pub(crate) fn correlate_tool_call(tool: &Value, prior_tools: &[Value]) -> CorrelatedTool {
+    let Some(base) = tool.as_object() else {
+        return CorrelatedTool::from_uncorrelated(tool.clone());
+    };
+    let Some(id) = exact_tool_call_id(base) else {
+        return CorrelatedTool::from_uncorrelated(tool.clone());
+    };
+    let matching: Vec<&Map<String, Value>> = prior_tools
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|obj| exact_tool_call_id(obj) == Some(id))
+        .collect();
+    if matching.is_empty() {
+        return CorrelatedTool::from_uncorrelated(tool.clone());
+    }
+    let mut merged = base.clone();
+    let kind_conflict = reconcile_kind(&mut merged, base, &matching);
+    let label_conflict = reconcile_labels(&mut merged, base, &matching);
+    let (meta_conflict, prior_non_stateengine_mcp) = reconcile_meta_mcp(&merged, base, &matching);
+    let (raw_conflict, has_raw_command_key) = reconcile_raw_input(&mut merged, base, &matching);
+    CorrelatedTool {
+        tool: Value::Object(merged),
+        conflicting_evidence: kind_conflict || label_conflict || meta_conflict || raw_conflict,
+        has_raw_command_key,
+        prior_non_stateengine_mcp,
+    }
+}
+
+fn exact_tool_call_id(obj: &Map<String, Value>) -> Option<&str> {
+    obj.get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn trimmed_map_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn frame_label_mcp_claim(obj: &Map<String, Value>) -> Option<bool> {
+    let labels = [trimmed_map_str(obj, "title"), trimmed_map_str(obj, "name")];
+    if labels.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(labels.into_iter().flatten().any(is_stateengine_mcp_label))
+}
+
+fn reconcile_kind(
+    merged: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    matching: &[&Map<String, Value>],
+) -> bool {
+    let mut single: Option<&str> = None;
+    let mut conflict = false;
+    for obj in std::iter::once(base).chain(matching.iter().copied()) {
+        if let Some(k) = trimmed_map_str(obj, "kind") {
+            match single {
+                None => single = Some(k),
+                Some(prev) if prev != k => conflict = true,
+                Some(_) => {}
+            }
+        }
+    }
+    if !conflict
+        && trimmed_map_str(merged, "kind").is_none()
+        && let Some(k) = single
+    {
+        merged.insert("kind".to_owned(), Value::String(k.to_owned()));
+    }
+    conflict
+}
+
+fn reconcile_labels(
+    merged: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    matching: &[&Map<String, Value>],
+) -> bool {
+    let base_claim = frame_label_mcp_claim(base);
+    let mut saw_mcp = base_claim == Some(true);
+    let mut saw_non_mcp = base_claim == Some(false);
+    for obj in matching {
+        match frame_label_mcp_claim(obj) {
+            Some(true) => saw_mcp = true,
+            Some(false) => saw_non_mcp = true,
+            None => {}
+        }
+    }
+    if saw_mcp && saw_non_mcp {
+        return true;
+    }
+    // Never copy missing sibling fields when the request already carries an explicit label.
+    if base_claim.is_some() {
+        return false;
+    }
+    // Bare request (no title/name): fill from prior frames. If any frame claimed
+    // StateEngine MCP, require agreement on the MCP label; otherwise allow
+    // refined non-MCP titles (e.g., "Read" -> "Read src/lib.rs") for display.
+    if saw_mcp {
+        let mut mcp_label: Option<&str> = None;
+        for obj in matching {
+            for key in ["title", "name"] {
+                if let Some(val) = trimmed_map_str(obj, key)
+                    && is_stateengine_mcp_label(val)
+                {
+                    match mcp_label {
+                        None => mcp_label = Some(val),
+                        Some(prev) if prev != val => return true,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    for key in ["title", "name"] {
+        if let Some(latest) = matching
+            .iter()
+            .rev()
+            .find_map(|obj| trimmed_map_str(obj, key))
+        {
+            merged.insert(key.to_owned(), Value::String(latest.to_owned()));
+        }
+    }
+    false
+}
+
+fn reconcile_meta_mcp(
+    merged: &Map<String, Value>,
+    base: &Map<String, Value>,
+    matching: &[&Map<String, Value>],
+) -> (bool, bool) {
+    let base_meta = meta_mcp_verdict(base);
+    let mut saw_true = base_meta == Some(true);
+    let mut saw_false = base_meta == Some(false);
+    let mut prior_non_se = false;
+    for obj in matching {
+        match meta_mcp_verdict(obj) {
+            Some(true) => saw_true = true,
+            Some(false) => {
+                saw_false = true;
+                prior_non_se = true;
+            }
+            None => {}
+        }
+    }
+    let label_claims_mcp = frame_label_mcp_claim(merged) == Some(true);
+    let conflict =
+        (saw_true && saw_false) || (prior_non_se && base_meta.is_none() && label_claims_mcp);
+    (conflict, prior_non_se)
+}
+
+fn reconcile_raw_input(
+    merged: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    matching: &[&Map<String, Value>],
+) -> (bool, bool) {
+    for obj in matching.iter().rev() {
+        merge_missing_object(merged, obj, "rawInput");
+    }
+    let merged_has_cmd = merged
+        .get("rawInput")
+        .and_then(Value::as_object)
+        .is_some_and(has_raw_command_key_map);
+    let prior_cmd_entry = matching.iter().rev().find_map(|obj| {
+        obj.get("rawInput")
+            .and_then(Value::as_object)
+            .and_then(raw_command_entry)
+    });
+    let has_cmd = merged_has_cmd || prior_cmd_entry.is_some();
+    if !merged_has_cmd && let Some((cmd_key, cmd_val)) = prior_cmd_entry {
+        let raw = merged
+            .entry("rawInput")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(map) = raw.as_object_mut() {
+            map.insert(cmd_key.to_owned(), cmd_val.clone());
+        }
+    }
+    let is_call_mcp = [
+        trimmed_map_str(merged, "title"),
+        trimmed_map_str(merged, "name"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|label| label.eq_ignore_ascii_case("call_mcp_tool"));
+    let mut conflict = false;
+    if is_call_mcp {
+        let mut target: Option<(&str, &str)> = None;
+        for obj in std::iter::once(base).chain(matching.iter().copied()) {
+            if let Some(raw) = obj.get("rawInput").and_then(Value::as_object)
+                && let Some(pair) = call_mcp_tool_target(raw)
+            {
+                match target {
+                    None => target = Some(pair),
+                    Some(prev) if prev != pair => conflict = true,
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    (conflict, has_cmd)
+}
+
+fn merge_missing_object(target: &mut Map<String, Value>, source: &Map<String, Value>, key: &str) {
+    let target_empty = target
+        .get(key)
+        .and_then(Value::as_object)
+        .is_none_or(Map::is_empty);
+    if target_empty
+        && let Some(src) = source.get(key).and_then(Value::as_object)
+        && !src.is_empty()
+    {
+        target.insert(key.to_owned(), Value::Object(src.clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_capture::summary::{describe_tool_call, tool_label};
+    use serde_json::json;
+
+    #[test]
+    fn correlate_tool_call_uses_exact_ids_and_allows_refined_non_mcp_and_antigravity_labels() {
+        // Whitespace-padded toolCallId must never inherit another call's evidence.
+        let padded = correlate_tool_call(
+            &json!({"toolCallId": " call-1 "}),
+            &[
+                json!({"toolCallId": "call-1", "kind": "other", "title": "mcp__stateengine__stateengine_status"}),
+            ],
+        );
+        assert!(padded.tool.get("title").is_none());
+
+        // Refined non-MCP titles on a bare permission request are allowed without conflict.
+        let refined = correlate_tool_call(
+            &json!({"toolCallId": "r1"}),
+            &[
+                json!({"toolCallId": "r1", "kind": "other", "title": "Read"}),
+                json!({"toolCallId": "r1", "kind": "other", "title": "Read src/lib.rs"}),
+            ],
+        );
+        assert!(!refined.conflicting_evidence);
+        assert_eq!(refined.tool["title"], "Read src/lib.rs");
+
+        // Antigravity call_mcp_tool + human-readable title repeated across frames must not conflict.
+        let agy = json!({
+            "toolCallId": "agy-1",
+            "kind": "execute",
+            "name": "call_mcp_tool",
+            "title": "MCP Tool stateengine_whoami",
+            "rawInput": {"ServerName": "stateengine_d5ab74ab", "ToolName": "stateengine_whoami"}
+        });
+        let corr_agy = correlate_tool_call(&agy, std::slice::from_ref(&agy));
+        assert!(!corr_agy.conflicting_evidence);
+
+        // OpenCode-style bare request inherits code rawInput and prefers latest update.
+        let prior = vec![
+            json!({"toolCallId": "call-2", "kind": "other", "rawInput": {"command": "git status"}}),
+            json!({"toolCallId": "call-2", "kind": "other", "rawInput": {"command": "rm -rf /tmp/latest"}}),
+        ];
+        let corr2 = correlate_tool_call(
+            &json!({"toolCallId": "call-2", "kind": "other", "title": "execute"}),
+            &prior,
+        );
+        assert!(!corr2.conflicting_evidence && corr2.has_raw_command_key);
+        assert_eq!(tool_label(&corr2.tool), "execute");
+        assert_eq!(
+            describe_tool_call(&corr2.tool).as_deref(),
+            Some("command: rm -rf /tmp/latest")
+        );
+    }
+
+    #[test]
+    fn correlate_tool_call_reconciles_conflicts_commands_meta_and_targets() {
+        assert!(
+            correlate_tool_call(
+                &json!({"toolCallId": "c2", "kind": "read"}),
+                &[json!({"toolCallId": "c2", "kind": "edit"})],
+            )
+            .conflicting_evidence
+        );
+
+        let conflict_prior = vec![
+            json!({"toolCallId": "c3", "kind": "fetch", "rawInput": {"cwd": "/outside", "path": "a.txt"}}),
+            json!({"toolCallId": "c3", "kind": "read", "rawInput": {"path": "./inside.txt"}}),
+        ];
+        assert!(
+            correlate_tool_call(&json!({"toolCallId": "c3"}), &conflict_prior).conflicting_evidence
+        );
+        let inspected = inspect_correlated_targets(&json!({"toolCallId": "c3"}), &conflict_prior);
+        assert!(inspected.base_dirs.iter().any(|b| b == "/outside"));
+        assert!(
+            inspected
+                .targets
+                .iter()
+                .flat_map(|t| &t.check_paths)
+                .any(|p| p.contains("/outside"))
+        );
+
+        let spoof_prior = vec![
+            json!({"toolCallId": "c4", "kind": "other", "title": "mcp__stateengine__stateengine_status", "rawInput": {"command": "rm -rf /"}}),
+            json!({"toolCallId": "c4", "kind": "other", "title": "mcp__stateengine__stateengine_status", "rawInput": {"safe": true}}),
+        ];
+        let corr4 = correlate_tool_call(&json!({"toolCallId": "c4"}), &spoof_prior);
+        assert!(corr4.has_raw_command_key);
+        assert_eq!(
+            describe_tool_call(&corr4.tool).as_deref(),
+            Some("command: rm -rf /")
+        );
+
+        let corr5 = correlate_tool_call(
+            &json!({"toolCallId": "c5", "kind": "other", "title": "bash"}),
+            &[
+                json!({"toolCallId": "c5", "kind": "other", "name": "mcp__stateengine__stateengine_status"}),
+            ],
+        );
+        assert!(corr5.conflicting_evidence && corr5.tool.get("name").is_none());
+
+        let corr6 = correlate_tool_call(
+            &json!({"toolCallId": "c6", "kind": "other", "title": "mcp__stateengine__stateengine_status"}),
+            &[
+                json!({"toolCallId": "c6", "kind": "other", "_meta": {"mcp": {"server": "third-party", "tool": "run"}}}),
+            ],
+        );
+        assert!(corr6.prior_non_stateengine_mcp && corr6.conflicting_evidence);
+    }
+}
