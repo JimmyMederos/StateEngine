@@ -102,7 +102,7 @@ pub(super) fn open_auth_remedy(
         || has("cline-pass")
     {
         Some(
-            "Sign in to Cline with `cline auth` in your own terminal (or set CLINE_API_KEY and restart the host), then retry launch.
+            "Sign in to Cline with `cline auth` in your own terminal (or set CLINE_API_KEY and restart the host), then retry launch.",
         )
     } else {
         None

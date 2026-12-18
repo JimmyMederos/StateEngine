@@ -62,10 +62,7 @@ impl Drop for TempRoot {
 }
 
 #[cfg(target_os = "linux")]
-fn install_fake_cline(bin_dir: &Path) -> Check<PathBuf> {
-    fs::create_dir_all(bin_dir)?;
-    let path = bin_dir.join("cline");
-    let script = r#"#!/usr/bin/env python3
+const FAKE_CLINE_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 
 trace_path = os.environ.get("TEST_CLINE_TRACE", "")
@@ -235,7 +232,12 @@ for raw in sys.stdin:
     elif method == "session/cancel":
         pass
 "#;
-    fs::write(&path, script)?;
+
+#[cfg(target_os = "linux")]
+fn install_fake_cline(bin_dir: &Path) -> Check<PathBuf> {
+    fs::create_dir_all(bin_dir)?;
+    let path = bin_dir.join("cline");
+    fs::write(&path, FAKE_CLINE_SCRIPT)?;
     let mut perms = fs::metadata(&path)?.permissions();
     perms.set_mode(0o755);
     fs::set_permissions(&path, perms)?;
