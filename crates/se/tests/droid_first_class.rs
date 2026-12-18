@@ -153,6 +153,7 @@ record("startup", {
     "argv": sys.argv[1:],
     "auto_update_env": os.environ.get("FACTORY_DROID_AUTO_UPDATE_ENABLED"),
     "has_api_key": bool(os.environ.get("FACTORY_API_KEY")),
+    "require_folder_trust_env": os.environ.get("FACTORY_REQUIRE_FOLDER_TRUST"),
 })
 
 def ask_permission(sid, tool_call):
@@ -251,7 +252,10 @@ while True:
         })
     elif method == "session/load":
         cwd_bound = params.get("cwd", "")
-        sid = params.get("sessionId", "droid-session-1")
+        sid = params.get("sessionId")
+        if not isinstance(sid, str) or not sid:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "Invalid params: missing sessionId"}})
+            continue
         if not os.environ.get("FACTORY_API_KEY") or (require_auth_rpc and not authed):
             send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Authentication required: set FACTORY_API_KEY"}})
             continue
@@ -402,26 +406,16 @@ fn wait_for_pending_approval(
     repo: &Path,
     bin_dir: &Path,
     extra_env: &[(&str, &str)],
-    expected_target: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<Value, Box<dyn std::error::Error>> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (ok, stdout, _) = run_se(home, repo, bin_dir, extra_env, &["approve", "--json"])?;
         if ok
             && let Ok(val) = serde_json::from_str::<Value>(&stdout)
             && let Some(entry) = val.pointer("/approvals/0")
-            && let Some(id) = entry
-                .get("approval_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+            && entry.get("approval_id").and_then(Value::as_str).is_some()
         {
-            assert_eq!(entry.get("tool").and_then(Value::as_str), Some("edit"));
-            let summary = entry.get("summary").and_then(Value::as_str).unwrap_or("");
-            assert!(
-                summary.contains(expected_target),
-                "expected pending approval summary to name outside path {expected_target:?}, got: {summary:?}"
-            );
-            return Ok(id);
+            return Ok(entry.clone());
         }
         if Instant::now() >= deadline {
             return Err(format!("timed out waiting for pending approval; last: {stdout}").into());
@@ -496,6 +490,7 @@ fn assert_droid_trace(trace: &Path) -> Check {
     assert_eq!(startup["payload"]["argv"], serde_json::json!(["acp"]));
     assert_eq!(startup["payload"]["auto_update_env"], "false");
     assert_eq!(startup["payload"]["has_api_key"], true);
+    assert_eq!(startup["payload"]["require_folder_trust_env"], "1");
     let auths: Vec<&str> = events
         .iter()
         .filter(|e| e["kind"] == "authenticate")
@@ -582,6 +577,7 @@ fn droid_first_class_init_launch_model_reasoning_approve_and_resume() -> Check {
         ("TEST_DROID_OUTSIDE_FILE", outside_s.as_str()),
         ("TEST_DROID_REQUIRE_AUTH_RPC", "1"),
         ("FACTORY_API_KEY", "fk-e2e-test"),
+        ("FACTORY_REQUIRE_FOLDER_TRUST", "1"),
     ];
     let (ok, out, err) = run_se(
         &home,
@@ -627,8 +623,21 @@ fn droid_first_class_init_launch_model_reasoning_approve_and_resume() -> Check {
         &["launch", "main", "--task", "approve-outside", "--detach"],
     )?;
     assert!(ok, "launch failed: {out}{err}");
-    let req_id = wait_for_pending_approval(&home, &repo, &bin, &env, &outside_s)?;
-    let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["approve", &req_id])?;
+    let approval = wait_for_pending_approval(&home, &repo, &bin, &env)?;
+    assert_eq!(approval.get("tool").and_then(Value::as_str), Some("edit"));
+    let summary = approval
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        summary.contains(&outside_s),
+        "expected pending approval summary to name outside path {outside_s:?}, got: {summary:?}"
+    );
+    let req_id = approval
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .ok_or("missing approval_id")?;
+    let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["approve", req_id])?;
     assert!(ok, "approve failed: {out}{err}");
     wait_for_history_contains(&home, &repo, &bin, &env, "perms:allow_once,allow_once")?;
     let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["stop", "main"])?;

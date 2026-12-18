@@ -403,7 +403,8 @@
         "FACTORY_API_BASE_URL",
         "FACTORY_APP_BASE_URL",
         "FACTORY_HOME_OVERRIDE",
-        "FACTORY_SESSIONS_HOME"
+        "FACTORY_SESSIONS_HOME",
+        "FACTORY_REQUIRE_FOLDER_TRUST"
       ],
       "permissions": {
         "default": {

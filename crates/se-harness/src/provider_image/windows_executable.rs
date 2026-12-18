@@ -254,7 +254,9 @@ fn resolve_packaged_image(
             if let Some(existing) = &resolved {
                 if existing.executable != executable {
                     return Err(invalid(format!(
-                        "{title} installation is ambiguous across multiple packages"
+                        "{title} installation is ambiguous across multiple packages ({} and {})",
+                        existing.executable.display(),
+                        executable.display()
                     )));
                 }
             } else {

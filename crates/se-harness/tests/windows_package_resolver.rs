@@ -956,7 +956,7 @@ fn droid_ambiguous_multi_package_install_is_refused() -> Check {
             Some(se_proc::canonicalize_path(&hoisted)?)
         );
         // Adding a distinct nested binary under node_modules/droid makes the install ambiguous -> refused.
-        put(
+        let nested = put(
             root,
             &format!(
                 "node_modules/droid/node_modules/@factory/{}/bin/droid.exe",
@@ -968,6 +968,12 @@ fn droid_ambiguous_multi_package_install_is_refused() -> Check {
             .err()
             .ok_or("ambiguous droid + @factory/cli install accepted")?;
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&se_proc::canonicalize_path(&nested)?.display().to_string())
+                && msg.contains(&se_proc::canonicalize_path(&hoisted)?.display().to_string()),
+            "expected ambiguity error to name both executables, got: {msg}"
+        );
         Ok(())
     })
 }
