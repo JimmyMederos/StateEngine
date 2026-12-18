@@ -120,7 +120,9 @@ impl Session {
                 })?
         };
         if let Some(required) = target_mode {
-            self.enforce_required_mode(required, &conversation, &cx, until)
+            self.enforce_required_mode(required.clone(), &conversation, &cx, until)
+                .await?;
+            self.enforce_copilot_manual_permissions(&required, &conversation, &cx, until)
                 .await?;
         }
         Ok(conversation)
@@ -195,6 +197,8 @@ impl Session {
                     None,
                 ),
             };
+        state.attached_stateengine_server =
+            crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
         state.open = OpenPhase::Opening {
             provisional_conversation,
             loading,
@@ -369,6 +373,52 @@ impl Session {
                 Err(self.fail_and_return(mode_err(detail)))
             }
         }
+    }
+
+    async fn enforce_copilot_manual_permissions(
+        &self,
+        required_mode: &str,
+        conversation: &str,
+        cx: &CallContext,
+        until: tokio::time::Instant,
+    ) -> Result<()> {
+        use crate::acp::config_options as co;
+        let needs_switch = {
+            let mut state = self.lock()?;
+            ready(&state)?;
+            if !co::requires_copilot_manual_permissions(state.is_copilot_agent(), required_mode) {
+                return Ok(());
+            }
+            let slot = state.copilot_allow_all.clone();
+            match co::plan_copilot_allow_all_open(&mut state.copilot_permissions, &slot) {
+                Ok(switch) => switch,
+                Err(err) => {
+                    drop(state);
+                    return Err(self.fail_and_return(err));
+                }
+            }
+        };
+        if !needs_switch {
+            return Ok(());
+        }
+        let set_cx = remaining(cx, until).map_err(|err| self.fail_and_return(err))?;
+        let params = json!({"sessionId": conversation, "configId": co::COPILOT_ALLOW_ALL_ID, "value": co::COPILOT_ALLOW_ALL_OFF});
+        self.connection
+            .request("session/set_config_option", params, set_cx)
+            .await
+            .map_err(|err| {
+                self.fail_and_return(co::copilot_allow_all_switch_rejected(&err.body.message()))
+            })?;
+        self.synchronize(until)
+            .await
+            .map_err(|err| self.fail_and_return(err))?;
+        let outcome = {
+            let mut state = self.lock()?;
+            ready(&state)?;
+            let slot = state.copilot_allow_all.clone();
+            co::finish_copilot_allow_all_switch(&mut state.copilot_permissions, &slot)
+        };
+        outcome.map_err(|err| self.fail_and_return(err))
     }
 
     pub async fn set_model(&self, model: &str, cx: CallContext) -> Result<()> {

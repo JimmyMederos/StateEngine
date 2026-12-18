@@ -233,6 +233,27 @@ pub(super) fn finish_mode_switch(
     Ok(())
 }
 
+fn update_copilot_allow_all(
+    state: &mut State,
+    options: Option<&[Value]>,
+    policy: ModeOptionPolicy,
+) -> Result<()> {
+    if !state.is_copilot_agent() {
+        return Ok(());
+    }
+    state.copilot_allow_all = options.map_or(
+        AllowAllSlot::Absent,
+        crate::acp::config_options::parse_allow_all,
+    );
+    if policy == ModeOptionPolicy::Enforce {
+        crate::acp::config_options::observe_allow_all(
+            &mut state.copilot_permissions,
+            &state.copilot_allow_all,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn update_config_options(
     state: &mut State,
     container: &Value,
@@ -248,6 +269,7 @@ pub(super) fn update_config_options(
                 if let Some(selected) = state.selected_model.as_mut() {
                     selected.observed = None;
                 }
+                update_copilot_allow_all(state, None, policy)?;
                 if policy == ModeOptionPolicy::Enforce
                     && let Some(active) = state.mode_mirror.as_ref()
                 {
@@ -258,6 +280,7 @@ pub(super) fn update_config_options(
         }
     };
     let (found_thought, found_model) = parse_select_options(options);
+    update_copilot_allow_all(state, Some(options), policy)?;
     let track_hermes_edit = state.is_hermes_agent() || state.mode_mirror.is_some();
     let hermes_id = ModeMirror::HermesEditApproval.id();
     let mut found_mode = ConfigModeOption::Absent;
@@ -355,6 +378,8 @@ pub(super) fn apply_open_modes(state: &mut State, result: &Value) -> Result<()> 
     });
     state.mode_mirror = None;
     state.duplicate_mode_option = false;
+    state.copilot_allow_all = AllowAllSlot::Absent;
+    state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
     let config_mode = update_config_options(state, result, ModeOptionPolicy::ObserveOnly, false)?;
     state.current_mode = match (mode, config_mode) {
         (Some(m), ConfigModeOption::Absent) => Some(m.to_owned()),

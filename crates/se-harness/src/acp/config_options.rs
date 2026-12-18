@@ -344,6 +344,184 @@ pub(super) fn sync_selected_model(
         .map(str::to_owned);
 }
 
+pub(super) const COPILOT_AUTOPILOT_MODE: &str =
+    "https://agentclientprotocol.com/protocol/session-modes#autopilot";
+pub(super) const COPILOT_ALLOW_ALL_ID: &str = "allow_all";
+pub(super) const COPILOT_ALLOW_ALL_OFF: &str = "off";
+
+const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permission mode (allow_all = off) or update [harnesses.copilot.permissions.PROFILE] in config.toml, then retry launch. No input was offered.";
+const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum AllowAllSlot {
+    #[default]
+    Absent,
+    Ambiguous,
+    Present(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum CopilotPermissionsPolicy {
+    #[default]
+    Unconstrained,
+    Switching,
+    Enforced {
+        must_remain_present: bool,
+    },
+}
+
+pub(super) fn requires_copilot_manual_permissions(is_copilot: bool, required_mode: &str) -> bool {
+    is_copilot && !required_mode.is_empty() && required_mode != COPILOT_AUTOPILOT_MODE
+}
+
+pub(super) fn parse_allow_all(options: &[Value]) -> AllowAllSlot {
+    let dups = duplicate_option_ids(options);
+    let mut found: Option<Option<String>> = None;
+    for entry in options {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let category = entry.get("category").and_then(Value::as_str);
+        if id == COPILOT_ALLOW_ALL_ID || category == Some("permissions") {
+            if found.is_some() || id != COPILOT_ALLOW_ALL_ID || dups.contains(id) {
+                return AllowAllSlot::Ambiguous;
+            }
+            let current = entry
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .and_then(|v| valid_id(v).ok())
+                .map(str::to_owned);
+            found = Some(current);
+        }
+    }
+    match found {
+        None => AllowAllSlot::Absent,
+        Some(value) => AllowAllSlot::Present(value),
+    }
+}
+
+pub(super) fn observe_allow_all(
+    policy: &mut CopilotPermissionsPolicy,
+    slot: &AllowAllSlot,
+) -> Result<()> {
+    let CopilotPermissionsPolicy::Enforced {
+        must_remain_present,
+    } = policy
+    else {
+        return Ok(());
+    };
+    match slot {
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
+            *must_remain_present = true;
+            Ok(())
+        }
+        AllowAllSlot::Absent if !*must_remain_present => Ok(()),
+        AllowAllSlot::Absent => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot cleared or omitted permission config option {COPILOT_ALLOW_ALL_ID:?} (expected {COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_RUNTIME_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Ambiguous => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot emitted ambiguous or duplicate permission config options for {COPILOT_ALLOW_ALL_ID:?}. {COPILOT_RUNTIME_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Present(got) => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot permission config option {COPILOT_ALLOW_ALL_ID:?} changed to {got:?} (expected {COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_RUNTIME_RECOVERY}"
+            ),
+        )),
+    }
+}
+
+pub(super) fn plan_copilot_allow_all_open(
+    policy: &mut CopilotPermissionsPolicy,
+    slot: &AllowAllSlot,
+) -> Result<bool> {
+    match slot {
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
+            *policy = CopilotPermissionsPolicy::Enforced {
+                must_remain_present: true,
+            };
+            Ok(false)
+        }
+        AllowAllSlot::Absent => {
+            *policy = CopilotPermissionsPolicy::Enforced {
+                must_remain_present: false,
+            };
+            Ok(false)
+        }
+        AllowAllSlot::Ambiguous => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot advertised ambiguous or duplicate permission config options for {COPILOT_ALLOW_ALL_ID:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Present(_) => {
+            *policy = CopilotPermissionsPolicy::Switching;
+            Ok(true)
+        }
+    }
+}
+
+pub(super) fn finish_copilot_allow_all_switch(
+    policy: &mut CopilotPermissionsPolicy,
+    slot: &AllowAllSlot,
+) -> Result<()> {
+    match slot {
+        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
+            *policy = CopilotPermissionsPolicy::Enforced {
+                must_remain_present: true,
+            };
+            Ok(())
+        }
+        AllowAllSlot::Ambiguous => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot returned ambiguous permission config options after setting {COPILOT_ALLOW_ALL_ID:?} = {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Absent => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot omitted permission config option {COPILOT_ALLOW_ALL_ID:?} after setting {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+        AllowAllSlot::Present(got) => Err(failure(
+            "ACP policy",
+            format!(
+                "Copilot reported {COPILOT_ALLOW_ALL_ID:?} = {got:?} after requesting {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+            ),
+        )),
+    }
+}
+
+pub(super) fn copilot_allow_all_switch_rejected(reason: &str) -> se_types::SeError {
+    failure(
+        "ACP policy",
+        format!(
+            "Copilot refused setting permission config option {COPILOT_ALLOW_ALL_ID:?} to {COPILOT_ALLOW_ALL_OFF:?} ({reason}). {COPILOT_LAUNCH_RECOVERY}"
+        ),
+    )
+}
+
+/// GitHub Copilot renders live-only `session.info` / `session.warning` notices
+/// (such as `"Info: /path/to/file"` during file writes) as `agent_message_chunk`
+/// frames without a `messageId`, and never persists or replays them on
+/// `session/load`. Real Copilot assistant replies always carry `messageId`.
+pub(super) fn is_copilot_ephemeral_notice(update: &Value) -> bool {
+    update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+        && update.get("messageId").is_none()
+        && update.pointer("/content/type").and_then(Value::as_str) == Some("text")
+        && update
+            .pointer("/content/text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.starts_with("Info: ") || t.starts_with("Warning: "))
+}
+
 pub(super) fn format_choices(choices: &[String]) -> String {
     const CAP: usize = 32;
     let shown: Vec<&str> = choices.iter().take(CAP).map(String::as_str).collect();

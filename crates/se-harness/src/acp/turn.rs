@@ -334,6 +334,9 @@ impl Turn {
         self.last_message = None;
         Ok(())
     }
+    pub(crate) fn record_unrecognized(&mut self, update: &Value) -> Result<()> {
+        self.unrecognized(update)
+    }
     fn unrecognized(&mut self, update: &Value) -> Result<()> {
         let bytes = serde_json::to_vec(update)
             .map_err(|_| failure("ACP update", "encoding failed"))?

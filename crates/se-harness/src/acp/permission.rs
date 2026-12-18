@@ -112,6 +112,14 @@ impl PermissionPolicy {
         tool: &Value,
         workspace: WorkspaceCheck,
     ) -> std::result::Result<(), &'static str> {
+        self.decide_with_workspace_and_mcp(tool, workspace, false)
+    }
+    pub(super) fn decide_with_workspace_and_mcp(
+        self,
+        tool: &Value,
+        workspace: WorkspaceCheck,
+        verified_stateengine_mcp: bool,
+    ) -> std::result::Result<(), &'static str> {
         use se_config::config_policy::Preset;
         let permissions = match self {
             Self::NeverAsk => return Ok(()),
@@ -125,7 +133,7 @@ impl PermissionPolicy {
         let kind = tool.get("kind").and_then(Value::as_str).unwrap_or("other");
         if matches!(kind, "other" | "execute")
             && !describe::has_raw_command_key(tool)
-            && is_stateengine_mcp_tool(tool, kind == "other")
+            && (verified_stateengine_mcp || is_stateengine_mcp_tool(tool, kind == "other"))
         {
             return Ok(());
         }
@@ -192,6 +200,7 @@ pub(super) struct Permission {
     pub display_tool: Value,
     pub prioritized_targets: Vec<String>,
     pub tool_call_id: Option<String>,
+    pub verified_stateengine_mcp: bool,
     pub policy_reason: Option<&'static str>,
     pub requested_at_us: i64,
 }
@@ -247,6 +256,7 @@ impl Permission {
                 response_uncertain: false,
             },
             tool_call_id: None,
+            verified_stateengine_mcp: false,
             policy_reason: None,
             requested_at_us,
         })
@@ -259,7 +269,11 @@ impl Permission {
         if !matches!(policy, PermissionPolicy::PresetWithApproval(_)) || !self.has_allow_once() {
             return false;
         }
-        match policy.decide_with_workspace(&self.view.tool, workspace) {
+        match policy.decide_with_workspace_and_mcp(
+            &self.view.tool,
+            workspace,
+            self.verified_stateengine_mcp,
+        ) {
             Ok(()) => false,
             Err(reason) => {
                 self.policy_reason = Some(reason);
@@ -272,13 +286,16 @@ impl Permission {
         policy: PermissionPolicy,
         workspace: WorkspaceCheck,
     ) -> (Value, Option<&'static str>) {
-        let (kinds, reason): (&[&str], _) =
-            match policy.decide_with_workspace(&self.view.tool, workspace) {
-                // An approval covers this one call. A persistent allow would
-                // change the harness's own future policy, so it is not chosen.
-                Ok(()) => (&["allow_once"], None),
-                Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
-            };
+        let (kinds, reason): (&[&str], _) = match policy.decide_with_workspace_and_mcp(
+            &self.view.tool,
+            workspace,
+            self.verified_stateengine_mcp,
+        ) {
+            // An approval covers this one call. A persistent allow would
+            // change the harness's own future policy, so it is not chosen.
+            Ok(()) => (&["allow_once"], None),
+            Err(reason) => (&["reject_once", "reject_always"], Some(reason)),
+        };
         for kind in kinds {
             if let Some(option) = self.view.options.iter().find(|v| v.kind == *kind) {
                 return (selected(&option.id), reason);
@@ -456,6 +473,56 @@ fn is_qualified_stateengine_tool(raw: &str) -> bool {
     .into_iter()
     .find_map(|p| s.strip_prefix(p))
     .is_some_and(|rest| is_bare_stateengine_tool(rest.trim_start()))
+}
+
+pub(super) fn attached_stateengine_server(mcp_servers: &[Value]) -> Option<String> {
+    mcp_servers
+        .iter()
+        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+        .find(|name| is_stateengine_server_name(name))
+        .map(str::to_owned)
+}
+
+/// Copilot puts an MCP tool's human `title` (for example `"Identity"`) or bare
+/// tool name in `session/request_permission` without `_meta`, while the
+/// preceding unique `tool_call` update for the same `toolCallId` carries
+/// `"<server>-<tool>"`. Only a per-launch unique `stateengine_<8hex>` server
+/// attached by StateEngine is accepted.
+pub(super) fn is_verified_copilot_stateengine_mcp(
+    attached_server: Option<&str>,
+    permission_tool: &Value,
+    tool_call_id: Option<&str>,
+    prior_tools: &[Value],
+) -> bool {
+    let Some(server) = attached_server.filter(|s| s.starts_with("stateengine_")) else {
+        return false;
+    };
+    if !is_stateengine_server_name(server) {
+        return false;
+    }
+    let Some(call_id) = tool_call_id else {
+        return false;
+    };
+    let perm_kind = permission_tool
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("other");
+    if perm_kind != "other" || describe::has_raw_command_key(permission_tool) {
+        return false;
+    }
+    let prefix = format!("{server}-");
+    prior_tools.iter().any(|entry| {
+        entry.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call")
+            && entry.get("toolCallId").and_then(Value::as_str) == Some(call_id)
+            && entry.get("kind").and_then(Value::as_str).unwrap_or("other") == "other"
+            && !describe::has_raw_command_key(entry)
+            && entry
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .and_then(|title| title.strip_prefix(&prefix))
+                .is_some_and(is_bare_stateengine_tool)
+    })
 }
 
 fn is_stateengine_server_name(raw: &str) -> bool {

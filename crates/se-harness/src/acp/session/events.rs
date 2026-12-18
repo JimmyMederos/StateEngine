@@ -197,9 +197,22 @@ impl Session {
                 .pointer("/toolCall/toolCallId")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 512);
+            let copilot_server = state
+                .is_copilot_agent()
+                .then(|| state.attached_stateengine_server.clone())
+                .flatten();
             if let Some(active) = state.active.as_mut() {
                 permission.display_tool =
                     crate::acp::permission::enrich_tool_call(&permission.view.tool, &active.tools);
+                if let Some(server) = copilot_server.as_deref() {
+                    permission.verified_stateengine_mcp =
+                        crate::acp::permission::is_verified_copilot_stateengine_mcp(
+                            Some(server),
+                            &permission.view.tool,
+                            tool,
+                            &active.tools,
+                        );
+                }
                 if let Some(tool) = tool {
                     active.permission_tool(tool)?;
                 }
@@ -293,8 +306,16 @@ impl Session {
             }
         ) {
             update_history(&mut state, update)?;
-        } else if let Some(active) = state.active.as_mut() {
-            active.update(update)?;
+        } else if state.active.is_some() {
+            let copilot_notice = state.is_copilot_agent()
+                && crate::acp::config_options::is_copilot_ephemeral_notice(update);
+            if let Some(active) = state.active.as_mut() {
+                if copilot_notice {
+                    active.record_unrecognized(update)?;
+                } else {
+                    active.update(update)?;
+                }
+            }
         } else if update
             .get("sessionUpdate")
             .and_then(Value::as_str)
@@ -325,6 +346,8 @@ impl Session {
                 state.available_modes = None;
                 state.mode_mirror = None;
                 state.duplicate_mode_option = false;
+                state.copilot_allow_all = AllowAllSlot::Absent;
+                state.copilot_permissions = CopilotPermissionsPolicy::Unconstrained;
                 state.thought_level = SelectOptionSlot::Absent;
                 state.model_option = SelectOptionSlot::Absent;
                 state.selected_model = None;

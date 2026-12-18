@@ -7,7 +7,7 @@ mod setup;
 use super::{
     Connection, Incoming, Message, OfferFailure,
     client::{Client, Refusal},
-    config_options::{SelectOptionSlot, SelectedModel},
+    config_options::{AllowAllSlot, CopilotPermissionsPolicy, SelectOptionSlot, SelectedModel},
     failure,
     permission::{
         Permission, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
@@ -133,6 +133,9 @@ struct State {
     available_modes: Option<Vec<String>>,
     mode_mirror: Option<mode::ActiveModeMirror>,
     duplicate_mode_option: bool,
+    copilot_allow_all: AllowAllSlot,
+    copilot_permissions: CopilotPermissionsPolicy,
+    attached_stateengine_server: Option<String>,
     thought_level: SelectOptionSlot,
     model_option: SelectOptionSlot,
     selected_model: Option<SelectedModel>,
@@ -157,6 +160,13 @@ impl State {
             || self.agent_name.as_deref().is_some_and(|name| {
                 name.eq_ignore_ascii_case("hermes") || name.eq_ignore_ascii_case("hermes-acp")
             })
+    }
+    fn is_copilot_agent(&self) -> bool {
+        self.auth_methods.iter().any(|id| id == "copilot-login")
+            || self
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
     }
 }
 impl Session {
@@ -227,6 +237,11 @@ impl Session {
         let state = self.lock()?;
         ready(&state)?;
         Ok(state.auth_methods.clone())
+    }
+    pub fn is_copilot(&self) -> Result<bool> {
+        let state = self.lock()?;
+        ready(&state)?;
+        Ok(state.is_copilot_agent())
     }
     /// The latest `usage_update`, without copying the rest of the observation.
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
