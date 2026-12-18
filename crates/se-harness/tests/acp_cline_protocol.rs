@@ -499,6 +499,13 @@ async fn cline_malformed_auto_approve_fails_closed_without_switching() -> Check 
                 {"type": "select", "id": "other_perm", "category": "permissions", "currentValue": "on"}
             ]),
         ),
+        (
+            "nameless-perm",
+            json!([
+                {"type": "boolean", "id": "auto_approve", "currentValue": false},
+                {"category": "permissions", "currentValue": true}
+            ]),
+        ),
     ] {
         let (_g, cwd) = temp_workspace(label)?;
         let (io, s) = init_cline(default_policy()).await?;

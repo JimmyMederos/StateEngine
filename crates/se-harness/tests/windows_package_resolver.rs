@@ -725,10 +725,18 @@ fn copilot_npm_package_resolves_nested_hoisted_and_rejects_escape() -> Check {
             &format!("node_modules/@GitHub/{}/copilot.exe", copilot_platform()),
             b"MZ native-header fixture",
         )?;
-        // On case-sensitive filesystems, unique_installed_root expects lowercase "@github";
-        // on case-insensitive Windows NTFS, "@GitHub" matches "@github".
-        if let Some(found) = windows_executable::resolve(&case_shim, Some(Provider::Acp))? {
-            assert_eq!(found, se_proc::canonicalize_path(&case_hoisted)?);
+        // On case-insensitive filesystems (Windows NTFS / macOS APFS), lowercase "@github"
+        // resolves the "@GitHub" directory, so hoisted resolution must succeed positively.
+        if case_root.join("node_modules/@github").exists() {
+            assert_eq!(
+                windows_executable::resolve(&case_shim, Some(Provider::Acp))?,
+                Some(se_proc::canonicalize_path(&case_hoisted)?)
+            );
+        } else {
+            assert_eq!(
+                windows_executable::resolve(&case_shim, Some(Provider::Acp))?,
+                None
+            );
         }
         // Non-ACP provider never resolves Copilot.
         assert_eq!(
