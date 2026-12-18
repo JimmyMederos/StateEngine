@@ -48,7 +48,7 @@ fn is_absolute_path(path: &str) -> bool {
 }
 
 fn is_stock_command(command: &str, name: &str, exe: &str) -> bool {
-    if command == name {
+    if command == name || command.eq_ignore_ascii_case(exe) {
         return true;
     }
     if !is_absolute_path(command) {
@@ -59,9 +59,6 @@ fn is_stock_command(command: &str, name: &str, exe: &str) -> bool {
 }
 
 fn is_stock_cline_legacy_args(arguments: &[String]) -> bool {
-    if arguments == ["--acp"] {
-        return true;
-    }
     arguments.len() == 2
         && arguments[1] == "--acp"
         && is_absolute_path(&arguments[0])

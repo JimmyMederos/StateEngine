@@ -167,25 +167,37 @@ impl State {
             })
     }
     fn is_copilot_agent(&self) -> bool {
-        self.configured_manual == Some(ManualApprovalKind::CopilotAllowAll)
-            || self.auth_methods.iter().any(|id| id == "copilot-login")
-            || self
-                .agent_name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
+        match self.configured_manual {
+            Some(ManualApprovalKind::CopilotAllowAll) => true,
+            Some(_) => false,
+            None => {
+                self.auth_methods.iter().any(|id| id == "copilot-login")
+                    || self
+                        .agent_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
+            }
+        }
     }
     fn is_cline_agent(&self) -> bool {
-        self.configured_manual == Some(ManualApprovalKind::ClineAutoApprove)
-            || self
-                .auth_methods
-                .iter()
-                .any(|id| id == "cline" || id == "cline-pass")
-            || self
-                .agent_name
-                .as_deref()
-                .is_some_and(|name| name.eq_ignore_ascii_case("cline"))
+        match self.configured_manual {
+            Some(ManualApprovalKind::ClineAutoApprove) => true,
+            Some(_) => false,
+            None => {
+                self.auth_methods
+                    .iter()
+                    .any(|id| id == "cline" || id == "cline-pass")
+                    || self
+                        .agent_name
+                        .as_deref()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("cline"))
+            }
+        }
     }
     fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
+        if let Some(kind) = self.configured_manual {
+            return Some(kind);
+        }
         if self.is_copilot_agent() {
             Some(ManualApprovalKind::CopilotAllowAll)
         } else if self.is_cline_agent() {

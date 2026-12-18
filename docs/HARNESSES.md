@@ -182,8 +182,10 @@ auto-updates), enforces `mode = "act"` via ACP `session/set_mode`, sets a saved 
 via ACP `session/set_model`, and under every non-bypass profile enforces Cline's
 `auto_approve` boolean config option to `"false"` via ACP `session/set_config_option` on
 both new and resumed sessions (failing closed if `auto_approve` is absent, ambiguous,
-non-boolean, refused, or drifts to `true` at runtime) so `--yolo` or auto-approve
-overrides cannot bypass StateEngine permission checks. Upstream `cline --acp` (verified
+malformed, non-boolean, refused, or drifts to `true` at runtime) so sessions started with
+`auto_approve = true` (such as `--yolo`) have Cline's ACP auto-approve flag reset to
+`false` before work starts. User or project Cline settings, hooks, skills, plugins, and
+`cline_mcp_settings.json` still apply under `default` and `full`. Upstream `cline --acp` (verified
 at `3.0.77`) does not advertise `mcpCapabilities.http` and does not connect to ACP
 `session/new` `mcpServers` entries (it reads MCP servers from `cline_mcp_settings.json`
 / `cline mcp add`). Cline remains unavailable under `locked` because `plan` mode still

@@ -419,6 +419,13 @@ pub(super) fn parse_manual_approval(
     kind: ManualApprovalKind,
     options: &[Value],
 ) -> ManualApprovalSlot {
+    match kind {
+        ManualApprovalKind::CopilotAllowAll => parse_copilot_allow_all(options),
+        ManualApprovalKind::ClineAutoApprove => parse_cline_auto_approve(options),
+    }
+}
+
+fn parse_copilot_allow_all(options: &[Value]) -> ManualApprovalSlot {
     let dups = duplicate_option_ids(options);
     let mut found: Option<Option<String>> = None;
     for entry in options {
@@ -426,46 +433,51 @@ pub(super) fn parse_manual_approval(
             continue;
         };
         let category = entry.get("category").and_then(Value::as_str);
-        match kind {
-            ManualApprovalKind::CopilotAllowAll => {
-                if id == COPILOT_ALLOW_ALL_ID || category == Some("permissions") {
-                    if found.is_some() || id != COPILOT_ALLOW_ALL_ID || dups.contains(id) {
-                        return ManualApprovalSlot::Ambiguous;
-                    }
-                    let current = entry
-                        .get("currentValue")
-                        .and_then(Value::as_str)
-                        .and_then(|v| valid_id(v).ok())
-                        .map(str::to_owned);
-                    found = Some(current);
-                }
+        if id == COPILOT_ALLOW_ALL_ID || category == Some("permissions") {
+            if found.is_some() || id != COPILOT_ALLOW_ALL_ID || dups.contains(id) {
+                return ManualApprovalSlot::Ambiguous;
             }
-            ManualApprovalKind::ClineAutoApprove => {
-                if id == CLINE_AUTO_APPROVE_ID {
-                    if found.is_some() || dups.contains(id) {
-                        return ManualApprovalSlot::Ambiguous;
-                    }
-                    let type_ok = match entry.get("type") {
-                        None | Some(Value::Null) => true,
-                        Some(Value::String(ty)) => ty == "boolean",
-                        Some(_) => false,
-                    };
-                    if !type_ok {
-                        return ManualApprovalSlot::Ambiguous;
-                    }
-                    let current = match entry.get("currentValue") {
-                        Some(Value::Bool(false)) => Some("false".to_owned()),
-                        Some(Value::Bool(true)) => Some("true".to_owned()),
-                        _ => None,
-                    };
-                    found = Some(current);
-                }
-            }
+            let current = entry
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .and_then(|v| valid_id(v).ok())
+                .map(str::to_owned);
+            found = Some(current);
         }
     }
     match found {
         None => ManualApprovalSlot::Absent,
         Some(value) => ManualApprovalSlot::Present(value),
+    }
+}
+
+fn parse_cline_auto_approve(options: &[Value]) -> ManualApprovalSlot {
+    let dups = duplicate_option_ids(options);
+    let mut found: Option<String> = None;
+    for entry in options {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let category = entry.get("category").and_then(Value::as_str);
+        if id == CLINE_AUTO_APPROVE_ID || category == Some("permissions") {
+            if found.is_some()
+                || id != CLINE_AUTO_APPROVE_ID
+                || dups.contains(id)
+                || entry.get("type").and_then(Value::as_str) != Some("boolean")
+            {
+                return ManualApprovalSlot::Ambiguous;
+            }
+            let current = match entry.get("currentValue") {
+                Some(Value::Bool(false)) => "false".to_owned(),
+                Some(Value::Bool(true)) => "true".to_owned(),
+                _ => return ManualApprovalSlot::Ambiguous,
+            };
+            found = Some(current);
+        }
+    }
+    match found {
+        None => ManualApprovalSlot::Absent,
+        Some(value) => ManualApprovalSlot::Present(Some(value)),
     }
 }
 

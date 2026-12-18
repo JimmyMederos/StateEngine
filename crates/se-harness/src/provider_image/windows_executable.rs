@@ -338,7 +338,11 @@ fn platform_package_image(
         return Ok(None);
     };
     let hoisted = package.parent().map(|parent| {
-        if parent.file_name().and_then(|n| n.to_str()) == Some(scope) {
+        if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(scope))
+        {
             parent.to_path_buf()
         } else {
             parent.join(scope)

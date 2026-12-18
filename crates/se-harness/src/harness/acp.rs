@@ -237,7 +237,11 @@ impl AcpHarness {
         let servers = self.attach_servers(request, http_mcp, &server_name)?;
         let replay = attach_replay(request)?;
         let auth_methods = session.auth_methods()?;
-        let auth_remedy = open_auth_remedy(request.profile.harness.as_deref(), &auth_methods);
+        let auth_remedy = open_auth_remedy(
+            request.profile.harness.as_deref(),
+            &auth_methods,
+            &settings.environment,
+        );
         if let Some(text) = auth_remedy {
             session.set_auth_remedy(text)?;
         }

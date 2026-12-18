@@ -518,6 +518,33 @@ fn cline_unauthenticated_open_32000_surfaces_login_remedy() -> Check {
         combined.contains("cline auth") && combined.contains("CLINE_API_KEY"),
         "expected Cline login remedy, got: {combined}"
     );
+
+    // Strip CLINE_API_KEY from forwarded env -> remedy must NOT suggest setting CLINE_API_KEY.
+    let cfg = fs::read_to_string(home.join("config.toml"))?;
+    let stripped: String = cfg
+        .lines()
+        .filter(|line| !line.contains("CLINE_API_KEY"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(cfg, stripped, "config.toml must contain CLINE_API_KEY");
+    fs::write(home.join("config.toml"), stripped)?;
+    let _ = run_se(&home, &repo, &bin, &["down"], &env)?;
+    let (ok2, stdout2, stderr2) = run_se(
+        &home,
+        &repo,
+        &bin,
+        &["launch", "main", "--task", "hi", "--detach"],
+        &env,
+    )?;
+    assert!(
+        !ok2,
+        "unauthenticated session/new without CLINE_API_KEY must fail launch"
+    );
+    let combined2 = format!("{stdout2}\n{stderr2}");
+    assert!(
+        combined2.contains("cline auth") && !combined2.contains("CLINE_API_KEY"),
+        "expected cline auth without CLINE_API_KEY advice, got: {combined2}"
+    );
     Ok(())
 }
 
@@ -593,5 +620,63 @@ mode = ""
     assert_eq!(custom_settings.mode, "");
     assert!(custom_settings.values.is_empty());
     assert!(custom_settings.environment.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn cline_legacy_bare_node_exe_and_scriptless_handling() -> Check {
+    // Bare Windows `node.exe` with absolute cline script upgrades cleanly.
+    let win_bare: ConfigFile = toml::from_str(
+        r#"
+version = 1
+
+[harnesses.cline]
+driver = "acp-stdio"
+command = "node.exe"
+arguments = ["C:\\Users\\dev\\AppData\\Roaming\\npm\\node_modules\\cline\\bin\\cline", "--acp"]
+environment = ["CLINE_DIR", "CLINE_DATA_DIR"]
+
+[harnesses.cline.permissions.default]
+arguments = []
+mode = ""
+"#,
+    )?;
+    win_bare.validate()?;
+    let win_settings = win_bare.acp_settings(Some("cline"), "default")?;
+    assert_eq!(win_settings.mode, "act");
+    assert_eq!(
+        win_settings.arguments.last().map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        win_settings
+            .values
+            .get("CLINE_NO_AUTO_UPDATE")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // Scriptless `node --acp` has no Cline entrypoint and must NOT be upgraded.
+    let scriptless: ConfigFile = toml::from_str(
+        r#"
+version = 1
+
+[harnesses.cline]
+driver = "acp-stdio"
+command = "node"
+arguments = ["--acp"]
+environment = ["CLINE_DIR", "CLINE_DATA_DIR"]
+
+[harnesses.cline.permissions.default]
+arguments = []
+mode = ""
+"#,
+    )?;
+    scriptless.validate()?;
+    let scriptless_settings = scriptless.acp_settings(Some("cline"), "default")?;
+    assert_eq!(scriptless_settings.arguments, vec!["--acp"]);
+    assert_eq!(scriptless_settings.mode, "");
+    assert!(scriptless_settings.values.is_empty());
     Ok(())
 }

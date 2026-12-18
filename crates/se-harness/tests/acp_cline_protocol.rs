@@ -340,25 +340,6 @@ async fn cline_auto_approve_fails_closed_when_absent_ambiguous_or_rejected() -> 
     };
     assert!(err2.body.message().contains("ambiguous"));
 
-    // 3. Non-boolean type fails closed.
-    let (_g3, cwd3) = temp_workspace("bad-type")?;
-    let (io3, s3) = init_cline(default_policy()).await?;
-    let open3 = spawn_open(&s3, &cwd3, "act", None)?;
-    let req3 = io3.write(1).await?;
-    io3.emit(json!({
-        "jsonrpc": "2.0",
-        "id": req3["id"],
-        "result": {
-            "sessionId": "c-type",
-            "modes": cline_modes("act"),
-            "configOptions": [{"type": "select", "id": "auto_approve", "currentValue": "false"}],
-        }
-    }))?;
-    let Err(err3) = open3.await? else {
-        return Err("non-boolean auto_approve must fail closed".into());
-    };
-    assert!(err3.body.message().contains("ambiguous"));
-
     // 4. Switch rejected fails closed.
     let (_g4, cwd4) = temp_workspace("rej")?;
     let (io4, s4) = init_cline(default_policy()).await?;
@@ -434,6 +415,40 @@ async fn cline_bypass_configured_marker_and_unrelated_harness_scoping() -> Check
     }))?;
     assert_eq!(open2.await??, "c-cfg");
 
+    // 2b. Configured Cline advertising conflicting copilot-login + allow_all="off" + auto_approve=true
+    //     MUST still enforce Cline's auto_approve="false" (configured identity takes precedence).
+    let (_g2b, cwd2b) = temp_workspace("conflict-id")?;
+    let (io2b, s2b) = init_agent(
+        default_policy(),
+        json!({"name": "copilot", "version": "1.0"}),
+        json!([{"id": "copilot-login", "name": "Copilot"}]),
+    )
+    .await?;
+    s2b.mark_configured_cline()?;
+    let open2b = spawn_open(&s2b, &cwd2b, "", None)?;
+    let req2b = io2b.write(1).await?;
+    io2b.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2b["id"],
+        "result": {
+            "sessionId": "c-conflict",
+            "configOptions": [
+                {"type": "select", "id": "allow_all", "currentValue": "off", "options": [{"value": "off", "name": "Manual"}]},
+                {"type": "boolean", "id": "auto_approve", "currentValue": true}
+            ],
+        }
+    }))?;
+    let set2b = io2b.write(2).await?;
+    assert_eq!(set2b["method"], "session/set_config_option");
+    assert_eq!(set2b["params"]["configId"], "auto_approve");
+    assert_eq!(set2b["params"]["value"], "false");
+    io2b.emit(json!({
+        "jsonrpc": "2.0",
+        "id": set2b["id"],
+        "result": {"configOptions": [{"type": "boolean", "id": "auto_approve", "currentValue": false}]}
+    }))?;
+    assert_eq!(open2b.await??, "c-conflict");
+
     // 3. Unrelated ACP harness advertising auto_approve=true is unaffected.
     let (_g3, cwd3) = temp_workspace("unrelated")?;
     let (io3, s3) = init_agent(
@@ -453,5 +468,60 @@ async fn cline_bypass_configured_marker_and_unrelated_harness_scoping() -> Check
         }
     }))?;
     assert_eq!(open3.await??, "other-1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cline_malformed_auto_approve_fails_closed_without_switching() -> Check {
+    // 3. Missing type, non-boolean type, non-bool currentValue, and extra permissions category
+    //    all fail closed immediately without attempting session/set_config_option.
+    for (label, opts) in [
+        (
+            "bad-type",
+            json!([{"type": "select", "id": "auto_approve", "currentValue": "false"}]),
+        ),
+        (
+            "missing-type",
+            json!([{"id": "auto_approve", "currentValue": false}]),
+        ),
+        (
+            "string-val",
+            json!([{"type": "boolean", "id": "auto_approve", "currentValue": "false"}]),
+        ),
+        (
+            "null-val",
+            json!([{"type": "boolean", "id": "auto_approve", "currentValue": null}]),
+        ),
+        (
+            "extra-perm",
+            json!([
+                {"type": "boolean", "id": "auto_approve", "currentValue": false},
+                {"type": "select", "id": "other_perm", "category": "permissions", "currentValue": "on"}
+            ]),
+        ),
+    ] {
+        let (_g, cwd) = temp_workspace(label)?;
+        let (io, s) = init_cline(default_policy()).await?;
+        let open = spawn_open(&s, &cwd, "act", None)?;
+        let req = io.write(1).await?;
+        io.emit(json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "sessionId": format!("c-{label}"),
+                "modes": cline_modes("act"),
+                "configOptions": opts,
+            }
+        }))?;
+        let Err(err) = open.await? else {
+            return Err(format!("{label}: malformed auto_approve must fail closed").into());
+        };
+        assert!(
+            err.body.message().contains("ambiguous"),
+            "{label}: expected ambiguous failure, got: {}",
+            err.body.message()
+        );
+    }
+
     Ok(())
 }

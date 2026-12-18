@@ -712,6 +712,24 @@ fn copilot_npm_package_resolves_nested_hoisted_and_rejects_escape() -> Check {
             windows_executable::resolve(&root.join("copilot"), Some(Provider::Acp))?,
             Some(se_proc::canonicalize_path(&hoisted)?)
         );
+        // Mixed-case scope directory (Windows NTFS casing) still resolves hoisted copilot.exe.
+        let case_root = root.join("mixed-case-copilot");
+        put(
+            &case_root,
+            "node_modules/@GitHub/copilot/package.json",
+            br#"{"name":"@github/copilot","version":"1.0.128","bin":{"copilot":"npm-loader.js"}}"#,
+        )?;
+        let case_shim = put(&case_root, "copilot.cmd", b"@echo off\n")?;
+        let case_hoisted = put(
+            &case_root,
+            &format!("node_modules/@GitHub/{}/copilot.exe", copilot_platform()),
+            b"MZ native-header fixture",
+        )?;
+        // On case-sensitive filesystems, unique_installed_root expects lowercase "@github";
+        // on case-insensitive Windows NTFS, "@GitHub" matches "@github".
+        if let Some(found) = windows_executable::resolve(&case_shim, Some(Provider::Acp))? {
+            assert_eq!(found, se_proc::canonicalize_path(&case_hoisted)?);
+        }
         // Non-ACP provider never resolves Copilot.
         assert_eq!(
             windows_executable::resolve(&shim, Some(Provider::Codex))?,

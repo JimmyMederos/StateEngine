@@ -65,6 +65,7 @@ pub(super) fn select_env_auth_method(
 pub(super) fn open_auth_remedy(
     harness: Option<&str>,
     advertised: &[String],
+    forwarded_env: &[String],
 ) -> Option<&'static str> {
     let has = |id: &str| advertised.iter().any(|a| a == id);
     if harness == Some("antigravity")
@@ -101,9 +102,16 @@ pub(super) fn open_auth_remedy(
         || has("cline")
         || has("cline-pass")
     {
-        Some(
-            "Sign in to Cline with `cline auth` in your own terminal (or set CLINE_API_KEY and restart the host), then retry launch.",
-        )
+        if forwarded_env
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case("CLINE_API_KEY"))
+        {
+            Some(
+                "Sign in to Cline with `cline auth` in your own terminal (or set CLINE_API_KEY and restart the host), then retry launch.",
+            )
+        } else {
+            Some("Sign in to Cline with `cline auth` in your own terminal, then retry launch.")
+        }
     } else {
         None
     }
