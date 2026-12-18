@@ -280,24 +280,34 @@
     "setup_url": "https://docs.cline.bot/usage/acp",
     "descriptor": {
       "driver": "acp-stdio",
-      "command": "node",
+      "command": "cline",
       "arguments": [
-        "--acp"
+        "--acp",
+        "--auto-approve",
+        "false"
       ],
       "environment": [
         "CLINE_DIR",
-        "CLINE_DATA_DIR"
+        "CLINE_DATA_DIR",
+        "CLINE_API_KEY",
+        "CLINE_PROVIDER",
+        "CLINE_MODEL",
+        "CLINE_API_BASE_URL"
       ],
       "permissions": {
         "default": {
           "arguments": [],
-          "environment": {},
-          "mode": ""
+          "environment": {
+            "CLINE_NO_AUTO_UPDATE": "1"
+          },
+          "mode": "act"
         },
         "full": {
           "arguments": [],
-          "environment": {},
-          "mode": ""
+          "environment": {
+            "CLINE_NO_AUTO_UPDATE": "1"
+          },
+          "mode": "act"
         }
       }
     },

@@ -13,6 +13,7 @@ enum PackageImage {
     OpenCodePlatform,
     GrokPlatform,
     CopilotPlatform,
+    ClinePlatform,
 }
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
@@ -198,6 +199,9 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
             "Copilot",
             PackageImage::CopilotPlatform,
         ),
+        Some(Provider::Acp) if stem.eq_ignore_ascii_case("cline") => {
+            ("cline", &["cline"], "Cline", PackageImage::ClinePlatform)
+        }
         _ => return Ok(None),
     };
     let Some(launcher) = launcher_file(path, false)? else {
@@ -225,6 +229,7 @@ fn resolve_image(path: &Path, provider: Option<Provider>) -> io::Result<Option<R
             }
             PackageImage::GrokPlatform => grok_image(&package, command, &metadata)?,
             PackageImage::CopilotPlatform => copilot_image(&package, command, &metadata)?,
+            PackageImage::ClinePlatform => cline_image(&package, command, &metadata)?,
         };
         if let Some(executable) = image {
             return Ok(Some(ResolvedImage {
@@ -332,12 +337,16 @@ fn platform_package_image(
     } else {
         return Ok(None);
     };
-    for base in [
-        Some(package.join(format!("node_modules/{scope}"))),
-        package.parent().map(Path::to_path_buf),
-    ]
-    .into_iter()
-    .flatten()
+    let hoisted = package.parent().map(|parent| {
+        if parent.file_name().and_then(|n| n.to_str()) == Some(scope) {
+            parent.to_path_buf()
+        } else {
+            parent.join(scope)
+        }
+    });
+    for base in [Some(package.join(format!("node_modules/{scope}"))), hoisted]
+        .into_iter()
+        .flatten()
     {
         if let Some(image) = contained_native_image(&base.join(platform), relative)? {
             return Ok(Some(image));
@@ -360,6 +369,23 @@ fn copilot_image(
         "copilot-win32-x64",
         "copilot-win32-arm64",
         Path::new("copilot.exe"),
+    )
+}
+
+fn cline_image(
+    package: &Path,
+    command: &str,
+    metadata: &serde_json::Value,
+) -> io::Result<Option<PathBuf>> {
+    if let Some(image) = declared_image(package, command, metadata)? {
+        return Ok(Some(image));
+    }
+    platform_package_image(
+        package,
+        "@cline",
+        "cli-windows-x64",
+        "cli-windows-arm64",
+        Path::new("bin/cline.exe"),
     )
 }
 

@@ -35,22 +35,40 @@ const OMP_LEGACY_STOCK_ENV: [&str; 10] = [
     "OMP_PROFILE",
 ];
 
-fn is_stock_omp_command(command: &str) -> bool {
-    if command == "omp" {
-        return true;
-    }
-    let bytes = command.as_bytes();
-    let is_abs = command.starts_with('/')
-        || command.starts_with(r"\\")
+const CLINE_LEGACY_STOCK_ENV: [&str; 2] = ["CLINE_DIR", "CLINE_DATA_DIR"];
+
+fn is_absolute_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with(r"\\")
         || (bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/'));
-    if !is_abs {
+            && matches!(bytes[2], b'\\' | b'/'))
+}
+
+fn is_stock_command(command: &str, name: &str, exe: &str) -> bool {
+    if command == name {
+        return true;
+    }
+    if !is_absolute_path(command) {
         return false;
     }
     let file_name = command.rsplit(['/', '\\']).next().unwrap_or("");
-    file_name == "omp" || file_name.eq_ignore_ascii_case("omp.exe")
+    file_name == name || file_name.eq_ignore_ascii_case(exe)
+}
+
+fn is_stock_cline_legacy_args(arguments: &[String]) -> bool {
+    if arguments == ["--acp"] {
+        return true;
+    }
+    arguments.len() == 2
+        && arguments[1] == "--acp"
+        && is_absolute_path(&arguments[0])
+        && arguments[0]
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|file| file.eq_ignore_ascii_case("cline"))
 }
 
 fn is_exact_env_set(environment: &[String], expected: &[&str]) -> bool {
@@ -92,7 +110,7 @@ pub(crate) fn upgrade_stock_settings(
     } else if name == "omp"
         && uses_stock_slot
         && matches!(preset_name, "default" | "full")
-        && is_stock_omp_command(&descriptor.command)
+        && is_stock_command(&descriptor.command, "omp", "omp.exe")
         && descriptor.arguments == ["acp"]
         && descriptor.model_arguments.is_empty()
         && descriptor.model_environment.is_none()
@@ -103,5 +121,24 @@ pub(crate) fn upgrade_stock_settings(
     {
         settings.arguments = OMP_STOCK_ARGS.into_iter().map(str::to_owned).collect();
         settings.mode = "default".into();
+    } else if name == "cline"
+        && uses_stock_slot
+        && matches!(preset_name, "default" | "full")
+        && is_stock_command(&descriptor.command, "node", "node.exe")
+        && is_stock_cline_legacy_args(&descriptor.arguments)
+        && descriptor.model_arguments.is_empty()
+        && descriptor.model_environment.is_none()
+        && is_exact_env_set(&descriptor.environment, &CLINE_LEGACY_STOCK_ENV)
+        && permission.arguments.is_empty()
+        && permission.environment.is_empty()
+        && permission.mode.is_empty()
+    {
+        settings
+            .arguments
+            .extend(["--auto-approve".to_owned(), "false".to_owned()]);
+        settings
+            .values
+            .insert("CLINE_NO_AUTO_UPDATE".into(), "1".into());
+        settings.mode = "act".into();
     }
 }

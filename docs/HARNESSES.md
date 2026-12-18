@@ -176,6 +176,19 @@ with JSON-RPC `-32000` and surface that recovery command. Devin loads user/proje
 rules, skills, plugins, and MCP servers from `~/.config/devin/` and `~/.devin/` and
 auto-approves workspace edits in `accept-edits`, so Devin remains unavailable under
 `locked`.
+For Cline (`cline`) under `default` and `full`, StateEngine launches
+`cline --acp --auto-approve false` with `CLINE_NO_AUTO_UPDATE=1` (disabling background
+auto-updates), enforces `mode = "act"` via ACP `session/set_mode`, sets a saved model
+via ACP `session/set_model`, and under every non-bypass profile enforces Cline's
+`auto_approve` boolean config option to `"false"` via ACP `session/set_config_option` on
+both new and resumed sessions (failing closed if `auto_approve` is absent, ambiguous,
+non-boolean, refused, or drifts to `true` at runtime) so `--yolo` or auto-approve
+overrides cannot bypass StateEngine permission checks. Upstream `cline --acp` (verified
+at `3.0.77`) does not advertise `mcpCapabilities.http` and does not connect to ACP
+`session/new` `mcpServers` entries (it reads MCP servers from `cline_mcp_settings.json`
+/ `cline mcp add`). Cline remains unavailable under `locked` because `plan` mode still
+enables shell (`Bash`), `WebFetch`, and `spawn_agent`, and Cline loads user/project
+hooks, skills, plugins, and `cline_mcp_settings.json`.
 For Muse Code (`muse`) under `default` and `full`, StateEngine launches
 `muse acp` with `MUSE_NO_AUTO_UPDATE=1` (suppressing detached background
 launcher updates), appends `--model {model}` when a model is saved, and
@@ -293,9 +306,9 @@ names: the provider keys and settings it reads, such as `ANTHROPIC_API_KEY` or
 `OPENROUTER_API_KEY` for `opencode`, `goose` and `hermes`, `GOOGLE_API_KEY` or
 `GEMINI_API_KEY` for `opencode` and `gemini`, and for `kimi` both the current
 `KIMI_MODEL_API_KEY`, `KIMI_MODEL_BASE_URL` and `KIMI_CODE_HOME` and the older
-`KIMI_API_KEY`, `KIMI_BASE_URL`, `KIMI_MODEL_NAME` and `KIMI_SHARE_DIR`. Cline keeps
-keys from its own `cline auth` sign-in, so only its configuration and data directory
-overrides, `CLINE_DIR` and `CLINE_DATA_DIR`, are listed. Likewise `antigravity`
+`KIMI_API_KEY`, `KIMI_BASE_URL`, `KIMI_MODEL_NAME` and `KIMI_SHARE_DIR`. `cline` lists `CLINE_DIR`, `CLINE_DATA_DIR`, `CLINE_API_KEY`, `CLINE_PROVIDER`,
+`CLINE_MODEL`, and `CLINE_API_BASE_URL` (excluding `CLINE_BIN_PATH`,
+`CLINE_TOOL_APPROVAL_MODE`, and `CLINE_TRUST_WORKSPACE`). Likewise `antigravity`
 lists `GEMINI_API_KEY` and its Google Cloud project settings, `copilot` lists
 `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_HOME`, `COPILOT_GH_HOST`,
 `GH_HOST`, `COPILOT_MODEL`, `COPILOT_OFFLINE`, and Copilot's BYOK provider variables
@@ -310,6 +323,9 @@ lists `GEMINI_API_KEY` and its Google Cloud project settings, `copilot` lists
 `cursor-agent`, because the shorter `agent` command can also belong to Grok. On
 Windows, `se init --harness copilot` resolves either a standalone `copilot.exe`
 install or an npm global `@github/copilot` install (`@github/copilot-win32-<arch>/copilot.exe`),
+`se init --harness cline` resolves either a standalone `cline.exe` or an npm global
+`cline` install (`@cline/cli-windows-<arch>/bin/cline.exe`, falling back to `node` +
+`cline/bin/cline`),
 `se init --harness muse` saves the installed `muse.cmd` launcher path
 and resolves `.muse-version` to the active `muse-bin-<version>.exe` image on
 each launch so Muse self-updates keep working, and `omp` expects its default

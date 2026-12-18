@@ -7,7 +7,10 @@ mod setup;
 use super::{
     Connection, Incoming, Message, OfferFailure,
     client::{Client, Refusal},
-    config_options::{AllowAllSlot, CopilotPermissionsPolicy, SelectOptionSlot, SelectedModel},
+    config_options::{
+        ManualApprovalKind, ManualApprovalSlot, ManualPermissionsPolicy, SelectOptionSlot,
+        SelectedModel,
+    },
     failure,
     permission::{
         Permission, PermissionPolicy, PermissionRefusal, PermissionView, WorkspaceAccess,
@@ -127,7 +130,7 @@ struct State {
     permission_refusal: Option<PermissionRefusal>,
     handshake: Handshake,
     agent_name: Option<String>,
-    configured_copilot: bool,
+    configured_manual: Option<ManualApprovalKind>,
     auth_remedy: Option<&'static str>,
     auth_methods: Vec<String>,
     mode_policy: ModePolicy,
@@ -135,8 +138,8 @@ struct State {
     available_modes: Option<Vec<String>>,
     mode_mirror: Option<mode::ActiveModeMirror>,
     duplicate_mode_option: bool,
-    copilot_allow_all: AllowAllSlot,
-    copilot_permissions: CopilotPermissionsPolicy,
+    manual_approval: ManualApprovalSlot,
+    manual_permissions: ManualPermissionsPolicy,
     attached_stateengine_server: Option<String>,
     thought_level: SelectOptionSlot,
     model_option: SelectOptionSlot,
@@ -164,12 +167,32 @@ impl State {
             })
     }
     fn is_copilot_agent(&self) -> bool {
-        self.configured_copilot
+        self.configured_manual == Some(ManualApprovalKind::CopilotAllowAll)
             || self.auth_methods.iter().any(|id| id == "copilot-login")
             || self
                 .agent_name
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("copilot"))
+    }
+    fn is_cline_agent(&self) -> bool {
+        self.configured_manual == Some(ManualApprovalKind::ClineAutoApprove)
+            || self
+                .auth_methods
+                .iter()
+                .any(|id| id == "cline" || id == "cline-pass")
+            || self
+                .agent_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("cline"))
+    }
+    fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
+        if self.is_copilot_agent() {
+            Some(ManualApprovalKind::CopilotAllowAll)
+        } else if self.is_cline_agent() {
+            Some(ManualApprovalKind::ClineAutoApprove)
+        } else {
+            None
+        }
     }
 }
 impl Session {
@@ -244,7 +267,13 @@ impl Session {
     pub fn mark_configured_copilot(&self) -> Result<()> {
         let mut state = self.lock()?;
         ready(&state)?;
-        state.configured_copilot = true;
+        state.configured_manual = Some(ManualApprovalKind::CopilotAllowAll);
+        Ok(())
+    }
+    pub fn mark_configured_cline(&self) -> Result<()> {
+        let mut state = self.lock()?;
+        ready(&state)?;
+        state.configured_manual = Some(ManualApprovalKind::ClineAutoApprove);
         Ok(())
     }
 

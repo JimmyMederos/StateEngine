@@ -348,12 +348,59 @@ pub(super) const COPILOT_AUTOPILOT_MODE: &str =
     "https://agentclientprotocol.com/protocol/session-modes#autopilot";
 pub(super) const COPILOT_ALLOW_ALL_ID: &str = "allow_all";
 pub(super) const COPILOT_ALLOW_ALL_OFF: &str = "off";
+const CLINE_AUTO_APPROVE_ID: &str = "auto_approve";
+const CLINE_AUTO_APPROVE_OFF: &str = "false";
 
 const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual permissions (allow_all = off). In [harnesses.copilot.permissions.PROFILE], set mode to \"https://agentclientprotocol.com/protocol/session-modes#agent\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
 const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
+const CLINE_LAUNCH_RECOVERY: &str = "Ensure Cline allows manual tool approval (auto_approve = false; pass --auto-approve false and avoid --yolo). In [harnesses.cline.permissions.PROFILE], set mode to \"act\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
+const CLINE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Keep --auto-approve false in [harnesses.cline] or select a named bypass profile for the next launch.";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ManualApprovalKind {
+    CopilotAllowAll,
+    ClineAutoApprove,
+}
+
+impl ManualApprovalKind {
+    pub(super) const fn title(self) -> &'static str {
+        match self {
+            Self::CopilotAllowAll => "Copilot",
+            Self::ClineAutoApprove => "Cline",
+        }
+    }
+
+    pub(super) const fn config_id(self) -> &'static str {
+        match self {
+            Self::CopilotAllowAll => COPILOT_ALLOW_ALL_ID,
+            Self::ClineAutoApprove => CLINE_AUTO_APPROVE_ID,
+        }
+    }
+
+    pub(super) const fn expected_value(self) -> &'static str {
+        match self {
+            Self::CopilotAllowAll => COPILOT_ALLOW_ALL_OFF,
+            Self::ClineAutoApprove => CLINE_AUTO_APPROVE_OFF,
+        }
+    }
+
+    const fn launch_recovery(self) -> &'static str {
+        match self {
+            Self::CopilotAllowAll => COPILOT_LAUNCH_RECOVERY,
+            Self::ClineAutoApprove => CLINE_LAUNCH_RECOVERY,
+        }
+    }
+
+    const fn runtime_recovery(self) -> &'static str {
+        match self {
+            Self::CopilotAllowAll => COPILOT_RUNTIME_RECOVERY,
+            Self::ClineAutoApprove => CLINE_RUNTIME_RECOVERY,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) enum AllowAllSlot {
+pub(super) enum ManualApprovalSlot {
     #[default]
     Absent,
     Ambiguous,
@@ -361,14 +408,17 @@ pub(super) enum AllowAllSlot {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum CopilotPermissionsPolicy {
+pub(super) enum ManualPermissionsPolicy {
     #[default]
     Unconstrained,
-    Negotiating,
-    Enforced,
+    Negotiating(ManualApprovalKind),
+    Enforced(ManualApprovalKind),
 }
 
-pub(super) fn parse_allow_all(options: &[Value]) -> AllowAllSlot {
+pub(super) fn parse_manual_approval(
+    kind: ManualApprovalKind,
+    options: &[Value],
+) -> ManualApprovalSlot {
     let dups = duplicate_option_ids(options);
     let mut found: Option<Option<String>> = None;
     for entry in options {
@@ -376,63 +426,96 @@ pub(super) fn parse_allow_all(options: &[Value]) -> AllowAllSlot {
             continue;
         };
         let category = entry.get("category").and_then(Value::as_str);
-        if id == COPILOT_ALLOW_ALL_ID || category == Some("permissions") {
-            if found.is_some() || id != COPILOT_ALLOW_ALL_ID || dups.contains(id) {
-                return AllowAllSlot::Ambiguous;
+        match kind {
+            ManualApprovalKind::CopilotAllowAll => {
+                if id == COPILOT_ALLOW_ALL_ID || category == Some("permissions") {
+                    if found.is_some() || id != COPILOT_ALLOW_ALL_ID || dups.contains(id) {
+                        return ManualApprovalSlot::Ambiguous;
+                    }
+                    let current = entry
+                        .get("currentValue")
+                        .and_then(Value::as_str)
+                        .and_then(|v| valid_id(v).ok())
+                        .map(str::to_owned);
+                    found = Some(current);
+                }
             }
-            let current = entry
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .and_then(|v| valid_id(v).ok())
-                .map(str::to_owned);
-            found = Some(current);
+            ManualApprovalKind::ClineAutoApprove => {
+                if id == CLINE_AUTO_APPROVE_ID {
+                    if found.is_some() || dups.contains(id) {
+                        return ManualApprovalSlot::Ambiguous;
+                    }
+                    let type_ok = match entry.get("type") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(ty)) => ty == "boolean",
+                        Some(_) => false,
+                    };
+                    if !type_ok {
+                        return ManualApprovalSlot::Ambiguous;
+                    }
+                    let current = match entry.get("currentValue") {
+                        Some(Value::Bool(false)) => Some("false".to_owned()),
+                        Some(Value::Bool(true)) => Some("true".to_owned()),
+                        _ => None,
+                    };
+                    found = Some(current);
+                }
+            }
         }
     }
     match found {
-        None => AllowAllSlot::Absent,
-        Some(value) => AllowAllSlot::Present(value),
+        None => ManualApprovalSlot::Absent,
+        Some(value) => ManualApprovalSlot::Present(value),
     }
 }
 
-/// Merge a new `allow_all` observation while preserving sticky ambiguity across
+/// Merge a new manual-approval observation while preserving sticky ambiguity across
 /// open/mode negotiation so a transient duplicate or conflicting permissions
 /// option cannot be masked by a subsequent update.
-pub(super) fn record_allow_all(
-    policy: CopilotPermissionsPolicy,
-    slot: &mut AllowAllSlot,
-    observed: AllowAllSlot,
+pub(super) fn record_manual_approval(
+    policy: ManualPermissionsPolicy,
+    slot: &mut ManualApprovalSlot,
+    observed: ManualApprovalSlot,
 ) {
-    if policy == CopilotPermissionsPolicy::Negotiating && *slot == AllowAllSlot::Ambiguous {
+    if matches!(policy, ManualPermissionsPolicy::Negotiating(_))
+        && *slot == ManualApprovalSlot::Ambiguous
+    {
         return;
     }
     *slot = observed;
 }
 
-pub(super) fn observe_allow_all(
-    policy: CopilotPermissionsPolicy,
-    slot: &AllowAllSlot,
+pub(super) fn observe_manual_approval(
+    policy: ManualPermissionsPolicy,
+    slot: &ManualApprovalSlot,
 ) -> Result<()> {
-    if policy != CopilotPermissionsPolicy::Enforced {
+    let ManualPermissionsPolicy::Enforced(kind) = policy else {
         return Ok(());
-    }
+    };
+    let (title, id, expected, recovery) = (
+        kind.title(),
+        kind.config_id(),
+        kind.expected_value(),
+        kind.runtime_recovery(),
+    );
     match slot {
-        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => Ok(()),
-        AllowAllSlot::Absent => Err(failure(
+        ManualApprovalSlot::Present(Some(value)) if value == expected => Ok(()),
+        ManualApprovalSlot::Absent => Err(failure(
             "ACP policy",
             format!(
-                "Copilot cleared or omitted permission config option {COPILOT_ALLOW_ALL_ID:?} (expected {COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_RUNTIME_RECOVERY}"
+                "{title} cleared or omitted permission config option {id:?} (expected {expected:?}). {recovery}"
             ),
         )),
-        AllowAllSlot::Ambiguous => Err(failure(
+        ManualApprovalSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
-                "Copilot emitted ambiguous or duplicate permission config options for {COPILOT_ALLOW_ALL_ID:?}. {COPILOT_RUNTIME_RECOVERY}"
+                "{title} emitted ambiguous or duplicate permission config options for {id:?}. {recovery}"
             ),
         )),
-        AllowAllSlot::Present(got) => Err(failure(
+        ManualApprovalSlot::Present(got) => Err(failure(
             "ACP policy",
             format!(
-                "Copilot permission config option {COPILOT_ALLOW_ALL_ID:?} changed to {got:?} (expected {COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_RUNTIME_RECOVERY}"
+                "{title} permission config option {id:?} changed to {got:?} (expected {expected:?}). {recovery}"
             ),
         )),
     }
@@ -454,69 +537,88 @@ pub(super) fn reject_copilot_autopilot_for_non_bypass(
     Ok(())
 }
 
-pub(super) fn plan_copilot_allow_all_open(
-    policy: &mut CopilotPermissionsPolicy,
-    slot: &AllowAllSlot,
+pub(super) fn plan_manual_approval_open(
+    kind: ManualApprovalKind,
+    policy: &mut ManualPermissionsPolicy,
+    slot: &ManualApprovalSlot,
 ) -> Result<bool> {
+    let (title, id, expected, recovery) = (
+        kind.title(),
+        kind.config_id(),
+        kind.expected_value(),
+        kind.launch_recovery(),
+    );
     match slot {
-        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
-            *policy = CopilotPermissionsPolicy::Enforced;
+        ManualApprovalSlot::Present(Some(value)) if value == expected => {
+            *policy = ManualPermissionsPolicy::Enforced(kind);
             Ok(false)
         }
-        AllowAllSlot::Absent => Err(failure(
+        ManualApprovalSlot::Absent => Err(failure(
             "ACP policy",
             format!(
-                "Copilot did not advertise permission config option {COPILOT_ALLOW_ALL_ID:?}; cannot confirm manual permissions ({COPILOT_ALLOW_ALL_OFF:?}). {COPILOT_LAUNCH_RECOVERY}"
+                "{title} did not advertise permission config option {id:?}; cannot confirm manual permissions ({expected:?}). {recovery}"
             ),
         )),
-        AllowAllSlot::Ambiguous => Err(failure(
+        ManualApprovalSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
-                "Copilot advertised ambiguous or duplicate permission config options for {COPILOT_ALLOW_ALL_ID:?}. {COPILOT_LAUNCH_RECOVERY}"
+                "{title} advertised ambiguous or duplicate permission config options for {id:?}. {recovery}"
             ),
         )),
-        AllowAllSlot::Present(_) => {
-            *policy = CopilotPermissionsPolicy::Negotiating;
+        ManualApprovalSlot::Present(_) => {
+            *policy = ManualPermissionsPolicy::Negotiating(kind);
             Ok(true)
         }
     }
 }
 
-pub(super) fn finish_copilot_allow_all_switch(
-    policy: &mut CopilotPermissionsPolicy,
-    slot: &AllowAllSlot,
+pub(super) fn finish_manual_approval_switch(
+    kind: ManualApprovalKind,
+    policy: &mut ManualPermissionsPolicy,
+    slot: &ManualApprovalSlot,
 ) -> Result<()> {
+    let (title, id, expected, recovery) = (
+        kind.title(),
+        kind.config_id(),
+        kind.expected_value(),
+        kind.launch_recovery(),
+    );
     match slot {
-        AllowAllSlot::Present(Some(value)) if value == COPILOT_ALLOW_ALL_OFF => {
-            *policy = CopilotPermissionsPolicy::Enforced;
+        ManualApprovalSlot::Present(Some(value)) if value == expected => {
+            *policy = ManualPermissionsPolicy::Enforced(kind);
             Ok(())
         }
-        AllowAllSlot::Ambiguous => Err(failure(
+        ManualApprovalSlot::Ambiguous => Err(failure(
             "ACP policy",
             format!(
-                "Copilot returned ambiguous permission config options after setting {COPILOT_ALLOW_ALL_ID:?} = {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+                "{title} returned ambiguous permission config options after setting {id:?} = {expected:?}. {recovery}"
             ),
         )),
-        AllowAllSlot::Absent => Err(failure(
+        ManualApprovalSlot::Absent => Err(failure(
             "ACP policy",
             format!(
-                "Copilot omitted permission config option {COPILOT_ALLOW_ALL_ID:?} after setting {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
+                "{title} omitted permission config option {id:?} after setting {expected:?}. {recovery}"
             ),
         )),
-        AllowAllSlot::Present(got) => Err(failure(
+        ManualApprovalSlot::Present(got) => Err(failure(
             "ACP policy",
-            format!(
-                "Copilot reported {COPILOT_ALLOW_ALL_ID:?} = {got:?} after requesting {COPILOT_ALLOW_ALL_OFF:?}. {COPILOT_LAUNCH_RECOVERY}"
-            ),
+            format!("{title} reported {id:?} = {got:?} after requesting {expected:?}. {recovery}"),
         )),
     }
 }
 
-pub(super) fn copilot_allow_all_switch_rejected(reason: &str) -> se_types::SeError {
+pub(super) fn manual_approval_switch_rejected(
+    kind: ManualApprovalKind,
+    reason: &str,
+) -> se_types::SeError {
     failure(
         "ACP policy",
         format!(
-            "Copilot refused setting permission config option {COPILOT_ALLOW_ALL_ID:?} to {COPILOT_ALLOW_ALL_OFF:?} ({reason}). {COPILOT_LAUNCH_RECOVERY}"
+            "{} refused setting permission config option {:?} to {:?} ({reason}). {}",
+            kind.title(),
+            kind.config_id(),
+            kind.expected_value(),
+            kind.launch_recovery()
         ),
     )
 }

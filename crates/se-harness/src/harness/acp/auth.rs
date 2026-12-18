@@ -97,6 +97,13 @@ pub(super) fn open_auth_remedy(
         Some(
             "Sign in to Devin with `devin auth login` (or `devin auth login --force-manual-token-flow` over SSH) in your own terminal, then retry launch.",
         )
+    } else if harness.is_some_and(|h| h.eq_ignore_ascii_case("cline"))
+        || has("cline")
+        || has("cline-pass")
+    {
+        Some(
+            "Sign in to Cline with `cline auth` in your own terminal (or set CLINE_API_KEY and restart the host), then retry launch.
+        )
     } else {
         None
     }
