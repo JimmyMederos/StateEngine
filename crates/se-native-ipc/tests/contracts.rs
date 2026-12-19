@@ -3,6 +3,7 @@
 use se_native_ipc::{
     IpcIoBound, IpcNativeErrorCode as Code, IpcPeerSide, NativeUnixEndpoint,
     NativeUnixSocketCleanup, NativeUnixStream, UnixSocketPaths, observe_ipc_peer, observe_ipc_self,
+    remove_socket_link,
 };
 use std::{
     fs,
@@ -10,7 +11,7 @@ use std::{
     os::{
         fd::AsFd,
         unix::{
-            fs::{DirBuilderExt, PermissionsExt, symlink},
+            fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
             net::UnixListener,
         },
     },
@@ -441,5 +442,113 @@ fn stale_socket_is_not_removed_after_custody_directory_is_replaced() -> Check {
     );
     assert!(path.exists());
     assert!(previous.join("ipc.sock").exists());
+    Ok(())
+}
+
+#[test]
+fn a_socket_link_goes_in_place_and_what_it_names_is_never_touched() -> Check {
+    let scratch = Scratch::new()?;
+    let outside = Scratch::new()?;
+    let target = outside.0.join("daemon.sock");
+    fs::write(&target, b"daemon")?;
+    let before = fs::metadata(&target)?;
+    let link = scratch.socket();
+    for named in [
+        target.as_path(),
+        outside.0.as_path(),
+        &outside.0.join("gone"),
+    ] {
+        symlink(named, &link)?;
+        assert!(
+            remove_socket_link(&link, None, &generous())?,
+            "the link was not reported removed"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&link).err().map(|e| e.kind()),
+            Some(ErrorKind::NotFound)
+        );
+    }
+    assert!(
+        !remove_socket_link(&link, None, &generous())?,
+        "absence was reported as a removal"
+    );
+    let after = fs::metadata(&target)?;
+    assert_eq!(fs::read(&target)?, b"daemon");
+    assert_eq!((after.ino(), after.mtime()), (before.ino(), before.mtime()));
+    assert_eq!(fs::read_dir(&outside.0)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn socket_link_removal_keeps_every_other_entry_and_unsafe_parent() -> Check {
+    let scratch = Scratch::new()?;
+    let entry = scratch.socket();
+    fs::write(&entry, b"kept")?;
+    let refused = remove_socket_link(&entry, None, &generous())
+        .err()
+        .map(|e| e.code);
+    assert_eq!(refused, Some(Code::UnsafeEndpoint));
+    assert_eq!(fs::read(&entry)?, b"kept");
+    fs::remove_file(&entry)?;
+    drop(UnixListener::bind(&entry)?);
+    let refused = remove_socket_link(&entry, None, &generous())
+        .err()
+        .map(|e| e.code);
+    assert_eq!(refused, Some(Code::UnsafeEndpoint));
+    fs::remove_file(&entry)?;
+    symlink("/nonexistent-socket-target", &entry)?;
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o755))?;
+    let refused = remove_socket_link(&entry, None, &generous())
+        .err()
+        .map(|e| e.code);
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700))?;
+    assert!(refused.is_some(), "a link in a shared folder was removed");
+    assert!(fs::symlink_metadata(&entry)?.file_type().is_symlink());
+    let real = Scratch::new()?;
+    let alias = scratch.0.join("alias");
+    symlink(&real.0, &alias)?;
+    symlink("/nonexistent-socket-target", real.0.join("s"))?;
+    assert!(
+        remove_socket_link(&alias.join("s"), None, &generous()).is_err(),
+        "a linked parent was followed"
+    );
+    assert!(
+        fs::symlink_metadata(real.0.join("s"))?
+            .file_type()
+            .is_symlink()
+    );
+    Ok(())
+}
+
+#[test]
+fn socket_link_removal_refuses_a_live_listener() -> Check {
+    let scratch = Scratch::new()?;
+    let daemon = Scratch::new()?;
+    let live_target = daemon.socket();
+    let _listener = UnixListener::bind(&live_target)?;
+    let link = scratch.socket();
+    symlink(&live_target, &link)?;
+    let refused = remove_socket_link(&link, None, &generous())
+        .err()
+        .map(|e| e.code);
+    assert_eq!(refused, Some(Code::AlreadyExists));
+    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+    // Stale link with expired deadline must fail with TimedOut and stay intact.
+    let stale_link = scratch.0.join("stale.sock");
+    symlink(daemon.0.join("missing"), &stale_link)?;
+    let expired = bound(Duration::ZERO);
+    let err = match remove_socket_link(&stale_link, None, &expired) {
+        Err(e) => e,
+        Ok(_) => return Err("expired deadline passed".into()),
+    };
+    assert_eq!(err.source.kind(), ErrorKind::TimedOut);
+    assert!(fs::symlink_metadata(&stale_link)?.file_type().is_symlink());
+    // Mismatched expected (dev, ino) must refuse PeerChanged even for a dead link.
+    let mismatch = match remove_socket_link(&stale_link, Some((0, 0)), &generous()) {
+        Err(e) => e,
+        Ok(_) => return Err("wrong id removed".into()),
+    };
+    assert_eq!(mismatch.code, Code::PeerChanged);
+    assert!(fs::symlink_metadata(&stale_link)?.file_type().is_symlink());
     Ok(())
 }

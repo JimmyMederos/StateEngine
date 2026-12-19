@@ -26,8 +26,9 @@ mod spec;
 pub(crate) use record::owner_checkpoints;
 use record::{Record, checkpoint_source, refusal, remove_record};
 use socket::{
-    prepare_control_socket, probe_served, recorded_control, resolve_control_socket,
-    retire_control_socket, socket_fits, unrecorded_server, verify_peer_identity, wait_served,
+    check_retirement, observe_control, prepare_control_socket, probe_served, recorded_control,
+    resolve_control_socket, retire_control_socket, socket_fits, unrecorded_server,
+    verify_peer_identity, wait_served,
 };
 pub(super) use spec::ServerLaunch;
 use spec::{codex_reservation, codex_server_spec};
@@ -474,13 +475,26 @@ impl LaunchCoordinator {
         control: Option<PathBuf>,
         deadline: &Deadline,
     ) -> Result<()> {
+        let retire = match control {
+            Some(c) => {
+                let c_obs = c.clone();
+                let observed = self
+                    .store
+                    .pool
+                    .run_owned(deadline, move || observe_control(&c_obs))
+                    .await;
+                check_retirement(c, observed).await
+            }
+            None => None,
+        };
+        let bound = deadline.native_bound();
         let path = path.to_path_buf();
         self.store
             .pool
             .run_owned(deadline, move || {
                 remove_record(&path)?;
-                if let Some(control) = control {
-                    retire_control_socket(&control);
+                if let Some((control, id)) = retire {
+                    retire_control_socket(&control, id, &bound);
                 }
                 Ok(())
             })
@@ -701,6 +715,7 @@ impl LaunchCoordinator {
             deadline,
         )?;
         let control_for_prep = control.to_owned();
+        let prep_bound = deadline.native_bound();
         let native = self.native.clone();
         let prepared = self
             .store
@@ -708,7 +723,7 @@ impl LaunchCoordinator {
             .run_owned(deadline, move || {
                 se_proc::NativeStateFiles::create(&scratch)
                     .map_err(|e| error("Codex server temporary directory", e))?;
-                prepare_control_socket(&control_for_prep)?;
+                prepare_control_socket(&control_for_prep, &prep_bound)?;
                 native
                     .prepare_launch(reservation, spec)
                     .map_err(super::prepare_error)

@@ -55,11 +55,20 @@ impl ObjectId {
     }
     /// Remove an empty directory only while its name still holds `self`.
     pub fn remove_directory(&self, path: &Path) -> io::Result<Removal> {
-        remove(path, Kind::Directory, self)
+        remove(path, Kind::Directory, self, || Ok(()))
     }
     /// Remove a local socket only while its name still holds `self`.
     pub fn remove_local_socket(&self, path: &Path) -> io::Result<Removal> {
-        remove(path, Kind::LocalSocket, self)
+        remove(path, Kind::LocalSocket, self, || Ok(()))
+    }
+    /// Remove a local socket only while its name still holds `self` and
+    /// `still_allowed` succeeds immediately after identity verification.
+    pub fn remove_local_socket_if(
+        &self,
+        path: &Path,
+        still_allowed: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Removal> {
+        remove(path, Kind::LocalSocket, self, still_allowed)
     }
 }
 
@@ -82,7 +91,12 @@ fn observe(path: &Path, kind: Kind) -> io::Result<ObjectId> {
 
 /// Unix has no removal by descriptor, so this compares and then unlinks.
 #[cfg(unix)]
-fn remove(path: &Path, kind: Kind, expected: &ObjectId) -> io::Result<Removal> {
+fn remove(
+    path: &Path,
+    kind: Kind,
+    expected: &ObjectId,
+    still_allowed: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Removal> {
     let observed = match observe(path, kind) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Absent),
         other => other?,
@@ -90,6 +104,7 @@ fn remove(path: &Path, kind: Kind, expected: &ObjectId) -> io::Result<Removal> {
     if &observed != expected {
         return Err(replaced());
     }
+    still_allowed()?;
     match kind {
         Kind::Directory => std::fs::remove_dir(path)?,
         Kind::LocalSocket => std::fs::remove_file(path)?,
@@ -134,7 +149,12 @@ mod windows {
 
     /// Check and dispose through one DELETE-capable handle, so the object
     /// removed is the object compared.
-    pub(super) fn remove(path: &Path, kind: Kind, expected: &ObjectId) -> io::Result<Removal> {
+    pub(super) fn remove(
+        path: &Path,
+        kind: Kind,
+        expected: &ObjectId,
+        still_allowed: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Removal> {
         let file = match open(path, FILE_READ_ATTRIBUTES | DELETE) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Absent),
             other => other?,
@@ -142,6 +162,7 @@ mod windows {
         if &identify(&file, kind)? != expected {
             return Err(replaced());
         }
+        still_allowed()?;
         se_proc::remove_held(&file, path).map_err(|e| {
             e.source
                 .unwrap_or_else(|| io::Error::other("native removal failed"))

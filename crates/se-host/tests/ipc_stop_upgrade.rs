@@ -103,7 +103,9 @@ fn stop_keeps_exact_process_proof_across_real_executable_replacement() -> Check 
         nonzero(4096)?,
         &options(Duration::from_secs(5)),
     );
-    let operation_refused = operation.is_err();
+    let operation_refusal = operation
+        .err()
+        .map(|error| (error.code(), error.to_string()));
     let stop = BlockingIpcClient::stop(
         &record,
         &secret(1)?,
@@ -118,10 +120,11 @@ fn stop_keeps_exact_process_proof_across_real_executable_replacement() -> Check 
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(
-        operation_refused,
-        "operation proof lost its image binding during upgrade"
-    );
+    let (code, refusal) =
+        operation_refusal.ok_or("operation proof lost its image binding during upgrade")?;
+    // The host an upgrade left running is named, with the way out: stop it.
+    assert_eq!(code, se_types::Code::RuntimeIncompatible, "{refusal}");
+    assert!(refusal.contains("se down"), "no recovery named: {refusal}");
     assert!(
         matches!(stop?.outcome, endpoint::RuntimeStopOutcome::Refused { .. }),
         "authenticated stop did not reach the typed runtime refusal"

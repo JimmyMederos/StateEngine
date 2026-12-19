@@ -46,43 +46,31 @@ impl NativeIpcPlatform {
         .map(|native| PeerProof { native })
         .map_err(crate::client::lease::native_error)
     }
+    /// The server must be the endpoint's exact process instance and image. The
+    /// same live instance on another image is a host an upgrade left running.
     pub fn verify_server_bounded(
         &self,
         channel: BorrowedChannel<'_>,
         endpoint: &EndpointRecord,
         bound: &se_proc::native_ipc::IpcIoBound,
     ) -> se_types::Result<PeerProof> {
+        let owner = &endpoint.epoch.owner;
+        let map_err = |err| {
+            if se_proc::native_ipc::verify_ipc_stop_server(channel, owner, bound).is_ok() {
+                crate::host_process::replaced_executable(owner.fields().pid.get()).with_cause(err)
+            } else {
+                crate::client::lease::native_error(err)
+            }
+        };
         let native = se_proc::native_ipc::observe_ipc_peer_bounded(
             channel,
             se_proc::native_ipc::IpcPeerSide::Server,
             bound,
         )
-        .map_err(crate::client::lease::native_error)?;
+        .map_err(map_err)?;
         native
-            .verify_instance(&endpoint.epoch.owner, endpoint.image_sha256)
-            .map_err(crate::client::lease::native_error)?;
-        Ok(PeerProof { native })
-    }
-}
-impl IpcPlatform for NativeIpcPlatform {
-    fn peer(&self, channel: BorrowedChannel<'_>) -> se_types::Result<PeerProof> {
-        se_proc::native_ipc::observe_ipc_peer(channel, se_proc::native_ipc::IpcPeerSide::Client)
-            .map(|native| PeerProof { native })
-            .map_err(crate::client::lease::native_error)
-    }
-    fn verify_server(
-        &self,
-        channel: BorrowedChannel<'_>,
-        endpoint: &EndpointRecord,
-    ) -> se_types::Result<PeerProof> {
-        let native = se_proc::native_ipc::observe_ipc_peer(
-            channel,
-            se_proc::native_ipc::IpcPeerSide::Server,
-        )
-        .map_err(crate::client::lease::native_error)?;
-        native
-            .verify_instance(&endpoint.epoch.owner, endpoint.image_sha256)
-            .map_err(crate::client::lease::native_error)?;
+            .verify_instance(owner, endpoint.image_sha256)
+            .map_err(map_err)?;
         Ok(PeerProof { native })
     }
 }
@@ -92,16 +80,6 @@ pub struct ServerChallenge {
     pub epoch: HostEpoch,
     pub nonce: [u8; 32],
     pub image_sha256: se_types::Sha256,
-}
-/// Safe port to native credential acquisition. No caller-supplied uid/PID/SID
-/// is proof; the implementation obtains it from this already-open channel.
-pub trait IpcPlatform: Send + Sync {
-    fn peer(&self, channel: BorrowedChannel<'_>) -> se_types::Result<PeerProof>;
-    fn verify_server(
-        &self,
-        channel: BorrowedChannel<'_>,
-        endpoint: &EndpointRecord,
-    ) -> se_types::Result<PeerProof>;
 }
 pub const MAX_CAPABILITIES: usize = 32;
 pub const MAX_CAPABILITY_LEN: usize = 64;
