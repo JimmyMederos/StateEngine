@@ -6,7 +6,11 @@ use se_config::config_policy::ResolvedProfile;
 use se_core::ops::outputs::*;
 use std::io::{self, Write};
 
-pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
+pub fn init(
+    value: &InitOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     writeln!(
         out,
         "Project {} registered at {}",
@@ -48,17 +52,26 @@ pub fn init(value: &InitOutput, out: &mut impl Write) -> io::Result<()> {
     if let Some(hint) = &value.import_hint {
         writeln!(out, "{hint}")?;
     }
+    let hint_home = home.is_some().then_some(value.home.as_str());
     super::read::first_launch(
-        &value.home,
+        hint_home,
         &value.project.root,
         &value.agent.name,
         &value.next,
         out,
     )?;
     let setting = format!("agent.{}.can-create", value.agent.name);
-    let cmd = se_core::ops::AgentCommand::from_argv(
-        ["se", "--home", &value.home, "config", "set", &setting, "true"].map(str::to_owned).to_vec(),
-    )
+    let mut argv = vec!["se".to_owned()];
+    if let Some(h) = hint_home {
+        argv.extend(["--home".to_owned(), h.to_owned()]);
+    }
+    argv.extend([
+        "config".to_owned(),
+        "set".to_owned(),
+        setting.clone(),
+        "true".to_owned(),
+    ]);
+    let cmd = se_core::ops::AgentCommand::from_argv(argv)
     .map(|c| if value.next.text.starts_with("In cmd.exe, ") { c.for_cmd().unwrap_or(c) } else { c }.command);
     let action = cmd.map_or_else(
         || format!("set {setting} = true for this home"),

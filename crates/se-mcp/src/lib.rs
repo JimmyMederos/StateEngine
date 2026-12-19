@@ -143,6 +143,11 @@ pub trait McpBackend {
     fn initialize_seat_identity(&self) -> Option<crate::prompt::SeatIdentityHeader> {
         None
     }
+    /// Whether this transport allows anonymous stdio guest calls (`status`,
+    /// `help`, etc.) without a capability. HTTP backends always return `false`.
+    fn allows_anonymous_guest(&self) -> bool {
+        false
+    }
     /// Whether this transport is a dedicated external-seat bridge. It offers
     /// the same tools as a launched agent.
     fn is_external_seat(&self) -> bool {
@@ -199,7 +204,7 @@ pub async fn dispatch(
     // explicit first-use pair; every tool still checks its current capability.
     match method {
         "initialize" => {
-            let unbound = unbound(backend, capability.as_ref());
+            let unbound_note = unbound_note(backend, capability.as_ref());
             let presented = capability.clone();
             let limit = backend.response_limit();
             let reply = match backend.witness_initialization(capability).await {
@@ -207,7 +212,8 @@ pub async fn dispatch(
                     let atlas = backend.initialize_atlas(presented.clone()).await;
                     let project = backend.initialize_project_instructions(presented).await;
                     let identity = backend.initialize_seat_identity();
-                    let result = initialize(&params, atlas, identity.as_ref(), project, unbound);
+                    let result =
+                        initialize(&params, atlas, identity.as_ref(), project, unbound_note);
                     success(id, result)
                 }
                 Err(error) => rpc_error(
@@ -270,9 +276,22 @@ fn valid_id(id: &Value) -> bool {
     matches!(id, Value::String(_)) || id.as_i64().is_some() || id.as_u64().is_some()
 }
 
-/// An outside client with no session or seat; it first reads how to get one.
-fn unbound(backend: &impl McpBackend, capability: Option<&Arc<Secret>>) -> bool {
-    capability.is_none() && !backend.is_external_seat() && std::env::var_os("SE_SESSION").is_none()
+/// Guidance for an outside client with no session or seat, scoped to its transport.
+fn unbound_note(
+    backend: &impl McpBackend,
+    capability: Option<&Arc<Secret>>,
+) -> Option<&'static str> {
+    if capability.is_some()
+        || backend.is_external_seat()
+        || std::env::var_os("SE_SESSION").is_some()
+    {
+        return None;
+    }
+    if backend.allows_anonymous_guest() {
+        Some(crate::prompt::UNBOUND_STDIO_GUEST_NOTE)
+    } else {
+        Some(crate::prompt::UNBOUND_HTTP_NOTE)
+    }
 }
 
 fn initialize(
@@ -280,7 +299,7 @@ fn initialize(
     atlas_enabled: bool,
     identity: Option<&crate::prompt::SeatIdentityHeader>,
     project: Result<Option<String>>,
-    unbound: bool,
+    unbound_note: Option<&'static str>,
 ) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = PROTOCOLS
@@ -295,10 +314,9 @@ fn initialize(
         ))
     });
     let prompt = crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity);
-    let prompt = if unbound {
-        format!("{}\n\n{prompt}", crate::prompt::UNBOUND_CONNECTION_NOTE)
-    } else {
-        prompt
+    let prompt = match unbound_note {
+        Some(note) => format!("{note}\n\n{prompt}"),
+        None => prompt,
     };
     json!({
         "protocolVersion": version,

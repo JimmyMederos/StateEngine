@@ -18,7 +18,7 @@ pub fn status_at(
     out: &mut impl Write,
 ) -> io::Result<()> {
     if matches!(value.setup.state, SetupState::NotSetUp) {
-        return not_set_up(value, out);
+        return not_set_up(value, home, out);
     }
     let healthy_stopped = healthy_stopped_runtime(value);
     header_lines(value, out)?;
@@ -32,10 +32,14 @@ pub fn status_at(
     recording_lines(value, healthy_stopped, out)?;
     atlas_lines(value, out)?;
     pending_lines(value, healthy_stopped, out)?;
-    next_lines(value, out)
+    next_lines(value, home, out)
 }
-fn not_set_up(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
-    let se = (!value.setup.home.is_empty())
+fn not_set_up(
+    value: &StatusOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let se = (home.is_some() && !value.setup.home.is_empty())
         .then(|| se_core::ops::AgentCommand::quoted_word(&value.setup.home))
         .flatten()
         .map_or_else(|| "se".into(), |quoted| format!("se --home {quoted}"));
@@ -422,14 +426,18 @@ fn pending_lines(
     }
     Ok(())
 }
-fn next_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
+fn next_lines(
+    value: &StatusOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     if let Read::Present { value: project } = &value.project
         && let Some(agent) = value.agents.as_ref().and_then(|page| page.items().first())
         && agent.session.state == "never-launched"
         && value.next.argv.iter().any(|word| word == "launch")
     {
         first_launch(
-            &value.setup.home,
+            home.is_some().then_some(value.setup.home.as_str()),
             &project.root,
             &agent.name,
             &value.next,
@@ -437,6 +445,13 @@ fn next_lines(value: &StatusOutput, out: &mut impl Write) -> io::Result<()> {
         )
     } else {
         let mut next = value.next.clone();
+        if home.is_none()
+            && next.argv.first().is_some_and(|w| w == "se")
+            && next.argv.get(1).is_some_and(|w| w == "--home")
+            && next.argv.get(2).is_some_and(|w| w == &value.setup.home)
+        {
+            next.argv.drain(1..3);
+        }
         let cmd = next.text.starts_with("In cmd.exe, ");
         next.command = named::Names::of(value).command(&next.argv, &next.command, cmd);
         next_step(&next, out)
@@ -549,20 +564,18 @@ pub fn schema(value: &SchemaCatalogue, out: &mut impl Write) -> io::Result<()> {
 }
 
 pub(super) fn first_launch(
-    home: &str,
+    home: Option<&str>,
     root: &str,
     agent: &str,
     next: &NextStep,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let command = se_core::ops::AgentCommand::from_argv(vec![
-        "se".into(),
-        "--home".into(),
-        home.into(),
-        "launch".into(),
-        agent.into(),
-        "--detach".into(),
-    ]);
+    let mut argv = vec!["se".into()];
+    if let Some(home) = home {
+        argv.extend(["--home".into(), home.into()]);
+    }
+    argv.extend(["launch".into(), agent.into(), "--detach".into()]);
+    let command = se_core::ops::AgentCommand::from_argv(argv);
     let Some(command) = command else {
         return next_step(next, out);
     };
@@ -697,7 +710,7 @@ mod tests {
                 argv: vec![],
             };
             let mut output = Vec::new();
-            first_launch("C:\\state", "C:\\repo", agent, &next, &mut output)?;
+            first_launch(Some("C:\\state"), "C:\\repo", agent, &next, &mut output)?;
             let output = String::from_utf8(output).map_err(io::Error::other)?;
             assert!(output.contains("Open PowerShell, then launch your first agent:"));
             assert!(!output.contains("In cmd.exe,"));
@@ -715,7 +728,7 @@ mod tests {
         };
         let mut output = Vec::new();
         first_launch(
-            "C:\\state home",
+            Some("C:\\state home"),
             "C:\\repo",
             "Build agent",
             &next,
@@ -723,6 +736,47 @@ mod tests {
         )?;
         let output = String::from_utf8(output).map_err(io::Error::other)?;
         assert!(output.contains("In cmd.exe, launch your first agent: se --home \"C:\\state home\" launch \"Build agent\" --detach"));
+        Ok(())
+    }
+
+    #[test]
+    fn first_launch_omits_home_when_implied_and_keeps_user_text_untouched() -> io::Result<()> {
+        let next = NextStep {
+            text: "Launch your first agent".into(),
+            command: String::new(),
+            argv: vec![],
+        };
+        let mut out = Vec::new();
+        first_launch(None, "/repo", "main", &next, &mut out)?;
+        let rendered = String::from_utf8(out).map_err(io::Error::other)?;
+        assert!(rendered.contains("Launch your first agent: se launch main --detach"));
+        assert!(!rendered.contains("--home"));
+        // Verify message/handoff text containing `--home /u/s.backup` is never rewritten.
+        let body = "Run se --home /u/s up or se --home /u/s.backup up";
+        let mut msg_out = Vec::new();
+        let agent = se_types::Named {
+            id: se_types::AgentId::from_parts(1_700_000_000_000, [1; 10])
+                .map_err(io::Error::other)?,
+            name: "main".into(),
+        };
+        let handoff = se_core::ops::HandoffOutput {
+            agent,
+            session: None,
+            text: body.into(),
+            bytes: body.len() as u64,
+            cursor: se_types::Cursor::new("c1").map_err(io::Error::other)?,
+            complete: true,
+        };
+        super::super::output_with_home_hint(
+            &se_core::ops::AnyOutput::from(handoff),
+            false,
+            false,
+            None,
+            None,
+            &mut msg_out,
+        )?;
+        let msg_text = String::from_utf8(msg_out).map_err(io::Error::other)?;
+        assert!(msg_text.contains(body));
         Ok(())
     }
 }

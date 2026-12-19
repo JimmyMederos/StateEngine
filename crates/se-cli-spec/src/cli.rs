@@ -596,7 +596,7 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
                     .help("Agent name or ID to export; same as --from"),
             )
             .arg(value("from").help(
-                "Agent name or ID to export (required for owner; bound agents default to self)",
+                "Agent name or ID to export; same as the positional agent argument (bound agents default to self)",
             ))
             .arg(
                 value("budget")

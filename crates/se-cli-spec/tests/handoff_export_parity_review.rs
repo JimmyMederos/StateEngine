@@ -40,6 +40,9 @@ fn cli_and_mcp_decode_the_same_request() -> TestResult {
     assert_eq!(input(&from_cli)?, input(&from_mcp)?);
     assert_eq!(input(&from_cli)?["budget"], 4096);
     assert_eq!(input(&from_cli)?["from"], "worker");
+    let positional = cli(&["worker", "--budget", "4096"])?;
+    assert_eq!(input(&positional)?, input(&from_cli)?);
+    assert!(cli(&["worker", "--from", "other"]).is_err());
     Ok(())
 }
 

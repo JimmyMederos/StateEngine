@@ -382,6 +382,9 @@ fn invalid_capability(reason: &str) -> se_types::SeError {
     }))
 }
 impl se_host::McpBackend for Backend {
+    fn allows_anonymous_guest(&self) -> bool {
+        true
+    }
     fn capability(
         &mut self,
         metadata: Option<&serde_json::Value>,
