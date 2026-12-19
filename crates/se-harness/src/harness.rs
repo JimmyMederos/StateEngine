@@ -147,7 +147,7 @@ pub struct OwnedLaunchFile {
     pub contents: Secret,
 }
 pub struct HarnessRequest {
-    /// The saved preset, network choice and detected test commands.
+    /// The saved preset, network choice and approval mode.
     pub permissions: se_config::config_policy::LaunchPermissions,
     pub identity: SessionIdentity,
     pub executable: NativePath,

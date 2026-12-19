@@ -24,13 +24,38 @@ Choose the first agent's provider with `se init --provider claude` or
 ## Permission profiles and presets
 
 A permission profile is the saved set of rules for what an agent may do. Choose the
-headless permission preset during setup with `se init --preset locked|default|full`:
+headless permission preset during setup with `se init --preset locked|default|full`.
+On a new home, `se init` without `--preset` selects `full`; running `se init` again
+keeps the saved preset unless you pass `--preset`.
 
-- `default` allows file edits and the project's detected test commands (`cargo test`,
-  `pytest`, `npm test`, `go test`, and similar) while keeping network and arbitrary
-  shell off. `se init` prints every test command it detected and allowed.
+- `full` saves `[profiles.full]` with `bypass = true` and `network = true`: each
+  harness's native full-access mode (Claude Code `bypassPermissions`, Codex
+  `danger-full-access`, and every ACP permission request approved), with no approval
+  prompts.
+- `default` allows file edits and shell commands in each harness's native workspace
+  mode, with network off unless the profile sets `network = true`. Codex runs inside
+  its `workspace-write` sandbox, Claude Code uses its `auto` permission mode, and ACP
+  agents have file edits checked against the project workspace (see below). Claude
+  Code's `auto` mode and ACP shell commands are not confined to the workspace by the
+  operating system. Requests outside the preset pause for Owner approval
+  (`se approve` / `se deny`); a profile with `approval = "never"` refuses them instead.
 - `locked` keeps agents read-only (read and search only; no edits or shell).
-- `full` allows file edits and shell commands without enabling sandbox bypass.
+
+`se init` adds each missing built-in preset profile, up to `[delegation].max_preset`,
+to the state home's `config.toml` as `[profiles.NAME]`:
+
+<!-- BEGIN GENERATED: preset-profiles (do not edit between the markers) -->
+| `se init --preset` | `sandbox` | `bypass` | `network` |
+| --- | --- | --- | --- |
+| `locked` | `read-only` | `false` | `false` |
+| `default` | `workspace-write` | `false` | `false` |
+| `full` | `workspace-write` | `true` | `true` |
+<!-- END GENERATED: preset-profiles -->
+
+A profile you write yourself with `preset = "full"` and without `bypass = true` stays
+sandboxed: Claude Code uses `acceptEdits` with shell allowed, Codex keeps
+`workspace-write`, and ACP agents have every request approved except web fetch while
+`network = false`. `[profiles.default]` never combines with `bypass`.
 
 Every headless harness enforces the same preset: Claude Code runs with explicit
 permission flags (`--setting-sources project,local`, keeping personal user plugins and
@@ -85,14 +110,16 @@ The native agent owns its permissions and sandboxing. StateEngine does not add a
 execution sandbox or network restriction to the protocol, so choose the agent's
 native permission level explicitly. For headless ACP launches, StateEngine answers each
 protocol permission request according to the saved preset (`locked`: reads and search
-only; `default`: reads, in-workspace file edits/deletes/moves, and shell commands;
-`full`: reads, edits, and shell commands; web fetch only when `network = true`),
-selecting `"allow once"` when permitted and never a persistent `"always allow"`.
-When a harness asks permission outside the preset (including edits, deletes, or moves
-outside the project workspace under `default`), requests pause for Owner approval via
-`se approve` / `se deny` under profiles with `approval = "on-request"`. Harnesses that
-do not ask before editing and shell commands are not OS-confined to the workspace.
-Only an explicitly named bypass profile with `approval = "never"` approves every call
+only; `default`: reads, in-workspace file edits/deletes/moves, and shell commands,
+plus web fetch only when `network = true`; `full`: every request), selecting
+`"allow once"` when permitted and never a persistent `"always allow"`. StateEngine's
+own MCP tools are allowed under every preset. When a harness asks permission outside
+the preset (under `default`: edits, deletes, or moves outside the project workspace,
+and other tool kinds such as `other` and `switch_mode`), requests pause for
+Owner approval via `se approve` / `se deny` under profiles with
+`approval = "on-request"`. Harnesses that do not ask before editing and shell commands
+are not OS-confined to the workspace. Only a named bypass profile with
+`approval = "never"`, such as the `full` profile `se init` saves, approves every call
 unconditionally. For Gemini CLI under `default` and `full`, StateEngine sets
 `GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
 loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
@@ -295,16 +322,43 @@ disabled, omit `--resume` for a fresh conversation.
 ## Named harnesses
 
 `se init --harness NAME` selects `claude`, `codex` or `grapt` without a
-configuration edit. For an installed, signed-in `qwen-code`, `goose`, `hermes`,
-`opencode`, `gemini`, `kimi`, `auggie`, `cline`, `antigravity`, `copilot`, `devin`, `droid`, `cursor`, `grok`,
-`muse`, `pi`, `omp` or `deepseek`, init detects the installed
-executable and any package entrypoint, then saves the shared protocol descriptor
-automatically. Missing or unreadable installations refuse
+configuration edit. For an installed, signed-in harness from the table below, init
+detects the installed executable and any package entrypoint, then saves the shared
+protocol descriptor automatically. Missing or unreadable installations refuse
 with their actual cause and a native setup link. Init does not install software or
 sign in to a provider, and saving the descriptor does not establish a successful
 launch: the normal launch still verifies native capabilities and readiness. Existing
 named entries take precedence over catalogue names and keep their original command,
 permission choices and environment names.
+
+Each catalogue harness supports only the presets it can enforce. A `no` cell fails
+closed: launching that harness under the preset refuses, and a helper that inherits
+its parent's preset steps down to the next stricter preset the harness supports, or
+refuses when there is none.
+
+<!-- BEGIN GENERATED: harness-presets (do not edit between the markers) -->
+| `--harness` | Harness | Driver | `locked` | `default` | `full` |
+| --- | --- | --- | --- | --- | --- |
+| `amp` | Amp | `acp-stdio` | no | no | yes |
+| `antigravity` | Antigravity | `acp-stdio` | no | yes | yes |
+| `auggie` | Auggie | `acp-stdio` | no | yes | yes |
+| `cline` | Cline | `acp-stdio` | no | yes | yes |
+| `copilot` | GitHub Copilot | `acp-stdio` | no | yes | yes |
+| `cursor` | Cursor | `acp-stdio` | no | yes | yes |
+| `deepseek` | DeepSeek | `acp-stdio` | no | yes | yes |
+| `devin` | Devin | `acp-stdio` | no | yes | yes |
+| `droid` | Factory Droid | `acp-stdio` | no | yes | yes |
+| `gemini` | Gemini CLI | `acp-stdio` | no | yes | yes |
+| `goose` | Goose | `acp-stdio` | no | yes | yes |
+| `grok` | Grok | `acp-stdio` | no | yes | yes |
+| `hermes` | Hermes | `acp-stdio` | no | yes | yes |
+| `kimi` | Kimi Code CLI | `acp-stdio` | no | yes | yes |
+| `muse` | Muse Code | `acp-stdio` | no | yes | yes |
+| `omp` | Oh My Pi | `acp-stdio` | no | yes | yes |
+| `opencode` | OpenCode | `acp-stdio` | yes | yes | yes |
+| `pi` | Pi | `pi-rpc` | yes | yes | yes |
+| `qwen-code` | Qwen Code | `acp-stdio` | no | yes | yes |
+<!-- END GENERATED: harness-presets -->
 
 A catalogue descriptor's `environment` lists only that agent's own documented variable
 names: the provider keys and settings it reads, such as `ANTHROPIC_API_KEY` or
