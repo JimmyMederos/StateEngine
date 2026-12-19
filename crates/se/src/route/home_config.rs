@@ -327,11 +327,8 @@ pub(super) fn get_delegation(cx: &Bootstrap, input: se_core::ops::ConfigGet) -> 
     .map(Into::into)
 }
 
-/// Answer `se config list` on an uninitialized home after owner check.
-pub(super) fn list_config_without_store(
-    cx: &Bootstrap,
-    input: se_core::ops::ConfigList,
-) -> Result<AnyOutput> {
+/// Answer `se config list` after owner check, with or without a store.
+pub(super) fn list_config(cx: &Bootstrap, input: se_core::ops::ConfigList) -> Result<AnyOutput> {
     authorize(cx, None, "config.list")?;
     se_core::ops::config_listing::list(&cx.config.value, Some(&cx.config.origin.label()), input)
         .map(Into::into)
