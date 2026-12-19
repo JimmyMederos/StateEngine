@@ -170,6 +170,7 @@ pub fn plan_delegate<R: Snapshot>(
     let origin = RemoteDelegation {
         anchor: anchor.clone(),
         attribution,
+        anchor_profile: saved.clone(),
         review: review.clone(),
         worker_access: None,
     };

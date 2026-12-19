@@ -235,6 +235,9 @@ pub struct LaunchPlan {
     pub delegated_from: Option<se_types::remote::RemoteTarget>,
     /// What a remote launch was planned against, for the writer to recheck.
     pub remote_basis: Option<se_store::remote::LaunchBasis>,
+    /// The anchor's saved profile for a remote delegated worker, so launch
+    /// policy fences re-resolve the anchor under the live configuration lock.
+    pub remote_anchor_profile: Option<se_store::Profile>,
     pub input: AgentLaunch,
     pub project: Named<ProjectId>,
     pub owner: se_types::HumanId,

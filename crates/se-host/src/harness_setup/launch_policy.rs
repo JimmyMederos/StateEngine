@@ -19,6 +19,7 @@ enum ReviewCheck<'a> {
     },
     Worker {
         revision: Option<se_store::Revision>,
+        anchor_profile: Option<&'a se_store::Profile>,
         anchor: &'a se_types::remote::LaunchReview,
         worker: Option<&'a se_types::remote::LaunchReview>,
     },
@@ -48,6 +49,7 @@ pub(crate) fn verify_launch_config_unchanged(
     let reviewed = match &plan.remote_basis {
         Some(basis) if plan.delegated_from.is_some() => ReviewCheck::Worker {
             revision,
+            anchor_profile: plan.remote_anchor_profile.as_ref(),
             anchor: &basis.review,
             worker: basis.worker_review.as_ref(),
         },
@@ -96,39 +98,69 @@ pub(crate) fn verify_delegate_create_config(
     let provider: se_config::config_policy::Provider = plan.stored_provider.into();
     let live_resolved = live.resolve_profile(&plan.named_profile, provider, true)?;
     live.require_within_max_preset(live_resolved.preset, "delegate.start")?;
-    match (&plan.remote, actor) {
-        (Some(origin), _) => {
-            live.require_delegation_allowed(provider, &plan.named_profile, true)?;
-            let worker_profile = se_store::Profile {
-                provider_settings: Default::default(),
-                provider: plan.stored_provider,
-                model: plan.model.clone(),
-                permission: plan.permission,
-                harness: plan.harness.clone(),
-                named_profile: plan.named_profile.clone(),
-                effort: None,
-                external: false,
-            };
-            let live_access = se_core::remote::profile_access(live, &worker_profile)?;
-            if live_access.sandbox == se_types::remote::LaunchSandbox::FullAccess
-                || !origin.review.access.admits(&live_access)
-                || origin
-                    .worker_access
-                    .is_some_and(|planned| planned != live_access)
-            {
-                return Err(se_types::SeError::new(se_types::Detail::StateConflict(
-                    se_types::details::StateConflict {
-                        subject: "remote delegation".into(),
-                        reason: "the host configuration changed after this worker was planned, widening its profile past the anchor's Owner-approved permissions".into(),
-                        next_step: "Review the updated profile and retry with a new delegation key.".into(),
-                    },
-                )));
+    if let Some(origin) = &plan.remote {
+        live.require_delegation_allowed(provider, &plan.named_profile, true)?;
+        let worker_profile = se_store::Profile {
+            provider_settings: Default::default(),
+            provider: plan.stored_provider,
+            model: plan.model.clone(),
+            permission: plan.permission,
+            harness: plan.harness.clone(),
+            named_profile: plan.named_profile.clone(),
+            effort: None,
+            external: false,
+        };
+        check_remote_worker_create_config(
+            &worker_profile,
+            &origin.anchor_profile,
+            &origin.review,
+            origin.worker_access,
+            live,
+        )?;
+    } else {
+        match actor {
+            se_store::Actor::Agent(_) => {
+                live.require_delegation_allowed(provider, &plan.named_profile, false)?;
             }
+            se_store::Actor::Human(_)
+            | se_store::Actor::Remote(_)
+            | se_store::Actor::Guest
+            | se_store::Actor::Chief(_) => (),
         }
-        (None, se_store::Actor::Agent(_)) => {
-            live.require_delegation_allowed(provider, &plan.named_profile, false)?;
-        }
-        (None, _) => (),
+    }
+    Ok(())
+}
+
+fn review_revision(profile: u64) -> Option<se_store::Revision> {
+    std::num::NonZeroU64::new(profile).map(|value| se_store::Revision { value })
+}
+
+fn check_remote_worker_create_config(
+    worker_profile: &se_store::Profile,
+    anchor_profile: &se_store::Profile,
+    anchor_review: &se_types::remote::LaunchReview,
+    planned_worker_access: Option<se_types::remote::LaunchAccess>,
+    live: &se_config::config_policy::ConfigFile,
+) -> Result<()> {
+    let live_anchor = review_revision(anchor_review.profile)
+        .map(|rev| se_core::remote::launch_review(live, rev, anchor_profile))
+        .transpose()?;
+    let live_access = se_core::remote::profile_access(live, worker_profile)?;
+    if live_anchor.as_ref() != Some(anchor_review)
+        || live_access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+        || !live_anchor
+            .as_ref()
+            .is_some_and(|a| a.access.admits(&live_access))
+        || !anchor_review.access.admits(&live_access)
+        || planned_worker_access.is_some_and(|planned| planned != live_access)
+    {
+        return Err(se_types::SeError::new(se_types::Detail::StateConflict(
+            se_types::details::StateConflict {
+                subject: "remote delegation".into(),
+                reason: "the host configuration changed after this worker was planned, altering the anchor's or worker's effective permissions".into(),
+                next_step: "Review the updated profile and retry with a new delegation key.".into(),
+            },
+        )));
     }
     Ok(())
 }
@@ -174,12 +206,20 @@ fn check_launch_config_unchanged(
         ReviewCheck::Direct { revision: None, .. } => true,
         ReviewCheck::Worker {
             revision: Some(revision),
+            anchor_profile: Some(anchor_profile),
             anchor,
             worker: Some(worker),
         } => {
+            let live_anchor = review_revision(anchor.profile)
+                .map(|rev| se_core::remote::launch_review(live, rev, anchor_profile))
+                .transpose()?;
             let live_worker = se_core::remote::launch_review(live, revision, planned.profile)?;
-            live_worker != *worker
+            live_anchor.as_ref() != Some(anchor)
+                || live_worker != *worker
                 || live_worker.access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+                || !live_anchor
+                    .as_ref()
+                    .is_some_and(|a| a.access.admits(&live_worker.access))
                 || !anchor.access.admits(&live_worker.access)
         }
         ReviewCheck::Worker { .. } => true,
@@ -347,17 +387,55 @@ mod pinned_permission_tests {
         cap_cfg.delegation.allow_captain_owner_profiles = false;
         assert!(check_launch_config_unchanged(&captain_snap, &cap_cfg).is_err());
 
-        // Remote delegated worker must stay within anchor's Owner-approved review.
+        // Remote delegated worker must stay within anchor's live & reviewed permissions.
+        let mut anchor_cfg = planned_cfg.clone();
+        anchor_cfg.profiles.insert(
+            "anchor".into(),
+            ConfigProfile {
+                network: true,
+                ..ConfigProfile::for_preset(Preset::Default)
+            },
+        );
+        let anchor_profile = Profile {
+            named_profile: "anchor".into(),
+            ..profile.clone()
+        };
+        let anchor_review = se_core::remote::launch_review(&anchor_cfg, revision, &anchor_profile)?;
         let worker_snap = PlannedLaunchSnapshot {
             reviewed: ReviewCheck::Worker {
                 revision: Some(revision),
-                anchor: &review,
+                anchor_profile: Some(&anchor_profile),
+                anchor: &anchor_review,
                 worker: Some(&review),
             },
             ..snapshot
         };
-        check_launch_config_unchanged(&worker_snap, &planned_cfg)?;
-        let mut net_worker = planned_cfg.clone();
+        check_launch_config_unchanged(&worker_snap, &anchor_cfg)?;
+        // Narrowing only the anchor's network permission on disk must refuse at both fences even if worker is unchanged.
+        let mut narrowed_anchor = anchor_cfg.clone();
+        narrowed_anchor
+            .profiles
+            .insert("anchor".into(), ConfigProfile::for_preset(Preset::Default));
+        assert!(check_launch_config_unchanged(&worker_snap, &narrowed_anchor).is_err());
+        check_remote_worker_create_config(
+            &profile,
+            &anchor_profile,
+            &anchor_review,
+            Some(review.access),
+            &anchor_cfg,
+        )?;
+        assert!(
+            check_remote_worker_create_config(
+                &profile,
+                &anchor_profile,
+                &anchor_review,
+                Some(review.access),
+                &narrowed_anchor,
+            )
+            .is_err()
+        );
+        // Broadening the worker's network permission must also refuse.
+        let mut net_worker = anchor_cfg.clone();
         net_worker.profiles.insert(
             "worker".into(),
             ConfigProfile {
@@ -369,12 +447,13 @@ mod pinned_permission_tests {
         let missing_worker = PlannedLaunchSnapshot {
             reviewed: ReviewCheck::Worker {
                 revision: Some(revision),
-                anchor: &review,
+                anchor_profile: Some(&anchor_profile),
+                anchor: &anchor_review,
                 worker: None,
             },
             ..snapshot
         };
-        assert!(check_launch_config_unchanged(&missing_worker, &planned_cfg).is_err());
+        assert!(check_launch_config_unchanged(&missing_worker, &anchor_cfg).is_err());
         Ok(())
     }
 }

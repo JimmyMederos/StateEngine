@@ -96,14 +96,27 @@ impl LaunchCoordinator {
                     .and_then(|rev| {
                         se_core::remote::launch_review(&planned_cfg, rev, &launch.profile)
                     });
-                match worker_review {
-                    Ok(worker_review)
-                        if worker_review.access.sandbox
-                            != se_types::remote::LaunchSandbox::FullAccess
-                            && origin.review.access.admits(&worker_review.access) =>
+                let anchor_review = std::num::NonZeroU64::new(origin.review.profile)
+                    .map(|value| se_store::Revision { value })
+                    .ok_or_else(|| {
+                        error(
+                            "remote delegation",
+                            "the anchor's reviewed profile revision is invalid",
+                        )
+                    })
+                    .and_then(|rev| {
+                        se_core::remote::launch_review(&planned_cfg, rev, &origin.anchor_profile)
+                    });
+                match (anchor_review, worker_review) {
+                    (Ok(live_anchor), Ok(worker_review))
+                        if live_anchor == origin.review
+                            && worker_review.access.sandbox
+                                != se_types::remote::LaunchSandbox::FullAccess
+                            && live_anchor.access.admits(&worker_review.access) =>
                     {
                         launch.remote = Some(origin.attribution);
                         launch.delegated_from = Some(origin.anchor);
+                        launch.remote_anchor_profile = Some(origin.anchor_profile);
                         launch.remote_basis = Some(se_store::remote::LaunchBasis {
                             review: origin.review,
                             child: None,
@@ -112,14 +125,14 @@ impl LaunchCoordinator {
                         self.launch_remote_admitted(launch, admission.clone(), permit, deadline)
                             .await
                     }
-                    Ok(_) => Err(se_types::SeError::new(se_types::Detail::StateConflict(
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                    (Ok(_), Ok(_)) => Err(se_types::SeError::new(se_types::Detail::StateConflict(
                         se_types::details::StateConflict {
                             subject: "remote delegation".into(),
-                            reason: "the delegated worker's resolved permissions exceed its anchor's Owner-approved permissions".into(),
+                            reason: "the delegated worker's or anchor's resolved permissions drifted or exceed the anchor's Owner-approved permissions".into(),
                             next_step: "Narrow the worker's profile or review the anchor's permissions before retrying with a new key.".into(),
                         },
                     ))),
-                    Err(error) => Err(error),
                 }
             }
             Err(error) => Err(error),

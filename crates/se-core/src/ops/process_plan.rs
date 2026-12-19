@@ -232,6 +232,7 @@ pub fn launch<R: Snapshot>(
         delegation: launch_delegation(&cx.admission.actor, owner_seat),
         delegated_from: None,
         remote_basis: None,
+        remote_anchor_profile: None,
         input,
         owner,
         project: Named {
@@ -752,6 +753,8 @@ fn launch_delegation(actor: &Actor, owner_seat: bool) -> super::agent_launch::La
     match (actor, owner_seat) {
         (Actor::Agent(_), true) => super::agent_launch::LaunchDelegation::OwnerSeat,
         (Actor::Agent(_), false) => super::agent_launch::LaunchDelegation::Local,
-        _ => super::agent_launch::LaunchDelegation::None,
+        (Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
+            super::agent_launch::LaunchDelegation::None
+        }
     }
 }
