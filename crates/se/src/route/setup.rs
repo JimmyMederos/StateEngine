@@ -157,25 +157,32 @@ fn missing<T>(home: &Path, generated_at: String, checked: String) -> Setup<T> {
 
 /// Resolved setup inputs produce both the readable hint and literal remedy argv.
 pub struct InitRemedy<'a> {
-    pub home: &'a Path,
+    pub home: Option<&'a Path>,
     pub workspace: &'a Path,
 }
 impl se_types::OperationCommand for InitRemedy<'_> {
     fn cli_argv(&self) -> Vec<String> {
-        vec![
-            "se".into(),
-            "--home".into(),
-            self.home.display().to_string(),
+        let mut argv = vec!["se".into()];
+        if let Some(home) = self.home {
+            argv.extend(["--home".into(), home.display().to_string()]);
+        }
+        argv.extend([
             "init".into(),
             "--repo".into(),
             self.workspace.display().to_string(),
-        ]
+        ]);
+        argv
     }
 }
 impl se_types::RemedyCommands for InitRemedy<'_> {
     fn for_error(&self, error: &se_types::ErrorBody) -> Result<Option<se_types::Cmd>> {
         if let Some(se_types::Cmd::Se { argv }) = error.recovery_command() {
-            let home = self.home.to_str().ok_or_else(|| {
+            let Some(home) = self.home else {
+                return Ok(Some(se_types::Cmd::Se {
+                    argv: strip_implied_home(argv),
+                }));
+            };
+            let home = home.to_str().ok_or_else(|| {
                 se_core::scope::unreadable("recovery command home", "UTF-8 state home required")
             })?;
             return se_types::Argv::from_op(&RecoveryInHome { argv, home })
@@ -184,6 +191,27 @@ impl se_types::RemedyCommands for InitRemedy<'_> {
         (error.code() == se_types::Code::SetupRequired)
             .then(|| se_types::Argv::from_op(self).map(|argv| se_types::Cmd::Se { argv }))
             .transpose()
+    }
+}
+fn strip_implied_home(argv: &se_types::Argv) -> se_types::Argv {
+    let slice = argv.as_slice();
+    if slice.first().is_some_and(|w| w == "se")
+        && slice.get(1).is_some_and(|w| w == "--home")
+        && let Some(home) = slice.get(2)
+        && crate::hint_home(Path::new(home), false).is_none()
+    {
+        let mut trimmed = vec![slice[0].clone()];
+        trimmed.extend_from_slice(&slice[3..]);
+        if let Ok(cleaned) = se_types::Argv::from_op(&LiteralArgv(trimmed)) {
+            return cleaned;
+        }
+    }
+    argv.clone()
+}
+struct LiteralArgv(Vec<String>);
+impl se_types::OperationCommand for LiteralArgv {
+    fn cli_argv(&self) -> Vec<String> {
+        self.0.clone()
     }
 }
 struct RecoveryInHome<'a> {

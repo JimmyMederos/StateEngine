@@ -65,24 +65,58 @@ fn remote_pending_preserves_refusal_for_json_plain_quiet_and_stdin()
         assert!(output.stdout.is_empty());
         let text = String::from_utf8(output.stderr)?;
         assert!(!text.contains("synthetic private body"));
-        if json {
-            let rows = text
-                .lines()
-                .map(serde_json::from_str::<serde_json::Value>)
-                .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0]["status"], "local_pending");
-            assert_eq!(rows[0]["body_bytes"], 22);
-            assert_eq!(rows[0]["host_selector"], "example");
-            assert_eq!(rows[1]["status"], "failed");
-            assert_eq!(rows[1]["error"]["code"], "setup-required");
-            assert_eq!(rows[0]["idempotency_key"], "synthetic-review-key");
-            assert_eq!(rows[1]["idempotency_key"], rows[0]["idempotency_key"]);
-        } else {
-            assert!(text.contains("Pending remote send synthetic-review-key"));
-            assert!(text.contains("no durable receipt yet"));
-            assert!(text.contains("not initialized"));
-        }
+        assert_stderr(&text, json)?;
+    }
+    Ok(())
+}
+
+fn assert_stderr(text: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg!(feature = "remote") {
+        assert_remote_stderr(text, json)
+    } else {
+        assert_unavailable_stderr(text, json)
+    }
+}
+
+fn assert_remote_stderr(text: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        let rows = text
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["status"], "local_pending");
+        assert_eq!(rows[0]["body_bytes"], 22);
+        assert_eq!(rows[0]["host_selector"], "example");
+        assert_eq!(rows[1]["status"], "failed");
+        assert_eq!(rows[1]["error"]["code"], "setup-required");
+        assert_eq!(rows[0]["idempotency_key"], "synthetic-review-key");
+        assert_eq!(rows[1]["idempotency_key"], rows[0]["idempotency_key"]);
+    } else {
+        assert!(text.contains("Pending remote send synthetic-review-key"));
+        assert!(text.contains("no durable receipt yet"));
+        assert!(text.contains("not initialized"));
+    }
+    Ok(())
+}
+
+fn assert_unavailable_stderr(text: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        let rows = text
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            rows.len(),
+            1,
+            "expected immediate feature-unavailable refusal: {text}"
+        );
+        assert_eq!(rows[0]["status"], "failed");
+        assert_eq!(rows[0]["error"]["code"], "feature-unavailable");
+        assert_eq!(rows[0]["idempotency_key"], "synthetic-review-key");
+    } else {
+        assert!(text.contains("--features remote"), "stderr={text}");
+        assert!(!text.contains("not initialized"), "stderr={text}");
     }
     Ok(())
 }

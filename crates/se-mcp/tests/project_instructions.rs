@@ -13,9 +13,13 @@ type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 struct Backend {
     instructions: fn() -> Result<Option<String>>,
     limit: usize,
+    anonymous_guest: bool,
 }
 
 impl McpBackend for Backend {
+    fn allows_anonymous_guest(&self) -> bool {
+        self.anonymous_guest
+    }
     async fn check_session(&mut self, _capability: Arc<Secret>) -> Result<()> {
         Ok(())
     }
@@ -55,6 +59,7 @@ async fn configured_instructions_are_one_delimited_section_and_absence_changes_n
     let mut absent = Backend {
         instructions: || Ok(None),
         limit: 65_536,
+        anonymous_guest: false,
     };
     let reply = initialize(&mut absent).await?;
     assert_eq!(
@@ -65,6 +70,7 @@ async fn configured_instructions_are_one_delimited_section_and_absence_changes_n
     let mut blank = Backend {
         instructions: || Ok(Some(" \n\t\n".into())),
         limit: 65_536,
+        anonymous_guest: false,
     };
     let reply = initialize(&mut blank).await?;
     assert_eq!(
@@ -75,6 +81,7 @@ async fn configured_instructions_are_one_delimited_section_and_absence_changes_n
     let mut configured = Backend {
         instructions: || Ok(Some("\nRun the full gate before review.\n\n".into())),
         limit: 65_536,
+        anonymous_guest: false,
     };
     let reply = initialize(&mut configured).await?;
     let expected = format!(
@@ -95,6 +102,7 @@ async fn an_unloadable_file_is_named_to_the_seat_instead_of_dropped() -> Check {
             ))
         },
         limit: 65_536,
+        anonymous_guest: false,
     };
     let reply = initialize(&mut backend).await?;
     let text = instructions(&reply).ok_or("initialize carried no instructions")?;
@@ -112,6 +120,7 @@ async fn instructions_past_the_reply_budget_refuse_initialize_rather_than_trunca
     let mut backend = Backend {
         instructions: || Ok(Some("x".repeat(64 * 1024))),
         limit: 16 * 1024,
+        anonymous_guest: false,
     };
     let reply = initialize(&mut backend).await?;
     assert_eq!(instructions(&reply), None);
@@ -122,5 +131,34 @@ async fn instructions_past_the_reply_budget_refuse_initialize_rather_than_trunca
     backend.limit = 256 * 1024;
     let reply = initialize(&mut backend).await?;
     assert!(instructions(&reply).is_some_and(|text| text.ends_with(&"x".repeat(64 * 1024))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unbound_initialize_distinguishes_stdio_guest_from_http_anonymous() -> Check {
+    let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+    let mut stdio = Backend {
+        instructions: || Ok(None),
+        limit: 65_536,
+        anonymous_guest: true,
+    };
+    let McpReply::Json(stdio_reply) = dispatch(request, None, &mut stdio).await else {
+        return Err("stdio initialize was not answered".into());
+    };
+    let stdio_text = instructions(&stdio_reply).ok_or("missing stdio instructions")?;
+    assert!(stdio_text.starts_with(prompt::UNBOUND_STDIO_GUEST_NOTE));
+    assert!(!stdio_text.contains(prompt::UNBOUND_HTTP_NOTE));
+
+    let mut http = Backend {
+        instructions: || Ok(None),
+        limit: 65_536,
+        anonymous_guest: false,
+    };
+    let McpReply::Json(http_reply) = dispatch(request, None, &mut http).await else {
+        return Err("http initialize was not answered".into());
+    };
+    let http_text = instructions(&http_reply).ok_or("missing http instructions")?;
+    assert!(http_text.starts_with(prompt::UNBOUND_HTTP_NOTE));
+    assert!(!http_text.contains("`stateengine_status` and `stateengine_help` work now"));
     Ok(())
 }

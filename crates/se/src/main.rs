@@ -44,11 +44,7 @@ pub fn run(
         &mut dyn FnMut(&str) -> io::Result<()>,
     ) -> se_types::Result<AnyOutput>,
 ) -> io::Result<u8> {
-    #[cfg(feature = "remote")]
-    if let Some(result) = remote_owner::entry(&args) {
-        return result;
-    }
-    if let Some(result) = external::entry(&args) {
+    if let Some(result) = early_entry(&args) {
         return result;
     }
     let mut stdout = io::stdout().lock();
@@ -69,8 +65,8 @@ pub fn run(
     {
         return Ok(code);
     }
-    let prepared = operation
-        .resolve_stdin(&mut bootstrap::text_input)
+    let prepared = built_in(&operation)
+        .and_then(|()| operation.resolve_stdin(&mut bootstrap::text_input))
         .and_then(|()| operation.validate());
     if let Err(error) = prepared {
         return refuse(
@@ -202,6 +198,74 @@ fn fast_exit_output(
         }
     }
 }
+/// `se watch` and `se remote` run on the optional remote subsystem. A build
+/// without it refuses them before stdin, init, or host contact.
+fn remote_unavailable_error(subject: &str) -> SeError {
+    SeError::new(se_types::Detail::FeatureUnavailable(
+        se_types::details::FeatureUnavailable {
+            subject: subject.into(),
+            reason: "this se was built without the optional `remote` feature, which provides live watch and remote access".into(),
+            next_step: "Install a StateEngine release build, which includes it, or rebuild from source with the feature: `cargo build --release --locked -p se --features remote`".into(),
+        },
+    ))
+}
+
+fn built_in(operation: &AnyOp) -> se_types::Result<()> {
+    if cfg!(feature = "remote") || !operation.is_client() {
+        return Ok(());
+    }
+    let subject = if matches!(operation, AnyOp::ClientWatch(_)) {
+        "`se watch`"
+    } else {
+        "`se remote`"
+    };
+    Err(remote_unavailable_error(subject))
+}
+
+#[cfg(not(feature = "remote"))]
+fn remote_feature_unavailable(args: &[OsString]) -> Option<io::Result<u8>> {
+    let (subject, remote) = grammar::unavailable_remote_subject(args)?;
+    let error = remote_unavailable_error(subject);
+    let json = grammar::json_requested(args);
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    if let Some(remote) = remote {
+        return Some(remote::parse_refusal(
+            &error,
+            json,
+            remote.key.as_ref(),
+            &mut stderr,
+        ));
+    }
+    Some(render::error::write(
+        &error,
+        &RenderCx::default(),
+        json,
+        &mut stdout,
+        &mut stderr,
+    ))
+}
+
+fn early_entry(args: &[OsString]) -> Option<io::Result<u8>> {
+    #[cfg(feature = "remote")]
+    if let Some(result) = remote_owner::entry(args) {
+        return Some(result);
+    }
+    #[cfg(not(feature = "remote"))]
+    if let Some(result) = remote_feature_unavailable(args) {
+        return Some(result);
+    }
+    external::entry(args)
+}
+
+pub(crate) fn hint_home(home: &std::path::Path, json: bool) -> Option<&std::path::Path> {
+    if json {
+        return Some(home);
+    }
+    let implied = std::env::var_os("SE_HOME").is_none()
+        && bootstrap::default_home().is_ok_and(|default| default == home);
+    (!implied).then_some(home)
+}
 fn refuse(
     error: &SeError,
     operation: &AnyOp,
@@ -316,7 +380,7 @@ fn finish_hook_capture(
     stderr: &mut impl Write,
 ) -> io::Result<u8> {
     let setup_remedy = route::setup::InitRemedy {
-        home: &context.home,
+        home: hint_home(&context.home, false),
         workspace: &context.cwd,
     };
     let render_context = RenderCx {
@@ -392,8 +456,9 @@ fn render_final(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> io::Result<u8> {
+    let home = hint_home(&context.home, json);
     let setup_remedy = route::setup::InitRemedy {
-        home: &context.home,
+        home,
         workspace: &context.cwd,
     };
     let render_context = RenderCx {
@@ -402,9 +467,9 @@ fn render_final(
     };
     match result {
         Ok(output) => {
-            let code = render::output_at(&output, json, quiet, &context.home, atlas, stdout)?;
+            let code = render::output_with_home_hint(&output, json, quiet, home, atlas, stdout)?;
             if !json && !quiet {
-                warn_launch_workspace_mismatch(&output, context, stdout)?;
+                warn_launch_workspace_mismatch(&output, context, home, stdout)?;
             }
             Ok(code)
         }
@@ -415,6 +480,7 @@ fn render_final(
 fn warn_launch_workspace_mismatch(
     output: &AnyOutput,
     context: &bootstrap::Bootstrap,
+    home: Option<&std::path::Path>,
     stdout: &mut impl Write,
 ) -> io::Result<()> {
     let AnyOutput::AgentLaunch(reply) = output else {
@@ -429,8 +495,7 @@ fn warn_launch_workspace_mismatch(
     let suggest_init = context.project.is_none()
         && context.config.value.default_project.is_empty()
         && context.session.is_none();
-    if let Some(note) =
-        launch_workspace_mismatch_note(&context.cwd, workspace, &context.home, suggest_init)
+    if let Some(note) = launch_workspace_mismatch_note(&context.cwd, workspace, home, suggest_init)
     {
         writeln!(stdout, "{note}")?;
         stdout.flush()?;
@@ -441,7 +506,7 @@ fn warn_launch_workspace_mismatch(
 fn launch_workspace_mismatch_note(
     cwd: &std::path::Path,
     workspace: &str,
-    home: &std::path::Path,
+    home: Option<&std::path::Path>,
     suggest_init: bool,
 ) -> Option<String> {
     let (Ok(cwd_canon), Ok(ws_canon)) = (
@@ -463,7 +528,7 @@ fn launch_workspace_mismatch_note(
     let cwd_str = cwd.display().to_string();
     let cwd_line = se_types::terminal::line(&cwd_str);
     if suggest_init {
-        let se_raw = se_core::ops::AgentCommand::se_prefix(Some(home));
+        let se_raw = se_core::ops::AgentCommand::se_prefix(home);
         let se_line = se_types::terminal::line(&se_raw);
         Some(format!(
             "Note: launched in registered project root {ws_line}, not your current directory ({cwd_line}). To run in this directory instead, register it with `{se_line} init`."
@@ -590,7 +655,8 @@ fn invalid_flag_assignments_stay_private_in_both_renderers()
 
 #[cfg(test)]
 mod launch_workspace_note_tests {
-    use super::launch_workspace_mismatch_note;
+    use super::{grammar, launch_workspace_mismatch_note, remote, remote_unavailable_error};
+    use std::ffi::OsString;
     use std::path::PathBuf;
 
     fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -622,18 +688,25 @@ mod launch_workspace_note_tests {
         )?;
         let ws = repo.display().to_string();
 
-        assert!(launch_workspace_mismatch_note(&repo, &ws, &home, true).is_none());
-        assert!(launch_workspace_mismatch_note(&sub, &ws, &home, true).is_none());
+        assert!(launch_workspace_mismatch_note(&repo, &ws, Some(&home), true).is_none());
+        assert!(launch_workspace_mismatch_note(&sub, &ws, Some(&home), true).is_none());
 
-        let sib_init = launch_workspace_mismatch_note(&sibling, &ws, &home, true)
+        let sib_init = launch_workspace_mismatch_note(&sibling, &ws, Some(&home), true)
             .ok_or("sibling should warn")?;
         assert!(
             sib_init.contains("Note: launched in registered project root")
+                && sib_init.contains("--home")
                 && sib_init.contains("init"),
             "{sib_init}"
         );
+        let sib_implied = launch_workspace_mismatch_note(&sibling, &ws, None, true)
+            .ok_or("sibling with implied home should warn")?;
+        assert!(
+            sib_implied.contains("`se init`") && !sib_implied.contains("--home"),
+            "{sib_implied}"
+        );
 
-        let sib_no_init = launch_workspace_mismatch_note(&sibling, &ws, &home, false)
+        let sib_no_init = launch_workspace_mismatch_note(&sibling, &ws, Some(&home), false)
             .ok_or("sibling without init hint should warn")?;
         assert!(
             sib_no_init.contains("Note: launched in registered project root")
@@ -642,16 +715,16 @@ mod launch_workspace_note_tests {
         );
 
         assert!(
-            launch_workspace_mismatch_note(&nested_wt, &ws, &home, true).is_some(),
+            launch_workspace_mismatch_note(&nested_wt, &ws, Some(&home), true).is_some(),
             "nested git worktree must warn"
         );
         assert!(
-            launch_workspace_mismatch_note(&nested_wt_sub, &ws, &home, true).is_some(),
+            launch_workspace_mismatch_note(&nested_wt_sub, &ws, Some(&home), true).is_some(),
             "subdir inside nested git worktree must warn"
         );
 
         let evil_home = root.join("home-\x1b[31mred-\u{202e}bidi");
-        let sanitized = launch_workspace_mismatch_note(&sibling, &ws, &evil_home, true)
+        let sanitized = launch_workspace_mismatch_note(&sibling, &ws, Some(&evil_home), true)
             .ok_or("sanitized home note")?;
         assert!(
             !sanitized.contains('\x1b') && !sanitized.contains('\u{202e}'),
@@ -659,6 +732,68 @@ mod launch_workspace_note_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_feature_unavailable_uses_real_grammar_and_preserves_keyed_json_stderr()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            grammar::unavailable_remote_subject(&os(&["se", "remote"])).map(|(s, _)| s),
+            Some("`se remote`")
+        );
+        assert_eq!(
+            grammar::unavailable_remote_subject(&os(&["se", "remote", "init"])).map(|(s, _)| s),
+            Some("`se remote`")
+        );
+        assert_eq!(
+            grammar::unavailable_remote_subject(&os(&[
+                "se", "--home", "/tmp/h", "--as", "w", "watch"
+            ]))
+            .map(|(s, _)| s),
+            Some("`se watch`")
+        );
+        // Global `--key remote` belongs to `msg send`, never misclassified as `se remote`.
+        assert!(
+            grammar::unavailable_remote_subject(&os(&[
+                "se", "--key", "remote", "msg", "send", "worker", "hello"
+            ]))
+            .is_none()
+        );
+        assert!(grammar::unavailable_remote_subject(&os(&["se", "remote", "--help"])).is_none());
+        assert!(grammar::unavailable_remote_subject(&os(&["se", "-h", "watch"])).is_none());
+        assert!(grammar::unavailable_remote_subject(&os(&["se", "status"])).is_none());
+
+        // Remote JSON send refusal preserves the keyed stderr record and empty stdout.
+        let (subject, remote_failure) = grammar::unavailable_remote_subject(&os(&[
+            "se",
+            "remote",
+            "send",
+            "--json",
+            "--target",
+            "box",
+            "--session",
+            "s1",
+            "--key",
+            "k-refuse",
+            "-",
+        ]))
+        .ok_or("remote send must be classified")?;
+        assert_eq!(subject, "`se remote`");
+        let failure = remote_failure.ok_or("remote send must carry RemoteFailure")?;
+        let mut stderr = Vec::new();
+        let code = remote::parse_refusal(
+            &remote_unavailable_error(subject),
+            true,
+            failure.key.as_ref(),
+            &mut stderr,
+        )?;
+        assert_eq!(code, 1);
+        let row: serde_json::Value = serde_json::from_slice(&stderr)?;
+        assert_eq!(row["schema"], "stateengine.remote-send-status/v1");
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["idempotency_key"], "k-refuse");
         Ok(())
     }
 }

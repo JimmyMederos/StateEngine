@@ -58,6 +58,19 @@ pub fn output_at(
     atlas: Option<&se_core::ops::AtlasOptions>,
     out: &mut impl Write,
 ) -> io::Result<u8> {
+    output_with_home_hint(value, json, quiet, Some(home), atlas, out)
+}
+
+/// Render CLI output, including `--home` in generated command hints only when
+/// `home` is `Some` (omitted when the platform default home is implied).
+pub fn output_with_home_hint(
+    value: &AnyOutput,
+    json: bool,
+    quiet: bool,
+    home: Option<&std::path::Path>,
+    atlas: Option<&se_core::ops::AtlasOptions>,
+    out: &mut impl Write,
+) -> io::Result<u8> {
     // Atlas exits honor --require-complete in compact and JSON output alike.
     let atlas_code = atlas.and_then(|options| value.atlas_exit(options.require_complete));
     if !json
@@ -73,7 +86,7 @@ pub fn output_at(
         out.flush()?;
         return Ok(code);
     }
-    let code = render_output(value, json, quiet, Some(home), out)?;
+    let code = render_output(value, json, quiet, home, out)?;
     Ok(atlas_code.unwrap_or(code))
 }
 pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) -> io::Result<u8> {
@@ -179,7 +192,7 @@ fn render_core_outputs(
         (HumanKind::Import, AnyOutput::ImportNode(v)) => import::output(&v.value, out),
         (HumanKind::Erasure, AnyOutput::StoreForget(v)) => forget::output(&v.value, out),
         (HumanKind::Restore, AnyOutput::StoreRestore(v)) => restore::output(&v.value, out),
-        (HumanKind::Init, AnyOutput::ProjectInit(v)) => write::init(&v.value, out),
+        (HumanKind::Init, AnyOutput::ProjectInit(v)) => write::init(&v.value, home, out),
         (HumanKind::ProjectMove, AnyOutput::ProjectMove(v)) => write::move_output(&v.value, out),
         (HumanKind::WorktreeRemove, AnyOutput::WorktreeRemove(v)) => writeln!(
             out,
