@@ -85,18 +85,60 @@ pub(super) fn observe_control(control: &Path) -> Result<Option<ObservedControl>>
 }
 
 /// Remove a verified dead control-socket entry. Both symlinks (Codex 0.177+)
-/// and regular sockets are probed nonblocking and rechecked by identity first.
-fn remove_stale_socket(control: &Path, bound: &se_proc::native_ipc::IpcIoBound) -> Result<()> {
+/// and regular sockets are probed nonblocking and rechecked against `expected`
+/// (when supplied) through the final removal step.
+fn remove_stale_socket(
+    control: &Path,
+    expected: Option<ObservedControl>,
+    bound: &se_proc::native_ipc::IpcIoBound,
+) -> Result<()> {
     match leaf(control)? {
         None => Ok(()),
         Some(entry) if entry.file_type().is_symlink() => {
-            se_proc::native_ipc::remove_socket_link(control, bound)
+            let expected_link = match expected {
+                None => None,
+                #[cfg(unix)]
+                Some(ObservedControl::Link { dev, ino }) => Some((dev, ino)),
+                Some(ObservedControl::Socket(_)) => {
+                    return Err(refusal(
+                        "Codex control socket",
+                        control,
+                        "control socket replaced by a symbolic link",
+                        false,
+                    ));
+                }
+            };
+            se_proc::native_ipc::remove_socket_link(control, expected_link, bound)
                 .map(drop)
                 .map_err(|e| refusal("Codex control socket", control, e, false))
         }
         Some(_) => {
-            let id = se_harness::LocalSocketId::local_socket(control)
-                .map_err(|e| refusal("Codex control socket", control, e, false))?;
+            let id = match expected {
+                None => se_harness::LocalSocketId::local_socket(control)
+                    .map_err(|e| refusal("Codex control socket", control, e, false))?,
+                Some(ObservedControl::Socket(exp)) => {
+                    let current = se_harness::LocalSocketId::local_socket(control)
+                        .map_err(|e| refusal("Codex control socket", control, e, false))?;
+                    if current != exp {
+                        return Err(refusal(
+                            "Codex control socket",
+                            control,
+                            "socket replaced",
+                            false,
+                        ));
+                    }
+                    exp
+                }
+                #[cfg(unix)]
+                Some(ObservedControl::Link { .. }) => {
+                    return Err(refusal(
+                        "Codex control socket",
+                        control,
+                        "symbolic link replaced by a socket",
+                        false,
+                    ));
+                }
+            };
             #[cfg(unix)]
             se_proc::native_ipc::probe_socket_dead(control, bound)
                 .map_err(|e| refusal("Codex control socket", control, e, false))?;
@@ -143,7 +185,7 @@ pub(super) fn prepare_control_socket(
             .map_err(|e| refusal("Codex server socket root", &short_root, e, true))?;
         let _dir = se_proc::NativeStateFiles::create(parent)
             .map_err(|e| refusal("Codex server socket directory", parent, e, true))?;
-        remove_stale_socket(control, bound)?;
+        remove_stale_socket(control, None, bound)?;
     }
     #[cfg(windows)]
     {
@@ -159,7 +201,7 @@ pub(super) fn prepare_control_socket(
             Ok(_) => {
                 se_harness::LocalSocketId::directory(parent)
                     .map_err(|e| refusal(subject, parent, e, true))?;
-                remove_stale_socket(control, bound)?;
+                remove_stale_socket(control, None, bound)?;
             }
         }
     }
@@ -170,38 +212,53 @@ pub(super) fn prepare_control_socket(
 
 /// Best-effort cleanup of a home-scoped control socket leaf and its empty
 /// private subdirectory after the server's exit has been witnessed.
-pub(super) fn retire_control_socket(
-    control: &Path,
-    expected: ObservedControl,
-    bound: &se_proc::native_ipc::IpcIoBound,
-) {
-    match observe_control(control) {
-        Ok(Some(current)) if current == expected => {
-            if let Err(err) = remove_stale_socket(control, bound) {
+pub(super) async fn check_retirement(
+    control: PathBuf,
+    observed: Result<Option<ObservedControl>>,
+) -> Option<(PathBuf, ObservedControl)> {
+    match observed {
+        Ok(Some(id)) => match probe_served(&control).await {
+            Ok(None) => Some((control, id)),
+            Ok(Some(_)) => {
                 diagnostic!(
-                    "Codex control socket {} not removed on retirement: {}",
+                    "Codex control socket {} has a live listener on retirement; keeping it",
+                    control.display()
+                );
+                None
+            }
+            Err(err) => {
+                diagnostic!(
+                    "Codex control socket {} probe failed on retirement: {}; keeping it",
                     control.display(),
                     err.body
                 );
-                return;
+                None
             }
-        }
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            diagnostic!(
-                "Codex control socket {} changed before retirement; keeping it",
-                control.display()
-            );
-            return;
-        }
+        },
+        Ok(None) => None,
         Err(err) => {
             diagnostic!(
                 "Codex control socket {} unreadable on retirement: {}",
                 control.display(),
                 err.body
             );
-            return;
+            None
         }
+    }
+}
+
+pub(super) fn retire_control_socket(
+    control: &Path,
+    expected: ObservedControl,
+    bound: &se_proc::native_ipc::IpcIoBound,
+) {
+    if let Err(err) = remove_stale_socket(control, Some(expected), bound) {
+        diagnostic!(
+            "Codex control socket {} not removed on retirement: {}",
+            control.display(),
+            err.body
+        );
+        return;
     }
     if let Some(parent) = control.parent()
         && let Err(e) =
@@ -376,14 +433,16 @@ mod tests {
         symlink(&target, &control)?;
         let obs2 = super::observe_control(&control)?.ok_or("missing link")?;
         std::fs::remove_file(&control)?;
-        let live = home.join("live.sock");
-        let _listener = UnixListener::bind(&live)?;
-        symlink(&live, &control)?;
+        symlink(home.join("other-dead-target"), &control)?;
         super::retire_control_socket(&control, obs2, &b);
         assert!(
             super::leaf(&control)?.is_some(),
-            "replacement link was removed on retirement"
+            "dead replacement link was removed on retirement"
         );
+        std::fs::remove_file(&control)?;
+        let live = home.join("live.sock");
+        let _listener = UnixListener::bind(&live)?;
+        symlink(&live, &control)?;
         assert!(
             super::prepare_control_socket(&control, &b).is_err()
                 && super::leaf(&control)?.is_some()

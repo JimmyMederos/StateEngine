@@ -127,12 +127,28 @@ fn check(bound: &IpcIoBound) -> IpcNativeResult<()> {
 /// its held 0700 current-owner parent. The nonblocking liveness probe connects
 /// through the path (preserving live or saturated listeners); unlink itself
 /// operates on the held directory FD and never removes or modifies the target.
-pub fn remove_socket_link(path: &Path, bound: &IpcIoBound) -> IpcNativeResult<bool> {
+pub fn remove_socket_link(
+    path: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+    bound: &IpcIoBound,
+) -> IpcNativeResult<bool> {
     check(bound)?;
     let (parent, directory, name) = held_leaf(path)?;
     let Some(observed) = entry_identity(&directory, &name, true)? else {
         return Ok(false);
     };
+    #[cfg(target_os = "macos")]
+    let observed_dev = observed.device as u64;
+    #[cfg(not(target_os = "macos"))]
+    let observed_dev = observed.device;
+    if let Some((dev, ino)) = expected_dev_ino
+        && (observed_dev != dev || observed.inode != ino)
+    {
+        return Err(refuse(
+            IpcNativeErrorCode::PeerChanged,
+            "IPC socket link changed",
+        ));
+    }
     verify_parent(parent, &directory)?;
     probe_socket_dead(path, bound)?;
     verify_parent(parent, &directory)?;

@@ -460,7 +460,7 @@ fn a_socket_link_goes_in_place_and_what_it_names_is_never_touched() -> Check {
     ] {
         symlink(named, &link)?;
         assert!(
-            remove_socket_link(&link, &generous())?,
+            remove_socket_link(&link, None, &generous())?,
             "the link was not reported removed"
         );
         assert_eq!(
@@ -469,7 +469,7 @@ fn a_socket_link_goes_in_place_and_what_it_names_is_never_touched() -> Check {
         );
     }
     assert!(
-        !remove_socket_link(&link, &generous())?,
+        !remove_socket_link(&link, None, &generous())?,
         "absence was reported as a removal"
     );
     let after = fs::metadata(&target)?;
@@ -484,21 +484,21 @@ fn socket_link_removal_keeps_every_other_entry_and_unsafe_parent() -> Check {
     let scratch = Scratch::new()?;
     let entry = scratch.socket();
     fs::write(&entry, b"kept")?;
-    let refused = remove_socket_link(&entry, &generous())
+    let refused = remove_socket_link(&entry, None, &generous())
         .err()
         .map(|e| e.code);
     assert_eq!(refused, Some(Code::UnsafeEndpoint));
     assert_eq!(fs::read(&entry)?, b"kept");
     fs::remove_file(&entry)?;
     drop(UnixListener::bind(&entry)?);
-    let refused = remove_socket_link(&entry, &generous())
+    let refused = remove_socket_link(&entry, None, &generous())
         .err()
         .map(|e| e.code);
     assert_eq!(refused, Some(Code::UnsafeEndpoint));
     fs::remove_file(&entry)?;
     symlink("/nonexistent-socket-target", &entry)?;
     fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o755))?;
-    let refused = remove_socket_link(&entry, &generous())
+    let refused = remove_socket_link(&entry, None, &generous())
         .err()
         .map(|e| e.code);
     fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700))?;
@@ -509,7 +509,7 @@ fn socket_link_removal_keeps_every_other_entry_and_unsafe_parent() -> Check {
     symlink(&real.0, &alias)?;
     symlink("/nonexistent-socket-target", real.0.join("s"))?;
     assert!(
-        remove_socket_link(&alias.join("s"), &generous()).is_err(),
+        remove_socket_link(&alias.join("s"), None, &generous()).is_err(),
         "a linked parent was followed"
     );
     assert!(
@@ -528,11 +528,27 @@ fn socket_link_removal_refuses_a_live_listener() -> Check {
     let _listener = UnixListener::bind(&live_target)?;
     let link = scratch.socket();
     symlink(&live_target, &link)?;
-    let refused = remove_socket_link(&link, &generous()).err().map(|e| e.code);
+    let refused = remove_socket_link(&link, None, &generous())
+        .err()
+        .map(|e| e.code);
     assert_eq!(refused, Some(Code::AlreadyExists));
     assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+    // Stale link with expired deadline must fail with TimedOut and stay intact.
+    let stale_link = scratch.0.join("stale.sock");
+    symlink(daemon.0.join("missing"), &stale_link)?;
     let expired = bound(Duration::ZERO);
-    assert!(remove_socket_link(&link, &expired).is_err());
-    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+    let err = match remove_socket_link(&stale_link, None, &expired) {
+        Err(e) => e,
+        Ok(_) => return Err("expired deadline passed".into()),
+    };
+    assert_eq!(err.source.kind(), ErrorKind::TimedOut);
+    assert!(fs::symlink_metadata(&stale_link)?.file_type().is_symlink());
+    // Mismatched expected (dev, ino) must refuse PeerChanged even for a dead link.
+    let mismatch = match remove_socket_link(&stale_link, Some((0, 0)), &generous()) {
+        Err(e) => e,
+        Ok(_) => return Err("wrong id removed".into()),
+    };
+    assert_eq!(mismatch.code, Code::PeerChanged);
+    assert!(fs::symlink_metadata(&stale_link)?.file_type().is_symlink());
     Ok(())
 }

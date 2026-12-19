@@ -26,7 +26,7 @@ mod spec;
 pub(crate) use record::owner_checkpoints;
 use record::{Record, checkpoint_source, refusal, remove_record};
 use socket::{
-    observe_control, prepare_control_socket, probe_served, recorded_control,
+    check_retirement, observe_control, prepare_control_socket, probe_served, recorded_control,
     resolve_control_socket, retire_control_socket, socket_fits, unrecorded_server,
     verify_peer_identity, wait_served,
 };
@@ -476,35 +476,15 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         let retire = match control {
-            Some(c) => match observe_control(&c) {
-                Ok(Some(id)) => match probe_served(&c).await {
-                    Ok(None) => Some((c, id)),
-                    Ok(Some(_)) => {
-                        diagnostic!(
-                            "Codex control socket {} has a live listener on retirement; keeping it",
-                            c.display()
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        diagnostic!(
-                            "Codex control socket {} probe failed on retirement: {}; keeping it",
-                            c.display(),
-                            err.body
-                        );
-                        None
-                    }
-                },
-                Ok(None) => None,
-                Err(err) => {
-                    diagnostic!(
-                        "Codex control socket {} unreadable on retirement: {}",
-                        c.display(),
-                        err.body
-                    );
-                    None
-                }
-            },
+            Some(c) => {
+                let c_obs = c.clone();
+                let observed = self
+                    .store
+                    .pool
+                    .run_owned(deadline, move || observe_control(&c_obs))
+                    .await;
+                check_retirement(c, observed).await
+            }
             None => None,
         };
         let bound = deadline.native_bound();

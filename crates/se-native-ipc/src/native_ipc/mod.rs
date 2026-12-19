@@ -45,7 +45,11 @@ pub use unix::{
 pub use windows::{NativePipeReservation, NativePipeStream};
 /// Only Unix provider sockets are cleared through a final symbolic link.
 #[cfg(windows)]
-pub fn remove_socket_link(_: &Path, _: &IpcIoBound) -> IpcNativeResult<bool> {
+pub fn remove_socket_link(
+    _: &Path,
+    _: Option<(u64, u64)>,
+    _: &IpcIoBound,
+) -> IpcNativeResult<bool> {
     Err(refuse(
         IpcNativeErrorCode::Unsupported,
         "a symbolic link in place of an IPC socket is not removed on Windows",
