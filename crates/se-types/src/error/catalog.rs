@@ -22,7 +22,7 @@ codes! {
     NotRecipient => ("not-recipient", Unauthorized) { message: MessageId, recipient: String } => "only {recipient} can mark {message} read or dismissed", "read it with `se msg read` as that agent, or leave it";
     OsUserMismatch => ("os-user-mismatch", Unauthorized) { expected: String, actual: String } => "this StateEngine home belongs to {expected}, you are {actual}", "use your own `SE_HOME`";
     OwnerRequired => ("owner-required", Unauthorized) { op: String } => "`{op}` is an owner command; agent sessions can't run it", "Use an owner terminal; unsetting SE_SESSION alone does not establish authority";
-    SessionRequired => ("session-required", Unauthorized) { op: String } => "`{op}` acts as an agent and needs a launched session", "Use `se launch AGENT`";
+    SessionRequired => ("session-required", Unauthorized) { op: String } => "`{op}` acts as an agent and needs a launched session", "Use `se launch AGENT`; an outside MCP client connects as an external seat with `se mcp --stdio --as AGENT` (see `se guide external-seats`)";
     ApiVersionUnsupported => ("api-version-unsupported", Refused) { client: String, host: String } => "client API {client} vs runtime {host}", "upgrade the older side";
     AtlasFileOverBudget => ("atlas-file-over-budget", Refused) { path: String, size: u64, budget: u64 } => "{path} ({size}) exceeds the per-file parse budget", "none; the file stays text-searchable";
     AtlasIndexAbsent => ("atlas-index-absent", Refused) { project: ProjectId } => "no code index for {project} yet", "Indexing runs after host readiness by default; use `se status` for progress and inspect atlas.enabled in the selected config.toml if it was explicitly disabled";
