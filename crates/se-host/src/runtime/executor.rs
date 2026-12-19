@@ -81,6 +81,29 @@ pub fn execute(
             )
             .await;
         }
+        if matches!(
+            &admitted.input,
+            HostedInput::Operation(se_core::ops::AnyOp::ConfigGet(input))
+                if input.key.starts_with("delegation.")
+        ) && let HostedInput::Operation(se_core::ops::AnyOp::ConfigGet(input)) = admitted.input
+        {
+            return crate::delegation_config::execute_read(
+                &context,
+                crate::delegation_config::HomeConfigRead::DelegationGet(input),
+                &admitted.admission,
+                &deadline,
+            )
+            .await;
+        }
+        if let HostedInput::Operation(se_core::ops::AnyOp::ConfigList(input)) = admitted.input {
+            return crate::delegation_config::execute_read(
+                &context,
+                crate::delegation_config::HomeConfigRead::List(input),
+                &admitted.admission,
+                &deadline,
+            )
+            .await;
+        }
         if let HostedInput::Operation(se_core::ops::AnyOp::MessageWait(input)) = admitted.input {
             return crate::http::mail::wait::execute(
                 &context,

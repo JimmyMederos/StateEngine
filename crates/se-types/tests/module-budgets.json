@@ -4,10 +4,10 @@
   "default_crate_lines": 40000,
   "default_directory_lines": 2000,
   "crates": {
-    "se-host": 70418,
-    "se-core": 32890,
+    "se-host": 70521,
+    "se-core": 32901,
     "se-store": 36323,
-    "se": 30095,
+    "se": 30142,
     "se-harness": 37085,
     "se-native-proc": 18300,
     "se-state-files": 10927,
@@ -34,10 +34,10 @@
     "se-local-socket": 828
   },
   "directories": {
-    "crates/se-core/src/ops": 26060,
-    "crates/se-host/src/runtime": 22952,
+    "crates/se-core/src/ops": 26062,
+    "crates/se-host/src/runtime": 22976,
     "crates/se-host/src/process": 20528,
-    "crates/se/src/route": 13305,
+    "crates/se/src/route": 13352,
     "crates/se-harness/src/harness": 14590,
     "crates/se-state-files/src/state_files": 10136,
     "crates/se-native-proc/src/platform": 7326,

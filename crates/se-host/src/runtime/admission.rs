@@ -354,10 +354,11 @@ impl AdmissionContext {
             Ok(prepared) => prepared,
             Err(error) => return super::executor::close_read(Err(error), phase.close()),
         };
+        let effective_meta = se_core::admission::effective_meta(&operation);
         let phase = self.apply_selections(
             phase,
             &mut admission,
-            operation.meta(),
+            &effective_meta,
             selections.as_ref(),
             (peer, metadata.presence.as_ref()),
         )?;
@@ -369,9 +370,9 @@ impl AdmissionContext {
                 PresentedAuthority::ExternalSession(_)
             );
             if is_external_seat {
-                se_core::admission::authorize_external_seat(operation.meta(), &admission)?;
+                se_core::admission::authorize_external_seat(&effective_meta, &admission)?;
             } else {
-                se_core::admission::authorize(operation.meta(), &admission)?;
+                se_core::admission::authorize(&effective_meta, &admission)?;
             }
             if matches!(&operation, ops::AnyOp::ProjectInit(_)) {
                 OwnerPresence::require_owner_cli(metadata.presence.as_ref(), peer, "project.init")?;

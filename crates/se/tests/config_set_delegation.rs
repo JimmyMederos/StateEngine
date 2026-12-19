@@ -620,3 +620,56 @@ fn cross_home_se_config_authority_remote_bypass_and_formatting_guards() -> Check
     );
     Ok(())
 }
+
+#[test]
+fn live_host_binds_created_config_for_disk_revocation_and_reads_refuse_cross_home() -> Check {
+    let fixture = Fixture::new("delegation-r3")?;
+    fixture.init("")?;
+    let other_cfg = fixture.root.join("other.toml");
+    fs::copy(fixture.config(), &other_cfg)?;
+
+    // Cross-home SE_CONFIG must refuse on config get delegation.* and config list.
+    for args in [
+        &["config", "get", "delegation.allow"][..],
+        &["config", "list"][..],
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+        cmd.current_dir(&fixture.repo)
+            .env_remove("SE_SESSION")
+            .env_remove("SE_HOME")
+            .env_remove("SE_PROJECT")
+            .env("SE_CONFIG", &other_cfg)
+            .args(["--home", &fixture.home.to_string_lossy()])
+            .args(args);
+        provider_home::isolate(&mut cmd, &fixture.root);
+        let out = cmd.output()?;
+        assert!(
+            !out.status.success(),
+            "cross-home SE_CONFIG must refuse {args:?}"
+        );
+    }
+
+    // Start the host WITHOUT config.toml, then create it via se config set.
+    fs::remove_file(fixture.config())?;
+    fixture.json(&["up"])?;
+    let set = fixture.json(&["config", "set", "delegation.allow", "claude"])?;
+    assert_eq!(set["changed"], true);
+    let live_after_set = fixture.json(&["config", "get", "delegation.allow"])?;
+    assert_eq!(live_after_set["value"]["state"], "present");
+    assert_eq!(
+        pairs_of(&live_after_set["value"]["value"]),
+        vec!["claude:default"]
+    );
+
+    // Revoke delegation.allow directly on disk while the host is still running.
+    let revoked = fs::read_to_string(fixture.config())?.replace("[\"claude\"]", "[]");
+    fs::write(fixture.config(), &revoked)?;
+    let live_after_revoke = fixture.json(&["config", "get", "delegation.allow"])?;
+    assert_eq!(live_after_revoke["value"]["state"], "present");
+    assert!(
+        pairs_of(&live_after_revoke["value"]["value"]).is_empty(),
+        "live host must observe on-disk revocation after publishing a new config.toml: {live_after_revoke}"
+    );
+    fixture.json(&["down"])?;
+    Ok(())
+}

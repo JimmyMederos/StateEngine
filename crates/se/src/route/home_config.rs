@@ -316,9 +316,17 @@ fn home_bound_config_path(cx: &Bootstrap) -> Result<std::path::PathBuf> {
     Ok(home_config)
 }
 
-/// Answer `se config get delegation.*` after owner check, with or without a store or project.
+/// Answer `se config get delegation.*` from the selected home's effective
+/// policy: forward to the live host when one is running, otherwise read the
+/// home-bound configuration after owner authorization.
 pub(super) fn get_delegation(cx: &Bootstrap, input: se_core::ops::ConfigGet) -> Result<AnyOutput> {
-    authorize(cx, None, "config.get")?;
+    home_bound_config_path(cx)?;
+    let observed_owner = authorize(cx, None, "config.get")?;
+    if let Some(output) =
+        try_forward_live_read(cx, AnyOp::ConfigGet(input.clone()), &observed_owner)?
+    {
+        return Ok(output);
+    }
     se_core::ops::config_listing::get_delegation(
         &cx.config.value,
         Some(&cx.config.origin.label()),
@@ -327,9 +335,49 @@ pub(super) fn get_delegation(cx: &Bootstrap, input: se_core::ops::ConfigGet) -> 
     .map(Into::into)
 }
 
-/// Answer `se config list` after owner check, with or without a store.
+/// Answer `se config list` from the selected home's effective policy: forward
+/// to the live host when one is running, otherwise read the home-bound
+/// configuration after owner authorization.
 pub(super) fn list_config(cx: &Bootstrap, input: se_core::ops::ConfigList) -> Result<AnyOutput> {
-    authorize(cx, None, "config.list")?;
+    home_bound_config_path(cx)?;
+    let observed_owner = authorize(cx, None, "config.list")?;
+    if let Some(output) =
+        try_forward_live_read(cx, AnyOp::ConfigList(input.clone()), &observed_owner)?
+    {
+        return Ok(output);
+    }
     se_core::ops::config_listing::list(&cx.config.value, Some(&cx.config.origin.label()), input)
         .map(Into::into)
+}
+
+fn try_forward_live_read(
+    cx: &Bootstrap,
+    op: AnyOp,
+    observed_owner: &owner::FileOwner,
+) -> Result<Option<AnyOutput>> {
+    if matches!(
+        setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?,
+        setup::Setup::Absent(_)
+    ) {
+        return Ok(None);
+    }
+    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+    match execute::endpoint(&files)? {
+        Read::Present { value: endpoint } => {
+            let credential = execute::credential(cx, &files)?;
+            let options = execute::forwarding_options(cx, &files, &endpoint)?;
+            crate::ipc::forward(
+                &endpoint,
+                credential,
+                op,
+                &CliSelections::default(),
+                Some(observed_owner.native_observation()),
+                &options,
+            )
+            .map(Some)
+        }
+        Read::Absent { .. } => Ok(None),
+        Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
+        Read::Unknown { what } => Err(scope::unreadable("runtime endpoint", &what)),
+    }
 }

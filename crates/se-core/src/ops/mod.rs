@@ -356,8 +356,10 @@ impl AnyOp {
                 Self::ClientWatch(_)
                     | Self::HarnessAdd(_)
                     | Self::DelegationSet(_)
+                    | Self::ConfigList(_)
                     | Self::MessageWait(_)
             )
+            || matches!(self, Self::ConfigGet(input) if input.key.starts_with("delegation."))
     }
     /// The Chief of Staff's operations the host runs on attached projects.
     pub fn is_chief_routed(&self) -> bool {

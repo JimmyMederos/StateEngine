@@ -15,6 +15,8 @@ use crate::harness_setup::{
 #[cfg(feature = "listener")]
 use crate::runtime::{BlockingClass, ExecutedCall, ExecutionContext};
 use se_config::config_policy::{ConfigFile, Preset};
+#[cfg(feature = "listener")]
+use se_core::ops::{AnyOutput, ConfigGet, ConfigList, config_listing};
 use se_core::{
     ops::{
         AllowSpec, DelegationEdit, DelegationSet, DelegationSetOutput, DelegationSetting,
@@ -390,23 +392,7 @@ fn set_blocking(
     input: DelegationSet,
 ) -> Result<DelegationSetOutput> {
     let _guard = live.lock_write()?;
-    let home_config = state_dir.join("config.toml");
-    if let Some(bound) = live.file()?
-        && bound != home_config
-    {
-        return Err(SeError::new(Detail::ConfigurationInvalid(
-            details::ConfigurationInvalid {
-                subject: "delegation configuration".into(),
-                reason: format!(
-                    "running host is bound to external configuration {}, outside state home {}",
-                    bound.display(),
-                    state_dir.display()
-                ),
-                next_step: "Restart the host using this home's config.toml, or edit the external SE_CONFIG file directly; nothing was written.".into(),
-            },
-        )));
-    }
-    let path = home_config;
+    let path = require_home_bound_live_file(state_dir, live)?;
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("delegation configuration", &e.to_string()))?;
     let (observed, prior) = load_observed_config(&mut pin)?;
@@ -422,7 +408,104 @@ fn set_blocking(
         if let Some(custody) = custody {
             custody.reload_configuration(edited.updated.clone())?;
         }
-        live.replace(edited.updated.clone())?;
+        live.replace_published(
+            edited.updated.clone(),
+            path.clone(),
+            edited.bytes.as_bytes(),
+        )?;
     }
     Ok(edited.output(&input, &path))
+}
+
+#[cfg(feature = "listener")]
+fn require_home_bound_live_file(state_dir: &Path, live: &LiveConfig) -> Result<std::path::PathBuf> {
+    let home_config = state_dir.join("config.toml");
+    if let Some(bound) = live.file()?
+        && bound != home_config
+    {
+        return Err(SeError::new(Detail::ConfigurationInvalid(
+            details::ConfigurationInvalid {
+                subject: "delegation configuration".into(),
+                reason: format!(
+                    "running host is bound to external configuration {}, outside state home {}",
+                    bound.display(),
+                    state_dir.display()
+                ),
+                next_step: "Restart the host using this home's config.toml, or edit the external SE_CONFIG file directly.".into(),
+            },
+        )));
+    }
+    Ok(home_config)
+}
+
+#[cfg(feature = "listener")]
+pub(crate) enum HomeConfigRead {
+    DelegationGet(ConfigGet),
+    List(ConfigList),
+}
+
+/// Serve owner-only home configuration reads (`config get delegation.*` and
+/// `config list`) from the live host's effective policy after refreshing disk.
+#[cfg(feature = "listener")]
+pub(crate) async fn execute_read(
+    context: &ExecutionContext,
+    read: HomeConfigRead,
+    admission: &Admission,
+    deadline: &Deadline,
+) -> Result<ExecutedCall> {
+    let op_name = match &read {
+        HomeConfigRead::DelegationGet(_) => "config.get",
+        HomeConfigRead::List(_) => "config.list",
+    };
+    require_owner(admission, op_name)?;
+    if admission.scope != Scope::Registry {
+        return Err(SeError::new(Detail::OwnerRequired(
+            details::OwnerRequired { op: op_name.into() },
+        )));
+    }
+    let (state_dir, live, custody) = (
+        context.state_directory.clone(),
+        context.live_config.clone(),
+        context.custody.get().cloned(),
+    );
+    let output = context
+        .blocking
+        .run(BlockingClass::Foreground, deadline, move || {
+            read_blocking(&state_dir, &live, custody.as_deref(), read)
+        })
+        .await?;
+    Ok(ExecutedCall {
+        host_phases: Default::default(),
+        output,
+        write_timings: None,
+        committed: None,
+        capture_commits: Vec::new(),
+        capture_keys: Vec::new(),
+    })
+}
+
+#[cfg(feature = "listener")]
+fn read_blocking(
+    state_dir: &Path,
+    live: &LiveConfig,
+    custody: Option<&dyn crate::runtime::CustodyExecutor>,
+    read: HomeConfigRead,
+) -> Result<AnyOutput> {
+    let home_config = require_home_bound_live_file(state_dir, live)?;
+    let effective = live
+        .refresh_from_disk(state_dir, custody)?
+        .unwrap_or_default();
+    let origin = match live.file()? {
+        Some(path) => format!("config.toml {}", path.display()),
+        None if home_config.exists() => format!("config.toml {}", home_config.display()),
+        None => "built-in defaults".to_owned(),
+    };
+    match read {
+        HomeConfigRead::DelegationGet(input) => {
+            config_listing::get_delegation(&effective, Some(&origin), input).map(Into::into)
+        }
+        HomeConfigRead::List(input) => {
+            config_listing::list(&effective, Some(&origin), input).map(Into::into)
+        }
+    }
 }
