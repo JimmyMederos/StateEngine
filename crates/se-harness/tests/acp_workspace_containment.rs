@@ -886,3 +886,78 @@ async fn owner_prompt_groups_target_variants_and_uses_full_budget() -> Check {
     let _ = (&mut prompt).await??;
     f.stop().await
 }
+
+/// Large edits arrive in frames past one MiB, carrying their old and new
+/// text, and only omission markers stand in for that text. Each permission
+/// request is still judged on its real targets, whether it carries them or
+/// names an earlier tool call: inside edits and patches are approved, outside
+/// ones park for the Owner, and past the 512-path limit the request is
+/// refused outright rather than parked blind.
+#[tokio::test]
+async fn large_frame_tool_calls_keep_their_targets_for_permission_checks() -> Check {
+    let tmp = TempWorkspace::new("large-frames")?;
+    let f = Fixture::open_default_in(&tmp.ws_dir).await?;
+    let mut write_idx = f.io.writes.lock().map_err(|_| "poisoned")?.len();
+    let (session, call) = (f.session.clone(), cx()?);
+    let mut prompt =
+        tokio::spawn(async move { session.prompt("k1".into(), "edit files".into(), call).await });
+    let prompt_id = f.wait_write(write_idx).await?["id"].clone();
+    write_idx += 1;
+    let update = |update: Value| {
+        json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": "conv-1", "update": update}})
+    };
+    let text = "t".repeat(700 * 1024);
+    let body = format!("+{}\n", "p".repeat(1024 * 1024));
+    let inside = tmp.ws_dir.join("big.txt").display().to_string();
+    let outside = tmp.outside_dir.join("big.txt").display().to_string();
+    let edit = |id: &str, path: &str| {
+        json!({"toolCallId": id, "kind": "edit", "title": "edit",
+            "rawInput": {"filePath": path, "oldString": text, "newString": text},
+            "content": [{"type": "diff", "path": path, "oldText": text, "newText": text}]})
+    };
+    for (id, path) in [("patch-in", &inside), ("patch-out", &outside)] {
+        let patch = format!("*** Begin Patch\n*** Add File: {path}.new\n{body}*** End Patch");
+        f.emit(update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": id,
+            "kind": "edit", "title": "apply_patch", "status": "pending",
+            "rawInput": {"patchText": patch}}),
+        ))?;
+    }
+    let segment = "s".repeat(2048);
+    let paths: Vec<String> = (0..600).map(|i| format!("dir{i}/{segment}.txt")).collect();
+    f.emit(update(
+        json!({"sessionUpdate": "tool_call", "toolCallId": "many",
+        "kind": "edit", "title": "edit", "status": "pending", "rawInput": {"paths": paths}}),
+    ))?;
+    let named = |id: &str, title: &str| json!({"toolCallId": id, "kind": "edit", "title": title});
+    let outside_name = Some("big.txt");
+
+    assert_auto_approved(&f, &mut write_idx, 201, edit("edit-in", &inside)).await?;
+    assert_auto_approved(&f, &mut write_idx, 202, named("patch-in", "apply_patch")).await?;
+    let edit_out = edit("edit-out", &outside);
+    assert_parked_and_denied(&f, &mut write_idx, 203, edit_out, outside_name).await?;
+    let patch_out = named("patch-out", "apply_patch");
+    assert_parked_and_denied(&f, &mut write_idx, 204, patch_out, outside_name).await?;
+    f.emit(perm_req(205, named("many", "edit")))?;
+    let reply = f.wait_write(write_idx).await?;
+    assert_eq!(reply["id"], 205);
+    assert_eq!(reply["result"]["outcome"]["optionId"], "reject-once");
+    assert!(f.session.pending_approvals()?.is_empty());
+    assert!(
+        reply
+            .pointer("/result/_meta/stateengine.dev~1refusal_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|m| m.contains("512-path verification limit")),
+        "{reply}"
+    );
+
+    for id in ["patch-in", "patch-out", "many"] {
+        f.emit(update(
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed"}),
+        ))?;
+    }
+    f.emit(json!({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}}))?;
+    let _ = (&mut prompt).await??;
+    f.stop().await
+}

@@ -298,13 +298,20 @@ pub(super) struct Permission {
 }
 impl Permission {
     pub fn parse(number: u64, id: Value, params: &Value) -> Result<Self> {
+        // Omit only explicit large edit-body text strings; every target, patch,
+        // command, _meta, extra parameter, and unknown field stays whole so
+        // oversized permission evidence fails closed at the 64 KiB bound.
         let tool = params
             .get("toolCall")
             .filter(|v| v.is_object())
-            .ok_or_else(|| failure("ACP permission", "original tool call is absent"))?
-            .clone();
-        let encoded =
-            serde_json::to_vec(params).map_err(|_| failure("ACP permission", "invalid request"))?;
+            .map(super::turn::bounded_permission_tool)
+            .ok_or_else(|| failure("ACP permission", "original tool call is absent"))?;
+        let mut checked = params.clone();
+        if let Some(obj) = checked.as_object_mut() {
+            obj.insert("toolCall".into(), tool.clone());
+        }
+        let encoded = serde_json::to_vec(&checked)
+            .map_err(|_| failure("ACP permission", "invalid request"))?;
         if encoded.len() > 64 * 1024 {
             return Err(failure(
                 "ACP permission",

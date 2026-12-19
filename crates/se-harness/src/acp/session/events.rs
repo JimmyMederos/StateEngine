@@ -7,7 +7,7 @@ impl Session {
         // Frames read while a reply to the agent is being written. Taking them
         // keeps stdout draining, so an agent blocked writing stdout can read the
         // reply from stdin; past either bound, the channel's backpressure resumes.
-        // Raw frame bytes are budgeted, so held JSON stays near four MiB.
+        // Raw frame bytes are budgeted: held JSON stays near four MiB plus one frame.
         const BACKLOG: usize = 1024;
         const BACKLOG_BYTES: usize = 4 * crate::acp::wire::MAX_FRAME;
         let mut backlog = std::collections::VecDeque::<Incoming>::new();

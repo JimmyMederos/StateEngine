@@ -1,11 +1,17 @@
 //! A streamed prefix is provisional. Only a terminal prompt response seals it.
 use super::failure;
+use crate::tool_capture::workspace_targets as targets;
 use se_types::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TURN: usize = 8 * 1024 * 1024;
+/// A tool-call string longer than this is captured as `{"omitted": true,
+/// "bytes": N}`, so one large edit or output cannot exhaust the turn bound.
+const MAX_TOOL_STRING: usize = 64 * 1024;
+/// One captured message becomes one canonical body, which has this bound.
+const MAX_MESSAGE: usize = se_types::Body::MAX_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapturedMessage {
@@ -280,13 +286,20 @@ impl Turn {
             })
             .transpose()?;
         let identity = ("assistant".to_owned(), id);
+        // A long reply continues in further messages, each one canonical body.
+        let mut rest = text;
         if self.last_message.as_ref() == Some(&identity) {
-            self.messages
+            let last = self
+                .messages
                 .last_mut()
-                .ok_or_else(|| failure("ACP message", "missing streamed message"))?
-                .text
-                .push_str(text);
-        } else {
+                .ok_or_else(|| failure("ACP message", "missing streamed message"))?;
+            let (head, tail) =
+                rest.split_at(fit(rest, MAX_MESSAGE.saturating_sub(last.text.len())));
+            last.text.push_str(head);
+            rest = tail;
+        }
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at(fit(rest, MAX_MESSAGE));
             self.count(
                 std::mem::size_of::<CapturedMessage>()
                     + std::mem::size_of::<TurnItem>()
@@ -297,10 +310,11 @@ impl Turn {
             });
             self.messages.push(CapturedMessage {
                 role: "assistant".into(),
-                text: text.into(),
+                text: head.into(),
             });
-            self.last_message = Some(identity);
+            rest = tail;
         }
+        self.last_message = Some(identity);
         Ok(())
     }
     fn tool_call(&mut self, kind: &str, update: &Value) -> Result<()> {
@@ -337,14 +351,15 @@ impl Turn {
         }) {
             return Err(failure("ACP tool", "unknown tool state"));
         }
-        let bytes = serde_json::to_vec(update)
+        let update = bounded_tool_capture(update);
+        let bytes = serde_json::to_vec(&update)
             .map_err(|_| failure("ACP tool", "encoding failed"))?
             .len();
         self.count(bytes)?;
         self.order.push(TurnItem::Tool {
             index: self.tools.len(),
         });
-        self.tools.push(update.clone());
+        self.tools.push(update);
         self.last_message = None;
         Ok(())
     }
@@ -438,6 +453,141 @@ impl Turn {
             "unrecognized": self.unrecognized,
             "order": self.order,
         })
+    }
+}
+/// The longest prefix of `text` within `max` bytes that ends on a character boundary.
+fn fit(text: &str, max: usize) -> usize {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+/// Normalized `rawInput` keys that hold only literal file/replacement text.
+/// Every other key (paths, directories, patches, commands, MCP metadata,
+/// encoded arguments, or unknown fields) stays whole for permission checks.
+const OMITTABLE_EDIT_TEXT_KEYS_NORM: [&str; 10] = [
+    "oldtext",
+    "newtext",
+    "oldstring",
+    "newstring",
+    "oldstr",
+    "newstr",
+    "oldcontent",
+    "newcontent",
+    "content",
+    "filetext",
+];
+
+fn omit_long_string(value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.len() > MAX_TOOL_STRING => {
+            json!({"omitted": true, "bytes": text.len()})
+        }
+        other => other.clone(),
+    }
+}
+
+fn is_edit_tool(tool: &Value) -> bool {
+    tool.get("kind").and_then(Value::as_str) == Some("edit")
+}
+
+/// Lossless permission view: omits large literal edit-body text strings ONLY
+/// on explicit `kind == "edit"` tool calls (`rawInput` edit fields and ACP
+/// `diff` content blocks). Non-edit tools, unknown nested structures, paths,
+/// patches, commands, `_meta`, and `rawOutput` stay whole so oversized
+/// permission evidence fails closed instead of being silently dropped.
+pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
+    if !is_edit_tool(tool) {
+        return tool.clone();
+    }
+    map_object(tool, |key, value| match key {
+        "rawInput" => bounded_edit_raw_input(value),
+        "content" => bounded_diff_content(value),
+        _ => value.clone(),
+    })
+}
+
+/// Transcript capture view: keeps all permission-relevant evidence identical
+/// to `bounded_permission_tool`, and also omits oversized strings in
+/// `rawOutput` (execution output, never read by permission policy).
+fn bounded_tool_capture(update: &Value) -> Value {
+    let is_edit = is_edit_tool(update);
+    map_object(update, |key, value| match key {
+        "rawInput" if is_edit => bounded_edit_raw_input(value),
+        "content" if is_edit => bounded_diff_content(value),
+        "rawOutput" => bounded_output_value(value),
+        _ => value.clone(),
+    })
+}
+
+/// Only recognized top-level edit fields or a direct `arguments` object
+/// (matching the schemas `workspace_targets` inspects); `edits[]` and any
+/// other nested structures stay verbatim so oversized evidence fails closed.
+fn bounded_edit_raw_input(value: &Value) -> Value {
+    map_object(value, |key, val| {
+        if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
+            omit_long_string(val)
+        } else if targets::eq_key_norm(key, "arguments") && val.is_object() {
+            bounded_edit_fields(val)
+        } else {
+            val.clone()
+        }
+    })
+}
+
+fn bounded_edit_fields(value: &Value) -> Value {
+    map_object(value, |key, val| {
+        if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
+            omit_long_string(val)
+        } else {
+            val.clone()
+        }
+    })
+}
+
+fn bounded_diff_content(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(bounded_diff_item).collect()),
+        other => other.clone(),
+    }
+}
+
+fn bounded_diff_item(item: &Value) -> Value {
+    let Some(obj) = item.as_object() else {
+        return item.clone();
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("diff") {
+        map_object(item, |key, val| {
+            if key == "oldText" || key == "newText" {
+                omit_long_string(val)
+            } else {
+                val.clone()
+            }
+        })
+    } else {
+        item.clone()
+    }
+}
+
+fn bounded_output_value(value: &Value) -> Value {
+    match value {
+        Value::String(_) => omit_long_string(value),
+        Value::Array(items) => Value::Array(items.iter().map(bounded_output_value).collect()),
+        Value::Object(_) => map_object(value, |_, val| bounded_output_value(val)),
+        other => other.clone(),
+    }
+}
+
+fn map_object(value: &Value, map: impl Fn(&str, &Value) -> Value) -> Value {
+    match value.as_object() {
+        Some(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, val)| (key.clone(), map(key, val)))
+                .collect(),
+        ),
+        None => value.clone(),
     }
 }
 /// The text of a content block, or `None` for another named block type

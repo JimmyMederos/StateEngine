@@ -527,7 +527,7 @@ async fn oversized_input_and_output_are_refused_without_write_or_replay() -> Che
         .await;
     assert!(outgoing.is_err());
     assert!(f.attempts()?.is_empty());
-    for _ in 0..16 {
+    for _ in 0..129 {
         f.stdout(vec![b'x'; 65536])?;
     }
     f.stdout(vec![b'x'])?;

@@ -446,3 +446,161 @@ async fn releasing_an_acp_agent_that_holds_stdout_settles_its_interrupted_prompt
     f.session.drain_stream(&cx()?).await?;
     Ok(())
 }
+
+/// Each edit of a large file sends its old and new text in tool frames past
+/// one MiB. Every such frame is read, the turn completes within its capture
+/// bound, long payload strings are recorded as omitted with their size, and
+/// the paths and the reply are kept.
+#[tokio::test]
+async fn tool_frames_past_one_mib_complete_the_turn_with_payloads_marked_omitted() -> Check {
+    const EDITS: usize = 3;
+    let f = Fixture::ready().await?;
+    let request = f.prompt().await?;
+    let (old, new, output) = (
+        "o".repeat(700 * 1024),
+        "n".repeat(700 * 1024),
+        "r".repeat(1536 * 1024),
+    );
+    for edit in 0..EDITS {
+        let (id, path) = (format!("edit-{edit}"), format!("src/big{edit}.txt"));
+        f.emit(update(json!({"sessionUpdate":"tool_call","toolCallId":id,
+            "title":"edit","kind":"edit","status":"in_progress",
+            "rawInput":{"file_path":path,"old_string":old,"new_string":new},
+            "content":[{"type":"diff","path":path,"oldText":old,"newText":new}]})))?;
+        f.emit(update(
+            json!({"sessionUpdate":"tool_call_update","toolCallId":id,
+            "status":"completed","rawOutput":{"stdout":output,"exit":0}}),
+        ))?;
+    }
+    f.emit(update(json!({"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":"edited"}})))?;
+    let turn = f.finish(request, "end_turn").await?;
+    let omitted = |bytes: usize| json!({"omitted": true, "bytes": bytes});
+    assert_eq!(turn.tools.len(), 2 * EDITS);
+    let (call, done) = (&turn.tools[2], &turn.tools[3]);
+    assert_eq!(call["rawInput"]["file_path"], "src/big1.txt");
+    assert_eq!(call["rawInput"]["old_string"], omitted(old.len()));
+    assert_eq!(call["rawInput"]["new_string"], omitted(new.len()));
+    assert_eq!(call["content"][0]["type"], "diff");
+    assert_eq!(call["content"][0]["path"], "src/big1.txt");
+    assert_eq!(call["content"][0]["oldText"], omitted(old.len()));
+    assert_eq!(done["status"], "completed");
+    assert_eq!(
+        done["rawOutput"],
+        json!({"stdout": omitted(output.len()), "exit": 0})
+    );
+    assert_eq!(turn.messages.len(), 1);
+    assert_eq!(turn.messages[0].text, "edited");
+    f.stop().await
+}
+
+/// A reply of several MiB, streamed in frames past one MiB, is kept whole:
+/// it continues across messages that each fit one canonical body, cut only
+/// on character boundaries.
+#[tokio::test]
+async fn a_multi_mib_reply_is_kept_whole_across_canonical_bodies() -> Check {
+    let f = Fixture::ready().await?;
+    let request = f.prompt().await?;
+    // A one-byte lead before two-byte characters puts each MiB cut inside one.
+    let first = format!("x{}", "\u{e9}".repeat(1024 * 1024));
+    let second = "\u{fc}".repeat(300 * 1024);
+    for text in [&first, &second] {
+        f.emit(update(
+            json!({"sessionUpdate":"agent_message_chunk","messageId":"m-1",
+            "content":{"type":"text","text":text}}),
+        ))?;
+    }
+    let turn = f.finish(request, "end_turn").await?;
+    let joined: String = turn.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(joined, format!("{first}{second}"));
+    assert_eq!(turn.messages.len(), 3);
+    for message in &turn.messages {
+        assert_eq!(message.role, "assistant");
+        se_types::Body::new(message.text.clone())?;
+    }
+    f.stop().await
+}
+
+/// A permission request or mode change is never cut to fit. Past the
+/// inbound bound, or malformed, it fails the connection: nothing is
+/// answered, parked for the Owner, or applied.
+#[tokio::test]
+async fn an_oversized_or_malformed_control_frame_fails_closed() -> Check {
+    let f = Fixture::ready().await?;
+    let _request = f.prompt().await?;
+    let written = f.writes()?.len();
+    let title = "p".repeat(8 * 1024 * 1024 + 64 * 1024);
+    f.emit(
+        json!({"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission",
+        "params":{"sessionId":"conversation","toolCall":{"toolCallId":"tool-1","title":title},
+        "options":[{"optionId":"yes","name":"Allow","kind":"allow_always"}]}}),
+    )?;
+    eventually(|| f.session.observe().is_ok_and(|s| s.failure.is_some())).await?;
+    let observed = f.session.observe()?;
+    assert!(observed.permissions.is_empty());
+    assert!(f.session.pending_approvals()?.is_empty());
+    assert_eq!(f.writes()?.len(), written, "an unread request was answered");
+    // The failed session's close outcome is not what this test judges.
+    drop(f.stop().await);
+
+    // Within the frame bound, a request whose patch or command alone passes
+    // 64 KiB is kept whole for its checks, so it fails closed the same way.
+    let f = Fixture::ready().await?;
+    let _request = f.prompt().await?;
+    let written = f.writes()?.len();
+    let command = format!("echo {}", "c".repeat(64 * 1024));
+    f.emit(
+        json!({"jsonrpc":"2.0","id":"permission-2","method":"session/request_permission",
+        "params":{"sessionId":"conversation","toolCall":{"toolCallId":"tool-2",
+        "kind":"execute","rawInput":{"command":command}},
+        "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+    )?;
+    eventually(|| f.session.observe().is_ok_and(|s| s.failure.is_some())).await?;
+    assert!(f.session.observe()?.permissions.is_empty());
+    assert_eq!(
+        f.writes()?.len(),
+        written,
+        "an unchecked request was answered"
+    );
+    drop(f.stop().await);
+
+    let f = Fixture::ready().await?;
+    let written = f.writes()?.len();
+    f.raw(br#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"conversation","update":{"sessionUpdate":"current_mode_update","currentModeId":"anything"#)?;
+    f.raw(b"\n")?;
+    eventually(|| f.session.observe().is_ok_and(|s| s.failure.is_some())).await?;
+    assert_eq!(f.session.observe()?.current_mode.as_deref(), Some("safe"));
+    assert_eq!(f.writes()?.len(), written);
+    drop(f.stop().await);
+    Ok(())
+}
+
+/// Oversized permission evidence outside explicit edit-body text keys (such as
+/// filePath, JSON-encoded arguments, _meta, unknown rawInput keys, or extra
+/// top-level params) is never omitted to fit: each fails the session closed.
+#[tokio::test]
+async fn oversized_permission_evidence_is_never_omitted_and_fails_closed() -> Check {
+    let big = "a".repeat(70 * 1024);
+    let cases = [
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t1","kind":"edit","rawInput":{"filePath":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t2","kind":"edit","rawInput":{"arguments":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t3","kind":"edit","rawInput":{"unknownArg":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t4","kind":"edit","_meta":{"mcpServer":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","extraParam":big,"toolCall":{"toolCallId":"t5","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t6","kind":"other","rawInput":{"content":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t7","kind":"edit","rawInput":{"nestedUnknown":{"content":big}}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t8","kind":"edit","rawInput":{"edits":[{"new_string":big}]}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+    ];
+    for (idx, params) in cases.into_iter().enumerate() {
+        let f = Fixture::ready().await?;
+        let _request = f.prompt().await?;
+        let written = f.writes()?.len();
+        f.emit(json!({"jsonrpc":"2.0","id":format!("perm-{idx}"),"method":"session/request_permission","params":params}))?;
+        eventually(|| f.session.observe().is_ok_and(|s| s.failure.is_some())).await?;
+        assert!(f.session.observe()?.permissions.is_empty());
+        assert!(f.session.pending_approvals()?.is_empty());
+        assert_eq!(f.writes()?.len(), written, "case {idx} was answered");
+        drop(f.stop().await);
+    }
+    Ok(())
+}
