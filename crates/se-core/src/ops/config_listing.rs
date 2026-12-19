@@ -1,8 +1,9 @@
 //! The effective user configuration read is a static file-policy window:
 //! bounded static pages over the closed config.toml key set.
+use super::{ConfigGet, DelegationSetting};
 use super::{ConfigList, inputs::Validate};
 use crate::scope;
-use rows::{acp_profile_rows, launch_runtime_rows, provider_rows, service_rows};
+use rows::{acp_profile_rows, delegation_row, launch_runtime_rows, provider_rows, service_rows};
 use se_config::config_policy::ConfigFile;
 use se_types::{
     Cursor, Omission, OmissionReason, Page, Result, SeError, Sequence, Source, StopReason,
@@ -24,21 +25,41 @@ pub fn list(
     input: ConfigList,
 ) -> Result<super::ConfigPageOutput> {
     input.validate()?;
-    let origin = match (input.origin, origin) {
-        (true, Some(origin)) => Some(origin.to_owned()),
-        (true, None) => {
-            return Err(scope::unreadable(
-                "configuration origin",
-                "the bound adapter carries no configuration origin",
-            ));
-        }
-        (false, _) => None,
-    };
+    let origin = requested_origin(input.origin, origin)?;
     let mut rows = launch_runtime_rows(configuration, &origin);
     rows.extend(provider_rows(configuration, &origin));
     rows.extend(acp_profile_rows(configuration, &origin));
     rows.extend(service_rows(configuration, &origin));
+    rows.extend(
+        [
+            DelegationSetting::Allow,
+            DelegationSetting::RemoteAllow,
+            DelegationSetting::MaxPreset,
+        ]
+        .map(|setting| delegation_row(configuration, &origin, setting)),
+    );
     page_rows(rows, input, &origin)
+}
+/// `se config get delegation.KEY`: the row `se config list` shows for it.
+pub fn get_delegation(
+    configuration: &ConfigFile,
+    origin: Option<&str>,
+    input: ConfigGet,
+) -> Result<super::ConfigValueOutput> {
+    input.validate()?;
+    let setting = DelegationSetting::from_key(&input.key)?;
+    let origin = requested_origin(input.origin, origin)?;
+    Ok(delegation_row(configuration, &origin, setting))
+}
+fn requested_origin(requested: bool, origin: Option<&str>) -> Result<Option<String>> {
+    match (requested, origin) {
+        (true, Some(origin)) => Ok(Some(origin.to_owned())),
+        (true, None) => Err(scope::unreadable(
+            "configuration origin",
+            "the bound adapter carries no configuration origin",
+        )),
+        (false, _) => Ok(None),
+    }
 }
 fn page_rows(
     rows: Vec<super::ConfigValueOutput>,
@@ -195,6 +216,9 @@ mod list_tests {
         "atlas.enabled",
         "atlas.hooks",
         "capture.enabled",
+        "delegation.allow",
+        "delegation.remote_allow",
+        "delegation.max_preset",
     ];
 
     fn expected_keys(configuration: &ConfigFile) -> Vec<String> {

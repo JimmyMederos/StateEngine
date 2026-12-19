@@ -125,7 +125,7 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "agent.show" => "Show one saved agent's identity and saved settings",
         "config.get" => "Read one saved agent setting",
         "config.list" => "List the effective user configuration settings",
-        "config.set" => "Change one saved agent setting",
+        "config.set" => "Change one saved agent setting or [delegation] policy",
         "harness.add" => "Register an ACP agent command as a named harness in config.toml",
         "harness.list" => "List built-in, preset, and configured harnesses with detection status",
         _ => return None,

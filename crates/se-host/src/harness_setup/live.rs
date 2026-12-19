@@ -40,7 +40,7 @@ pub(crate) fn needs_reload(input: &HostedInput, admission: &Admission) -> bool {
 }
 
 #[cfg(feature = "listener")]
-fn require_owner(admission: &Admission, op: &'static str) -> Result<()> {
+pub(crate) fn require_owner(admission: &Admission, op: &'static str) -> Result<()> {
     if matches!(&admission.actor, Actor::Human(_)) && admission.session.is_none() {
         return Ok(());
     }

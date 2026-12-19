@@ -290,6 +290,17 @@ fn route_without_store(
     if let AnyOp::HarnessAdd(input) = op {
         return super::harness_setup::add(cx, input).map(ControlFlow::Break);
     }
+    if let AnyOp::DelegationSet(input) = op {
+        return super::home_config::set_delegation(cx, input).map(ControlFlow::Break);
+    }
+    if matches!(&op, AnyOp::ConfigGet(input) if input.key.starts_with("delegation."))
+        && let AnyOp::ConfigGet(input) = op
+    {
+        return super::home_config::get_delegation(cx, input).map(ControlFlow::Break);
+    }
+    if let AnyOp::ConfigList(input) = op {
+        return super::home_config::list_config(cx, input).map(ControlFlow::Break);
+    }
     if let AnyOp::HarnessList(_) = op {
         return super::harness_setup::list(cx).map(ControlFlow::Break);
     }

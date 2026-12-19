@@ -65,7 +65,7 @@ pub(super) fn finish(
     if !created {
         verify_existing_agent(store, &admission, input)?;
     }
-    let (port, config_changed) = crate::route::init_config::listener_port(
+    let (port, config_changed) = crate::route::home_config::listener_port(
         cx,
         &lease.files,
         observed.os_owner(),

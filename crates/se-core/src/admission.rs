@@ -116,6 +116,16 @@ pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
     Ok(())
 }
 
+/// Effective operation metadata (`config.get` for `delegation.*` is
+/// home-scoped while saved agent settings remain project-scoped).
+pub fn effective_meta(op: &crate::ops::AnyOp) -> OpMeta {
+    let mut meta = *op.meta();
+    if matches!(op, crate::ops::AnyOp::ConfigGet(input) if input.key.starts_with("delegation.")) {
+        meta.scope = OpScope::Home;
+    }
+    meta
+}
+
 pub fn require_human_terminal(
     op: &str,
     admission: &Admission,
@@ -145,7 +155,7 @@ pub fn admit_call(
     terminal: &HumanTerminal,
     configuration: Option<&se_config::config_policy::ConfigFile>,
 ) -> Result<()> {
-    authorize(op.meta(), admission)?;
+    authorize(&effective_meta(op), admission)?;
     if op.requires_human_terminal_with(configuration)? {
         require_human_terminal(op.meta().name, admission, terminal)?;
     }

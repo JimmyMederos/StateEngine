@@ -92,6 +92,7 @@ impl AnyOp {
             | Self::ConfigGet(_)
             | Self::ConfigSet(_)
             | Self::HarnessAdd(_)
+            | Self::DelegationSet(_)
             | Self::HarnessList(_)
             | Self::ConfigList(_) => None,
         }

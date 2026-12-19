@@ -91,6 +91,38 @@ pub fn config(value: &AgentConfigReceipt, out: &mut impl Write) -> io::Result<()
         value.commit.event_id, value.commit.idempotency_key
     )
 }
+/// `se config set delegation.KEY VALUE`: what config.toml now holds.
+pub fn delegation(
+    value: &se_core::ops::DelegationSetOutput,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let shown = match &value.value {
+        serde_json::Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map_or_else(|| item.to_string(), str::to_owned)
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        serde_json::Value::String(text) => text.clone(),
+        _ => "none".to_owned(),
+    };
+    if value.changed {
+        writeln!(out, "{} = {shown}", value.key)?;
+        writeln!(
+            out,
+            "Saved in {}; it applies to the next call.",
+            value.configuration
+        )
+    } else {
+        writeln!(
+            out,
+            "{} is already {shown} in {}; nothing changed.",
+            value.key, value.configuration
+        )
+    }
+}
 pub fn config_value(value: &ConfigValueOutput, out: &mut impl Write) -> io::Result<()> {
     match &value.value {
         se_types::Read::Present { value: setting } => writeln!(out, "{}: {setting}", value.key)?,

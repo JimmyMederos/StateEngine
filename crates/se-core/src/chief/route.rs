@@ -113,6 +113,7 @@ impl AnyOp {
             | ConfigGet(_)
             | ConfigSet(_)
             | HarnessAdd(_)
+            | DelegationSet(_)
             | HarnessList(_)
             | ConfigList(_) => None,
         }

@@ -2,8 +2,8 @@
 //! identities are supplied separately by the admitted caller.
 use super::inputs::{Validate, bounded, name};
 use schemars::JsonSchema;
-use se_config::config_policy::Provider;
-use se_types::{AgentId, Cursor, IdempotencyKey, Result, SeError};
+use se_config::config_policy::{ConfigFile, DelegationAllowEntry, Preset, Provider};
+use se_types::{AgentId, Cursor, Detail, IdempotencyKey, Result, SeError, details};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -259,4 +259,287 @@ fn environment_name(name: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The `[delegation]` settings `se config set delegation.KEY VALUE` changes.
+/// The owner CLI (or the live host it forwards to) rewrites `config.toml`; the
+/// kernel never plans it. Every other `[delegation]` field stays a file edit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationSetting {
+    /// `delegation.allow`: pairs a managed agent may create or delegate.
+    Allow,
+    /// `delegation.remote_allow`: pairs a paired machine may start here.
+    RemoteAllow,
+    /// `delegation.max_preset`: the home's permission preset ceiling.
+    MaxPreset,
+}
+
+impl DelegationSetting {
+    pub const KEYS: &'static str =
+        "delegation.allow, delegation.remote_allow or delegation.max_preset";
+
+    /// The setting a `delegation.` configuration key names.
+    pub fn from_key(key: &str) -> Result<Self> {
+        match key {
+            "delegation.allow" => Ok(Self::Allow),
+            "delegation.remote_allow" => Ok(Self::RemoteAllow),
+            "delegation.max_preset" => Ok(Self::MaxPreset),
+            _ => Err(SeError::new(Detail::UsageInvalidValue(
+                details::UsageInvalidValue {
+                    argument: "delegation setting".into(),
+                    got: key.chars().flat_map(char::escape_debug).collect(),
+                    expected: format!(
+                        "{}; edit other [delegation] fields in config.toml",
+                        Self::KEYS
+                    ),
+                },
+            ))),
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Allow => "delegation.allow",
+            Self::RemoteAllow => "delegation.remote_allow",
+            Self::MaxPreset => "delegation.max_preset",
+        }
+    }
+
+    /// The field name inside the `[delegation]` table.
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::RemoteAllow => "remote_allow",
+            Self::MaxPreset => "max_preset",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegationSet {
+    pub setting: DelegationSetting,
+    /// Allowlists: comma-separated `PROVIDER` or `PROVIDER:PROFILE` entries,
+    /// or `none` (or empty) to clear. `max_preset`: locked, default, full or none.
+    pub value: String,
+}
+
+impl Validate for DelegationSet {
+    fn validate(&self) -> Result<()> {
+        bounded("configuration value", &self.value, 4096, true)?;
+        self.edit().map(drop)
+    }
+}
+
+/// One allowlist entry as typed: a provider or harness name whose profile
+/// `config.toml` resolves, or an explicit built-in provider and profile.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AllowSpec {
+    Shorthand(String),
+    Explicit { provider: Provider, profile: String },
+}
+
+/// The parsed change: a replacement list (empty clears it) or a ceiling.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DelegationEdit {
+    Allow(Vec<AllowSpec>),
+    RemoteAllow(Vec<AllowSpec>),
+    MaxPreset(Option<Preset>),
+}
+
+impl DelegationSet {
+    /// Parse the value for this setting, refusing malformed or duplicate entries.
+    pub fn edit(&self) -> Result<DelegationEdit> {
+        let value = self.value.trim();
+        match self.setting {
+            DelegationSetting::Allow => allow_list(self.setting, value).map(DelegationEdit::Allow),
+            DelegationSetting::RemoteAllow => {
+                allow_list(self.setting, value).map(DelegationEdit::RemoteAllow)
+            }
+            DelegationSetting::MaxPreset => match value {
+                "none" | "" => Ok(DelegationEdit::MaxPreset(None)),
+                "locked" => Ok(DelegationEdit::MaxPreset(Some(Preset::Locked))),
+                "default" => Ok(DelegationEdit::MaxPreset(Some(Preset::Default))),
+                "full" => Ok(DelegationEdit::MaxPreset(Some(Preset::Full))),
+                _ => Err(usage(
+                    self.setting,
+                    value,
+                    "locked, default, full, or none to remove the ceiling",
+                )),
+            },
+        }
+    }
+}
+
+const ALLOW_FORM: &str = "comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker), or none to clear";
+
+fn allow_list(setting: DelegationSetting, value: &str) -> Result<Vec<AllowSpec>> {
+    if value.is_empty() || value == "none" {
+        return Ok(Vec::new());
+    }
+    let mut specs: Vec<AllowSpec> = Vec::new();
+    for item in value.split(',') {
+        let spec = allow_item(setting, item.trim())?;
+        if specs.contains(&spec) {
+            return Err(usage(
+                setting,
+                item.trim(),
+                "a new entry; it repeats an earlier one, so name each pair once",
+            ));
+        }
+        specs.push(spec);
+    }
+    if specs.len() > 64 {
+        return Err(usage(setting, value, "at most 64 allowlist entries"));
+    }
+    Ok(specs)
+}
+
+fn allow_item(setting: DelegationSetting, item: &str) -> Result<AllowSpec> {
+    let token = |text: &str| {
+        !text.is_empty()
+            && text.len() <= 64
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    };
+    match item.split_once(':') {
+        None if token(item) && item != "none" => Ok(AllowSpec::Shorthand(item.to_owned())),
+        Some((provider, profile)) if token(provider) && token(profile) => {
+            let provider = Provider::from_id(provider).ok_or_else(|| {
+                usage(
+                    setting,
+                    item,
+                    "PROVIDER:PROFILE with a built-in provider (claude, codex or acp); name a harness alone, such as opencode",
+                )
+            })?;
+            Ok(AllowSpec::Explicit {
+                provider,
+                profile: profile.to_owned(),
+            })
+        }
+        _ => Err(usage(setting, item, ALLOW_FORM)),
+    }
+}
+
+/// A refusal that echoes the setting name and the offending entry, never
+/// anything else from the command line.
+fn usage(setting: DelegationSetting, got: &str, expected: &str) -> SeError {
+    SeError::new(Detail::UsageInvalidValue(details::UsageInvalidValue {
+        argument: setting.key().into(),
+        got: got.chars().flat_map(char::escape_debug).collect(),
+        expected: expected.into(),
+    }))
+}
+
+/// The setting as a configuration resolves it: allowlist pairs as
+/// `PROVIDER:PROFILE` (the form `se config set` accepts), the ceiling by
+/// name, and null when no ceiling is set.
+pub fn delegation_value(
+    configuration: &ConfigFile,
+    setting: DelegationSetting,
+) -> serde_json::Value {
+    let pairs = |list: &[DelegationAllowEntry]| {
+        serde_json::Value::Array(
+            list.iter()
+                .map(|entry| format!("{}:{}", entry.provider.id(), entry.profile).into())
+                .collect(),
+        )
+    };
+    match setting {
+        DelegationSetting::Allow => pairs(&configuration.delegation.allow),
+        DelegationSetting::RemoteAllow => pairs(&configuration.delegation.remote_allow),
+        DelegationSetting::MaxPreset => configuration
+            .delegation
+            .max_preset
+            .map_or(serde_json::Value::Null, |preset| preset.name().into()),
+    }
+}
+
+/// The receipt after `config.toml` holds the new setting.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DelegationSetOutput {
+    pub key: String,
+    /// The setting as `config.toml` now resolves it (null when unset).
+    pub value: serde_json::Value,
+    /// Whether the file changed; false when it already held this value.
+    pub changed: bool,
+    /// The configuration file that holds the setting.
+    pub configuration: String,
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+
+    fn set(setting: DelegationSetting, value: &str) -> DelegationSet {
+        DelegationSet {
+            setting,
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn allow_values_parse_shorthand_explicit_and_clear() -> Result<()> {
+        let parsed = set(DelegationSetting::Allow, " claude , codex:worker,opencode ").edit()?;
+        assert_eq!(
+            parsed,
+            DelegationEdit::Allow(vec![
+                AllowSpec::Shorthand("claude".into()),
+                AllowSpec::Explicit {
+                    provider: Provider::Codex,
+                    profile: "worker".into()
+                },
+                AllowSpec::Shorthand("opencode".into()),
+            ])
+        );
+        for clear in ["none", "", "  "] {
+            assert_eq!(
+                set(DelegationSetting::RemoteAllow, clear).edit()?,
+                DelegationEdit::RemoteAllow(Vec::new())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_duplicate_and_unknown_provider_entries_refuse() {
+        for bad in [
+            "claude,,codex",
+            "claude,",
+            "claude:",
+            ":worker",
+            "a:b:c",
+            "claude worker",
+            "nope:worker",
+            "claude,claude",
+            "codex:worker, codex:worker",
+            "claude,none",
+        ] {
+            assert!(
+                set(DelegationSetting::Allow, bad).validate().is_err(),
+                "{bad:?} must refuse"
+            );
+        }
+    }
+
+    #[test]
+    fn max_preset_values_are_closed() -> Result<()> {
+        assert_eq!(
+            set(DelegationSetting::MaxPreset, "default").edit()?,
+            DelegationEdit::MaxPreset(Some(Preset::Default))
+        );
+        assert_eq!(
+            set(DelegationSetting::MaxPreset, "none").edit()?,
+            DelegationEdit::MaxPreset(None)
+        );
+        assert!(
+            set(DelegationSetting::MaxPreset, "Full")
+                .validate()
+                .is_err()
+        );
+        assert!(DelegationSetting::from_key("delegation.max_depth").is_err());
+        Ok(())
+    }
 }

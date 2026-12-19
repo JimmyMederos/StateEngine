@@ -103,7 +103,7 @@ fn decode_leaf(
     decode_session(name, m)?
         .or(decode_meta(name, m, path)?)
         .or(decode_agent(name, m, common, key)?)
-        .or(decode_config(name, m, key)?)
+        .or(super::config::decode(name, m, common, key)?)
         .or(decode_project(name, m, path, key)?)
         .or(decode_store(name, m, key)?)
         .or(decode_history(name, m)?)
@@ -308,39 +308,6 @@ fn decode_delegate_start(
             .transpose()?,
         idempotency_key: key()?,
     }))
-}
-fn decode_config(
-    name: &str,
-    m: &ArgMatches,
-    key: &impl Fn() -> Result<IdempotencyKey>,
-) -> Result<Option<AnyOp>> {
-    let op = match name {
-        "config.get" => AnyOp::ConfigGet(ConfigGet {
-            key: required(m, "setting_key")?,
-            origin: flag(m, "origin"),
-        }),
-        "config.set" => AnyOp::ConfigSet(ConfigSet {
-            key: required(m, "setting_key")?,
-            value: required(m, "setting_value")?,
-            idempotency_key: key()?,
-        }),
-        "harness.add" => AnyOp::HarnessAdd(se_core::ops::HarnessAdd {
-            name: required(m, "harness_name")?,
-            command: required(m, "command")?,
-            arguments: many(m, "arg"),
-            environment: many(m, "env"),
-        }),
-        "harness.list" => AnyOp::HarnessList(se_core::ops::HarnessList {}),
-        "config.list" => AnyOp::ConfigList(ConfigList {
-            origin: flag(m, "origin"),
-            limit: required(m, "limit")?
-                .parse()
-                .map_err(|_| SeError::invalid("limit", "1..500"))?,
-            cursor: text(m, "cursor").map(Cursor::new).transpose()?,
-        }),
-        _ => return Ok(None),
-    };
-    Ok(Some(op))
 }
 fn decode_project(
     name: &str,

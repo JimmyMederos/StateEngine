@@ -1,6 +1,6 @@
 //! The closed config.toml key set, built as typed rows: every row is the
 //! effective typed setting; only Option fields can be absent.
-use crate::ops::ConfigValueOutput;
+use crate::ops::{ConfigValueOutput, DelegationSetting, delegation_value};
 use se_config::config_policy::{Approval, ConfigFile, Provider, Sandbox};
 use se_types::Read;
 use serde_json::{Value, json};
@@ -187,6 +187,24 @@ pub(crate) fn service_rows(
         present(json!(configuration.capture.enabled)),
     );
     rows
+}
+/// The `[delegation]` settings `se config set` changes, in the form it accepts.
+pub(crate) fn delegation_row(
+    configuration: &ConfigFile,
+    origin: &Option<String>,
+    setting: DelegationSetting,
+) -> ConfigValueOutput {
+    let value = match delegation_value(configuration, setting) {
+        Value::Null => Read::Absent {
+            checked: "not set in the effective configuration".into(),
+        },
+        value => present(value),
+    };
+    ConfigValueOutput {
+        key: setting.key().to_owned(),
+        value,
+        origin: origin.clone(),
+    }
 }
 fn present(value: Value) -> Read<Value> {
     Read::Present { value }

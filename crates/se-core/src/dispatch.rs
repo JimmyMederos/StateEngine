@@ -259,7 +259,7 @@ impl Kernel {
             | AnyOp::ChiefDismiss(_)
             | AnyOp::ChiefEscalate(_)) => chief::plan_chief(self, op, cx),
             AnyOp::CaptainClear(input) => plan_captain_clear(self, input, cx),
-            AnyOp::ConfigGet(input) => plan_config_get(input, cx),
+            AnyOp::ConfigGet(input) => plan_config_get(self, input, cx),
             AnyOp::ConfigSet(input) => plan_config_set(self, input, cx),
             AnyOp::ConfigList(input) => plan_config_list(self, input),
             AnyOp::AgentCreate(input) => plan_agent_create(self, input, cx),
@@ -281,6 +281,7 @@ impl Kernel {
             | AnyOp::StoreRestore(_)
             | AnyOp::HarnessAdd(_)
             | AnyOp::HarnessList(_)
+            | AnyOp::DelegationSet(_)
             | AnyOp::MessageWait(_) => Err(home_owner_refused()),
             AnyOp::DoctorInspect(_) | AnyOp::DoctorRepair(_) => Err(doctor_refused()),
             AnyOp::ProjectInit(input) => Ok(OpStep::Custody(CustodyPlan::Initialize(input))),

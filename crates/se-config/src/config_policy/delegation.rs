@@ -320,7 +320,14 @@ impl DelegationConfig {
     }
 
     pub fn require_allowed(&self, provider: Provider, profile: &str) -> Result<()> {
-        require_listed("allow", "agent", &self.allow, provider, profile)
+        require_listed(
+            "allow",
+            "agent",
+            &self.allow,
+            &self.allow_source,
+            provider,
+            profile,
+        )
     }
 
     /// A paired machine's worker pair, checked only against `remote_allow`.
@@ -329,6 +336,7 @@ impl DelegationConfig {
             "remote_allow",
             "remote",
             &self.remote_allow,
+            &self.remote_allow_source,
             provider,
             profile,
         )
@@ -428,6 +436,14 @@ fn validate_list(
     Ok(())
 }
 
+fn valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
 fn listed(list: &[DelegationAllowEntry], provider: Provider, profile: &str) -> bool {
     list.iter()
         .any(|entry| entry.provider == provider && entry.profile == profile)
@@ -437,6 +453,7 @@ fn require_listed(
     field: &str,
     who: &str,
     list: &[DelegationAllowEntry],
+    source: &[AllowItem],
     provider: Provider,
     profile: &str,
 ) -> Result<()> {
@@ -453,13 +470,39 @@ fn require_listed(
             "{who} delegation to ({name}, profile '{profile}') is not listed in [delegation].{field}"
         )
     };
+    let table = format!(
+        "{{ provider = \"{name}\", profile = \"{profile}\" }} under [delegation].{field} in config.toml"
+    );
+    let next_step = if valid_profile_name(profile) {
+        // The command replaces the list, so preserve existing shorthands and explicit pairs.
+        let mut pairs: Vec<String> = if source.is_empty() {
+            list.iter()
+                .map(|entry| format!("{}:{}", entry.provider.registration().id, entry.profile))
+                .collect()
+        } else {
+            source
+                .iter()
+                .map(|item| match item {
+                    AllowItem::Shorthand(name) => name.clone(),
+                    AllowItem::Explicit(entry) => {
+                        format!("{}:{}", entry.provider.registration().id, entry.profile)
+                    }
+                })
+                .collect()
+        };
+        pairs.push(format!("{name}:{profile}"));
+        format!(
+            "Owner: run `se config set delegation.{field} {}` from your own terminal (or add {table}), then retry.",
+            pairs.join(",")
+        )
+    } else {
+        format!("Add {table} and retry.")
+    };
     Err(SeError::new(Detail::ConfigurationInvalid(
         details::ConfigurationInvalid {
             subject: format!("delegation.{field}"),
             reason,
-            next_step: format!(
-                "Add \"{name}\" or {{ provider = \"{name}\", profile = \"{profile}\" }} under [delegation].{field} in config.toml and retry."
-            ),
+            next_step,
         },
     )))
 }
@@ -552,8 +595,9 @@ impl ConfigFile {
                         cap.name()
                     ),
                     next_step: format!(
-                        "Choose a preset at or below '{}', or raise [delegation].max_preset in config.toml.",
-                        cap.name()
+                        "Choose a preset at or below '{}', or have the Owner raise the ceiling from their own terminal with `se config set delegation.max_preset {}` (or [delegation].max_preset in config.toml).",
+                        cap.name(),
+                        preset.name()
                     ),
                 },
             )));
