@@ -142,23 +142,7 @@ fn remove_stale_socket(
             #[cfg(unix)]
             se_proc::native_ipc::probe_socket_dead(control, bound)
                 .map_err(|e| refusal("Codex control socket", control, e, false))?;
-            #[cfg(not(unix))]
-            let _ = bound;
-            if se_harness::LocalSocketId::local_socket(control)
-                .map_err(|e| refusal("Codex control socket", control, e, false))?
-                != id
-            {
-                return Err(refusal(
-                    "Codex control socket",
-                    control,
-                    "socket replaced",
-                    false,
-                ));
-            }
-            bound
-                .remaining()
-                .map_err(|e| refusal("Codex control socket", control, e, false))?;
-            id.remove_local_socket(control)
+            id.remove_local_socket_if(control, || bound.remaining().map(|_| ()))
                 .map(drop)
                 .map_err(|e| refusal("Codex control socket", control, e, false))
         }
@@ -444,8 +428,9 @@ mod tests {
         super::prepare_control_socket(&control, &b)?;
         symlink(&target, &control)?;
         let obs2 = super::observe_control(&control)?.ok_or("missing link")?;
-        std::fs::remove_file(&control)?;
-        symlink(home.join("other-dead-target"), &control)?;
+        let replacement = control.with_extension("new");
+        symlink(home.join("other-dead-target"), &replacement)?;
+        std::fs::rename(&replacement, &control)?;
         assert!(
             super::remove_stale_socket(&control, Some(obs2), &b).is_err(),
             "remove_stale_socket itself must refuse a dead replacement link"
@@ -482,6 +467,17 @@ mod tests {
             super::remove_stale_socket(&control, None, &expired).is_err()
                 && super::leaf(&control)?.is_some(),
             "expired bound must preserve dead regular socket"
+        );
+        let sock_id = se_harness::LocalSocketId::local_socket(&control)?;
+        let post_cancel = sock_id.remove_local_socket_if(&control, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "expired after probe",
+            ))
+        });
+        assert!(
+            post_cancel.is_err() && super::leaf(&control)?.is_some(),
+            "post-verification bound failure must preserve dead regular socket"
         );
         super::prepare_control_socket(&control, &b)?;
         assert!(super::leaf(&control)?.is_none() && std::fs::read(&target)? == b"daemon");

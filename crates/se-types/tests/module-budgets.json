@@ -31,7 +31,7 @@
     "se-native-path": 1705,
     "se-config": 2126,
     "se-atlas": 14040,
-    "se-local-socket": 807
+    "se-local-socket": 828
   },
   "directories": {
     "crates/se-core/src/ops": 25495,
