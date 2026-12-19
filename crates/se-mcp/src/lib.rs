@@ -561,11 +561,19 @@ fn fit_event_read_envelope(id: &Value, output: &mut Value, start: u64, limit: us
 fn budgeted(response: Value, limit: usize) -> Value {
     match terminal_encoded_len(&response) {
         Ok(len) if len <= limit => response,
-        Ok(len) => rpc_error(
-            response.get("id").cloned().unwrap_or(Value::Null),
-            -32603,
-            &SeError::too_large("MCP response", limit, len).to_string(),
-        ),
+        Ok(len) => {
+            let message = SeError::too_large("MCP response", limit, len).to_string();
+            let refusal = rpc_error(
+                response.get("id").cloned().unwrap_or(Value::Null),
+                -32603,
+                &message,
+            );
+            if terminal_encoded_len(&refusal).is_ok_and(|n| n <= limit) {
+                refusal
+            } else {
+                rpc_error(Value::Null, -32603, &message)
+            }
+        }
         Err(error) => rpc_error(Value::Null, -32603, &error.to_string()),
     }
 }

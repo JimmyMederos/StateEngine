@@ -372,18 +372,25 @@ enum ResultRef<'a> {
     Error(&'a se_types::ErrorEnvelope),
 }
 #[derive(Serialize)]
+#[serde(untagged)]
+enum OutputValueRef<'a> {
+    Json(&'a Value),
+    #[cfg(feature = "remote")]
+    Bootstrap(&'a crate::remote::BootstrapSession),
+}
+#[derive(Serialize)]
 struct OutputRef<'a> {
     schema: &'a str,
-    value: &'a Value,
-    window: &'a Option<se_types::Window>,
+    value: OutputValueRef<'a>,
+    window: Option<&'a se_types::Window>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResponseWire {
+struct ResponseWire<V = Value> {
     version: VersionWire,
     request_id: NonZeroU64,
     generation: se_types::Generation,
-    result: ResultWire,
+    result: ResultWire<V>,
 }
 #[derive(Deserialize)]
 #[serde(
@@ -392,16 +399,33 @@ struct ResponseWire {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-enum ResultWire {
-    Output(Box<OutputWire>),
+enum ResultWire<V = Value> {
+    Output(Box<OutputWire<V>>),
     Error(se_types::ErrorEnvelope),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OutputWire {
+struct OutputWire<V = Value> {
     schema: String,
-    value: Value,
+    value: V,
     window: Option<se_types::Window>,
+}
+
+fn result_ref(result: &crate::IpcResult) -> ResultRef<'_> {
+    match result {
+        crate::IpcResult::Output(output) => ResultRef::Output(OutputRef {
+            schema: &output.schema,
+            value: OutputValueRef::Json(&output.value),
+            window: output.window.as_ref(),
+        }),
+        #[cfg(feature = "remote")]
+        crate::IpcResult::Bootstrap(session) => ResultRef::Output(OutputRef {
+            schema: "stateengine.remote-control/v1",
+            value: OutputValueRef::Bootstrap(session),
+            window: None,
+        }),
+        crate::IpcResult::Error(error) => ResultRef::Error(error),
+    }
 }
 
 #[cfg(feature = "listener")]
@@ -411,20 +435,12 @@ pub(crate) fn encode_response_checked(
 ) -> Result<std::result::Result<WireBytes, usize>> {
     let request_id =
         NonZeroU64::new(response.request_id).ok_or_else(|| invalid("a positive request ID"))?;
-    let result = match &response.result {
-        crate::IpcResult::Output(output) => ResultRef::Output(OutputRef {
-            schema: &output.schema,
-            value: &output.value,
-            window: &output.window,
-        }),
-        crate::IpcResult::Error(error) => ResultRef::Error(error),
-    };
     encode_frame_checked(
         &ResponseRef {
             version: response.version.into(),
             request_id,
             generation: response.generation,
-            result,
+            result: result_ref(&response.result),
         },
         limit,
     )
@@ -433,20 +449,12 @@ pub(crate) fn encode_response_checked(
 pub fn encode_response(response: &crate::IpcResponse, limit: usize) -> Result<WireBytes> {
     let request_id =
         NonZeroU64::new(response.request_id).ok_or_else(|| invalid("a positive request ID"))?;
-    let result = match &response.result {
-        crate::IpcResult::Output(output) => ResultRef::Output(OutputRef {
-            schema: &output.schema,
-            value: &output.value,
-            window: &output.window,
-        }),
-        crate::IpcResult::Error(error) => ResultRef::Error(error),
-    };
     encode_frame(
         &ResponseRef {
             version: response.version.into(),
             request_id,
             generation: response.generation,
-            result,
+            result: result_ref(&response.result),
         },
         limit,
     )
@@ -482,4 +490,29 @@ pub fn decode_response(
         generation: wire.generation,
         result,
     })
+}
+
+/// Decodes a bootstrap IPC reply directly into the zeroized `BootstrapSession`
+/// without materializing its `LinkSecret` inside an ordinary `serde_json::Value`.
+#[cfg(feature = "remote")]
+pub fn decode_bootstrap_response(
+    payload: &[u8],
+    version: se_types::ApiVersion,
+    generation: se_types::Generation,
+    request_id: u64,
+    limit: usize,
+) -> Result<(String, crate::remote::BootstrapSession)> {
+    let wire: ResponseWire<crate::remote::BootstrapSession> = decode_json(payload, limit)?;
+    if se_types::ApiVersion::from(wire.version) != version
+        || wire.generation != generation
+        || wire.request_id.get() != request_id
+    {
+        return Err(invalid(
+            "a reply matching the original request ID, exact API and generation",
+        ));
+    }
+    match wire.result {
+        ResultWire::Output(output) => Ok((output.schema, output.value)),
+        ResultWire::Error(error) => Err(error.body().clone().into()),
+    }
 }

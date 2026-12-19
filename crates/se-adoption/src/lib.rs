@@ -330,12 +330,20 @@ pub fn remove(home: &Path) -> Result<()> {
     remove_for(home, Kind::Claude)
 }
 pub fn remove_for(home: &Path, kind: Kind) -> Result<()> {
+    remove_for_witnessed(home, kind)?;
+    Ok(())
+}
+/// Removes one provider's adoption journal and reports whether it existed
+/// (`true`) or was already absent (`false`).
+pub(crate) fn remove_for_witnessed(home: &Path, kind: Kind) -> Result<bool> {
     let path = home.join(kind.journal());
     if let Some(mut file) = se_proc::OwnedFile::open(&path).map_err(native)? {
         let digest = file.sha256().map_err(native)?;
         file.remove(digest).map_err(native)?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(())
 }
 pub fn invalid(expected: &str) -> SeError {
     SeError::invalid("provider adoption", expected)

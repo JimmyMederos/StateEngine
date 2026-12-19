@@ -370,7 +370,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let args = String::from_utf8(outcome.stdout).unwrap();
+        let args = String::from_utf8(outcome.stdout.to_vec()).unwrap();
         let args: Vec<_> = args.lines().collect();
         for option in [
             "BatchMode=yes",

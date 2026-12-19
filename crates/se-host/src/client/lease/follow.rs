@@ -35,6 +35,10 @@ impl BlockingConnection {
         loop {
             match next()? {
                 crate::IpcResult::Output(output) => consume(*output)?,
+                #[cfg(feature = "remote")]
+                crate::IpcResult::Bootstrap(_) => {
+                    return Err(SeError::invalid("IPC stream", "plain operation output"));
+                }
                 crate::IpcResult::Error(error) => return Err(error.body().clone().into()),
             }
         }
@@ -90,6 +94,10 @@ impl BlockingConnection {
                     if !keep_going || is_lagged {
                         return Ok(());
                     }
+                }
+                #[cfg(feature = "remote")]
+                crate::IpcResult::Bootstrap(_) => {
+                    return Err(SeError::invalid("IPC stream", "plain operation output"));
                 }
                 crate::IpcResult::Error(error) => return Err(error.body().clone().into()),
             }

@@ -186,7 +186,23 @@ pub struct IpcResponse {
 }
 pub enum IpcResult {
     Output(Box<OperationOutput>),
+    #[cfg(feature = "remote")]
+    Bootstrap(Box<crate::remote::BootstrapSession>),
     Error(se_types::ErrorEnvelope),
+}
+impl From<OperationOutput> for IpcResult {
+    fn from(output: OperationOutput) -> Self {
+        Self::Output(Box::new(output))
+    }
+}
+#[cfg(feature = "remote")]
+impl From<crate::remote::OwnerOutput> for IpcResult {
+    fn from(output: crate::remote::OwnerOutput) -> Self {
+        match output {
+            crate::remote::OwnerOutput::Plain(plain) => Self::Output(plain),
+            crate::remote::OwnerOutput::Bootstrap(session) => Self::Bootstrap(session),
+        }
+    }
 }
 
 #[cfg(feature = "listener")]

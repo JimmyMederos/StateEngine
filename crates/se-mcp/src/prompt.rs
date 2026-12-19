@@ -143,9 +143,13 @@ pub struct ManagedStartupHeader {
 
 impl ManagedStartupHeader {
     pub fn render(&self) -> String {
+        let label = |value: &str| se_types::terminal::line(value).into_owned();
         let identity = format!(
             "StateEngine seat: {} ({}) | Project: {} ({})",
-            self.seat_name, self.agent_id, self.project_name, self.project_id
+            label(&self.seat_name),
+            self.agent_id,
+            label(&self.project_name),
+            self.project_id
         );
         let mail = match self.unread_mail {
             StartupCount::Exact(n) => format!("Unread mail: {n}"),

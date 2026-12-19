@@ -28,7 +28,7 @@ impl crate::remote_cli::OwnerCommands for Host {
         &self,
         context: &Self::Context,
         input: Input,
-    ) -> Result<se_host::OperationOutput> {
+    ) -> Result<se_host::remote::OwnerOutput> {
         let bound = Deadline::new(CALL_TIMEOUT, std::sync::Arc::default())?;
         crate::route::remote_owner::execute_bounded(context, input, &bound)
     }
@@ -39,7 +39,7 @@ impl crate::remote_cli::OwnerCommands for Host {
         json: bool,
         input: Input,
         bound: Deadline,
-    ) -> Result<se_host::OperationOutput> {
+    ) -> Result<se_host::remote::OwnerOutput> {
         bound.remaining()?;
         let context =
             crate::bootstrap::Bootstrap::resolve_remote_owner(Some(home), no_color, json)?;

@@ -7,7 +7,12 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr,
+    sync::Mutex,
 };
+
+/// Serializes the short `HANDLE_FLAG_INHERIT` -> `CreateProcessW` -> close
+/// window across `contained_child` spawns on Windows.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
@@ -136,11 +141,15 @@ impl KillerState {
     }
 }
 
-/// Both ends are born non-inheritable. Another thread's spawn that inherits
-/// every inheritable handle (for example `std::process::Command`) must never
-/// capture a write end, or the parent's reader would wait on that unrelated
-/// child for EOF. Only the child-side ends become inheritable, and only for
-/// the `CreateProcessW` window (see `allow_inheritance`).
+/// Both ends are born non-inheritable. Parent read ends never become
+/// inheritable at all. Win32 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` requires
+/// `HANDLE_FLAG_INHERIT` on the listed child-side ends during `CreateProcessW`,
+/// so `allow_inheritance` flips only those ends inside `SPAWN_LOCK` right
+/// before creation and the caller closes them immediately afterward.
+/// (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` constrains this child only; an
+/// unrelated concurrent in-process `CreateProcessW(..., bInheritHandles=TRUE)`
+/// without a handle list could still observe a child-side end during that
+/// call, though never a parent read end.)
 fn create_private_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut read_raw = ptr::null_mut();
     let mut write_raw = ptr::null_mut();
@@ -156,9 +165,10 @@ fn create_private_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     Ok((read, write))
 }
 
-/// Marks one child-side handle inheritable immediately before creation. The
-/// caller closes it right after `CreateProcessW`, success or failure, so the
-/// inheritable window spans only the native creation call.
+/// Marks one child-side handle inheritable immediately before `CreateProcessW`
+/// while holding `SPAWN_LOCK`. The caller closes it right after creation,
+/// success or failure, keeping the Win32-required inheritable window as short
+/// as possible.
 fn allow_inheritance(handle: &OwnedHandle) -> io::Result<()> {
     // SAFETY: `handle` is a live, uniquely owned handle-table entry; only its
     // inheritance flag changes, not its rights or lifetime.
@@ -256,6 +266,77 @@ pub(crate) fn environment_block(entries: &[(OsString, OsString)]) -> Vec<u16> {
     out
 }
 
+fn create_with_stdio_handles(
+    cmdline: Vec<u16>,
+    env_block: &[u16],
+    cwd_wide: &[u16],
+    si: &STARTUPINFOEXW,
+    attributes: Attributes,
+    child_sides: [OwnedHandle; 3],
+) -> io::Result<PROCESS_INFORMATION> {
+    // SAFETY: Zeroed POD output struct for `CreateProcessW`.
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+    let flags = CREATE_NO_WINDOW
+        | CREATE_NEW_PROCESS_GROUP
+        | CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT;
+    // Pre-allocate both mutable command buffers before opening the inheritable
+    // window so no heap work runs while child-side handles are inheritable.
+    let mut cmd_breakaway = cmdline.clone();
+    let mut cmd_nested = cmdline;
+    let create = |launch_flags, cmd_buf: &mut [u16], pi: &mut PROCESS_INFORMATION| {
+        // SAFETY: `cmd_buf`, `env_block`, `cwd_wide`, `si`, and `attributes`
+        // remain valid for this call. `JOB_LIST` attaches the child to the
+        // `KILL_ON_JOB_CLOSE` job atomically and `HANDLE_LIST` restricts this
+        // child's inheritance strictly to the three stdio handles.
+        if unsafe {
+            CreateProcessW(
+                ptr::null(),
+                cmd_buf.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                launch_flags,
+                env_block.as_ptr().cast(),
+                cwd_wide.as_ptr(),
+                &si.StartupInfo,
+                pi,
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    let spawn_guard = match SPAWN_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    // HANDLE_LIST requires inheritable entries. Flip only the child-side ends
+    // inside SPAWN_LOCK and close them before releasing the lock.
+    let creation = (|| {
+        for child_side in &child_sides {
+            allow_inheritance(child_side)?;
+        }
+        match create(
+            flags | CREATE_BREAKAWAY_FROM_JOB,
+            &mut cmd_breakaway,
+            &mut pi,
+        ) {
+            Err(cause) if cause.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                create(flags, &mut cmd_nested, &mut pi)
+            }
+            outcome => outcome,
+        }
+    })();
+    drop(attributes);
+    drop(child_sides);
+    drop(spawn_guard);
+    creation?;
+    Ok(pi)
+}
+
 pub(super) struct Inner {
     process: OwnedHandle,
     killer: KillerState,
@@ -313,54 +394,14 @@ impl Inner {
         si.StartupInfo.hStdError = stderr_write.as_raw_handle();
         si.lpAttributeList = attributes.pointer();
 
-        // SAFETY: Zeroed POD output struct for `CreateProcessW`.
-        let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
-        let flags = CREATE_NO_WINDOW
-            | CREATE_NEW_PROCESS_GROUP
-            | CREATE_UNICODE_ENVIRONMENT
-            | EXTENDED_STARTUPINFO_PRESENT;
-        let create = |launch_flags, pi: &mut PROCESS_INFORMATION| {
-            let mut cmd_buf = cmdline.clone();
-            // SAFETY: `cmd_buf`, `env_block`, `cwd_wide`, `si`, and `attributes`
-            // remain valid for this call. `JOB_LIST` attaches the child to the
-            // `KILL_ON_JOB_CLOSE` job atomically and `HANDLE_LIST` restricts
-            // inheritance strictly to the three stdio handles.
-            if unsafe {
-                CreateProcessW(
-                    ptr::null(),
-                    cmd_buf.as_mut_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    1,
-                    launch_flags,
-                    env_block.as_ptr().cast(),
-                    cwd_wide.as_ptr(),
-                    &si.StartupInfo,
-                    pi,
-                )
-            } == 0
-            {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        };
-        // HANDLE_LIST requires inheritable entries. Flip only the child-side
-        // ends, as late as possible; they are closed right after creation.
-        for child_side in [&stdin_nul, &stdout_write, &stderr_write] {
-            allow_inheritance(child_side)?;
-        }
-        let creation = match create(flags | CREATE_BREAKAWAY_FROM_JOB, &mut pi) {
-            Err(cause) if cause.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                create(flags, &mut pi)
-            }
-            outcome => outcome,
-        };
-        drop(attributes);
-        drop(stdin_nul);
-        drop(stdout_write);
-        drop(stderr_write);
-        creation?;
+        let pi = create_with_stdio_handles(
+            cmdline,
+            &env_block,
+            &cwd_wide,
+            &si,
+            attributes,
+            [stdin_nul, stdout_write, stderr_write],
+        )?;
         // SAFETY: `CreateProcessW` succeeded and transferred unique ownership of both handles.
         let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess) };
         // SAFETY: `CreateProcessW` succeeded and transferred unique ownership of both handles.

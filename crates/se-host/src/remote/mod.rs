@@ -10,6 +10,25 @@ pub mod client;
 pub(crate) mod control;
 #[cfg(feature = "remote")]
 pub use control::{BootstrapSession, startup_notice};
+/// Output of an Owner remote control call. Bootstrap stays typed so its
+/// `LinkSecret` never passes through an unzeroized `serde_json::Value`.
+#[cfg(feature = "remote")]
+pub enum OwnerOutput {
+    Plain(Box<crate::OperationOutput>),
+    Bootstrap(Box<BootstrapSession>),
+}
+#[cfg(feature = "remote")]
+impl OwnerOutput {
+    pub fn into_plain(self) -> Result<crate::OperationOutput> {
+        match self {
+            Self::Plain(output) => Ok(*output),
+            Self::Bootstrap(_) => Err(se_types::SeError::invalid(
+                "remote authority control",
+                "a non-bootstrap control response",
+            )),
+        }
+    }
+}
 #[cfg(feature = "remote")]
 pub(crate) use se_remote_host::cursor;
 #[cfg(feature = "remote")]

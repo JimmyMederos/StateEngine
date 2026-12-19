@@ -215,31 +215,41 @@ pub fn commit(path: &Path, planned: Planned) -> Result<bool> {
     store(path, planned.pin, &planned.before, &after)?;
     Ok(true)
 }
-/// Separate witnessed outcomes for one provider's settings edit and registration revocation.
+/// Separate witnessed outcomes for one provider's settings check/edit and registration revocation.
 #[cfg_attr(not(feature = "listener"), allow(dead_code))]
 pub(crate) struct UninstallSteps {
-    /// `None` without an adoption registration: nothing was journaled or read.
+    /// `None` without an adoption registration: nothing was journaled or checked.
     pub settings: Option<SettingsRead>,
-    pub registration_revoked: Option<PathBuf>,
+    #[cfg(feature = "listener")]
+    pub registration: Option<RegistrationRevocation>,
 }
-/// The journaled provider settings one uninstall read, and what it found
+/// Witnessed outcome for one adoption registration journal removal.
+#[cfg(feature = "listener")]
+pub(crate) struct RegistrationRevocation {
+    pub path: PathBuf,
+    /// `true` when the journal file existed and was removed; `false` when already absent.
+    pub removed: bool,
+}
+/// The journaled provider settings one uninstall inspected, and what it found
 /// there. An unreadable file is an `UninstallFailure`, never one of these.
 pub(crate) struct SettingsRead {
     pub path: PathBuf,
     pub hooks: JournaledHooks,
 }
-/// Absent and removed stay distinct facts.
+/// File-absent, entries-absent, and removed stay distinct facts.
 pub(crate) enum JournaledHooks {
-    /// No journaled entry remained; nothing was written.
+    /// Provider settings file itself was absent; nothing was read or written.
+    FileAbsent,
+    /// Provider settings file was read; no journaled entry remained, nothing was written.
     AlreadyAbsent,
     /// Journaled entries were removed and the exact new bytes were read back.
     Removed,
 }
 /// Failure during one provider's uninstall, preserving any achieved settings
-/// edit and naming the exact path where the refusal occurred.
+/// observation and naming the exact path where the refusal occurred.
 #[cfg_attr(not(feature = "listener"), allow(dead_code))]
 pub(crate) struct UninstallFailure {
-    pub settings_edited: Option<PathBuf>,
+    pub settings: Option<SettingsRead>,
     pub failed_path: PathBuf,
     pub error: SeError,
 }
@@ -254,7 +264,7 @@ pub fn uninstall_for(home: &Path, kind: Kind) -> Result<Vec<PathBuf>> {
                 hooks: JournaledHooks::Removed,
             }) => vec![path],
             Some(SettingsRead {
-                hooks: JournaledHooks::AlreadyAbsent,
+                hooks: JournaledHooks::FileAbsent | JournaledHooks::AlreadyAbsent,
                 ..
             })
             | None => Vec::new(),
@@ -318,76 +328,89 @@ fn remove_registered_entries(
 pub(crate) fn uninstall_steps(
     home: &Path,
     kind: Kind,
-) -> std::result::Result<UninstallSteps, UninstallFailure> {
+) -> std::result::Result<UninstallSteps, Box<UninstallFailure>> {
     let journal = home.join(kind.journal());
-    let Some(registration) = super::read_for(home, kind).map_err(|error| UninstallFailure {
-        settings_edited: None,
-        failed_path: journal.clone(),
-        error,
+    let Some(registration) = super::read_for(home, kind).map_err(|error| {
+        Box::new(UninstallFailure {
+            settings: None,
+            failed_path: journal.clone(),
+            error,
+        })
     })?
     else {
         return Ok(UninstallSteps {
             settings: None,
-            registration_revoked: None,
+            #[cfg(feature = "listener")]
+            registration: None,
         });
     };
-    let path = registration
-        .settings
-        .to_local()
-        .map_err(|error| UninstallFailure {
-            settings_edited: None,
+    let path = registration.settings.to_local().map_err(|error| {
+        Box::new(UninstallFailure {
+            settings: None,
             failed_path: journal.clone(),
             error,
-        })?;
-    let (pin, before, mut document) = read_document(&path).map_err(|error| UninstallFailure {
-        settings_edited: None,
-        failed_path: path.clone(),
-        error,
+        })
     })?;
-    let (changed, edits) = remove_registered_entries(&mut document, &registration);
-    let hooks = if changed {
-        let write_result = (|| -> Result<()> {
-            if let Some(pin) = &pin {
-                writable(&path, pin)?;
-            }
-            if registration.layout.created_file
-                && document.as_object().is_some_and(serde_json::Map::is_empty)
-            {
-                if let Some(pin) = pin {
-                    pin.remove(digest(&before)).map_err(native)?;
-                }
-            } else {
-                write_document(&path, pin, &before, &document, &edits)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            return Err(UninstallFailure {
-                settings_edited: None,
-                failed_path: path,
-                error,
-            });
-        }
-        JournaledHooks::Removed
+    let (pin, before, mut document) = read_document(&path).map_err(|error| {
+        Box::new(UninstallFailure {
+            settings: None,
+            failed_path: path.clone(),
+            error,
+        })
+    })?;
+    let hooks = if pin.is_none() {
+        JournaledHooks::FileAbsent
     } else {
-        JournaledHooks::AlreadyAbsent
+        let (changed, edits) = remove_registered_entries(&mut document, &registration);
+        if changed {
+            let write_result = (|| -> Result<()> {
+                if let Some(pin) = &pin {
+                    writable(&path, pin)?;
+                }
+                if registration.layout.created_file
+                    && document.as_object().is_some_and(serde_json::Map::is_empty)
+                {
+                    if let Some(pin) = pin {
+                        pin.remove(digest(&before)).map_err(native)?;
+                    }
+                } else {
+                    write_document(&path, pin, &before, &document, &edits)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                return Err(Box::new(UninstallFailure {
+                    settings: None,
+                    failed_path: path,
+                    error,
+                }));
+            }
+            JournaledHooks::Removed
+        } else {
+            drop(pin);
+            JournaledHooks::AlreadyAbsent
+        }
     };
+    let observed = SettingsRead { path, hooks };
     // Revocation is independent of edited hooks: an edited command can remain
     // in the provider, but without this registration it is an inert success.
-    if let Err(error) = super::remove_for(home, kind) {
-        let settings_edited = match hooks {
-            JournaledHooks::Removed => Some(path),
-            JournaledHooks::AlreadyAbsent => None,
-        };
-        return Err(UninstallFailure {
-            settings_edited,
-            failed_path: journal,
-            error,
-        });
-    }
+    let _removed = match super::remove_for_witnessed(home, kind) {
+        Ok(removed) => removed,
+        Err(error) => {
+            return Err(Box::new(UninstallFailure {
+                settings: Some(observed),
+                failed_path: journal,
+                error,
+            }));
+        }
+    };
     Ok(UninstallSteps {
-        settings: Some(SettingsRead { path, hooks }),
-        registration_revoked: Some(journal),
+        settings: Some(observed),
+        #[cfg(feature = "listener")]
+        registration: Some(RegistrationRevocation {
+            path: journal,
+            removed: _removed,
+        }),
     })
 }
 

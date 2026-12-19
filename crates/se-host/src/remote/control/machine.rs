@@ -24,7 +24,7 @@ impl Control {
         owner: auth::VerifiedLocalOwner,
         source_host: RemoteHostId,
         deadline: &crate::client::lease::Deadline,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<BootstrapSession> {
         self.security.owner(&owner)?;
         if source_host == self.security.host() {
             return Err(SeError::invalid(
@@ -86,9 +86,7 @@ impl Control {
             secret,
             port: address.port(),
         };
-        serde_json::to_value(session).map_err(|_| {
-            SeError::invalid("machine session", "bounded protected bootstrap response")
-        })
+        Ok(session)
     }
     /// Connect the protected session's grant until the store reports it active
     /// and unexpired; an inactive grant is replaced by a fresh session record.

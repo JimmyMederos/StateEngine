@@ -15,7 +15,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
     context: &H::Context,
     input: Input,
     progress: &mut dyn FnMut(ImageProgress) -> Result<()>,
-) -> Result<se_host::OperationOutput> {
+) -> Result<se_host::remote::OwnerOutput> {
     let Input::Ready(input) = input;
     input.validate()?;
     let OwnerInput::Add {
@@ -66,6 +66,7 @@ pub(crate) fn execute<H: OwnerCommands + 'static>(
                 cancelled.clone(),
             )
             .await
+            .map(|output| se_host::remote::OwnerOutput::Plain(Box::new(output)))
         };
         tokio::pin!(pairing);
         tokio::pin!(interrupted);
@@ -113,7 +114,8 @@ pub(crate) async fn bounded_request<H: OwnerCommands + 'static>(
         host.execute_owner_bounded(home, no_color, json, Input::Ready(input), bound)
     })
     .await
-    .map_err(|_| SeError::invalid("remote setup admission", "a joined native Owner request"))?
+    .map_err(|_| SeError::invalid("remote setup admission", "a joined native Owner request"))??
+    .into_plain()
 }
 
 pub(crate) fn interruption() -> Result<impl std::future::Future<Output = Result<()>>> {

@@ -525,7 +525,6 @@ fn integration(
 pub fn uninstall(
     home: &Path,
 ) -> std::result::Result<Vec<IntegrationEffect>, (Vec<IntegrationEffect>, SeError)> {
-    use super::settings::{JournaledHooks, SettingsRead};
     // One observation time, read before any edit: a clock failure refuses
     // with nothing changed, and no achieved effect can go unreported later.
     let observed_at = match now_us().and_then(receipt::timestamp) {
@@ -536,24 +535,20 @@ pub fn uninstall(
     for kind in Kind::ALL {
         match super::settings::uninstall_steps(home, kind) {
             Ok(steps) => {
-                match steps.settings {
-                    None => {}
-                    Some(SettingsRead {
-                        path,
-                        hooks: JournaledHooks::AlreadyAbsent,
-                    }) => effects.push(absent_hooks_effect(&path, kind, &observed_at)),
-                    Some(SettingsRead {
-                        path,
-                        hooks: JournaledHooks::Removed,
-                    }) => effects.push(removed_hooks_effect(&path, kind, &observed_at)),
+                if let Some(read) = steps.settings {
+                    effects.push(settings_effect(&read, kind, &observed_at));
                 }
-                if let Some(journal) = steps.registration_revoked {
-                    effects.push(revoked_registration_effect(&journal, kind, &observed_at));
+                if let Some(registration) = steps.registration {
+                    effects.push(revoked_registration_effect(
+                        &registration,
+                        kind,
+                        &observed_at,
+                    ));
                 }
             }
             Err(failure) => {
-                if let Some(path) = failure.settings_edited {
-                    effects.push(removed_hooks_effect(&path, kind, &observed_at));
+                if let Some(read) = failure.settings {
+                    effects.push(settings_effect(&read, kind, &observed_at));
                 }
                 effects.push(failed_effect(
                     &failure.failed_path,
@@ -568,50 +563,69 @@ pub fn uninstall(
     Ok(effects)
 }
 
-fn absent_hooks_effect(path: &Path, kind: Kind, observed_at: &str) -> IntegrationEffect {
+fn settings_effect(
+    read: &super::settings::SettingsRead,
+    kind: Kind,
+    observed_at: &str,
+) -> IntegrationEffect {
+    use super::settings::JournaledHooks;
+    let (action, method, detail) = match read.hooks {
+        JournaledHooks::FileAbsent => (
+            FileOutcome::AlreadyAbsent,
+            "checked provider settings path; file was already absent, nothing was read or written",
+            "Provider settings file was already absent",
+        ),
+        JournaledHooks::AlreadyAbsent => (
+            FileOutcome::AlreadyAbsent,
+            "read provider settings; no journaled entry remained, nothing was written",
+            "Unrelated hooks and edits were preserved",
+        ),
+        JournaledHooks::Removed => (
+            FileOutcome::Removed,
+            "removed exact journaled entries; preserved unrelated hooks and edits",
+            "Provider settings, permissions and running provider processes were preserved",
+        ),
+    };
     IntegrationEffect {
-        path: path.display().to_string(),
+        path: read.path.display().to_string(),
         entry: format!("{} user-started session hooks", kind.label()),
-        action: FileOutcome::AlreadyAbsent,
+        action,
         witness: Witness {
             state: WitnessState::Witnessed,
-            method: "read provider settings; no journaled entry remained, nothing was written"
-                .into(),
+            method: method.into(),
             observed_at: observed_at.into(),
-            detail: Some("Unrelated hooks and edits were preserved".into()),
+            detail: Some(detail.into()),
         },
     }
 }
 
-fn removed_hooks_effect(path: &Path, kind: Kind, observed_at: &str) -> IntegrationEffect {
+fn revoked_registration_effect(
+    registration: &super::settings::RegistrationRevocation,
+    kind: Kind,
+    observed_at: &str,
+) -> IntegrationEffect {
+    let (action, method, detail) = if registration.removed {
+        (
+            FileOutcome::Removed,
+            "native owned adoption registration removal",
+            "Adoption registration revoked; any remaining provider hooks are inert",
+        )
+    } else {
+        (
+            FileOutcome::AlreadyAbsent,
+            "checked adoption registration; file was already absent, nothing was removed",
+            "Adoption registration was already absent; any remaining provider hooks are inert",
+        )
+    };
     IntegrationEffect {
-        path: path.display().to_string(),
-        entry: format!("{} user-started session hooks", kind.label()),
-        action: FileOutcome::Removed,
-        witness: Witness {
-            state: WitnessState::Witnessed,
-            method: "removed exact journaled entries; preserved unrelated hooks and edits".into(),
-            observed_at: observed_at.into(),
-            detail: Some(
-                "Provider settings, permissions and running provider processes were preserved"
-                    .into(),
-            ),
-        },
-    }
-}
-
-fn revoked_registration_effect(path: &Path, kind: Kind, observed_at: &str) -> IntegrationEffect {
-    IntegrationEffect {
-        path: path.display().to_string(),
+        path: registration.path.display().to_string(),
         entry: format!("{} adoption registration", kind.label()),
-        action: FileOutcome::Removed,
+        action,
         witness: Witness {
             state: WitnessState::Witnessed,
-            method: "native owned adoption registration removal".into(),
+            method: method.into(),
             observed_at: observed_at.into(),
-            detail: Some(
-                "Adoption registration revoked; any remaining provider hooks are inert".into(),
-            ),
+            detail: Some(detail.into()),
         },
     }
 }
