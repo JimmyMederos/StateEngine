@@ -328,6 +328,7 @@ ops! {
     ConfigGet => ConfigGet, ConfigValueOutput, key[], ("config.get",leaf(&["config","get"]),no_mcp("Saved agent settings are inspected by the owner CLI."),Owner,false,Never,Read,Project,None,"se.config-value",ConfigValue,&["E3"]);
     ConfigSet => ConfigSet, AgentConfigReceipt, key[idempotency_key], ("config.set",leaf(&["config","set"]),no_mcp("Saved agent metadata changes are CLI operations; each key names the authority it needs."),Either,false,ConfigKey,Write,Project,HostForWrites,"se.config-receipt",ConfigReceipt,&["E3"]);
     HarnessAdd => HarnessAdd, HarnessAddOutput, key[], ("harness.add",leaf(&["harness","add"]),no_mcp("A harness descriptor chooses the program agents run; it is an owner CLI operation."),Owner,false,Never,Write,Home,None,"se.harness-add",HarnessReceipt,&["E3"]);
+    DelegationSet => DelegationSet, DelegationSetOutput, key[], ("config.delegation_set",CliExposure::None{reason:"Run `se config set delegation.allow|remote_allow|max_preset VALUE`; the owner CLI edits config.toml."},no_mcp("Delegation policy decides which agents others may start; only the owner changes it, from their own terminal."),Owner,false,Never,Write,Home,None,"se.delegation-receipt",ConfigReceipt,&["E3"]);
     HarnessList => HarnessList, HarnessListOutput, key[], ("harness.list",leaf(&["harness","list"]),no_mcp("Harness availability is a local owner CLI inspection."),Either,false,Never,Read,Home,None,"se.harness-list",HarnessList,&["E3"]);
     ConfigList => ConfigList, ConfigPageOutput, key[], ("config.list",leaf(&["config","list"]),no_mcp("Configuration is owner administration."),Owner,false,Never,Read,Home,None,"se.config-page",ConfigPage,&["J2","J3","J4","J5"]);
 }
@@ -352,7 +353,10 @@ impl AnyOp {
             || self.is_chief_routed()
             || matches!(
                 self,
-                Self::ClientWatch(_) | Self::HarnessAdd(_) | Self::MessageWait(_)
+                Self::ClientWatch(_)
+                    | Self::HarnessAdd(_)
+                    | Self::DelegationSet(_)
+                    | Self::MessageWait(_)
             )
     }
     /// The Chief of Staff's operations the host runs on attached projects.

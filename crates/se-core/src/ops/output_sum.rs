@@ -156,6 +156,7 @@ ConfigGet => ConfigGet, ConfigValueOutput;
 ConfigSet => ConfigSet, AgentConfigReceipt;
 ConfigList => ConfigList, ConfigPageOutput;
 HarnessAdd => HarnessAdd, HarnessAddOutput;
+DelegationSet => DelegationSet, DelegationSetOutput;
 HarnessList => HarnessList, HarnessListOutput;
 }
 

@@ -72,6 +72,15 @@ pub fn execute(
             )
             .await;
         }
+        if let HostedInput::Operation(se_core::ops::AnyOp::DelegationSet(input)) = admitted.input {
+            return crate::delegation_config::execute(
+                &context,
+                input,
+                &admitted.admission,
+                &deadline,
+            )
+            .await;
+        }
         if let HostedInput::Operation(se_core::ops::AnyOp::MessageWait(input)) = admitted.input {
             return crate::http::mail::wait::execute(
                 &context,

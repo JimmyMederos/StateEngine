@@ -27,6 +27,7 @@ pub mod files;
 mod first_init;
 use crate::repository::{identity as git_identity, state as git_state};
 mod harness_setup;
+mod home_config;
 #[path = "route/hook.rs"]
 mod hook;
 #[path = "route/hosted.rs"]
@@ -35,8 +36,6 @@ mod hosted;
 pub mod identity;
 #[path = "route/init.rs"]
 mod init;
-#[path = "route/init_config.rs"]
-mod init_config;
 pub(crate) mod mail_follow;
 #[path = "route/owner.rs"]
 pub mod owner;

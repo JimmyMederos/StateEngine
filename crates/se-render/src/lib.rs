@@ -227,6 +227,9 @@ fn render_control_and_session(
         (HumanKind::ConfigReceipt, AnyOutput::ConfigSet(v)) => {
             administration::config(&v.value, out)
         }
+        (HumanKind::ConfigReceipt, AnyOutput::DelegationSet(v)) => {
+            administration::delegation(&v.value, out)
+        }
         (HumanKind::ConfigValue, AnyOutput::ConfigGet(v)) => {
             administration::config_value(&v.value, out)
         }

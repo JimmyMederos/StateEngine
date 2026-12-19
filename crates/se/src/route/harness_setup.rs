@@ -1,26 +1,17 @@
 //! Harness descriptors in `config.toml`: prepare a catalogue choice from an
 //! existing installation before setup writes, list available harnesses, or
 //! register an owner's own protocol agent (directly or live through the host).
-use super::{
-    execute,
-    files::{DirectLease, Files},
-    init_config, owner, setup,
-};
+use super::{files::Files, home_config};
 use crate::{bootstrap::Bootstrap, config::Origin};
 use se_config::config_policy::{
     ConfigFile,
     harness::{Driver, HarnessDescriptor, PermissionChoice},
 };
 use se_core::{
-    ops::{
-        AnyOp, AnyOutput, CliSelections, HarnessAdd, HarnessAddOutput, ProjectInit,
-        inputs::Validate, receipt,
-    },
+    ops::{AnyOp, AnyOutput, HarnessAdd, HarnessAddOutput, ProjectInit, inputs::Validate},
     scope,
-    store_error::store_error,
 };
-use se_store::{LeaseIdentity, LeaseMode};
-use se_types::{Detail, Provider, Read, Result, SeError};
+use se_types::{Provider, Result, SeError};
 use std::collections::BTreeMap;
 
 pub(super) fn prepare(cx: &Bootstrap, input: &ProjectInit) -> Result<ConfigFile> {
@@ -65,7 +56,7 @@ pub(super) fn prepare_direct_agent_harness(
     };
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let (observed, prior) = init_config::load_observed_config(&mut pin)?;
+    let (observed, prior) = home_config::load_observed_config(&mut pin)?;
     let Some((updated, descriptor)) =
         se_host::harness_setup::live::prepare_preset(&observed, harness, provider, Some(&path))?
     else {
@@ -73,7 +64,7 @@ pub(super) fn prepare_direct_agent_harness(
     };
     let bytes =
         se_host::harness_setup::live::encode_preset_update(&prior, &updated, harness, &descriptor)?;
-    init_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
+    home_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
     Ok(updated)
 }
 
@@ -112,16 +103,22 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
         .harnesses
         .insert(input.name.clone(), descriptor.clone());
     resolve_command(&proposed, &input.name)?;
-    let observed_owner = authorize(cx, None)?;
-    let Some(lease) = try_exclusive_home(cx)? else {
-        return forward_live_add(cx, input, &observed_owner);
+    let observed_owner = home_config::authorize(cx, None, "harness.add")?;
+    let Some(lease) = home_config::try_exclusive_home(cx)? else {
+        return home_config::forward_live(
+            cx,
+            AnyOp::HarnessAdd(input),
+            &observed_owner,
+            "harness registration",
+            "se harness add",
+        );
     };
-    authorize(cx, Some(&lease.files))?;
+    home_config::authorize(cx, Some(&lease.files), "harness.add")?;
     let files = &lease.files;
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("harness configuration", &e.to_string()))?;
-    let (observed, prior) = init_config::load_observed_config(&mut pin)?;
-    init_config::observed_matches_bootstrap(&observed, cx)?;
+    let (observed, prior) = home_config::load_observed_config(&mut pin)?;
+    home_config::observed_matches_bootstrap(&observed, cx)?;
     let text = match &prior {
         Some(bytes) => std::str::from_utf8(bytes)
             .map_err(|_| SeError::invalid("configuration", "UTF-8 TOML"))?
@@ -152,7 +149,7 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
             "the edited file decodes to a different descriptor; nothing was written",
         ));
     }
-    init_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
+    home_config::publish_bytes(&path, pin, files, prior.as_deref(), bytes.as_bytes())?;
     Ok(HarnessAddOutput {
         name: input.name,
         command: input.command,
@@ -162,68 +159,6 @@ pub(super) fn add(cx: &Bootstrap, input: HarnessAdd) -> Result<AnyOutput> {
         configuration: path.display().to_string(),
     }
     .into())
-}
-
-fn authorize(cx: &Bootstrap, files: Option<&Files>) -> Result<owner::FileOwner> {
-    let before = setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?;
-    let observed = match &before {
-        setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
-        setup::Setup::Present(reader) => {
-            let opened;
-            let files = match files {
-                Some(files) => files,
-                None => {
-                    opened = Files::open(&cx.home).map_err(|e| store_error(&e))?;
-                    &opened
-                }
-            };
-            owner::from_inventory(&owner::inventory(reader, files)?)?
-        }
-    };
-    observed.authorize(
-        "harness.add",
-        observed.os_owner(),
-        cx.session.is_some(),
-        false,
-    )?;
-    Ok(observed)
-}
-
-fn forward_live_add(
-    cx: &Bootstrap,
-    input: HarnessAdd,
-    observed_owner: &owner::FileOwner,
-) -> Result<AnyOutput> {
-    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
-    if let Read::Present { value: endpoint } = execute::endpoint(&files)? {
-        let credential = execute::credential(cx, &files)?;
-        let options = execute::forwarding_options(cx, &files, &endpoint)?;
-        return crate::ipc::forward(
-            &endpoint,
-            credential,
-            AnyOp::HarnessAdd(input),
-            &CliSelections::default(),
-            Some(observed_owner.native_observation()),
-            &options,
-        );
-    }
-    Err(SeError::new(Detail::StateConflict(
-        se_types::details::StateConflict {
-            subject: "harness registration".into(),
-            reason: "another setup or removal holds this home's lease".into(),
-            next_step: "Wait for that operation to finish, then retry se harness add".into(),
-        },
-    )))
-}
-
-fn try_exclusive_home(cx: &Bootstrap) -> Result<Option<DirectLease>> {
-    let files = Files::create(&cx.home).map_err(|e| store_error(&e))?;
-    let identity = LeaseIdentity {
-        store: None,
-        generation: 1,
-        mode: LeaseMode::DirectClient,
-    };
-    DirectLease::acquire_setup(files, identity).map_err(|e| store_error(&e))
 }
 
 fn identity(descriptor: &HarnessDescriptor) -> Result<serde_json::Value> {

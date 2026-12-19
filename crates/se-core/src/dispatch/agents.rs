@@ -99,9 +99,26 @@ pub(super) fn plan_captain_clear<R: Snapshot>(
 }
 
 pub(super) fn plan_config_get<R: Snapshot>(
+    kernel: &Kernel,
     input: crate::ops::ConfigGet,
     cx: &mut Cx<'_, R>,
 ) -> Result<PlanStep> {
+    if input.key.starts_with("delegation.") {
+        let configuration = kernel.configuration.as_ref().ok_or_else(|| {
+            scope::unreadable(
+                "configuration",
+                "adapter-resolved ConfigFile must be bound using Kernel::with_configuration",
+            )
+        })?;
+        return Ok(OpStep::Complete(
+            crate::ops::config_listing::get_delegation(
+                configuration,
+                kernel.config_origin.as_deref(),
+                input,
+            )?
+            .into(),
+        ));
+    }
     Ok(OpStep::Complete(
         crate::ops::agent_config::get(input, cx)?.into(),
     ))

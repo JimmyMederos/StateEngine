@@ -103,7 +103,7 @@ fn decode_leaf(
     decode_session(name, m)?
         .or(decode_meta(name, m, path)?)
         .or(decode_agent(name, m, common, key)?)
-        .or(decode_config(name, m, key)?)
+        .or(decode_config(name, m, common, key)?)
         .or(decode_project(name, m, path, key)?)
         .or(decode_store(name, m, key)?)
         .or(decode_history(name, m)?)
@@ -312,9 +312,27 @@ fn decode_delegate_start(
 fn decode_config(
     name: &str,
     m: &ArgMatches,
+    common: &CommonArgs,
     key: &impl Fn() -> Result<IdempotencyKey>,
 ) -> Result<Option<AnyOp>> {
     let op = match name {
+        // `[delegation]` is home-wide owner policy in config.toml, not a
+        // saved agent record: its own owner-only operation edits the file.
+        "config.set"
+            if text(m, "setting_key").is_some_and(|key| key.starts_with("delegation.")) =>
+        {
+            if common.project.is_some() {
+                return Err(unknown_flag(
+                    "--project",
+                    "config.set",
+                    "[delegation] settings apply to the whole machine, not a project; run it without --project",
+                ));
+            }
+            AnyOp::DelegationSet(DelegationSet {
+                setting: DelegationSetting::from_key(&required(m, "setting_key")?)?,
+                value: required(m, "setting_value")?,
+            })
+        }
         "config.get" => AnyOp::ConfigGet(ConfigGet {
             key: required(m, "setting_key")?,
             origin: flag(m, "origin"),

@@ -60,26 +60,43 @@ pub fn init(
         &value.next,
         out,
     )?;
+    let command = |setting: &str, set_to: &str| {
+        let mut argv = vec!["se".to_owned()];
+        if let Some(h) = hint_home {
+            argv.extend(["--home".to_owned(), h.to_owned()]);
+        }
+        argv.extend([
+            "config".to_owned(),
+            "set".to_owned(),
+            setting.to_owned(),
+            set_to.to_owned(),
+        ]);
+        se_core::ops::AgentCommand::from_argv(argv).map(|c| {
+            if value.next.text.starts_with("In cmd.exe, ") {
+                c.for_cmd().unwrap_or(c)
+            } else {
+                c
+            }
+            .command
+        })
+    };
     let setting = format!("agent.{}.can-create", value.agent.name);
-    let mut argv = vec!["se".to_owned()];
-    if let Some(h) = hint_home {
-        argv.extend(["--home".to_owned(), h.to_owned()]);
-    }
-    argv.extend([
-        "config".to_owned(),
-        "set".to_owned(),
-        setting.clone(),
-        "true".to_owned(),
-    ]);
-    let cmd = se_core::ops::AgentCommand::from_argv(argv)
-    .map(|c| if value.next.text.starts_with("In cmd.exe, ") { c.for_cmd().unwrap_or(c) } else { c }.command);
-    let action = cmd.map_or_else(
+    let action = command(&setting, "true").map_or_else(
         || format!("set {setting} = true for this home"),
         |c| format!("run: {c}"),
     );
+    let allowed = value
+        .agent
+        .harness
+        .as_deref()
+        .unwrap_or(value.agent.provider.id());
+    let allow = command("delegation.allow", allowed).map_or_else(
+        || format!("list {allowed} in [delegation].allow in config.toml"),
+        |c| format!("allow what it may start (replaces existing list): {c}"),
+    );
     writeln!(
         out,
-        "To let {} delegate temporary agents, {action} and configure [delegation].allow in config.toml",
+        "To let {} delegate temporary agents, {action}, then {allow}",
         value.agent.name
     )?;
     Ok(())

@@ -47,6 +47,8 @@ pub fn key_metadata(key: &str) -> Result<ConfigKeyMeta> {
     let authority = match parts.as_slice() {
         ["launch", "provider"] | ["providers", "claude" | "codex" | "grapt" | "secode" | "acp", "model"] => AnyCaller,
         ["default_project"] | ["launch", "terminal"] | ["atlas", "enabled" | "hooks"] => Owner,
+        // Who agents may start: changed only by the verified owner outside every agent tree.
+        ["delegation", "allow" | "remote_allow" | "max_preset"] => Owner,
         ["profiles", name, "network"] if !name.is_empty() => Owner,
         ["runtime", "listen_port" | "blocking_jobs" | "mail_wake_interval_seconds" | "captain_nudge_idle_seconds" | "captain_nudge_attempts"] | ["capture", "enabled"] => HumanTerminal,
         ["providers", "claude" | "codex" | "grapt" | "secode" | "acp", "command" | "profile"] | ["providers", "grapt" | "secode", "seed_profile"] => HumanTerminal,

@@ -1,11 +1,24 @@
-//! Persist the initial listener choice through the shared native file adapter.
-//! A competing edit refuses its original digest rather than replacing new data.
-use super::files::Files;
+//! Owner edits of the state home's `config.toml` through the shared native
+//! file adapter: the initial listener choice, `se harness add` and
+//! `se config set delegation.*`. A competing edit refuses its original digest
+//! rather than replacing new data. An owner edit needs the verified owner
+//! outside every StateEngine agent tree and the home's exclusive lease; while
+//! a live host holds that lease, the call is forwarded so the host edits under
+//! its own configuration lock and reloads what it wrote.
+use super::{
+    execute,
+    files::{DirectLease, Files},
+    owner, setup,
+};
 use crate::{bootstrap::Bootstrap, config::Origin};
 use se_config::config_policy::ConfigFile;
-use se_core::{scope, store_error::store_error};
-use se_store::StateFiles;
-use se_types::{Result, SeError};
+use se_core::{
+    ops::{AnyOp, AnyOutput, CliSelections, DelegationSet, inputs::Validate, receipt},
+    scope,
+    store_error::store_error,
+};
+use se_store::{LeaseIdentity, LeaseMode, StateFiles};
+use se_types::{Detail, Read, Result, SeError};
 use sha2::{Digest, Sha256};
 
 /// The largest configuration setup reads back. A replacement is refused at this
@@ -176,4 +189,107 @@ pub(super) fn publish_bytes(
         ));
     }
     Ok(())
+}
+
+/// `se config set delegation.KEY VALUE`: validate the whole edited file, then
+/// publish it under the home lease, or forward to the live host.
+pub(super) fn set_delegation(cx: &Bootstrap, input: DelegationSet) -> Result<AnyOutput> {
+    input.validate()?;
+    let path = match &cx.config.origin {
+        Origin::File(path) => path.clone(),
+        Origin::BuiltIn => cx.home.join("config.toml"),
+    };
+    let observed_owner = authorize(cx, None, "config.set")?;
+    let Some(lease) = try_exclusive_home(cx)? else {
+        return forward_live(
+            cx,
+            AnyOp::DelegationSet(input),
+            &observed_owner,
+            "delegation setting",
+            "se config set",
+        );
+    };
+    authorize(cx, Some(&lease.files), "config.set")?;
+    let mut pin = se_proc::OwnedFile::open(&path)
+        .map_err(|e| scope::unreadable("delegation configuration", &e.to_string()))?;
+    let (observed, prior) = load_observed_config(&mut pin)?;
+    observed_matches_bootstrap(&observed, cx)?;
+    let edited = se_host::delegation_config::edit(prior.as_deref(), &observed, &input, &path)?;
+    if edited.changed {
+        publish_bytes(
+            &path,
+            pin,
+            &lease.files,
+            prior.as_deref(),
+            edited.bytes.as_bytes(),
+        )?;
+    }
+    Ok(edited.output(&input, &path).into())
+}
+
+/// The owner check every home configuration edit shares: OS owner, outside
+/// every managed agent tree, and no `SE_SESSION`.
+pub(super) fn authorize(
+    cx: &Bootstrap,
+    files: Option<&Files>,
+    operation: &str,
+) -> Result<owner::FileOwner> {
+    let before = setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?;
+    let observed = match &before {
+        setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
+        setup::Setup::Present(reader) => {
+            let opened;
+            let files = match files {
+                Some(files) => files,
+                None => {
+                    opened = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+                    &opened
+                }
+            };
+            owner::from_inventory(&owner::inventory(reader, files)?)?
+        }
+    };
+    observed.authorize(operation, observed.os_owner(), cx.session.is_some(), false)?;
+    Ok(observed)
+}
+
+/// The live host holds the home lease: send it the call with this owner's
+/// native observation, or refuse while setup or removal holds the lease.
+pub(super) fn forward_live(
+    cx: &Bootstrap,
+    op: AnyOp,
+    observed_owner: &owner::FileOwner,
+    subject: &str,
+    command: &str,
+) -> Result<AnyOutput> {
+    let files = Files::open(&cx.home).map_err(|e| store_error(&e))?;
+    if let Read::Present { value: endpoint } = execute::endpoint(&files)? {
+        let credential = execute::credential(cx, &files)?;
+        let options = execute::forwarding_options(cx, &files, &endpoint)?;
+        return crate::ipc::forward(
+            &endpoint,
+            credential,
+            op,
+            &CliSelections::default(),
+            Some(observed_owner.native_observation()),
+            &options,
+        );
+    }
+    Err(SeError::new(Detail::StateConflict(
+        se_types::details::StateConflict {
+            subject: subject.into(),
+            reason: "another setup or removal holds this home's lease".into(),
+            next_step: format!("Wait for that operation to finish, then retry {command}"),
+        },
+    )))
+}
+
+pub(super) fn try_exclusive_home(cx: &Bootstrap) -> Result<Option<DirectLease>> {
+    let files = Files::create(&cx.home).map_err(|e| store_error(&e))?;
+    let identity = LeaseIdentity {
+        store: None,
+        generation: 1,
+        mode: LeaseMode::DirectClient,
+    };
+    DirectLease::acquire_setup(files, identity).map_err(|e| store_error(&e))
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use super::config_reload::CONFIG_LIMIT;
 use crate::state_files::Files;
 
-pub(super) fn load_observed_config(
+pub(crate) fn load_observed_config(
     pin: &mut Option<se_proc::OwnedFile>,
 ) -> Result<(ConfigFile, Option<Vec<u8>>)> {
     let prior = pin
@@ -30,7 +30,7 @@ pub(super) fn load_observed_config(
     Ok((observed, prior))
 }
 
-pub(super) fn publish_bytes(
+pub(crate) fn publish_bytes(
     state_dir: &Path,
     path: &Path,
     pin: Option<se_proc::OwnedFile>,

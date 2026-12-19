@@ -496,15 +496,15 @@ fn input_command_store(name: &str, c: Command) -> Command {
 fn input_command_config(name: &str, c: Command) -> Command {
     match name {
         "config.get" => c
-            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window"))
+            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, delegation.remote_allow or delegation.max_preset"))
             .arg(toggle("origin").help("Report where the value comes from")),
         "config.list" => c
             .arg(toggle("origin").help("Report where the settings come from"))
             .arg(value("limit").default_value("100").help("Maximum settings rows in this page"))
             .arg(value("cursor").help("Cursor from a previous page of this same read")),
         "config.set" => {
-            c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window. Edit permission profiles directly in your state home's config.toml."))
-                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create"))
+            c.arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, agent.<AGENT>.profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or, Owner only, delegation.allow, delegation.remote_allow or delegation.max_preset in config.toml. Edit permission profiles directly in your state home's config.toml."))
+                .arg(positional("setting_value", 2, true).help("Model/provider/endpoint/effort string, positive context token count, null to inherit, an existing permission profile, or true/false for can-create. delegation.allow/remote_allow: comma-separated PROVIDER or PROVIDER:PROFILE entries (such as claude,codex:worker) replacing the list, or none to clear; delegation.max_preset: locked, default, full or none"))
         }
         "harness.add" => c
             .arg(positional("harness_name", 1, true).help("New harness name: 1..64 letters, digits, underscore or hyphen"))
