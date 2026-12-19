@@ -3,6 +3,7 @@
 pub(crate) use super::correlate::{
     CorrelatedTool, FrameLabel, correlate_tool_call, frame_label_claim, inspect_correlated_targets,
 };
+use super::correlate::{agreed_alias, is_foreign_qualified_mcp};
 use super::failure;
 use crate::tool_capture::summary as describe;
 pub(crate) use describe::sanitize_summary;
@@ -522,7 +523,7 @@ fn cancelled() -> Value {
 // adapter-written evidence naming it counts, never a decoy `stateengine` server,
 // and model-supplied `rawInput` is read only for `call_mcp_tool`.
 const SERVER_PREFIX: &str = "stateengine_";
-const QUALIFIERS: [(&str, &str); 5] = [
+pub(super) const QUALIFIERS: [(&str, &str); 5] = [
     ("mcp__", "__"),
     ("mcp_", "_"),
     ("", "/"),
@@ -615,7 +616,7 @@ pub(crate) enum LabelClaim {
     OwnServer,
     /// The `call_mcp_tool` dispatcher; target server comes from `rawInput`.
     Dispatcher,
-    /// Decoy `"stateengine"` or any other `mcp__<other>__<tool>` server.
+    /// Decoy `"stateengine"` or any foreign qualified MCP server.
     ForeignMcp,
     Other,
 }
@@ -626,21 +627,11 @@ pub(crate) fn label_claim(raw: &str, own: Option<&str>) -> LabelClaim {
         LabelClaim::Dispatcher
     } else if own.is_some_and(|own| is_qualified_by(raw, own)) {
         LabelClaim::OwnServer
-    } else if is_qualified_by(raw, "stateengine") || is_other_mcp_double_underscore(raw, own) {
+    } else if is_qualified_by(raw, "stateengine") || is_foreign_qualified_mcp(raw, own) {
         LabelClaim::ForeignMcp
     } else {
         LabelClaim::Other
     }
-}
-
-fn is_other_mcp_double_underscore(raw: &str, own: Option<&str>) -> bool {
-    let Some(rest) = raw.strip_prefix("mcp__") else {
-        return false;
-    };
-    let Some((server, tool)) = rest.split_once("__") else {
-        return false;
-    };
-    !server.is_empty() && !tool.trim().is_empty() && own != Some(server)
 }
 
 /// Adapter-written `_meta` identity: `Some(true)` names exact `own`, `Some(false)`
@@ -673,22 +664,19 @@ pub(crate) fn meta_mcp_verdict(
 }
 
 pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
-    let get = |a, b| raw.get(a).or_else(|| raw.get(b)).and_then(Value::as_str);
     Some((
-        get("ServerName", "server_name")?,
-        get("ToolName", "tool_name")?,
+        agreed_alias(raw, "ServerName", "server_name")??,
+        agreed_alias(raw, "ToolName", "tool_name")??,
     ))
 }
 
 fn meta_server_verdict(obj: &serde_json::Map<String, Value>, own: Option<&str>) -> Option<bool> {
-    let server = obj.get("server").or_else(|| obj.get("server_name"))?;
-    let Some(own) = own.filter(|own| server.as_str() == Some(*own)) else {
+    let server = agreed_alias(obj, "server", "server_name")?;
+    let Some(own) = own.filter(|own| server == Some(*own)) else {
         return Some(false);
     };
-    let tool = obj.get("tool").or_else(|| obj.get("tool_name"));
-    Some(tool.is_none_or(|v| {
-        v.as_str()
-            .is_some_and(|s| is_bare_stateengine_tool(s) || is_qualified_by(s, own))
+    Some(agreed_alias(obj, "tool", "tool_name").is_none_or(|tool| {
+        tool.is_some_and(|s| is_bare_stateengine_tool(s) || is_qualified_by(s, own))
     }))
 }
 
@@ -745,7 +733,7 @@ fn is_hex8(raw: &str) -> bool {
     raw.len() == 8 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_bare_stateengine_tool(raw: &str) -> bool {
+pub(super) fn is_bare_stateengine_tool(raw: &str) -> bool {
     let candidate = raw.trim();
     candidate.len() > SERVER_PREFIX.len()
         && candidate.starts_with(SERVER_PREFIX)
