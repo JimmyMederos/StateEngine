@@ -238,13 +238,11 @@ impl AcpHarness {
                 session.mark_configured_cline()?;
             } else if name.eq_ignore_ascii_case("amp") {
                 session.mark_configured_amp()?;
+            } else if name.eq_ignore_ascii_case("antigravity") {
+                session.mark_configured_antigravity()?;
             }
         }
-        let server_name = if session.is_copilot()? {
-            format!("stateengine_{:08x}", uuid::Uuid::new_v4().as_u128() as u32)
-        } else {
-            "stateengine".to_owned()
-        };
+        let server_name = crate::acp::per_launch_server_name();
         let servers = self.attach_servers(request, http_mcp, &server_name)?;
         let replay = attach_replay(request)?;
         let auth_methods = session.auth_methods()?;

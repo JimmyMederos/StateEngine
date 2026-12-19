@@ -131,6 +131,7 @@ struct State {
     handshake: Handshake,
     agent_name: Option<String>,
     configured_manual: Option<ManualApprovalKind>,
+    configured_antigravity: bool,
     allow_permission_bypass: bool,
     auth_remedy: Option<&'static str>,
     auth_methods: Vec<String>,
@@ -203,6 +204,15 @@ impl State {
                 .agent_name
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case("amp-acp")),
+        }
+    }
+    fn server_match_mode(&self) -> crate::acp::permission::ServerMatchMode {
+        if self.is_copilot_agent() {
+            crate::acp::permission::ServerMatchMode::CopilotOpeningOnly
+        } else if self.configured_antigravity && self.configured_manual.is_none() {
+            crate::acp::permission::ServerMatchMode::AntigravityDispatcherSuffix
+        } else {
+            crate::acp::permission::ServerMatchMode::Exact
         }
     }
     fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
@@ -318,6 +328,12 @@ impl Session {
         state.configured_manual = Some(ManualApprovalKind::AmpLocalDefault);
         Ok(())
     }
+    pub fn mark_configured_antigravity(&self) -> Result<()> {
+        let mut state = self.lock()?;
+        ready(&state)?;
+        state.configured_antigravity = true;
+        Ok(())
+    }
 
     pub fn set_auth_remedy(&self, remedy: &'static str) -> Result<()> {
         let mut state = self.lock()?;
@@ -326,11 +342,6 @@ impl Session {
         Ok(())
     }
 
-    pub fn is_copilot(&self) -> Result<bool> {
-        let state = self.lock()?;
-        ready(&state)?;
-        Ok(state.is_copilot_agent())
-    }
     /// The latest `usage_update`, without copying the rest of the observation.
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
         Ok(self

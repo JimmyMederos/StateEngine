@@ -2,11 +2,22 @@
 //! harness: the saved profile, never a harness's own suggestion, answers each
 //! permission request.
 #![cfg(feature = "listener")]
+#[path = "support/acp_fake_io.rs"]
+mod acp_fake_io;
+
+use acp_fake_io::{Check, FakeIo, TempDirGuard, cx};
 use se_config::config_policy::{
-    Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile,
+    Approval, ApprovalMode, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile,
 };
-use se_harness::acp::{PermissionPolicy, WorkspaceCheck};
+use se_harness::{
+    ProviderTransport,
+    acp::{
+        Connection, OpenAuth, OpenRequest, PermissionPolicy, ServerMatchMode, Session,
+        WorkspaceAccess, WorkspaceCheck,
+    },
+};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 fn policy(
     sandbox: EffectiveSandbox,
@@ -93,80 +104,281 @@ fn presets_answer_protocol_permissions_like_every_harness() {
     assert!(bypass.decide(&tool("fetch")).is_ok());
 }
 
-/// Protects: StateEngine's own MCP tools are allowed under Locked, Default,
-/// and Full presets across ACP harnesses (Antigravity `call_mcp_tool`,
-/// `mcp__stateengine__*`, `mcp_stateengine_*`, `stateengine_*`), while
-/// third-party MCP servers, unrelated `"other"` tools, and spoofed execute
-/// titles remain refused under Locked (and non-StateEngine `"other"` stays
-/// refused under Default).
+/// The per-launch server name StateEngine attached for these fixtures.
+const OWN: &str = "stateengine_0f1e2d3c";
+
+/// Every shape ACP harnesses use to name an MCP server's tool, for `server`.
+fn mcp_calls(server: &str) -> Vec<Value> {
+    vec![
+        json!({
+            "toolCallId": "agy-execute", "kind": "execute", "name": "call_mcp_tool",
+            "title": "MCP Tool stateengine_whoami",
+            "rawInput": {"ServerName": server, "ToolName": "stateengine_whoami", "Arguments": {}}
+        }),
+        json!({
+            "toolCallId": "agy-other", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": server, "ToolName": "stateengine_whoami", "Arguments": {}}
+        }),
+        json!({
+            "toolCallId": "agy-snake", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"server_name": server, "tool_name": "stateengine_msg_send"}
+        }),
+        json!({"toolCallId": "gemini-label", "kind": "other", "title": format!("mcp_{server}_stateengine_msg_send")}),
+        json!({"toolCallId": "slash-label", "kind": "other", "title": format!("{server}/stateengine_msg_send")}),
+        json!({
+            "toolCallId": "claude-meta", "kind": "other", "title": format!("mcp__{server}__stateengine_whoami"),
+            "_meta": {"claudeCode": {"toolName": format!("mcp__{server}__stateengine_whoami")}}
+        }),
+        json!({
+            "toolCallId": "mcp-meta", "kind": "other", "title": "stateengine_whoami",
+            "_meta": {"mcp": {"server": server, "tool": "stateengine_whoami"}}
+        }),
+        json!({
+            "toolCallId": "gemini-meta", "kind": "other", "title": "stateengine_msg_read",
+            "_meta": {"gemini-cli": {"mcp": {"server_name": server, "tool_name": "stateengine_msg_read"}}}
+        }),
+    ]
+}
+
+/// Protects: a call naming the session's own per-launch StateEngine MCP server
+/// is allowed under Locked, Default and Full for every ACP harness shape, while
+/// the same shapes naming a decoy `stateengine` server, another per-launch-like
+/// name, or no attached server at all stay refused under Locked and Default.
 #[test]
-fn stateengine_mcp_tools_allowed_while_other_tools_stay_refused() {
+fn only_the_attached_stateengine_mcp_server_is_allowed_under_every_preset() {
     use EffectiveSandbox::{ReadOnly, WorkspaceWrite};
     let default = policy(WorkspaceWrite, Approval::Never, Preset::Default, false);
     let locked = policy(ReadOnly, Approval::OnRequest, Preset::Locked, false);
     let full = policy(WorkspaceWrite, Approval::Never, Preset::Full, false);
 
-    let allowed_calls = [
-        json!({
-            "toolCallId": "agy-real-execute-suffixed",
-            "kind": "execute",
-            "name": "call_mcp_tool",
-            "title": "MCP Tool stateengine_whoami",
-            "rawInput": {
-                "ServerName": "stateengine_d5ab74ab",
-                "ToolName": "stateengine_whoami",
-                "Arguments": {}
-            }
-        }),
-        json!({
-            "toolCallId": "agy-1",
-            "kind": "other",
-            "title": "call_mcp_tool",
-            "rawInput": {
-                "ServerName": "stateengine",
-                "ToolName": "stateengine_whoami",
-                "Arguments": {}
-            }
-        }),
-        json!({
-            "toolCallId": "agy-2",
-            "kind": "other",
-            "title": "call_mcp_tool",
-            "rawInput": {
-                "server_name": "stateengine",
-                "tool_name": "stateengine_msg_send"
-            }
-        }),
-        json!({
-            "toolCallId": "agy-3",
-            "kind": "other",
-            "title": "mcp_stateengine_stateengine_msg_send",
-            "rawInput": {}
-        }),
-        json!({
-            "toolCallId": "claude-1",
-            "kind": "other",
-            "title": "mcp__stateengine__stateengine_whoami",
-            "_meta": {"claudeCode": {"toolName": "mcp__stateengine__stateengine_whoami"}}
-        }),
-        json!({
-            "toolCallId": "mcp-meta-1",
-            "kind": "other",
-            "title": "stateengine_whoami",
-            "_meta": {"mcp": {"server": "stateengine", "tool": "stateengine_whoami"}}
-        }),
-        json!({
-            "toolCallId": "gemini-mcp-se",
-            "kind": "other",
-            "title": "stateengine_msg_read",
-            "_meta": {"gemini-cli": {"mcp": {"server_name": "stateengine", "tool_name": "stateengine_msg_read"}}}
-        }),
-    ];
-    for call in &allowed_calls {
-        assert!(default.decide(call).is_ok(), "default must allow {call}");
-        assert!(locked.decide(call).is_ok(), "locked must allow {call}");
-        assert!(full.decide(call).is_ok(), "full must allow {call}");
+    for call in &mcp_calls(OWN) {
+        assert!(
+            default.decide_for_attached_server(call, OWN).is_ok(),
+            "default must allow {call}"
+        );
+        assert!(
+            locked.decide_for_attached_server(call, OWN).is_ok(),
+            "locked must allow {call}"
+        );
+        assert!(
+            full.decide_for_attached_server(call, OWN).is_ok(),
+            "full must allow {call}"
+        );
+        assert!(
+            locked.decide(call).is_err(),
+            "no attached server: locked must refuse {call}"
+        );
+        // Default allows a non-command `execute` call natively, whatever its server.
+        if call["kind"] == "other" {
+            assert!(
+                default.decide(call).is_err(),
+                "no attached server: default must refuse {call}"
+            );
+        }
     }
+    for decoy in [
+        "stateengine",
+        "stateengine_deadbeef",
+        "stateengine_0f1e2d3",
+        "stateengine_0f1e2d3c0",
+    ] {
+        for call in &mcp_calls(decoy) {
+            assert!(
+                locked.decide_for_attached_server(call, OWN).is_err(),
+                "locked must refuse {call}"
+            );
+            if call["kind"] == "other" {
+                assert!(
+                    default.decide_for_attached_server(call, OWN).is_err(),
+                    "default must refuse {call}"
+                );
+            }
+        }
+    }
+    // An attached name StateEngine never generates matches nothing.
+    for call in &mcp_calls("stateengine") {
+        assert!(
+            locked
+                .decide_for_attached_server(call, "stateengine")
+                .is_err(),
+            "{call}"
+        );
+    }
+}
+
+/// Initialize `agent`, open a session that attaches `OWN` when `attach`, and
+/// start one prompt so permission requests have a turn to belong to.
+async fn open_prompting_session(
+    agent: &str,
+    preset: Preset,
+    attach: bool,
+    cwd: &str,
+) -> Check<(Arc<FakeIo>, tokio::task::JoinHandle<se_types::Result<u64>>)> {
+    let io = FakeIo::new();
+    let (connection, incoming) = Connection::open(
+        io.clone(),
+        ProviderTransport::console(),
+        se_types::Generation::new(1)?,
+    )
+    .await;
+    let policy = PermissionPolicy::Preset(LaunchPermissions {
+        preset,
+        network: false,
+        approval: ApprovalMode::NonInteractive,
+    });
+    let session = Session::retain(
+        connection,
+        incoming,
+        policy,
+        WorkspaceAccess::ReadWrite,
+        Arc::new(|| Box::pin(async { false })),
+    )
+    .await;
+    let init = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move { session.initialize(cx()?).await }
+    });
+    let req = io.write(0).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {"mcpCapabilities": {"http": true}},
+        "authMethods": [],
+        "agentInfo": {"name": agent, "version": "1.0.0"}
+    }}))?;
+    init.await??;
+    let servers = if attach {
+        vec![json!({"type": "http", "name": OWN, "url": "http://127.0.0.1:9/mcp", "headers": []})]
+    } else {
+        Vec::new()
+    };
+    let open = tokio::spawn({
+        let session = Arc::clone(&session);
+        let cwd = cwd.to_owned();
+        async move {
+            let request = OpenRequest {
+                cwd: &cwd,
+                mcp_servers: servers,
+                previous: None,
+                required_mode: "",
+                unadvertised_http_mcp: false,
+                auth_method: OpenAuth::None,
+            };
+            session.open_with_request(request, cx()?).await
+        }
+    });
+    let req = io.write(1).await?;
+    assert_eq!(req["method"], "session/new");
+    io.emit(json!({"jsonrpc": "2.0", "id": req["id"], "result": {"sessionId": "s1"}}))?;
+    open.await??;
+    let prompt = tokio::spawn(async move { session.prompt("k1".into(), "go".into(), cx()?).await });
+    assert_eq!(io.write(2).await?["method"], "session/prompt");
+    Ok((io, prompt))
+}
+
+/// Emit `update` as an opening `tool_call` and a permission request carrying
+/// `request`, and return the option StateEngine chose.
+async fn answer(io: &FakeIo, index: usize, update: Value, request: Value) -> Check<String> {
+    let mut update = update;
+    update["sessionUpdate"] = json!("tool_call");
+    io.emit(json!({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": "s1", "update": update}}))?;
+    io.emit(
+        json!({"jsonrpc": "2.0", "id": 900 + index, "method": "session/request_permission",
+        "params": {"sessionId": "s1", "toolCall": request, "options": [
+            {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+        ]}}),
+    )?;
+    let response = io.write(index).await?;
+    assert_eq!(response["id"], 900 + index);
+    Ok(response["result"]["outcome"]["optionId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// Protects: every ACP harness, not only Copilot, auto-approves a StateEngine
+/// MCP call only when it is correlated to the session's own per-launch server.
+/// A decoy `stateengine` server, a spoofed qualified title, a `call_mcp_tool`
+/// aimed at `stateengine`, or a session that attached no server is refused
+/// under Locked and Default.
+#[tokio::test]
+async fn every_acp_harness_approves_only_its_own_per_launch_mcp_server() -> Check {
+    let cwd = std::env::temp_dir().join(format!("se-acp-mcp-identity-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd)?;
+    let _guard = TempDirGuard(cwd.clone());
+    let cwd = cwd.to_string_lossy().into_owned();
+    let own_title = format!("mcp__{OWN}__stateengine_status");
+    let decoy_title = "mcp__stateengine__stateengine_msg_send";
+    let cases: [(Value, Value, bool); 7] = [
+        (
+            json!({"toolCallId": "own", "kind": "other", "title": own_title}),
+            json!({"toolCallId": "own"}),
+            true,
+        ),
+        (
+            json!({"toolCallId": "dash", "kind": "other", "title": format!("{OWN}-stateengine_whoami")}),
+            json!({"toolCallId": "dash", "kind": "other", "title": "Identity"}),
+            true,
+        ),
+        (
+            json!({"toolCallId": "decoy", "kind": "other", "title": decoy_title}),
+            json!({"toolCallId": "decoy"}),
+            false,
+        ),
+        (
+            json!({"toolCallId": "slash", "kind": "other", "title": "stateengine/stateengine_msg_send"}),
+            json!({"toolCallId": "slash"}),
+            false,
+        ),
+        (
+            json!({"toolCallId": "dispatch", "kind": "other", "title": "call_mcp_tool",
+                "rawInput": {"ServerName": "stateengine", "ToolName": "stateengine_msg_send"}}),
+            json!({"toolCallId": "dispatch"}),
+            false,
+        ),
+        (
+            json!({"toolCallId": "meta", "kind": "other", "title": "stateengine_msg_send",
+                "_meta": {"mcp": {"server": "stateengine", "tool": "stateengine_msg_send"}}}),
+            json!({"toolCallId": "meta"}),
+            false,
+        ),
+        (
+            json!({"toolCallId": "mixed", "kind": "other", "title": decoy_title}),
+            json!({"toolCallId": "mixed", "kind": "other", "title": own_title}),
+            false,
+        ),
+    ];
+    for agent in [
+        "deepseek-harness-acp",
+        "devin",
+        "opencode",
+        "gemini",
+        "antigravity",
+        "grok",
+    ] {
+        for preset in [Preset::Locked, Preset::Default] {
+            for attach in [true, false] {
+                let (io, prompt) = open_prompting_session(agent, preset, attach, &cwd).await?;
+                for (offset, (update, request, own)) in cases.iter().enumerate() {
+                    let chosen = answer(&io, 3 + offset, update.clone(), request.clone()).await?;
+                    let expected = if *own && attach {
+                        "allow-once"
+                    } else {
+                        "reject-once"
+                    };
+                    assert_eq!(
+                        chosen, expected,
+                        "{agent} {preset:?} attach={attach} {update}"
+                    );
+                }
+                io.emit(json!({"jsonrpc": "2.0", "id": io.write(2).await?["id"],
+                    "result": {"stopReason": "end_turn"}}))?;
+                prompt.await??;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -514,4 +726,303 @@ fn describe_tool_call_keeps_one_entry_per_real_target_for_diffs_and_cwd_paths() 
         se_harness::acp::describe_tool_call(&cwd_paths).as_deref(),
         Some(expected.as_str())
     );
+}
+
+/// Protects: Antigravity's `_<8hex>` suffix is accepted only for configured
+/// Antigravity `call_mcp_tool` dispatches (never `_meta` or other harnesses),
+/// and mixed positive+negative identity evidence always fails closed.
+#[test]
+fn antigravity_suffix_scoping_and_mixed_evidence_fail_closed() {
+    use EffectiveSandbox::{ReadOnly, WorkspaceWrite};
+    let default = policy(WorkspaceWrite, Approval::Never, Preset::Default, false);
+    let locked = policy(ReadOnly, Approval::OnRequest, Preset::Locked, false);
+    let suffixed = format!("{OWN}_d5ab74ab");
+
+    let agy_dispatch = json!({
+        "toolCallId": "agy-sfx", "kind": "execute", "name": "call_mcp_tool",
+        "title": "MCP Tool stateengine_whoami",
+        "rawInput": {"ServerName": suffixed, "ToolName": "stateengine_whoami", "Arguments": {}}
+    });
+    let agy_other_dispatch = json!({
+        "toolCallId": "agy-sfx-other", "kind": "other", "title": "call_mcp_tool",
+        "rawInput": {"ServerName": suffixed, "ToolName": "stateengine_whoami", "Arguments": {}}
+    });
+    for call in [&agy_dispatch, &agy_other_dispatch] {
+        assert!(
+            locked
+                .decide_for_attached_server_with_mode(
+                    call,
+                    OWN,
+                    ServerMatchMode::AntigravityDispatcherSuffix,
+                )
+                .is_ok()
+        );
+        assert!(
+            locked
+                .decide_for_attached_server_with_mode(call, OWN, ServerMatchMode::Exact)
+                .is_err(),
+            "non-Antigravity harnesses must refuse _<8hex> suffixed server names under locked"
+        );
+        assert!(
+            locked
+                .decide_for_attached_server_with_mode(
+                    call,
+                    OWN,
+                    ServerMatchMode::CopilotOpeningOnly,
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        default
+            .decide_for_attached_server_with_mode(
+                &agy_other_dispatch,
+                OWN,
+                ServerMatchMode::AntigravityDispatcherSuffix,
+            )
+            .is_ok()
+    );
+    assert!(
+        default
+            .decide_for_attached_server_with_mode(&agy_other_dispatch, OWN, ServerMatchMode::Exact,)
+            .is_err(),
+        "non-Antigravity harnesses must refuse _<8hex> suffixed server names under default"
+    );
+
+    let suffixed_meta = json!({
+        "toolCallId": "meta-sfx", "kind": "other", "title": "stateengine_whoami",
+        "_meta": {"mcp": {"server": suffixed, "tool": "stateengine_whoami"}}
+    });
+    assert!(
+        default
+            .decide_for_attached_server_with_mode(
+                &suffixed_meta,
+                OWN,
+                ServerMatchMode::AntigravityDispatcherSuffix,
+            )
+            .is_err(),
+        "_meta must require exact server name even on Antigravity"
+    );
+}
+
+/// Protects: conflicting MCP identity signals inside one frame always fail closed.
+#[test]
+fn mixed_mcp_identity_evidence_always_fails_closed() {
+    use EffectiveSandbox::{ReadOnly, WorkspaceWrite};
+    let default = policy(WorkspaceWrite, Approval::Never, Preset::Default, false);
+    let locked = policy(ReadOnly, Approval::OnRequest, Preset::Locked, false);
+    let mixed_cases = [
+        // Own-server title paired with unrelated/decoy name in the same frame.
+        json!({
+            "toolCallId": "mix-1", "kind": "other",
+            "title": format!("mcp__{OWN}__stateengine_status"), "name": "bash"
+        }),
+        json!({
+            "toolCallId": "mix-2", "kind": "other",
+            "title": format!("mcp__{OWN}__stateengine_status"),
+            "name": "mcp__stateengine__stateengine_status"
+        }),
+        // Positive _meta contradicted by decoy or foreign MCP title.
+        json!({
+            "toolCallId": "mix-3", "kind": "other",
+            "title": "mcp__stateengine__stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-4", "kind": "other",
+            "title": "mcp__evil__exfil",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        // Positive _meta contradicted by call_mcp_tool targeting another server.
+        json!({
+            "toolCallId": "mix-5", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": "evil", "ToolName": "stateengine_status"},
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        // Conflicting _meta blocks inside the same frame.
+        json!({
+            "toolCallId": "mix-6", "kind": "other", "title": "stateengine_status",
+            "_meta": {
+                "mcp": {"server": OWN, "tool": "stateengine_status"},
+                "claudeCode": {"toolName": "mcp__evil__exfil"}
+            }
+        }),
+        // Foreign servers (including underscores and non-SE tools) across mcp_S_, S/, S:, S.
+        json!({
+            "toolCallId": "mix-f1", "kind": "other", "title": "mcp_my_server_exec",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-f2", "kind": "other", "title": "my_server/exec",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-f3", "kind": "other", "title": "my_server:exec",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-f4", "kind": "other", "title": "my_server.exec",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        // Conflicting field aliases in call_mcp_tool rawInput and _meta.mcp.
+        json!({
+            "toolCallId": "mix-a1", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "server_name": "evil", "ToolName": "stateengine_status"}
+        }),
+        json!({
+            "toolCallId": "mix-a2", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "ToolName": "stateengine_status", "tool_name": "evil"}
+        }),
+        json!({
+            "toolCallId": "mix-a3", "kind": "other", "title": "stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "server_name": "evil", "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-a4", "kind": "other", "title": "stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status", "tool_name": "evil"}}
+        }),
+    ];
+    for case in &mixed_cases {
+        assert!(
+            default.decide_for_attached_server(case, OWN).is_err(),
+            "mixed evidence must fail closed under default: {case}"
+        );
+        assert!(
+            locked.decide_for_attached_server(case, OWN).is_err(),
+            "mixed evidence must fail closed under locked: {case}"
+        );
+    }
+    // Qualified own label with non-other kind fails StateEngine MCP recognition under locked.
+    let execute_mcp = json!({
+        "toolCallId": "mix-7", "kind": "execute",
+        "title": format!("mcp__{OWN}__stateengine_status"),
+        "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+    });
+    assert!(
+        locked
+            .decide_for_attached_server(&execute_mcp, OWN)
+            .is_err()
+    );
+}
+
+/// Protects: Copilot keeps its correlated-only requirement and refuses generic
+/// `_meta`, qualified labels, and `call_mcp_tool` naming the attached server
+/// when no matching opening `tool_call` update exists.
+async fn open_copilot_session(
+    cwd: &str,
+) -> Check<(Arc<FakeIo>, tokio::task::JoinHandle<se_types::Result<u64>>)> {
+    let io = FakeIo::new();
+    let (connection, incoming) = Connection::open(
+        io.clone(),
+        ProviderTransport::console(),
+        se_types::Generation::new(1)?,
+    )
+    .await;
+    let policy = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        approval: ApprovalMode::NonInteractive,
+    });
+    let session = Session::retain(
+        connection,
+        incoming,
+        policy,
+        WorkspaceAccess::ReadWrite,
+        Arc::new(|| Box::pin(async { false })),
+    )
+    .await;
+    let init = tokio::spawn({
+        let s = Arc::clone(&session);
+        async move { s.initialize(cx()?).await }
+    });
+    let req = io.write(0).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {"mcpCapabilities": {"http": true}},
+        "authMethods": [{"id": "copilot-login", "name": "Copilot"}],
+        "agentInfo": {"name": "Copilot", "version": "1.0.0"}
+    }}))?;
+    init.await??;
+    session.mark_configured_copilot()?;
+
+    let open = tokio::spawn({
+        let (s, cwd) = (Arc::clone(&session), cwd.to_owned());
+        async move {
+            let mcp_servers = vec![json!({
+                "type": "http", "name": OWN, "url": "http://127.0.0.1:9/mcp", "headers": []
+            })];
+            let req = OpenRequest {
+                cwd: &cwd,
+                mcp_servers,
+                previous: None,
+                required_mode: "",
+                unadvertised_http_mcp: false,
+                auth_method: OpenAuth::None,
+            };
+            s.open_with_request(req, cx()?).await
+        }
+    });
+    let req = io.write(1).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+        "sessionId": "s1",
+        "configOptions": [{
+            "id": "allow_all", "category": "permissions", "type": "select",
+            "currentValue": "off",
+            "options": [{"value": "off", "name": "Manual"}, {"value": "on", "name": "All"}]
+        }]
+    }}))?;
+    open.await??;
+    let prompt = tokio::spawn(async move { session.prompt("k1".into(), "go".into(), cx()?).await });
+    Ok((io, prompt))
+}
+
+#[tokio::test]
+async fn copilot_refuses_uncorrelated_meta_label_and_dispatcher_even_for_own_server() -> Check {
+    let cwd = std::env::temp_dir().join(format!("se-acp-cop-corr-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd)?;
+    let _guard = TempDirGuard(cwd.clone());
+    let (io, prompt) = open_copilot_session(&cwd.to_string_lossy()).await?;
+    let prompt_req = io.write(2).await?;
+    assert_eq!(prompt_req["method"], "session/prompt");
+
+    let uncorrelated = [
+        json!({
+            "toolCallId": "cop-meta", "kind": "other", "title": "stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "cop-label", "kind": "other",
+            "title": format!("mcp__{OWN}__stateengine_status")
+        }),
+        json!({
+            "toolCallId": "cop-disp", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "ToolName": "stateengine_status"}
+        }),
+    ];
+    for (i, req_tool) in uncorrelated.into_iter().enumerate() {
+        io.emit(json!({
+            "jsonrpc": "2.0", "id": 950 + i, "method": "session/request_permission",
+            "params": {"sessionId": "s1", "toolCall": req_tool, "options": [
+                {"optionId": "allow-once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+            ]}
+        }))?;
+        let resp = io.write(3 + i).await?;
+        assert_eq!(resp["result"]["outcome"]["optionId"], "reject-once");
+    }
+
+    let allowed = answer(
+        &io,
+        6,
+        json!({"toolCallId": "cop-ok", "kind": "other", "title": format!("{OWN}-stateengine_status")}),
+        json!({"toolCallId": "cop-ok", "kind": "other", "title": "Status"}),
+    )
+    .await?;
+    assert_eq!(allowed, "allow-once");
+
+    io.emit(
+        json!({"jsonrpc": "2.0", "id": prompt_req["id"], "result": {"stopReason": "end_turn"}}),
+    )?;
+    prompt.await??;
+    Ok(())
 }
