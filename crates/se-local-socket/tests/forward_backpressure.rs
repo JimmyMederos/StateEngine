@@ -12,7 +12,7 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::{Path, PathBuf},
     sync::mpsc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 type Check = Result<(), Box<dyn std::error::Error>>;
 
@@ -54,20 +54,34 @@ fn forward(dir: &Path) -> io::Result<(PathBuf, UnixListener, mpsc::Receiver<io::
         }
     });
     drop(server.accept()?);
-    for _ in 0..200 {
-        if downstream.exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
     Ok((downstream, server, ended))
+}
+
+/// Connect to the forwarder once it listens, as the host does. Its socket path
+/// appears at bind, a moment before listen, and a connect in between is
+/// refused; a refused connect reaches no forwarder thread.
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match UnixStream::connect(path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[test]
 fn server_close_ends_the_forwarder_while_its_upstream_write_is_blocked() -> Check {
     let scratch = Scratch::new()?;
     let (downstream, server, ended) = forward(&scratch.0)?;
-    let mut client = UnixStream::connect(&downstream)?;
+    let mut client = connect(&downstream)?;
     std::thread::spawn(move || {
         let chunk = vec![7_u8; 64 * 1024];
         while client.write_all(&chunk).is_ok() {}
@@ -88,7 +102,7 @@ fn server_close_ends_the_forwarder_while_its_upstream_write_is_blocked() -> Chec
 fn client_disconnect_does_not_end_the_forwarder() -> Check {
     let scratch = Scratch::new()?;
     let (downstream, server, ended) = forward(&scratch.0)?;
-    let client = UnixStream::connect(&downstream)?;
+    let client = connect(&downstream)?;
     let (_upstream, _) = server.accept()?;
     drop(client);
     assert!(ended.recv_timeout(Duration::from_secs(1)).is_err());
@@ -108,7 +122,7 @@ fn server_closing_one_connection_while_listening_keeps_the_forwarder() -> Check 
         drop(server.accept()?);
         Ok(server)
     });
-    let client = UnixStream::connect(&downstream)?;
+    let client = connect(&downstream)?;
     assert!(ended.recv_timeout(Duration::from_secs(1)).is_err());
     let server = probe.join().map_err(|_| "probe thread panicked")??;
     drop(client);

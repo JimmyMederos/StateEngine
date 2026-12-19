@@ -221,6 +221,43 @@ fn wait_for_results(
     }
 }
 
+/// `se down` once the host admits it. A delegated worker's launch can still be
+/// publishing or retiring its custody when the probes finish, and the host then
+/// refuses stop with a retryable `state-conflict` naming that custody and a
+/// retry-after; this honors exactly that refusal and nothing else.
+fn down(env: &EnvPaths<'_>) -> Result<Value, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (ok, stdout, stderr) = run_se(
+            env.root,
+            env.home,
+            env.repo,
+            Some(env.bin),
+            &["down", "--json"],
+        )?;
+        if ok {
+            return Ok(serde_json::from_str(&stdout)?);
+        }
+        let refusal = serde_json::from_str::<Value>(&stdout).ok();
+        let retry_after = refusal
+            .as_ref()
+            .filter(|refusal| {
+                refusal["code"] == "state-conflict"
+                    && refusal["detail"]["subject"] == "native launch custody"
+                    && refusal["retry"]["kind"] == "after"
+            })
+            .and_then(|refusal| refusal["retry"]["value"].as_u64());
+        match retry_after {
+            Some(millis) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(millis));
+            }
+            _ => {
+                return Err(format!("se down failed:\nstdout={stdout}\nstderr={stderr}").into());
+            }
+        }
+    }
+}
+
 struct EnvPaths<'a> {
     root: &'a Path,
     home: &'a Path,
@@ -526,6 +563,6 @@ fn real_binary_enforces_delegation_preset_ceiling_and_allows_owner_full() -> Che
         );
     }
 
-    run_se_json(env.root, env.home, env.repo, Some(env.bin), &["down"])?;
+    down(&env)?;
     Ok(())
 }
