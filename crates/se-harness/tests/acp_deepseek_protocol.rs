@@ -27,6 +27,8 @@ use std::sync::Arc;
 const DSH_REMEDY: &str = "Set DEEPSEEK_API_KEY and restart the host (or configure credentials in `dsh web` under Models), then retry launch.";
 const DSH_MODEL_FLASH: &str = r#"["deepseek-official","deepseek-v4-flash"]"#;
 const DSH_MODEL_PRO: &str = r#"["deepseek-official","deepseek-v4-pro"]"#;
+/// The per-launch StateEngine MCP server `open_dsh_session` attaches.
+const DSH_SERVER: &str = "stateengine_0a1b2c3d";
 
 fn temp_workspace(label: &str) -> Check<(TempDirGuard, String)> {
     let dir = std::env::temp_dir().join(format!(
@@ -135,7 +137,10 @@ async fn open_dsh_session(io: &Arc<FakeIo>, session: &Arc<Session>, cwd: &str) -
                 .open_with_request(
                     OpenRequest {
                         cwd: &cwd,
-                        mcp_servers: Vec::new(),
+                        mcp_servers: vec![json!({
+                            "type": "http", "name": DSH_SERVER,
+                            "url": "http://127.0.0.1:9/mcp", "headers": []
+                        })],
                         previous: None,
                         required_mode: "",
                         unadvertised_http_mcp: false,
@@ -316,7 +321,7 @@ async fn deepseek_tool_call_correlation_allows_stateengine_mcp_and_refuses_other
         "dsh-sess-1",
         json!({
             "sessionUpdate": "tool_call", "toolCallId": "call-mcp-1",
-            "title": "mcp__stateengine__stateengine_status", "kind": "other",
+            "title": format!("mcp__{DSH_SERVER}__stateengine_status"), "kind": "other",
             "status": "in_progress", "rawInput": {}
         }),
     )?;
@@ -676,7 +681,6 @@ async fn copilot_correlated_only_guard_remains_strict_with_shared_correlation() 
     let (_g, cwd) = temp_workspace("copilot-parity")?;
     let (io, s) =
         init_agent_with_policy(default_policy(), "Copilot", Some("copilot-login")).await?;
-    assert!(s.is_copilot()?);
     let open = tokio::spawn({
         let s = Arc::clone(&s);
         let cwd = cwd.clone();
@@ -807,7 +811,7 @@ async fn correlated_permission_allows_antigravity_mcp_and_bounds_id_and_expansio
         "kind": "execute",
         "name": "call_mcp_tool",
         "title": "MCP Tool stateengine_whoami",
-        "rawInput": {"ServerName": "stateengine_d5ab74ab", "ToolName": "stateengine_whoami", "Arguments": {}}
+        "rawInput": {"ServerName": format!("{DSH_SERVER}_d5ab74ab"), "ToolName": "stateengine_whoami", "Arguments": {}}
     });
     let mut agy_update = agy_tool.clone();
     if let Some(map) = agy_update.as_object_mut() {

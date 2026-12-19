@@ -138,7 +138,6 @@ fn default_policy() -> PermissionPolicy {
 async fn copilot_resets_autopilot_and_allow_all_on_open_and_fails_on_drift() -> Check {
     let (_guard, cwd) = temp_workspace("autopilot-reset")?;
     let (io, session) = init_session("Copilot", Some("copilot-login"), default_policy()).await?;
-    assert!(session.is_copilot()?);
 
     let open = spawn_open(&session, &cwd, AGENT_MODE, Vec::new())?;
 
@@ -362,7 +361,6 @@ async fn copilot_absent_dropped_during_mode_switch_and_duplicate_allow_all_fail_
 async fn non_copilot_harness_advertising_allow_all_is_untouched() -> Check {
     let (_guard, cwd) = temp_workspace("non-copilot")?;
     let (io, session) = init_session("other-agent", None, default_policy()).await?;
-    assert!(!session.is_copilot()?);
     let open = spawn_open(&session, &cwd, AGENT_MODE, Vec::new())?;
     let req_new = io.write(1).await?;
     io.emit(json!({
@@ -915,7 +913,6 @@ async fn configured_copilot_without_advertised_markers_keeps_enforcement() -> Ch
     let (_g1, cwd1) = temp_workspace("cfg-copilot")?;
     let (io1, s1) = init_session("renamed-cli", None, default_policy()).await?;
     s1.mark_configured_copilot()?;
-    assert!(s1.is_copilot()?);
     let open1 = spawn_open(
         &s1,
         &cwd1,

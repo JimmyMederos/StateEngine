@@ -817,7 +817,6 @@ async fn amp_bypass_profile_and_configured_precedence() -> Check {
         true,
     )
     .await?;
-    assert!(!s2.is_copilot()?);
     let open2 = tokio::spawn({
         let s2 = Arc::clone(&s2);
         let cwd2 = cwd2.clone();

@@ -299,18 +299,31 @@ async fn grok_signed_in_session_skips_authenticate_and_advertised_rejects_unlist
 #[test]
 fn grok_tool_shapes_decide_mcp_workspace_edits_and_non_bypass_full_network() {
     let default_policy = default_owner_policy();
-    let se_mcp = json!({
-        "toolCallId": "c1",
-        "kind": "other",
-        "title": "mcp__stateengine__stateengine_status",
-        "rawInput": {
-            "variant": "UseTool",
-            "tool_name": "mcp__stateengine__stateengine_status",
-            "tool_input": {}
-        },
-        "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}}
-    });
-    assert!(default_policy.decide(&se_mcp).is_ok());
+    let own = "stateengine_9a8b7c6d";
+    let grok_mcp = |server: &str| {
+        json!({
+            "toolCallId": "c1",
+            "kind": "other",
+            "title": format!("mcp__{server}__stateengine_status"),
+            "rawInput": {
+                "variant": "UseTool",
+                "tool_name": format!("mcp__{server}__stateengine_status"),
+                "tool_input": {}
+            },
+            "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}}
+        })
+    };
+    assert!(
+        default_policy
+            .decide_for_attached_server(&grok_mcp(own), own)
+            .is_ok()
+    );
+    assert!(
+        default_policy
+            .decide_for_attached_server(&grok_mcp("stateengine"), own)
+            .is_err()
+    );
+    assert!(default_policy.decide(&grok_mcp(own)).is_err());
 
     let third_party_mcp = json!({
         "toolCallId": "c2",

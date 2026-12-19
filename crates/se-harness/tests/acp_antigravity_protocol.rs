@@ -567,12 +567,19 @@ fn antigravity_pascal_case_tool_summaries_and_mcp_policy_work() {
         approval: ApprovalMode::OwnerQueue,
     });
 
+    let own = "stateengine_5e6f7a8b";
     let se_mcp = json!({
+        "kind": "other",
+        "title": "call_mcp_tool",
+        "rawInput": {"ServerName": own, "ToolName": "stateengine_project_status"}
+    });
+    assert!(locked.decide_for_attached_server(&se_mcp, own).is_ok());
+    let decoy = json!({
         "kind": "other",
         "title": "call_mcp_tool",
         "rawInput": {"ServerName": "stateengine", "ToolName": "stateengine_project_status"}
     });
-    assert!(locked.decide(&se_mcp).is_ok());
+    assert!(locked.decide_for_attached_server(&decoy, own).is_err());
 
     let agy_edit = json!({
         "kind": "edit",

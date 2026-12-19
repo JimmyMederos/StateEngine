@@ -59,6 +59,7 @@ dump = os.environ.get("TEST_GROK_TRACE")
 outside = os.environ.get("TEST_GROK_OUTSIDE_FILE", "/tmp/grok-outside-sentinel.txt")
 trace = {"argv": sys.argv[1:], "methods": []}
 authed = False
+se_server = ""
 history = []
 
 def save():
@@ -115,6 +116,8 @@ for line in sys.stdin:
     method = msg.get("method")
     params = msg.get("params") or {}
     record_method(method, params)
+    if method in ("session/new", "session/load"):
+        se_server = next((s.get("name", "") for s in params.get("mcpServers") or [] if isinstance(s, dict)), se_server)
     if method == "initialize":
         send({
             "jsonrpc": "2.0",
@@ -223,8 +226,8 @@ for line in sys.stdin:
             trace["mcp_perm_outcome"] = request_perm("perm-mcp", sid, {
                 "toolCallId": "tc-mcp",
                 "kind": "other",
-                "title": "mcp__stateengine__stateengine_status",
-                "rawInput": {"variant": "UseTool", "tool_name": "mcp__stateengine__stateengine_status", "tool_input": {}},
+                "title": f"mcp__{se_server}__stateengine_status",
+                "rawInput": {"variant": "UseTool", "tool_name": f"mcp__{se_server}__stateengine_status", "tool_input": {}},
                 "_meta": {"x.ai/tool": {"version": 1, "name": "use_tool", "kind": "use_tool"}},
             })
             save()
