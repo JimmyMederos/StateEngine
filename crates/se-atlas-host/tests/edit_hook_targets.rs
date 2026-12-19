@@ -103,7 +103,13 @@ fn every_edit_tool_names_the_file_it_changes() {
         serde_json::json!({"file_path": "src/new.rs"}),
     ));
     assert_eq!(edit(relative), Some(cwd().join("src/new.rs")));
-    for path in ["../outside.rs", "src/../../outside.rs"] {
+    for path in [
+        "../outside.rs",
+        "src/../../outside.rs",
+        "src/door.rs/",
+        "src/door.rs/.",
+        "src/door.rs/./.",
+    ] {
         let target = classify(&event("Edit", serde_json::json!({ "file_path": path })));
         assert!(target.is_none(), "{path}");
     }
@@ -442,7 +448,14 @@ mod consumer_heads_up {
             rel: &str,
         ) -> Result<Option<String>, Box<dyn std::error::Error>> {
             let augment = AtlasAugment {
-                target: AtlasHookTarget::Edit(NativePath::from_local(self.spec.source.join(rel))?),
+                target: AtlasHookTarget::Edit(NativePath::from_local(std::path::PathBuf::from(
+                    format!(
+                        "{}{}{}",
+                        self.spec.source.to_string_lossy(),
+                        std::path::MAIN_SEPARATOR_STR,
+                        rel.replace('/', std::path::MAIN_SEPARATOR_STR),
+                    ),
+                ))?),
                 root: None,
                 deadline: Some(Instant::now() + Duration::from_secs(30)),
             };

@@ -122,12 +122,16 @@ fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<O
     Ok(encode(&text))
 }
 /// The root-relative, `/`-separated spelling of a path inside the root.
+fn is_directory_spelling(path: &std::path::Path) -> bool {
+    path.to_str().is_none_or(|raw| {
+        matches!(
+            raw.rsplit(['/', std::path::MAIN_SEPARATOR]).next(),
+            Some("" | "." | "..")
+        )
+    })
+}
 fn relative(engine: &Root, path: &std::path::Path) -> Option<String> {
-    let raw = path.to_str()?;
-    if matches!(
-        raw.rsplit(['/', std::path::MAIN_SEPARATOR]).next(),
-        Some("" | "." | "..")
-    ) {
+    if is_directory_spelling(path) {
         return None;
     }
     let relative = path.strip_prefix(&engine.spec().source).ok()?.to_str()?;
@@ -203,8 +207,13 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
     };
     let local = |value: &std::path::Path| resolve_in(None, value);
     let named = || {
-        let path = input.get("file_path").or_else(|| input.get("path"))?;
-        local(std::path::Path::new(path.as_str()?))
+        let path = std::path::Path::new(
+            input
+                .get("file_path")
+                .or_else(|| input.get("path"))?
+                .as_str()?,
+        );
+        (!is_directory_spelling(path)).then(|| local(path))?
     };
     match name {
         "Grep" if input.get("-i").and_then(serde_json::Value::as_bool) != Some(true) => {
@@ -234,9 +243,10 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
                     }
                     symbol(&pattern)
                 }
-                shell::Command::Read(path) => {
-                    resolve_in(tool_dir.as_deref(), &path).map(AtlasHookTarget::File)
-                }
+                shell::Command::Read(path) => (!is_directory_spelling(&path))
+                    .then(|| resolve_in(tool_dir.as_deref(), &path))
+                    .flatten()
+                    .map(AtlasHookTarget::File),
             }
         }
         _ => None,
