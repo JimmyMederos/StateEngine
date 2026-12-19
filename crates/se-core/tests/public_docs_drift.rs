@@ -114,10 +114,7 @@ fn counts_before(text: &str, label: &str) -> Vec<usize> {
     text.match_indices(label)
         .filter_map(|(at, _)| {
             let before = text[..at].trim_end_matches('*');
-            let digits = before.len()
-                - before
-                    .trim_end_matches(|c: char| c.is_ascii_digit())
-                    .len();
+            let digits = before.len() - before.trim_end_matches(|c: char| c.is_ascii_digit()).len();
             before[before.len() - digits..].parse().ok()
         })
         .collect()
@@ -164,8 +161,7 @@ fn readme_version_matches_the_workspace() {
                 .find(|c: char| !c.is_ascii_digit() && c != '.')
                 .unwrap_or(rest.len());
             let candidate = &rest[..len];
-            (candidate.split('.').count() == 3 && rest[len..].starts_with('`'))
-                .then_some(candidate)
+            (candidate.split('.').count() == 3 && rest[len..].starts_with('`')).then_some(candidate)
         })
         .collect();
     assert!(!named.is_empty(), "README.md names no `vX.Y.Z` release");
