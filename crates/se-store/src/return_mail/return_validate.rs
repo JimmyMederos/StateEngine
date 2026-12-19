@@ -30,8 +30,8 @@ pub(crate) fn validate_returns(c: &Connection, batch: &AtomicBatch) -> StoreResu
     else {
         return Err(denied());
     };
-    let mut messages = 0;
-    let mut received = 0;
+    let mut messages: u64 = 0;
+    let mut received: u64 = 0;
     for event in &batch.events {
         if event.header.door != Door::Host {
             return Err(denied());
@@ -85,4 +85,35 @@ pub(crate) fn validate_returns(c: &Connection, batch: &AtomicBatch) -> StoreResu
         return Err(denied());
     }
     Ok(true)
+}
+
+/// Enforce the per-pair return-mail rate cap only on newly committed pages
+/// (after idempotency replay lookup) using the transaction's recorded clock.
+pub(crate) fn validate_new_returns(
+    c: &Connection,
+    batch: &AtomicBatch,
+    recorded: i64,
+) -> StoreResult<()> {
+    let Some(EventBody::RemoteMailboxRecorded {
+        change: MailboxChange::Checkpoint { source, .. },
+    }) = batch.events.last().map(|e| &e.body)
+    else {
+        return Ok(());
+    };
+    let messages = batch
+        .events
+        .iter()
+        .filter(|e| matches!(&e.body, EventBody::MessageSent { .. }))
+        .count() as u64;
+    if messages > 0 {
+        crate::apply::return_rate(
+            c,
+            &batch.admission.scope,
+            &batch.admission.actor,
+            &Actor::Agent(source.agent.clone()),
+            recorded,
+            messages,
+        )?;
+    }
+    Ok(())
 }

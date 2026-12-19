@@ -6,6 +6,8 @@ pub(crate) mod cursor;
 pub(crate) mod effect;
 mod mail;
 mod mail_rate;
+pub use mail_rate::LIMIT as DIRECT_MESSAGE_LIMIT;
+pub(crate) use mail_rate::returned as return_rate;
 mod message;
 mod notification;
 mod revision;

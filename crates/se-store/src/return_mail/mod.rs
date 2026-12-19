@@ -16,7 +16,7 @@ pub use mailbox_model::*;
 pub use push::OutgoingReply;
 pub(crate) use reply::{enqueue_reply, reply_route, validate_incoming_reply};
 pub use reply_read::{ReplyPage, ReplyQuery};
-pub(crate) use return_validate::validate_returns;
+pub(crate) use return_validate::{validate_new_returns, validate_returns};
 
 use crate::{
     error::*,

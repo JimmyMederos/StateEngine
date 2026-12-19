@@ -3,6 +3,8 @@
 //! Public host-facing contracts are owned by Grapt, not this crate.
 mod harness;
 pub use harness::{HARNESS_REGISTRY, HarnessRegistration, Provider};
+mod backoff;
+pub use backoff::Backoff;
 pub mod code;
 mod error;
 mod hex;

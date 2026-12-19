@@ -13,7 +13,7 @@ pub fn provider_ancestor(
     let expected =
         crate::canonicalize_path(image).map_err(|e| error("resolve provider image", e))?;
     let expected_hash = hash_image(
-        std::fs::File::open(&expected).map_err(|e| error("pin provider image", e))?,
+        image::open_image(&expected).map_err(|e| error("pin provider image", e))?,
         bound,
     )?;
     let mut pid = peer.pid();

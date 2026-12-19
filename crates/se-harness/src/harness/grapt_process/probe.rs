@@ -172,8 +172,17 @@ pub async fn command_with_environment(
         tokio::process::Command::from(command)
             .args(arguments)
             .env_clear()
-            .envs(super::provider_environment())
-            .envs(environment.iter().cloned())
+            .envs(
+                super::provider_environment()
+                    .into_iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("SSH_AUTH_SOCK")),
+            )
+            .envs(
+                environment
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("SSH_AUTH_SOCK"))
+                    .cloned(),
+            )
             .stdin(Stdio::null())
             .kill_on_drop(true),
         crate::child_io::Pipes {

@@ -1,13 +1,10 @@
 //! Protected digest hints extend native file-identity proofs across fresh CLIs.
 //! A remote bootstrap copy has its own bounded hint, never replacing the host hint.
-use super::image::{ImageKey, key, remember};
+use super::image::{ImageKey, key, open_image, remember};
 use super::*;
 use se_state_files::{NativeStateFiles, OwnedFile};
 use sha2::{Digest, Sha256 as Hasher};
-use std::{
-    fs::File,
-    io::{Read, Write},
-};
+use std::io::{Read, Write};
 const NAME: &str = "ipc-image-cache.json";
 const REMOTE_NAME: &str = "ipc-remote-image-cache.json";
 const MAX_BYTES: usize = 4096;
@@ -77,7 +74,7 @@ fn publish(root: &Path, name: &str, expected: Sha256, bound: &IpcIoBound) -> Ipc
         .map_err(|e| error("pin executable cache home", std::io::Error::other(e)))?;
     let path =
         std::env::current_exe().map_err(|e| error("read current executable cache path", e))?;
-    let held = File::open(path).map_err(|e| error("pin current executable for cache", e))?;
+    let held = open_image(&path).map_err(|e| error("pin current executable for cache", e))?;
     let stamp = key(
         &held,
         &held

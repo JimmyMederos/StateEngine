@@ -1,7 +1,6 @@
 use super::*;
 use std::{
     ffi::OsString,
-    fs::File,
     mem::{size_of, zeroed},
     os::{fd::AsRawFd, unix::ffi::OsStringExt},
 };
@@ -99,7 +98,7 @@ pub(super) fn observe(pid: u32, uid: u32, bound: &IpcIoBound) -> IpcNativeResult
     let before = process(pid)?;
     let image = image_path(pid)?;
     let image_sha256 = hash_image(
-        File::open(&image).map_err(|e| error("pin peer executable", e))?,
+        image::open_image(&image).map_err(|e| error("pin peer executable", e))?,
         bound,
     )?;
     let after = process(pid)?;

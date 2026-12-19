@@ -193,10 +193,15 @@ fn pair_consistent(
 /// Only a new send requires the target session still to be active. A retained
 /// keyed outcome remains resolvable after ordinary session completion, after
 /// current grant, source, target, scope and intent checks have succeeded.
-pub(crate) fn validate_new_batch(c: &Connection, batch: &AtomicBatch) -> StoreResult<()> {
+pub(crate) fn validate_new_batch(
+    c: &Connection,
+    batch: &AtomicBatch,
+    recorded: i64,
+) -> StoreResult<()> {
     if !matches!(batch.admission.actor, Actor::Remote(_)) {
         return Ok(());
     }
+    crate::return_mail::validate_new_returns(c, batch, recorded)?;
     let Some(attr) = batch.events.iter().find_map(|e| match &e.body {
         EventBody::RemoteMessageAttributed { record } => Some(record),
         _ => None,

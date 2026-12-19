@@ -83,7 +83,7 @@ pub(super) fn observe(pid: u32, uid: u32, bound: &IpcIoBound) -> IpcNativeResult
     // Opening /proc/PID/exe pins the actual executable, not a later file which
     // happens to occupy the same display path.
     let image_sha256 = hash_image(
-        File::open(&executable).map_err(|e| error("pin peer executable", e))?,
+        image::open_image(&executable).map_err(|e| error("pin peer executable", e))?,
         bound,
     )?;
     if start(pid)? != before

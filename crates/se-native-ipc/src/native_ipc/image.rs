@@ -102,6 +102,22 @@ fn cache() -> &'static Mutex<Cache> {
 /// counter also rejects growth beyond the cap during an observation.
 const MAX_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Open an executable selected by a peer, a process table or a cache before
+/// `hash_image` proves it a regular file. On Unix the open never blocks: a
+/// FIFO or device placed at the path would otherwise hang this caller before
+/// that check could refuse it. Regular-file reads ignore the flag, and the
+/// standard library retries an open interrupted by a signal.
+pub(super) fn open_image(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
 pub(super) fn hash_image(file: std::fs::File, bound: &IpcIoBound) -> IpcNativeResult<Sha256> {
     hash_image_with_mode(file, bound, false)
 }
@@ -304,4 +320,74 @@ fn insert_cached(stamp: ImageKey, digest: Sha256, self_mapped: bool) -> IpcNativ
     }
     cache.push_back((stamp, digest, self_mapped));
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod open_tests {
+    use super::*;
+    use std::{
+        ffi::CString,
+        os::unix::ffi::{OsStrExt, OsStringExt},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    /// Base behavior blocked in open(2) until a writer appeared, so a FIFO at
+    /// a selected image path hung the peer check before its file-type test.
+    #[test]
+    fn a_fifo_at_an_image_path_is_refused_without_blocking() -> std::io::Result<()> {
+        struct PrivateDir(Option<std::path::PathBuf>);
+        impl PrivateDir {
+            fn remove(mut self) -> std::io::Result<()> {
+                if let Some(dir) = self.0.take() {
+                    std::fs::remove_dir_all(dir)?;
+                }
+                Ok(())
+            }
+        }
+        impl Drop for PrivateDir {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take()
+                    && let Err(err) = std::fs::remove_dir_all(&dir)
+                {
+                    eprintln!("warning: failed to clean test dir {}: {err}", dir.display());
+                }
+            }
+        }
+        let mut template = std::env::temp_dir()
+            .join("se-image-fifo-XXXXXX")
+            .into_os_string()
+            .into_vec();
+        template.push(0);
+        // SAFETY: `template` is a NUL-terminated mutable buffer owned for this call;
+        // `mkdtemp` creates an exclusive 0700 directory in place and returns NULL on failure.
+        let created = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        if created.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        template.pop();
+        let dir = std::path::PathBuf::from(std::ffi::OsString::from_vec(template));
+        let fifo = dir.join("peer");
+        let root = PrivateDir(Some(dir));
+        let name = CString::new(fifo.as_os_str().as_bytes())?;
+        // SAFETY: a NUL-terminated path owned for the call; mkfifo only reads it.
+        if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let (sender, receiver) = mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let outcome = open_image(&path).map(|file| {
+                let bound = proof_bound(Duration::from_secs(5));
+                hash_image(file, &bound).map(|_| ()).map_err(|e| e.code)
+            });
+            sender.send(outcome).ok();
+        });
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| std::io::Error::other("opening a FIFO image blocked"))?;
+        root.remove()?;
+        assert!(matches!(outcome, Ok(Err(IpcNativeErrorCode::Unreadable))));
+        Ok(())
+    }
 }

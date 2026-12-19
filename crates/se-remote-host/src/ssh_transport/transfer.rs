@@ -20,6 +20,7 @@ pub async fn upload(
         super::client(sftp)
             .args(["-b", "-"])
             .args(super::TRUSTED_HOST_OPTIONS)
+            .args(super::NO_FORWARDING_OPTIONS)
             .arg("-S")
             .arg(ssh)
             .arg(destination),

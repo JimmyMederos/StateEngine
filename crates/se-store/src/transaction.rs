@@ -389,8 +389,9 @@ impl Engine {
         &self,
         batch: &mut AtomicBatch,
         info: &StoreInfo,
+        recorded: i64,
     ) -> StoreResult<()> {
-        crate::remote::validate_new_batch(&self.db, batch)?;
+        crate::remote::validate_new_batch(&self.db, batch, recorded)?;
         if batch.expected_incarnation != info.incarnation
             || batch.admission.generation != self.identity.generation
         {
@@ -561,7 +562,7 @@ impl Engine {
         if let Some(retained) = idempotency::lookup(&self.db, &batch, info)? {
             return Ok(retained);
         }
-        self.validate_post_admission(&mut batch, info)?;
+        self.validate_post_admission(&mut batch, info, recorded)?;
         let local_creation = crate::delegation::validate(&self.db, &batch, info, recorded)?;
         let transition_floors: Vec<se_types::EventId> = batch
             .events

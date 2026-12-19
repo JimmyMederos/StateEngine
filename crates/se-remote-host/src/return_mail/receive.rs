@@ -17,10 +17,12 @@ pub(super) async fn page(
         phase.remote_return_cursor(&lookup, selected.peer, &selected.target, &grant)
     })
     .await?;
+    // The source store judges each page whole against its per-pair mail
+    // limit, so a page never asks for more than that limit can admit.
     let input = RemoteReplies {
         target: contact.target.clone(),
         after: after.clone(),
-        limit: 20,
+        limit: PAGE as u16,
         budget: 65536,
     };
     let result = client.replies(source.context(), input).await?;
@@ -90,6 +92,8 @@ pub(super) async fn page(
     Ok(())
 }
 
+const PAGE: usize = se_store::DIRECT_MESSAGE_LIMIT as usize;
+
 fn invalid(reason: &str) -> Box<se_store::StoreError> {
     Box::new(se_store::StoreError {
         code:se_store::StoreErrorCode::ScopeMismatch,cause:reason.into(),detail:se_store::StoreDetail::None,
@@ -103,7 +107,7 @@ fn page_cursor(
     after: &Option<se_types::Cursor>,
 ) -> Result<Option<se_types::Cursor>> {
     check_size(result, 65536)?;
-    if result.schema != RemoteRepliesResult::SCHEMA || result.messages.len() > 20 {
+    if result.schema != RemoteRepliesResult::SCHEMA || result.messages.len() > PAGE {
         return Err(refused(
             "return-mail response changed its schema or page limit",
         ));

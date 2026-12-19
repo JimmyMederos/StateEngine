@@ -181,6 +181,17 @@ pub struct HarnessRequest {
     /// from configuration before spawn; `None` when none are configured.
     pub project_instructions: Option<String>,
 }
+/// The owner's SSH agent socket. Through it any tool could sign in as the
+/// owner on every host the agent unlocks.
+pub const SSH_AGENT_SOCKET: &str = "SSH_AUTH_SOCK";
+impl HarnessRequest {
+    /// A locked or read-only launch may read and search, never act as its
+    /// owner elsewhere, so its tools never receive the SSH agent socket.
+    pub fn withholds_ssh_agent(&self) -> bool {
+        self.permissions.preset == se_config::config_policy::Preset::Locked
+            || matches!(self.policy.writes, se_proc::WritePolicy::ReadOnly { .. })
+    }
+}
 /// Credential purpose the loopback HTTP route accepts, and only it.
 pub const MCP_BEARER_PURPOSE: &str = "http";
 /// Prepend the seat operating prompt to the first input of a launch for a

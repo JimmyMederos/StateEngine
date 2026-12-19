@@ -40,7 +40,11 @@ pub async fn probe(command: &Path, budget: Duration) -> Result<ProviderVersion> 
         Command::from(se_proc::background_command(command))
             .arg("--version")
             .env_clear()
-            .envs(provider_environment())
+            .envs(
+                provider_environment()
+                    .into_iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("SSH_AUTH_SOCK")),
+            )
             .stdin(Stdio::null())
             .kill_on_drop(true),
         crate::child_io::Pipes {
