@@ -12,10 +12,21 @@ use super::{
 use crate::index::{Result, store::Reader};
 use rusqlite::params;
 use se_types::code::AtlasPrincipal;
-use std::collections::HashSet;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 /// Importers and tests listed; the rest are counted.
 pub const MAX_LISTED: usize = 10;
+
+/// Latest timestamp an authorized record's actor touched the target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordActivity {
+    /// Serialized `AtlasActor` JSON stored on the record row.
+    pub actor: String,
+    pub at_unix_ms: i64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hooks {
@@ -34,6 +45,11 @@ pub struct Hooks {
     /// once: project-visible ones, and restricted ones `viewer` may read. Any
     /// other record is never counted, so this never reveals that one exists.
     pub mentions: usize,
+    /// Subset of `mentions` whose record kind is `message`.
+    pub message_mentions: usize,
+    /// Newest touch per distinct actor across authorized mentioning records,
+    /// newest first. Restricted records outside `viewer`'s audience are omitted.
+    pub activity: Vec<RecordActivity>,
 }
 
 /// Summarise the target for an edit hook, for `viewer`, or for `None` to count
@@ -88,7 +104,7 @@ pub fn hooks(
             }
         }
     }
-    let mentions = mention_count(conn, &target, viewer)?;
+    let (mentions, message_mentions, activity) = mention_summary(conn, &target, viewer)?;
     Ok(Answer::Found(Hooks {
         files: target.files().into_iter().cloned().collect(),
         definitions: target.symbols().to_vec(),
@@ -101,32 +117,59 @@ pub fn hooks(
         tests: Section::capped(tests, MAX_LISTED),
         changes: recent_changes(&snapshot, &target)?,
         mentions,
+        message_mentions,
+        activity,
     }))
 }
 
-fn mention_count(
+fn mention_summary(
     conn: &rusqlite::Connection,
     target: &TargetOf,
     viewer: Option<&AtlasPrincipal>,
-) -> Result<usize> {
+) -> Result<(usize, usize, Vec<RecordActivity>)> {
     let mut select = conn.prepare_cached(
-        "SELECT m.source_id, r.visibility='project', r.audience FROM mentions m
+        "SELECT m.source_id, r.kind, r.actor, r.occurred_unix_ms, r.visibility='project', r.audience
+         FROM mentions m
          JOIN records r ON r.id = m.source_id
          WHERE m.target_kind=?1 AND m.target_key=?2 AND m.source_kind='record'",
     )?;
     let mut records = HashSet::new();
+    let mut message_mentions = 0usize;
+    let mut latest_by_actor: HashMap<String, i64> = HashMap::new();
     for (kind, key) in keys(target) {
         let rows = select.query_map(params![kind, key], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, Option<Vec<u8>>>(5)?,
+            ))
         })?;
         for row in rows {
-            let (record, project, audience): (i64, bool, Option<Vec<u8>>) = row?;
-            if project || may_read(audience.as_deref(), viewer) {
-                records.insert(record);
+            let (record, record_kind, actor, at_unix_ms, project, audience) = row?;
+            if (project || may_read(audience.as_deref(), viewer)) && records.insert(record) {
+                if record_kind == "message" {
+                    message_mentions += 1;
+                }
+                if let Some(actor) = actor {
+                    latest_by_actor
+                        .entry(actor)
+                        .and_modify(|ts| *ts = (*ts).max(at_unix_ms))
+                        .or_insert(at_unix_ms);
+                }
             }
         }
     }
-    Ok(records.len())
+    let mut activity: Vec<RecordActivity> = latest_by_actor
+        .into_iter()
+        .map(|(actor, at_unix_ms)| RecordActivity { actor, at_unix_ms })
+        .collect();
+    activity
+        .sort_by(|a, b| (Reverse(a.at_unix_ms), &a.actor).cmp(&(Reverse(b.at_unix_ms), &b.actor)));
+    activity.truncate(MAX_LISTED);
+    Ok((records.len(), message_mentions, activity))
 }
 
 /// Whether `viewer` may read a restricted record, as core's read policy has

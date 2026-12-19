@@ -5,7 +5,7 @@ use crate::service::HookEdit;
 use se_types::terminal::preview_line;
 
 /// The most a heads-up says, in UTF-8 bytes: strictly under 300.
-pub const MAX_BYTES: usize = 299;
+pub(super) const MAX_BYTES: usize = 299;
 /// How long another actor's touch counts as current activity.
 const RECENT_MS: i64 = 30 * 60 * 1000;
 /// Names listed per clause; the counts carry the rest.
@@ -24,30 +24,32 @@ pub(super) fn now_ms() -> Option<i64> {
 /// The heads-up for `found` at `now` (Unix milliseconds), or `None` when
 /// nothing actionable applies. Every repository-supplied name is sanitized.
 /// An unreadable clock leaves activity out rather than guessing its age.
-pub fn heads_up(found: &HookEdit, counted: bool, now: Option<i64>) -> Option<String> {
+pub(super) fn heads_up(found: &HookEdit, counted: bool, now: Option<i64>) -> Option<String> {
     let name = |value: &str| preview_line(value, NAME_BYTES, "…");
     let mut clauses = Vec::new();
-    // Touches arrive newest first, so each actor keeps its latest one; a
-    // touch stamped slightly ahead of this clock reads as just now.
-    let recent = found.others.iter().filter_map(|(actor, at)| {
-        let age = now?.saturating_sub(*at).max(0);
-        (age <= RECENT_MS).then(|| (name(actor), age / 60_000))
-    });
-    let mut actors: Vec<(String, i64)> = Vec::new();
-    for (actor, minutes) in recent {
-        if actors.len() < EXAMPLES && actors.iter().all(|(seen, _)| *seen != actor) {
-            actors.push((actor, minutes));
+    // A lagging record feed hides both record activity and linked messages;
+    // an unread clock hides activity rather than guessing its age.
+    if counted {
+        let recent = found.others.iter().filter_map(|(actor, at)| {
+            let age = now?.saturating_sub(*at).max(0);
+            (age <= RECENT_MS).then(|| (name(actor), age / 60_000))
+        });
+        let mut actors: Vec<(String, i64)> = Vec::new();
+        for (actor, minutes) in recent {
+            if actors.len() < EXAMPLES && actors.iter().all(|(seen, _)| *seen != actor) {
+                actors.push((actor, minutes));
+            }
         }
-    }
-    if !actors.is_empty() {
-        let actors: Vec<String> = actors
-            .iter()
-            .map(|(a, m)| format!("{a} {m}m ago"))
-            .collect();
-        clauses.push(format!("recent activity by {}", actors.join(", ")));
-    }
-    if counted && found.mentions != 0 {
-        clauses.push(plural(found.mentions, "linked message"));
+        if !actors.is_empty() {
+            let actors: Vec<String> = actors
+                .iter()
+                .map(|(a, m)| format!("{a} {m}m ago"))
+                .collect();
+            clauses.push(format!("recent activity by {}", actors.join(", ")));
+        }
+        if found.message_mentions != 0 {
+            clauses.push(plural(found.message_mentions, "linked message"));
+        }
     }
     if found.importer_total != 0 {
         // Covering tests are named on their own, so examples skip them.

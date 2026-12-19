@@ -61,3 +61,95 @@ fn a_repeated_line_is_given_once() {
     }
     assert_eq!(text, "Atlas outline (sample): src/door.rs\nnew:12\nnew:40");
 }
+
+#[test]
+fn an_edit_heads_up_names_reach_and_recent_activity() {
+    const NOW: i64 = 1_800_000_000_000;
+    let found = crate::service::HookEdit {
+        path: "src/door.rs".into(),
+        importers: vec!["src/a.rs".into(), "tests/door.rs".into(), "src/b.rs".into()],
+        importer_total: 14,
+        tests: vec!["tests/door.rs".into()],
+        test_total: 1,
+        message_mentions: 2,
+        others: vec![
+            ("nell".into(), NOW - 4 * 60_000),
+            ("nell".into(), NOW - 9 * 60_000),
+            ("milo".into(), NOW - 12 * 60_000),
+            ("old".into(), NOW - 90 * 60_000),
+        ],
+    };
+    assert_eq!(
+        edit::heads_up(&found, true, Some(NOW)).as_deref(),
+        Some(
+            "Atlas heads-up for src/door.rs: recent activity by nell 4m ago, milo 12m ago; \
+             2 linked messages; 14 importers (e.g. src/a.rs, src/b.rs); tests: tests/door.rs"
+        )
+    );
+    // A lagging record feed hides both record activity and linked messages.
+    assert_eq!(
+        edit::heads_up(&found, false, Some(NOW)).as_deref(),
+        Some(
+            "Atlas heads-up for src/door.rs: 14 importers (e.g. src/a.rs, src/b.rs); \
+             tests: tests/door.rs"
+        )
+    );
+    // An unread clock hides activity while preserving current message counts.
+    assert_eq!(
+        edit::heads_up(&found, true, None).as_deref(),
+        Some(
+            "Atlas heads-up for src/door.rs: 2 linked messages; \
+             14 importers (e.g. src/a.rs, src/b.rs); tests: tests/door.rs"
+        )
+    );
+}
+
+#[test]
+fn an_edit_with_no_reach_says_nothing() {
+    const NOW: i64 = 1_800_000_000_000;
+    let mut found = crate::service::HookEdit {
+        path: "src/door.rs".into(),
+        message_mentions: 3,
+        others: vec![("nell".into(), NOW - 31 * 60_000)],
+        ..Default::default()
+    };
+    assert_eq!(edit::heads_up(&found, false, Some(NOW)), None);
+    found.message_mentions = 1;
+    assert_eq!(
+        edit::heads_up(&found, true, Some(NOW)).as_deref(),
+        Some("Atlas heads-up for src/door.rs: 1 linked message")
+    );
+}
+
+#[test]
+fn a_hostile_edit_heads_up_stays_sanitized_and_under_300_bytes() {
+    const NOW: i64 = 1_800_000_000_000;
+    let long = |tag: &str| format!("src/{tag}_{}\u{202e}\x1b[31m\n\t.rs", "λ".repeat(40));
+    let found = crate::service::HookEdit {
+        path: long("target"),
+        importers: vec![long("imp_one"), long("imp_two"), long("imp_three")],
+        importer_total: 42,
+        tests: vec![long("test_one"), long("test_two"), long("test_three")],
+        test_total: 9,
+        message_mentions: 7,
+        others: vec![
+            (
+                format!("nell\u{202e}\x1b[31m_{}", "界".repeat(30)),
+                NOW - 60_000,
+            ),
+            (format!("milo\u{009b}_{}", "界".repeat(30)), NOW - 120_000),
+        ],
+    };
+    for counted in [true, false] {
+        let text = edit::heads_up(&found, counted, Some(NOW)).unwrap_or_default();
+        assert!(
+            !text.is_empty() && text.len() < 300 && text.len() <= edit::MAX_BYTES,
+            "heads-up length {} out of bounds: {text:?}",
+            text.len()
+        );
+        assert!(
+            !text.contains(['\x1b', '\n', '\r', '\t', '\u{009b}', '\u{202e}']),
+            "unsanitized control or BiDi character in {text:?}"
+        );
+    }
+}

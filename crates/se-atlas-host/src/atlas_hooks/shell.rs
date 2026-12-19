@@ -4,7 +4,7 @@
 //! reads. Anything that could substitute, redirect or run more commands after
 //! it, and any option not known to keep a plain case-sensitive search, is not
 //! classified: an unsure reading stays silent.
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// The pattern of a plain `rg` or `grep` search, or the file of a plain
 /// `cat`, `head`, `tail`, `nl` or `sed -n` print, after any leading `cd`.
@@ -13,21 +13,39 @@ pub(super) enum Command {
     Read(PathBuf),
 }
 
+struct Word {
+    text: String,
+    /// Unquoted glob, brace or leading tilde expansion syntax appeared in this word.
+    expanded: bool,
+}
+
+fn stays_within_cwd(target: &str) -> bool {
+    if target.is_empty() || target.starts_with(['-', '~']) || target.contains('\\') {
+        return false;
+    }
+    let path = Path::new(target);
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::CurDir | Component::Normal(_)))
+}
+
 pub(super) fn command(text: &str) -> Option<Command> {
     let commands = commands(text)?;
-    // `cd DIR` followed by `&&` or `;` moves where a relative read lands.
-    let moves = |(words, joint): &(Vec<String>, Option<Joint>)| {
-        *joint == Some(Joint::Then) && matches!(&words[..], [cd, _] if cd == "cd")
+    // `cd DIR` followed by `&&` or `;` moves where subsequent commands land.
+    let moves = |(words, joint): &(Vec<Word>, Option<Joint>)| {
+        *joint == Some(Joint::Then)
+            && matches!(&words[..], [cd, _] if !cd.expanded && cd.text == "cd")
     };
     let start = commands.iter().take_while(|c| moves(c)).count();
     let (leading, rest) = commands.split_at(start);
     let mut directory = PathBuf::new();
     for (words, _) in leading {
         let target = words.get(1)?;
-        if target.starts_with(['-', '~']) || target.contains(['*', '?', '[']) {
+        if target.expanded || !stays_within_cwd(&target.text) {
             return None;
         }
-        directory.push(target);
+        directory.push(&target.text);
     }
     // Only `|` filters may follow; another step could run anything.
     let ((primary, _), filters) = rest.split_first()?;
@@ -38,19 +56,30 @@ pub(super) fn command(text: &str) -> Option<Command> {
         return None;
     }
     let (program, arguments) = primary.split_first()?;
-    let path = match program.as_str() {
+    if program.expanded {
+        return None;
+    }
+    let path = match program.text.as_str() {
         "rg" => return pattern(arguments, Program::Ripgrep).map(Command::Search),
         "grep" => return pattern(arguments, Program::Grep).map(Command::Search),
         "cat" => file(arguments, "n", "")?,
         "head" | "tail" => file(arguments, "", "nc")?,
         "nl" => file(arguments, "p", "bdfhilnsvw")?,
         "sed" => match arguments {
-            [quiet, script, path] if quiet == "-n" && printing(script) => path.clone(),
+            [quiet, script, path]
+                if !quiet.expanded
+                    && quiet.text == "-n"
+                    && !script.expanded
+                    && printing(&script.text) =>
+            {
+                path
+            }
             _ => return None,
         },
         _ => return None,
     };
-    (!path.starts_with(['-', '~'])).then(|| Command::Read(directory.join(path)))
+    (!path.expanded && !path.text.is_empty() && !path.text.starts_with('-'))
+        .then(|| Command::Read(directory.join(&path.text)))
 }
 
 /// What joins a command to the next one.
@@ -64,12 +93,12 @@ enum Joint {
 /// Split shell words with plain single and double quotes into commands
 /// joined by `&&`, `;` or `|`, each with the joint after it. Other operators,
 /// substitutions, escapes and unterminated quotes refuse the whole line.
-fn commands(text: &str) -> Option<Vec<(Vec<String>, Option<Joint>)>> {
+fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
     if text.len() > 1024 {
         return None;
     }
     let (mut commands, mut words) = (Vec::new(), Vec::new());
-    let (mut word, mut started) = (String::new(), false);
+    let (mut word, mut started, mut expanded) = (String::new(), false, false);
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         let joint = match character {
@@ -95,20 +124,30 @@ fn commands(text: &str) -> Option<Vec<(Vec<String>, Option<Joint>)>> {
                 return None;
             }
             other => {
+                if matches!(other, '*' | '?' | '[' | ']' | '{' | '}') || (!started && other == '~')
+                {
+                    expanded = true;
+                }
                 started = true;
                 word.push(other);
                 continue;
             }
         };
         if std::mem::take(&mut started) {
-            words.push(std::mem::take(&mut word));
+            words.push(Word {
+                text: std::mem::take(&mut word),
+                expanded: std::mem::take(&mut expanded),
+            });
         }
         if joint.is_some() {
             commands.push((std::mem::take(&mut words), joint));
         }
     }
     if started {
-        words.push(word);
+        words.push(Word {
+            text: word,
+            expanded,
+        });
     }
     commands.push((words, None));
     let total: usize = commands.iter().map(|(words, _)| words.len() + 1).sum();
@@ -118,12 +157,13 @@ fn commands(text: &str) -> Option<Vec<(Vec<String>, Option<Joint>)>> {
 /// The one file operand of a plain read: `flags` take no value, `values`
 /// take one (attached or next), and a bare `-N` is a line count. Any other
 /// option, or any other count of operands, refuses.
-fn file(arguments: &[String], flags: &str, values: &str) -> Option<String> {
+fn file<'a>(arguments: &'a [Word], flags: &str, values: &str) -> Option<&'a Word> {
     let (mut operands, mut options_end) = (Vec::new(), false);
     let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
+    while let Some(word) = arguments.next() {
+        let argument = word.text.as_str();
         if options_end || argument == "-" || !argument.starts_with('-') {
-            operands.push(argument);
+            operands.push(word);
         } else if argument == "--" {
             options_end = true;
         } else if let Some(long) = argument.strip_prefix("--") {
@@ -155,7 +195,7 @@ fn file(arguments: &[String], flags: &str, values: &str) -> Option<String> {
         }
     }
     match operands[..] {
-        [path] if path != "-" => Some(path.clone()),
+        [path] if path.text != "-" => Some(path),
         _ => None,
     }
 }
@@ -276,12 +316,13 @@ impl Program {
 
 /// The one pattern a search names: the first operand, or its single `-e`.
 /// Later operands are paths. Any option this reader does not know refuses.
-fn pattern(arguments: &[String], program: Program) -> Option<String> {
+fn pattern(arguments: &[Word], program: Program) -> Option<String> {
     let (mut explicit, mut operands, mut options_end) = (None, Vec::new(), false);
     let mut arguments = arguments.iter();
-    while let Some(argument) = arguments.next() {
+    while let Some(word) = arguments.next() {
+        let argument = word.text.as_str();
         if options_end || argument == "-" || !argument.starts_with('-') {
-            operands.push(argument.clone());
+            operands.push(word);
         } else if argument == "--" {
             options_end = true;
         } else if let Some(long) = argument.strip_prefix("--") {
@@ -296,7 +337,7 @@ fn pattern(arguments: &[String], program: Program) -> Option<String> {
                 Arity::Value => {
                     let value = match attached {
                         Some(value) => value,
-                        None => arguments.next()?.clone(),
+                        None => arguments.next()?.text.clone(),
                     };
                     if name == "regexp" && explicit.replace(value).is_some() {
                         return None;
@@ -309,7 +350,7 @@ fn pattern(arguments: &[String], program: Program) -> Option<String> {
                 if program.short(*option)? == Arity::Value {
                     let rest: String = options[index + 1..].iter().collect();
                     let value = if rest.is_empty() {
-                        arguments.next()?.clone()
+                        arguments.next()?.text.clone()
                     } else {
                         rest
                     };
@@ -321,5 +362,18 @@ fn pattern(arguments: &[String], program: Program) -> Option<String> {
             }
         }
     }
-    explicit.or_else(|| operands.into_iter().next())
+    let path_operands = if explicit.is_some() {
+        &operands[..]
+    } else if operands.len() > 1 {
+        &operands[1..]
+    } else {
+        &[]
+    };
+    if path_operands
+        .iter()
+        .any(|path| !stays_within_cwd(&path.text))
+    {
+        return None;
+    }
+    explicit.or_else(|| operands.into_iter().next().map(|w| w.text.clone()))
 }

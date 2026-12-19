@@ -67,7 +67,7 @@ fn augment_v5<R: Snapshot>(
             let Some(found) = engine.hook_edit(&relative, &hook)? else {
                 return Ok(None);
             };
-            Ok(heads_up(&found, counted, edit::now_ms()).and_then(|t| encode(&t)))
+            Ok(edit::heads_up(&found, counted, edit::now_ms()).and_then(|t| encode(&t)))
         }
     }
 }
@@ -168,15 +168,23 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         se_core::ops::inputs::Validate::validate(&request).ok()?;
         Some(request.target)
     };
-    let local = |value: &std::path::Path| {
+    let payload_cwd = || {
+        let cwd = std::path::PathBuf::from(payload.get("cwd")?.as_str()?);
+        (cwd.is_absolute()
+            && !cwd
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)))
+        .then_some(cwd)
+    };
+    let resolve_in = |base: Option<&std::path::Path>, value: &std::path::Path| {
         let value = if value.is_absolute() {
             value.to_path_buf()
         } else {
-            let cwd = std::path::PathBuf::from(payload.get("cwd")?.as_str()?);
-            if !cwd.is_absolute() {
-                return None;
-            }
-            cwd.join(value)
+            let base = match base {
+                Some(dir) => dir.to_path_buf(),
+                None => payload_cwd()?,
+            };
+            base.join(value)
         };
         if value
             .components()
@@ -186,6 +194,7 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         }
         se_types::NativePath::from_local(value).ok()
     };
+    let local = |value: &std::path::Path| resolve_in(None, value);
     let named = || {
         let path = input.get("file_path").or_else(|| input.get("path"))?;
         local(std::path::Path::new(path.as_str()?))
@@ -203,18 +212,56 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         | "mcp__filesystem__edit_file"
         | "mcp__filesystem__write_file" => named().map(AtlasHookTarget::Edit),
         "Bash" | "exec_command" => {
+            let tool_dir = shell_workdir(input, &resolve_in)?;
             let command = input
                 .get("command")
                 .or_else(|| input.get("cmd"))?
                 .as_str()?;
             match shell::command(command)? {
-                shell::Command::Search(pattern) => symbol(&pattern),
-                shell::Command::Read(path) => local(&path).map(AtlasHookTarget::File),
+                shell::Command::Search(pattern) => {
+                    if let Some(dir) = tool_dir.as_deref() {
+                        let cwd = payload_cwd()?;
+                        if dir.strip_prefix(&cwd).is_err() {
+                            return None;
+                        }
+                    }
+                    symbol(&pattern)
+                }
+                shell::Command::Read(path) => {
+                    resolve_in(tool_dir.as_deref(), &path).map(AtlasHookTarget::File)
+                }
             }
         }
         _ => None,
     }
 }
+
+fn shell_workdir(
+    input: &serde_json::Value,
+    resolve_in: &impl Fn(Option<&std::path::Path>, &std::path::Path) -> Option<se_types::NativePath>,
+) -> Option<Option<std::path::PathBuf>> {
+    let parse = |key: &str| -> Option<Option<std::path::PathBuf>> {
+        match input.get(key) {
+            None | Some(serde_json::Value::Null) => Some(None),
+            Some(value) => {
+                let raw = value.as_str()?;
+                if raw.is_empty() || raw.starts_with('~') {
+                    return None;
+                }
+                let local = resolve_in(None, std::path::Path::new(raw))?
+                    .to_local()
+                    .ok()?;
+                Some(Some(local))
+            }
+        }
+    };
+    match (parse("workdir")?, parse("cwd")?) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(dir), _) | (None, Some(dir)) => Some(Some(dir)),
+        (None, None) => Some(None),
+    }
+}
+
 /// Both providers accept the same nonblocking PreToolUse additionalContext.
 /// No permissionDecision, updatedInput or blocking exit is emitted.
 pub fn hook_configuration(
@@ -242,7 +289,6 @@ pub fn hook_configuration(
 }
 
 mod edit;
-pub use edit::{MAX_BYTES as HEADS_UP_BYTES, heads_up};
 mod shell;
 #[cfg(test)]
 mod tests;

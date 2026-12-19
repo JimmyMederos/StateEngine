@@ -69,19 +69,19 @@ pub struct HookOutline {
 
 /// Index-only reach of one indexed file for a hook before it changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HookEdit {
-    pub path: String,
+pub(crate) struct HookEdit {
+    pub(crate) path: String,
     /// Files importing it as listed, then the total including unlisted ones.
-    pub importers: Vec<String>,
-    pub importer_total: usize,
+    pub(crate) importers: Vec<String>,
+    pub(crate) importer_total: usize,
     /// Test files covering it as listed, then the total.
-    pub tests: Vec<String>,
-    pub test_total: usize,
-    /// Records the viewer may read that mention it.
-    pub mentions: usize,
-    /// Project-visible touches by anyone but the viewer, newest first: the
+    pub(crate) tests: Vec<String>,
+    pub(crate) test_total: usize,
+    /// Message records the viewer may read that mention it.
+    pub(crate) message_mentions: usize,
+    /// Authorized touches by anyone but the viewer, newest first: the
     /// actor's name and when, in Unix milliseconds.
-    pub others: Vec<(String, i64)>,
+    pub(crate) others: Vec<(String, i64)>,
 }
 
 impl Root {
@@ -233,8 +233,18 @@ impl Root {
         })
     }
 
-    /// What an edit to an indexed file reaches, or `None` for an unknown file.
-    pub fn hook_edit(&self, path: &str, hook: &HookRead) -> Result<Option<HookEdit>> {
+    /// What an edit to an indexed file reaches, or `None` for an unknown,
+    /// replaced, or non-exact file.
+    pub(crate) fn hook_edit(&self, path: &str, hook: &HookRead) -> Result<Option<HookEdit>> {
+        let Some(source) = self.shared.source() else {
+            return Ok(None);
+        };
+        if reconcile::stat(source, path)
+            .map_err(|e| index_error(&e))?
+            .is_none()
+        {
+            return Ok(None);
+        }
         let target = Target::File(path.to_owned());
         self.shared.with_reader(|reader| {
             se_atlas::query::within(reader, hook.deadline, |reader| {
@@ -244,19 +254,31 @@ impl Root {
                 let [file] = &found.files[..] else {
                     return Ok(None);
                 };
-                // A touch stores its actor as JSON; an unreadable one names no one.
-                let others = found.changes.items.iter().filter_map(|change| {
-                    let actor: AtlasActor = serde_json::from_str(change.actor.as_deref()?).ok()?;
-                    (actor.principal != hook.viewer).then_some((actor.name, change.at_unix_ms))
-                });
+                if file.path != path {
+                    return Ok(None);
+                }
+                let mut others: Vec<(String, i64)> =
+                    found
+                        .activity
+                        .iter()
+                        .map(|item| (item.actor.as_str(), item.at_unix_ms))
+                        .chain(found.changes.items.iter().filter_map(|change| {
+                            Some((change.actor.as_deref()?, change.at_unix_ms))
+                        }))
+                        .filter_map(|(raw, at)| {
+                            let actor: AtlasActor = serde_json::from_str(raw).ok()?;
+                            (actor.principal != hook.viewer).then_some((actor.name, at))
+                        })
+                        .collect();
+                others.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 Ok(Some(HookEdit {
                     path: file.path.clone(),
                     importer_total: found.importers.items.len() + found.importers.more,
                     importers: found.importers.items.clone(),
                     test_total: found.tests.items.len() + found.tests.more,
                     tests: found.tests.items.iter().map(|t| t.path.clone()).collect(),
-                    mentions: found.mentions,
-                    others: others.collect(),
+                    message_mentions: found.message_mentions,
+                    others,
                 }))
             })
             .map_err(|e| index_error(&e))

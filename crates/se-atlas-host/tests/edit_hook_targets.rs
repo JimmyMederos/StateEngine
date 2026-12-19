@@ -1,20 +1,17 @@
 //! What a provider tool call becomes for the Atlas hook: an edit names the
 //! file it changes, a shell line names its search or read through leading
 //! `cd` steps and trailing `|` filters, and anything unsure stays silent. An
-//! edit target reads its importers and covering tests from the live index,
-//! and its heads-up is one sanitized line under 300 bytes, or nothing.
+//! edit target flows through `owner_augment` to emit one sanitized heads-up
+//! line under 300 bytes with authorized reach and activity, or nothing.
+#[cfg(feature = "listener")]
+#[path = "../../se-store/tests/support/store_fixture.rs"]
+mod fixture;
 mod support;
 
-use se_atlas_host::{
-    atlas_hooks::{HEADS_UP_BYTES, classify, heads_up, hook_configuration},
-    service::{HookEdit, HookRead},
-};
+use se_atlas_host::atlas_hooks::{classify, hook_configuration};
 use se_core::ops::AtlasHookTarget;
-use se_types::code::{AtlasPrincipal, AtlasText};
-use std::{
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
+use se_types::code::AtlasText as _;
+use std::path::{Path, PathBuf};
 use support::*;
 
 fn cwd() -> PathBuf {
@@ -139,7 +136,7 @@ fn a_search_is_read_through_cd_steps_flag_values_and_pipes() {
 }
 
 #[test]
-fn a_read_lands_where_its_cd_steps_lead() {
+fn a_read_lands_where_its_cd_steps_and_workdir_lead() {
     let sub = cwd().join("sub");
     for (command, path) in [
         ("cat src/lib.rs", cwd().join("src/lib.rs")),
@@ -160,6 +157,9 @@ fn a_read_lands_where_its_cd_steps_lead() {
             "cat \"name with space.rs\"",
             cwd().join("name with space.rs"),
         ),
+        // Quoted expansion characters are literal filenames, not shell expansions.
+        ("cat 'src/{a,b}.rs'", cwd().join("src/{a,b}.rs")),
+        ("cat \"src/*.rs\"", cwd().join("src/*.rs")),
     ] {
         assert_eq!(
             read(shell(command)).as_deref(),
@@ -167,6 +167,44 @@ fn a_read_lands_where_its_cd_steps_lead() {
             "{command}"
         );
     }
+    // `exec_command` resolves relative reads against its supplied `workdir`.
+    let exec_read = classify(&event(
+        "exec_command",
+        serde_json::json!({"cmd": "cat lib.rs", "workdir": "sub"}),
+    ));
+    assert_eq!(read(exec_read), Some(sub.join("lib.rs")));
+    let exec_search_in = classify(&event(
+        "exec_command",
+        serde_json::json!({"cmd": "rg Foo", "workdir": "sub"}),
+    ));
+    assert_eq!(symbol(exec_search_in).as_deref(), Some("Foo"));
+    // Outside or invalid `workdir` must refuse search and escaping reads.
+    let outside = if cfg!(windows) {
+        r"C:\outside"
+    } else {
+        "/outside"
+    };
+    assert!(
+        classify(&event(
+            "exec_command",
+            serde_json::json!({"cmd": "rg Foo", "workdir": outside}),
+        ))
+        .is_none()
+    );
+    assert!(
+        classify(&event(
+            "exec_command",
+            serde_json::json!({"cmd": "cat lib.rs", "workdir": "../outside"}),
+        ))
+        .is_none()
+    );
+    assert!(
+        classify(&event(
+            "exec_command",
+            serde_json::json!({"cmd": "cat lib.rs", "workdir": 123}),
+        ))
+        .is_none()
+    );
 }
 
 #[test]
@@ -184,12 +222,25 @@ fn an_unsure_shell_line_stays_silent() {
         "rg \"$HOME\"",
         // A cd that leaves the tree, depends on home, or is not one plain step.
         "cd .. && cat src/lib.rs",
+        "cd .. && rg Foo",
+        "cd /outside && grep Foo",
+        "cd sub/../.. && rg Foo",
         "cd ~ && cat src/lib.rs",
         "cd - && cat src/lib.rs",
         "cd && cat src/lib.rs",
         "cd a b && cat src/lib.rs",
         "cd src | cat lib.rs",
+        "cd src/* && cat lib.rs",
         "cd sub && echo hello",
+        // Search paths leaving the working directory.
+        "rg Foo ../outside",
+        "rg Foo /outside",
+        // Ambiguous unquoted glob or brace expansions on file operands.
+        "cat src/{a,b}.rs",
+        "cat src/*.rs",
+        "cat src/?.rs",
+        "cat src/[ab].rs",
+        "head -n 5 src/{a,b}.rs",
         // Options and programs this reader does not know.
         "rg -i alpha",
         "rg -l alpha",
@@ -210,134 +261,255 @@ fn an_unsure_shell_line_stays_silent() {
     }
 }
 
-#[test]
-fn an_edit_target_reads_importers_and_tests_from_the_index() -> TestResult {
-    let mut live = LiveRoot::start(
-        "edit-hook",
-        &[
-            ("src/door.js", "export function scan() {}\n"),
-            (
+#[cfg(feature = "listener")]
+mod consumer_heads_up {
+    use super::fixture;
+    use super::support::*;
+    use se_atlas_host::{
+        atlas_hooks::owner_augment,
+        atlas_runtime::{
+            read_port::{AtlasOwnerPort, AtlasReadPort},
+            record_fence::{RecordFeedScope, RecordFeedTicket},
+        },
+        service::{Root, RootSpec},
+    };
+    use se_core::ops::{AtlasAugment, AtlasHookTarget};
+    use se_store::{
+        Actor, DirectStore as _, ReadScope, ReadStore as _, Snapshot as _, SqliteFactory,
+        SqliteReader, StoreFactory as _,
+    };
+    use se_types::{
+        NativePath, ProjectId,
+        code::{
+            AtlasActor, AtlasPrincipal, FeedRecord, IndexSummary, MentionTarget, RecordFeed,
+            RecordFeedChange, RecordKey, RecordKind, RecordPointer, RecordVisibility, RelativePath,
+            RootId,
+        },
+    };
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    struct SinglePort(Arc<Root>);
+    impl AtlasReadPort for SinglePort {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn summary(&self, _p: &ProjectId, _r: Option<&RootId>) -> se_types::Result<IndexSummary> {
+            self.0.summary()
+        }
+        fn engine(&self, _p: &ProjectId, _r: Option<&RootId>) -> se_types::Result<Arc<Root>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn seed_records(f: &fixture::Fixture, root: &Root) -> TestResult {
+        let now_ms = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        let mut dm_audience = vec![
+            AtlasPrincipal::Agent(f.a.clone()),
+            AtlasPrincipal::Agent(f.b.clone()),
+        ];
+        dm_audience.sort();
+        let changes = vec![
+            RecordFeedChange::Upsert(FeedRecord {
+                pointer: RecordPointer {
+                    key: RecordKey::new("msg-alone")?,
+                    kind: RecordKind::Message,
+                    source_event: event_id(10)?,
+                },
+                project: f.project.clone(),
+                actor: Some(AtlasActor {
+                    principal: AtlasPrincipal::Agent(f.a.clone()),
+                    name: "nell".into(),
+                }),
+                occurred_unix_ms: now_ms - 60_000,
+                title: "Heads-up on alone".into(),
+                body: "Please check src/alone.js before changing it.".into(),
+                body_truncated: false,
+                visibility: RecordVisibility::Restricted {
+                    audience: Some(dm_audience),
+                },
+                mentions: vec![MentionTarget::File(RelativePath::new("src/alone.js")?)],
+            }),
+            RecordFeedChange::Upsert(FeedRecord {
+                pointer: RecordPointer {
+                    key: RecordKey::new("edit-door")?,
+                    kind: RecordKind::Edit,
+                    source_event: event_id(11)?,
+                },
+                project: f.project.clone(),
+                actor: Some(AtlasActor {
+                    principal: AtlasPrincipal::Agent(f.a.clone()),
+                    name: "nell".into(),
+                }),
+                occurred_unix_ms: now_ms - 60_000,
+                title: "Edited src/door.js".into(),
+                body: "Edited src/door.js".into(),
+                body_truncated: false,
+                visibility: RecordVisibility::Restricted {
+                    audience: Some(vec![AtlasPrincipal::Agent(f.a.clone())]),
+                },
+                mentions: vec![MentionTarget::File(RelativePath::new("src/door.js")?)],
+            }),
+        ];
+        let receipt = root.apply_feed(
+            RecordFeed {
+                project: f.project.clone(),
+                after: None,
+                through: event_id(11)?,
+                changes,
+                complete: true,
+            },
+            SETTLE_TIMEOUT,
+        )?;
+        assert_eq!(receipt.changed, 2);
+        Ok(())
+    }
+
+    struct Harness {
+        f: fixture::Fixture,
+        _repo: TempDir,
+        _state: TempDir,
+        spec: RootSpec,
+        root: Arc<Root>,
+        owner: AtlasOwnerPort,
+        ticket: Option<RecordFeedTicket>,
+        reader: SqliteReader,
+    }
+
+    impl Harness {
+        fn start() -> Result<Self, Box<dyn std::error::Error>> {
+            let f = fixture::Fixture::new()?;
+            let (direct, lease) = f.direct()?;
+            direct.close()?;
+            drop(lease);
+            let repo = TempDir::new("edit-hook-consumer-repo")?;
+            repo.write("src/door.js", "export function scan() {}\n")?;
+            repo.write(
                 "src/user.js",
                 "import { scan } from './door.js';\nscan();\n",
-            ),
-            ("src/other.js", "import './door.js';\n"),
-            (
+            )?;
+            repo.write("src/other.js", "import './door.js';\n")?;
+            repo.write(
                 "test/door.test.js",
                 "import { scan } from '../src/door.js';\nscan();\n",
-            ),
-            ("src/alone.js", "export const alone = 1;\n"),
-        ],
-    )?;
-    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
-    let hook = HookRead::new(
-        AtlasPrincipal::Agent(agent_id(1)?),
-        Instant::now() + Duration::from_secs(30),
-    );
-    let found = live
-        .root()?
-        .hook_edit("src/door.js", &hook)?
-        .ok_or("the edited file must resolve")?;
-    assert_eq!(found.path, "src/door.js");
-    assert_eq!(found.importer_total, 3);
-    assert_eq!(
-        found.importers,
-        ["src/other.js", "src/user.js", "test/door.test.js"]
-    );
-    assert_eq!(found.tests, ["test/door.test.js"]);
-    assert_eq!(found.test_total, 1);
-    assert!(found.others.is_empty());
-    let alone = live.root()?.hook_edit("src/alone.js", &hook)?;
-    assert_eq!(
-        alone.map(|a| (a.importer_total, a.test_total)),
-        Some((0, 0))
-    );
-    assert!(live.root()?.hook_edit("src/new.js", &hook)?.is_none());
-    live.stop(STOP_TIMEOUT)
-}
+            )?;
+            repo.write("src/alone.js", "export const alone = 1;\n")?;
+            let state = TempDir::new("edit-hook-consumer-state")?;
+            let spec = RootSpec {
+                project: f.project.clone(),
+                root: root_id(5)?,
+                source: std::fs::canonicalize(repo.path())?,
+                directory: state.path().to_path_buf(),
+            };
+            let root = Root::start(spec.clone())?;
+            let summary = wait_current(&root, SETTLE_TIMEOUT)?;
+            let epoch = summary.epoch.ok_or("settled root epoch")?;
+            seed_records(&f, &root)?;
+            let owner = AtlasOwnerPort::default();
+            owner.install(Arc::new(SinglePort(root.clone())))?;
+            let ticket = owner.records.ticket()?;
+            if let Some(t) = ticket {
+                owner.records.mark_current(
+                    RecordFeedScope {
+                        project: f.project.clone(),
+                        root: spec.root.clone(),
+                        epoch,
+                    },
+                    t,
+                )?;
+            }
+            let reader = present(SqliteFactory::open_reader(&f.options)?)?;
+            Ok(Self {
+                f,
+                _repo: repo,
+                _state: state,
+                spec,
+                root,
+                owner,
+                ticket,
+                reader,
+            })
+        }
 
-fn reach() -> HookEdit {
-    HookEdit {
-        path: "src/door.rs".into(),
-        importers: vec!["src/a.rs".into(), "tests/door.rs".into(), "src/b.rs".into()],
-        importer_total: 14,
-        tests: vec!["tests/door.rs".into()],
-        test_total: 1,
-        mentions: 2,
-        others: vec![],
+        fn augment(
+            &self,
+            scope: ReadScope,
+            rel: &str,
+        ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+            let augment = AtlasAugment {
+                target: AtlasHookTarget::Edit(NativePath::from_local(self.spec.source.join(rel))?),
+                root: None,
+                deadline: Some(Instant::now() + Duration::from_secs(30)),
+            };
+            let mut snap = self.reader.snapshot(scope.clone())?;
+            let out = owner_augment(
+                &self.owner,
+                self.ticket,
+                &augment,
+                &mut snap,
+                &scope.admission,
+            )?;
+            snap.close()?;
+            if out.stdout.is_empty() {
+                return Ok(None);
+            }
+            let json: serde_json::Value = serde_json::from_str(&out.stdout)?;
+            Ok(json["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .map(str::to_owned))
+        }
     }
-}
 
-const NOW: i64 = 1_800_000_000_000;
-
-#[test]
-fn an_edit_heads_up_names_reach_and_recent_activity() {
-    let mut found = reach();
-    found.others = vec![
-        ("nell".into(), NOW - 4 * 60_000),
-        ("nell".into(), NOW - 9 * 60_000),
-        ("milo".into(), NOW - 12 * 60_000),
-        ("old".into(), NOW - 90 * 60_000),
-    ];
-    assert_eq!(
-        heads_up(&found, true, Some(NOW)).as_deref(),
-        Some(
-            "Atlas heads-up for src/door.rs: recent activity by nell 4m ago, milo 12m ago; \
-             2 linked messages; 14 importers (e.g. src/a.rs, src/b.rs); tests: tests/door.rs"
-        )
-    );
-    // A lagging record feed hides mentions; an unread clock hides activity.
-    let quiet = heads_up(&found, false, None).unwrap_or_default();
-    assert_eq!(
-        quiet,
-        "Atlas heads-up for src/door.rs: 14 importers (e.g. src/a.rs, src/b.rs); tests: tests/door.rs"
-    );
-}
-
-#[test]
-fn an_edit_with_no_reach_says_nothing() {
-    let mut found = HookEdit {
-        path: "src/door.rs".into(),
-        mentions: 3,
-        others: vec![("nell".into(), NOW - 31 * 60_000)],
-        ..Default::default()
-    };
-    // Mentions the feed cannot vouch for and stale activity are not reach.
-    assert_eq!(heads_up(&found, false, Some(NOW)), None);
-    found.mentions = 1;
-    assert_eq!(
-        heads_up(&found, true, Some(NOW)).as_deref(),
-        Some("Atlas heads-up for src/door.rs: 1 linked message")
-    );
-}
-
-#[test]
-fn a_hostile_edit_heads_up_stays_sanitized_and_under_300_bytes() {
-    let hostile = "src/\u{202e}evil\u{1b}[31m\u{200b}\u{2028}界".repeat(40);
-    let found = HookEdit {
-        path: hostile.clone(),
-        importers: vec![
-            hostile.clone(),
-            format!("{hostile}2"),
-            format!("{hostile}3"),
-        ],
-        importer_total: 3,
-        tests: vec![format!("{hostile}.test"), format!("{hostile}.spec")],
-        test_total: 9,
-        mentions: 7,
-        others: vec![
-            (hostile.clone(), NOW),
-            (format!("λ{hostile}"), NOW - 60_000),
-        ],
-    };
-    for counted in [true, false] {
-        let text = heads_up(&found, counted, Some(NOW)).unwrap_or_default();
-        assert!(text.starts_with("Atlas heads-up for src/"), "{text:?}");
+    #[test]
+    fn owner_augment_emits_authorized_edit_heads_up_and_guards_targets() -> TestResult {
+        let h = Harness::start()?;
+        let owner_scope = se_core::admission::read_scope(&h.f.owner_project());
+        let door_owner = h
+            .augment(owner_scope.clone(), "src/door.js")?
+            .ok_or("owner heads-up")?;
         assert!(
-            text.len() < 300 && text.len() <= HEADS_UP_BYTES,
-            "{}",
-            text.len()
+            door_owner.contains("recent activity by nell "),
+            "{door_owner}"
         );
-        let raw = ['\u{202e}', '\u{1b}', '\u{200b}', '\u{2028}', '\n'];
-        assert!(!text.contains(raw), "{text:?}");
+        assert!(!door_owner.contains("linked message"), "{door_owner}");
+        assert!(
+            door_owner
+                .contains("3 importers (e.g. src/other.js, src/user.js); tests: test/door.test.js"),
+            "{door_owner}"
+        );
+
+        let alone_b = h
+            .augment(h.f.self_scope(&h.f.b), "src/alone.js")?
+            .ok_or("recipient heads-up")?;
+        assert!(alone_b.contains("recent activity by nell "), "{alone_b}");
+        assert!(alone_b.contains("1 linked message"), "{alone_b}");
+
+        let alone_a = h
+            .augment(h.f.self_scope(&h.f.a), "src/alone.js")?
+            .ok_or("sender heads-up")?;
+        assert!(!alone_a.contains("recent activity"), "{alone_a}");
+        assert!(alone_a.contains("1 linked message"), "{alone_a}");
+
+        let outsider = agent_id(99)?;
+        let outsider_scope = se_core::admission::read_scope(&h.f.admission(
+            se_store::Scope::Project(h.f.project.clone()),
+            Actor::Agent(outsider),
+        ));
+        assert_eq!(h.augment(outsider_scope, "src/alone.js")?, None);
+        assert_eq!(h.augment(owner_scope.clone(), "src/door.js ")?, None);
+        assert_eq!(h.augment(owner_scope.clone(), "src/new.js")?, None);
+
+        #[cfg(unix)]
+        {
+            let door_path = h.spec.source.join("src/door.js");
+            std::fs::remove_file(&door_path)?;
+            std::os::unix::fs::symlink(h.spec.source.join("src/other.js"), &door_path)?;
+            assert_eq!(h.augment(owner_scope, "src/door.js")?, None);
+        }
+
+        h.root.stop(STOP_TIMEOUT)?;
+        Ok(())
     }
 }
