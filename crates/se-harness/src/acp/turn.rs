@@ -1,6 +1,6 @@
 //! A streamed prefix is provisional. Only a terminal prompt response seals it.
 use super::failure;
-use crate::tool_capture::{summary::RAW_COMMAND_KEYS_NORM, workspace_targets as targets};
+use crate::tool_capture::workspace_targets as targets;
 use se_types::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -351,7 +351,7 @@ impl Turn {
         }) {
             return Err(failure("ACP tool", "unknown tool state"));
         }
-        let update = bounded_tool_update(update);
+        let update = bounded_tool_capture(update);
         let bytes = serde_json::to_vec(&update)
             .map_err(|_| failure("ACP tool", "encoding failed"))?
             .len();
@@ -463,49 +463,130 @@ fn fit(text: &str, max: usize) -> usize {
     }
     end
 }
-/// A copy of a tool update whose long payload strings are omission markers.
-/// Patch text and commands stay whole: permission checks read them from the
-/// captured call, and a marker in their place would leave targets unverified.
-pub(super) fn bounded_tool_update(update: &Value) -> Value {
-    map_fields(update, |key, value| match key {
-        "rawInput" => bounded_raw_input(value),
-        "rawOutput" | "content" | "_meta" => bounded_value(value),
-        _ => value.clone(),
-    })
-}
-fn bounded_raw_input(raw: &Value) -> Value {
-    map_fields(raw, |key, value| {
-        if targets::matches_any_norm(key, &targets::PATCH_KEYS_NORM)
-            || targets::matches_any_norm(key, &RAW_COMMAND_KEYS_NORM)
-        {
-            value.clone()
-        } else if targets::eq_key_norm(key, "arguments") {
-            bounded_raw_input(value)
-        } else {
-            bounded_value(value)
-        }
-    })
-}
-fn bounded_value(value: &Value) -> Value {
+/// Normalized `rawInput` keys that hold only literal file/replacement text.
+/// Every other key (paths, directories, patches, commands, MCP metadata,
+/// encoded arguments, or unknown fields) stays whole for permission checks.
+const OMITTABLE_EDIT_TEXT_KEYS_NORM: [&str; 10] = [
+    "oldtext",
+    "newtext",
+    "oldstring",
+    "newstring",
+    "oldstr",
+    "newstr",
+    "oldcontent",
+    "newcontent",
+    "content",
+    "filetext",
+];
+
+fn omit_long_string(value: &Value) -> Value {
     match value {
         Value::String(text) if text.len() > MAX_TOOL_STRING => {
             json!({"omitted": true, "bytes": text.len()})
         }
-        Value::Array(items) => Value::Array(items.iter().map(bounded_value).collect()),
-        Value::Object(_) => map_fields(value, |_, value| bounded_value(value)),
         other => other.clone(),
     }
 }
-/// An object with each field mapped; any other value bounded whole.
-fn map_fields(value: &Value, map: impl Fn(&str, &Value) -> Value) -> Value {
+
+/// Lossless permission view: omits only known large edit-body text strings in
+/// `rawInput` and `content` diff/text blocks. Every target path, patch, command,
+/// `_meta`, `rawOutput`, and unknown key stays whole so oversized permission
+/// evidence fails closed instead of being silently dropped.
+pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
+    map_object(tool, |key, value| match key {
+        "rawInput" => bounded_edit_text(value),
+        "content" => bounded_tool_content(value),
+        _ => value.clone(),
+    })
+}
+
+/// Transcript capture view: keeps all permission-relevant evidence identical
+/// to `bounded_permission_tool`, and also omits oversized strings in
+/// `rawOutput` (execution output, never read by permission policy).
+fn bounded_tool_capture(update: &Value) -> Value {
+    map_object(update, |key, value| match key {
+        "rawInput" => bounded_edit_text(value),
+        "content" => bounded_tool_content(value),
+        "rawOutput" => bounded_output_value(value),
+        _ => value.clone(),
+    })
+}
+
+fn bounded_edit_text(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, val)| {
+                    let mapped = if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
+                        omit_long_string(val)
+                    } else {
+                        bounded_edit_text(val)
+                    };
+                    (key.clone(), mapped)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(bounded_edit_text).collect()),
+        other => other.clone(),
+    }
+}
+
+fn bounded_tool_content(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(bounded_content_item).collect()),
+        other => other.clone(),
+    }
+}
+
+fn bounded_content_item(item: &Value) -> Value {
+    let Some(obj) = item.as_object() else {
+        return item.clone();
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("diff") => map_object(item, |key, val| {
+            if key == "oldText" || key == "newText" {
+                omit_long_string(val)
+            } else {
+                val.clone()
+            }
+        }),
+        Some("content") => map_object(item, |key, val| {
+            if key == "content" {
+                bounded_content_item(val)
+            } else {
+                val.clone()
+            }
+        }),
+        Some("text") => map_object(item, |key, val| {
+            if key == "text" {
+                omit_long_string(val)
+            } else {
+                val.clone()
+            }
+        }),
+        _ => item.clone(),
+    }
+}
+
+fn bounded_output_value(value: &Value) -> Value {
+    match value {
+        Value::String(_) => omit_long_string(value),
+        Value::Array(items) => Value::Array(items.iter().map(bounded_output_value).collect()),
+        Value::Object(_) => map_object(value, |_, val| bounded_output_value(val)),
+        other => other.clone(),
+    }
+}
+
+fn map_object(value: &Value, map: impl Fn(&str, &Value) -> Value) -> Value {
     match value.as_object() {
         Some(fields) => Value::Object(
             fields
                 .iter()
-                .map(|(key, value)| (key.clone(), map(key, value)))
+                .map(|(key, val)| (key.clone(), map(key, val)))
                 .collect(),
         ),
-        None => bounded_value(value),
+        None => value.clone(),
     }
 }
 /// The text of a content block, or `None` for another named block type

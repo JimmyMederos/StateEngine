@@ -3,7 +3,7 @@
 use super::redact::{self, MAX_DETAIL_BYTES, cap_utf8, is_sensitive_key};
 use serde_json::{Map, Value};
 
-pub(crate) const RAW_COMMAND_KEYS_NORM: [&str; 3] = ["command", "commandline", "cmd"];
+const RAW_COMMAND_KEYS_NORM: [&str; 3] = ["command", "commandline", "cmd"];
 
 use super::workspace_targets::{
     PATCH_KEYS_NORM, UniquePaths, eq_key_norm, inspect_target_paths, matches_any_norm,

@@ -574,3 +574,30 @@ async fn an_oversized_or_malformed_control_frame_fails_closed() -> Check {
     drop(f.stop().await);
     Ok(())
 }
+
+/// Oversized permission evidence outside explicit edit-body text keys (such as
+/// filePath, JSON-encoded arguments, _meta, unknown rawInput keys, or extra
+/// top-level params) is never omitted to fit: each fails the session closed.
+#[tokio::test]
+async fn oversized_permission_evidence_is_never_omitted_and_fails_closed() -> Check {
+    let big = "a".repeat(70 * 1024);
+    let cases = [
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t1","kind":"edit","rawInput":{"filePath":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t2","kind":"edit","rawInput":{"arguments":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t3","kind":"edit","rawInput":{"unknownArg":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t4","kind":"edit","_meta":{"mcpServer":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","extraParam":big,"toolCall":{"toolCallId":"t5","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+    ];
+    for (idx, params) in cases.into_iter().enumerate() {
+        let f = Fixture::ready().await?;
+        let _request = f.prompt().await?;
+        let written = f.writes()?.len();
+        f.emit(json!({"jsonrpc":"2.0","id":format!("perm-{idx}"),"method":"session/request_permission","params":params}))?;
+        eventually(|| f.session.observe().is_ok_and(|s| s.failure.is_some())).await?;
+        assert!(f.session.observe()?.permissions.is_empty());
+        assert!(f.session.pending_approvals()?.is_empty());
+        assert_eq!(f.writes()?.len(), written, "case {idx} was answered");
+        drop(f.stop().await);
+    }
+    Ok(())
+}
