@@ -184,6 +184,7 @@ fn command(config: &super::ForwardConfig) -> tokio::process::Command {
     command
         .arg("-T")
         .args(crate::ssh_transport::TRUSTED_HOST_OPTIONS)
+        .args(crate::ssh_transport::NO_FORWARDING_OPTIONS)
         .arg(&config.destination)
         .arg(&config.command);
     command
@@ -289,6 +290,12 @@ mod tests {
                 "ControlMaster=no",
                 "-o",
                 "ForwardAgent=no",
+                "-o",
+                "ForwardX11=no",
+                "-o",
+                "PermitLocalCommand=no",
+                "-o",
+                "ClearAllForwardings=yes",
                 "localhost",
                 "se remote __authorize --json",
             ]

@@ -1,7 +1,7 @@
 //! Digest hints for the hook and provider images, independent of the host image.
 //! Native process identity, birth, ancestry and admission are never cached.
 use super::{
-    image::{key, remember},
+    image::{key, open_image, remember},
     image_cache::{Entry, read, store},
     *,
 };
@@ -69,7 +69,7 @@ fn restore(
     if entry.schema != 1 {
         return Ok(ImageCacheRead::Stale);
     }
-    let held = File::open(path).map_err(|e| error("pin selected adoption image", e))?;
+    let held = open_image(path).map_err(|e| error("pin selected adoption image", e))?;
     let metadata = held
         .metadata()
         .map_err(|e| error("read adoption image metadata", e))?;
@@ -95,7 +95,7 @@ fn prepare(root: &Path, name: &str, path: &Path, bound: &IpcIoBound) -> IpcNativ
     if restore(&files, name, path, bound)? == ImageCacheRead::Current {
         return Ok(());
     }
-    let held = File::open(path).map_err(|e| error("pin changed adoption image", e))?;
+    let held = open_image(path).map_err(|e| error("pin changed adoption image", e))?;
     let stamp = key(
         &held,
         &held
@@ -103,7 +103,7 @@ fn prepare(root: &Path, name: &str, path: &Path, bound: &IpcIoBound) -> IpcNativ
             .map_err(|e| error("read changed image metadata", e))?,
     )?;
     let digest = hash_image(held, bound)?;
-    let again = File::open(path).map_err(|e| error("reobserve selected adoption image", e))?;
+    let again = open_image(path).map_err(|e| error("reobserve selected adoption image", e))?;
     if key(
         &again,
         &again

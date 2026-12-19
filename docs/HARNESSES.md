@@ -39,7 +39,8 @@ keeps the saved preset unless you pass `--preset`.
   Code's `auto` mode and ACP shell commands are not confined to the workspace by the
   operating system. Requests outside the preset pause for Owner approval
   (`se approve` / `se deny`); a profile with `approval = "never"` refuses them instead.
-- `locked` keeps agents read-only (read and search only; no edits or shell).
+- `locked` keeps agents read-only (read and search only; no edits or shell). A
+  locked agent never receives your SSH agent (`SSH_AUTH_SOCK`).
 
 `se init` adds each missing built-in preset profile, up to `[delegation].max_preset`,
 to the state home's `config.toml` as `[profiles.NAME]`:

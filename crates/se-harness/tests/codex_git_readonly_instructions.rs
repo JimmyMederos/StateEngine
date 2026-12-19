@@ -1,6 +1,7 @@
 #![cfg(feature = "listener")]
 //! Codex threads receive a .git read-only sandbox note on `default` and
-//! `locked`, and omit it on `full` (`danger-full-access`).
+//! `locked`, and omit it on `full` (`danger-full-access`). A `locked` thread's
+//! tool shells also lose the owner's SSH agent socket.
 use se_config::config_policy::{
     Approval, EffectiveSandbox, LaunchPermissions, Preset, ResolvedProfile,
 };
@@ -105,6 +106,30 @@ fn build_thread(
         socket: None,
     })?;
     Ok(params)
+}
+
+/// The login's shared server keeps the owner's SSH agent for other threads;
+/// only a locked thread's tool shells see it blank.
+#[test]
+fn only_a_locked_codex_thread_blanks_the_ssh_agent_socket() -> Check {
+    let blank = "shell_environment_policy.set.SSH_AUTH_SOCK";
+    let locked = build_thread(
+        se_store::PermissionProfile::ReadOnly,
+        Preset::Locked,
+        EffectiveSandbox::ReadOnly,
+        false,
+        false,
+    )?;
+    assert_eq!(locked["config"][blank], "", "{locked}");
+    let default = build_thread(
+        se_store::PermissionProfile::WorkspaceWrite,
+        Preset::Default,
+        EffectiveSandbox::WorkspaceWrite,
+        false,
+        false,
+    )?;
+    assert!(default["config"].get(blank).is_none(), "{default}");
+    Ok(())
 }
 
 #[test]

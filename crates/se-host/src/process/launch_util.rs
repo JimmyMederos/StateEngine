@@ -268,6 +268,17 @@ pub(super) fn route_temporary_files(
     }
 }
 
+/// Every provider process a locked launch starts, and so every tool it runs,
+/// lacks the owner's SSH agent socket. Codex threads share their login's
+/// server and blank the name in their own thread configuration instead.
+pub(super) fn withhold_ssh_agent(environment: &mut se_proc::Environment, locked: bool) {
+    if locked {
+        environment
+            .entries
+            .retain(|(key, _)| !key.eq_ignore_ascii_case(se_harness::SSH_AGENT_SOCKET));
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn resolve_command(command: &str) -> Result<PathBuf> {
     let found = find_command(command, |path| {
@@ -491,6 +502,23 @@ pub(super) fn authorize_exec(
 mod temporary_environment_tests {
     use super::*;
     use se_proc::{Environment, LaunchPolicy, NetworkPolicy, OptionalHardening, WritePolicy};
+
+    #[test]
+    fn a_locked_launch_loses_every_spelling_of_the_ssh_agent_socket() {
+        let entries = || {
+            vec![
+                ("SSH_AUTH_SOCK".into(), "/agent-one".into()),
+                ("ssh_auth_sock".into(), "/agent-two".into()),
+                ("PATH".into(), "provider-path".into()),
+            ]
+        };
+        let mut locked = Environment { entries: entries() };
+        withhold_ssh_agent(&mut locked, true);
+        assert_eq!(locked.entries, [("PATH".into(), "provider-path".into())]);
+        let mut open = Environment { entries: entries() };
+        withhold_ssh_agent(&mut open, false);
+        assert_eq!(open.entries, entries());
+    }
 
     #[test]
     fn every_sandboxed_surface_replaces_all_temp_spellings_and_keeps_named_bypass() {

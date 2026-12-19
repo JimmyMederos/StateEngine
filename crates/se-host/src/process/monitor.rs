@@ -9,7 +9,7 @@ use std::{sync::atomic::Ordering, time::Duration};
 /// is released.
 enum Pass {
     Done,
-    /// Retain the lifecycle and retry within one second. Never replay input.
+    /// Retain the lifecycle and retry after the failure backoff. Never replay input.
     RetrySoon(Arc<events::Wake>),
     Wait {
         wake: Arc<events::Wake>,
@@ -26,30 +26,34 @@ pub(super) enum StopOutcome {
     RetrySoon,
 }
 
+/// A failed pass retries after one second, doubling while the same lifecycle
+/// keeps failing, so a stuck agent never wakes its host every second.
+const FAILURE_FIRST: Duration = Duration::from_secs(1);
+const FAILURE_CEILING: Duration = Duration::from_secs(30);
+
 /// Backoff for mail delivery that failed before any input was in flight.
 struct MailRetry {
     at: Option<tokio::time::Instant>,
-    backoff: Duration,
+    backoff: se_types::Backoff,
 }
 impl LaunchCoordinator {
     pub(in crate::process) async fn monitor(self: &Arc<Self>, job: Arc<Job>) {
         let mut mail_retry = MailRetry {
             at: None,
-            backoff: Duration::from_millis(100),
+            backoff: se_types::Backoff::new(Duration::from_millis(100), Duration::from_secs(2)),
         };
         let mut observation_failed = false;
+        let mut failure = se_types::Backoff::new(FAILURE_FIRST, FAILURE_CEILING);
         loop {
+            let streak = failure.failures();
             match self
-                .monitor_pass(&job, &mut mail_retry, &mut observation_failed)
+                .monitor_pass(&job, &mut mail_retry, &mut observation_failed, &mut failure)
                 .await
             {
                 Pass::Done => return,
                 Pass::RetrySoon(wake) => {
-                    monitor_wake(
-                        &wake.event,
-                        Some(tokio::time::Instant::now() + Duration::from_secs(1)),
-                    )
-                    .await;
+                    let at = tokio::time::Instant::now() + failure.failed();
+                    monitor_wake(&wake.event, Some(at)).await;
                 }
                 Pass::Wait {
                     wake,
@@ -58,6 +62,10 @@ impl LaunchCoordinator {
                     pace_at,
                     nudge_at,
                 } => {
+                    // A pass that failed nothing ends the streak.
+                    if failure.failures() == streak {
+                        failure.succeeded();
+                    }
                     // Mail cannot be delivered until native observation succeeds. Its
                     // expired retry clock must not spin while that observation is failing.
                     // Paced mail stays pending and wakes this loop when its gap ends.
@@ -83,6 +91,7 @@ impl LaunchCoordinator {
         job: &Arc<Job>,
         mail_retry: &mut MailRetry,
         observation_failed: &mut bool,
+        failure: &mut se_types::Backoff,
     ) -> Pass {
         let mut state = job.state.lock().await;
         if state.custody.released {
@@ -112,7 +121,9 @@ impl LaunchCoordinator {
             return Pass::RetrySoon(state.wake.clone());
         }
         let capability_retry_at = self.maintain_grapt_capability(&state, &deadline).await;
-        let observation_retry_at = self.maintain_capture(job, &mut state, &mut deadline).await;
+        let observation_retry_at = self
+            .maintain_capture(job, &mut state, &mut deadline, failure)
+            .await;
         // Capture and mail each have a bounded maintenance window.
         // Release between them so an already queued stop acquires the
         // agent before another window starts; accepted work is joined.
@@ -167,16 +178,14 @@ impl LaunchCoordinator {
             Err(error) => {
                 if let Ok(mut fault) = job.fault.lock() {
                     *fault = Some(format!(
-                        "Native scope observation failed: {error}. Supervision and custody remain retained; retrying within one second. No scope exit has been proved."
+                        "Native scope observation failed: {error}. Supervision and custody remain retained; retrying after a delay that doubles to at most 30 seconds. No scope exit has been proved."
                     ));
                 }
                 *observation_failed = true;
                 state.cleanup.failure = Some(error.body);
                 Pass::Wait {
                     wake: state.wake.clone(),
-                    observation_retry_at: Some(
-                        tokio::time::Instant::now() + Duration::from_secs(1),
-                    ),
+                    observation_retry_at: Some(tokio::time::Instant::now() + failure.failed()),
                     capability_retry_at,
                     pace_at: None,
                     nudge_at: None,
@@ -225,10 +234,11 @@ impl LaunchCoordinator {
         job: &Job,
         state: &mut owned::Work,
         deadline: &mut Deadline,
+        failure: &mut se_types::Backoff,
     ) -> Option<tokio::time::Instant> {
         if let Err(error) = self.report_codex_capture_overflow(state).await {
             state.cleanup.failure = Some(error.body);
-            return Some(tokio::time::Instant::now() + Duration::from_secs(1));
+            return Some(tokio::time::Instant::now() + failure.failed());
         }
         let mut capture_pending = job.capture_pending.swap(false, Ordering::AcqRel);
         if let Some(binding) = &state.binding {
@@ -413,15 +423,14 @@ impl LaunchCoordinator {
         if let Err(error) = result {
             if state.mail.flight.is_none() {
                 job.mail_pending.store(true, Ordering::Release);
-                retry.at = Some(tokio::time::Instant::now() + retry.backoff);
-                retry.backoff = (retry.backoff * 2).min(Duration::from_secs(2));
+                retry.at = Some(tokio::time::Instant::now() + retry.backoff.failed());
             } else {
                 retry.at = None;
             }
             mail::diagnostic::report(state, &error);
         } else {
             retry.at = None;
-            retry.backoff = Duration::from_millis(100);
+            retry.backoff.succeeded();
         }
         held
     }

@@ -152,6 +152,11 @@ pub fn thread(launch: &CodexLaunch<'_>) -> Result<(&'static str, Value)> {
     // reports belongs to the thread, never to the server's own environment.
     config["shell_environment_policy.set.SE_SESSION"] =
         json!(launch.request.identity.session.as_str());
+    // The login's shared server keeps the owner's SSH agent for its other
+    // threads, so a locked thread blanks it, which SSH clients read as absent.
+    if launch.request.withholds_ssh_agent() {
+        config[format!("shell_environment_policy.set.{}", crate::SSH_AGENT_SOCKET)] = json!("");
+    }
     // Each agent keeps its own private temporary directory for its tools; a
     // named profile that bypasses the sandbox keeps the owner's own.
     if let WritePolicy::ReadOnly { scratch } | WritePolicy::Workspace { scratch, .. } =

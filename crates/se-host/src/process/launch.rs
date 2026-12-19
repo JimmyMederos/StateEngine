@@ -89,6 +89,10 @@ impl LaunchCoordinator {
             }
         };
         super::launch_util::route_temporary_files(&mut invocation.environment, &qualified.policy);
+        super::launch_util::withhold_ssh_agent(
+            &mut invocation.environment,
+            request.withholds_ssh_agent(),
+        );
         // A Codex agent's own process is a forwarder; the Codex executable, its
         // package environment and any alias supervisor belong to the login's
         // shared server instead.

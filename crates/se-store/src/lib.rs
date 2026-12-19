@@ -43,6 +43,7 @@ mod transaction;
 mod transcript;
 mod writer;
 pub use api::*;
+pub use apply::DIRECT_MESSAGE_LIMIT;
 pub use backup_allowance::{backup_allowance, migration_allowance};
 pub use chief::ChiefSnapshot;
 pub use contract::assignment;

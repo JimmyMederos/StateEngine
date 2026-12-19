@@ -30,8 +30,8 @@ pub(crate) fn validate_returns(c: &Connection, batch: &AtomicBatch) -> StoreResu
     else {
         return Err(denied());
     };
-    let mut messages = 0;
-    let mut received = 0;
+    let mut messages: u64 = 0;
+    let mut received: u64 = 0;
     for event in &batch.events {
         if event.header.door != Door::Host {
             return Err(denied());
@@ -83,6 +83,22 @@ pub(crate) fn validate_returns(c: &Connection, batch: &AtomicBatch) -> StoreResu
     }
     if messages != received || batch.admission.scope != Scope::Project(source.project.clone()) {
         return Err(denied());
+    }
+    if messages > 0 {
+        let now = batch
+            .events
+            .first()
+            .ok_or_else(denied)?
+            .header
+            .occurred_at_us;
+        crate::apply::return_rate(
+            c,
+            &batch.admission.scope,
+            &batch.admission.actor,
+            &Actor::Agent(source.agent.clone()),
+            now,
+            messages,
+        )?;
     }
     Ok(true)
 }

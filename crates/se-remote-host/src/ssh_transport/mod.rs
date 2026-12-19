@@ -29,7 +29,7 @@ use diagnostics::read_errors;
 pub use transfer::upload;
 
 /// Require an already trusted host key on every StateEngine SSH channel.
-pub const TRUSTED_HOST_OPTIONS: [&str; 10] = [
+pub const TRUSTED_HOST_OPTIONS: [&str; 14] = [
     "-o",
     "BatchMode=yes",
     "-o",
@@ -41,10 +41,20 @@ pub const TRUSTED_HOST_OPTIONS: [&str; 10] = [
     "ControlPath=none",
     "-o",
     "ControlMaster=no",
-    // The remote host never gets the user's agent, whatever their config says.
+    // The remote host never gets the user's agent or display, whatever their
+    // config says, and a configured `LocalCommand` never runs on this machine.
     "-o",
     "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "PermitLocalCommand=no",
 ];
+
+/// Command channels carry no port forwards: the user's configured forwards
+/// would otherwise open on every StateEngine command. The owned `-L` tunnel
+/// cannot take this option, which also clears its own command-line forward.
+pub const NO_FORWARDING_OPTIONS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
 
 pub fn client(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::from(se_proc::background_command(program));
@@ -96,6 +106,7 @@ async fn run(
         client(program)
             .arg("-T")
             .args(TRUSTED_HOST_OPTIONS)
+            .args(NO_FORWARDING_OPTIONS)
             .args([destination, &command])
             .stdin(Stdio::null()),
         se_harness::child_io::Pipes {
@@ -329,6 +340,36 @@ mod tests {
             Detail::ListenerUnavailable(detail) => detail.reason.clone(),
             other => panic!("expected listener-unavailable, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn command_channels_refuse_forwarding_and_local_commands() {
+        let program = script("printf '%s\\n' \"$@\"");
+        let outcome = run(
+            program.to_str().unwrap(),
+            "localhost",
+            "uname -sm".into(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let args = String::from_utf8(outcome.stdout).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        for option in [
+            "BatchMode=yes",
+            "StrictHostKeyChecking=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+            "ClearAllForwardings=yes",
+        ] {
+            let at = args.iter().position(|arg| *arg == option);
+            assert!(
+                at.is_some_and(|at| at > 0 && args[at - 1] == "-o"),
+                "{option} missing from {args:?}"
+            );
+        }
+        std::fs::remove_file(&program).ok();
     }
 
     #[tokio::test]
