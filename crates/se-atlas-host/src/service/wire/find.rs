@@ -366,9 +366,10 @@ fn finish(
             .body
             .as_ref()
             .map_or(0, |body| se_atlas::render::escape_body(&body.text).len());
+        let mut omitted_this = false;
         if hit.body.is_some() && body_bytes + escaped_body_len > FULL_RESPONSE / 2 {
             hit.body = None;
-            bodies_omitted += 1;
+            omitted_this = true;
         }
         let hit_cost = |hit: &SearchHit, body_len: usize| {
             let wire = size(hit) + 1;
@@ -389,7 +390,7 @@ fn finish(
         let max_bytes = budget.max_bytes as usize;
         // The first hit must fit, or the page could never progress.
         if items.is_empty() && bytes + cost > max_bytes && hit.body.take().is_some() {
-            bodies_omitted += 1;
+            omitted_this = true;
             cost = hit_cost(&hit, 0);
         }
         if items.is_empty() && bytes + cost > max_bytes {
@@ -401,6 +402,8 @@ fn finish(
         }
         if hit.body.is_some() {
             body_bytes += escaped_body_len;
+        } else if omitted_this {
+            bodies_omitted += 1;
         }
         bytes += cost;
         items.push(hit);

@@ -897,6 +897,13 @@ fn escaped_full_body_and_previews_respect_12kib_ceiling() -> TestResult {
         let ans = live.root()?.find(&q, &DenyAllRecords)?;
         let rendered = render::search(&ans, 16_384, false)?;
         assert!(rendered.len() <= 12 * 1024, "{term} len={}", rendered.len());
+        let res = present(ans.data)?;
+        assert!(
+            usize::from(res.bodies_omitted) <= res.page.items().len(),
+            "{term}: omitted {} exceeds accepted hits {}",
+            res.bodies_omitted,
+            res.page.items().len()
+        );
     }
 
     // Synthetic checks: render::search refuses --full > 12 KiB both with an escaped body
