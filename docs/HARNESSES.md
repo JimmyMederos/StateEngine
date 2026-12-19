@@ -79,8 +79,10 @@ your state home's `config.toml`; StateEngine does not run a shell to interpret t
 arguments. StateEngine gives the agent its tools over authenticated HTTP MCP when the
 agent advertises support, and otherwise attaches `se mcp --stdio`. Each launch attaches
 that server under a fresh `stateengine_<hex>` name, and a permission request counts as
-a StateEngine tool call only when it names that exact server, so a decoy `"stateengine"`
-MCP server in the agent's own configuration, or a tool with a crafted
+a StateEngine tool call only when every present identity signal agrees on that exact
+server (with Antigravity's verified `<server>_<8hex>` suffix accepted only for
+configured Antigravity `call_mcp_tool` dispatches), so a decoy `"stateengine"` MCP
+server in the agent's own configuration, or a tool with a crafted
 `mcp__stateengine__...` title, is never approved as one. Resuming also
 requires loading saved sessions; agents without that capability can start fresh by
 omitting `--resume`. Sign in and select a model using that agent's own setup.
@@ -156,9 +158,11 @@ ACP `session/set_mode`, and under every non-bypass profile enforces Copilot's
 on both new and resumed sessions (refusing `autopilot` and failing closed if `allow_all`
 is absent, ambiguous, or unconfirmed) so persisted Allow-All or Assisted states cannot
 bypass StateEngine permission checks. Copilot titles a permission request with only
-the tool's display name, so StateEngine matches it to the earlier `tool_call` update for
-the same call, which names the per-launch server; a decoy `"stateengine"` entry in
-`~/.copilot/mcp-config.json` cannot spoof StateEngine's MCP permissions.
+the tool's display name, so StateEngine verifies Copilot MCP permissions exclusively
+against the earlier correlated `tool_call` update naming the per-launch server
+(disabling generic `_meta`, title/label, and `call_mcp_tool` heuristics); neither a
+decoy `"stateengine"` entry in `~/.copilot/mcp-config.json` nor a third-party tool with
+crafted labels or metadata can spoof StateEngine's MCP permissions.
 Saved repository/user allow rules (`~/.copilot/permissions-config.json`), user and
 repository hooks, plugins, and built-in GitHub MCP servers still apply under `default`
 and `full`, so GitHub Copilot remains unavailable under `locked`.

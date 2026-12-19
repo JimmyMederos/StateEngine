@@ -229,6 +229,8 @@ impl AcpHarness {
                 session.mark_configured_cline()?;
             } else if name.eq_ignore_ascii_case("amp") {
                 session.mark_configured_amp()?;
+            } else if name.eq_ignore_ascii_case("antigravity") {
+                session.mark_configured_antigravity()?;
             }
         }
         let server_name = crate::acp::per_launch_server_name();

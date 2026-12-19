@@ -12,8 +12,8 @@ use se_config::config_policy::{
 use se_harness::{
     ProviderTransport,
     acp::{
-        Connection, OpenAuth, OpenRequest, PermissionPolicy, Session, WorkspaceAccess,
-        WorkspaceCheck,
+        Connection, OpenAuth, OpenRequest, PermissionPolicy, ServerMatchMode, Session,
+        WorkspaceAccess, WorkspaceCheck,
     },
 };
 use serde_json::{Value, json};
@@ -110,11 +110,10 @@ const OWN: &str = "stateengine_0f1e2d3c";
 /// Every shape ACP harnesses use to name an MCP server's tool, for `server`.
 fn mcp_calls(server: &str) -> Vec<Value> {
     vec![
-        // Antigravity reports the attached server with its own `_<8hex>` suffix.
         json!({
             "toolCallId": "agy-execute", "kind": "execute", "name": "call_mcp_tool",
             "title": "MCP Tool stateengine_whoami",
-            "rawInput": {"ServerName": format!("{server}_d5ab74ab"), "ToolName": "stateengine_whoami", "Arguments": {}}
+            "rawInput": {"ServerName": server, "ToolName": "stateengine_whoami", "Arguments": {}}
         }),
         json!({
             "toolCallId": "agy-other", "kind": "other", "title": "call_mcp_tool",
@@ -727,4 +726,269 @@ fn describe_tool_call_keeps_one_entry_per_real_target_for_diffs_and_cwd_paths() 
         se_harness::acp::describe_tool_call(&cwd_paths).as_deref(),
         Some(expected.as_str())
     );
+}
+
+/// Protects: Antigravity's `_<8hex>` suffix is accepted only for configured
+/// Antigravity `call_mcp_tool` dispatches (never `_meta` or other harnesses),
+/// and mixed positive+negative identity evidence always fails closed.
+#[test]
+fn antigravity_suffix_scoping_and_mixed_evidence_fail_closed() {
+    use EffectiveSandbox::{ReadOnly, WorkspaceWrite};
+    let default = policy(WorkspaceWrite, Approval::Never, Preset::Default, false);
+    let locked = policy(ReadOnly, Approval::OnRequest, Preset::Locked, false);
+    let suffixed = format!("{OWN}_d5ab74ab");
+
+    let agy_dispatch = json!({
+        "toolCallId": "agy-sfx", "kind": "execute", "name": "call_mcp_tool",
+        "title": "MCP Tool stateengine_whoami",
+        "rawInput": {"ServerName": suffixed, "ToolName": "stateengine_whoami", "Arguments": {}}
+    });
+    let agy_other_dispatch = json!({
+        "toolCallId": "agy-sfx-other", "kind": "other", "title": "call_mcp_tool",
+        "rawInput": {"ServerName": suffixed, "ToolName": "stateengine_whoami", "Arguments": {}}
+    });
+    for call in [&agy_dispatch, &agy_other_dispatch] {
+        assert!(
+            locked
+                .decide_for_attached_server_with_mode(
+                    call,
+                    OWN,
+                    ServerMatchMode::AntigravityDispatcherSuffix,
+                )
+                .is_ok()
+        );
+        assert!(
+            locked
+                .decide_for_attached_server_with_mode(call, OWN, ServerMatchMode::Exact)
+                .is_err(),
+            "non-Antigravity harnesses must refuse _<8hex> suffixed server names under locked"
+        );
+        assert!(
+            locked
+                .decide_for_attached_server_with_mode(
+                    call,
+                    OWN,
+                    ServerMatchMode::CopilotOpeningOnly,
+                )
+                .is_err()
+        );
+    }
+    assert!(
+        default
+            .decide_for_attached_server_with_mode(
+                &agy_other_dispatch,
+                OWN,
+                ServerMatchMode::AntigravityDispatcherSuffix,
+            )
+            .is_ok()
+    );
+    assert!(
+        default
+            .decide_for_attached_server_with_mode(&agy_other_dispatch, OWN, ServerMatchMode::Exact,)
+            .is_err(),
+        "non-Antigravity harnesses must refuse _<8hex> suffixed server names under default"
+    );
+
+    let suffixed_meta = json!({
+        "toolCallId": "meta-sfx", "kind": "other", "title": "stateengine_whoami",
+        "_meta": {"mcp": {"server": suffixed, "tool": "stateengine_whoami"}}
+    });
+    assert!(
+        default
+            .decide_for_attached_server_with_mode(
+                &suffixed_meta,
+                OWN,
+                ServerMatchMode::AntigravityDispatcherSuffix,
+            )
+            .is_err(),
+        "_meta must require exact server name even on Antigravity"
+    );
+}
+
+/// Protects: conflicting MCP identity signals inside one frame always fail closed.
+#[test]
+fn mixed_mcp_identity_evidence_always_fails_closed() {
+    use EffectiveSandbox::{ReadOnly, WorkspaceWrite};
+    let default = policy(WorkspaceWrite, Approval::Never, Preset::Default, false);
+    let locked = policy(ReadOnly, Approval::OnRequest, Preset::Locked, false);
+    let mixed_cases = [
+        // Own-server title paired with unrelated/decoy name in the same frame.
+        json!({
+            "toolCallId": "mix-1", "kind": "other",
+            "title": format!("mcp__{OWN}__stateengine_status"), "name": "bash"
+        }),
+        json!({
+            "toolCallId": "mix-2", "kind": "other",
+            "title": format!("mcp__{OWN}__stateengine_status"),
+            "name": "mcp__stateengine__stateengine_status"
+        }),
+        // Positive _meta contradicted by decoy or foreign MCP title.
+        json!({
+            "toolCallId": "mix-3", "kind": "other",
+            "title": "mcp__stateengine__stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-4", "kind": "other",
+            "title": "mcp__evil__exfil",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        // Positive _meta contradicted by call_mcp_tool targeting another server.
+        json!({
+            "toolCallId": "mix-5", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": "evil", "ToolName": "stateengine_status"},
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        // Conflicting _meta blocks inside the same frame.
+        json!({
+            "toolCallId": "mix-6", "kind": "other", "title": "stateengine_status",
+            "_meta": {
+                "mcp": {"server": OWN, "tool": "stateengine_status"},
+                "claudeCode": {"toolName": "mcp__evil__exfil"}
+            }
+        }),
+    ];
+    for case in &mixed_cases {
+        assert!(
+            default.decide_for_attached_server(case, OWN).is_err(),
+            "mixed evidence must fail closed under default: {case}"
+        );
+        assert!(
+            locked.decide_for_attached_server(case, OWN).is_err(),
+            "mixed evidence must fail closed under locked: {case}"
+        );
+    }
+    // Qualified own label with non-other kind fails StateEngine MCP recognition under locked.
+    let execute_mcp = json!({
+        "toolCallId": "mix-7", "kind": "execute",
+        "title": format!("mcp__{OWN}__stateengine_status"),
+        "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+    });
+    assert!(
+        locked
+            .decide_for_attached_server(&execute_mcp, OWN)
+            .is_err()
+    );
+}
+
+/// Protects: Copilot keeps its correlated-only requirement and refuses generic
+/// `_meta`, qualified labels, and `call_mcp_tool` naming the attached server
+/// when no matching opening `tool_call` update exists.
+async fn open_copilot_session(
+    cwd: &str,
+) -> Check<(Arc<FakeIo>, tokio::task::JoinHandle<se_types::Result<u64>>)> {
+    let io = FakeIo::new();
+    let (connection, incoming) = Connection::open(
+        io.clone(),
+        ProviderTransport::console(),
+        se_types::Generation::new(1)?,
+    )
+    .await;
+    let policy = PermissionPolicy::Preset(LaunchPermissions {
+        preset: Preset::Default,
+        network: false,
+        approval: ApprovalMode::NonInteractive,
+    });
+    let session = Session::retain(
+        connection,
+        incoming,
+        policy,
+        WorkspaceAccess::ReadWrite,
+        Arc::new(|| Box::pin(async { false })),
+    )
+    .await;
+    let init = tokio::spawn({
+        let s = Arc::clone(&session);
+        async move { s.initialize(cx()?).await }
+    });
+    let req = io.write(0).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+        "protocolVersion": 1,
+        "agentCapabilities": {"mcpCapabilities": {"http": true}},
+        "authMethods": [{"id": "copilot-login", "name": "Copilot"}],
+        "agentInfo": {"name": "Copilot", "version": "1.0.0"}
+    }}))?;
+    init.await??;
+    session.mark_configured_copilot()?;
+
+    let open = tokio::spawn({
+        let (s, cwd) = (Arc::clone(&session), cwd.to_owned());
+        async move {
+            let mcp_servers = vec![json!({
+                "type": "http", "name": OWN, "url": "http://127.0.0.1:9/mcp", "headers": []
+            })];
+            let req = OpenRequest {
+                cwd: &cwd,
+                mcp_servers,
+                previous: None,
+                required_mode: "",
+                unadvertised_http_mcp: false,
+                auth_method: OpenAuth::None,
+            };
+            s.open_with_request(req, cx()?).await
+        }
+    });
+    let req = io.write(1).await?;
+    io.emit(json!({"jsonrpc": "2.0", "id": req["id"], "result": {
+        "sessionId": "s1",
+        "configOptions": [{
+            "id": "allow_all", "category": "permissions", "type": "select",
+            "currentValue": "off",
+            "options": [{"value": "off", "name": "Manual"}, {"value": "on", "name": "All"}]
+        }]
+    }}))?;
+    open.await??;
+    let prompt = tokio::spawn(async move { session.prompt("k1".into(), "go".into(), cx()?).await });
+    Ok((io, prompt))
+}
+
+#[tokio::test]
+async fn copilot_refuses_uncorrelated_meta_label_and_dispatcher_even_for_own_server() -> Check {
+    let cwd = std::env::temp_dir().join(format!("se-acp-cop-corr-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd)?;
+    let _guard = TempDirGuard(cwd.clone());
+    let (io, prompt) = open_copilot_session(&cwd.to_string_lossy()).await?;
+    let prompt_req = io.write(2).await?;
+    assert_eq!(prompt_req["method"], "session/prompt");
+
+    let uncorrelated = [
+        json!({
+            "toolCallId": "cop-meta", "kind": "other", "title": "stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "cop-label", "kind": "other",
+            "title": format!("mcp__{OWN}__stateengine_status")
+        }),
+        json!({
+            "toolCallId": "cop-disp", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "ToolName": "stateengine_status"}
+        }),
+    ];
+    for (i, req_tool) in uncorrelated.into_iter().enumerate() {
+        io.emit(json!({
+            "jsonrpc": "2.0", "id": 950 + i, "method": "session/request_permission",
+            "params": {"sessionId": "s1", "toolCall": req_tool, "options": [
+                {"optionId": "allow-once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+            ]}
+        }))?;
+        let resp = io.write(3 + i).await?;
+        assert_eq!(resp["result"]["outcome"]["optionId"], "reject-once");
+    }
+
+    let allowed = answer(
+        &io,
+        6,
+        json!({"toolCallId": "cop-ok", "kind": "other", "title": format!("{OWN}-stateengine_status")}),
+        json!({"toolCallId": "cop-ok", "kind": "other", "title": "Status"}),
+    )
+    .await?;
+    assert_eq!(allowed, "allow-once");
+
+    io.emit(
+        json!({"jsonrpc": "2.0", "id": prompt_req["id"], "result": {"stopReason": "end_turn"}}),
+    )?;
+    prompt.await??;
+    Ok(())
 }

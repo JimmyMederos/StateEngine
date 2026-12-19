@@ -71,7 +71,11 @@ pub(crate) fn correlate_tool_call(
         .filter(|obj| exact_tool_call_id(obj) == Some(id))
         .collect();
     if matching.is_empty() {
-        return CorrelatedTool::from_uncorrelated(tool.clone());
+        let mut out = CorrelatedTool::from_uncorrelated(tool.clone());
+        if frame_label_claim(base, own) == Some(FrameLabel::Conflict) {
+            out.conflicting_evidence = true;
+        }
+        return out;
     }
     let mut merged = base.clone();
     let kind_conflict = reconcile_kind(&mut merged, base, &matching);
@@ -100,13 +104,29 @@ fn trimmed_map_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str
         .filter(|s| !s.is_empty())
 }
 
-/// The strongest StateEngine MCP claim among a frame's `title` and `name`.
-fn frame_label_claim(obj: &Map<String, Value>, own: Option<&str>) -> Option<LabelClaim> {
-    [trimmed_map_str(obj, "title"), trimmed_map_str(obj, "name")]
-        .into_iter()
-        .flatten()
-        .map(|label| label_claim(label, own))
-        .min()
+/// Reconciled MCP label identity for a single frame's `title` and `name`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FrameLabel {
+    Agreed(LabelClaim),
+    Conflict,
+}
+
+/// Reconcile a frame's `title` and `name` claims, failing closed on intra-frame
+/// disagreement except Antigravity's `call_mcp_tool` dispatcher paired with a
+/// non-foreign human display title.
+pub(crate) fn frame_label_claim(obj: &Map<String, Value>, own: Option<&str>) -> Option<FrameLabel> {
+    let title = trimmed_map_str(obj, "title").map(|label| label_claim(label, own));
+    let name = trimmed_map_str(obj, "name").map(|label| label_claim(label, own));
+    match (title, name) {
+        (None, None) => None,
+        (Some(claim), None) | (None, Some(claim)) => Some(FrameLabel::Agreed(claim)),
+        (Some(a), Some(b)) if a == b => Some(FrameLabel::Agreed(a)),
+        (Some(LabelClaim::Dispatcher), Some(LabelClaim::Other))
+        | (Some(LabelClaim::Other), Some(LabelClaim::Dispatcher)) => {
+            Some(FrameLabel::Agreed(LabelClaim::Dispatcher))
+        }
+        (Some(_), Some(_)) => Some(FrameLabel::Conflict),
+    }
 }
 
 fn reconcile_kind(
@@ -140,12 +160,19 @@ fn reconcile_labels(
     matching: &[&Map<String, Value>],
     own: Option<&str>,
 ) -> bool {
-    let base_claim = frame_label_claim(base, own);
+    let base_claim = match frame_label_claim(base, own) {
+        Some(FrameLabel::Conflict) => return true,
+        Some(FrameLabel::Agreed(claim)) => Some(claim),
+        None => None,
+    };
     let mut agreed = base_claim;
-    for claim in matching
+    for frame in matching
         .iter()
         .filter_map(|obj| frame_label_claim(obj, own))
     {
+        let FrameLabel::Agreed(claim) = frame else {
+            return true;
+        };
         match agreed {
             None => agreed = Some(claim),
             Some(prev) if prev != claim => return true,
@@ -207,7 +234,8 @@ fn reconcile_meta_mcp(
             None => {}
         }
     }
-    let label_claims_mcp = frame_label_claim(merged, own).is_some_and(|c| c != LabelClaim::Other);
+    let label_claims_mcp =
+        frame_label_claim(merged, own).is_some_and(|c| c != FrameLabel::Agreed(LabelClaim::Other));
     let conflict =
         (saw_true && saw_false) || (prior_non_se && base_meta.is_none() && label_claims_mcp);
     (conflict, prior_non_se)

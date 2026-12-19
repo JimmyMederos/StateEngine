@@ -1,7 +1,7 @@
 //! Permission choices stay attached to their original request. An uncertain
 //! response is never retried as another approval.
 pub(crate) use super::correlate::{
-    CorrelatedTool, correlate_tool_call, inspect_correlated_targets,
+    CorrelatedTool, FrameLabel, correlate_tool_call, frame_label_claim, inspect_correlated_targets,
 };
 use super::failure;
 use crate::tool_capture::summary as describe;
@@ -47,6 +47,23 @@ pub enum WorkspaceCheck {
     NotRequired,
     Contained,
     OutsideOrUnverified,
+}
+
+/// How an ACP session matches tool calls against its attached per-launch
+/// StateEngine MCP server.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ServerMatchMode {
+    /// Standard ACP harnesses: exact `stateengine_<8hex>` match across adapter
+    /// `_meta`, qualified labels (`kind == "other"`), or `call_mcp_tool`.
+    #[default]
+    Exact,
+    /// GitHub Copilot: correlated opening `tool_call` update (`"<own>-<tool>"`)
+    /// only; generic `_meta`, qualified labels, and `call_mcp_tool` are refused.
+    CopilotOpeningOnly,
+    /// Configured Antigravity harness: exact match everywhere, plus Antigravity's
+    /// verified `<own>_<8hex>` suffix on `call_mcp_tool` `rawInput` `ServerName`
+    /// only (never in `_meta` or on other harnesses).
+    AntigravityDispatcherSuffix,
 }
 
 /// Answers permission RPCs; this does not establish a filesystem or network
@@ -124,20 +141,25 @@ impl PermissionPolicy {
         self.decide_core(tool, DecisionFlags::default(), workspace, false)
     }
     /// Decide an uncorrelated tool call for a session that attached
-    /// StateEngine's MCP server as `attached_server`.
+    /// StateEngine's MCP server as `attached_server` using `ServerMatchMode::Exact`.
     pub fn decide_for_attached_server(
         self,
         tool: &Value,
         attached_server: &str,
     ) -> std::result::Result<(), &'static str> {
-        let correlated = CorrelatedTool::from_uncorrelated(tool.clone());
-        let own = is_own_stateengine_mcp(Some(attached_server), &correlated, &[]);
-        self.decide_core(
-            tool,
-            DecisionFlags::default(),
-            WorkspaceCheck::NotRequired,
-            own,
-        )
+        self.decide_for_attached_server_with_mode(tool, attached_server, ServerMatchMode::Exact)
+    }
+    /// Decide an uncorrelated tool call for a session that attached
+    /// StateEngine's MCP server as `attached_server` under `mode`.
+    pub fn decide_for_attached_server_with_mode(
+        self,
+        tool: &Value,
+        attached_server: &str,
+        mode: ServerMatchMode,
+    ) -> std::result::Result<(), &'static str> {
+        let correlated = correlate_tool_call(tool, &[], Some(attached_server));
+        let own = is_own_stateengine_mcp(Some(attached_server), mode, &correlated, &[]);
+        self.decide_correlated(&correlated, false, WorkspaceCheck::NotRequired, own)
     }
     pub(super) fn decide_correlated(
         self,
@@ -523,65 +545,107 @@ pub(super) fn attached_stateengine_server(mcp_servers: &[Value]) -> Option<Strin
 }
 
 /// Whether a correlated request calls this session's own StateEngine MCP
-/// server; false whenever no per-launch server is attached.
+/// server; false whenever no per-launch server is attached or any signal disagrees.
 pub(super) fn is_own_stateengine_mcp(
     own: Option<&str>,
+    mode: ServerMatchMode,
     correlated: &CorrelatedTool,
     prior_tools: &[Value],
 ) -> bool {
-    let Some(own) = own.filter(|own| is_per_launch(own) && !correlated.prior_non_stateengine_mcp)
-    else {
+    let Some(own) = own.filter(|own| {
+        is_per_launch(own)
+            && !correlated.prior_non_stateengine_mcp
+            && !correlated.conflicting_evidence
+            && !correlated.has_raw_command_key
+    }) else {
         return false;
     };
     let tool = &correlated.tool;
-    let meta = tool
-        .as_object()
-        .and_then(|obj| meta_mcp_verdict(obj, Some(own)));
-    if let Some(verdict) = meta {
-        return verdict;
-    }
-    let kind_other = tool.get("kind").and_then(Value::as_str).unwrap_or("other") == "other";
-    let labels = || {
-        ["name", "title"]
-            .into_iter()
-            .filter_map(|k| tool.get(k).and_then(Value::as_str))
+    let Some(obj) = tool.as_object() else {
+        return false;
     };
-    if kind_other && labels().any(|label| is_qualified_by(label, own)) {
-        return true;
-    }
-    if labels().any(|label| label.trim().eq_ignore_ascii_case("call_mcp_tool"))
-        && let Some(raw) = tool.get("rawInput").and_then(Value::as_object)
-        && let Some((server, name)) = call_mcp_tool_target(raw)
+    let kind_other = tool.get("kind").and_then(Value::as_str).unwrap_or("other") == "other";
+    let meta_verdict = meta_mcp_verdict(obj, Some(own));
+    let frame_claim = frame_label_claim(obj, Some(own));
+    let label_verdict = match frame_claim {
+        Some(FrameLabel::Conflict) | Some(FrameLabel::Agreed(LabelClaim::ForeignMcp)) => {
+            Some(false)
+        }
+        Some(FrameLabel::Agreed(LabelClaim::OwnServer)) => Some(kind_other),
+        Some(FrameLabel::Agreed(LabelClaim::Dispatcher | LabelClaim::Other)) | None => None,
+    };
+    let dispatcher_verdict = if matches!(
+        frame_claim,
+        Some(FrameLabel::Agreed(LabelClaim::Dispatcher))
+    ) {
+        Some(
+            tool.get("rawInput")
+                .and_then(Value::as_object)
+                .and_then(call_mcp_tool_target)
+                .is_some_and(|(server, name)| {
+                    names_own_dispatcher_server(server, own, mode) && is_bare_stateengine_tool(name)
+                }),
+        )
+    } else {
+        None
+    };
+    if meta_verdict == Some(false)
+        || label_verdict == Some(false)
+        || dispatcher_verdict == Some(false)
     {
-        return names_own_server(server, own) && is_bare_stateengine_tool(name);
+        return false;
     }
-    kind_other && opening_update_names_own_server(own, tool, prior_tools)
+    match mode {
+        ServerMatchMode::CopilotOpeningOnly => {
+            kind_other && opening_update_names_own_server(own, tool, prior_tools)
+        }
+        ServerMatchMode::Exact | ServerMatchMode::AntigravityDispatcherSuffix => {
+            meta_verdict == Some(true)
+                || label_verdict == Some(true)
+                || dispatcher_verdict == Some(true)
+                || (kind_other && opening_update_names_own_server(own, tool, prior_tools))
+        }
+    }
 }
 
-/// What a tool `title` or `name` claims about StateEngine MCP identity, strongest first.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// What a single tool `title` or `name` claims about MCP identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LabelClaim {
-    /// This session's own server, or the `call_mcp_tool` dispatcher.
-    StateEngine,
-    /// The fixed name `stateengine`, which only a decoy carries now.
-    Lookalike,
+    /// Qualified by this session's own per-launch server name.
+    OwnServer,
+    /// The `call_mcp_tool` dispatcher; target server comes from `rawInput`.
+    Dispatcher,
+    /// Decoy `"stateengine"` or any other `mcp__<other>__<tool>` server.
+    ForeignMcp,
     Other,
 }
 
 pub(crate) fn label_claim(raw: &str, own: Option<&str>) -> LabelClaim {
     let raw = raw.trim();
-    if raw.eq_ignore_ascii_case("call_mcp_tool") || own.is_some_and(|own| is_qualified_by(raw, own))
-    {
-        LabelClaim::StateEngine
-    } else if is_qualified_by(raw, "stateengine") {
-        LabelClaim::Lookalike
+    if raw.eq_ignore_ascii_case("call_mcp_tool") {
+        LabelClaim::Dispatcher
+    } else if own.is_some_and(|own| is_qualified_by(raw, own)) {
+        LabelClaim::OwnServer
+    } else if is_qualified_by(raw, "stateengine") || is_other_mcp_double_underscore(raw, own) {
+        LabelClaim::ForeignMcp
     } else {
         LabelClaim::Other
     }
 }
 
-/// Adapter-written `_meta` identity: `Some(true)` names `own`, `Some(false)`
-/// names any other server, and `None` carries no MCP metadata.
+fn is_other_mcp_double_underscore(raw: &str, own: Option<&str>) -> bool {
+    let Some(rest) = raw.strip_prefix("mcp__") else {
+        return false;
+    };
+    let Some((server, tool)) = rest.split_once("__") else {
+        return false;
+    };
+    !server.is_empty() && !tool.trim().is_empty() && own != Some(server)
+}
+
+/// Adapter-written `_meta` identity: `Some(true)` names exact `own`, `Some(false)`
+/// names any other server (or mixed `_meta` entries disagree), and `None` carries
+/// no MCP metadata.
 pub(crate) fn meta_mcp_verdict(
     obj: &serde_json::Map<String, Value>,
     own: Option<&str>,
@@ -591,13 +655,21 @@ pub(crate) fn meta_mcp_verdict(
         mcp?.as_object()
             .and_then(|mcp| meta_server_verdict(mcp, own))
     };
-    if let Some(matched) =
-        verdict(meta.get("mcp")).or_else(|| verdict(meta.get("gemini-cli")?.get("mcp")))
-    {
-        return Some(matched);
+    let verdicts = [
+        verdict(meta.get("mcp")),
+        verdict(meta.get("gemini-cli").and_then(|g| g.get("mcp"))),
+        meta.get("claudeCode")
+            .and_then(|cc| cc.get("toolName"))
+            .and_then(Value::as_str)
+            .map(|tool_name| own.is_some_and(|own| is_qualified_by(tool_name, own))),
+    ];
+    if verdicts.into_iter().any(|v| v == Some(false)) {
+        return Some(false);
     }
-    let tool_name = meta.get("claudeCode")?.get("toolName")?.as_str()?;
-    Some(own.is_some_and(|own| is_qualified_by(tool_name, own)))
+    verdicts
+        .into_iter()
+        .any(|v| v == Some(true))
+        .then_some(true)
 }
 
 pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
@@ -610,8 +682,7 @@ pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> Opti
 
 fn meta_server_verdict(obj: &serde_json::Map<String, Value>, own: Option<&str>) -> Option<bool> {
     let server = obj.get("server").or_else(|| obj.get("server_name"))?;
-    let Some(own) = own.filter(|own| server.as_str().is_some_and(|s| names_own_server(s, own)))
-    else {
+    let Some(own) = own.filter(|own| server.as_str() == Some(*own)) else {
         return Some(false);
     };
     let tool = obj.get("tool").or_else(|| obj.get("tool_name"));
@@ -655,10 +726,15 @@ fn is_qualified_by(raw: &str, server: &str) -> bool {
         .any(|rest| is_bare_stateengine_tool(rest.trim_start()))
 }
 
-/// The attached name, or it with the `_<8hex>` suffix Antigravity appends.
-fn names_own_server(raw: &str, own: &str) -> bool {
-    raw.strip_prefix(own)
-        .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('_').is_some_and(is_hex8))
+/// Exact attached server match, plus Antigravity's verified `_<8hex>` suffix
+/// only for configured Antigravity `call_mcp_tool` dispatches.
+fn names_own_dispatcher_server(raw: &str, own: &str, mode: ServerMatchMode) -> bool {
+    match mode {
+        ServerMatchMode::Exact | ServerMatchMode::CopilotOpeningOnly => raw == own,
+        ServerMatchMode::AntigravityDispatcherSuffix => raw
+            .strip_prefix(own)
+            .is_some_and(|rest| rest.is_empty() || rest.strip_prefix('_').is_some_and(is_hex8)),
+    }
 }
 
 fn is_per_launch(name: &str) -> bool {
