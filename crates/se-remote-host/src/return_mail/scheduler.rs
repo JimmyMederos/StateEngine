@@ -93,12 +93,14 @@ impl Held {
 struct CourierPool {
     running: JoinSet<(String, Result<()>)>,
     in_flight: HashSet<String>,
+    in_flight_ids: HashMap<tokio::task::Id, String>,
 }
 impl CourierPool {
     fn new() -> Self {
         Self {
             running: JoinSet::new(),
             in_flight: HashSet::new(),
+            in_flight_ids: HashMap::new(),
         }
     }
     fn record_join(
@@ -110,16 +112,22 @@ impl CourierPool {
         match result {
             Ok((key, outcome)) => {
                 self.in_flight.remove(&key);
+                self.in_flight_ids.retain(|_, k| k != &key);
                 let body = outcome.err().map(SeError::into_body);
                 held.finished(key, body.as_ref(), cycle);
                 body
             }
-            Err(_) => Some(
-                refused(
+            Err(join_error) => {
+                let body = refused(
                     "return-mail contact task ended without a completion witness; saved mail remains pending",
                 )
-                .into_body(),
-            ),
+                .into_body();
+                if let Some(key) = self.in_flight_ids.remove(&join_error.id()) {
+                    self.in_flight.remove(&key);
+                    held.finished(key, Some(&body), cycle);
+                }
+                Some(body)
+            }
         }
     }
     fn drain_ready(&mut self, held: &mut Held, cycle: u64) -> Option<se_types::ErrorBody> {
@@ -170,7 +178,8 @@ impl CourierPool {
         source: VerifiedSourceSession,
     ) {
         self.in_flight.insert(key.clone());
-        self.running.spawn(async move {
+        let task_key = key.clone();
+        let handle = self.running.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(10), async {
                 source.context().check_current()?;
                 match job {
@@ -192,6 +201,7 @@ impl CourierPool {
             });
             (key, result)
         });
+        self.in_flight_ids.insert(handle.id(), task_key);
     }
 }
 
@@ -320,5 +330,25 @@ mod tests {
             assert_eq!(held.jobs.len(), 1);
             assert!(held.jobs.contains_key(&key));
         }
+    }
+
+    #[tokio::test]
+    async fn join_error_releases_in_flight_key_and_records_backoff() {
+        let mut pool = CourierPool::new();
+        let mut held = Held::default();
+        let key = "route-abort".to_owned();
+        pool.in_flight.insert(key.clone());
+        let handle = pool.running.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            (key, Ok(()))
+        });
+        let id = handle.id();
+        pool.in_flight_ids.insert(id, "route-abort".to_owned());
+        handle.abort();
+        let body = pool.wait_one(&mut held, 1).await;
+        assert!(body.is_some());
+        assert!(!pool.in_flight.contains("route-abort"));
+        assert!(pool.in_flight_ids.is_empty());
+        assert!(held.waiting("route-abort", Instant::now(), 1).is_some());
     }
 }

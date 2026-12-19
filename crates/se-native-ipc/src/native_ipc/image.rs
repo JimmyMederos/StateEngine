@@ -336,10 +336,22 @@ mod open_tests {
     /// a selected image path hung the peer check before its file-type test.
     #[test]
     fn a_fifo_at_an_image_path_is_refused_without_blocking() -> std::io::Result<()> {
-        struct PrivateDir(std::path::PathBuf);
+        struct PrivateDir(Option<std::path::PathBuf>);
+        impl PrivateDir {
+            fn remove(mut self) -> std::io::Result<()> {
+                if let Some(dir) = self.0.take() {
+                    std::fs::remove_dir_all(dir)?;
+                }
+                Ok(())
+            }
+        }
         impl Drop for PrivateDir {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                if let Some(dir) = self.0.take()
+                    && let Err(err) = std::fs::remove_dir_all(&dir)
+                {
+                    eprintln!("warning: failed to clean test dir {}: {err}", dir.display());
+                }
             }
         }
         let mut template = std::env::temp_dir()
@@ -354,10 +366,9 @@ mod open_tests {
             return Err(std::io::Error::last_os_error());
         }
         template.pop();
-        let root = PrivateDir(std::path::PathBuf::from(std::ffi::OsString::from_vec(
-            template,
-        )));
-        let fifo = root.0.join("peer");
+        let dir = std::path::PathBuf::from(std::ffi::OsString::from_vec(template));
+        let fifo = dir.join("peer");
+        let root = PrivateDir(Some(dir));
         let name = CString::new(fifo.as_os_str().as_bytes())?;
         // SAFETY: a NUL-terminated path owned for the call; mkfifo only reads it.
         if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
@@ -375,7 +386,7 @@ mod open_tests {
         let outcome = receiver
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| std::io::Error::other("opening a FIFO image blocked"))?;
-        drop(root);
+        root.remove()?;
         assert!(matches!(outcome, Ok(Err(IpcNativeErrorCode::Unreadable))));
         Ok(())
     }
