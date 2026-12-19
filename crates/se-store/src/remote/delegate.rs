@@ -90,7 +90,18 @@ pub(crate) fn validate_create(
     {
         return Err(denied());
     }
-    if !saved.provider_settings.is_empty()
+    require_worker_create_bounds(c, info, saved, record)?;
+    Ok(true)
+}
+
+fn require_worker_create_bounds(
+    c: &Connection,
+    info: &StoreInfo,
+    saved: &Profile,
+    record: &super::DelegateAttribution,
+) -> StoreResult<()> {
+    if saved.external
+        || !saved.provider_settings.is_empty()
         || saved.permission == PermissionProfile::NamedFullBypass
         || rank(saved.permission) > rank(saved_permission(c, info, &record.anchor)?)
     {
@@ -99,7 +110,20 @@ pub(crate) fn validate_create(
             "a remote worker cannot hold more permission than its anchor's saved profile, full bypass, or custom provider settings; choose a narrower profile listed in the destination's [delegation].remote_allow",
         ));
     }
-    Ok(true)
+    if let Some(anchor_review) = &record.review {
+        let Some(worker_access) = record.worker_access else {
+            return Err(denied());
+        };
+        if worker_access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+            || !anchor_review.access.admits(&worker_access)
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "a remote worker's sandbox, network, Git write access or preset cannot exceed its anchor's Owner-approved permissions; choose a narrower profile listed in the destination's [delegation].remote_allow",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The validator has already checked the batch; this only refuses a marker
@@ -139,6 +163,7 @@ pub(super) fn require_worker(
     grant: &GrantRecord,
     anchor: &RemoteTarget,
     worker: &RemoteTarget,
+    basis: Option<&LaunchBasis>,
 ) -> StoreResult<()> {
     if anchor.project != worker.project || anchor.agent == worker.agent {
         return Err(denied());
@@ -159,12 +184,28 @@ pub(super) fn require_worker(
         return Err(denied());
     }
     let ceiling = saved_permission(c, info, anchor)?;
-    let permission = saved_permission(c, info, worker)?;
-    if permission == PermissionProfile::NamedFullBypass || rank(permission) > rank(ceiling) {
+    let (_, worker_profile) = saved_profile(c, info, worker)?;
+    if worker_profile.external
+        || !worker_profile.provider_settings.is_empty()
+        || worker_profile.permission == PermissionProfile::NamedFullBypass
+        || rank(worker_profile.permission) > rank(ceiling)
+    {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
             "the anchor's saved profile is now narrower than this worker's, so the worker cannot start; send a new remote delegate request with a profile no broader than the anchor's",
         ));
+    }
+    if let Some(basis) = basis {
+        let worker_review = basis.worker_review.as_ref().ok_or_else(denied)?;
+        launch_permission::require_current(c, info, worker, Some(worker_review))?;
+        if worker_review.access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+            || !basis.review.access.admits(&worker_review.access)
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "this worker's sandbox, network, Git write access or preset exceeds its anchor's Owner-approved permissions, so the worker cannot start; send a new remote delegate request with a narrower profile",
+            ));
+        }
     }
     Ok(())
 }

@@ -113,6 +113,21 @@ impl AdmissionContext {
             .refresh_from_disk(&self.state_directory, self.custody.get().map(Arc::as_ref))
     }
 
+    /// Build a writer-enqueue policy fence serialized against live configuration reloads.
+    pub(crate) fn policy_fence(
+        &self,
+        fallback: se_config::config_policy::ConfigFile,
+        verify: crate::runtime::store::PolicyVerifier,
+    ) -> crate::runtime::store::LaunchPolicyFence {
+        crate::runtime::store::LaunchPolicyFence {
+            live: self.live_config.clone(),
+            state_dir: self.state_directory.clone(),
+            custody: self.custody.get().cloned(),
+            fallback,
+            verify,
+        }
+    }
+
     pub(super) fn kernel(
         &self,
         facts: se_core::dispatch::CallFacts,

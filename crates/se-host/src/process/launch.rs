@@ -194,17 +194,27 @@ impl LaunchCoordinator {
                 process_commit::reserve(k, &saved, stored, session_hash, http_hash, cx)
             };
         let (admission, seed) = (work.admission.clone(), Some(plan.seed.clone()));
+        let fence = self.launch_policy_fence(plan);
         #[cfg(feature = "remote")]
         let reserved = match work.remote_permit.take() {
             Some(permit) => {
                 self.store
-                    .commit_remote(admission, deadline, seed, permit, reserve)
+                    .commit_remote_with_policy_fence(
+                        admission, deadline, seed, permit, fence, reserve,
+                    )
                     .await
             }
-            None => self.store.commit(admission, deadline, seed, reserve).await,
+            None => {
+                self.store
+                    .commit_with_policy_fence(admission, deadline, seed, fence, reserve)
+                    .await
+            }
         };
         #[cfg(not(feature = "remote"))]
-        let reserved = self.store.commit(admission, deadline, seed, reserve).await;
+        let reserved = self
+            .store
+            .commit_with_policy_fence(admission, deadline, seed, fence, reserve)
+            .await;
         if let Err(failure) = reserved {
             work.launch.reservation.uncertain = matches!(
                 failure.body.detail(),

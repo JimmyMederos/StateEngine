@@ -100,11 +100,8 @@ fn source_ceiling(configuration: &ConfigFile, caller: &Profile) -> Result<Launch
 /// What `profile`, saved at `revision`, may do under `configuration`, as its
 /// Owner reviews it: the broader of its saved and resolved sandbox, its
 /// resolved preset and network access, and its Git metadata write grant.
-pub fn launch_review(
-    configuration: &ConfigFile,
-    revision: Revision,
-    profile: &Profile,
-) -> Result<LaunchReview> {
+/// Resolved effective access for `profile` under `configuration` (detached launch).
+pub fn profile_access(configuration: &ConfigFile, profile: &Profile) -> Result<LaunchAccess> {
     let resolved =
         configuration.resolve_profile(&profile.named_profile, profile.provider.into(), true)?;
     let resolved_sandbox = match resolved.sandbox {
@@ -118,7 +115,7 @@ pub fn launch_review(
         PermissionProfile::WorkspaceWrite => LaunchSandbox::WorkspaceWrite,
         PermissionProfile::NamedFullBypass => LaunchSandbox::FullAccess,
     };
-    let access = LaunchAccess {
+    Ok(LaunchAccess {
         sandbox: resolved_sandbox.max(saved_sandbox),
         preset: if saved_sandbox == LaunchSandbox::FullAccess {
             LaunchPreset::Full
@@ -130,7 +127,15 @@ pub fn launch_review(
             .profiles
             .get(&profile.named_profile)
             .is_some_and(|p| p.git_write),
-    };
+    })
+}
+
+pub fn launch_review(
+    configuration: &ConfigFile,
+    revision: Revision,
+    profile: &Profile,
+) -> Result<LaunchReview> {
+    let access = profile_access(configuration, profile)?;
     se_store::remote::launch_review(revision, profile, access)
         .map_err(|error| crate::store_error::store_error(&error))
 }
@@ -238,7 +243,11 @@ pub fn plan_launch<R: Snapshot>(
         // A retry of a committed launch: the writer still rechecks its limits.
         (true, true) => ceiling.map(|ceiling| limits(configuration, ceiling)),
     };
-    plan.remote_basis = Some(LaunchBasis { review, child });
+    plan.remote_basis = Some(LaunchBasis {
+        review,
+        child,
+        worker_review: None,
+    });
     if !plan.replayed && (!plan.control.processes.is_empty() || !plan.control.sessions.is_empty()) {
         return Err(se_types::SeError::new(se_types::Detail::CapabilityInvalid(se_types::details::CapabilityInvalid {
             subject:"remote launch".into(),reason:"the selected agent already has live or unresolved work; launch consent does not authorize stopping it".into(),

@@ -105,7 +105,7 @@ pub(super) fn apply(
 /// `review` describes `target`'s current saved profile: its revision, and a
 /// digest over that profile with the access and preset the caller resolved
 /// from this machine's current configuration.
-fn require_current(
+pub(super) fn require_current(
     c: &Connection,
     info: &StoreInfo,
     target: &RemoteTarget,

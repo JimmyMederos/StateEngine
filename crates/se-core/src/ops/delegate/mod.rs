@@ -178,6 +178,8 @@ pub struct RemoteDelegation {
     /// The anchor's review under this machine's configuration, which its
     /// Owner's consent must cover.
     pub review: se_types::remote::LaunchReview,
+    /// The planned worker's resolved access under this machine's configuration.
+    pub worker_access: Option<se_types::remote::LaunchAccess>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

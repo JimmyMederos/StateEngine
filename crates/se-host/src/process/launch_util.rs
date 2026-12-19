@@ -197,7 +197,7 @@ pub(super) fn launch_permissions(
     launch_permissions_for(&plan.resolved, force_non_interactive)
 }
 
-fn launch_permissions_for(
+pub(crate) fn launch_permissions_for(
     resolved: &se_config::config_policy::ResolvedProfile,
     force_non_interactive: bool,
 ) -> se_config::config_policy::LaunchPermissions {
@@ -208,120 +208,9 @@ fn launch_permissions_for(
     permissions
 }
 
-#[derive(Clone, Copy)]
-enum DelegationCheck {
-    None,
-    Local,
-    Remote,
-}
-
-struct PlannedLaunchSnapshot<'a> {
-    profile: &'a se_store::Profile,
-    detach: bool,
-    resolved: &'a se_config::config_policy::ResolvedProfile,
-    git_write: bool,
-    reviewed: Option<(
-        Option<se_store::Revision>,
-        &'a se_types::remote::LaunchReview,
-    )>,
-    delegation: DelegationCheck,
-    is_remote: bool,
-}
-
-/// Refuse before reservation if a live configuration reload altered this
-/// launch's planned profile permissions, reviewed remote access, or delegation
-/// policy (`allow`, `remote_allow`, `max_preset`).
-pub(super) fn verify_launch_config_unchanged(
-    plan: &LaunchPlan,
-    live: &se_config::config_policy::ConfigFile,
-) -> Result<()> {
-    let reviewed = plan
-        .remote_basis
-        .as_ref()
-        .filter(|_| plan.delegated_from.is_none())
-        .map(|basis| {
-            let revision = match &plan.control.profile {
-                se_types::Read::Present { value } => Some(value.revision),
-                _ => None,
-            };
-            (revision, &basis.review)
-        });
-    let delegation = if plan
-        .remote_basis
-        .as_ref()
-        .is_some_and(|b| b.child.is_some())
-        || plan.delegated_from.is_some()
-    {
-        DelegationCheck::Remote
-    } else if plan.is_delegated() {
-        DelegationCheck::Local
-    } else {
-        DelegationCheck::None
-    };
-    check_launch_config_unchanged(
-        &PlannedLaunchSnapshot {
-            profile: &plan.profile,
-            detach: plan.input.detach,
-            resolved: &plan.resolved,
-            git_write: plan.git_write.allowed(),
-            reviewed,
-            delegation,
-            is_remote: plan.remote.is_some(),
-        },
-        live,
-    )
-}
-
-fn check_launch_config_unchanged(
-    planned: &PlannedLaunchSnapshot<'_>,
-    live: &se_config::config_policy::ConfigFile,
-) -> Result<()> {
-    let provider: se_config::config_policy::Provider = planned.profile.provider.into();
-    let live_resolved =
-        live.resolve_profile(&planned.profile.named_profile, provider, planned.detach)?;
-    live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
-    match planned.delegation {
-        DelegationCheck::None => (),
-        DelegationCheck::Local => {
-            se_core::ops::agent::require_delegated_profile(live, planned.profile, false)?;
-        }
-        DelegationCheck::Remote => {
-            se_core::ops::agent::require_delegated_profile(live, planned.profile, true)?;
-        }
-    }
-    let live_git_write = live
-        .profiles
-        .get(&planned.profile.named_profile)
-        .is_some_and(|profile| profile.git_write);
-    let drifted = live_resolved != *planned.resolved || live_git_write != planned.git_write;
-    let review_drifted = match planned.reviewed {
-        Some((Some(revision), review)) => {
-            se_core::remote::launch_review(live, revision, planned.profile)? != *review
-        }
-        Some((None, _)) => true,
-        None => false,
-    };
-    if drifted || review_drifted {
-        return Err(se_types::SeError::new(se_types::Detail::StateConflict(
-            se_types::details::StateConflict {
-                subject: if planned.is_remote {
-                    "remote launch"
-                } else {
-                    "launch permissions"
-                }
-                .into(),
-                reason: "the host configuration changed after this launch was planned, altering the profile's permissions".into(),
-                next_step: if planned.is_remote {
-                    "Review the updated profile with se remote permissions --name <saved-alias> --launch in a terminal, then retry with a new launch key."
-                } else {
-                    "Retry the launch so it is planned against the current configuration."
-                }
-                .into(),
-            },
-        )));
-    }
-    Ok(())
-}
+pub(super) use crate::harness_setup::launch_policy::{
+    verify_delegate_create_config, verify_launch_config_unchanged,
+};
 
 pub(super) fn policy(plan: &LaunchPlan, home: &std::path::Path) -> Result<se_proc::LaunchPolicy> {
     let scratch = super::files::temporary_directory(home, &plan.session)?;
@@ -596,103 +485,6 @@ pub(super) fn authorize_exec(
     native
         .authorize_exec(ticket)
         .map_err(|e| error("exec authorization", e))
-}
-
-#[cfg(test)]
-mod pinned_permission_tests {
-    use super::*;
-    use se_config::config_policy::{
-        ApprovalMode, ConfigFile, EffectiveSandbox, Preset, Profile as ConfigProfile,
-    };
-    use se_store::{PermissionProfile, Profile, Provider, Revision};
-    use se_types::Detail;
-
-    #[test]
-    fn launch_preparation_pins_planned_permissions_and_refuses_config_drift() -> Result<()> {
-        let mut planned_cfg = ConfigFile::default();
-        planned_cfg
-            .profiles
-            .insert("worker".into(), ConfigProfile::for_preset(Preset::Default));
-        planned_cfg
-            .delegation
-            .remote_allow
-            .push(se_config::config_policy::DelegationAllowEntry {
-                provider: se_config::config_policy::Provider::Claude,
-                profile: "worker".into(),
-            });
-        let profile = Profile {
-            provider: Provider::Claude,
-            named_profile: "worker".into(),
-            permission: PermissionProfile::WorkspaceWrite,
-            provider_settings: Default::default(),
-            harness: None,
-            model: None,
-            effort: None,
-            external: false,
-        };
-        let resolved = planned_cfg.resolve_profile("worker", profile.provider.into(), true)?;
-        let revision = Revision {
-            value: std::num::NonZeroU64::MIN,
-        };
-        let review = se_core::remote::launch_review(&planned_cfg, revision, &profile)?;
-        let snapshot = PlannedLaunchSnapshot {
-            profile: &profile,
-            detach: true,
-            resolved: &resolved,
-            git_write: false,
-            reviewed: Some((Some(revision), &review)),
-            delegation: DelegationCheck::Remote,
-            is_remote: true,
-        };
-        check_launch_config_unchanged(&snapshot, &planned_cfg)?;
-
-        let perms = launch_permissions_for(&resolved, true);
-        assert_eq!(perms.preset, Preset::Default);
-        assert!(!perms.network);
-        assert_eq!(perms.approval, ApprovalMode::NonInteractive);
-        assert_eq!(resolved.sandbox, EffectiveSandbox::WorkspaceWrite);
-
-        for broaden in [
-            ConfigProfile {
-                network: true,
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-            ConfigProfile {
-                preset: Some(Preset::Full),
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-            ConfigProfile {
-                git_write: true,
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-            ConfigProfile::for_preset(Preset::Full),
-        ] {
-            let mut drifted = planned_cfg.clone();
-            drifted.profiles.insert("worker".into(), broaden);
-            let Some(err) = check_launch_config_unchanged(&snapshot, &drifted).err() else {
-                return Err(error("config drift", "config drift must refuse"));
-            };
-            assert!(
-                matches!(err.body.detail(), Detail::StateConflict(_)),
-                "unexpected drift refusal: {}",
-                err.body.message()
-            );
-        }
-        // Revoking remote_allow or lowering [delegation].max_preset must refuse before reservation.
-        let mut revoked_allow = planned_cfg.clone();
-        revoked_allow.delegation.remote_allow.clear();
-        assert!(
-            check_launch_config_unchanged(&snapshot, &revoked_allow).is_err(),
-            "revoked remote_allow must refuse before reservation"
-        );
-        let mut lowered_max = planned_cfg.clone();
-        lowered_max.delegation.max_preset = Some(Preset::Locked);
-        assert!(
-            check_launch_config_unchanged(&snapshot, &lowered_max).is_err(),
-            "lowered max_preset must refuse before reservation"
-        );
-        Ok(())
-    }
 }
 
 #[cfg(test)]

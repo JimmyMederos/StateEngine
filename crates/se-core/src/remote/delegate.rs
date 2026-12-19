@@ -170,17 +170,27 @@ pub fn plan_delegate<R: Snapshot>(
     let origin = RemoteDelegation {
         anchor: anchor.clone(),
         attribution,
-        review,
+        review: review.clone(),
+        worker_access: None,
     };
-    let plan = plan_worker(
+    let mut plan = plan_worker(
         kernel,
         request,
         configuration,
         Requester::Remote(Box::new(RemoteRequest { origin, supplied })),
         cx,
     )?;
-    // A retry continues its committed worker; the store rechecks that worker
-    // against the anchor's current ceiling at its first launch.
+    let worker_profile = se_store::Profile {
+        provider_settings: Default::default(),
+        provider: plan.stored_provider,
+        model: plan.model.clone(),
+        permission: plan.permission,
+        harness: plan.harness.clone(),
+        named_profile: plan.named_profile.clone(),
+        effort: None,
+        external: false,
+    };
+    let worker_access = super::launch::profile_access(configuration, &worker_profile)?;
     if plan.existing_agent.is_none() {
         crate::ops::agent::require_within_parent_preset(
             configuration,
@@ -190,18 +200,23 @@ pub fn plan_delegate<R: Snapshot>(
         )?;
         if plan.permission == PermissionProfile::NamedFullBypass
             || plan.permission > saved.permission
+            || worker_access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+            || !review.access.admits(&worker_access)
         {
             return Err(SeError::new(Detail::ConfigurationInvalid(
                 details::ConfigurationInvalid {
                     subject: "remote delegate profile".into(),
                     reason: format!(
-                        "'{}' grants more than the anchor's saved profile, or full bypass",
+                        "'{}' grants more than the anchor's Owner-approved permissions, or full bypass",
                         plan.named_profile
                     ),
                     next_step: "Choose a non-bypass profile no broader than the anchor's from the destination's [delegation].remote_allow.".into(),
                 },
             )));
         }
+    }
+    if let Some(remote) = &mut plan.remote {
+        remote.worker_access = Some(worker_access);
     }
     Ok(plan)
 }

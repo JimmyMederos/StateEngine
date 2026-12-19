@@ -81,15 +81,46 @@ impl LaunchCoordinator {
             .plan_delegate_launch(&plan, &agent, &admission, deadline)
             .await
         {
-            Ok(mut launch) => {
-                launch.remote = Some(origin.attribution);
-                launch.delegated_from = Some(origin.anchor);
-                launch.remote_basis = Some(se_store::remote::LaunchBasis {
-                    review: origin.review,
-                    child: None,
-                });
-                self.launch_remote_admitted(launch, admission.clone(), permit, deadline)
-                    .await
+            Ok((mut launch, planned_cfg)) => {
+                let worker_revision = match &launch.control.profile {
+                    se_types::Read::Present { value } => Some(value.revision),
+                    _ => None,
+                };
+                let worker_review = worker_revision
+                    .ok_or_else(|| {
+                        error(
+                            "remote delegation",
+                            "the delegated worker's saved profile revision is absent",
+                        )
+                    })
+                    .and_then(|rev| {
+                        se_core::remote::launch_review(&planned_cfg, rev, &launch.profile)
+                    });
+                match worker_review {
+                    Ok(worker_review)
+                        if worker_review.access.sandbox
+                            != se_types::remote::LaunchSandbox::FullAccess
+                            && origin.review.access.admits(&worker_review.access) =>
+                    {
+                        launch.remote = Some(origin.attribution);
+                        launch.delegated_from = Some(origin.anchor);
+                        launch.remote_basis = Some(se_store::remote::LaunchBasis {
+                            review: origin.review,
+                            child: None,
+                            worker_review: Some(worker_review),
+                        });
+                        self.launch_remote_admitted(launch, admission.clone(), permit, deadline)
+                            .await
+                    }
+                    Ok(_) => Err(se_types::SeError::new(se_types::Detail::StateConflict(
+                        se_types::details::StateConflict {
+                            subject: "remote delegation".into(),
+                            reason: "the delegated worker's resolved permissions exceed its anchor's Owner-approved permissions".into(),
+                            next_step: "Narrow the worker's profile or review the anchor's permissions before retrying with a new key.".into(),
+                        },
+                    ))),
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         };

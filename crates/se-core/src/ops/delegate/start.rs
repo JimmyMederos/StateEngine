@@ -374,6 +374,7 @@ pub fn create_ephemeral_batch<R: Snapshot>(
                 worker: plan.agent_id.clone(),
                 attribution: origin.attribution.clone(),
                 review: Some(origin.review.clone()),
+                worker_access: origin.worker_access,
             },
         });
     }

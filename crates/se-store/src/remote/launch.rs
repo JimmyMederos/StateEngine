@@ -41,7 +41,7 @@ pub(crate) fn validate_launch(
     let caller = (&record.attribution, consent);
     let grant = consented(c, batch, info, now, caller, basis.map(|b| &b.review))?;
     if let Some(anchor) = &record.delegated_from {
-        super::delegate::require_worker(c, info, &grant, anchor, &record.target)?;
+        super::delegate::require_worker(c, info, &grant, anchor, &record.target, basis)?;
     }
     launch_permission::require_saved_target(c, &record.target)?;
     let (revision, profile) = super::delegate::saved_profile(c, info, &record.target)?;

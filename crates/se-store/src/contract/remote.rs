@@ -141,6 +141,11 @@ pub struct LaunchBasis {
     pub review: LaunchReview,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<RemoteChild>,
+    /// For a delegated worker: the worker's own review under this machine's
+    /// current configuration, verified against its saved profile and bounded
+    /// by the anchor's `review.access` inside the write transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_review: Option<LaunchReview>,
 }
 
 /// An agent on the source machine starts a remote child no broader than its
@@ -206,6 +211,10 @@ pub struct DelegateAttribution {
     /// its Owner's consent must cover. Required on every new creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<LaunchReview>,
+    /// The worker's resolved access under this machine's current configuration,
+    /// bounded by the anchor's `review.access` inside the write transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_access: Option<LaunchAccess>,
 }
 
 mod mailbox;

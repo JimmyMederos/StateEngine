@@ -503,6 +503,16 @@ impl LaunchCoordinator {
             .flatten()
             .unwrap_or_else(|| self.options.configuration.clone())
     }
+    pub(super) fn launch_policy_fence(
+        &self,
+        plan: &se_core::ops::agent_launch::LaunchPlan,
+    ) -> crate::runtime::store::LaunchPolicyFence {
+        let planned = plan.clone();
+        self.capability_admission.policy_fence(
+            self.options.configuration.clone(),
+            Box::new(move |live| launch_util::verify_launch_config_unchanged(&planned, live)),
+        )
+    }
     fn harness_for(&self, provider: se_store::Provider) -> Result<&dyn crate::Harness> {
         match provider {
             se_store::Provider::Claude => Ok(self.harness.as_ref()),

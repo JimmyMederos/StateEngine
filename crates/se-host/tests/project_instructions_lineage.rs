@@ -246,6 +246,7 @@ impl Store {
             basis: Some(Box::new(se_store::remote::LaunchBasis {
                 review,
                 child: None,
+                worker_review: None,
             })),
         };
         let admission = self.f.admission(

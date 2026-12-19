@@ -227,6 +227,7 @@ fn reserve(
     let basis = LaunchBasis {
         review: review.clone(),
         child,
+        worker_review: None,
     };
     reserve_within(f, client, caller, target, (basis, number))
 }
@@ -801,6 +802,7 @@ fn writer_holds_an_agent_launch_to_its_ceiling_in_every_dimension() -> Check {
         let basis = LaunchBasis {
             review: shown.clone(),
             child,
+            worker_review: None,
         };
         let (_, committed) = reserve_within(&f, &client, &origin, target.clone(), (basis, number))?;
         refused(
@@ -812,6 +814,7 @@ fn writer_holds_an_agent_launch_to_its_ceiling_in_every_dimension() -> Check {
     let unstated = LaunchBasis {
         review: shown.clone(),
         child: None,
+        worker_review: None,
     };
     let (_, committed) = reserve_within(&f, &client, &origin, target.clone(), (unstated, 90))?;
     refused(

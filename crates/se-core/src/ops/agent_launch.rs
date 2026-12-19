@@ -99,9 +99,19 @@ impl AgentLaunch {
         Ok(value)
     }
 }
+/// Local agent delegation mode for a planned launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchDelegation {
+    None,
+    /// Project captain launching an Owner-authored permanent seat.
+    OwnerSeat,
+    /// Ordinary local agent delegation (subject to `[delegation].allow`).
+    Local,
+}
+
 impl LaunchPlan {
-    pub fn is_delegated(&self) -> bool {
-        self.delegated.is_some()
+    pub fn delegation(&self) -> LaunchDelegation {
+        self.delegation
     }
     /// Preserve the preflight decision when replanning after a forced stop.
     pub fn prepare_replacement(
@@ -218,6 +228,7 @@ impl GitWriteAccess {
 #[derive(Clone)]
 pub struct LaunchPlan {
     pub(crate) delegated: Option<se_store::DelegatedWrite>,
+    pub delegation: LaunchDelegation,
     /// Native authenticated origin; never supplied by a local operation DTO.
     pub remote: Option<se_types::remote::RemoteAttribution>,
     /// A remote delegated worker's anchor, whose consent admits this start.

@@ -54,7 +54,7 @@ impl LaunchCoordinator {
             .plan_delegate_launch(&plan, &agent_id, &admission, deadline)
             .await;
         let reply = match launch_plan {
-            Ok(lp) => self.launch(lp, admission.clone(), deadline).await,
+            Ok((lp, _)) => self.launch(lp, admission.clone(), deadline).await,
             Err(err) => Err(err),
         };
         let reply = self
@@ -106,20 +106,45 @@ impl LaunchCoordinator {
         let this = Arc::clone(self);
         let (owned_admission, owned_deadline) = (admission.clone(), deadline.clone());
         let ttl_seconds = plan.ephemeral.ttl_seconds;
+        let plan_for_fence = plan.clone();
+        let actor_for_fence = admission.actor.clone();
         let receipt = tokio::spawn(async move {
             let _create_guard =
                 crate::runtime::pool::within(&owned_deadline, this.delegate_create_lock.lock())
                     .await?;
+            let fence = this.capability_admission.policy_fence(
+                this.options.configuration.clone(),
+                Box::new(move |live| {
+                    super::launch_util::verify_delegate_create_config(
+                        &plan_for_fence,
+                        &actor_for_fence,
+                        live,
+                    )
+                }),
+            );
             let written = match write {
                 CreateWrite::Local => {
                     this.store
-                        .commit(owned_admission, &owned_deadline, None, work)
+                        .commit_with_policy_fence(
+                            owned_admission,
+                            &owned_deadline,
+                            None,
+                            fence,
+                            work,
+                        )
                         .await
                 }
                 #[cfg(feature = "remote")]
                 CreateWrite::Remote(permit) => {
                     this.store
-                        .commit_remote(owned_admission, &owned_deadline, None, permit, work)
+                        .commit_remote_with_policy_fence(
+                            owned_admission,
+                            &owned_deadline,
+                            None,
+                            permit,
+                            fence,
+                            work,
+                        )
                         .await
                 }
             };
@@ -149,14 +174,18 @@ impl LaunchCoordinator {
         self.arm_ephemeral_ttl(wait);
     }
 
-    /// The worker's first launch, keyed under the delegation's own key.
+    /// The worker's first launch, keyed under the delegation's own key,
+    /// returning the exact configuration snapshot used to plan it.
     pub(super) async fn plan_delegate_launch(
         &self,
         plan: &DelegateStartPlan,
         agent: &se_types::AgentId,
         admission: &Admission,
         deadline: &Deadline,
-    ) -> Result<se_core::ops::agent_launch::LaunchPlan> {
+    ) -> Result<(
+        se_core::ops::agent_launch::LaunchPlan,
+        se_config::config_policy::ConfigFile,
+    )> {
         // The worker starts from its committed saved profile, not from what
         // the current configuration would choose now.
         let launch_input = AgentLaunch {
@@ -172,11 +201,14 @@ impl LaunchCoordinator {
             owner_provider: None,
         };
         let configuration = self.live_configuration();
-        self.store
+        let planned_cfg = configuration.clone();
+        let launch = self
+            .store
             .plan(admission.clone(), deadline, None, move |kernel, cx| {
                 process_plan::launch(kernel, launch_input, &configuration, cx)
             })
-            .await
+            .await?;
+        Ok((launch, planned_cfg))
     }
 
     /// A launch that failed before activation retires the worker this call
