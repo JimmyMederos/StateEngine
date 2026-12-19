@@ -22,7 +22,8 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    sync::mpsc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -188,24 +189,44 @@ fn escaped_tree(owned: &mut Owned) -> Check<(ProcessIdentity, ProcessIdentity, P
     let stdout = root.stdout.take().ok_or("root stdout missing")?;
     let root_pid = root.id();
     owned.children.push(root);
-    let mut pids = Vec::new();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().take(3) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut observed = Vec::new();
     let mut ready = false;
-    for line in BufReader::new(stdout).lines().take(3) {
-        let line = line?;
+    for _ in 0..3 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err("escape fixture timed out waiting for readiness".into());
+        };
+        let line = match rx.recv_timeout(remaining) {
+            Ok(Ok(line)) => line,
+            Ok(Err(error)) => return Err(error.into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("escape fixture timed out waiting for readiness".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         if line == "ready" {
             ready = true;
         } else {
-            pids.push(line.parse::<u32>()?);
+            let pid = line.parse::<u32>()?;
+            // Register each escaped process immediately before any further
+            // fallible reads so Drop always stops every spawned PID.
+            let process = identity(pid)?;
+            owned.escaped.push(process.clone());
+            observed.push(process);
         }
     }
-    let (escapee, descendant) = match (pids.as_slice(), ready) {
-        ([escapee, descendant], true) => (*escapee, *descendant),
-        _ => return Err(format!("escape fixture printed {pids:?}, ready={ready}").into()),
+    let (escapee, descendant) = match (observed.as_slice(), ready) {
+        ([escapee, descendant], true) => (escapee.clone(), descendant.clone()),
+        _ => return Err(format!("escape fixture printed {observed:?}, ready={ready}").into()),
     };
-    let escapee = identity(escapee)?;
-    owned.escaped.push(escapee.clone());
-    let descendant = identity(descendant)?;
-    owned.escaped.push(descendant.clone());
     let deadline = Instant::now() + Duration::from_secs(5);
     while reaches(escapee.pid.0, root_pid)? {
         if Instant::now() >= deadline {
@@ -317,14 +338,32 @@ fn cgroup_scope(path: &Path, boot: &BootIdentity) -> Check<ScopeIdentity> {
     })
 }
 
-/// Removes this test's directories on drop, newest first.
+/// Removes only directories this test created, newest first.
+#[derive(Default)]
 struct Dirs(Vec<PathBuf>);
+impl Dirs {
+    fn create(&mut self, dir: PathBuf) -> io::Result<()> {
+        fs::create_dir(&dir)?;
+        self.0.push(dir);
+        Ok(())
+    }
+}
 impl Drop for Dirs {
     fn drop(&mut self) {
         for dir in self.0.iter().rev() {
             if let Err(error) = fs::remove_dir(dir) {
                 eprintln!("remove {}: {error}", dir.display());
             }
+        }
+    }
+}
+
+/// Restores directory permissions on unwind before `Dirs` removes children.
+struct RestoreMode(PathBuf);
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        if let Err(error) = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700)) {
+            eprintln!("restore permissions on {}: {error}", self.0.display());
         }
     }
 }
@@ -350,13 +389,16 @@ fn cgroup_membership_compares_kernel_objects() -> Check {
     }
     assert_eq!(bases(&root, &at(&own)?)?, [AgentTreeBasis::ExactRoot]);
 
-    let temp = std::env::temp_dir().join(format!("se-owner-tree-{}", std::process::id()));
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp = std::env::temp_dir().join(format!("se-owner-tree-{}-{stamp}", std::process::id()));
     let locked = temp.join("locked");
     let recorded = locked.join("cgroup");
-    let dirs = Dirs(vec![temp.clone(), locked.clone(), recorded.clone()]);
-    for dir in &dirs.0 {
-        fs::create_dir(dir)?;
-    }
+    let mut dirs = Dirs::default();
+    dirs.create(temp.clone())?;
+    dirs.create(locked.clone())?;
+    dirs.create(recorded.clone())?;
     assert_eq!(bases(&me, &at(&recorded)?)?, OUTSIDE);
 
     let [mut changed] = at(&own)?;
@@ -377,6 +419,7 @@ fn cgroup_membership_compares_kernel_objects() -> Check {
     assert!(reason.contains("read managed cgroup"), "{reason}");
 
     let unreadable = at(&recorded)?;
+    let _restore = RestoreMode(locked.clone());
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
@@ -385,7 +428,6 @@ fn cgroup_membership_compares_kernel_objects() -> Check {
         let reason = refusal(&me, &unreadable)?;
         assert!(reason.contains("Permission denied"), "{reason}");
     }
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
@@ -412,10 +454,10 @@ fn delegated_sibling_cgroups_never_collide() -> Check {
     let scope = own.join(&name);
     let sibling = own.join(format!("{name}2"));
     let inner = scope.join("inner");
-    let mut dirs = Dirs(Vec::new());
+    let mut dirs = Dirs::default();
     for dir in [&scope, &sibling, &inner] {
-        match fs::create_dir(dir) {
-            Ok(()) => dirs.0.push(dir.clone()),
+        match dirs.create(dir.clone()) {
+            Ok(()) => {}
             Err(error) if unavailable(&error) => {
                 println!("cgroup is not delegated to this user ({error}); case not exercised");
                 return Ok(());

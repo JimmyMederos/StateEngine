@@ -106,10 +106,16 @@ pub(in super::super) fn observe(
                 // has no birth. Never match a managed root with these numbers.
                 // Every recorded root PID above the bound therefore refuses.
                 loop {
-                    if records.iter().any(|record| record.root.pid == next) {
+                    let matches_recorded = records.iter().any(|record| {
+                        record.root.pid == next
+                            || record.tracked_obligations.as_ref().is_some_and(|tracked| {
+                                tracked.members.iter().any(|member| member.pid == next)
+                            })
+                    });
+                    if matches_recorded {
                         return Err(refuse(
                             "inspect bounded ancestry",
-                            "protected ancestor chain reaches a recorded agent root PID; birth cannot be verified",
+                            "protected ancestor chain reaches a recorded agent PID; birth cannot be verified",
                         ));
                     }
                     let current = parent(next)?;

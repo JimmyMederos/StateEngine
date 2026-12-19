@@ -26,9 +26,14 @@ handshake (see [IPC.md](IPC.md)). They run only when every check below passes:
     group, even after that process left the group or session. StateEngine saves the members
     it has seen whenever it saves the agent's record (for example on recovery or stop), not
     on every check.
-- **Anything unreadable is refused.** If the caller's process, its ancestors, its cgroup, or a
-  recorded agent's scope cannot be read, or changes while it is being checked, the operation
-  is refused. It is never treated as "outside".
+- **Unreadable facts refuse rather than read as "outside".** If the caller's process, its
+  cgroup, a verified ancestor, or a recorded agent's scope cannot be read, or changes while
+  it is being checked, the operation is refused. On Linux the parent walk reaches PID 0 and
+  refuses any unreadable ancestor. On macOS and Windows, verified birth checks stop at a
+  protected ancestor owned by another privilege level (or, on Windows, an exited/reused
+  creator); StateEngine still checks numeric parent PIDs above a protected ancestor and
+  refuses if any matches a recorded agent root (or tracked member on macOS), and Windows
+  independently checks Job object membership on the caller.
 - **Agent markers.** A process with `SE_SESSION` set is treated as an agent. Operations that
   need a human (destructive removal, secret erasure, `doctor --fix`) also require stdin and
   stdout on a terminal and none of the coding-agent markers StateEngine knows
