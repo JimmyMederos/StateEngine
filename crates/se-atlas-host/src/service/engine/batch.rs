@@ -32,7 +32,8 @@ impl Engine<'_> {
         if delta.changed.len() + delta.gone.len() > 2_000.max(discovery.files.len() / 2) {
             return self.cold(Some(discovery));
         }
-        self.resolver = Resolver::new(discovery.files.iter().map(String::as_str));
+        self.resolver =
+            Resolver::from_root(&self.source, discovery.files.iter().map(String::as_str));
         self.unnamed_failed = 0;
         self.failed
             .retain(|path| discovery.files.binary_search(path).is_ok());
@@ -50,6 +51,7 @@ impl Engine<'_> {
             discovery.complete,
             discovery.files.len(),
             u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
+            u64::from(discovery.oversized_ignore_files),
         );
         Ok(())
     }

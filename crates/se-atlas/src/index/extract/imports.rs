@@ -1,7 +1,11 @@
 //! Import discovery and in-repository resolution. Spellings come from masked
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
-use super::{Grammar, ImportKind, ImportSpec};
+use super::{
+    Grammar, ImportKind, ImportSpec,
+    manifests::{self, CargoCrate},
+};
+use crate::index::custody::{GuardedRead, IndexSourceRoot};
 use std::collections::{HashMap, HashSet};
 
 const MAX_IMPORTS: usize = 512;
@@ -67,6 +71,7 @@ fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> +
 }
 
 fn rust_imports(masked: &str, out: &mut Vec<ImportSpec>, truncated: &mut bool) {
+    let mut use_spans: Vec<(usize, usize)> = Vec::new();
     for at in word_sites(masked, "use") {
         let Some(reexport) = rust_item_prefix(&masked[..at]) else {
             continue;
@@ -75,6 +80,7 @@ fn rust_imports(masked: &str, out: &mut Vec<ImportSpec>, truncated: &mut bool) {
         let Some(end) = rest.find(';').filter(|end| *end <= MAX_STATEMENT) else {
             continue;
         };
+        use_spans.push((at, at + 3 + end + 1));
         let mut leaves = Vec::new();
         expand_tree("", &normalize_tree(&rest[..end]), 0, &mut leaves, truncated);
         for leaf in leaves {
@@ -95,6 +101,9 @@ fn rust_imports(masked: &str, out: &mut Vec<ImportSpec>, truncated: &mut bool) {
         if !name.is_empty() && rest[name.len()..].trim_start().starts_with(';') {
             push(out, format!("mod {name}"), ImportKind::Module, reexport);
         }
+    }
+    for path in super::rust::inline_paths(masked, &use_spans) {
+        push(out, path, ImportKind::Import, false);
     }
 }
 
@@ -401,6 +410,8 @@ pub struct Resolver {
     files: HashSet<String>,
     dirs: HashMap<String, Vec<String>>,
     crates: HashMap<String, String>,
+    manifest_crates: HashMap<String, CargoCrate>,
+    go_modules: HashMap<String, (String, String)>,
     classes: HashMap<String, String>,
 }
 
@@ -411,6 +422,70 @@ impl Resolver {
             resolver.insert(path);
         }
         resolver
+    }
+
+    /// Build a resolver from indexed paths and load `go.mod` / `Cargo.toml`
+    /// manifests safely through source custody.
+    pub fn from_root<'a>(root: &IndexSourceRoot, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut resolver = Self::new(paths);
+        let manifests: Vec<String> = resolver
+            .files
+            .iter()
+            .filter(|path| manifests::is_manifest(path))
+            .cloned()
+            .collect();
+        for path in manifests {
+            if let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&path) {
+                resolver.observe_manifest(&path, &file.bytes);
+            }
+        }
+        resolver
+    }
+
+    pub fn is_manifest(path: &str) -> bool {
+        manifests::is_manifest(path)
+    }
+
+    /// Parse a `go.mod` or `Cargo.toml` file when its bytes are indexed; returns
+    /// true when the resolved workspace mapping changed.
+    pub fn observe_manifest(&mut self, path: &str, bytes: &[u8]) -> bool {
+        let leaf = path.rsplit('/').next().unwrap_or(path);
+        match leaf {
+            "go.mod" => {
+                let next =
+                    manifests::parse_go_mod(bytes).map(|module| (module, dir_of(path).to_owned()));
+                let prev = self.go_modules.get(path).cloned();
+                if prev == next {
+                    return false;
+                }
+                match next {
+                    Some(entry) => {
+                        self.go_modules.insert(path.to_owned(), entry);
+                    }
+                    None => {
+                        self.go_modules.remove(path);
+                    }
+                }
+                true
+            }
+            "Cargo.toml" => {
+                let next = manifests::parse_cargo_toml(path, bytes);
+                let prev = self.manifest_crates.get(path).cloned();
+                if prev == next {
+                    return false;
+                }
+                match next {
+                    Some(entry) => {
+                        self.manifest_crates.insert(path.to_owned(), entry);
+                    }
+                    None => {
+                        self.manifest_crates.remove(path);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn insert(&mut self, path: &str) {
@@ -452,6 +527,8 @@ impl Resolver {
                 entries.retain(|entry| entry != path);
             }
             self.crates.retain(|_, dir| format!("{dir}lib.rs") != path);
+            self.manifest_crates.remove(path);
+            self.go_modules.remove(path);
             self.classes.retain(|_, file| file != path);
         }
     }
@@ -460,9 +537,22 @@ impl Resolver {
         self.files.contains(path)
     }
 
-    /// The indexed file an import names, when it is inside the repository.
+    /// The first indexed file an import names, when it is inside the repository.
     pub fn resolve(&self, from: &str, spec: &ImportSpec) -> Option<String> {
-        self.resolve_any(from, spec).filter(|target| target != from)
+        self.resolve_all(from, spec).into_iter().next()
+    }
+
+    /// All indexed files an import names inside the repository (e.g. every
+    /// non-test `.go` file in a Go package directory).
+    pub fn resolve_all(&self, from: &str, spec: &ImportSpec) -> Vec<String> {
+        let spelling = spec.spelling.as_str();
+        if Grammar::detect(from) == Grammar::Go {
+            return self.go_all(from, spelling);
+        }
+        self.resolve_any(from, spec)
+            .filter(|target| target != from)
+            .into_iter()
+            .collect()
     }
 
     fn resolve_any(&self, from: &str, spec: &ImportSpec) -> Option<String> {
@@ -471,7 +561,7 @@ impl Resolver {
             Grammar::Rust => self.rust(from, spelling, spec.kind),
             Grammar::TypeScript | Grammar::JavaScript => self.js(from, spelling),
             Grammar::Python => self.python(from, spelling),
-            Grammar::Go => self.go(spelling),
+            Grammar::Go => self.go_all(from, spelling).into_iter().next(),
             Grammar::C | Grammar::Cpp => self.include(from, spelling),
             Grammar::Java | Grammar::Kotlin => {
                 let class = spelling.trim_end_matches(".*").replace('.', "/");
@@ -490,6 +580,17 @@ impl Resolver {
             .find(|path| self.files.contains(path))
     }
 
+    fn crate_lookup(&self, name: &str) -> Option<(String, Option<String>)> {
+        if let Some(found) = self
+            .manifest_crates
+            .values()
+            .find(|entry| entry.ident == name && self.files.contains(&entry.lib_path))
+        {
+            return Some((found.src_dir.clone(), Some(found.lib_path.clone())));
+        }
+        self.crates.get(name).map(|dir| (dir.clone(), None))
+    }
+
     fn rust(&self, from: &str, spelling: &str, kind: ImportKind) -> Option<String> {
         if kind == ImportKind::Module {
             let name = spelling.strip_prefix("mod ")?;
@@ -500,18 +601,18 @@ impl Resolver {
             .split("::")
             .filter(|s| !s.is_empty() && *s != "*")
             .collect();
-        let (base, rest, explicit) = match *segments.first()? {
-            "crate" => (crate_root(from)?, &segments[1..], true),
-            "self" => (module_dir(from), &segments[1..], true),
+        let (base, lib_file, rest, explicit) = match *segments.first()? {
+            "crate" => (crate_root(from)?, None, &segments[1..], true),
+            "self" => (module_dir(from), None, &segments[1..], true),
             "super" => {
                 let supers = segments.iter().take_while(|s| **s == "super").count();
                 let dir = (0..supers).fold(module_dir(from), |d, _| parent_dir(&d));
-                (dir, &segments[supers..], true)
+                (dir, None, &segments[supers..], true)
             }
-            name => match self.crates.get(name) {
-                Some(dir) => (dir.clone(), &segments[1..], true),
+            name => match self.crate_lookup(name) {
+                Some((dir, lib)) => (dir, lib, &segments[1..], true),
                 // A bare path may name a child of the current module.
-                None => (module_dir(from), &segments[..], false),
+                None => (module_dir(from), None, &segments[..], false),
             },
         };
         for n in (1..=rest.len()).rev() {
@@ -524,12 +625,12 @@ impl Resolver {
             return None;
         }
         let parent = base.trim_end_matches('/');
-        self.first([
+        self.first(lib_file.into_iter().chain([
             format!("{base}lib.rs"),
             format!("{base}main.rs"),
             format!("{base}mod.rs"),
             format!("{parent}.rs"),
-        ])
+        ]))
     }
 
     fn js(&self, from: &str, spelling: &str) -> Option<String> {
@@ -575,18 +676,56 @@ impl Resolver {
         })
     }
 
-    fn go(&self, spelling: &str) -> Option<String> {
+    fn go_package_files(&self, from: &str, dir: &str) -> Vec<String> {
+        self.dirs
+            .get(dir)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|f| {
+                        f.ends_with(".go") && !f.ends_with("_test.go") && f.as_str() != from
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn go_all(&self, from: &str, spelling: &str) -> Vec<String> {
+        let mut best: Option<(usize, String)> = None;
+        for (module, mod_dir) in self.go_modules.values() {
+            let target_dir = if spelling == module {
+                Some(mod_dir.clone())
+            } else {
+                spelling
+                    .strip_prefix(module.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .map(|sub| format!("{mod_dir}{sub}/"))
+            };
+            if let Some(dir) = target_dir
+                && best.as_ref().is_none_or(|(len, _)| module.len() > *len)
+            {
+                best = Some((module.len(), dir));
+            }
+        }
+        if let Some((_, dir)) = best {
+            let files = self.go_package_files(from, &dir);
+            if !files.is_empty() {
+                return files;
+            }
+        }
         let mut suffix = spelling;
         loop {
-            if !suffix.is_empty()
-                && let Some(entries) = self.dirs.get(&format!("{suffix}/"))
-            {
-                return entries
-                    .iter()
-                    .find(|f| f.ends_with(".go") && !f.ends_with("_test.go"))
-                    .cloned();
+            if !suffix.is_empty() {
+                let files = self.go_package_files(from, &format!("{suffix}/"));
+                if !files.is_empty() {
+                    return files;
+                }
             }
-            suffix = suffix.split_once('/')?.1;
+            let Some((_, next)) = suffix.split_once('/') else {
+                return Vec::new();
+            };
+            suffix = next;
         }
     }
 

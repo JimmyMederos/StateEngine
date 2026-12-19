@@ -196,9 +196,13 @@ fn classify_use(
         TargetProfile::Callable(_) => {
             (!(after.starts_with('.') || shadowed || name_only)).then_some(K::ValueUse)
         }
-        TargetProfile::Type if !spec.case_exact && after.starts_with('.') => None,
+        TargetProfile::Type
+            if !spec.name.bytes().any(|b| b.is_ascii_uppercase()) && after.starts_with('.') =>
+        {
+            None
+        }
         TargetProfile::Type => {
-            let ty = spec.case_exact
+            let ty = spec.name.bytes().any(|b| b.is_ascii_uppercase())
                 || before.ends_with([':', '<'])
                 || before.ends_with("->")
                 || kw(TYPE_KW, prev)

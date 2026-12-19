@@ -28,6 +28,7 @@ fn scoped(c: Command) -> Command {
         "tsx",
         "rust",
         "python",
+        "go",
     ]))
 }
 fn targeted(c: Command) -> Command {
@@ -171,6 +172,7 @@ fn scope(m: &ArgMatches) -> Result<(Vec<RelativePath>, Vec<Language>)> {
             "tsx" => Ok(Language::Tsx),
             "rust" => Ok(Language::Rust),
             "python" => Ok(Language::Python),
+            "go" => Ok(Language::Go),
             _ => Err(SeError::invalid("language", "a supported source language")),
         })
         .collect::<Result<Vec<_>>>()?;

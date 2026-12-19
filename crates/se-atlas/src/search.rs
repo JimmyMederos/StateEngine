@@ -19,7 +19,7 @@
 //! [`MatchKind::Guess`].
 #![forbid(unsafe_code)]
 
-mod confirm;
+pub(crate) mod confirm;
 mod fuzzy;
 mod index;
 mod live;

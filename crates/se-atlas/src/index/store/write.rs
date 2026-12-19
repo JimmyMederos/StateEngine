@@ -13,8 +13,8 @@ pub(crate) struct FileRecord {
     pub mtime_ns: i64,
     pub ident: [u8; 32],
     pub extracted: Extracted,
-    /// Target file id per entry of `extracted.imports`.
-    pub targets: Vec<Option<i64>>,
+    /// Target file ids per entry of `extracted.imports` (empty when unresolved).
+    pub targets: Vec<Vec<i64>>,
 }
 
 impl FileRecord {
@@ -24,7 +24,7 @@ impl FileRecord {
             size: source.size,
             mtime_ns: source.mtime_ns,
             ident: source.ident,
-            targets: vec![None; extracted.imports.len()],
+            targets: vec![Vec::new(); extracted.imports.len()],
             extracted,
         }
     }
@@ -128,17 +128,29 @@ pub(crate) fn replace_imports(tx: &Transaction<'_>, file: i64, record: &FileReco
     tx.prepare_cached("DELETE FROM imp WHERE file=?1")?
         .execute([file])?;
     let mut insert = tx.prepare_cached(
-        "INSERT OR REPLACE INTO imp(file, spelling, target_file, kind, reexport)
+        "INSERT OR IGNORE INTO imp(file, spelling, target_file, kind, reexport)
          VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    for (spec, target) in record.extracted.imports.iter().zip(&record.targets) {
-        insert.execute(params![
-            file,
-            spec.spelling,
-            target,
-            spec.kind as i64,
-            spec.reexport
-        ])?;
+    for (spec, targets) in record.extracted.imports.iter().zip(&record.targets) {
+        if targets.is_empty() {
+            insert.execute(params![
+                file,
+                spec.spelling,
+                None::<i64>,
+                spec.kind as i64,
+                spec.reexport
+            ])?;
+        } else {
+            for target in targets {
+                insert.execute(params![
+                    file,
+                    spec.spelling,
+                    Some(*target),
+                    spec.kind as i64,
+                    spec.reexport
+                ])?;
+            }
+        }
     }
     Ok(())
 }

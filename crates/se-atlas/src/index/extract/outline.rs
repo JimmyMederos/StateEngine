@@ -564,7 +564,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     }
 
     fn classify_header(&mut self, range: (usize, usize), statement: bool) -> Option<usize> {
-        if range.0 >= range.1 {
+        if range.0 >= range.1 || range.1 - range.0 > MAX_HEADER_BYTES {
             return None;
         }
         let masked = self.masked.get(range.0..range.1).unwrap_or("");

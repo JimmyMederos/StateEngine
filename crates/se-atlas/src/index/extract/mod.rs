@@ -11,6 +11,7 @@ mod go;
 pub mod imports;
 mod js_ts;
 pub(crate) mod lex;
+mod manifests;
 mod markup;
 mod outline;
 mod python;
@@ -35,7 +36,7 @@ pub mod flags {
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
-pub const EXTRACTOR_VERSION: i64 = 5;
+pub const EXTRACTOR_VERSION: i64 = 6;
 const BINARY_SNIFF: usize = 8 * 1024;
 const MAX_LINE: usize = 4 * 1024;
 const MINIFIED_AVERAGE_LINE: usize = 300;
@@ -323,7 +324,9 @@ struct FullText {
 
 fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
     let mut tokens = HashMap::new();
-    tokens::tokenize(text, &mut tokens);
+    for line in text.split('\n') {
+        tokens::tokenize(char_prefix(line, MAX_LINE), &mut tokens);
+    }
     let masked = lex::mask_for(grammar, text);
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
     outline::assign_keys(path, &mut symbols);
@@ -349,14 +352,29 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
 }
 
 fn minified(text: &str) -> bool {
-    let mut lines = 0usize;
+    let mut non_empty = 0usize;
+    let mut long_lines = 0usize;
+    let mut normal_lines = 0usize;
     let mut longest = 0usize;
     for line in text.split('\n') {
-        lines += 1;
-        longest = longest.max(line.len());
+        let len = line.len();
+        longest = longest.max(len);
+        if line.trim().is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if len > MINIFIED_AVERAGE_LINE {
+            long_lines += 1;
+        }
+        if len <= MAX_LINE {
+            normal_lines += 1;
+        }
     }
-    longest > MAX_LINE
-        || (text.len() >= MINIFIED_MIN_BYTES && text.len() / lines.max(1) > MINIFIED_AVERAGE_LINE)
+    if non_empty == 0 {
+        return false;
+    }
+    (non_empty == 1 && longest > MAX_LINE)
+        || (text.len() >= MINIFIED_MIN_BYTES && (normal_lines == 0 || long_lines * 2 > non_empty))
 }
 
 const LOCK_FILES: &str = "Cargo.lock package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock poetry.lock Pipfile.lock uv.lock Gemfile.lock composer.lock go.sum flake.lock";
