@@ -134,31 +134,35 @@ fn frame_is_call_mcp(obj: &Map<String, Value>) -> bool {
 /// in any of the five supported MCP formats (`mcp__S__tool`, `mcp_S_tool`,
 /// `S/tool`, `S:tool`, `S.tool`), including underscored server names and
 /// non-StateEngine tool names.
+fn has_prefix_delim_ident(raw: &str, prefix: &str, delim: &str) -> bool {
+    let Some(rest) = raw.strip_prefix(prefix) else {
+        return false;
+    };
+    if let Some(ws) = rest.find(char::is_whitespace) {
+        let Some((before, after)) = rest.get(..ws).zip(rest.get(ws..)) else {
+            return false;
+        };
+        let after = after.trim_start();
+        before.strip_suffix(delim).is_some_and(is_mcp_ident)
+            && (is_mcp_ident(after) || is_bare_stateengine_tool(after))
+    } else {
+        is_mcp_ident(rest)
+            && rest.len() >= delim.len() + 2
+            && rest
+                .get(1..rest.len() - 1)
+                .is_some_and(|mid| mid.contains(delim))
+    }
+}
+
 pub(super) fn is_foreign_qualified_mcp(raw: &str) -> bool {
-    if let Some(rest) = raw.strip_prefix("mcp__")
-        && rest.match_indices("__").any(|(i, _)| {
-            rest.get(..i).zip(rest.get(i + 2..)).is_some_and(|(s, t)| {
-                is_mcp_ident(s) && (is_mcp_ident(t) || is_bare_stateengine_tool(t.trim_start()))
+    has_prefix_delim_ident(raw, "mcp__", "__")
+        || has_prefix_delim_ident(raw, "mcp_", "_")
+        || ['/', ':', '.'].into_iter().any(|sep| {
+            raw.split_once(sep).is_some_and(|(server, tool)| {
+                is_mcp_ident(server)
+                    && (is_mcp_ident(tool) || is_bare_stateengine_tool(tool.trim_start()))
             })
         })
-    {
-        return true;
-    }
-    if let Some(rest) = raw.strip_prefix("mcp_")
-        && rest.match_indices('_').any(|(i, _)| {
-            rest.get(..i).zip(rest.get(i + 1..)).is_some_and(|(s, t)| {
-                is_mcp_ident(s) && (is_mcp_ident(t) || is_bare_stateengine_tool(t.trim_start()))
-            })
-        })
-    {
-        return true;
-    }
-    ['/', ':', '.'].into_iter().any(|sep| {
-        raw.split_once(sep).is_some_and(|(server, tool)| {
-            is_mcp_ident(server)
-                && (is_mcp_ident(tool) || is_bare_stateengine_tool(tool.trim_start()))
-        })
-    })
 }
 
 fn exact_tool_call_id(obj: &Map<String, Value>) -> Option<&str> {
@@ -489,7 +493,10 @@ mod tests {
     fn foreign_qualifiers_and_multiframe_dispatcher_alias_conflicts_fail_closed() {
         for foreign in [
             "mcp__my_server__exec",
+            "mcp__other__ exec",
+            "mcp___server__ exec",
             "mcp__server_exec",
+            "mcp_evil_ exec",
             "mcp_evil_ stateengine_status",
             "mcp_evil_ stateengine_mail_send",
             "mcp_my_server_stateengine_status",
