@@ -271,6 +271,15 @@ pub(super) fn route_temporary_files(
 /// Every provider process a locked launch starts, and so every tool it runs,
 /// lacks the owner's SSH agent socket. Codex threads share their login's
 /// server and blank the name in their own thread configuration instead.
+pub(super) fn prepare_env(
+    invocation: &mut se_harness::ProviderInvocation,
+    policy: &se_proc::LaunchPolicy,
+    request: &se_harness::HarnessRequest,
+) {
+    route_temporary_files(&mut invocation.environment, policy);
+    withhold_ssh_agent(&mut invocation.environment, request.withholds_ssh_agent());
+}
+
 pub(super) fn withhold_ssh_agent(environment: &mut se_proc::Environment, locked: bool) {
     if locked {
         environment
