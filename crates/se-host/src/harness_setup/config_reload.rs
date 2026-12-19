@@ -127,6 +127,15 @@ impl LiveConfig {
             .clone())
     }
 
+    #[cfg(feature = "listener")]
+    pub(crate) fn snapshot_with_file(&self) -> Result<(Option<ConfigFile>, Option<PathBuf>)> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| scope::unreadable("host configuration", "live config lock is poisoned"))?;
+        Ok((guard.current.clone(), guard.file.clone()))
+    }
+
     pub(crate) fn lock_write(&self) -> Result<MutexGuard<'_, ()>> {
         self.write_lock.lock().map_err(|_| {
             scope::unreadable("harness configuration", "config write lock is poisoned")

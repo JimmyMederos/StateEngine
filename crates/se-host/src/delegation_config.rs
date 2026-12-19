@@ -499,10 +499,10 @@ fn read_blocking(
     read: HomeConfigRead,
 ) -> Result<AnyOutput> {
     let _ = require_home_bound_live_file(state_dir, live)?;
-    let effective = live
-        .refresh_from_disk(state_dir, custody)?
-        .unwrap_or_default();
-    let origin = match live.file()? {
+    let _ = live.refresh_from_disk(state_dir, custody)?;
+    let (current, bound_file) = live.snapshot_with_file()?;
+    let effective = current.unwrap_or_default();
+    let origin = match bound_file {
         Some(path) => format!("config.toml {}", path.display()),
         None => "built-in defaults".to_owned(),
     };
