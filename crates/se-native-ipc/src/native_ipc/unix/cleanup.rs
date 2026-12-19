@@ -88,24 +88,31 @@ fn entry_identity(
     }))
 }
 
-fn not_listening_link(path: &Path) -> IpcNativeResult<()> {
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_) => Err(refuse(
+/// Nonblocking, deadline-bound probe proving nothing listens at `path`.
+/// Follows a final symbolic link only to probe a Unix socket listener; timeout
+/// or a full backlog fails closed so the entry is preserved.
+pub fn probe_socket_dead(path: &Path, bound: &IpcIoBound) -> IpcNativeResult<()> {
+    check(bound)?;
+    let address = socket_address(path)?;
+    let stream = client_socket()?;
+    match connect_within(&stream, &address, bound) {
+        Ok(()) => Err(refuse(
             IpcNativeErrorCode::AlreadyExists,
-            "IPC socket link has a live listener",
+            "IPC socket has a live listener",
         )),
         Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) || matches!(
-                e.raw_os_error(),
-                Some(libc::ENOTSOCK | libc::ENOTDIR | libc::EISDIR)
-            ) =>
+            if matches!(e.operation, "connect native IPC" | "complete IPC connect")
+                && (matches!(
+                    e.source.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) || matches!(
+                    e.source.raw_os_error(),
+                    Some(libc::ENOTSOCK | libc::ENOTDIR | libc::EISDIR)
+                )) =>
         {
             Ok(())
         }
-        Err(e) => Err(error("probe IPC socket link", e)),
+        Err(e) => Err(e),
     }
 }
 
@@ -117,15 +124,17 @@ fn check(bound: &IpcIoBound) -> IpcNativeResult<()> {
 }
 
 /// Unlink a dead symbolic link left where a local socket belongs, relative to
-/// its held 0700 current-owner parent. Proves nothing listens, rechecks parent
-/// and link identity immediately before unlink, and never follows the target.
-pub fn remove_socket_link(path: &Path) -> IpcNativeResult<bool> {
+/// its held 0700 current-owner parent. The nonblocking liveness probe connects
+/// through the path (preserving live or saturated listeners); unlink itself
+/// operates on the held directory FD and never removes or modifies the target.
+pub fn remove_socket_link(path: &Path, bound: &IpcIoBound) -> IpcNativeResult<bool> {
+    check(bound)?;
     let (parent, directory, name) = held_leaf(path)?;
     let Some(observed) = entry_identity(&directory, &name, true)? else {
         return Ok(false);
     };
     verify_parent(parent, &directory)?;
-    not_listening_link(path)?;
+    probe_socket_dead(path, bound)?;
     verify_parent(parent, &directory)?;
     if entry_identity(&directory, &name, true)?.as_ref() != Some(&observed) {
         return Err(refuse(
