@@ -485,6 +485,7 @@ impl LaunchCoordinator {
         let permissions = super::launch_util::launch_permissions(&plan, &work.admission);
         let request = HarnessRequest {
             permissions,
+            resolved: plan.resolved.clone(),
             identity: SessionIdentity {
                 project: plan.project.id.clone(),
                 agent: plan.agent.id.clone(),

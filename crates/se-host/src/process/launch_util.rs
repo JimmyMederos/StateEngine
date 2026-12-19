@@ -208,6 +208,13 @@ fn launch_permissions_for(
     permissions
 }
 
+#[derive(Clone, Copy)]
+enum DelegationCheck {
+    None,
+    Local,
+    Remote,
+}
+
 struct PlannedLaunchSnapshot<'a> {
     profile: &'a se_store::Profile,
     detach: bool,
@@ -217,11 +224,13 @@ struct PlannedLaunchSnapshot<'a> {
         Option<se_store::Revision>,
         &'a se_types::remote::LaunchReview,
     )>,
+    delegation: DelegationCheck,
     is_remote: bool,
 }
 
 /// Refuse before reservation if a live configuration reload altered this
-/// launch's planned profile permissions or reviewed remote access.
+/// launch's planned profile permissions, reviewed remote access, or delegation
+/// policy (`allow`, `remote_allow`, `max_preset`).
 pub(super) fn verify_launch_config_unchanged(
     plan: &LaunchPlan,
     live: &se_config::config_policy::ConfigFile,
@@ -237,6 +246,18 @@ pub(super) fn verify_launch_config_unchanged(
             };
             (revision, &basis.review)
         });
+    let delegation = if plan
+        .remote_basis
+        .as_ref()
+        .is_some_and(|b| b.child.is_some())
+        || plan.delegated_from.is_some()
+    {
+        DelegationCheck::Remote
+    } else if plan.is_delegated() {
+        DelegationCheck::Local
+    } else {
+        DelegationCheck::None
+    };
     check_launch_config_unchanged(
         &PlannedLaunchSnapshot {
             profile: &plan.profile,
@@ -244,6 +265,7 @@ pub(super) fn verify_launch_config_unchanged(
             resolved: &plan.resolved,
             git_write: plan.git_write.allowed(),
             reviewed,
+            delegation,
             is_remote: plan.remote.is_some(),
         },
         live,
@@ -257,6 +279,16 @@ fn check_launch_config_unchanged(
     let provider: se_config::config_policy::Provider = planned.profile.provider.into();
     let live_resolved =
         live.resolve_profile(&planned.profile.named_profile, provider, planned.detach)?;
+    live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
+    match planned.delegation {
+        DelegationCheck::None => (),
+        DelegationCheck::Local => {
+            se_core::ops::agent::require_delegated_profile(live, planned.profile, false)?;
+        }
+        DelegationCheck::Remote => {
+            se_core::ops::agent::require_delegated_profile(live, planned.profile, true)?;
+        }
+    }
     let live_git_write = live
         .profiles
         .get(&planned.profile.named_profile)
@@ -581,6 +613,13 @@ mod pinned_permission_tests {
         planned_cfg
             .profiles
             .insert("worker".into(), ConfigProfile::for_preset(Preset::Default));
+        planned_cfg
+            .delegation
+            .remote_allow
+            .push(se_config::config_policy::DelegationAllowEntry {
+                provider: se_config::config_policy::Provider::Claude,
+                profile: "worker".into(),
+            });
         let profile = Profile {
             provider: Provider::Claude,
             named_profile: "worker".into(),
@@ -602,6 +641,7 @@ mod pinned_permission_tests {
             resolved: &resolved,
             git_write: false,
             reviewed: Some((Some(revision), &review)),
+            delegation: DelegationCheck::Remote,
             is_remote: true,
         };
         check_launch_config_unchanged(&snapshot, &planned_cfg)?;
@@ -638,6 +678,19 @@ mod pinned_permission_tests {
                 err.body.message()
             );
         }
+        // Revoking remote_allow or lowering [delegation].max_preset must refuse before reservation.
+        let mut revoked_allow = planned_cfg.clone();
+        revoked_allow.delegation.remote_allow.clear();
+        assert!(
+            check_launch_config_unchanged(&snapshot, &revoked_allow).is_err(),
+            "revoked remote_allow must refuse before reservation"
+        );
+        let mut lowered_max = planned_cfg.clone();
+        lowered_max.delegation.max_preset = Some(Preset::Locked);
+        assert!(
+            check_launch_config_unchanged(&snapshot, &lowered_max).is_err(),
+            "lowered max_preset must refuse before reservation"
+        );
         Ok(())
     }
 }

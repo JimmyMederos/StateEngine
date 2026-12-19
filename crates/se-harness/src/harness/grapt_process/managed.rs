@@ -734,6 +734,14 @@ mod image_pair_tests {
     fn request(home: &Path, command: &Path) -> std::result::Result<HarnessRequest, Box<dyn Error>> {
         Ok(HarnessRequest {
             permissions: Default::default(),
+            resolved: se_config::config_policy::ResolvedProfile {
+                name: "default".into(),
+                sandbox: se_config::config_policy::EffectiveSandbox::WorkspaceWrite,
+                approval: se_config::config_policy::Approval::OnRequest,
+                network: false,
+                bypass: false,
+                preset: se_config::config_policy::Preset::Default,
+            },
             identity: crate::SessionIdentity {
                 project: se_types::ProjectId::from_parts(1, [1; 10])?,
                 agent: se_types::AgentId::from_parts(1, [2; 10])?,

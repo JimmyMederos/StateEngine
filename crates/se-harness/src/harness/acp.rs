@@ -201,17 +201,26 @@ impl AcpHarness {
         request: &HarnessRequest,
     ) -> Result<(ConfigFile, ResolvedProfile, InvocationSettings)> {
         let cfg = self.snapshot_configuration()?;
-        let res = Self::validate_launch(
+        let live = Self::validate_launch(
             &cfg,
             &request.profile.named_profile,
             request.profile.model.as_deref(),
             request.profile.harness.as_deref(),
         )?;
+        if live != request.resolved {
+            return Err(SeError::new(se_types::Detail::StateConflict(
+                se_types::details::StateConflict {
+                    subject: "launch permissions".into(),
+                    reason: "the host configuration changed after this launch was planned, altering the profile's permissions".into(),
+                    next_step: "Retry the launch so it is planned against the current configuration.".into(),
+                },
+            )));
+        }
         let set = cfg.acp_settings(
             request.profile.harness.as_deref(),
             &request.profile.named_profile,
         )?;
-        Ok((cfg, res, set))
+        Ok((cfg, request.resolved.clone(), set))
     }
     async fn open_conversation(
         &self,
@@ -667,5 +676,93 @@ impl AdapterBinding for Arc<Binding> {
                 .resolve_approval(harness_request_id, decision, reason, cx)
                 .await
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pinned_resolution_tests {
+    use super::*;
+    use se_config::config_policy::{Preset, Profile as ConfigProfile};
+    use se_proc::{
+        ContainmentRequirement, LaunchMode, LaunchPolicy, NetworkPolicy, OptionalHardening,
+        WritePolicy,
+    };
+    use se_types::{
+        AgentId, Body, Detail, IdempotencyKey, NativePath, ProjectId, Read, Secret, SessionId,
+    };
+
+    #[test]
+    fn resolve_settings_refuses_config_reload_to_bypass() -> Result<()> {
+        let mut cfg = ConfigFile::default();
+        cfg.profiles
+            .insert("worker".into(), ConfigProfile::for_preset(Preset::Default));
+        let resolved = cfg.resolve_profile("worker", Provider::Acp, true)?;
+        let harness = AcpHarness::new(
+            Arc::new(crate::process_io::UnixProviderIo),
+            cfg.clone(),
+            std::path::PathBuf::from("se"),
+            std::env::temp_dir(),
+            0,
+        );
+        let cwd = std::env::current_dir().map_err(error)?;
+        let request = HarnessRequest {
+            permissions: resolved.launch_permissions(),
+            resolved: resolved.clone(),
+            identity: SessionIdentity {
+                project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
+                agent: AgentId::from_parts(1_700_000_000_001, [2; 10])?,
+                session: SessionId::from_parts(1_700_000_000_002, [3; 10])?,
+            },
+            executable: NativePath::from_local(cwd.join("acp"))?,
+            cwd: NativePath::from_local(cwd.clone())?,
+            profile: se_store::Profile {
+                provider: se_store::Provider::Acp,
+                named_profile: "worker".into(),
+                permission: se_store::PermissionProfile::WorkspaceWrite,
+                provider_settings: Default::default(),
+                harness: None,
+                model: None,
+                effort: None,
+                external: false,
+            },
+            policy: LaunchPolicy {
+                containment: ContainmentRequirement::BestAvailable,
+                writes: WritePolicy::Workspace {
+                    roots: vec![cwd.clone()],
+                    scratch: cwd,
+                },
+                network: NetworkPolicy::Offline,
+                hardening: OptionalHardening::Off,
+            },
+            mode: LaunchMode::Headless,
+            resume: Read::Absent {
+                checked: "fresh".into(),
+            },
+            transcript_roots: Vec::new(),
+            replay: None,
+            initial_input: Body::new("hi")?,
+            launch_credential: Secret::new("sec1.test".into())?,
+            mcp_bearer: Secret::new("sels-test".into())?,
+            key: IdempotencyKey::new("acp-pin-test")?,
+            sign_in: Default::default(),
+            project_instructions: None,
+        };
+        let (_, pinned, _) = harness.resolve_settings(&request)?;
+        assert_eq!(pinned, resolved);
+
+        let mut broadened = cfg;
+        broadened
+            .profiles
+            .insert("worker".into(), ConfigProfile::for_preset(Preset::Full));
+        harness.update_configuration(broadened)?;
+        let Some(err) = harness.resolve_settings(&request).err() else {
+            return Err(error("config reload to bypass must refuse"));
+        };
+        assert!(
+            matches!(err.body.detail(), Detail::StateConflict(_)),
+            "expected StateConflict, got: {}",
+            err.body.message()
+        );
+        Ok(())
     }
 }

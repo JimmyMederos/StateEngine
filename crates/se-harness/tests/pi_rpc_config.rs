@@ -37,6 +37,14 @@ fn pi_rpc_extension_plan_validation_and_config_rules() -> Check {
             network: false,
             approval: ApprovalMode::NonInteractive,
         },
+        resolved: ResolvedProfile {
+            name: "locked".into(),
+            sandbox: EffectiveSandbox::ReadOnly,
+            approval: Approval::Never,
+            network: false,
+            bypass: false,
+            preset: Preset::Locked,
+        },
         identity: SessionIdentity {
             project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: AgentId::from_parts(1_700_000_000_000, [2; 10])?,

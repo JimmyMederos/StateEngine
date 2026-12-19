@@ -100,6 +100,9 @@ impl AgentLaunch {
     }
 }
 impl LaunchPlan {
+    pub fn is_delegated(&self) -> bool {
+        self.delegated.is_some()
+    }
     /// Preserve the preflight decision when replanning after a forced stop.
     pub fn prepare_replacement(
         &mut self,

@@ -16,6 +16,24 @@ fn request(
     let directory = std::env::current_dir()?;
     Ok(HarnessRequest {
         permissions,
+        resolved: se_config::config_policy::ResolvedProfile {
+            name: "default".into(),
+            sandbox: match permission {
+                se_store::PermissionProfile::ReadOnly => {
+                    se_config::config_policy::EffectiveSandbox::ReadOnly
+                }
+                se_store::PermissionProfile::WorkspaceWrite => {
+                    se_config::config_policy::EffectiveSandbox::WorkspaceWrite
+                }
+                se_store::PermissionProfile::NamedFullBypass => {
+                    se_config::config_policy::EffectiveSandbox::Bypass
+                }
+            },
+            approval: se_config::config_policy::Approval::OnRequest,
+            network: permissions.network,
+            bypass: permission == se_store::PermissionProfile::NamedFullBypass,
+            preset: permissions.preset,
+        },
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,

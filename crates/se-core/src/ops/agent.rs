@@ -156,7 +156,7 @@ fn new_profile_for(
     })
 }
 
-pub(crate) fn require_delegated_profile(
+pub fn require_delegated_profile(
     configuration: &ConfigFile,
     profile: &Profile,
     remote: bool,

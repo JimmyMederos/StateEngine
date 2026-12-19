@@ -31,7 +31,7 @@ use crate::{
     ProviderInterrupt, ProviderInvocation, ProviderIoPlatform, ProviderStream, ProviderTransport,
     ProviderVersion, StreamRead,
 };
-use se_config::config_policy::{ConfigFile, Provider, ResolvedProfile};
+use se_config::config_policy::{ConfigFile, ResolvedProfile};
 use se_types::{NativePath, ProviderSessionId, Read, Result, SeError};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -278,11 +278,7 @@ impl CodexHarness {
         ))
     }
     fn resolved(&self, request: &HarnessRequest) -> Result<ResolvedProfile> {
-        let mut profile = self.config()?.resolve_profile(
-            &request.profile.named_profile,
-            Provider::Codex,
-            request.mode.is_headless(),
-        )?;
+        let mut profile = request.resolved.clone();
         if request.permissions.approval == se_config::config_policy::ApprovalMode::NonInteractive {
             profile.approval = se_config::config_policy::Approval::Never;
         }

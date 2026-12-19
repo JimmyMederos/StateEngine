@@ -41,6 +41,14 @@ fn build_thread(
             network,
             ..Default::default()
         },
+        resolved: ResolvedProfile {
+            name: preset.name().into(),
+            sandbox,
+            approval: Approval::OnRequest,
+            network,
+            bypass: sandbox == EffectiveSandbox::Bypass,
+            preset,
+        },
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,
@@ -146,6 +154,14 @@ fn codex_git_write_workspace_profile_omits_git_readonly_note() -> Check {
             preset: Preset::Default,
             network: false,
             ..Default::default()
+        },
+        resolved: ResolvedProfile {
+            name: "git-workspace".into(),
+            sandbox: EffectiveSandbox::WorkspaceWrite,
+            approval: Approval::OnRequest,
+            network: false,
+            bypass: false,
+            preset: Preset::Default,
         },
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,

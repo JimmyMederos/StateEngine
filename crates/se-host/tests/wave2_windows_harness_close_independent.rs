@@ -290,6 +290,14 @@ fn build_harness_request(
 ) -> Check<HarnessRequest> {
     Ok(HarnessRequest {
         permissions: Default::default(),
+        resolved: se_config::config_policy::ResolvedProfile {
+            name: "default".into(),
+            sandbox: se_config::config_policy::EffectiveSandbox::WorkspaceWrite,
+            approval: se_config::config_policy::Approval::OnRequest,
+            network: false,
+            bypass: false,
+            preset: se_config::config_policy::Preset::Default,
+        },
         identity: identity.clone(),
         executable: NativePath::from_local(executable.to_path_buf())?,
         cwd: NativePath::from_local(root.to_path_buf())?,

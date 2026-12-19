@@ -149,6 +149,9 @@ pub struct OwnedLaunchFile {
 pub struct HarnessRequest {
     /// The saved preset, network choice and approval mode.
     pub permissions: se_config::config_policy::LaunchPermissions,
+    /// The exact resolved profile planned for this launch, pinned through
+    /// preparation and attachment so a live config reload cannot broaden it.
+    pub resolved: se_config::config_policy::ResolvedProfile,
     pub identity: SessionIdentity,
     pub executable: NativePath,
     pub cwd: NativePath,
