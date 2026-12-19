@@ -16,7 +16,7 @@
 //! stands as a whole identifier. Declaration lines are not references.
 use super::{
     Answer, SymbolRef, Target, TargetOf, dir_of, importers, name_postings, page_limit,
-    target::{resolve_in, symbol_scope},
+    target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
 };
 use crate::index::{
     Result,
@@ -76,10 +76,17 @@ impl RefsRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnclosingSymbol {
+    pub key: Vec<u8>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefLine {
     pub line: u32,
     pub text: String,
     pub kind: ReferenceKind,
+    pub enclosing: Option<EnclosingSymbol>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,7 +190,7 @@ pub fn refs(
         .iter()
         .map(|symbol| (symbol.file.id, symbol.line))
         .collect();
-    let case_exact = name.bytes().any(|b| b.is_ascii_uppercase());
+    let case_exact = !target.symbols().is_empty() || name.bytes().any(|b| b.is_ascii_uppercase());
     let spec = RefScanSpec {
         name: &name,
         case_exact,
@@ -194,6 +201,7 @@ pub fn refs(
     };
     let limit = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let (mut kept, mut files, mut bytes) = (0usize, 0usize, 0u64);
+    let mut group_files: Vec<i64> = Vec::new();
     let start = request.cursor.unwrap_or(0).min(candidates.len());
     for (at, candidate) in candidates.iter().enumerate().skip(start) {
         if kept >= limit || files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
@@ -218,7 +226,12 @@ pub fn refs(
             |line, text, kind| {
                 matched += 1;
                 if matched > first {
-                    lines.push(RefLine { line, text, kind });
+                    lines.push(RefLine {
+                        line,
+                        text,
+                        kind,
+                        enclosing: None,
+                    });
                 }
             },
         );
@@ -237,6 +250,7 @@ pub fn refs(
             out.next_lines = first + room;
         }
         kept += lines.len();
+        group_files.push(candidate.file);
         out.groups.push(RefGroup {
             at,
             path: candidate.path.clone(),
@@ -248,8 +262,31 @@ pub fn refs(
             break;
         }
     }
+    attach_enclosing(reader, &group_files, &mut out.groups)?;
     out.name = name;
     Ok(Answer::Found(out))
+}
+
+fn attach_enclosing(reader: &Reader, group_files: &[i64], groups: &mut [RefGroup]) -> Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let snapshot = reader.snapshot()?;
+    for (&file_id, group) in group_files.iter().zip(groups) {
+        let symbols = file_symbols(&snapshot, file_id)?;
+        if symbols.is_empty() {
+            continue;
+        }
+        for line in &mut group.lines {
+            if let Some(encl) = tightest_enclosing(&symbols, line.line) {
+                line.enclosing = Some(EnclosingSymbol {
+                    key: encl.key.clone(),
+                    name: encl.name.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scan_profile(

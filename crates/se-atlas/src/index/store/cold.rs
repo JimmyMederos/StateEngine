@@ -79,6 +79,7 @@ pub struct BuildReport {
     pub links: u32,
     pub unnameable: u32,
     pub unreadable_ignore_files: u32,
+    pub oversized_ignore_files: u32,
     pub vanished_dirs: u32,
     pub unreadable_dirs: u32,
     pub refused_dirs: u32,
@@ -117,7 +118,7 @@ impl Store {
     ) -> Result<BuildReport> {
         let started = Instant::now();
         let paths = &discovery.files;
-        let resolver = Resolver::new(paths.iter().map(String::as_str));
+        let resolver = Resolver::from_root(root, paths.iter().map(String::as_str));
         let ids: HashMap<&str, i64> = paths
             .iter()
             .zip(1i64..)
@@ -158,6 +159,7 @@ impl Store {
             links: discovery.links,
             unnameable: discovery.unnameable,
             unreadable_ignore_files: discovery.unreadable_ignore_files,
+            oversized_ignore_files: discovery.oversized_ignore_files,
             vanished_dirs: discovery.vanished_dirs,
             unreadable_dirs: discovery.unreadable_dirs,
             refused_dirs: discovery.refused_dirs,
@@ -228,9 +230,14 @@ fn read_one(
             let extracted = extract::extract(path, &source.bytes, source.prefix_only);
             let mut record = FileRecord::new(path, &source, extracted);
             let resolve = |s: &_| {
-                resolver
-                    .resolve(path, s)
-                    .and_then(|t| ids.get(t.as_str()).copied())
+                let mut targets: Vec<i64> = resolver
+                    .resolve_all(path, s)
+                    .into_iter()
+                    .filter_map(|t| ids.get(t.as_str()).copied())
+                    .collect();
+                targets.sort_unstable();
+                targets.dedup();
+                targets
             };
             record.targets = record.extracted.imports.iter().map(resolve).collect();
             Outcome::Indexed(id, Box::new(record))
@@ -334,10 +341,32 @@ impl<'c> ColdWriter<'c> {
             tx.commit()?;
         }
         let tx = self.conn.transaction()?;
+        let dangling: Vec<(i64, String, i64, bool)> = tx
+            .prepare(
+                "SELECT DISTINCT file, spelling, kind, reexport FROM imp
+                 WHERE target_file IS NOT NULL AND target_file NOT IN (SELECT id FROM files)",
+            )?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
         tx.execute(
-            "UPDATE imp SET target_file=NULL WHERE target_file IS NOT NULL AND target_file NOT IN (SELECT id FROM files)",
+            "DELETE FROM imp WHERE target_file IS NOT NULL AND target_file NOT IN (SELECT id FROM files)",
             [],
         )?;
+        let mut has_remaining =
+            tx.prepare_cached("SELECT 1 FROM imp WHERE file=?1 AND spelling=?2 LIMIT 1")?;
+        let mut insert_null = tx.prepare_cached(
+            "INSERT INTO imp(file, spelling, target_file, kind, reexport) VALUES (?1, ?2, NULL, ?3, ?4)",
+        )?;
+        for (file, spelling, kind, reexport) in dangling {
+            let exists = has_remaining.query_row(params![file, spelling], |_| Ok(()));
+            if matches!(exists, Err(rusqlite::Error::QueryReturnedNoRows)) {
+                insert_null.execute(params![file, spelling, kind, reexport])?;
+            }
+        }
+        drop(has_remaining);
+        drop(insert_null);
         tx.execute(
             "UPDATE meta SET discovery_complete=?1 WHERE singleton=1",
             [complete],

@@ -112,6 +112,7 @@ pub enum Language {
     Tsx,
     Rust,
     Python,
+    Go,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum SymbolKind {
@@ -358,6 +359,8 @@ pub struct Reference {
     pub kind: ReferenceKind,
     pub spelling: String,
     pub enclosing: Option<SymbolId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_name: Option<String>,
     pub resolved_target: Option<SymbolId>,
     pub accuracy: Accuracy,
 }

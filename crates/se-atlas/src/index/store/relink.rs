@@ -13,7 +13,7 @@ use crate::index::{
     extract::{ImportKind, ImportSpec, covers::name_candidates, flags, imports::Resolver},
 };
 use rusqlite::{Connection, Transaction, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Link work noted by updates since the last [`Store::relink`].
 #[derive(Debug, Default)]
@@ -100,29 +100,69 @@ fn reresolve(tx: &Transaction<'_>, resolver: &Resolver) -> Result<BTreeSet<i64>>
         "SELECT i.file, f.path, i.spelling, i.kind, i.reexport, i.target_file
          FROM imp i JOIN files f ON f.id = i.file",
     )?;
-    let rows = select
-        .query_map([], |row| {
-            let import = (row.get(2)?, row.get(3)?, row.get(4)?);
-            Ok((row.get(0)?, row.get(1)?, import, row.get(5)?))
-        })?
-        .collect::<rusqlite::Result<Vec<(i64, String, (String, i64, bool), Option<i64>)>>>()?;
-    let mut update =
-        tx.prepare_cached("UPDATE imp SET target_file=?3 WHERE file=?1 AND spelling=?2")?;
+    type Group = (String, i64, bool, BTreeSet<i64>);
+    let mut grouped: BTreeMap<(i64, String), Group> = BTreeMap::new();
+    for row in select.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, Option<i64>>(5)?,
+        ))
+    })? {
+        let (file, path, spelling, kind, reexport, target) = row?;
+        let entry = grouped
+            .entry((file, spelling))
+            .or_insert_with(|| (path, kind, reexport, BTreeSet::new()));
+        if let Some(id) = target {
+            entry.3.insert(id);
+        }
+        entry.2 |= reexport;
+    }
+    drop(select);
+    let mut delete = tx.prepare_cached("DELETE FROM imp WHERE file=?1 AND spelling=?2")?;
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO imp(file, spelling, target_file, kind, reexport)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
     let mut moved = BTreeSet::new();
-    for (file, path, (spelling, kind, reexport), before) in rows {
-        let kind = ImportKind::from_code(kind)
+    for ((file, spelling), (path, kind_code, reexport, before)) in grouped {
+        let kind = ImportKind::from_code(kind_code)
             .ok_or(IndexError::Corrupt("imp.kind is not an import kind"))?;
         let spec = ImportSpec {
             spelling,
             kind,
             reexport,
         };
-        let after = match resolver.resolve(&path, &spec) {
-            Some(target) => file_id(tx, &target)?,
-            None => None,
-        };
+        let mut after = BTreeSet::new();
+        for target in resolver.resolve_all(&path, &spec) {
+            if let Some(id) = file_id(tx, &target)? {
+                after.insert(id);
+            }
+        }
         if after != before {
-            update.execute(params![file, spec.spelling, after])?;
+            delete.execute(params![file, spec.spelling])?;
+            if after.is_empty() {
+                insert.execute(params![
+                    file,
+                    spec.spelling,
+                    None::<i64>,
+                    kind_code,
+                    reexport
+                ])?;
+            } else {
+                for target in after {
+                    insert.execute(params![
+                        file,
+                        spec.spelling,
+                        Some(target),
+                        kind_code,
+                        reexport
+                    ])?;
+                }
+            }
             moved.insert(file);
         }
     }

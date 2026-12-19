@@ -166,13 +166,49 @@ pub(crate) fn name_postings(
         .collect())
 }
 
-/// Files whose resolved imports name `target`, through `imp_target`.
+/// Maximum re-export barrel hops followed from a defining file to its callers.
+const MAX_REEXPORT_HOPS: usize = 8;
+/// Maximum re-export barrels visited for one target file.
+const MAX_REEXPORT_FILES: usize = 256;
+
+/// Files whose resolved imports reach `target` directly or across bounded
+/// re-export barrels (`imp.reexport != 0` with `ImportKind::Import`), with
+/// cycle protection.
 pub(crate) fn importers(snapshot: &ReadSnapshot<'_>, target: i64) -> Result<Vec<i64>> {
-    let mut select = snapshot
-        .connection()
-        .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1 ORDER BY file")?;
-    let rows = select.query_map([target], |row| row.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    use crate::index::extract::ImportKind;
+    let import_kind = ImportKind::Import as i64;
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT file, MAX(CASE WHEN reexport != 0 AND kind = ?2 THEN 1 ELSE 0 END)
+         FROM imp WHERE target_file=?1 GROUP BY file ORDER BY file",
+    )?;
+    let mut all = std::collections::BTreeSet::new();
+    let mut visited_barrels = HashSet::from([target]);
+    let mut frontier = vec![target];
+    for _ in 0..=MAX_REEXPORT_HOPS {
+        let mut next = Vec::new();
+        for current in frontier {
+            let rows = select.query_map(rusqlite::params![current, import_kind], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                let (file, is_reexport) = row?;
+                if file != target {
+                    all.insert(file);
+                }
+                if is_reexport
+                    && visited_barrels.len() < MAX_REEXPORT_FILES
+                    && visited_barrels.insert(file)
+                {
+                    next.push(file);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(all.into_iter().collect())
 }
 
 /// The directory part of a root-relative path, empty at the root.
@@ -221,7 +257,7 @@ pub(crate) mod fixture {
             let db = dir.join("atlas.db");
             let (mut store, _) = Store::open(&db, &StoreIdentity::default())?;
             store.cold_build(&root, &BuildOptions::default())?;
-            let resolver = Resolver::new(files.iter().map(|(path, _)| *path));
+            let resolver = Resolver::from_root(&root, files.iter().map(|(path, _)| *path));
             Ok(Self {
                 dir,
                 root,

@@ -25,22 +25,52 @@ fn repairing_nested_ignore_rules_wakes_parked_startup() -> TestResult {
             "nested-rules",
             &[
                 (rules, &"#".repeat(65_537)),
-                ("src/lib.rs", "pub fn repaired() {}\n"),
+                (
+                    "src/lib.rs",
+                    "mod helper;\nuse external_pkg::dep;\npub fn repaired() { helper::run(); }\n",
+                ),
+                ("src/helper.rs", "pub fn run() {}\n"),
             ],
         )?;
         let root = live.root()?;
-        wait_until(QUERY_TIMEOUT, "oversized nested rule is unreadable", || {
-            Ok(matches!(root.summary()?.state, IndexState::Unreadable { .. }).then_some(()))
-        })?;
-        // The writer gets retries at 250 ms, 500 ms and 1 s before parking.
-        thread::sleep(Duration::from_secs(3));
-        assert!(matches!(
-            root.summary()?.state,
-            IndexState::Unreadable { .. }
-        ));
-        fs::write(live.repo.path().join(rules), "# valid rules\n")?;
-        wait_current(root, SETTLE_TIMEOUT)?;
+        let partial_summary =
+            wait_until(
+                SETTLE_TIMEOUT,
+                "oversized nested rule reports partial coverage without halting indexing",
+                || {
+                    let s = root.summary()?;
+                    Ok((matches!(s.state, IndexState::Partial { .. })
+                        && s.coverage.indexed_files >= 2)
+                        .then_some(s))
+                },
+            )?;
+        assert!(
+            partial_summary
+                .coverage
+                .reasons
+                .contains(&CoverageReason::SourceBytesLimit),
+            "expected SourceBytesLimit reason: {:?}",
+            partial_summary.coverage.reasons
+        );
+        assert!(
+            partial_summary.coverage.resolved_references > 0,
+            "resolved_references must be populated: {:?}",
+            partial_summary.coverage
+        );
+        assert!(
+            partial_summary.coverage.name_only_references > 0,
+            "name_only_references must be populated: {:?}",
+            partial_summary.coverage
+        );
         wait_find_path(root, "repaired", "src/lib.rs")?;
+        fs::write(live.repo.path().join(rules), "# valid rules\n")?;
+        let current = wait_current(root, SETTLE_TIMEOUT)?;
+        assert!(
+            !current
+                .coverage
+                .reasons
+                .contains(&CoverageReason::SourceBytesLimit)
+        );
         live.stop(STOP_TIMEOUT)?;
     }
     Ok(())

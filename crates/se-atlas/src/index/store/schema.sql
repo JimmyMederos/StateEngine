@@ -42,8 +42,10 @@ CREATE INDEX sym_name ON sym(name, file);
 
 CREATE TABLE imp (
  file INT NOT NULL, spelling TEXT NOT NULL, target_file INT, kind INT,
- reexport INT NOT NULL DEFAULT 0, PRIMARY KEY(file, spelling)
-) WITHOUT ROWID;
+ reexport INT NOT NULL DEFAULT 0
+);
+CREATE INDEX imp_file ON imp(file, spelling);
+CREATE UNIQUE INDEX imp_edge ON imp(file, spelling, target_file) WHERE target_file IS NOT NULL;
 CREATE INDEX imp_target ON imp(target_file, file) WHERE target_file IS NOT NULL;
 
 CREATE TABLE covers (

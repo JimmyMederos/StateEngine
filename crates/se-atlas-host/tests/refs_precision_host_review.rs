@@ -85,6 +85,11 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
     assert_eq!(hits[0].site.span.map(|s| s.start.line), Some(5));
     assert_eq!(hits[0].kind, ReferenceKind::Call);
     assert_eq!(hits[0].accuracy, Accuracy::ImportedFile);
+    assert!(
+        hits[0].enclosing.is_some(),
+        "enclosing SymbolId must be populated"
+    );
+    assert_eq!(hits[0].enclosing_name.as_deref(), Some("draw"));
 
     // 2. FILE:LINE wire refs on symbol declaration never emits comment lines as ImportedFile.
     let ans_line = live.root()?.refs(&refs_req(
@@ -94,7 +99,7 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
     let rendered_refs = render::refs(&ans_line, 8192)?;
     assert!(!rendered_refs.contains("// Comment"), "{rendered_refs}");
     assert!(
-        rendered_refs.contains("Call terminal::text(text) · ImportedFile"),
+        rendered_refs.contains("Call terminal::text(text) · in draw · ImportedFile"),
         "{rendered_refs}"
     );
 

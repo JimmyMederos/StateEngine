@@ -177,7 +177,12 @@ pub(crate) fn refs(
                 site: pointer(&group.path, Some((line.line, line.line)), None, fresh)?,
                 kind: line.kind,
                 spelling: line.text.clone(),
-                enclosing: None,
+                enclosing: line
+                    .enclosing
+                    .as_ref()
+                    .and_then(|e| super::hash(Some(e.key.clone())))
+                    .map(SymbolId),
+                enclosing_name: line.enclosing.as_ref().map(|e| e.name.clone()),
                 resolved_target: resolved,
                 accuracy,
             });
@@ -254,8 +259,14 @@ pub(crate) fn impact(
         depth: u32::from(query.depth),
         deadline: query.budget.work,
     };
+    let source = shared.source();
     let found = shared.with_reader(|reader| {
-        se_atlas::query::impact::impact(reader, &request).map_err(|e| index_error(&e))
+        se_atlas::query::impact::impact_with_source(
+            reader,
+            source.map(std::sync::Arc::as_ref),
+            &request,
+        )
+        .map_err(|e| index_error(&e))
     })?;
     let found = match unresolved(index, found, &query.target)? {
         Ok(found) => found,
@@ -295,6 +306,9 @@ pub(crate) fn impact(
     }
     let mut tests = Vec::new();
     for test in &found.tests.items {
+        if test.how.is_none() && !query.include_name_only {
+            continue;
+        }
         let Some(fresh) = freshness(dirty, &test.path) else {
             dropped += 1;
             continue;
@@ -302,6 +316,7 @@ pub(crate) fn impact(
         // A defining file's own inline tests are zero hops from it.
         let hops = match test.how {
             Some(CoverHow::Inline) => Vec::new(),
+            None => hop(&test.path, fresh, Accuracy::NameOnly)?,
             _ => hop(&test.path, fresh, Accuracy::ImportedFile)?,
         };
         tests.push(dependent(site(&test.path, fresh)?, hops));

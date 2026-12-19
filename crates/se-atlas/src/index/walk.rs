@@ -55,6 +55,9 @@ pub struct Discovery {
     /// Ignore files that could not be read through custody (a link, a
     /// device, no permission); their rules were not applied.
     pub unreadable_ignore_files: u32,
+    /// Ignore files exceeding 64 KiB; skipped with partial coverage rather than
+    /// halting discovery.
+    pub oversized_ignore_files: u32,
     /// Directories that disappeared or were replaced between listing and
     /// entering them, or while they were listed.
     pub vanished_dirs: u32,
@@ -176,7 +179,7 @@ fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> R
             Err(error) => return Err(error),
         }
     }
-    out.complete = !skipped;
+    out.complete = !skipped && out.oversized_ignore_files == 0;
     Ok(())
 }
 
@@ -291,7 +294,9 @@ fn open_frame<'a>(
             }
         };
         if file.prefix_only || file.bytes.len() > MAX_IGNORE_BYTES {
-            return Err(IndexError::IgnoreRule(format!("{relative} exceeds 64 KiB")));
+            out.oversized_ignore_files += 1;
+            out.unreadable_ignore_files += 1;
+            continue;
         }
         let text = String::from_utf8_lossy(&file.bytes);
         let (built, invalid) = build_rules(&base, text.lines())?;

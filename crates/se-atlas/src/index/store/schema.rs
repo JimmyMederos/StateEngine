@@ -4,7 +4,7 @@ use crate::index::{Result, extract::EXTRACTOR_VERSION};
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Stored in `PRAGMA user_version`; any other value rebuilds the store.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 const DDL: &str = include_str!("schema.sql");
 
 /// Who the store belongs to, written once into `meta`. Reopening with a

@@ -140,3 +140,159 @@ fn top_level_for(text: &str) -> Option<usize> {
     }
     None
 }
+
+/// Extract module prefixes of inline qualified Rust paths (such as
+/// `se_core::remote::plan_launch(...)` or `crate::foo::bar()`) outside `use`
+/// statements, skipping stdlib roots, PascalCase types, and primitive prefixes.
+pub(crate) fn inline_paths(masked: &str, use_spans: &[(usize, usize)]) -> Vec<String> {
+    let bytes = masked.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut span_idx = 0;
+    while i < bytes.len() {
+        while span_idx < use_spans.len() && use_spans[span_idx].1 <= i {
+            span_idx += 1;
+        }
+        if let Some(&(start, end)) = use_spans.get(span_idx)
+            && i >= start
+            && i < end
+        {
+            i = end;
+            continue;
+        }
+        if !bytes[i].is_ascii_alphabetic() && bytes[i] != b'_' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let prev = start.checked_sub(1).map(|p| bytes[p]);
+        while i < bytes.len() && is_id(bytes[i]) {
+            i += 1;
+        }
+        if prev.is_some_and(|b| b == b'.' || b == b':' || b == b'\'' || is_id(b)) {
+            continue;
+        }
+        if !bytes[i..].starts_with(b"::") {
+            continue;
+        }
+        let mut segments = vec![&masked[start..i]];
+        while bytes[i..].starts_with(b"::") {
+            let mut j = i + 2;
+            let seg_start = j;
+            while j < bytes.len() && is_id(bytes[j]) {
+                j += 1;
+            }
+            if j == seg_start {
+                break;
+            }
+            segments.push(&masked[seg_start..j]);
+            i = j;
+        }
+        if segments.len() < 2 {
+            continue;
+        }
+        let first = segments[0];
+        if first.starts_with(|c: char| c.is_ascii_uppercase())
+            || matches!(first, "std" | "core" | "alloc")
+        {
+            continue;
+        }
+        let prefix_len = segments
+            .iter()
+            .position(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+            .unwrap_or(segments.len() - 1);
+        if prefix_len == 0 {
+            continue;
+        }
+        let prefix = &segments[..prefix_len];
+        if prefix.len() == 1 && is_non_crate_prefix(prefix[0]) {
+            continue;
+        }
+        out.push(prefix.join("::"));
+    }
+    out
+}
+
+fn is_non_crate_prefix(name: &str) -> bool {
+    matches!(
+        name,
+        "fmt"
+            | "io"
+            | "fs"
+            | "env"
+            | "path"
+            | "sync"
+            | "time"
+            | "mem"
+            | "ptr"
+            | "slice"
+            | "str"
+            | "cmp"
+            | "iter"
+            | "vec"
+            | "collections"
+            | "marker"
+            | "cell"
+            | "rc"
+            | "pin"
+            | "task"
+            | "future"
+            | "thread"
+            | "net"
+            | "ffi"
+            | "os"
+            | "hash"
+            | "num"
+            | "char"
+            | "bool"
+            | "f32"
+            | "f64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "fn"
+            | "mod"
+            | "use"
+            | "pub"
+            | "let"
+            | "mut"
+            | "ref"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "return"
+            | "break"
+            | "continue"
+            | "as"
+            | "in"
+            | "where"
+            | "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "type"
+            | "const"
+            | "static"
+            | "async"
+            | "await"
+            | "move"
+            | "dyn"
+            | "unsafe"
+            | "extern"
+            | "true"
+            | "false"
+    )
+}
