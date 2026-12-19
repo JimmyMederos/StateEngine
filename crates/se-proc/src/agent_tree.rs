@@ -18,6 +18,7 @@ impl<'a> AgentTreeRelation<'a> {
             | AgentTreeBasis::ProcessGroup
             | AgentTreeBasis::Session
             | AgentTreeBasis::Cgroup
+            | AgentTreeBasis::TrackedMember
             | AgentTreeBasis::WindowsJob => true,
             AgentTreeBasis::VanishedPersistentJob => false,
         };

@@ -30,6 +30,11 @@ pub enum AgentTreeBasis {
     ProcessGroup,
     Session,
     Cgroup,
+    /// The target, or a live ancestor it still descends from, is a tracked
+    /// group member retained in the record's history, matched by exact birth.
+    /// A retained member stays inside after it leaves the group or session; a
+    /// member that left before the host saved it in the record stays invisible.
+    TrackedMember,
     WindowsJob,
     /// The record's persistent Windows job name has vanished while the target
     /// is in some job. A persistent job has no kill-on-close, so its name
@@ -170,8 +175,9 @@ impl OwnerTreeObservation {
 /// Observe an already-proved process against the complete protected inventory.
 /// These facts grant no authority. Unreadable or changed ancestry, scopes or
 /// start bindings are errors, never an observation that the peer is outside.
-/// Uncontained escape/reparenting has the explicit bound in §70: a descendant
-/// which left its session/group and lost its ancestry cannot be recognized.
+/// Without a kernel scope (cgroup or job) the bound is explicit: a descendant
+/// which left its session and group, lost its ancestry by reparenting, and was
+/// never witnessed by the host as a tracked member cannot be recognized.
 pub fn observe_owner(
     target: OwnerTarget<'_>,
     records: &[ProcessRecord],
