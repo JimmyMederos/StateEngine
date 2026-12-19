@@ -157,8 +157,8 @@ impl PacketDraft {
                 if let Some(omitted) = turn.omitted_bytes {
                     let _ = writeln!(
                         out,
-                        "[{omitted} bytes omitted; full turn: se --project {} history --event {}]\n{}",
-                        self.identity.project.id, turn.event_id, turn.tail
+                        "[{omitted} bytes omitted; full turn: {}]\n{}",
+                        turn.command, turn.tail
                     );
                 }
                 out.push('\n');
@@ -229,8 +229,17 @@ impl PacketDraft {
 }
 
 pub fn export<R: Snapshot>(input: HandoffExport, cx: &mut Cx<'_, R>) -> Result<HandoffOutput> {
+    export_at_home(input, None, cx)
+}
+
+pub fn export_at_home<R: Snapshot>(
+    input: HandoffExport,
+    home: Option<&std::path::Path>,
+    cx: &mut Cx<'_, R>,
+) -> Result<HandoffOutput> {
     input.validate()?;
-    let identity = identity::resolve_handoff(input.from.as_deref(), cx)?;
+    let mut identity = identity::resolve_handoff(input.from.as_deref(), cx)?;
+    identity.command_home = home.map(std::path::Path::to_owned);
     let agent = identity.agent.id.clone();
     let (since, _resume_head, cursor) = read::checkpoint(&agent, input.since.as_ref(), cx)?;
     let mut source_incomplete = false;
@@ -252,7 +261,7 @@ pub fn export<R: Snapshot>(input: HandoffExport, cx: &mut Cx<'_, R>) -> Result<H
         source_incomplete = true;
     }
 
-    let (turns, turns_incomplete) = committed_turns(&agent, since, input.budget, cx)?;
+    let (turns, turns_incomplete) = committed_turns(&identity, since, input.budget, cx)?;
     if turns_incomplete {
         source_incomplete = true;
     }
@@ -292,11 +301,12 @@ fn clean(text: &str) -> Result<String> {
 }
 
 fn committed_turns<R: Snapshot>(
-    agent: &AgentId,
+    identity: &identity::HandoffIdentity,
     since: Option<se_store::StorePosition>,
     budget: u32,
     cx: &mut Cx<'_, R>,
 ) -> Result<(Vec<RecentTurn>, bool)> {
+    let agent = &identity.agent.id;
     // Captured and published turns alike, newest first, without notice rows.
     let query = HistoryQuery {
         agent: Some(agent.clone()),
@@ -348,9 +358,14 @@ fn committed_turns<R: Snapshot>(
             Role::User => abbreviate_notice(&text).unwrap_or(text),
             _ => text,
         };
+        let command = identity.command([
+            "history".into(),
+            "--event".into(),
+            event.header.event.to_string(),
+        ])?;
         // Redact the whole text before keeping its start and end, so a cut
         // never splits a credential the redactor would otherwise match.
-        let mut turn = RecentTurn::whole(event.header, role, clean(&text)?, Default::default())?;
+        let mut turn = RecentTurn::whole(event.header, role, clean(&text)?, command)?;
         turn.shrink(budget as usize);
         turns.push(turn);
     }

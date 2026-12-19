@@ -225,9 +225,9 @@ impl Kernel {
             | AnyOp::RemoteStop(_) => Err(remote_refused()),
             AnyOp::RemoteDelegate(_) => Err(remote_refused()),
             AnyOp::Resume(input) => plan_resume(self, input, cx),
-            AnyOp::HandoffExport(input) => {
-                complete_step(crate::ops::continuity::handoff::export(input, cx))
-            }
+            AnyOp::HandoffExport(input) => complete_step(
+                crate::ops::continuity::handoff::export_at_home(input, self.command_home(), cx),
+            ),
             AnyOp::SessionContext(input) => plan_session_context(self, input, cx),
             AnyOp::AgentList(input) => plan_agent_list(input, cx),
             AnyOp::AgentLaunch(input) => plan_agent_launch(self, input, cx),

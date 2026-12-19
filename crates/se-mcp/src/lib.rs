@@ -407,6 +407,28 @@ async fn call(
                     *budget = (*budget).min(available.min(65536) as u32);
                 }
             }
+            // Clamp EventRead text slices so even worst-case escaped 1 MiB turns
+            // fit the dual-copy MCP envelope and page cleanly via next_offset.
+            if let se_core::ops::AnyOp::EventRead(input) = &mut operation {
+                let id_bytes = serde_json::to_vec(&id)
+                    .map(|b| b.len())
+                    .unwrap_or(usize::MAX);
+                let safe_max = ((backend
+                    .response_limit()
+                    .saturating_sub(id_bytes)
+                    .saturating_sub(16_384))
+                    / 3)
+                .min(256 * 1024);
+                if safe_max < 64 {
+                    return rpc_error(
+                        id,
+                        -32603,
+                        "MCP envelope leaves insufficient event read budget",
+                    );
+                }
+                let cap = u32::try_from(safe_max).unwrap_or(u32::MAX);
+                input.max_bytes = Some(input.max_bytes.map_or(cap, |requested| requested.min(cap)));
+            }
             // Every marking read fits its reply before the host marks it.
             if let Err(error) = mark_budget::clamp(&mut operation, &id, backend.response_limit()) {
                 return rpc_error(id, -32603, &error.to_string());

@@ -229,9 +229,10 @@ pub(crate) fn wire_bytes<T: serde::Serialize>(schema: &str, value: &T) -> Result
         .as_object_mut()
         .ok_or_else(|| scope::unreadable("continuity encoding", "object output required"))?
         .insert("schema".into(), schema.into());
-    serde_json::to_vec(&value)
-        .map(|v| v.len())
-        .map_err(|e| scope::unreadable("continuity encoding", &e.to_string()))
+    let mut encoded = Vec::new();
+    se_types::terminal::write_json(&mut encoded, &value)
+        .map_err(|e| scope::unreadable("continuity encoding", &e.to_string()))?;
+    Ok(encoded.len())
 }
 fn refresh(result: &mut ResumeOutput, data: &Gathered) {
     let unreadable = matches!(

@@ -490,6 +490,8 @@ fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
         }),
         "history.event_read" => AnyOp::EventRead(EventRead {
             event_id: required(m, "event")?,
+            offset: None,
+            max_bytes: None,
         }),
         _ => return Ok(None),
     };

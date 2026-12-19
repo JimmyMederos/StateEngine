@@ -19,6 +19,8 @@ fn exact(
     let event = se_core::ops::event::read(
         EventRead {
             event_id: id.to_string(),
+            offset: None,
+            max_bytes: None,
         },
         &mut Cx { read, admission },
     )?;

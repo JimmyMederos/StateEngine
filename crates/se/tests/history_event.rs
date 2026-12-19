@@ -150,6 +150,8 @@ fn foreign_known_id_is_indistinguishable_from_missing() -> Check {
 fn event_catalogue_keeps_read_only_project_contract() -> Check {
     let op = se_core::ops::AnyOp::EventRead(se_core::ops::EventRead {
         event_id: event()?.to_string(),
+        offset: None,
+        max_bytes: None,
     });
     let meta = op.meta();
     assert_eq!(meta.name, "history.event_read");

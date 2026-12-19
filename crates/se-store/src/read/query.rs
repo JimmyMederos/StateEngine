@@ -101,8 +101,12 @@ impl SqliteSnapshot {
 }
 
 pub(super) fn event_size(e: &StoredEvent) -> StoreResult<u64> {
+    let text_bytes = std::cell::Cell::new(0usize);
     let body = crate::transaction::descriptor(&e.body, |t| match t {
-        StoredText::Present(s) => Ok(s.clone()),
+        StoredText::Present(s) => {
+            text_bytes.set(text_bytes.get().saturating_add(s.len()));
+            Ok(String::new())
+        }
         StoredText::Erased { .. } => Ok(String::new()),
     })?;
     let h = &e.header;
@@ -117,7 +121,7 @@ pub(super) fn event_size(e: &StoredEvent) -> StoreResult<u64> {
         &h.cause,
         &h.supersedes,
     ))?;
-    Ok((body.len() + header.len()) as u64 + 512)
+    Ok((body.len() + text_bytes.get() + header.len()) as u64 + 512)
 }
 pub(super) fn kind_name(k: EventKind) -> &'static str {
     match k {
