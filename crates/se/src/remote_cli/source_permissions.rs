@@ -103,6 +103,7 @@ pub(super) fn review_at<H: OwnerCommands>(
                     }
                 }),
             )
+            .and_then(se_host::remote::OwnerOutput::into_plain)
             .map_err(io::Error::other)?;
         let contacts: Vec<se_store::remote::SourceContact> =
             serde_json::from_value(output.value["sources"].clone()).map_err(|_| {

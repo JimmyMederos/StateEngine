@@ -525,32 +525,37 @@ fn integration(
 pub fn uninstall(
     home: &Path,
 ) -> std::result::Result<Vec<IntegrationEffect>, (Vec<IntegrationEffect>, SeError)> {
+    // One observation time, read before any edit: a clock failure refuses
+    // with nothing changed, and no achieved effect can go unreported later.
+    let observed_at = match now_us().and_then(receipt::timestamp) {
+        Ok(observed_at) => observed_at,
+        Err(error) => return Err((Vec::new(), error)),
+    };
     let mut effects = Vec::new();
     for kind in Kind::ALL {
         match super::settings::uninstall_steps(home, kind) {
             Ok(steps) => {
-                if let Some(path) = steps.settings_edited {
-                    match removed_hooks_effect(&path, kind) {
-                        Ok(effect) => effects.push(effect),
-                        Err(error) => return Err((effects, error)),
-                    }
+                if let Some(read) = steps.settings {
+                    effects.push(settings_effect(&read, kind, &observed_at));
                 }
-                if let Some(journal) = steps.registration_revoked {
-                    match revoked_registration_effect(&journal, kind) {
-                        Ok(effect) => effects.push(effect),
-                        Err(error) => return Err((effects, error)),
-                    }
+                if let Some(registration) = steps.registration {
+                    effects.push(revoked_registration_effect(
+                        &registration,
+                        kind,
+                        &observed_at,
+                    ));
                 }
             }
             Err(failure) => {
-                if let Some(path) = failure.settings_edited
-                    && let Ok(effect) = removed_hooks_effect(&path, kind)
-                {
-                    effects.push(effect);
+                if let Some(read) = failure.settings {
+                    effects.push(settings_effect(&read, kind, &observed_at));
                 }
-                if let Ok(effect) = failed_effect(&failure.failed_path, kind, &failure.error) {
-                    effects.push(effect);
-                }
+                effects.push(failed_effect(
+                    &failure.failed_path,
+                    kind,
+                    &failure.error,
+                    &observed_at,
+                ));
                 return Err((effects, failure.error));
             }
         }
@@ -558,51 +563,85 @@ pub fn uninstall(
     Ok(effects)
 }
 
-fn removed_hooks_effect(path: &Path, kind: Kind) -> Result<IntegrationEffect> {
-    Ok(IntegrationEffect {
-        path: path.display().to_string(),
+fn settings_effect(
+    read: &super::settings::SettingsRead,
+    kind: Kind,
+    observed_at: &str,
+) -> IntegrationEffect {
+    use super::settings::JournaledHooks;
+    let (action, method, detail) = match read.hooks {
+        JournaledHooks::FileAbsent => (
+            FileOutcome::AlreadyAbsent,
+            "checked provider settings path; file was already absent, nothing was read or written",
+            "Provider settings file was already absent",
+        ),
+        JournaledHooks::AlreadyAbsent => (
+            FileOutcome::AlreadyAbsent,
+            "read provider settings; no journaled entry remained, nothing was written",
+            "Unrelated hooks and edits were preserved",
+        ),
+        JournaledHooks::Removed => (
+            FileOutcome::Removed,
+            "removed exact journaled entries; preserved unrelated hooks and edits",
+            "Provider settings, permissions and running provider processes were preserved",
+        ),
+    };
+    IntegrationEffect {
+        path: read.path.display().to_string(),
         entry: format!("{} user-started session hooks", kind.label()),
-        action: FileOutcome::Removed,
+        action,
         witness: Witness {
             state: WitnessState::Witnessed,
-            method: "removed exact journaled entries; preserved unrelated hooks and edits".into(),
-            observed_at: receipt::timestamp(now_us()?)?,
-            detail: Some(
-                "Provider settings, permissions and running provider processes were preserved"
-                    .into(),
-            ),
+            method: method.into(),
+            observed_at: observed_at.into(),
+            detail: Some(detail.into()),
         },
-    })
+    }
 }
 
-fn revoked_registration_effect(path: &Path, kind: Kind) -> Result<IntegrationEffect> {
-    Ok(IntegrationEffect {
-        path: path.display().to_string(),
+fn revoked_registration_effect(
+    registration: &super::settings::RegistrationRevocation,
+    kind: Kind,
+    observed_at: &str,
+) -> IntegrationEffect {
+    let (action, method, detail) = if registration.removed {
+        (
+            FileOutcome::Removed,
+            "native owned adoption registration removal",
+            "Adoption registration revoked; any remaining provider hooks are inert",
+        )
+    } else {
+        (
+            FileOutcome::AlreadyAbsent,
+            "checked adoption registration; file was already absent, nothing was removed",
+            "Adoption registration was already absent; any remaining provider hooks are inert",
+        )
+    };
+    IntegrationEffect {
+        path: registration.path.display().to_string(),
         entry: format!("{} adoption registration", kind.label()),
-        action: FileOutcome::Removed,
+        action,
         witness: Witness {
             state: WitnessState::Witnessed,
-            method: "native owned adoption registration removal".into(),
-            observed_at: receipt::timestamp(now_us()?)?,
-            detail: Some(
-                "Adoption registration revoked; any remaining provider hooks are inert".into(),
-            ),
+            method: method.into(),
+            observed_at: observed_at.into(),
+            detail: Some(detail.into()),
         },
-    })
+    }
 }
 
-fn failed_effect(path: &Path, kind: Kind, error: &SeError) -> Result<IntegrationEffect> {
-    Ok(IntegrationEffect {
+fn failed_effect(path: &Path, kind: Kind, error: &SeError, observed_at: &str) -> IntegrationEffect {
+    IntegrationEffect {
         path: path.display().to_string(),
         entry: format!("{} provider integration revocation", kind.label()),
         action: FileOutcome::Unreadable,
         witness: Witness {
             state: WitnessState::Failed,
             method: format!("{} provider integration revocation failed", kind.label()),
-            observed_at: receipt::timestamp(now_us()?)?,
+            observed_at: observed_at.into(),
             detail: Some(error.to_string()),
         },
-    })
+    }
 }
 
 fn now_us() -> Result<i64> {

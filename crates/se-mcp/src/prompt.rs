@@ -48,13 +48,16 @@ pub struct SeatIdentityHeader {
 
 impl SeatIdentityHeader {
     pub fn render(&self) -> String {
+        // Seat and project names are configured labels, not instructions:
+        // escape controls, BiDi and invisible characters before the prompt.
+        let label = |value: &str| se_types::terminal::line(value).into_owned();
         let seat = match &self.agent_id {
-            Some(id) => format!("{} ({id})", self.seat_name),
-            None => self.seat_name.clone(),
+            Some(id) => format!("{} ({id})", label(&self.seat_name)),
+            None => label(&self.seat_name),
         };
         let project = match (&self.project_name, &self.project_id) {
-            (Some(name), Some(id)) if name != id.as_str() => format!("{name} ({id})"),
-            (Some(name), _) => name.clone(),
+            (Some(name), Some(id)) if name != id.as_str() => format!("{} ({id})", label(name)),
+            (Some(name), _) => label(name),
             (None, Some(id)) => id.to_string(),
             (None, None) => "unresolved".to_owned(),
         };
@@ -140,9 +143,13 @@ pub struct ManagedStartupHeader {
 
 impl ManagedStartupHeader {
     pub fn render(&self) -> String {
+        let label = |value: &str| se_types::terminal::line(value).into_owned();
         let identity = format!(
             "StateEngine seat: {} ({}) | Project: {} ({})",
-            self.seat_name, self.agent_id, self.project_name, self.project_id
+            label(&self.seat_name),
+            self.agent_id,
+            label(&self.project_name),
+            self.project_id
         );
         let mail = match self.unread_mail {
             StartupCount::Exact(n) => format!("Unread mail: {n}"),
@@ -263,7 +270,14 @@ This HTTP MCP connection is not bound to a StateEngine agent. Tool calls over HT
 /// `None` when absent or blank.
 pub fn project_instructions_section(instructions: Option<&str>) -> Option<String> {
     let text = instructions?.trim();
-    (!text.is_empty()).then(|| format!("## Project operator instructions\n\n{text}"))
+    // Prose keeps its lines; terminal controls, BiDi overrides and invisible
+    // characters in a file read from disk are escaped like any other text.
+    (!text.is_empty()).then(|| {
+        format!(
+            "## Project operator instructions\n\n{}",
+            se_types::terminal::text(text)
+        )
+    })
 }
 
 /// Append the project instructions section to a rendered prompt; without

@@ -261,7 +261,7 @@ pub(crate) fn forward_owner(
     input: se_host::remote::OwnerInput,
     observation: &se_proc::OwnerObservation,
     options: &ClientOptions,
-) -> Result<OperationOutput> {
+) -> Result<se_host::remote::OwnerOutput> {
     input.validate()?;
     if !matches!(&credential, ClientCredential::Machine(_)) {
         return Err(invalid(
@@ -271,17 +271,44 @@ pub(crate) fn forward_owner(
     let key = input
         .key()
         .map(|key| ("remote authority control".into(), key.clone()));
-    let output = exchange_output(
-        endpoint,
-        credential,
-        one_shot_envelope(
-            endpoint.generation,
-            Some(OwnerPresence::from_observation(observation)),
-            IpcRequest::RemoteOwner(Box::new(input)),
-        ),
-        options,
-    )?;
-    if output.schema != "stateengine.remote-control/v1" {
+    let call = one_shot_envelope(
+        endpoint.generation,
+        Some(OwnerPresence::from_observation(observation)),
+        IpcRequest::RemoteOwner(Box::new(input)),
+    );
+    let started = Instant::now();
+    let limit =
+        NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
+    let mut connection =
+        BlockingIpcClient::connect_authenticated(endpoint, credential, limit, options)?;
+    let remaining = ExchangeBudget::Call
+        .timeout(options.timeout)
+        .checked_sub(started.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| {
+            SeError::new(Detail::DeadlineExceeded(details::DeadlineExceeded {
+                op: call_operation(&call).into(),
+                deadline_ms: options.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
+            }))
+        })?;
+    let exchange_options = ClientOptions {
+        expected_generation: Some(endpoint.generation),
+        timeout: remaining,
+        cancelled: options.cancelled.clone(),
+    };
+    let mut progress = ExchangeProgress::NotSent;
+    let output = connection
+        .exchange_remote_owner_with_progress(call, &exchange_options, &mut progress)
+        .map_err(|error| {
+            if progress == ExchangeProgress::SendAttempted {
+                uncertain(key.as_ref(), error)
+            } else {
+                error
+            }
+        })?;
+    if let se_host::remote::OwnerOutput::Plain(plain) = &output
+        && plain.schema != "stateengine.remote-control/v1"
+    {
         return Err(uncertain(
             key.as_ref(),
             invalid("the closed remote Owner control response"),

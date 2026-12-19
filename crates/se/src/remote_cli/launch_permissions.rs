@@ -31,6 +31,7 @@ pub(super) fn review<H: OwnerCommands>(
                     change: change.take(),
                 }),
             )
+            .and_then(se_host::remote::OwnerOutput::into_plain)
             .map_err(io::Error::other)?;
         let targets: Vec<LaunchCandidate> = serde_json::from_value(output.value["targets"].clone())
             .map_err(|_| {

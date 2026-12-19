@@ -4,26 +4,39 @@ pub(crate) async fn execute(
     router: &crate::HostedRouter,
     call: OwnerCall,
     deadline: &crate::client::lease::Deadline,
-) -> Result<crate::OperationOutput> {
+) -> Result<crate::remote::OwnerOutput> {
     let _work = router.execution.mail_waits.client_work()?;
     let OwnerCall { owner, input } = call;
     input.validate()?;
     router.check_open()?;
-    let value = if matches!(&input, OwnerInput::Disable)
+    if matches!(&input, OwnerInput::Disable)
         && router.execution.mail_waits.remote_control().is_none()
         && Control::disabled_without_resources(router, &owner, deadline).await?
     {
-        policy::disabled()
-    } else {
-        let (control, owner) =
-            Control::prepare(router, owner, input.initializes_resources(), deadline).await?;
-        control.dispatch(router, owner, input, deadline).await?
-    };
-    Ok(crate::OperationOutput {
-        schema: "stateengine.remote-control/v1".into(),
-        value,
-        window: None,
-    })
+        return Ok(crate::remote::OwnerOutput::Plain(Box::new(
+            crate::OperationOutput {
+                schema: "stateengine.remote-control/v1".into(),
+                value: policy::disabled(),
+                window: None,
+            },
+        )));
+    }
+    let (control, owner) =
+        Control::prepare(router, owner, input.initializes_resources(), deadline).await?;
+    if let OwnerInput::Bootstrap { source_host } = input {
+        let session = control
+            .bootstrap(router, owner, source_host, deadline)
+            .await?;
+        return Ok(crate::remote::OwnerOutput::Bootstrap(Box::new(session)));
+    }
+    let value = control.dispatch(router, owner, input, deadline).await?;
+    Ok(crate::remote::OwnerOutput::Plain(Box::new(
+        crate::OperationOutput {
+            schema: "stateengine.remote-control/v1".into(),
+            value,
+            window: None,
+        },
+    )))
 }
 impl Control {
     async fn dispatch(
@@ -65,8 +78,11 @@ impl Control {
                     .await?;
                 serde_json::json!({"state":"preparing", "name":alias})
             }
-            OwnerInput::Bootstrap { source_host } => {
-                self.bootstrap(router, owner, source_host, deadline).await?
+            OwnerInput::Bootstrap { .. } => {
+                return Err(SeError::invalid(
+                    "remote bootstrap",
+                    "typed bootstrap execution path",
+                ));
             }
             OwnerInput::MachineIdentity => {
                 let files = self.files.clone();

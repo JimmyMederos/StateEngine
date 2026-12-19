@@ -63,7 +63,7 @@ pub async fn connect(
         image_commands::accept(&identity, &posix_invocation(&remote, &args))
     };
     let outcome = ssh(destination, command).await?;
-    let bytes = zeroize::Zeroizing::new(outcome.stdout);
+    let bytes = outcome.stdout;
     if !outcome.success {
         if bytes.starts_with(format!("{}\n", image_commands::VERIFY_FAILED).as_bytes()) {
             return Err(super::command::verification_error(&bytes));
@@ -191,7 +191,7 @@ pub async fn run_verified_se_command(
     } else {
         image_commands::accept(&identity, &posix_invocation(&remote_bin, args))
     };
-    let outcome = ssh(destination, command).await?;
+    let mut outcome = ssh(destination, command).await?;
     if !outcome.success {
         if outcome
             .stdout
@@ -204,7 +204,8 @@ pub async fn run_verified_se_command(
         }
         return Err(refused_setup(&outcome.stdout));
     }
-    Ok(outcome.stdout)
+    // Moves the single allocation out; no copy is made.
+    Ok(std::mem::take(&mut *outcome.stdout))
 }
 
 #[cfg(test)]

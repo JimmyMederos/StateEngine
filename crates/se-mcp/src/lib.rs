@@ -165,6 +165,17 @@ pub async fn dispatch(
     capability: Option<Arc<Secret>>,
     backend: &mut impl McpBackend,
 ) -> McpReply {
+    match dispatch_inner(body, capability, backend).await {
+        McpReply::Accepted => McpReply::Accepted,
+        McpReply::Json(reply) => McpReply::Json(budgeted(reply, backend.response_limit())),
+    }
+}
+
+async fn dispatch_inner(
+    body: &[u8],
+    capability: Option<Arc<Secret>>,
+    backend: &mut impl McpBackend,
+) -> McpReply {
     // The common decoder refuses duplicate keys and excessive depth before any
     // field is interpreted. Batches were removed from MCP in 2025-06-18.
     let message: Value = match crate::wire::decode_json(body, crate::wire::MAX_FRAME_BYTES) {
@@ -206,7 +217,6 @@ pub async fn dispatch(
         "initialize" => {
             let unbound_note = unbound_note(backend, capability.as_ref());
             let presented = capability.clone();
-            let limit = backend.response_limit();
             let reply = match backend.witness_initialization(capability).await {
                 Ok(()) => {
                     let atlas = backend.initialize_atlas(presented.clone()).await;
@@ -224,8 +234,7 @@ pub async fn dispatch(
                     ),
                 ),
             };
-            // Configured project instructions make this reply variable-sized.
-            return McpReply::Json(budgeted(reply, limit));
+            return McpReply::Json(reply);
         }
         "ping" => return McpReply::Json(success(id, json!({}))),
         "tools/list" | "tools/call" => (),
@@ -234,7 +243,7 @@ pub async fn dispatch(
     if method == "tools/list"
         && let Some(reply) = unauthenticated_tools_list(backend, &params, &capability, &id)
     {
-        return McpReply::Json(budgeted(reply, backend.response_limit()));
+        return McpReply::Json(reply);
     }
     let capability = match backend.capability(params.get("_meta"), capability) {
         Ok(Some(capability)) => capability,
@@ -269,7 +278,7 @@ pub async fn dispatch(
     } else {
         call(backend, capability, id, &params).await
     };
-    McpReply::Json(budgeted(response, backend.response_limit()))
+    McpReply::Json(response)
 }
 
 fn valid_id(id: &Value) -> bool {
@@ -310,7 +319,8 @@ fn initialize(
     // cause (the file itself, or the configuration or project read), never dropped.
     let project = project.unwrap_or_else(|error| {
         Some(format!(
-            "This project's instructions could not be loaded: {error}. Tell the Owner."
+            "This project's instructions could not be loaded: {}. Tell the Owner.",
+            se_types::terminal::line(&error.to_string())
         ))
     });
     let prompt = crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity);
@@ -560,11 +570,19 @@ fn fit_event_read_envelope(id: &Value, output: &mut Value, start: u64, limit: us
 fn budgeted(response: Value, limit: usize) -> Value {
     match terminal_encoded_len(&response) {
         Ok(len) if len <= limit => response,
-        Ok(len) => rpc_error(
-            response.get("id").cloned().unwrap_or(Value::Null),
-            -32603,
-            &SeError::too_large("MCP response", limit, len).to_string(),
-        ),
+        Ok(len) => {
+            let message = SeError::too_large("MCP response", limit, len).to_string();
+            let refusal = rpc_error(
+                response.get("id").cloned().unwrap_or(Value::Null),
+                -32603,
+                &message,
+            );
+            if terminal_encoded_len(&refusal).is_ok_and(|n| n <= limit) {
+                refusal
+            } else {
+                rpc_error(Value::Null, -32603, &message)
+            }
+        }
         Err(error) => rpc_error(Value::Null, -32603, &error.to_string()),
     }
 }

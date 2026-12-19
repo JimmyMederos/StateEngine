@@ -23,7 +23,7 @@ pub trait OwnerCommands: Sync {
         &self,
         context: &Self::Context,
         input: Input,
-    ) -> Result<se_host::OperationOutput>;
+    ) -> Result<se_host::remote::OwnerOutput>;
     fn execute_owner_bounded(
         &self,
         home: PathBuf,
@@ -31,7 +31,7 @@ pub trait OwnerCommands: Sync {
         json: bool,
         input: Input,
         bound: Deadline,
-    ) -> Result<se_host::OperationOutput>;
+    ) -> Result<se_host::remote::OwnerOutput>;
 }
 
 pub trait Presentation {

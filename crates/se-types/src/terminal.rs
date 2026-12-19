@@ -34,7 +34,9 @@ pub fn quoted(value: &str) -> String {
 /// The input is serialized JSON or a string fragment from its serializer.
 pub fn json(value: &str) -> Cow<'_, str> {
     replace(value, json_control, |out, ch| {
-        out.extend(json_escape(ch).map(char::from));
+        for unit in json_escape(ch) {
+            out.extend(unit.map(char::from));
+        }
     })
 }
 
@@ -52,7 +54,9 @@ pub fn write_json(mut out: impl io::Write, value: &impl Serialize) -> io::Result
                     && let Some(prefix) = part.strip_suffix(ch)
                 {
                     out.write_all(prefix.as_bytes())?;
-                    out.write_all(&json_escape(ch))?;
+                    for unit in json_escape(ch) {
+                        out.write_all(&unit)?;
+                    }
                 } else {
                     out.write_all(part.as_bytes())?;
                 }
@@ -75,16 +79,24 @@ pub fn write_json_line(mut out: impl io::Write, value: &impl Serialize) -> io::R
 }
 
 fn json_control(ch: char) -> bool {
-    matches!(ch, '\u{007f}'..='\u{009f}') || bidi(ch)
+    // JSON escapes are lossless: every invisible character is escaped here,
+    // and a decoder still recovers the exact original string.
+    matches!(ch, '\u{007f}'..='\u{009f}') || bidi(ch) || invisible(ch) || joiner(ch)
 }
 
-fn json_escape(ch: char) -> [u8; 6] {
+/// One `\\uXXXX` escape per UTF-16 unit: a character past U+FFFF (such as a
+/// tag character) becomes its surrogate pair, as JSON requires.
+fn json_escape(ch: char) -> impl Iterator<Item = [u8; 6]> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut escape = *b"\\u0000";
-    for (digit, shift) in escape.iter_mut().skip(2).zip([12, 8, 4, 0]) {
-        *digit = HEX[((u32::from(ch) >> shift) & 15) as usize];
-    }
-    escape
+    let mut units = [0u16; 2];
+    let used = ch.encode_utf16(&mut units).len();
+    units.into_iter().take(used).map(|unit| {
+        let mut escape = *b"\\u0000";
+        for (digit, shift) in escape.iter_mut().skip(2).zip([12, 8, 4, 0]) {
+            *digit = HEX[usize::from((unit >> shift) & 15)];
+        }
+        escape
+    })
 }
 
 fn bidi(ch: char) -> bool {
@@ -92,11 +104,41 @@ fn bidi(ch: char) -> bool {
         | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Zero-width and invisible format characters with no place in displayed
+/// prose: they hide text or make two different strings render identically.
+/// Tag characters (U+E0000..U+E007F) can smuggle invisible ASCII.
+fn invisible(ch: char) -> bool {
+    matches!(ch, '\u{180e}' | '\u{200b}' | '\u{2060}'..='\u{2064}'
+        | '\u{206a}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Invisible characters that ordinary prose needs (emoji sequences, Persian
+/// and Indic shaping, hyphenation hints). Prose keeps them; a one-line label,
+/// path or identity escapes them, since there they only enable look-alikes.
+fn joiner(ch: char) -> bool {
+    matches!(ch, '\u{00ad}' | '\u{200c}'..='\u{200d}')
+}
+
 fn escape(value: &str, multiline: bool) -> Cow<'_, str> {
     replace(
         value,
-        |ch| (ch.is_control() || bidi(ch)) && !(multiline && matches!(ch, '\n' | '\t')),
-        |out, ch| out.extend(ch.escape_debug()),
+        |ch| {
+            if multiline && matches!(ch, '\n' | '\t') {
+                return false;
+            }
+            ch.is_control() || bidi(ch) || invisible(ch) || (!multiline && joiner(ch))
+        },
+        |out, ch| {
+            // `escape_debug` keeps printable-classified format characters
+            // literal; every selected character gets a visible escape.
+            let debug = ch.escape_debug();
+            if debug.len() == 1 {
+                out.extend(ch.escape_unicode());
+            } else {
+                out.extend(debug);
+            }
+        },
     )
 }
 
@@ -121,4 +163,37 @@ fn replace(
         }
     }
     Cow::Owned(safe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{json, line, text, write_json};
+
+    #[test]
+    fn invisible_characters_are_escaped_and_prose_joiners_survive() {
+        // Zero-width space and a tag character: escaped in every mode.
+        assert_eq!(text("a\u{200b}b\u{e0041}"), "a\\u{200b}b\\u{e0041}");
+        assert_eq!(line("a\u{feff}b"), "a\\u{feff}b");
+        // An emoji ZWJ sequence stays intact in prose, escaped in a label.
+        let family = "\u{1f468}\u{200d}\u{1f469}";
+        assert_eq!(text(family), family);
+        assert_eq!(line(family), "\u{1f468}\\u{200d}\u{1f469}");
+        assert_eq!(line("pay\u{00ad}pal"), "pay\\u{ad}pal");
+    }
+
+    #[test]
+    fn json_escapes_are_lossless_including_surrogate_pairs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = "tag\u{e0041} zwj\u{200d} bidi\u{202e} c1\u{0085}";
+        let mut encoded = Vec::new();
+        write_json(&mut encoded, &original)?;
+        let encoded = String::from_utf8(encoded)?;
+        assert!(encoded.is_ascii(), "{encoded}");
+        assert!(encoded.contains("\\udb40\\udc41"), "{encoded}");
+        let decoded: String = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, original);
+        let fragment = json(&serde_json::to_string(original)?).into_owned();
+        assert_eq!(serde_json::from_str::<String>(&fragment)?, original);
+        Ok(())
+    }
 }

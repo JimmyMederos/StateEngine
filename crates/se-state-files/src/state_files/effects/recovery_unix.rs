@@ -120,8 +120,12 @@ fn enumerate(parent: &File, path: &Path, kind: InventoryKind) -> Result<Vec<Path
             }
             break;
         }
-        // SAFETY: readdir supplies a terminated d_name valid until next call.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        // `dirent` records are variable length, so neither the struct nor its
+        // declared `d_name` array is borrowed; only a raw field address.
+        // SAFETY: `entry` is non-null and live until the next readdir on this
+        // stream; `addr_of!` forms no reference, and readdir guarantees a
+        // NUL-terminated `d_name` inside the record.
+        let name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) }.to_bytes();
         if name == b"." || name == b".." {
             continue;
         }

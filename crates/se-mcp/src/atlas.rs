@@ -9,7 +9,12 @@ pub(super) async fn call(
     operation: se_core::ops::AnyOp,
 ) -> Value {
     let Some(options) = operation.atlas_options() else {
-        return rpc_error(id, -32603, "Atlas operation required");
+        return bounded_rpc_error(
+            id,
+            -32603,
+            "Atlas operation required",
+            backend.response_limit(),
+        );
     };
     let expected = operation.meta().family;
     let (format, explain, required) = (options.format, options.explain, options.require_complete);
@@ -19,10 +24,11 @@ pub(super) async fn call(
         Ok(value) => {
             let Ok(output) = serde_json::from_value::<se_core::ops::AnyOutput>(value.clone())
             else {
-                return rpc_error(
+                return bounded_rpc_error(
                     id,
                     -32603,
                     "Atlas backend returned an invalid typed output family",
+                    limit,
                 );
             };
             if output.family() == expected {
@@ -43,17 +49,18 @@ pub(super) async fn call(
                     Err(error) => return failure(id, &error, limit),
                 }
             } else {
-                return rpc_error(
+                return bounded_rpc_error(
                     id,
                     -32603,
                     "Atlas backend returned a different operation family",
+                    limit,
                 );
             }
         }
         Err(error) => return failure(id, &error, limit),
     };
     let response = success(id, result);
-    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() <= limit) {
+    if terminal_encoded_len(&response).is_ok_and(|len| len <= limit) {
         response
     } else {
         rpc_error(
@@ -71,7 +78,7 @@ fn failure(id: Value, error: &SeError, limit: usize) -> Value {
         ),
         Err(_) => rpc_error(id, -32603, "Atlas error encoding failed"),
     };
-    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() <= limit) {
+    if terminal_encoded_len(&response).is_ok_and(|len| len <= limit) {
         response
     } else {
         rpc_error(
@@ -79,5 +86,13 @@ fn failure(id: Value, error: &SeError, limit: usize) -> Value {
             -32602,
             "Atlas error exceeds the requested wire budget; retry with a larger byte_budget",
         )
+    }
+}
+fn bounded_rpc_error(id: Value, code: i32, message: &str, limit: usize) -> Value {
+    let refusal = rpc_error(id, code, message);
+    if terminal_encoded_len(&refusal).is_ok_and(|len| len <= limit) {
+        refusal
+    } else {
+        rpc_error(Value::Null, code, message)
     }
 }

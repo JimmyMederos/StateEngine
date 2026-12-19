@@ -144,7 +144,12 @@ fn run<H: OwnerCommands + Presentation + 'static>(
     })();
     match result {
         Ok((Some(help), _)) => host.write_output(&help, json, false, &mut stdout),
-        Ok((_, Some(mut output))) => {
+        Ok((_, Some(se_host::remote::OwnerOutput::Bootstrap(session)))) => {
+            write_bootstrap_json(&mut stdout, &session)?;
+            stdout.flush()?;
+            Ok(0)
+        }
+        Ok((_, Some(se_host::remote::OwnerOutput::Plain(mut output)))) => {
             if name == "__authorize" {
                 return authorize(m, &output.value, &mut stdout, host);
             }
@@ -156,7 +161,7 @@ fn run<H: OwnerCommands + Presentation + 'static>(
                 });
             }
             if json {
-                write_owner_json(&mut stdout, output)?;
+                write_owner_json(&mut stdout, *output)?;
             } else if name == "add" {
                 writeln!(
                     stdout,
@@ -192,6 +197,25 @@ fn write_owner_json(out: impl Write, output: se_host::OperationOutput) -> io::Re
     terminal::write_json_line(
         out,
         &serde_json::json!({"schema":output.schema,"value":output.value}),
+    )
+}
+/// Serializes a protected bootstrap reply straight from its zeroized struct
+/// without passing the `LinkSecret` through an unzeroized `serde_json::Value`.
+fn write_bootstrap_json(
+    out: impl Write,
+    session: &se_host::remote::BootstrapSession,
+) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        schema: &'static str,
+        value: &'a se_host::remote::BootstrapSession,
+    }
+    terminal::write_json_line(
+        out,
+        &Envelope {
+            schema: "stateengine.remote-control/v1",
+            value: session,
+        },
     )
 }
 
@@ -235,6 +259,7 @@ fn authorize<H: OwnerCommands + Presentation>(
     let mut permissions = |destination, input| {
         let result = host
             .execute_owner(&cx, Input::Ready(input))
+            .and_then(se_host::remote::OwnerOutput::into_plain)
             .map(|output| output.value)
             .map_err(|error| error.body);
         ssh_reply(
@@ -270,6 +295,7 @@ fn authorize<H: OwnerCommands + Presentation>(
     let channel = request.channel;
     let result = host
         .execute_owner(&cx, Input::Ready(OwnerInput::Authorize(request)))
+        .and_then(se_host::remote::OwnerOutput::into_plain)
         .and_then(|output| {
             serde_json::from_value(output.value)
                 .map_err(|_| invalid("native SSH authorization result"))

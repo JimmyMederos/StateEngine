@@ -467,6 +467,40 @@ impl BlockingConnection {
         let deadline = Deadline::from_options(options)?;
         self.exchange_with_deadline(call, options, deadline, progress)
     }
+    #[cfg(feature = "remote")]
+    pub fn exchange_remote_owner_with_progress(
+        &mut self,
+        call: crate::IpcEnvelope,
+        options: &ClientOptions,
+        progress: &mut ExchangeProgress,
+    ) -> Result<crate::remote::OwnerOutput> {
+        let deadline = Deadline::from_options(options)?;
+        let is_bootstrap = matches!(
+            &call.request,
+            crate::IpcRequest::RemoteOwner(input)
+                if matches!(input.as_ref(), crate::remote::OwnerInput::Bootstrap { .. })
+        );
+        if !is_bootstrap {
+            return self
+                .exchange_with_deadline(call, options, deadline, progress)
+                .map(|output| crate::remote::OwnerOutput::Plain(Box::new(output)));
+        }
+        let (version, generation, request_id) = (call.version, call.generation, call.request_id);
+        let (stream, bytes, limit) = self.exchange_payload(call, options, deadline, progress)?;
+        let validated = super::wire::decode_bootstrap_response(
+            bytes.as_bytes(),
+            version,
+            generation,
+            request_id,
+            limit,
+        )?;
+        // Restore the stream only after wire and schema validation succeed,
+        // including authoritative host errors; malformed or mismatched frames drop it.
+        *progress = ExchangeProgress::ReplyReceived;
+        self.stream = Some(stream);
+        let session = validated?;
+        Ok(crate::remote::OwnerOutput::Bootstrap(Box::new(session)))
+    }
     /// Bounded exchange for external wait requests and watch pages.
     /// Ordinary RPCs must continue using `exchange` (30s `CALL_TIMEOUT` cap).
     pub fn exchange_long_poll(
@@ -525,11 +559,35 @@ impl BlockingConnection {
     }
     fn exchange_with_deadline(
         &mut self,
-        mut call: crate::IpcEnvelope,
+        call: crate::IpcEnvelope,
         options: &ClientOptions,
         deadline: Deadline,
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
+        let (version, generation, request_id) = (call.version, call.generation, call.request_id);
+        let (stream, bytes, limit) = self.exchange_payload(call, options, deadline, progress)?;
+        let response =
+            super::wire::decode_response(bytes.as_bytes(), version, generation, request_id, limit)?;
+        // Restore the stream only after wire validation succeeds, including
+        // authoritative host errors; malformed or mismatched frames drop it.
+        *progress = ExchangeProgress::ReplyReceived;
+        self.stream = Some(stream);
+        match response.result {
+            crate::IpcResult::Output(output) => Ok(*output),
+            #[cfg(feature = "remote")]
+            crate::IpcResult::Bootstrap(_) => {
+                Err(SeError::invalid("IPC response", "plain operation output"))
+            }
+            crate::IpcResult::Error(error) => Err(error.body().clone().into()),
+        }
+    }
+    fn exchange_payload(
+        &mut self,
+        mut call: crate::IpcEnvelope,
+        options: &ClientOptions,
+        deadline: Deadline,
+        progress: &mut ExchangeProgress,
+    ) -> Result<(NativeStream, super::wire::WireBytes, usize)> {
         *progress = ExchangeProgress::NotSent;
         use super::wire;
         if call.version != self.hello.version
@@ -620,21 +678,7 @@ impl BlockingConnection {
         stream.set_bound(deadline.native_bound());
         let limit = self.hello.maximum_reply_bytes.get() as usize;
         let bytes = wire::read_payload_bounded(&mut stream, limit, &deadline)?;
-        let response = wire::decode_response(
-            bytes.as_bytes(),
-            call.version,
-            call.generation,
-            call.request_id,
-            limit,
-        )?;
-        // Preserve a fully received and validated outcome. The native reads
-        // were deadline-bound; a late decode cannot erase a confirmed commit.
-        *progress = ExchangeProgress::ReplyReceived;
-        self.stream = Some(stream);
-        match response.result {
-            crate::IpcResult::Output(output) => Ok(*output),
-            crate::IpcResult::Error(error) => Err(error.body().clone().into()),
-        }
+        Ok((stream, bytes, limit))
     }
 }
 

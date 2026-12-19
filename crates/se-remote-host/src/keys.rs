@@ -62,7 +62,8 @@ fn read(files: &dyn StateFiles, path: &Path) -> Result<Secret> {
         "machine credential",
         "Restore the original protected credential or explicitly reconnect through SSH; ordinary use never creates credentials.",
     )?;
-    let mut bytes = Vec::new();
+    // Capacity past the take bound: no regrowth strands an unzeroized copy.
+    let mut bytes = Vec::with_capacity(34);
     let result = file.take(33).read_to_end(&mut bytes);
     let secret = Secret::new(bytes);
     if let Err(error) = result {

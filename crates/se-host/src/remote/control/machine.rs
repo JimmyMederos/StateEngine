@@ -24,7 +24,7 @@ impl Control {
         owner: auth::VerifiedLocalOwner,
         source_host: RemoteHostId,
         deadline: &crate::client::lease::Deadline,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<BootstrapSession> {
         self.security.owner(&owner)?;
         if source_host == self.security.host() {
             return Err(SeError::invalid(
@@ -86,9 +86,7 @@ impl Control {
             secret,
             port: address.port(),
         };
-        serde_json::to_value(session).map_err(|_| {
-            SeError::invalid("machine session", "bounded protected bootstrap response")
-        })
+        Ok(session)
     }
     /// Connect the protected session's grant until the store reports it active
     /// and unexpired; an inactive grant is replaced by a fresh session record.
@@ -174,10 +172,7 @@ fn publish_fresh(
         lease_revision: revision,
     };
     let pending = PendingSession { grant, secret };
-    let bytes = zeroize::Zeroizing::new(
-        serde_json::to_vec(&pending)
-            .map_err(|_| SeError::invalid("machine session", "serializable protected record"))?,
-    );
+    let bytes = encode_pending(&pending)?;
     if expected.is_none() {
         files
             .prepare_directory(directory)
@@ -188,4 +183,18 @@ fn publish_fresh(
         .replace_owned(&path, expected, &bytes)
         .map_err(|e| store_error(&e))?;
     Ok((pending, Sha256::digest(&*bytes).into()))
+}
+
+/// The record holds a `LinkSecret`. Serialize into one fixed allocation sized
+/// to the reader's 64 KiB ceiling, so growth can neither strand an unzeroized
+/// copy nor publish a record the bootstrap reader later refuses.
+fn encode_pending(pending: &PendingSession) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut bytes = zeroize::Zeroizing::new(vec![0; 65536]);
+    let mut cursor = std::io::Cursor::new(bytes.as_mut_slice());
+    serde_json::to_writer(&mut cursor, pending)
+        .map_err(|_| SeError::invalid("machine session", "a protected record of at most 64 KiB"))?;
+    let len = usize::try_from(cursor.position())
+        .map_err(|_| SeError::invalid("machine session", "a protected record of at most 64 KiB"))?;
+    bytes.truncate(len);
+    Ok(bytes)
 }

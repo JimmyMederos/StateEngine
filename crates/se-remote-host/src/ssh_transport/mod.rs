@@ -72,10 +72,11 @@ const BOOTSTRAP_BOUND: Duration = Duration::from_secs(25);
 /// One fixed SSH command: the exit status, bounded stdout, and a sanitized
 /// tail of the client's stderr. The tail keeps a refusal from hiding the
 /// cause (issue 381: "remote platform discovery failed" over a refused key).
+/// Stdout can carry a pairing `LinkSecret`, so it is zeroized on drop.
 #[derive(Debug)]
 pub struct SshOutcome {
     pub success: bool,
-    pub stdout: Vec<u8>,
+    pub stdout: zeroize::Zeroizing<Vec<u8>>,
     pub stderr_tail: String,
 }
 
@@ -83,12 +84,27 @@ pub struct SshOutcome {
 /// the bounded bytes each pipe carried and whether each had closed. Issue
 /// 364: the old refusal discarded all of this, so a silent running client
 /// read like an exited client whose descendant still holds a pipe.
-#[derive(Default)]
 struct DeadlineEvidence {
-    stdout: Vec<u8>,
+    /// Preallocated past the drain's take bound (`STDOUT_TAKE`), so appending
+    /// never regrows and strands an unzeroized copy of a secret-bearing reply.
+    stdout: zeroize::Zeroizing<Vec<u8>>,
     stderr_bytes: u64,
     stdout_closed: bool,
     stderr_closed: bool,
+}
+
+/// The stdout drain stops one byte past the 64 KiB response cap.
+const STDOUT_TAKE: usize = 65537;
+
+impl Default for DeadlineEvidence {
+    fn default() -> Self {
+        Self {
+            stdout: zeroize::Zeroizing::new(Vec::with_capacity(STDOUT_TAKE)),
+            stderr_bytes: 0,
+            stdout_closed: false,
+            stderr_closed: false,
+        }
+    }
 }
 
 pub async fn command(destination: &str, command: String) -> Result<SshOutcome> {
@@ -186,11 +202,12 @@ async fn run(
 /// Bounded stdout drain: the cap stays the reader's stop condition, and the
 /// pipe feeds the deadline evidence as it is read.
 async fn drain_stdout(stdout: impl AsyncRead + Unpin, ev: &Mutex<DeadlineEvidence>) -> Result<()> {
-    let mut limited = stdout.take(65537);
-    let mut chunk = [0u8; 8192];
+    let mut limited = stdout.take(STDOUT_TAKE as u64);
+    // The staging chunk also holds reply bytes; it is wiped when dropped.
+    let mut chunk = zeroize::Zeroizing::new([0u8; 8192]);
     loop {
         let count = limited
-            .read(&mut chunk)
+            .read(chunk.as_mut_slice())
             .await
             .map_err(|_| unavailable("SSH output could not be read"))?;
         let mut evidence = match ev.lock() {
@@ -202,7 +219,7 @@ async fn drain_stdout(stdout: impl AsyncRead + Unpin, ev: &Mutex<DeadlineEvidenc
         };
         if count == 0 {
             // take() also reports zero at the cap; only a short read closed.
-            evidence.stdout_closed = evidence.stdout.len() < 65537;
+            evidence.stdout_closed = evidence.stdout.len() < STDOUT_TAKE;
             return Ok(());
         }
         evidence.stdout.extend_from_slice(&chunk[..count]);
@@ -353,7 +370,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let args = String::from_utf8(outcome.stdout).unwrap();
+        let args = String::from_utf8(outcome.stdout.to_vec()).unwrap();
         let args: Vec<_> = args.lines().collect();
         for option in [
             "BatchMode=yes",
@@ -490,7 +507,7 @@ mod tests {
         .await
         .unwrap();
         assert!(outcome.success);
-        assert_eq!(outcome.stdout, b"ok\n");
+        assert_eq!(outcome.stdout.as_slice(), b"ok\n");
         assert_eq!(outcome.stderr_tail, "");
         std::fs::remove_file(&program).ok();
     }

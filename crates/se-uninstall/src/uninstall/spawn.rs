@@ -103,13 +103,16 @@ fn command_inner(
     {
         return Err(native::last("launch protected uninstall helper"));
     }
+    // Take custody of both returned references before any fallible step, so
+    // an early refusal below cannot leak the thread or process handle.
     // SAFETY: the successful CreateProcessW above transferred ownership of the new process reference.
-    let process = unsafe { native::handle(result.hProcess, "pin uninstall helper") }?;
+    let process = unsafe { native::handle(result.hProcess, "pin uninstall helper") };
+    // SAFETY: the successful CreateProcessW above transferred ownership of the new thread reference.
+    let thread = unsafe { native::handle(result.hThread, "close uninstall helper thread") };
+    let (process, _thread) = (process?, thread?);
     for stream in &streams {
         native::clear_inherit(stream.as_raw_handle())?;
     }
-    // SAFETY: the successful CreateProcessW above transferred ownership of the new thread reference.
-    let _thread = unsafe { native::handle(result.hThread, "close uninstall helper thread") }?;
     Ok(process)
 }
 

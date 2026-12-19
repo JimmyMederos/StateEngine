@@ -348,10 +348,10 @@ impl AdmittedExchange {
     #[cfg(feature = "remote")]
     pub(crate) async fn reply_owner(
         self,
-        result: Result<OperationOutput>,
+        result: Result<crate::remote::OwnerOutput>,
         deadline: &Deadline,
     ) -> Result<HostedConnection> {
-        self.reply_output(result, deadline).await
+        self.reply_ipc_result(result, deadline).await
     }
     pub(crate) fn take_external(&mut self) -> Option<super::admission::external::ExternalCall> {
         self.external.take()
@@ -364,15 +364,15 @@ impl AdmittedExchange {
         result: Result<OperationOutput>,
         deadline: &Deadline,
     ) -> Result<HostedConnection> {
-        self.reply_output(result, deadline).await
+        self.reply_ipc_result(result, deadline).await
     }
-    async fn reply_output(
+    async fn reply_ipc_result(
         mut self,
-        result: Result<OperationOutput>,
+        result: Result<impl Into<IpcResult>>,
         deadline: &Deadline,
     ) -> Result<HostedConnection> {
         let result = match result {
-            Ok(value) => IpcResult::Output(Box::new(value)),
+            Ok(value) => value.into(),
             Err(error) => IpcResult::Error(envelope(&error)?),
         };
         let mut response = IpcResponse {

@@ -9,7 +9,7 @@ pub(crate) fn execute_bounded(
     cx: &Bootstrap,
     input: Input,
     bound: &Deadline,
-) -> Result<se_host::OperationOutput> {
+) -> Result<se_host::remote::OwnerOutput> {
     bound.remaining()?;
     if cx.session.is_some() {
         return Err(SeError::invalid(
