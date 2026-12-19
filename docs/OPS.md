@@ -326,7 +326,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 86 operations (79 core, 7 Atlas), 41 MCP tools (39 core, 2 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 87 operations (79 core, 8 Atlas), 42 MCP tools (39 core, 3 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -336,6 +336,7 @@ Registered: 86 operations (79 core, 7 Atlas), 41 MCP tools (39 core, 2 Atlas). P
 | `atlas.refs` | atlas refs | none | either | read |
 | `atlas.impact` | atlas impact | none | either | read |
 | `atlas.changes` | atlas changes | none | either | read |
+| `atlas.map` | atlas map | `stateengine_atlas_map` | either | read |
 | `atlas.outline` | atlas outline | none | either | read |
 | `client.watch` | watch | none | owner | read |
 | `remote.prepare_send` | none — Internal protected source IPC prepares CLI pending output; no remote capability or public tool. | none | either | read |
@@ -425,7 +426,7 @@ Planned operations (design tables, not yet registered): `credential.rotate`, `mc
 
 Planned MCP tools: `stateengine_session_turn`
 
-Registered without a design-table row: `worktree.remove` (CLI `worktree remove`), `message.wait` (MCP only), `harness.add` (CLI `harness add`), `harness.list` (CLI `harness list`)
+Registered without a design-table row: `atlas.map` (CLI `atlas map`), `worktree.remove` (CLI `worktree remove`), `message.wait` (MCP only), `harness.add` (CLI `harness add`), `harness.list` (CLI `harness list`)
 
-Registered MCP tools not named in the design tables: `stateengine_msg_wait`
+Registered MCP tools not named in the design tables: `stateengine_atlas_map`, `stateengine_msg_wait`
 <!-- END GENERATED: ops-inventory -->

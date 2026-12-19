@@ -96,6 +96,34 @@ pub fn observe(root: &Path, deadline: Instant) -> Read {
     }
 }
 
+/// Paths a working tree changed against a revision, relative to its root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangedPaths {
+    /// Staged, unstaged and untracked paths, UTF-8 only, at most the cap.
+    pub paths: Vec<String>,
+    /// More changed paths exist than were listed, or some were not UTF-8.
+    pub more: bool,
+}
+
+/// What `root`'s working tree changed against `base` (a branch, tag, commit
+/// or ancestor spelling), read by the library under the same configuration
+/// guard as status; Git itself never runs. `None` once `deadline` passes.
+pub fn changed_paths(
+    root: &Path,
+    base: &str,
+    max: usize,
+    deadline: Instant,
+) -> Result<Option<ChangedPaths>, String> {
+    let (root, base) = (root.to_owned(), base.to_owned());
+    match scan(deadline, move || {
+        backend::changed_paths(&root, &base, max).map_err(ScanError::Fallback)
+    }) {
+        Ok(found) => Ok(found),
+        Err(ScanError::Fallback(reason)) => Err(reason),
+        Err(ScanError::Unreadable(reason)) => Err(reason.into()),
+    }
+}
+
 fn read(root: &Path, deadline: Instant) -> Result<Facts, ScanError> {
     // Reopen metadata/configuration on every call. No cached dirtiness or
     // repository handle can conceal a global configuration change.

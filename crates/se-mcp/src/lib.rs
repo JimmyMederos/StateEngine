@@ -612,35 +612,50 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Compact Atlas text for one surface; `None` for a non-Atlas output.
 pub fn compact(
     output: &se_core::ops::AnyOutput,
     max_bytes: usize,
     explain: bool,
+    surface: se_atlas::render::Surface,
 ) -> se_atlas::errors::AtlasResult<Option<String>> {
+    use se_atlas::render;
     use se_core::ops::AnyOutput;
     let text = match output {
-        AnyOutput::AtlasFind(value) => {
-            se_atlas::render::search(&value.value.answer, max_bytes, explain)?
+        AnyOutput::AtlasFind(value) => render::search(&value.value.answer, max_bytes, explain)?,
+        AnyOutput::AtlasInspect(value) => inspect(&value.value, max_bytes, surface)?,
+        AnyOutput::AtlasRefs(value) => render::refs(&value.value.answer, max_bytes)?,
+        AnyOutput::AtlasImpact(value) => {
+            let scope = value.value.diff.as_ref().map(render::diff_scope);
+            let scope = scope.unwrap_or_default();
+            let body = render::impact(&value.value.answer, max_bytes.saturating_sub(scope.len()))?;
+            scope + &body
         }
-        AnyOutput::AtlasInspect(value) => {
-            let value = &value.value;
-            se_atlas::render::inspect(
-                &value.outline,
-                &value.refs,
-                &value.impact,
-                &value.changes,
-                se_core::ops::AtlasInspect::shares(max_bytes),
-            )?
-        }
-        AnyOutput::AtlasRefs(value) => se_atlas::render::refs(&value.value.answer, max_bytes)?,
-        AnyOutput::AtlasImpact(value) => se_atlas::render::impact(&value.value.answer, max_bytes)?,
-        AnyOutput::AtlasChanges(value) => {
-            se_atlas::render::changes(&value.value.answer, max_bytes)?
-        }
-        AnyOutput::AtlasOutline(value) => {
-            se_atlas::render::outline(&value.value.answer, max_bytes)?
-        }
+        AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes)?,
+        AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes)?,
+        AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
         _ => return Ok(None),
     };
     Ok(Some(text))
+}
+
+/// The definition block takes its room first; the sections share the rest.
+fn inspect(
+    value: &se_core::ops::AtlasInspectOutput,
+    max_bytes: usize,
+    surface: se_atlas::render::Surface,
+) -> se_atlas::errors::AtlasResult<String> {
+    use se_core::ops::AtlasInspect;
+    let head = se_atlas::render::focus(
+        value.focus.as_ref(),
+        AtlasInspect::definition_room(max_bytes),
+    );
+    let sections = se_atlas::render::InspectSections {
+        outline: value.outline.as_ref(),
+        refs: value.refs.as_ref(),
+        impact: value.impact.as_ref(),
+        changes: value.changes.as_ref(),
+    };
+    let shares = AtlasInspect::shares(max_bytes.saturating_sub(head.len()));
+    se_atlas::render::inspect(&head, &sections, max_bytes, shares, surface)
 }

@@ -1,7 +1,7 @@
 //! The replaceable native-library backend. It returns owned facts, never a
 //! library handle or status entry across the repository-observation interface.
 use super::{Facts, Flight, ScanError};
-use git2::{ErrorCode, Repository, RepositoryOpenFlags, Status, StatusOptions};
+use git2::{DiffOptions, ErrorCode, Repository, RepositoryOpenFlags, Status, StatusOptions};
 #[cfg(any(windows, target_os = "macos"))]
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -391,6 +391,61 @@ impl Prepared {
         }
         Ok(false)
     }
+}
+
+/// The working tree and index against `base`'s tree, untracked files
+/// included, as paths relative to `root` (which may sit below the top).
+pub(super) fn changed_paths(
+    root: &Path,
+    base: &str,
+    max: usize,
+) -> Result<crate::ChangedPaths, String> {
+    let prepared = Prepared::open(root)?;
+    let repository = &prepared.repository;
+    let tree = repository
+        .revparse_single(base)
+        .and_then(|object| object.peel_to_tree())
+        .map_err(|error| format!("cannot read revision {base:?}: {}", describe(error)))?;
+    let mut options = DiffOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .ignore_submodules(true);
+    let diff = repository
+        .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))
+        .map_err(describe)?;
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("cannot identify the registered root: {error}"))?;
+    let below = root
+        .strip_prefix(&prepared.key)
+        .map_err(|_| "the registered root is outside its Git working tree".to_owned())?;
+    let mut found = crate::ChangedPaths {
+        paths: Vec::new(),
+        more: false,
+    };
+    for delta in diff.deltas() {
+        let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
+            continue;
+        };
+        let Ok(inside) = path.strip_prefix(below) else {
+            continue;
+        };
+        let Some(text) = inside.to_str() else {
+            found.more = true;
+            continue;
+        };
+        if found.paths.len() == max {
+            found.more = true;
+            break;
+        }
+        let text = text.replace('\\', "/");
+        if !found.paths.contains(&text) {
+            found.paths.push(text);
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(any(windows, target_os = "macos"))]

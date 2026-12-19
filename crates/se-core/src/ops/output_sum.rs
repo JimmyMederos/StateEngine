@@ -88,6 +88,7 @@ AtlasRefs => AtlasRefs, AtlasRefsOutput;
 AtlasImpact => AtlasImpact, AtlasImpactOutput;
 AtlasChanges => AtlasChanges, AtlasChangesOutput;
 AtlasOutline => AtlasOutline, AtlasOutlineOutput;
+AtlasMap => AtlasMap, AtlasMapOutput;
 RemotePrepareSend => RemotePrepareSendCall, RemoteSendPreparation;
 RemoteList => RemoteListCall, RemoteListOutput;
 RemoteWatch => RemoteWatchCall, RemoteWatchOutput;

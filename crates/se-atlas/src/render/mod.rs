@@ -1,9 +1,15 @@
-//! Compact text is budgeted as UTF-8 and escapes source/record terminal controls.
+//! Compact text is budgeted as UTF-8 and escapes source/record terminal
+//! controls, BiDi and invisible characters through the shared sanitizer.
+mod inspect;
 mod pages;
 mod pointer;
 use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
-pub use pages::{INSPECT_HEADING, changes, fit_impact, impact, inspect, outline, refs};
+pub use inspect::{
+    INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, diff_scope, focus, inspect,
+    map,
+};
+pub use pages::{changes, fit_impact, impact, outline, refs};
 use pointer::{extent, location, pointer};
 use se_types::{Read, code::*, terminal};
 /// Hits shown under one file; the rest of that file's hits on the page are

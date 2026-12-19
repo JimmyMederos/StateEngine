@@ -63,6 +63,8 @@ pub struct SymbolRef {
     pub kind: Option<SymbolKind>,
     pub line: u32,
     pub end_line: u32,
+    /// The declared signature, as indexed.
+    pub sig: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +219,7 @@ fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
         line: row.get::<_, Option<u32>>(5)?.unwrap_or(0),
         end_line: row.get::<_, Option<u32>>(6)?.unwrap_or(0),
         file: file_row(row, 7)?,
+        sig,
     })
 }
 

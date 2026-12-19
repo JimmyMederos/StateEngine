@@ -19,6 +19,7 @@ impl AnyOp {
             | Self::AtlasImpact(_)
             | Self::AtlasChanges(_)
             | Self::AtlasOutline(_)
+            | Self::AtlasMap(_)
             | Self::ClientWatch(_)
             | Self::RemotePrepareSend(_)
             | Self::RemoteList(_)
