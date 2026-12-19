@@ -21,7 +21,7 @@ use std::{
         process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -57,29 +57,21 @@ fn relations(pid: u32) -> Check<(u32, u32, u32)> {
     }
 }
 
-/// Every process this test started, stopped by exact birth on drop. Escaped
-/// processes were reparented away from the test, so their new parent reaps
-/// them; only direct children are reaped here.
+/// Every process this test started, released on drop. Escaped processes hold
+/// the read end of a fixture-owned pipe (`hold_pipes`) instead of sleeping on
+/// a timer, so dropping the write end causes every escaped process and its
+/// descendants to exit immediately on EOF with no numeric `kill` or PID reuse
+/// risk even if setup fails early.
 #[derive(Default)]
 struct Owned {
+    hold_pipes: Vec<ChildStdin>,
     children: Vec<Child>,
-    escaped: Vec<ProcessIdentity>,
 }
 impl Drop for Owned {
     fn drop(&mut self) {
-        for process in &self.escaped {
-            if identity(process.pid.0).is_ok_and(|now| now.start == process.start) {
-                // SAFETY: kill only sends a signal; the exact birth of this
-                // test-started process was re-read immediately above.
-                if unsafe { libc::kill(process.pid.0 as libc::pid_t, libc::SIGKILL) } != 0 {
-                    eprintln!(
-                        "stop escaped {}: {}",
-                        process.pid.0,
-                        io::Error::last_os_error()
-                    );
-                }
-            }
-        }
+        // Close fixture-owned hold pipes first so reparented escaped processes
+        // exit immediately on EOF before we reap direct children.
+        self.hold_pipes.clear();
         for child in &mut self.children {
             if let Err(error) = child.kill().and_then(|()| child.wait().map(drop)) {
                 eprintln!("stop owned child: {error}");
@@ -170,24 +162,28 @@ fn refusal(target: &ProcessIdentity, records: &[ProcessRecord]) -> Check<String>
     }
 }
 
-// The outer shell becomes the recorded root. A short-lived inner shell starts
-// the escapee in a new session and exits, so the escapee is reparented away
-// from the root before the root reports ready. The escapee prints its own PID
-// and the PID of one descendant.
-const OUTER: &str = r#"sh -c "$1" sh "$2"; echo ready; exec sleep 60"#;
-const INNER: &str = r#"setsid sh -c "$1" sh </dev/null &"#;
-const ESCAPEE: &str =
-    r#"echo $$; sleep 60 </dev/null >/dev/null 2>&1 & echo $!; exec >/dev/null 2>&1; wait"#;
+// The outer shell becomes the recorded root and keeps the test's hold pipe on
+// fd 3. A short-lived inner shell starts the escapee in a new session and exits,
+// so the escapee is reparented away from the root before the root reports
+// ready. Both the root and the escapee's descendant block on `cat <&3`, so
+// dropping `Owned::hold_pipes` terminates the entire tree on EOF with no kill.
+const OUTER: &str =
+    r#"exec 3<&0; sh -c "$1" sh "$2" <&3; echo ready; exec cat <&3 >/dev/null 2>&1"#;
+const INNER: &str = r#"setsid sh -c "$1" sh <&3 &"#;
+const ESCAPEE: &str = r#"echo $$; cat <&3 >/dev/null 2>&1 & echo $!; exec >/dev/null 2>&1; wait"#;
 
 fn escaped_tree(owned: &mut Owned) -> Check<(ProcessIdentity, ProcessIdentity, ProcessIdentity)> {
     let mut root = Command::new("sh")
         .args(["-c", OUTER, "sh", INNER, ESCAPEE])
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .process_group(0)
         .spawn()?;
+    let hold_pipe = root.stdin.take().ok_or("root stdin missing")?;
     let stdout = root.stdout.take().ok_or("root stdout missing")?;
     let root_pid = root.id();
+    // Register fixture lifetime ownership immediately before any fallible read.
+    owned.hold_pipes.push(hold_pipe);
     owned.children.push(root);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -198,7 +194,7 @@ fn escaped_tree(owned: &mut Owned) -> Check<(ProcessIdentity, ProcessIdentity, P
         }
     });
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut observed = Vec::new();
+    let mut pids = Vec::new();
     let mut ready = false;
     for _ in 0..3 {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -215,17 +211,12 @@ fn escaped_tree(owned: &mut Owned) -> Check<(ProcessIdentity, ProcessIdentity, P
         if line == "ready" {
             ready = true;
         } else {
-            let pid = line.parse::<u32>()?;
-            // Register each escaped process immediately before any further
-            // fallible reads so Drop always stops every spawned PID.
-            let process = identity(pid)?;
-            owned.escaped.push(process.clone());
-            observed.push(process);
+            pids.push(line.parse::<u32>()?);
         }
     }
-    let (escapee, descendant) = match (observed.as_slice(), ready) {
-        ([escapee, descendant], true) => (escapee.clone(), descendant.clone()),
-        _ => return Err(format!("escape fixture printed {observed:?}, ready={ready}").into()),
+    let (escapee, descendant) = match (pids.as_slice(), ready) {
+        ([escapee, descendant], true) => (identity(*escapee)?, identity(*descendant)?),
+        _ => return Err(format!("escape fixture printed {pids:?}, ready={ready}").into()),
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while reaches(escapee.pid.0, root_pid)? {
