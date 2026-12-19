@@ -203,14 +203,8 @@ impl Session {
                 }
             };
         let initial_manual = self.initial_manual_permissions(&state);
-        if initial_manual
-            == ManualPermissionsPolicy::Negotiating(ManualApprovalKind::CopilotAllowAll)
-        {
-            crate::acp::config_options::reject_copilot_autopilot_for_non_bypass(
-                (!request.required_mode.is_empty()).then_some(request.required_mode),
-                None,
-            )?;
-        }
+        let req_mode = (!request.required_mode.is_empty()).then_some(request.required_mode);
+        crate::acp::config_options::preflight_manual_approval_mode(initial_manual, req_mode)?;
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
         reset_open_negotiation(&mut state, initial_manual);

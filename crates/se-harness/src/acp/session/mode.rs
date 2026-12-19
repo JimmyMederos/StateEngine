@@ -222,7 +222,8 @@ pub(super) fn update_mode(state: &mut State, update: &Value) -> Result<()> {
         && crate::acp::config_options::is_amp_conflicting_mode(kind, m)
     {
         return Err(mode_err(format!(
-            "Amp emitted conflicting mode {m:?} during negotiation. {MODE_LAUNCH_RECOVERY}"
+            "Amp emitted conflicting mode {m:?} during negotiation. {}",
+            kind.launch_recovery()
         )));
     }
     observe_mode(state, mode)

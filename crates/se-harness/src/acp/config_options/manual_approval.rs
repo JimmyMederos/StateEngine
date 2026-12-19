@@ -28,9 +28,9 @@ const COPILOT_LAUNCH_RECOVERY: &str = "Ensure GitHub Copilot CLI allows manual p
 const COPILOT_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Check Copilot permission settings before the next launch.";
 const CLINE_LAUNCH_RECOVERY: &str = "Ensure Cline allows manual tool approval (auto_approve = false; pass --auto-approve false and avoid --yolo). In [harnesses.cline.permissions.PROFILE], set mode to \"act\", or select a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
 const CLINE_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Keep --auto-approve false in [harnesses.cline] or select a named bypass profile for the next launch.";
-const AMP_LAUNCH_RECOVERY: &str = "Update `amp-acp` so it exposes execution-environment = \"local\" and permission = \"default\", or select `full` or a named bypass profile with approval = \"never\", then retry launch. No input was offered.";
-const AMP_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update `amp-acp` or keep Amp on local execution and default permissions (or select `full` or a named bypass profile) for the next launch.";
-const AMP_LOCAL_ONLY_LAUNCH_RECOVERY: &str = "Update `amp-acp` so it exposes execution-environment = \"local\" and keep `[harnesses.amp]` on a local mode, then retry launch. No input was offered.";
+const AMP_LAUNCH_RECOVERY: &str = "Update `amp-acp` so it exposes execution-environment = \"local\" and permission = \"default\" (select `full` or a named bypass profile only if permission = \"default\" is unneeded; local execution is always required), then retry launch. No input was offered.";
+const AMP_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update `amp-acp` and keep Amp on local execution and default permissions (bypass profiles still require local execution) for the next launch.";
+const AMP_LOCAL_ONLY_LAUNCH_RECOVERY: &str = "Update `amp-acp` so it exposes execution-environment = \"local\" and omit remote modes in `[harnesses.amp.permissions.PROFILE]`, then retry launch. No input was offered.";
 const AMP_LOCAL_ONLY_RUNTIME_RECOVERY: &str = "The original input remains owned; inspect its captured outcome before stopping normally. Update `amp-acp` and keep Amp on local execution for the next launch.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,7 +59,7 @@ impl ManualApprovalKind {
         }
     }
 
-    const fn launch_recovery(self) -> &'static str {
+    pub(in crate::acp) const fn launch_recovery(self) -> &'static str {
         match self {
             Self::CopilotAllowAll => COPILOT_LAUNCH_RECOVERY,
             Self::ClineAutoApprove => CLINE_LAUNCH_RECOVERY,
@@ -489,4 +489,19 @@ pub(in crate::acp) fn manual_approval_switch_rejected(
             kind.launch_recovery()
         ),
     )
+}
+
+pub(in crate::acp) fn preflight_manual_approval_mode(
+    policy: ManualPermissionsPolicy,
+    required_mode: Option<&str>,
+) -> Result<()> {
+    match policy {
+        ManualPermissionsPolicy::Negotiating(ManualApprovalKind::CopilotAllowAll) => {
+            reject_copilot_autopilot_for_non_bypass(required_mode, None)
+        }
+        ManualPermissionsPolicy::Negotiating(
+            kind @ (ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
+        ) => reject_amp_conflicting_mode(kind, required_mode, None),
+        _ => Ok(()),
+    }
 }

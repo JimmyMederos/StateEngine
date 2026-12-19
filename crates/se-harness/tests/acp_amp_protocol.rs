@@ -884,67 +884,41 @@ async fn amp_rejects_negotiating_mode_update_and_conflicting_required_mode() -> 
         err1.body.message()
     );
 
-    // 2. Under AmpLocalOnly (NeverAsk), a configured required_mode="orb" acknowledged without
-    //    configOptions on an adapter advertising only execution-environment="local" must fail closed
-    //    with AmpLocalOnly recovery guidance (not suggesting bypass).
+    // 2. Under AmpLocalOnly (NeverAsk), a configured required_mode="orb" must fail closed in
+    //    prepare_open BEFORE sending session/new or session/set_mode("orb"), with AmpLocalOnly
+    //    recovery guidance (not suggesting bypass).
     let (_g2, cwd2) = temp_workspace("req-orb")?;
     let (io2, s2) = init_amp_with(PermissionPolicy::NeverAsk, "amp-acp", json!([]), true).await?;
-    let open2 = tokio::spawn({
-        let s2 = Arc::clone(&s2);
-        let cwd2 = cwd2.clone();
-        async move {
-            s2.open_with_request(
-                OpenRequest {
-                    cwd: &cwd2,
-                    mcp_servers: Vec::new(),
-                    previous: None,
-                    required_mode: "orb",
-                    unadvertised_http_mcp: false,
-                    auth_method: OpenAuth::None,
-                },
-                cx()?,
-            )
-            .await
-        }
-    });
-    let req2 = io2.write(1).await?;
-    io2.emit(json!({
-        "jsonrpc": "2.0",
-        "id": req2["id"],
-        "result": {
-            "sessionId": "S-req-orb",
-            "modes": {
-                "currentModeId": "local",
-                "availableModes": [
-                    {"id": "local", "name": "Local"},
-                    {"id": "orb", "name": "Orb"}
-                ]
+    let err2 = s2
+        .open_with_request(
+            OpenRequest {
+                cwd: &cwd2,
+                mcp_servers: Vec::new(),
+                previous: None,
+                required_mode: "orb",
+                unadvertised_http_mcp: false,
+                auth_method: OpenAuth::None,
             },
-            "configOptions": [{
-                "type": "select",
-                "id": "execution-environment",
-                "category": "mode",
-                "currentValue": "local",
-                "options": [
-                    {"value": "local", "name": "Local"},
-                    {"value": "orb", "name": "Orb"}
-                ]
-            }]
-        }
-    }))?;
-    let set_mode = io2.write(2).await?;
-    assert_eq!(set_mode["method"], "session/set_mode");
-    assert_eq!(set_mode["params"]["modeId"], "orb");
-    io2.emit(json!({"jsonrpc": "2.0", "id": set_mode["id"], "result": {}}))?;
-    let err2 = open2
-        .await?
+            cx()?,
+        )
+        .await
         .err()
         .ok_or("expected required_mode=orb refusal under AmpLocalOnly")?;
     assert!(
         err2.body.message().contains("orb")
+            && err2
+                .body
+                .message()
+                .contains("[harnesses.amp.permissions.PROFILE]")
             && !err2.body.message().contains("named bypass profile"),
         "expected AmpLocalOnly required_mode refusal without bypass suggestion, got: {}",
         err2.body.message()
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), io2.write(1))
+            .await
+            .is_err(),
+        "must refuse conflicting required_mode before sending session/new or session/set_mode"
     );
     Ok(())
 }
