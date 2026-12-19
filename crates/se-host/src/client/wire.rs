@@ -503,7 +503,7 @@ pub fn decode_bootstrap_response(
     generation: se_types::Generation,
     request_id: u64,
     limit: usize,
-) -> Result<Result<(String, crate::remote::BootstrapSession)>> {
+) -> Result<Result<crate::remote::BootstrapSession>> {
     let wire: ResponseWire<crate::remote::BootstrapSession> = decode_json(payload, limit)?;
     if se_types::ApiVersion::from(wire.version) != version
         || wire.generation != generation
@@ -514,7 +514,12 @@ pub fn decode_bootstrap_response(
         ));
     }
     match wire.result {
-        ResultWire::Output(output) => Ok(Ok((output.schema, output.value))),
+        ResultWire::Output(output) => {
+            if output.schema != "stateengine.remote-control/v1" {
+                return Err(invalid("the closed remote Owner control response"));
+            }
+            Ok(Ok(output.value))
+        }
         ResultWire::Error(error) => Ok(Err(error.body().clone().into())),
     }
 }

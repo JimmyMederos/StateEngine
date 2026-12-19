@@ -494,17 +494,11 @@ impl BlockingConnection {
             request_id,
             limit,
         )?;
-        // Restore the stream only after wire validation succeeds, including
-        // authoritative host errors; malformed or mismatched frames drop it.
+        // Restore the stream only after wire and schema validation succeed,
+        // including authoritative host errors; malformed or mismatched frames drop it.
         *progress = ExchangeProgress::ReplyReceived;
         self.stream = Some(stream);
-        let (schema, session) = validated?;
-        if schema != "stateengine.remote-control/v1" {
-            return Err(SeError::invalid(
-                "remote bootstrap",
-                "the closed remote Owner control response",
-            ));
-        }
+        let session = validated?;
         Ok(crate::remote::OwnerOutput::Bootstrap(Box::new(session)))
     }
     /// Bounded exchange for external wait requests and watch pages.
