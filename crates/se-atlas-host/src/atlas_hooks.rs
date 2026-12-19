@@ -60,6 +60,15 @@ fn augment_v5<R: Snapshot>(
     match &input.target {
         AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted, &hook),
         AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted, &hook),
+        AtlasHookTarget::Edit(path) => {
+            let Some(relative) = relative(&engine, &path.to_local()?) else {
+                return Ok(None);
+            };
+            let Some(found) = engine.hook_edit(&relative, &hook)? else {
+                return Ok(None);
+            };
+            Ok(heads_up(&found, counted, edit::now_ms()).and_then(|t| encode(&t)))
+        }
     }
 }
 
@@ -79,7 +88,11 @@ fn encode(text: &str) -> Option<String> {
 fn shown(value: &str) -> std::borrow::Cow<'_, str> {
     se_types::terminal::line(value)
 }
+/// Append one line unless it repeats a line already given or overflows.
 fn add(text: &mut String, line: String) {
+    if text.lines().any(|given| given == line) {
+        return;
+    }
     let next = format!("{text}\n{line}");
     if encode(&next).is_some() {
         *text = next;
@@ -108,19 +121,20 @@ fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<O
     }
     Ok(encode(&text))
 }
+/// The root-relative, `/`-separated spelling of a path inside the root.
+fn relative(engine: &Root, path: &std::path::Path) -> Option<String> {
+    let relative = path.strip_prefix(&engine.spec().source).ok()?.to_str()?;
+    Some(relative.replace(std::path::MAIN_SEPARATOR, "/"))
+}
 fn outline(
     engine: &Root,
     path: &std::path::Path,
     counted: bool,
     hook: &HookRead,
 ) -> Result<Option<String>> {
-    let Ok(relative) = path.strip_prefix(&engine.spec().source) else {
+    let Some(relative) = relative(engine, path) else {
         return Ok(None);
     };
-    let Some(relative) = relative.to_str() else {
-        return Ok(None);
-    };
-    let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
     let Some(found) = engine.hook_outline(&relative, hook)? else {
         return Ok(None);
     };
@@ -134,9 +148,10 @@ fn outline(
     Ok(encode(&text))
 }
 
-/// Classify only simple search tools and explicit single-file reads. Shell text
-/// is never executed here, and ambiguous shell syntax is intentionally ignored:
-/// a search names its pattern among ordinary options, quotes and paths.
+/// Classify only simple search tools, explicit single-file reads and
+/// single-file edits. Shell text is never executed here, and ambiguous shell
+/// syntax is intentionally ignored: a search names its pattern among ordinary
+/// options, quotes and paths.
 pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
     if payload.get("hook_event_name")?.as_str()? != "PreToolUse" {
         return None;
@@ -153,10 +168,9 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         se_core::ops::inputs::Validate::validate(&request).ok()?;
         Some(request.target)
     };
-    let file = |value: &str| {
-        let value = std::path::PathBuf::from(value);
+    let local = |value: &std::path::Path| {
         let value = if value.is_absolute() {
-            value
+            value.to_path_buf()
         } else {
             let cwd = std::path::PathBuf::from(payload.get("cwd")?.as_str()?);
             if !cwd.is_absolute() {
@@ -170,20 +184,24 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         {
             return None;
         }
-        Some(AtlasHookTarget::File(
-            se_types::NativePath::from_local(value).ok()?,
-        ))
+        se_types::NativePath::from_local(value).ok()
+    };
+    let named = || {
+        let path = input.get("file_path").or_else(|| input.get("path"))?;
+        local(std::path::Path::new(path.as_str()?))
     };
     match name {
         "Grep" if input.get("-i").and_then(serde_json::Value::as_bool) != Some(true) => {
             symbol(input.get("pattern")?.as_str()?)
         }
-        "Read" | "read_file" | "mcp__filesystem__read_file" => file(
-            input
-                .get("file_path")
-                .or_else(|| input.get("path"))?
-                .as_str()?,
-        ),
+        "Read" | "read_file" | "mcp__filesystem__read_file" => named().map(AtlasHookTarget::File),
+        "Edit"
+        | "MultiEdit"
+        | "Write"
+        | "edit_file"
+        | "write_file"
+        | "mcp__filesystem__edit_file"
+        | "mcp__filesystem__write_file" => named().map(AtlasHookTarget::Edit),
         "Bash" | "exec_command" => {
             let command = input
                 .get("command")
@@ -191,7 +209,7 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
                 .as_str()?;
             match shell::command(command)? {
                 shell::Command::Search(pattern) => symbol(&pattern),
-                shell::Command::Read(path) => file(&path),
+                shell::Command::Read(path) => local(&path).map(AtlasHookTarget::File),
             }
         }
         _ => None,
@@ -219,10 +237,12 @@ pub fn hook_configuration(
         quote(home)?
     );
     Some(
-        serde_json::json!({"PreToolUse":[{"matcher":"^(Grep|Read|Bash|exec_command|read_file|mcp__filesystem__read_file)$","hooks":[{"type":"command","command":command,"timeout":1}]}]}),
+        serde_json::json!({"PreToolUse":[{"matcher":se_core::ops::atlas_hook::HOOK_MATCHER,"hooks":[{"type":"command","command":command,"timeout":1}]}]}),
     )
 }
 
+mod edit;
+pub use edit::{MAX_BYTES as HEADS_UP_BYTES, heads_up};
 mod shell;
 #[cfg(test)]
 mod tests;

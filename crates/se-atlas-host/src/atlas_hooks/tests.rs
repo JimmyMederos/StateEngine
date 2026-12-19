@@ -15,7 +15,7 @@ fn native_inputs_are_narrow_and_output_cannot_decide_permissions() -> Result<()>
     ));
     for command in [
         "rg alpha; launch-provider",
-        "rg alpha | cat",
+        "rg alpha | cat > out",
         "rg $(credential)",
         "cat ../private",
     ] {
@@ -52,4 +52,12 @@ fn ingress_deadline_cannot_be_supplied_by_a_native_peer() {
         )
         .is_err()
     );
+}
+#[test]
+fn a_repeated_line_is_given_once() {
+    let mut text = "Atlas outline (sample): src/door.rs".to_owned();
+    for line in ["new:12", "new:12", "new:40", "new:12"] {
+        add(&mut text, line.into());
+    }
+    assert_eq!(text, "Atlas outline (sample): src/door.rs\nnew:12\nnew:40");
 }

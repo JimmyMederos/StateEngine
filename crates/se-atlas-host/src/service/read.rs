@@ -11,9 +11,10 @@ use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::
 use se_types::{
     EventId, Page, Read, Result,
     code::{
-        Answer, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, FindQuery, Impact,
-        ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit, RecordPointer,
-        ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest, SearchResults,
+        Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, FindQuery,
+        Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
+        RecordPointer, ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest,
+        SearchResults,
     },
 };
 use std::time::Instant;
@@ -64,6 +65,23 @@ pub struct HookOutline {
     pub path: String,
     pub symbols: Vec<(String, u32)>,
     pub mentions: usize,
+}
+
+/// Index-only reach of one indexed file for a hook before it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HookEdit {
+    pub path: String,
+    /// Files importing it as listed, then the total including unlisted ones.
+    pub importers: Vec<String>,
+    pub importer_total: usize,
+    /// Test files covering it as listed, then the total.
+    pub tests: Vec<String>,
+    pub test_total: usize,
+    /// Records the viewer may read that mention it.
+    pub mentions: usize,
+    /// Project-visible touches by anyone but the viewer, newest first: the
+    /// actor's name and when, in Unix milliseconds.
+    pub others: Vec<(String, i64)>,
 }
 
 impl Root {
@@ -209,6 +227,36 @@ impl Root {
                     line: found.definitions.iter().map(|s| s.line).min().unwrap_or(1),
                     callers: found.importers.items.clone(),
                     mentions: found.mentions,
+                }))
+            })
+            .map_err(|e| index_error(&e))
+        })
+    }
+
+    /// What an edit to an indexed file reaches, or `None` for an unknown file.
+    pub fn hook_edit(&self, path: &str, hook: &HookRead) -> Result<Option<HookEdit>> {
+        let target = Target::File(path.to_owned());
+        self.shared.with_reader(|reader| {
+            se_atlas::query::within(reader, hook.deadline, |reader| {
+                let Found::Found(found) = hooks(reader, &target, Some(&hook.viewer))? else {
+                    return Ok(None);
+                };
+                let [file] = &found.files[..] else {
+                    return Ok(None);
+                };
+                // A touch stores its actor as JSON; an unreadable one names no one.
+                let others = found.changes.items.iter().filter_map(|change| {
+                    let actor: AtlasActor = serde_json::from_str(change.actor.as_deref()?).ok()?;
+                    (actor.principal != hook.viewer).then_some((actor.name, change.at_unix_ms))
+                });
+                Ok(Some(HookEdit {
+                    path: file.path.clone(),
+                    importer_total: found.importers.items.len() + found.importers.more,
+                    importers: found.importers.items.clone(),
+                    test_total: found.tests.items.len() + found.tests.more,
+                    tests: found.tests.items.iter().map(|t| t.path.clone()).collect(),
+                    mentions: found.mentions,
+                    others: others.collect(),
                 }))
             })
             .map_err(|e| index_error(&e))
