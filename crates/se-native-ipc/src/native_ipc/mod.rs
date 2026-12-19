@@ -286,7 +286,7 @@ pub struct IpcIoBound {
     pub cancelled: Arc<AtomicBool>,
 }
 impl IpcIoBound {
-    fn remaining(&self) -> io::Result<std::time::Duration> {
+    pub fn remaining(&self) -> io::Result<std::time::Duration> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }

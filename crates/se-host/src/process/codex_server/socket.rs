@@ -155,6 +155,9 @@ fn remove_stale_socket(
                     false,
                 ));
             }
+            bound
+                .remaining()
+                .map_err(|e| refusal("Codex control socket", control, e, false))?;
             id.remove_local_socket(control)
                 .map(drop)
                 .map_err(|e| refusal("Codex control socket", control, e, false))
@@ -324,18 +327,27 @@ pub(super) fn unrecorded_server(
 pub(super) async fn probe_served(
     control: &Path,
 ) -> Result<Option<Option<se_harness::LocalSocketPeer>>> {
-    if leaf(control)?.is_none() {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    if let Some(parent) = control.parent() {
-        let short_root = se_proc::native_ipc::UnixSocketPaths::short_provider_root();
-        if parent.parent() == Some(short_root.as_path()) {
-            se_proc::NativeStateFiles::open(&short_root)
-                .map_err(|e| refusal("Codex server socket root", &short_root, e, true))?;
-            se_proc::NativeStateFiles::open(parent)
-                .map_err(|e| refusal("Codex server socket directory", parent, e, true))?;
+    let check_path = control.to_path_buf();
+    let present = tokio::task::spawn_blocking(move || -> Result<bool> {
+        if leaf(&check_path)?.is_none() {
+            return Ok(false);
         }
+        #[cfg(unix)]
+        if let Some(parent) = check_path.parent() {
+            let short_root = se_proc::native_ipc::UnixSocketPaths::short_provider_root();
+            if parent.parent() == Some(short_root.as_path()) {
+                se_proc::NativeStateFiles::open(&short_root)
+                    .map_err(|e| refusal("Codex server socket root", &short_root, e, true))?;
+                se_proc::NativeStateFiles::open(parent)
+                    .map_err(|e| refusal("Codex server socket directory", parent, e, true))?;
+            }
+        }
+        Ok(true)
+    })
+    .await
+    .map_err(|e| refusal("Codex control socket", control, e, false))??;
+    if !present {
+        return Ok(None);
     }
     se_harness::probe_local_socket_peer(control)
         .await
@@ -434,6 +446,14 @@ mod tests {
         let obs2 = super::observe_control(&control)?.ok_or("missing link")?;
         std::fs::remove_file(&control)?;
         symlink(home.join("other-dead-target"), &control)?;
+        assert!(
+            super::remove_stale_socket(&control, Some(obs2), &b).is_err(),
+            "remove_stale_socket itself must refuse a dead replacement link"
+        );
+        assert!(
+            super::leaf(&control)?.is_some(),
+            "dead replacement link was removed"
+        );
         super::retire_control_socket(&control, obs2, &b);
         assert!(
             super::leaf(&control)?.is_some(),
@@ -454,6 +474,15 @@ mod tests {
                 && super::leaf(&control)?.is_some()
         );
         drop(_direct);
+        let expired = se_proc::native_ipc::IpcIoBound {
+            deadline: std::time::Instant::now(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        assert!(
+            super::remove_stale_socket(&control, None, &expired).is_err()
+                && super::leaf(&control)?.is_some(),
+            "expired bound must preserve dead regular socket"
+        );
         super::prepare_control_socket(&control, &b)?;
         assert!(super::leaf(&control)?.is_none() && std::fs::read(&target)? == b"daemon");
         std::fs::write(&control, b"not a socket")?;

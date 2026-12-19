@@ -158,6 +158,7 @@ pub fn remove_socket_link(
             "IPC socket link changed",
         ));
     }
+    check(bound)?;
     // SAFETY: private directory and exact link identity rechecked above;
     // unlinkat without AT_REMOVEDIR removes only the leaf entry, never its target.
     match retry_eintr(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) }) {
