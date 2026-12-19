@@ -377,7 +377,7 @@ fn cgroup_membership_compares_kernel_objects() -> Check {
     assert!(reason.contains("read managed cgroup"), "{reason}");
 
     let unreadable = at(&recorded)?;
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0))?;
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         println!("running as root; the unreadable recorded cgroup case is not exercised");

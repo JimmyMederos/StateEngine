@@ -22,8 +22,10 @@ handshake (see [IPC.md](IPC.md)). They run only when every check below passes:
   - it is in a Linux cgroup recorded for the agent, or in any cgroup below it. Cgroups are
     compared as kernel objects, not by path text, so `agent2` never matches a recorded
     `agent`;
-  - it, or a process it still descends from, is a process StateEngine saw in the agent's
-    process group, even after that process left the group or session.
+  - it, or a process it still descends from, is recorded as a member of the agent's process
+    group, even after that process left the group or session. StateEngine saves the members
+    it has seen whenever it saves the agent's record (for example on recovery or stop), not
+    on every check.
 - **Anything unreadable is refused.** If the caller's process, its ancestors, its cgroup, or a
   recorded agent's scope cannot be read, or changes while it is being checked, the operation
   is refused. It is never treated as "outside".
@@ -42,9 +44,9 @@ against an agent that is deliberately trying to act as you while it runs as your
 - **Process groups are not containers.** On Linux and macOS, StateEngine tracks each agent's
   process group and session; it does not place agents in a cgroup or other kernel container.
   An agent's process can start a new session, fork twice so that it is reparented away from
-  the agent, and clear `SE_SESSION`. If StateEngine never saw that process in the agent's
-  group, nothing in its ancestry, group or session ties it to the agent any more, and it
-  looks like any other process you started.
+  the agent, and clear `SE_SESSION`. Unless StateEngine had already recorded that process as
+  a member of the agent's group, nothing in its ancestry, group or session ties it to the
+  agent any more, and it looks like any other process you started.
 - **Your OS user can reach outside any tree.** Any process running as you can start programs
   through the operating system's own launchers (a login item, a scheduled task, a user
   service), edit your shell startup files, or control your other processes. Programs started

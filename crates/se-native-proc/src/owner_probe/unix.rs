@@ -228,9 +228,9 @@ fn record_basis(
 }
 
 /// A tracked group is not a kernel scope: a member can leave its group and
-/// session and be reparented away from the root. Every member the host
-/// witnessed is retained in the record by exact birth, so that member and any
-/// live process still descending from it stay inside the tree.
+/// session and be reparented away from the root. Members the host witnessed
+/// are retained in the saved record by exact birth, so a retained member and
+/// any live process still descending from it stay inside the tree.
 fn tracked_member(record: &ProcessRecord, ancestry: &[ProcessStamp]) -> Option<AgentTreeBasis> {
     let members = &record.tracked_obligations.as_ref()?.members;
     ancestry

@@ -30,10 +30,10 @@ pub enum AgentTreeBasis {
     ProcessGroup,
     Session,
     Cgroup,
-    /// The target, or a live ancestor it still descends from, is a member the
-    /// host witnessed in the record's tracked group, matched by exact birth.
-    /// A witnessed member stays inside after it leaves the group or session;
-    /// a member that left before any host observed it stays invisible.
+    /// The target, or a live ancestor it still descends from, is a tracked
+    /// group member retained in the record's history, matched by exact birth.
+    /// A retained member stays inside after it leaves the group or session; a
+    /// member that left before the host saved it in the record stays invisible.
     TrackedMember,
     WindowsJob,
     /// The record's persistent Windows job name has vanished while the target
