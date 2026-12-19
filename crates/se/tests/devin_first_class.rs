@@ -572,9 +572,16 @@ fn assert_devin_trace(trace: &Path) -> Check {
         .find(|v| v["kind"] == "session/new")
         .ok_or("missing session/new")?;
     assert_eq!(new_req["payload"]["persist_on_create"], true);
-    assert_eq!(
-        new_req["payload"]["mcp_server_names"],
-        serde_json::json!(["stateengine"])
+    let names = new_req["payload"]["mcp_server_names"]
+        .as_array()
+        .ok_or("missing mcp_server_names")?;
+    assert!(
+        names.len() == 1
+            && names[0]
+                .as_str()
+                .and_then(|n| n.strip_prefix("stateengine_"))
+                .is_some_and(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+        "expected one per-launch stateengine MCP server: {names:?}"
     );
     let set_modes: Vec<&Value> = lines
         .iter()

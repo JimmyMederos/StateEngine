@@ -326,11 +326,6 @@ impl Session {
         Ok(())
     }
 
-    pub fn is_copilot(&self) -> Result<bool> {
-        let state = self.lock()?;
-        ready(&state)?;
-        Ok(state.is_copilot_agent())
-    }
     /// The latest `usage_update`, without copying the rest of the observation.
     pub fn context(&self) -> Result<Option<crate::harness::context_usage::ContextUsage>> {
         Ok(self
