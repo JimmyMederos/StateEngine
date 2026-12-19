@@ -1,6 +1,6 @@
 use super::*;
-use crate::codec::capture::{consent, provider, role};
-use se_types::{AgentId, SessionId};
+use crate::codec::capture::{consent, provider};
+use se_types::{AgentId, SESSION_TURN_MAX_TEXT_BYTES, SessionId};
 pub(super) fn revision(c: &Connection, e: &NewEvent) -> StoreResult<u64> {
     let (source, want) = match &e.body {
         EventBody::SessionTurn { .. }
@@ -317,11 +317,11 @@ fn apply_session_turn(
             "turn source incarnation/cursor is absent or ambiguous",
         ));
     }
-    let text = codec::text(text.as_materialized()?, 1024 * 1024)?;
+    let text = codec::text(text.as_materialized()?, SESSION_TURN_MAX_TEXT_BYTES)?;
     let payload = payload(c, seq, "body", &text)?;
     let path = symbol(c, codec::encode(&evidence.path)?.as_bytes())?;
     c.execute("INSERT INTO turn_data(event_seq,turn_id,project_id,agent_id,session_id,provider,vendor_ref,role,text_payload,source_path,source_offset,source_length,source_sha256)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",crate::sql_value::sql_params![seq,turn.as_bytes().as_slice(),p,a,session,provider(backend),vendor_ref,role(turn_role),payload,path,evidence.offset,evidence.length,evidence.sha256.map(|s|s.to_vec())]).map_err(sql)?;
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",crate::sql_value::sql_params![seq,turn.as_bytes().as_slice(),p,a,session,provider(backend),vendor_ref,turn_role.as_str(),payload,path,evidence.offset,evidence.length,evidence.sha256.map(|s|s.to_vec())]).map_err(sql)?;
     codec::aux(
         c,
         seq,

@@ -21,14 +21,6 @@ pub(crate) fn parse_consent(value: &str) -> StoreResult<Consent> {
         _ => Err(invalid("stored consent")),
     }
 }
-pub(crate) fn role(value: Role) -> &'static str {
-    match value {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => "tool",
-    }
-}
 pub(crate) fn parse_role(value: &str) -> StoreResult<Role> {
     match value {
         "system" => Ok(Role::System),

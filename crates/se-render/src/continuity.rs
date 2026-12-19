@@ -254,6 +254,9 @@ fn followup_sections(value: &ResumeOutput, names: &Names, out: &mut impl Write) 
             "Recent {} turn at {} [{}]: {}",
             turn.role, turn.at, turn.event_id, turn.preview
         )?;
+        if let Some(omitted) = turn.omitted_bytes {
+            writeln!(out, "[{omitted} bytes omitted] {}", turn.tail)?;
+        }
         if !turn.complete && !turn.command.is_empty() {
             writeln!(out, "Full turn: {}", names.rewrite_text(&turn.command))?;
         }

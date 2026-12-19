@@ -26,13 +26,16 @@ pub(super) struct Gathered {
     pub attention: Vec<String>,
     pub failures: Vec<se_types::ErrorBody>,
 }
+/// Every continuity page admits its newest row whole: a turn's text is at most
+/// the stored cap and its metadata is bounded far below that same size.
+const PAGE_BYTES: u32 = 2 * se_types::SESSION_TURN_MAX_TEXT_BYTES as u32;
 pub(super) fn budget(limit: u32) -> Result<ReadBudget> {
     Ok(ReadBudget {
         page: PageRequest {
             after: None,
             limit: NonZeroU32::new(limit)
                 .ok_or_else(|| SeError::invalid("continuity limit", "positive"))?,
-            max_bytes: NonZeroU32::new(256 * 1024)
+            max_bytes: NonZeroU32::new(PAGE_BYTES)
                 .ok_or_else(|| SeError::invalid("continuity bytes", "positive"))?,
         },
         deadline: Duration::from_millis(250),
@@ -363,31 +366,14 @@ fn recent_turns(
             );
             continue;
         };
-        let preview = clip(&text, if compact { 320 } else { 1600 }).to_owned();
-        if preview.len() != text.len() {
-            previewed_turns += 1;
-        }
         let command = identity.command([
             "history".into(),
             "--event".into(),
             event.header.event.to_string(),
         ])?;
-        recent.push(RecentTurn {
-            event_id: event.header.event,
-            at: receipt::timestamp(event.header.occurred_at_us)?,
-            role: match role {
-                se_store::Role::System => "system",
-                se_store::Role::User => "user",
-                se_store::Role::Assistant => "assistant",
-                se_store::Role::Tool => "tool",
-            }
-            .into(),
-            complete: preview.len() == text.len(),
-            bytes: text.len() as u64,
-            preview,
-            command: command.command,
-            argv: command.argv,
-        });
+        let mut turn = RecentTurn::whole(event.header, role, text, command)?;
+        previewed_turns += u64::from(turn.shrink(if compact { 320 } else { 1600 }));
+        recent.push(turn);
     }
     Ok((recent, unreadable_turns, previewed_turns))
 }
@@ -436,6 +422,14 @@ pub(super) fn clip(text: &str, maximum: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+/// The last at most `maximum` bytes of `text`, starting on a UTF-8 boundary.
+pub(super) fn suffix(text: &str, maximum: usize) -> &str {
+    let mut start = text.len().saturating_sub(maximum);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
 }
 pub(super) fn omission(
     section: &str,
@@ -488,16 +482,19 @@ pub(super) fn mail_command(identity: &Identity) -> Result<AgentCommand> {
     identity.command(words)
 }
 
+/// This target's resume from the same cursor, within `limit` turns and `bytes`.
 pub(super) fn resume_command(
     identity: &Identity,
     since: Option<&se_types::Cursor>,
+    limit: u16,
+    bytes: usize,
 ) -> Result<AgentCommand> {
     let mut words = vec![
         "resume".into(),
-        "--budget".into(),
-        "1048576".into(),
         "--limit".into(),
-        "100".into(),
+        limit.to_string(),
+        "--budget".into(),
+        bytes.to_string(),
     ];
     if identity.principal.preview {
         words.extend(["--preview".into(), identity.principal.agent.id.to_string()]);
@@ -506,25 +503,6 @@ pub(super) fn resume_command(
         words.extend(["--since".into(), cursor.to_string()]);
     }
     identity.command(words)
-}
-
-fn budget_command(identity: &Identity, input: &Resume, needed: usize) -> Result<AgentCommand> {
-    let mut argv = vec![
-        "resume".into(),
-        "--limit".into(),
-        input.limit.to_string(),
-        "--budget".into(),
-        needed.to_string(),
-    ];
-    if identity.principal.preview {
-        argv.extend(["--preview".into(), identity.principal.agent.id.to_string()]);
-    }
-    for (flag, cursor) in [("--since", input.since.as_ref())] {
-        if let Some(cursor) = cursor {
-            argv.extend([flag.into(), cursor.to_string()]);
-        }
-    }
-    identity.command(argv)
 }
 struct BudgetRecovery(AgentCommand);
 impl se_types::OperationCommand for BudgetRecovery {
@@ -546,7 +524,7 @@ pub(super) fn budget_refusal(
     error.body=error.body.with_remedy(se_types::Remedy {
         text:if retry {format!("Retry the CLI JSON response with --budget {needed}, preserving the selected agent, limit and cursors.")}
             else {format!("The minimum {needed}-byte JSON response exceeds the {MAX_BYTES}-byte supported cap. Read working-state, mail and history separately with their paged commands.")},
-        command:Some(if retry {se_types::Cmd::Se {argv:se_types::Argv::from_op(&BudgetRecovery(budget_command(identity,input,needed)?))?}} else {se_types::Cmd::Manual}),
+        command:Some(if retry {se_types::Cmd::Se {argv:se_types::Argv::from_op(&BudgetRecovery(resume_command(identity,input.since.as_ref(),input.limit,needed)?))?}} else {se_types::Cmd::Manual}),
     });
     Ok(error)
 }

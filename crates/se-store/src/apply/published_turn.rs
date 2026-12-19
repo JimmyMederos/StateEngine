@@ -2,11 +2,9 @@
 //! session's own bound agent or a human owner may write it; the prose is one
 //! erasable body payload and everything else is structural.
 use super::*;
-use crate::codec::capture::role;
 use crate::published_turn::PublishedTurn;
+use se_types::SESSION_TURN_MAX_TEXT_BYTES;
 
-/// Largest stored body: the same bound captured turns use.
-const MAX_BODY: usize = 1024 * 1024;
 /// Decision and paths without the chat text: what metadata history pages, such
 /// as the Atlas feed's 128 KiB read, receive. The operation enforces the same.
 const MAX_METADATA: usize = 64 * 1024;
@@ -56,7 +54,7 @@ pub(super) fn apply(
     };
     let payload = match body {
         Some(text) => {
-            let text = codec::text(text.as_materialized()?, MAX_BODY)?;
+            let text = codec::text(text.as_materialized()?, SESSION_TURN_MAX_TEXT_BYTES)?;
             metadata_within_bound(&text)?;
             Some(payload(c, seq, "body", &text)?)
         }
@@ -78,7 +76,7 @@ pub(super) fn apply(
             turn.model,
             turn.vendor_turn,
             turn.occurred_at_us,
-            role(turn.role),
+            turn.role.as_str(),
             payload,
             turn.body_omitted_bytes,
             turn.content_sha256.map(|d| d.to_vec()),
