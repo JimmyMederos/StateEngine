@@ -62,6 +62,7 @@ pub struct AtlasFind {
     pub languages: Vec<Language>,
     #[serde(default)]
     pub mode: Option<SearchMode>,
+    /// Reserved: hits keep their ranked order whichever value is given.
     #[serde(default)]
     pub order: SearchOrder,
     #[serde(default)]

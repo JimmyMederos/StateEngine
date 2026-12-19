@@ -33,19 +33,12 @@ impl Signal {
                 .clone()
                 .any(|dir| names.iter().any(|name| dir.eq_ignore_ascii_case(name)))
         };
-        let (stem, extension) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
+        let (_, extension) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
         if in_dir(&["docs", "doc", "fixtures", "__fixtures__", "testdata"])
             || matches!(extension, "md" | "mdx" | "markdown" | "rst" | "txt")
         {
             Self::Docs
-        } else if in_dir(&["tests", "test", "__tests__"])
-            || name.contains(".test.")
-            || name.contains(".spec.")
-            || stem.ends_with("_test")
-            || stem.ends_with("_tests")
-            || stem.starts_with("test_")
-            || matches!(stem, "test" | "tests")
-        {
+        } else if crate::index::extract::covers::is_test_path(path) {
             Self::Test
         } else if definition {
             Self::Definition

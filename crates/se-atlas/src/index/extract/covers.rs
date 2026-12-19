@@ -45,19 +45,21 @@ const TEST_DIRS: &[&str] = &["tests", "test", "__tests__", "spec", "specs"];
 
 /// Whether the path alone marks a test or test-support file.
 pub fn is_test_path(path: &str) -> bool {
-    let mut parts = path.rsplit('/');
+    let mut parts = path.rsplit(['/', '\\']);
     let name = parts.next().unwrap_or(path);
-    if parts.any(|dir| TEST_DIRS.contains(&dir)) {
+    if parts.any(|dir| TEST_DIRS.iter().any(|d| dir.eq_ignore_ascii_case(d))) {
         return true;
     }
     let lower = name.to_ascii_lowercase();
-    ["_test.go", "_tests.rs", "_spec.rb"]
-        .iter()
-        .any(|s| lower.ends_with(s))
+    let (stem, _) = lower.rsplit_once('.').unwrap_or((lower.as_str(), ""));
+    ["_spec.rb"].iter().any(|s| lower.ends_with(s))
         || ["Test.java", "Tests.java", "Test.kt", "Tests.cs"]
             .iter()
             .any(|s| name.ends_with(s))
-        || (lower.ends_with(".py") && (lower.starts_with("test_") || lower.ends_with("_test.py")))
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.starts_with("test_")
+        || matches!(stem, "test" | "tests")
         || lower == "conftest.py"
         || lower.contains(".test.")
         || lower.contains(".spec.")

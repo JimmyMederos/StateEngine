@@ -152,10 +152,6 @@ pub(crate) mod cursor {
             .ok_or_else(bad)
     }
 
-    pub fn number(tag: char, cursor: &AtlasCursor) -> Result<u64> {
-        unwrap(tag, cursor)?.parse().map_err(|_| bad())
-    }
-
     /// A cursor this query never returned, or one from another query.
     pub fn bad() -> SeError {
         SeError::invalid(

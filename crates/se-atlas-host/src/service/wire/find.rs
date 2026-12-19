@@ -66,7 +66,7 @@ pub(crate) fn find(
         return Ok(unknown(index, STARTING));
     };
     let offset = match &query.next {
-        Some(next) => usize::try_from(cursor::number('f', next)?).unwrap_or(usize::MAX),
+        Some(next) => decode_cursor(next)?,
         None => 0,
     };
     shared.with_reader(|reader| {
@@ -241,7 +241,6 @@ fn assemble(
     };
     if rows.is_empty() && !outcome.guesses.is_empty() {
         let guesses: Vec<Row<'_>> = outcome.guesses.iter().map(Row::Indexed).collect();
-        shape.offset = 0;
         shape.guesses = true;
         shape.more_ranked = false;
         return finish(&context, &index, query, &guesses, &shape);
@@ -349,7 +348,7 @@ fn finish(
     }
     // Sized with the longest cursor, mode and omitted-body count, so a page
     // that gains any of them still fits.
-    let widest = cursor::wrap('f', &se_atlas::search::MAX_LIMIT.to_string())?;
+    let widest = encode_cursor(se_atlas::search::MAX_LIMIT)?;
     let mut empty = results(index, query, Vec::new(), Some(widest), 0, shape)?;
     empty.mode = SearchMode::Literal;
     empty.bodies_omitted = budget.max_results;
@@ -363,9 +362,11 @@ fn finish(
             break;
         }
         let mut hit = search_hit(context, row)?;
-        if let Some(body) = &hit.body
-            && body_bytes + body.text.len() > FULL_RESPONSE / 2
-        {
+        let escaped_body_len = hit
+            .body
+            .as_ref()
+            .map_or(0, |body| se_atlas::render::escape_body(&body.text).len());
+        if hit.body.is_some() && body_bytes + escaped_body_len > FULL_RESPONSE / 2 {
             hit.body = None;
             bodies_omitted += 1;
         }
@@ -383,7 +384,9 @@ fn finish(
             stopped_at = Some(at);
             break;
         }
-        body_bytes += hit.body.as_ref().map_or(0, |body| body.text.len());
+        if hit.body.is_some() {
+            body_bytes += escaped_body_len;
+        }
         bytes += cost;
         items.push(hit);
     }
@@ -391,7 +394,7 @@ fn finish(
         .or_else(|| (shape.more_ranked && !items.is_empty()).then_some(shape.offset + items.len()));
     let next = resume_at
         .filter(|at| *at < se_atlas::search::MAX_LIMIT && !items.is_empty())
-        .map(|at| cursor::wrap('f', &at.to_string()))
+        .map(encode_cursor)
         .transpose()?;
     let mut value = results(index, query, items, next, bytes, shape)?;
     value.bodies_omitted = bodies_omitted;
@@ -579,4 +582,16 @@ fn now_ns() -> i128 {
         .map_or(0, |elapsed| {
             i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX)
         })
+}
+
+fn encode_cursor(offset: usize) -> Result<se_types::code::AtlasCursor> {
+    cursor::wrap('f', &format!("v{RANK_VERSION}.{offset}"))
+}
+
+fn decode_cursor(next: &se_types::code::AtlasCursor) -> Result<usize> {
+    let payload = cursor::unwrap('f', next)?;
+    let prefix = format!("v{RANK_VERSION}.");
+    let offset = payload.strip_prefix(&prefix).ok_or_else(cursor::bad)?;
+    let parsed: u64 = offset.parse().map_err(|_| cursor::bad())?;
+    Ok(usize::try_from(parsed).unwrap_or(usize::MAX))
 }

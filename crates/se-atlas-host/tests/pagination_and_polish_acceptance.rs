@@ -807,7 +807,136 @@ fn find_ranks_by_signal_pages_in_that_order_and_renders_grouped() -> TestResult 
     assert_grouped(&rendered)?;
     let signal = explained.contains(" · signal definition · evidence 100");
     assert!(signal, "{explained}");
-    let order = explained.contains("order: terms matched, typo-free, signal");
+    let order = explained
+        .contains("order: live edits (by signal), then indexed (terms matched, typo-free, signal:");
     assert!(order, "{explained}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> TestResult {
+    let mut live = start_signal_root()?;
+    // Legacy v5 unversioned cursor and mismatched version cursor must be refused.
+    for stale in ["f1", "fv5_1-"] {
+        let bad = signal_query(2, Some(AtlasCursor::new(stale)?))?;
+        let Err(err) = live.root()?.find(&bad, &DenyAllRecords) else {
+            return Err(format!("stale or unversioned cursor {stale} must fail").into());
+        };
+        assert!(
+            err.to_string().contains("without it"),
+            "stale cursor {stale} should instruct restart: {err}"
+        );
+    }
+
+    // Following `--in src/noisy.rs` reveals all 6 hits in both compact and --full modes.
+    for full in [false, true] {
+        let mut narrowed = signal_query(50, None)?;
+        narrowed.full = full;
+        narrowed.scope.paths = vec![se_types::code::RelativePath::new("src/noisy.rs")?];
+        let answer = live.root()?.find(&narrowed, &DenyAllRecords)?;
+        let rendered = render::search(&answer, 65_536, false)?;
+        let entries = rendered
+            .lines()
+            .filter(|line| line.starts_with("  L"))
+            .count();
+        assert_eq!(entries, 6, "full={full}: {rendered}");
+        assert!(
+            !rendered.contains("more in this file"),
+            "full={full}: {rendered}"
+        );
+    }
+
+    // Empty explain must not print rank_version: 0.
+    let empty_q = find_query(
+        SearchKind::All,
+        "zzzz_no_such_symbol_anywhere",
+        budget(10, 16_384)?,
+        None,
+    )?;
+    let empty_ans = live.root()?.find(&empty_q, &DenyAllRecords)?;
+    let empty_explain = render::search(&empty_ans, 16_384, true)?;
+    assert!(
+        empty_explain.contains("rank_version: none (0 hits)"),
+        "{empty_explain}"
+    );
+    assert!(
+        !empty_explain.contains("rank_version: 0"),
+        "{empty_explain}"
+    );
+
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn escaped_full_body_respects_12kib_ceiling_and_guesses_paginate() -> TestResult {
+    let hostile = format!(
+        "pub fn zwsp_target() {{ /* {} */ }}\n",
+        "\u{200b}".repeat(1600)
+    );
+    let mut live = LiveRoot::start(
+        "full-escape-and-guesses",
+        &[
+            ("src/hostile.rs", &hostile),
+            ("src/a.rs", "pub fn alpha_beacon() {}\n"),
+            ("src/b.rs", "pub fn alpha_beacom() {}\n"),
+            ("src/c.rs", "pub fn alpha_beacox() {}\n"),
+        ],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    // 1600 U+200B chars = 4800 raw bytes, >12 KiB escaped: --full must stay <= 12 KiB.
+    let mut full_q = find_query(SearchKind::All, "zwsp_target", budget(10, 16_384)?, None)?;
+    full_q.full = true;
+    let ans = live.root()?.find(&full_q, &DenyAllRecords)?;
+    let rendered = render::search(&ans, 16_384, false)?;
+    assert!(rendered.len() <= 12 * 1024, "len={}", rendered.len());
+
+    // Direct synthetic check: render::search refuses escaped body > 12 KiB even at 16 KiB budget.
+    let mut small_full = find_query(SearchKind::All, "alpha_beacon", budget(10, 16_384)?, None)?;
+    small_full.full = true;
+    let small_ans = live.root()?.find(&small_full, &DenyAllRecords)?;
+    if let se_types::Read::Present { value } = &small_ans.data {
+        let mut items = value.page.items().to_vec();
+        let body = items
+            .first_mut()
+            .and_then(|hit| hit.body.as_mut())
+            .ok_or("expected full body on small hit")?;
+        body.text = "\u{200b}".repeat(1600);
+        let mut synthetic_value = value.clone();
+        synthetic_value.page = se_types::Page::new(items, value.page.window().clone(), None)?;
+        let mut synthetic = small_ans.clone();
+        synthetic.data = se_types::Read::Present {
+            value: synthetic_value,
+        };
+        assert!(render::search(&synthetic, 16_384, false).is_err());
+    }
+
+    // Spelling suggestions paginate cleanly at limit 1 without repeating the first guess.
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let q = find_query(
+            SearchKind::All,
+            "alpha_beacoz",
+            budget(1, 16_384)?,
+            cursor.take(),
+        )?;
+        let ans = live.root()?.find(&q, &DenyAllRecords)?;
+        let res = present(ans.data)?;
+        for hit in res.page.items() {
+            if let se_types::code::HitTarget::Code(code) = &hit.target {
+                seen.push(code.name.clone());
+            }
+        }
+        let Some(next) = res.page.next().map(cursor_to_atlas).transpose()? else {
+            break;
+        };
+        cursor = Some(next);
+    }
+    let unique: BTreeSet<_> = seen.iter().collect();
+    assert!(seen.len() >= 2, "expected multiple guesses: {seen:?}");
+    assert_eq!(unique.len(), seen.len(), "guesses repeated: {seen:?}");
+    assert!(cursor.is_none(), "guess pagination did not terminate");
+
     live.stop(STOP_TIMEOUT)
 }

@@ -57,11 +57,7 @@ pub fn search(
                 output.push_str(&format!("[text: {} files scanned; skipped {} binary, {} non-UTF-8, {} oversized, {} changed, {} unavailable; {} matches omitted]\n",stats.scanned_files,stats.binary_files,stats.non_utf8_files,stats.oversized_files,stats.changed_files,stats.unavailable_files,stats.omitted_matches));
             }
             if explain {
-                output.push_str(&format!(
-                    "rank_version: {}; order: terms matched, typo-free, signal (definition > source > test > docs), score, path, line; truncated candidates: {:?}\n",
-                    value.page.items().first().map_or(0, |h| h.rank_version),
-                    value.truncated_candidates
-                ));
+                output.push_str(&explain_summary(value));
             }
         }
         Read::Absent { checked } => output.push_str(&format!("absent: {}\n", escape(checked))),
@@ -73,15 +69,58 @@ pub fn search(
         )),
     }
     output.push_str(&footer(&answer.index));
-    if output.len() > max_bytes {
+    let has_bodies = matches!(
+        &answer.data,
+        Read::Present { value } if value.page.items().iter().any(|h| h.body.is_some())
+    );
+    let limit = if has_bodies {
+        max_bytes.min(12 * 1024)
+    } else {
+        max_bytes
+    };
+    if output.len() > limit {
         return Err(capacity(
-            "Atlas compact response bytes",
+            if has_bodies {
+                "Atlas full-body response"
+            } else {
+                "Atlas compact response bytes"
+            },
             output.len() as u64,
-            max_bytes as u64,
+            limit as u64,
         ));
     }
     Ok(output)
 }
+
+fn explain_summary(value: &SearchResults) -> String {
+    let items = value.page.items();
+    let Some(first) = items.first() else {
+        return format!(
+            "rank_version: none (0 hits); truncated candidates: {:?}\n",
+            value.truncated_candidates
+        );
+    };
+    let has_code = items
+        .iter()
+        .any(|hit| matches!(hit.target, HitTarget::Code(_)));
+    let has_records = items
+        .iter()
+        .any(|hit| !matches!(hit.target, HitTarget::Code(_)));
+    let order = match (has_code, has_records) {
+        (true, false) => {
+            "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
+        }
+        (false, true) => "newest first (occurred_unix_ms desc)",
+        _ => {
+            "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+        }
+    };
+    format!(
+        "rank_version: {}; order: {order}; truncated candidates: {:?}\n",
+        first.rank_version, value.truncated_candidates
+    )
+}
+
 /// The continuation line: the flag and token to repeat the same command with.
 fn more(cursor: &str) -> String {
     format!("more: --cursor {}\n", escape(cursor))
@@ -103,17 +142,24 @@ fn grouped(hits: &[SearchHit], explain: bool, output: &mut String) -> AtlasResul
             None => groups.push((path, vec![hit])),
         }
     }
+    let single_file = groups.iter().filter(|(path, _)| path.is_some()).count() == 1;
+    let per_file = if single_file {
+        usize::MAX
+    } else {
+        HITS_PER_FILE
+    };
     let mut bodies = 0;
     for (path, members) in &groups {
         if let Some(path) = path {
             output.push_str(&format!("{}\n", escape(path)));
         }
-        for hit in members.iter().take(HITS_PER_FILE) {
+        for hit in members.iter().take(per_file) {
             let indent = if path.is_some() { "  " } else { "" };
             let line = format!("{} · {}", target(hit, path.is_none()), reason(hit));
             output.push_str(&format!("{indent}{line}{}\n", explained(hit, explain)));
             if let Some(body) = &hit.body {
-                bodies += body.text.len();
+                let escaped = escape_body(&body.text);
+                bodies += escaped.len();
                 if bodies > 12 * 1024 {
                     return Err(capacity(
                         "Atlas full-body response",
@@ -121,14 +167,14 @@ fn grouped(hits: &[SearchHit], explain: bool, output: &mut String) -> AtlasResul
                         12 * 1024,
                     ));
                 }
-                output.push_str(&escape_body(&body.text));
+                output.push_str(&escaped);
                 output.push('\n');
                 if !body.complete {
                     output.push_str("[body incomplete]\n");
                 }
             }
         }
-        let hidden = members.len().saturating_sub(HITS_PER_FILE);
+        let hidden = members.len().saturating_sub(per_file);
         if let Some(path) = path
             && hidden > 0
         {

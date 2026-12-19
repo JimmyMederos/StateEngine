@@ -3,14 +3,14 @@ use super::*;
 use se_types::code::*;
 fn common(c: Command) -> Command {
     c.arg(value("root").help("Registered worktree ID when the project has several"))
-        .arg(value("cursor").help("Continue with the token a previous page printed after more: --cursor"))
+        .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect rejects --cursor)"))
         .arg(value("limit").help(
             "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
         ))
         .arg(
             value("budget")
                 .default_value("16384")
-                .help("Most bytes in the answer, 1024..262144"),
+                .help("Most bytes in the answer, 1024..262144 (inspect requires 8192..262144)"),
         )
         .arg(toggle("explain").help(
             "For find, show each hit's signal (definition, source, test, docs) and match evidence, and the rank order",
