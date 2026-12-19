@@ -52,6 +52,8 @@ impl Fixture {
         cmd.current_dir(&self.repo)
             .env_remove("SE_SESSION")
             .env_remove("SE_HOME")
+            .env_remove("SE_CONFIG")
+            .env_remove("SE_PROJECT")
             .arg("--home")
             .arg(&self.home)
             .args(args);
@@ -481,5 +483,140 @@ fn live_host_applies_owner_changes_and_refuses_managed_agents() -> Check {
         "a managed agent changed config.toml"
     );
     fixture.json(&["down"])?;
+    Ok(())
+}
+
+#[test]
+fn uninitialized_home_and_outside_project_delegation_reads() -> Check {
+    let fresh = Fixture::new("delegation-r2-fresh")?;
+    let created = fresh.json(&["config", "set", "delegation.allow", "claude"])?;
+    assert_eq!(created["changed"], true);
+    let got = fresh.json(&["config", "get", "delegation.allow"])?;
+    assert_eq!(got["value"]["state"], "present");
+    assert_eq!(pairs_of(&got["value"]["value"]), vec!["claude:default"]);
+    let listed = fresh.json(&["config", "list"])?;
+    assert!(
+        listed["items"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    );
+
+    let fixture = Fixture::new("delegation-r2-read")?;
+    fixture.init("[delegation]\nallow = [\"claude\", \"codex\"]\n")?;
+    assert_refused_untouched(
+        &fixture,
+        &["-p", "demo", "config", "get", "delegation.allow"],
+        None,
+    )?;
+
+    let outside = fixture.root.join("outside");
+    fs::create_dir_all(&outside)?;
+    let mut get_cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+    get_cmd
+        .current_dir(&outside)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .env_remove("SE_CONFIG")
+        .env_remove("SE_PROJECT")
+        .args([
+            "--home",
+            &fixture.home.to_string_lossy(),
+            "config",
+            "get",
+            "delegation.allow",
+            "--json",
+        ]);
+    provider_home::isolate(&mut get_cmd, &fixture.root);
+    let get_out = get_cmd.output()?;
+    assert!(
+        get_out.status.success(),
+        "config get outside project failed: {}",
+        String::from_utf8_lossy(&get_out.stderr)
+    );
+    let got: Value = serde_json::from_slice(&get_out.stdout)?;
+    assert_eq!(got["value"]["state"], "present");
+    assert_eq!(
+        pairs_of(&got["value"]["value"]),
+        vec!["claude:default", "codex:default"]
+    );
+    Ok(())
+}
+
+#[test]
+fn cross_home_se_config_authority_remote_bypass_and_formatting_guards() -> Check {
+    let fixture = Fixture::new("delegation-r2")?;
+    fixture.init(
+        "[profiles.bypass_full]\npreset = \"full\"\nbypass = true\n\n[delegation]\nallow = [\"claude\"] # keep trailing comment\nmax_preset = \"full\" # keep ceiling note\n",
+    )?;
+    let raw = fs::read_to_string(fixture.config())?
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
+    fs::write(fixture.config(), &raw)?;
+
+    let other_cfg = fixture.root.join("other.toml");
+    fs::write(&other_cfg, &raw)?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_se"));
+    cmd.current_dir(&fixture.repo)
+        .env_remove("SE_SESSION")
+        .env_remove("SE_HOME")
+        .env_remove("SE_PROJECT")
+        .env("SE_CONFIG", &other_cfg)
+        .args([
+            "--home",
+            &fixture.home.to_string_lossy(),
+            "config",
+            "set",
+            "delegation.allow",
+            "codex",
+        ]);
+    provider_home::isolate(&mut cmd, &fixture.root);
+    let out = cmd.output()?;
+    assert!(!out.status.success(), "cross-home SE_CONFIG must refuse");
+    assert_eq!(fs::read_to_string(&other_cfg)?, raw);
+    assert_eq!(fs::read_to_string(fixture.config())?, raw);
+
+    assert_refused_untouched(
+        &fixture,
+        &["--as", "demo", "config", "set", "delegation.allow", "codex"],
+        None,
+    )?;
+    assert_refused_untouched(
+        &fixture,
+        &[
+            "--key",
+            "retry-1",
+            "config",
+            "set",
+            "delegation.allow",
+            "codex",
+        ],
+        None,
+    )?;
+    assert_refused_untouched(
+        &fixture,
+        &[
+            "config",
+            "set",
+            "delegation.remote_allow",
+            "claude:bypass_full",
+        ],
+        None,
+    )?;
+
+    let updated = fixture.json(&["config", "set", "delegation.allow", "claude,codex"])?;
+    assert_eq!(updated["changed"], true);
+    let after = fs::read_to_string(fixture.config())?;
+    assert!(
+        after.contains("# keep trailing comment"),
+        "trailing comment lost:\n{after}"
+    );
+    assert!(
+        after.contains("# keep ceiling note"),
+        "ceiling comment lost:\n{after}"
+    );
+    assert!(
+        after.contains("\r\n") && !after.replace("\r\n", "").contains('\n'),
+        "CRLF not preserved"
+    );
     Ok(())
 }

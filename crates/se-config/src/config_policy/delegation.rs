@@ -320,7 +320,14 @@ impl DelegationConfig {
     }
 
     pub fn require_allowed(&self, provider: Provider, profile: &str) -> Result<()> {
-        require_listed("allow", "agent", &self.allow, provider, profile)
+        require_listed(
+            "allow",
+            "agent",
+            &self.allow,
+            &self.allow_source,
+            provider,
+            profile,
+        )
     }
 
     /// A paired machine's worker pair, checked only against `remote_allow`.
@@ -329,6 +336,7 @@ impl DelegationConfig {
             "remote_allow",
             "remote",
             &self.remote_allow,
+            &self.remote_allow_source,
             provider,
             profile,
         )
@@ -445,6 +453,7 @@ fn require_listed(
     field: &str,
     who: &str,
     list: &[DelegationAllowEntry],
+    source: &[AllowItem],
     provider: Provider,
     profile: &str,
 ) -> Result<()> {
@@ -465,11 +474,22 @@ fn require_listed(
         "{{ provider = \"{name}\", profile = \"{profile}\" }} under [delegation].{field} in config.toml"
     );
     let next_step = if valid_profile_name(profile) {
-        // The command replaces the list, so it repeats every current pair.
-        let mut pairs: Vec<String> = list
-            .iter()
-            .map(|entry| format!("{}:{}", entry.provider.registration().id, entry.profile))
-            .collect();
+        // The command replaces the list, so preserve existing shorthands and explicit pairs.
+        let mut pairs: Vec<String> = if source.is_empty() {
+            list.iter()
+                .map(|entry| format!("{}:{}", entry.provider.registration().id, entry.profile))
+                .collect()
+        } else {
+            source
+                .iter()
+                .map(|item| match item {
+                    AllowItem::Shorthand(name) => name.clone(),
+                    AllowItem::Explicit(entry) => {
+                        format!("{}:{}", entry.provider.registration().id, entry.profile)
+                    }
+                })
+                .collect()
+        };
         pairs.push(format!("{name}:{profile}"));
         format!(
             "Owner: run `se config set delegation.{field} {}` from your own terminal (or add {table}), then retry.",

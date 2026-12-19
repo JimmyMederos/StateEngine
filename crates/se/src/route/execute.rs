@@ -157,6 +157,12 @@ fn dispatch_with_cold_recovery(
             {
                 return super::doctor::uninitialized(cx, &op);
             }
+            setup::Setup::Absent(_) if matches!(op, AnyOp::ConfigList(_)) => {
+                if let AnyOp::ConfigList(input) = op {
+                    return super::home_config::list_config_without_store(cx, input);
+                }
+                return Err(setup::required(cx));
+            }
             setup::Setup::Absent(_) => {
                 return Err(setup::required(cx));
             }
@@ -292,6 +298,11 @@ fn route_without_store(
     }
     if let AnyOp::DelegationSet(input) = op {
         return super::home_config::set_delegation(cx, input).map(ControlFlow::Break);
+    }
+    if matches!(&op, AnyOp::ConfigGet(input) if input.key.starts_with("delegation."))
+        && let AnyOp::ConfigGet(input) = op
+    {
+        return super::home_config::get_delegation(cx, input).map(ControlFlow::Break);
     }
     if let AnyOp::HarnessList(_) = op {
         return super::harness_setup::list(cx).map(ControlFlow::Break);

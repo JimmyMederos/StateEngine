@@ -194,11 +194,11 @@ pub(super) fn publish_bytes(
 /// `se config set delegation.KEY VALUE`: validate the whole edited file, then
 /// publish it under the home lease, or forward to the live host.
 pub(super) fn set_delegation(cx: &Bootstrap, input: DelegationSet) -> Result<AnyOutput> {
+    if cx.selections.act_as.is_some() {
+        se_core::external_seat::check_operation("config.delegation_set")?;
+    }
     input.validate()?;
-    let path = match &cx.config.origin {
-        Origin::File(path) => path.clone(),
-        Origin::BuiltIn => cx.home.join("config.toml"),
-    };
+    let path = home_bound_config_path(cx)?;
     let observed_owner = authorize(cx, None, "config.set")?;
     let Some(lease) = try_exclusive_home(cx)? else {
         return forward_live(
@@ -292,4 +292,47 @@ pub(super) fn try_exclusive_home(cx: &Bootstrap) -> Result<Option<DirectLease>> 
         mode: LeaseMode::DirectClient,
     };
     DirectLease::acquire_setup(files, identity).map_err(|e| store_error(&e))
+}
+
+/// Bind delegation policy edits to the selected home's own `config.toml` so
+/// owner inventory checks, lease ownership, live-host reload and file
+/// publication never span two different state homes.
+fn home_bound_config_path(cx: &Bootstrap) -> Result<std::path::PathBuf> {
+    let home_config = cx.home.join("config.toml");
+    let (selected, explicit) = crate::bootstrap::configuration_path(&cx.home)?;
+    if explicit && selected != home_config {
+        return Err(SeError::new(Detail::ConfigurationInvalid(
+            se_types::details::ConfigurationInvalid {
+                subject: "SE_CONFIG".into(),
+                reason: format!(
+                    "SE_CONFIG points to {}, outside state home {}",
+                    selected.display(),
+                    cx.home.display()
+                ),
+                next_step: "Unset SE_CONFIG or select that file's state home with --home so owner authorization and lease custody match; nothing was written.".into(),
+            },
+        )));
+    }
+    Ok(home_config)
+}
+
+/// Answer `se config get delegation.*` after owner check, with or without a store or project.
+pub(super) fn get_delegation(cx: &Bootstrap, input: se_core::ops::ConfigGet) -> Result<AnyOutput> {
+    authorize(cx, None, "config.get")?;
+    se_core::ops::config_listing::get_delegation(
+        &cx.config.value,
+        Some(&cx.config.origin.label()),
+        input,
+    )
+    .map(Into::into)
+}
+
+/// Answer `se config list` on an uninitialized home after owner check.
+pub(super) fn list_config_without_store(
+    cx: &Bootstrap,
+    input: se_core::ops::ConfigList,
+) -> Result<AnyOutput> {
+    authorize(cx, None, "config.list")?;
+    se_core::ops::config_listing::list(&cx.config.value, Some(&cx.config.origin.label()), input)
+        .map(Into::into)
 }

@@ -413,7 +413,7 @@ Registered: 86 operations (79 core, 7 Atlas), 41 MCP tools (39 core, 2 Atlas). P
 | `config.get` | config get | none | owner | read |
 | `config.set` | config set | none | either | write |
 | `harness.add` | harness add | none | owner | write |
-| `config.delegation_set` | none — Run `se config set delegation.allow|remote_allow|max_preset VALUE`; the owner CLI edits config.toml. | none | owner | write |
+| `config.delegation_set` | none — Run `se config set delegation.allow`, `delegation.remote_allow`, or `delegation.max_preset`; the owner CLI edits config.toml. | none | owner | write |
 | `harness.list` | harness list | none | either | read |
 | `config.list` | config list | none | owner | read |
 

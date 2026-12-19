@@ -1,5 +1,7 @@
-//! Owner edits of `[delegation]` in `config.toml`. One document edit keeps the
-//! owner's comments and layout, then the whole resulting configuration must
+//! Owner edits of `[delegation]` in `config.toml`. One document edit keeps
+//! surrounding sections, comments, trailing value comments and line endings
+//! (replacing a list replaces that list's items), then the whole resulting
+//! configuration must
 //! decode, validate and read back as exactly the requested change before
 //! anything is written. The owner CLI runs it under the home lease; while a
 //! host holds that lease the CLI forwards the call here instead.
@@ -76,8 +78,16 @@ pub fn edit(
             preset.map(|preset| Value::from(preset.name())),
         ),
     };
+    let crlf = text.contains("\r\n");
     set_field(&mut document, field, written, path)?;
-    let bytes = document.to_string();
+    let bytes = if crlf {
+        document
+            .to_string()
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n")
+    } else {
+        document.to_string()
+    };
     let updated: ConfigFile = toml::from_str(&bytes)
         .map_err(|e| scope::unreadable("edited configuration", &e.to_string()))?;
     // The observed file was valid, so a failure here is the value's own.
@@ -162,8 +172,15 @@ fn set_field(
             ))
         })?;
     match value {
-        Some(value) => {
-            table.insert(field, Item::Value(value));
+        Some(mut value) => {
+            if let Some(existing) = table.get_mut(field) {
+                if let Some(old_decor) = existing.as_value().map(|v| v.decor().clone()) {
+                    *value.decor_mut() = old_decor;
+                }
+                *existing = Item::Value(value);
+            } else {
+                table.insert(field, Item::Value(value));
+            }
         }
         None => {
             table.remove(field);
@@ -222,25 +239,45 @@ fn require_distinct_within_ceiling(
         ));
     }
     for entry in list {
-        let preset = updated
-            .resolve_profile(&entry.profile, entry.provider, true)?
-            .preset;
+        let resolved = updated.resolve_profile(&entry.profile, entry.provider, true)?;
+        if setting == DelegationSetting::RemoteAllow && resolved.bypass {
+            return Err(SeError::new(Detail::CapabilityInvalid(
+                details::CapabilityInvalid {
+                    subject: setting.key().into(),
+                    reason: format!(
+                        "{}:{} resolves to a bypass profile, which remote delegation never allows",
+                        entry.provider.id(),
+                        entry.profile,
+                    ),
+                    next_step: "Name a non-bypass profile such as default or locked for delegation.remote_allow; nothing was written.".into(),
+                },
+            )));
+        }
         updated
-            .require_within_max_preset(preset, setting.key())
+            .require_within_max_preset(resolved.preset, setting.key())
             .map_err(|_| {
+                let next_step = match (setting, resolved.preset) {
+                    (DelegationSetting::RemoteAllow, Preset::Full) => {
+                        "Name a narrower non-bypass profile (such as default or locked), or raise [delegation].max_preset to full with a non-bypass profile; nothing was written.".into()
+                    }
+                    (_, needed) => format!(
+                        "Name a narrower profile, or raise the ceiling first with `se config set delegation.max_preset {}`; nothing was written.",
+                        needed.name()
+                    ),
+                };
                 SeError::new(Detail::CapabilityInvalid(details::CapabilityInvalid {
                     subject: setting.key().into(),
                     reason: format!(
                         "{}:{} resolves to preset '{}', above [delegation].max_preset = '{}'",
                         entry.provider.id(),
                         entry.profile,
-                        preset.name(),
+                        resolved.preset.name(),
                         updated
                             .delegation
                             .max_preset
                             .map_or("none", Preset::name)
                     ),
-                    next_step: "Name a narrower profile, or raise the ceiling first with `se config set delegation.max_preset full`; nothing was written.".into(),
+                    next_step,
                 }))
             })?;
     }
@@ -353,9 +390,23 @@ fn set_blocking(
     input: DelegationSet,
 ) -> Result<DelegationSetOutput> {
     let _guard = live.lock_write()?;
-    let path = live
-        .file()?
-        .unwrap_or_else(|| state_dir.join("config.toml"));
+    let home_config = state_dir.join("config.toml");
+    if let Some(bound) = live.file()?
+        && bound != home_config
+    {
+        return Err(SeError::new(Detail::ConfigurationInvalid(
+            details::ConfigurationInvalid {
+                subject: "delegation configuration".into(),
+                reason: format!(
+                    "running host is bound to external configuration {}, outside state home {}",
+                    bound.display(),
+                    state_dir.display()
+                ),
+                next_step: "Restart the host using this home's config.toml, or edit the external SE_CONFIG file directly; nothing was written.".into(),
+            },
+        )));
+    }
+    let path = home_config;
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("delegation configuration", &e.to_string()))?;
     let (observed, prior) = load_observed_config(&mut pin)?;

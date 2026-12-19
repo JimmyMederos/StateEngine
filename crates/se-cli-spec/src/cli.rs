@@ -11,6 +11,7 @@ use se_types::{Cursor, Detail, IdempotencyKey, Result, SeError, details};
 use std::path::PathBuf;
 
 mod atlas;
+mod config;
 mod decode;
 mod help;
 pub use decode::{from_matches, from_matches_with_key};
