@@ -229,6 +229,7 @@ pub fn launch<R: Snapshot>(
             super::agent::delegated_write(configuration, Some(profile_revision), parent_profile)
         }),
         delegated_from: None,
+        remote_basis: None,
         input,
         owner,
         project: Named {

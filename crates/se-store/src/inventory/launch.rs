@@ -19,6 +19,22 @@ pub struct LaunchCandidate {
     pub agent_name: String,
     pub profile: Read<SavedLaunchProfile>,
     pub permission: Read<LaunchPermission>,
+    /// The saved profile under this machine's configuration, as its Owner
+    /// reviews it; the host resolves it from `saved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<se_types::remote::LaunchReview>,
+    /// The exact saved profile and revision behind `profile`; never sent.
+    #[serde(skip)]
+    pub saved: Option<(crate::Revision, crate::Profile)>,
+}
+
+impl LaunchCandidate {
+    /// Whether the Owner's consent is allowed and covers the current review.
+    /// Consent to an earlier profile or configuration needs a fresh allow.
+    pub fn consent_current(&self) -> bool {
+        matches!(&self.permission, Read::Present { value }
+            if value.allowed && value.reviewed.is_some() && value.reviewed == self.review)
+    }
 }
 
 /// Compare launch permission cursors in their wire inventory order. Historical
@@ -100,15 +116,18 @@ impl ReadPhase {
                     | EventBody::PrincipalRenamed { name, .. } => name,
                     _ => return Err(invalid("launch inventory principal metadata is unreadable")),
                 };
+                let mut saved = None;
                 let profile = match facts.profile {
                     Read::Present { value } => match value.current.body {
-                        EventBody::ProfileSaved { profile, .. } => Read::Present {
-                            value: SavedLaunchProfile {
+                        EventBody::ProfileSaved { profile, .. } => {
+                            let shown = SavedLaunchProfile {
                                 provider: profile.provider,
                                 permission: profile.permission,
-                                name: profile.named_profile,
-                            },
-                        },
+                                name: profile.named_profile.clone(),
+                            };
+                            saved = Some((value.revision, profile));
+                            Read::Present { value: shown }
+                        }
                         _ => {
                             return Err(invalid(
                                 "launch inventory saved profile metadata is unreadable",
@@ -133,6 +152,8 @@ impl ReadPhase {
                     project_name: facts.project_name,
                     agent_name,
                     profile,
+                    review: None,
+                    saved,
                 })
             })
             .collect::<StoreResult<Vec<_>>>()?;

@@ -3,6 +3,7 @@ mod authority;
 mod credential;
 mod delegate;
 mod handshake;
+mod launch_access;
 mod request;
 mod response;
 pub use crate::{RemoteDeviceId, RemoteGrantId, RemotePrincipalId};
@@ -10,6 +11,7 @@ pub use authority::*;
 pub use credential::*;
 pub use delegate::*;
 pub use handshake::*;
+pub use launch_access::*;
 pub use request::*;
 pub use response::*;
 

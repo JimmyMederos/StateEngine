@@ -67,7 +67,10 @@ fn show_targets(stdout: &mut impl Write, targets: &[LaunchCandidate]) -> io::Res
         let name =
             se_types::terminal::quoted(&format!("{} / {}", target.project_name, target.agent_name));
         let state = match &target.permission {
-            Read::Present { value } if value.allowed => "allowed",
+            Read::Present { .. } if target.consent_current() => "allowed",
+            Read::Present { value } if value.allowed => {
+                "allowed for an earlier profile or permissions; allow again before it can launch"
+            }
             Read::Present { .. } | Read::Absent { .. } => "not allowed",
             Read::Unreadable { .. } => "unreadable",
             Read::Unknown { .. } => "unknown",
@@ -79,12 +82,15 @@ fn show_targets(stdout: &mut impl Write, targets: &[LaunchCandidate]) -> io::Res
         ));
         writeln!(stdout, "   Target {}", address)?;
         match &target.profile {
-            Read::Present { value } => writeln!(
-                stdout,
-                "   Saved provider {:?}; permissions {}.",
-                value.provider,
-                permissions(&value.permission)
-            )?,
+            Read::Present { value } => {
+                writeln!(
+                    stdout,
+                    "   Saved provider {:?}; permissions {}.",
+                    value.provider,
+                    permissions(&value.permission)
+                )?;
+                show_review(stdout, target.review.as_ref())?;
+            }
             Read::Absent { .. } => writeln!(
                 stdout,
                 "   Saved launch profile is missing; save it before allowing launches."
@@ -117,6 +123,15 @@ fn choose_change(
         "revoke" => false,
         _ => return Ok(None),
     };
+    let reviewed = match (allowed, &target.review) {
+        (true, None) => {
+            return Err(io::Error::other(
+                "the destination cannot resolve this agent's permissions from its configuration; fix its config.toml before allowing launches",
+            ));
+        }
+        (true, review) => review.clone(),
+        (false, _) => None,
+    };
     let expected_revision = match &target.permission {
         Read::Present { value } => Some(value.revision.value.get()),
         Read::Absent { .. } => None,
@@ -131,7 +146,39 @@ fn choose_change(
         allowed,
         expected_revision,
         key: IdempotencyKey::new(uuid::Uuid::new_v4().to_string()).map_err(io::Error::other)?,
+        reviewed,
     }))
+}
+
+/// The effective permissions an allow covers, as the destination resolves them.
+fn show_review(
+    stdout: &mut impl Write,
+    review: Option<&se_types::remote::LaunchReview>,
+) -> io::Result<()> {
+    use se_types::remote::{LaunchPreset, LaunchSandbox};
+    let Some(review) = review else {
+        return writeln!(
+            stdout,
+            "   Effective permissions are unresolved on the destination; fix its configuration before allowing launches."
+        );
+    };
+    let sandbox = match review.access.sandbox {
+        LaunchSandbox::ReadOnly => "read only",
+        LaunchSandbox::WorkspaceWrite => "workspace writes",
+        LaunchSandbox::FullAccess => "full access",
+    };
+    let preset = match review.preset {
+        LaunchPreset::Locked => "locked",
+        LaunchPreset::Default => "default",
+        LaunchPreset::Full => "full",
+    };
+    let on = |enabled: bool| if enabled { "on" } else { "off" };
+    writeln!(
+        stdout,
+        "   Effective: {sandbox}; network {}; Git writes {}; preset {preset}.",
+        on(review.access.network),
+        on(review.access.git_write)
+    )
 }
 fn permissions(value: &se_store::PermissionProfile) -> &'static str {
     match value {

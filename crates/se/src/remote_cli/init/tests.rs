@@ -1,4 +1,6 @@
+use super::consent::*;
 use super::*;
+use se_store::remote::LaunchCandidate;
 type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 
 #[test]
@@ -240,4 +242,66 @@ fn validate_agent_name_rejects_shell_metacharacters() {
     ] {
         assert!(validate_agent_name(bad).is_err(), "must refuse {bad:?}");
     }
+}
+
+fn reviewed(network: bool) -> se_types::remote::LaunchReview {
+    use se_types::remote::{LaunchAccess, LaunchPreset, LaunchReview, LaunchSandbox};
+    LaunchReview {
+        profile: 1,
+        access: LaunchAccess {
+            sandbox: LaunchSandbox::WorkspaceWrite,
+            network,
+            git_write: false,
+        },
+        preset: LaunchPreset::Default,
+        digest: format!("digest-{network}"),
+    }
+}
+
+fn candidate(
+    allowed: bool,
+    shown: Option<se_types::remote::LaunchReview>,
+) -> Result<LaunchCandidate> {
+    let target = target(1)?;
+    Ok(LaunchCandidate {
+        permission: Read::Present {
+            value: se_store::remote::LaunchPermission {
+                grant: se_types::RemoteGrantId::from_parts(1, [1; 10])?,
+                target: target.clone(),
+                allowed,
+                revision: se_store::Revision {
+                    value: std::num::NonZeroU64::MIN,
+                },
+                reviewed: shown,
+            },
+        },
+        target,
+        project_name: "fixture".into(),
+        agent_name: "worker".into(),
+        profile: Read::Absent {
+            checked: "fixture".into(),
+        },
+        review: Some(reviewed(true)),
+        saved: None,
+    })
+}
+
+/// Protects: init never reports consent active when it covers an earlier
+/// profile or permissions, which the destination writer refuses to launch.
+#[test]
+fn init_renews_consent_given_to_an_earlier_review() -> Check {
+    for (shown, why) in [
+        (Some(reviewed(false)), "consent to earlier permissions"),
+        (None, "consent recorded before reviews"),
+    ] {
+        let allow = needed_allow(&candidate(true, shown)?)?
+            .ok_or(format!("init reported {why} as active"))?;
+        assert_eq!(allow.outcome, Consent::Renewed, "{why}");
+        assert_eq!(allow.reviewed, reviewed(true), "{why}");
+        assert_eq!(allow.expected_revision, Some(1), "{why}");
+    }
+    let revoked = needed_allow(&candidate(false, None)?)?.ok_or("revoked consent is active")?;
+    assert_eq!(revoked.outcome, Consent::Granted);
+    assert!(needed_allow(&candidate(true, Some(reviewed(true)))?)?.is_none());
+    Ok(())
 }

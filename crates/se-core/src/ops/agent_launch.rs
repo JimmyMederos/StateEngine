@@ -208,6 +208,8 @@ pub struct LaunchPlan {
     pub remote: Option<se_types::remote::RemoteAttribution>,
     /// A remote delegated worker's anchor, whose consent admits this start.
     pub delegated_from: Option<se_types::remote::RemoteTarget>,
+    /// What a remote launch was planned against, for the writer to recheck.
+    pub remote_basis: Option<se_store::remote::LaunchBasis>,
     pub input: AgentLaunch,
     pub project: Named<ProjectId>,
     pub owner: se_types::HumanId,

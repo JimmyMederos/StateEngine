@@ -175,6 +175,9 @@ pub struct DelegateStartPlan {
 pub struct RemoteDelegation {
     pub anchor: se_types::remote::RemoteTarget,
     pub attribution: se_types::remote::RemoteAttribution,
+    /// The anchor's review under this machine's configuration, which its
+    /// Owner's consent must cover.
+    pub review: se_types::remote::LaunchReview,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

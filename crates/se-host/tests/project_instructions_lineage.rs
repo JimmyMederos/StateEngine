@@ -197,16 +197,20 @@ impl Store {
         let connect = SecurityTransition::Connect {
             grant: Box::new(grant),
         };
+        self.save_profile(agent)?;
+        let reader = present(SqliteFactory::open_reader(&self.f.options)?)?;
+        let (revision, profile) = reader.read_phase()?.remote_launch_profile(&target)?;
+        let review = se_core::remote::launch_review(&self.configuration, revision, &profile)?;
         let allow = SecurityTransition::LaunchPermission {
             change: LaunchPermissionChange {
                 grant: caller.grant.clone(),
                 target: target.clone(),
                 allowed: true,
                 expected: None,
+                reviewed: Some(review.clone()),
             },
         };
         let security = |transition| vec![EventBody::RemoteSecurity { transition }];
-        self.save_profile(agent)?;
         for (name, transition) in [("connect", connect), ("allow", allow)] {
             let mut batch = self
                 .f
@@ -239,6 +243,10 @@ impl Store {
             attribution: caller.clone(),
             details: None,
             delegated_from: None,
+            basis: Some(Box::new(se_store::remote::LaunchBasis {
+                review,
+                child: None,
+            })),
         };
         let admission = self.f.admission(
             Scope::Project(self.f.project.clone()),

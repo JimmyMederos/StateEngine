@@ -8,7 +8,7 @@ use se_core::{commit::Cx, remote::admit_source_launch};
 use se_store::*;
 use se_types::{
     Detail, IdempotencyKey,
-    remote::{LaunchCeiling, RemoteLaunch, RemoteTarget},
+    remote::{LaunchAccess, LaunchSandbox, RemoteLaunch, RemoteTarget},
 };
 #[path = "../../se-store/tests/support/store_fixture.rs"]
 mod fixture;
@@ -30,7 +30,7 @@ fn admit(
         resume: None,
         idempotency_key: IdempotencyKey::new(format!("source-launch-{}", serial()))?,
         // A caller cannot choose its own ceiling.
-        ceiling: Some(LaunchCeiling::WorkspaceWrite),
+        ceiling: Some(access(LaunchSandbox::WorkspaceWrite, true, true)),
     };
     let mut read = direct.snapshot(scope.clone())?;
     let admitted = admit_source_launch(
@@ -45,11 +45,19 @@ fn admit(
     Ok(admitted.map(|()| request))
 }
 
+fn access(sandbox: LaunchSandbox, network: bool, git_write: bool) -> LaunchAccess {
+    LaunchAccess {
+        sandbox,
+        network,
+        git_write,
+    }
+}
+
 fn save_caller(
     direct: &mut SqliteDirect,
     lease: &dyn RuntimeLease,
     f: &Fixture,
-    permission: PermissionProfile,
+    (named_profile, permission): (&str, PermissionProfile),
     expected: Expected,
 ) -> Check {
     direct.append(
@@ -60,7 +68,7 @@ fn save_caller(
                 agent: f.a.clone(),
                 profile: Profile {
                     provider: Provider::Claude,
-                    named_profile: "default".into(),
+                    named_profile: named_profile.into(),
                     permission,
                     provider_settings: Default::default(),
                     harness: None,
@@ -131,7 +139,7 @@ fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
         &mut direct,
         &*lease,
         &f,
-        PermissionProfile::WorkspaceWrite,
+        ("default", PermissionProfile::WorkspaceWrite),
         Expected::Absent,
     )?;
     grant_create(&mut direct, &*lease, &f)?;
@@ -153,7 +161,7 @@ fn a_saved_agent_needs_its_create_grant_to_launch_remotely() -> Check {
         &mut direct,
         &*lease,
         &f,
-        PermissionProfile::WorkspaceWrite,
+        ("default", PermissionProfile::WorkspaceWrite),
         Expected::Absent,
     )?;
     let refused = admit(&direct, &f, f.self_scope(&f.a), &config)?
@@ -175,16 +183,18 @@ fn the_source_stamps_its_callers_ceiling_below_full_access_and_max_preset() -> C
     let (mut direct, lease) = f.direct()?;
     let mut config = ConfigFile::default();
     grant_create(&mut direct, &*lease, &f)?;
+    let full = access(LaunchSandbox::WorkspaceWrite, true, true);
     for (saved, (permission, ceiling)) in [
-        (PermissionProfile::ReadOnly, LaunchCeiling::ReadOnly),
+        (
+            PermissionProfile::ReadOnly,
+            access(LaunchSandbox::ReadOnly, false, false),
+        ),
         (
             PermissionProfile::WorkspaceWrite,
-            LaunchCeiling::WorkspaceWrite,
+            access(LaunchSandbox::WorkspaceWrite, false, false),
         ),
-        (
-            PermissionProfile::NamedFullBypass,
-            LaunchCeiling::WorkspaceWrite,
-        ),
+        // Like local delegation, full bypass passes on network and Git writes.
+        (PermissionProfile::NamedFullBypass, full),
     ]
     .into_iter()
     .enumerate()
@@ -193,13 +203,57 @@ fn the_source_stamps_its_callers_ceiling_below_full_access_and_max_preset() -> C
             0 => Expected::Absent,
             n => revision(u64::try_from(n)?)?,
         };
-        save_caller(&mut direct, &*lease, &f, permission, expected)?;
+        save_caller(&mut direct, &*lease, &f, ("default", permission), expected)?;
         let admitted = admit(&direct, &f, f.self_scope(&f.a), &config)??;
         assert_eq!(admitted.ceiling, Some(ceiling), "caller {permission:?}");
     }
     config.delegation.max_preset = Some(Preset::Locked);
     let capped = admit(&direct, &f, f.self_scope(&f.a), &config)??;
-    assert_eq!(capped.ceiling, Some(LaunchCeiling::ReadOnly));
+    assert_eq!(
+        capped.ceiling,
+        Some(access(LaunchSandbox::ReadOnly, true, true))
+    );
+    Ok(())
+}
+
+/// Protects: an offline caller, or one without Git writes, stamps a ceiling
+/// that denies both, as its resolved profile grants them.
+#[test]
+fn the_source_ceiling_carries_its_callers_network_and_git_writes() -> Check {
+    use se_config::config_policy::Profile as ConfigProfile;
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    let mut config = ConfigFile::default();
+    let workspace = ConfigProfile::for_preset(Preset::Default);
+    for (name, network, git_write) in [("online", true, false), ("git", false, true)] {
+        let profile = ConfigProfile {
+            network,
+            git_write,
+            ..workspace.clone()
+        };
+        config.profiles.insert(name.into(), profile);
+    }
+    grant_create(&mut direct, &*lease, &f)?;
+    for (saved, (named, ceiling)) in [
+        (
+            "default",
+            access(LaunchSandbox::WorkspaceWrite, false, false),
+        ),
+        ("online", access(LaunchSandbox::WorkspaceWrite, true, false)),
+        ("git", access(LaunchSandbox::WorkspaceWrite, false, true)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = match saved {
+            0 => Expected::Absent,
+            n => revision(u64::try_from(n)?)?,
+        };
+        let profile = (named, PermissionProfile::WorkspaceWrite);
+        save_caller(&mut direct, &*lease, &f, profile, expected)?;
+        let admitted = admit(&direct, &f, f.self_scope(&f.a), &config)??;
+        assert_eq!(admitted.ceiling, Some(ceiling), "caller {named}");
+    }
     Ok(())
 }
 

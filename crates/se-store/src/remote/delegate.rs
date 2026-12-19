@@ -27,7 +27,14 @@ pub(crate) fn validate_create(
     if info.schema_version < 17 || batch.request.is_none() || batch.events.len() != 3 {
         return Err(denied());
     }
-    super::launch::consented(c, batch, info, now, &record.attribution, &record.anchor)?;
+    super::launch::consented(
+        c,
+        batch,
+        info,
+        now,
+        (&record.attribution, &record.anchor),
+        record.review.as_ref(),
+    )?;
     launch_permission::require_saved_target(c, &record.anchor)?;
     let anchor = principal_key(c, &record.anchor.project, &record.anchor.agent)?;
     let (ephemeral, retired, anchor_owner): (bool, bool, Vec<u8>) = c
@@ -198,25 +205,26 @@ fn saved_permission(
     info: &StoreInfo,
     target: &RemoteTarget,
 ) -> StoreResult<PermissionProfile> {
-    Ok(saved_profile(c, info, target)?.permission)
+    Ok(saved_profile(c, info, target)?.1.permission)
 }
 
-/// `target`'s current saved profile.
+/// `target`'s current saved profile and its revision.
 pub(super) fn saved_profile(
     c: &Connection,
     info: &StoreInfo,
     target: &RemoteTarget,
-) -> StoreResult<Profile> {
+) -> StoreResult<(Revision, Profile)> {
     let (project, agent) = principal_key(c, &target.project, &target.agent)?;
-    let seq: i64 = c
+    let (revision, seq): (i64, i64) = c
         .query_row(
-            "SELECT last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+            "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
             rusqlite::params![project, agent],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql)?;
+    let revision = crate::codec::revision(u64::try_from(revision).map_err(invalid)?)?;
     match crate::codec::event::load_event(c, seq, info)?.body {
-        EventBody::ProfileSaved { profile, .. } => Ok(profile),
+        EventBody::ProfileSaved { profile, .. } => Ok((revision, profile)),
         _ => Err(denied()),
     }
 }

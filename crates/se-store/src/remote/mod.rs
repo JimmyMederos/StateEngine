@@ -6,6 +6,7 @@ pub(crate) use delegate::{apply as apply_delegate, validate_create as validate_d
 mod launch;
 mod launch_continue;
 mod launch_permission;
+pub use launch_permission::launch_review;
 mod model;
 pub(crate) use launch::{
     apply as apply_launch, target_owned as launch_target_owned, validate_launch,

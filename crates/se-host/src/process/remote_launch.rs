@@ -84,6 +84,10 @@ impl LaunchCoordinator {
             Ok(mut launch) => {
                 launch.remote = Some(origin.attribution);
                 launch.delegated_from = Some(origin.anchor);
+                launch.remote_basis = Some(se_store::remote::LaunchBasis {
+                    review: origin.review,
+                    child: None,
+                });
                 self.launch_remote_admitted(launch, admission.clone(), permit, deadline)
                     .await
             }

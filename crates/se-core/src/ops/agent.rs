@@ -257,35 +257,46 @@ pub fn require_within_parent_preset(
             },
         )));
     }
-    if parent.permission != PermissionProfile::NamedFullBypass {
-        let parent_resolved = configuration
-            .resolve_profile(&parent.named_profile, parent.provider.into(), true)
-            .ok()
-            .filter(|resolved| permission_of(resolved) <= parent.permission);
-        let parent_network = parent_resolved.as_ref().is_some_and(|p| p.network);
-        let parent_git = parent_resolved.is_some()
-            && configuration
-                .profiles
-                .get(&parent.named_profile)
-                .is_some_and(|p| p.git_write);
-        let child_git = configuration
-            .profiles
-            .get(child_named_profile)
-            .is_some_and(|p| p.git_write);
-        if (child.network && !parent_network) || (child_git && !parent_git) {
-            return Err(SeError::new(Detail::CapabilityInvalid(
-                details::CapabilityInvalid {
-                    subject: "delegation".into(),
-                    reason: format!(
-                        "delegated agent profile '{}' enables network or git write beyond parent agent's profile",
-                        child_named_profile
-                    ),
-                    next_step: "Choose a profile no broader than the parent's, or widen the parent as Owner.".into(),
-                },
-            )));
-        }
+    let (parent_network, parent_git) = parent_network_and_git(configuration, parent);
+    let child_git = configuration
+        .profiles
+        .get(child_named_profile)
+        .is_some_and(|p| p.git_write);
+    if (child.network && !parent_network) || (child_git && !parent_git) {
+        return Err(SeError::new(Detail::CapabilityInvalid(
+            details::CapabilityInvalid {
+                subject: "delegation".into(),
+                reason: format!(
+                    "delegated agent profile '{}' enables network or git write beyond parent agent's profile",
+                    child_named_profile
+                ),
+                next_step:
+                    "Choose a profile no broader than the parent's, or widen the parent as Owner."
+                        .into(),
+            },
+        )));
     }
     Ok(())
+}
+
+/// Whether `parent` may give a delegated child network access and Git
+/// metadata writes: a full-bypass parent may, any other only as far as its own
+/// resolved profile grants them.
+pub(crate) fn parent_network_and_git(configuration: &ConfigFile, parent: &Profile) -> (bool, bool) {
+    if parent.permission == PermissionProfile::NamedFullBypass {
+        return (true, true);
+    }
+    let parent_resolved = configuration
+        .resolve_profile(&parent.named_profile, parent.provider.into(), true)
+        .ok()
+        .filter(|resolved| permission_of(resolved) <= parent.permission);
+    let network = parent_resolved.as_ref().is_some_and(|p| p.network);
+    let git = parent_resolved.is_some()
+        && configuration
+            .profiles
+            .get(&parent.named_profile)
+            .is_some_and(|p| p.git_write);
+    (network, git)
 }
 
 /// Resolve the launch profile for a new or delegated agent.

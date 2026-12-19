@@ -50,6 +50,7 @@ impl Service {
         let se_core::ops::delegate::RemoteDelegation {
             anchor,
             attribution,
+            ..
         } = plan.remote.clone().ok_or_else(|| {
             SeError::invalid("remote delegate", "the planned authenticated origin")
         })?;

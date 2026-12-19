@@ -1,7 +1,9 @@
 //! Destination planning of an agent-initiated `remote.launch` of a saved agent:
 //! the target must be a non-external pair in `[delegation].remote_allow`,
 //! within `max_preset`, below full access, and no broader than the source's
-//! stamped ceiling. The Owner's own launch keeps its consent-only admission.
+//! stamped ceiling in sandbox, network or Git writes. The Owner's own launch
+//! keeps its consent-only admission. Every plan carries the target's review
+//! under the configuration it was planned with, for the writer to recheck.
 #![cfg(any(target_os = "linux", windows))]
 use se_config::config_policy::{
     ConfigFile, DelegationAllowEntry, Preset, Profile as ConfigProfile, Provider as ConfigProvider,
@@ -9,17 +11,18 @@ use se_config::config_policy::{
 use se_core::{
     commit::Cx,
     dispatch::{CallFacts, Kernel},
-    remote::{authorize_launch, plan_launch},
+    remote::{authorize_launch, launch_review, plan_launch},
 };
 use se_store::{
-    remote::{GRANT_INACTIVITY_US, GrantRecord, GrantState, LaunchPermission},
+    remote::{GRANT_INACTIVITY_US, GrantRecord, GrantState, LaunchBasis, LaunchPermission},
     *,
 };
 use se_types::{
     Generation, IdempotencyKey, RemoteDeviceId, RemoteGrantId, RemotePrincipalId, SessionId,
     remote::{
-        CredentialDigest, LaunchCeiling, RemoteAttribution, RemoteHostId, RemoteLaunch,
-        RemoteScope, RemoteSourceSession, RemoteSubject, RemoteTarget, RemoteVerb,
+        CredentialDigest, LaunchAccess, LaunchReview, LaunchSandbox, RemoteAttribution,
+        RemoteHostId, RemoteLaunch, RemoteScope, RemoteSourceSession, RemoteSubject, RemoteTarget,
+        RemoteVerb,
     },
 };
 #[path = "../../se-store/tests/support/store_fixture.rs"]
@@ -35,6 +38,8 @@ struct Destination {
     grant: GrantRecord,
     target: RemoteTarget,
     now: i64,
+    /// What the Owner was shown and allowed.
+    reviewed: LaunchReview,
 }
 
 fn now_us() -> Boxed<i64> {
@@ -58,8 +63,9 @@ fn kernel(now: i64) -> Boxed<Kernel> {
     })?)
 }
 
-/// Remote delegation admits every preset for Claude, so each refusal below
-/// comes from the rule under test rather than a missing allowlist entry.
+/// Remote delegation admits every preset for Claude, and workspace profiles
+/// with network access or Git writes, so each refusal below comes from the
+/// rule under test rather than a missing allowlist entry.
 fn remote_config() -> ConfigFile {
     let mut config = ConfigFile::default();
     for preset in [Preset::Locked, Preset::Full] {
@@ -67,7 +73,16 @@ fn remote_config() -> ConfigFile {
             .profiles
             .insert(preset.name().into(), ConfigProfile::for_preset(preset));
     }
-    config.delegation.remote_allow = ["locked", "default", "full"]
+    let workspace = ConfigProfile::for_preset(Preset::Default);
+    for (name, network, git_write) in [("online", true, false), ("git", false, true)] {
+        let profile = ConfigProfile {
+            network,
+            git_write,
+            ..workspace.clone()
+        };
+        config.profiles.insert(name.into(), profile);
+    }
+    config.delegation.remote_allow = ["locked", "default", "full", "online", "git"]
         .into_iter()
         .map(|profile| DelegationAllowEntry {
             provider: ConfigProvider::Claude,
@@ -108,22 +123,27 @@ impl Destination {
             project: f.project.clone(),
             agent: f.b.clone(),
         };
+        let profile = Profile {
+            provider: Provider::Claude,
+            named_profile: named_profile.into(),
+            permission,
+            provider_settings: Default::default(),
+            harness: None,
+            model: None,
+            effort: None,
+            external,
+        };
+        let first = Revision {
+            value: std::num::NonZeroU64::MIN,
+        };
+        let reviewed = launch_review(&remote_config(), first, &profile)?;
         direct.append(
             f.batch(
                 f.owner_project(),
                 Some(request("destination-profile")?),
                 vec![EventBody::ProfileSaved {
                     agent: f.b.clone(),
-                    profile: Profile {
-                        provider: Provider::Claude,
-                        named_profile: named_profile.into(),
-                        permission,
-                        provider_settings: Default::default(),
-                        harness: None,
-                        model: None,
-                        effort: None,
-                        external,
-                    },
+                    profile,
                     expected: Expected::Absent,
                 }],
             )?,
@@ -171,6 +191,7 @@ impl Destination {
                                 target: target.clone(),
                                 allowed: true,
                                 expected: None,
+                                reviewed: Some(reviewed.clone()),
                             },
                         },
                     },
@@ -185,6 +206,7 @@ impl Destination {
             grant,
             target,
             now,
+            reviewed,
         })
     }
 
@@ -213,12 +235,13 @@ impl Destination {
         })
     }
 
+    /// The basis the writer will recheck, once planning admits the launch.
     fn plan(
         &self,
         config: &ConfigFile,
         agent: bool,
-        ceiling: Option<LaunchCeiling>,
-    ) -> Boxed<se_types::Result<()>> {
+        ceiling: Option<LaunchAccess>,
+    ) -> Boxed<se_types::Result<Option<LaunchBasis>>> {
         let permission = LaunchPermission {
             grant: self.grant.grant.clone(),
             target: self.target.clone(),
@@ -226,6 +249,7 @@ impl Destination {
             revision: Revision {
                 value: std::num::NonZeroU64::MIN,
             },
+            reviewed: Some(self.reviewed.clone()),
         };
         let admitted = authorize_launch(self.grant.clone(), &self.target, permission, self.now)?;
         let admission = self.f.admission(
@@ -254,12 +278,12 @@ impl Destination {
             },
         );
         read.close()?;
-        Ok(planned.map(drop))
+        Ok(planned.map(|plan| plan.remote_basis))
     }
 }
 
 /// The refusal names the rule that refused it.
-fn refused(planned: se_types::Result<()>, why: &str, names: &str) -> Check {
+fn refused<T>(planned: se_types::Result<T>, why: &str, names: &str) -> Check {
     let error = planned.err().ok_or(format!("admitted {why}"))?;
     let message = error.body.message();
     assert!(
@@ -269,7 +293,15 @@ fn refused(planned: se_types::Result<()>, why: &str, names: &str) -> Check {
     Ok(())
 }
 
-const WIDE: Option<LaunchCeiling> = Some(LaunchCeiling::WorkspaceWrite);
+const fn ceiling(sandbox: LaunchSandbox, network: bool, git_write: bool) -> Option<LaunchAccess> {
+    Some(LaunchAccess {
+        sandbox,
+        network,
+        git_write,
+    })
+}
+
+const WIDE: Option<LaunchAccess> = ceiling(LaunchSandbox::WorkspaceWrite, true, true);
 
 #[test]
 fn an_agent_cannot_launch_a_saved_pair_outside_remote_allow() -> Check {
@@ -301,7 +333,7 @@ fn an_agent_cannot_launch_full_access_or_beyond_its_ceiling_or_max_preset() -> C
 
     let write = Destination::new("default", PermissionProfile::WorkspaceWrite, false)?;
     refused(
-        write.plan(&config, true, Some(LaunchCeiling::ReadOnly))?,
+        write.plan(&config, true, ceiling(LaunchSandbox::ReadOnly, true, true))?,
         "a target broader than the calling agent",
         "broader than the calling agent",
     )?;
@@ -318,7 +350,70 @@ fn an_agent_cannot_launch_full_access_or_beyond_its_ceiling_or_max_preset() -> C
     )?;
 
     let locked = Destination::new("locked", PermissionProfile::ReadOnly, false)?;
-    locked.plan(&config, true, Some(LaunchCeiling::ReadOnly))??;
+    let offline = ceiling(LaunchSandbox::ReadOnly, false, false);
+    locked.plan(&config, true, offline)??;
+    Ok(())
+}
+
+/// Protects: an offline agent, or one without Git writes, cannot start a
+/// destination agent whose profile grants either, as local delegation refuses.
+#[test]
+fn an_agent_cannot_launch_network_or_git_writes_beyond_its_ceiling() -> Check {
+    let config = remote_config();
+    let online = Destination::new("online", PermissionProfile::WorkspaceWrite, false)?;
+    let git = Destination::new("git", PermissionProfile::WorkspaceWrite, false)?;
+    let offline = ceiling(LaunchSandbox::WorkspaceWrite, false, true);
+    let no_git = ceiling(LaunchSandbox::WorkspaceWrite, true, false);
+    for (target, limit, why) in [
+        (
+            &online,
+            offline,
+            "an offline agent launching network access",
+        ),
+        (&git, no_git, "an agent without Git writes launching them"),
+    ] {
+        refused(
+            target.plan(&config, true, limit)?,
+            why,
+            "network access or Git writes",
+        )?;
+        target.plan(&config, true, WIDE)??;
+    }
+    // The planned limits are the ones the writer rechecks.
+    let basis = online
+        .plan(&config, true, WIDE)??
+        .ok_or("a planned agent launch carries no basis")?;
+    let child = basis.child.ok_or("an agent launch carries no limits")?;
+    assert_eq!(child.ceiling, WIDE.ok_or("wide ceiling")?);
+    assert!(basis.review.access.network);
+    Ok(())
+}
+
+/// Protects: the plan reviews the target under the configuration it was
+/// planned with, so the writer can refuse consent given before a change.
+#[test]
+fn a_plan_reviews_the_target_under_its_current_configuration() -> Check {
+    let d = Destination::new("default", PermissionProfile::WorkspaceWrite, false)?;
+    let config = remote_config();
+    let basis = d
+        .plan(&config, false, None)??
+        .ok_or("a planned Owner launch carries no basis")?;
+    assert_eq!(basis.review, d.reviewed);
+    assert!(basis.child.is_none(), "the Owner's launch has no ceiling");
+    let mut drifted = remote_config();
+    let networked = ConfigProfile {
+        network: true,
+        ..ConfigProfile::for_preset(Preset::Default)
+    };
+    drifted.profiles.insert("default".into(), networked);
+    let basis = d
+        .plan(&drifted, false, None)??
+        .ok_or("a planned Owner launch carries no basis")?;
+    assert_ne!(
+        basis.review, d.reviewed,
+        "consent covers a changed configuration"
+    );
+    assert!(basis.review.access.network);
     Ok(())
 }
 

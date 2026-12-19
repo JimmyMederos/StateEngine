@@ -114,6 +114,10 @@ fn grant(h: &Harness) -> Result<GrantRecord, Box<dyn std::error::Error>> {
     };
     let admission =
         h.f.admission(Scope::Registry, Actor::Human(h.f.owner.clone()));
+    let reviewed = current_review(
+        &present(SqliteFactory::open_reader(&h.f.options)?)?,
+        &target,
+    )?;
     h.commit(h.f.batch(
         admission,
         Some(request("selection-grant")?),
@@ -130,12 +134,33 @@ fn grant(h: &Harness) -> Result<GrantRecord, Box<dyn std::error::Error>> {
                         target,
                         allowed: true,
                         expected: None,
+                        reviewed: Some(reviewed),
                     },
                 },
             },
         ],
     )?)?;
     Ok(g)
+}
+
+/// The review an Owner is shown for `target`'s current saved profile.
+fn current_review(
+    reader: &SqliteReader,
+    target: &se_types::remote::RemoteTarget,
+) -> Result<se_types::remote::LaunchReview, Box<dyn std::error::Error>> {
+    use se_types::remote::{LaunchAccess, LaunchPreset, LaunchSandbox};
+    let (revision, profile) = reader.read_phase()?.remote_launch_profile(target)?;
+    let access = LaunchAccess {
+        sandbox: LaunchSandbox::WorkspaceWrite,
+        network: false,
+        git_write: false,
+    };
+    Ok(se_store::remote::launch_review(
+        revision,
+        &profile,
+        access,
+        LaunchPreset::Default,
+    )?)
 }
 
 fn remote(
@@ -159,6 +184,7 @@ fn remote(
         revision: Revision {
             value: std::num::NonZeroU64::MIN,
         },
+        reviewed: None,
     };
     let admitted = se_core::remote::authorize_launch(g.clone(), &target, permission, now)?;
     let admission = h.f.admission(

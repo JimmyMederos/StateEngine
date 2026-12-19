@@ -153,7 +153,8 @@ pub fn plan_delegate<R: Snapshot>(
             next_step: "Ask the destination Owner to allow a saved agent with se remote permissions --name <saved-alias> --launch in a terminal.".into(),
         })));
     }
-    let saved = saved_profile(cx, &anchor.agent)?;
+    let (saved, revision) = crate::ops::agent::caller_profile(&anchor.agent, cx)?;
+    let review = super::launch::launch_review(configuration, revision, &saved)?;
     let inherited_profile = inherited_remote_profile(configuration, &saved)?;
     let request = DelegateStart {
         task: input.task,
@@ -169,6 +170,7 @@ pub fn plan_delegate<R: Snapshot>(
     let origin = RemoteDelegation {
         anchor: anchor.clone(),
         attribution,
+        review,
     };
     let plan = plan_worker(
         kernel,

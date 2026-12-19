@@ -21,6 +21,16 @@ impl Security {
             .read(|phase| phase.remote_launch_candidates(grant, after, 4))
     }
 
+    /// The saved profile an Owner's launch allow must have reviewed.
+    pub fn launch_profile(
+        &self,
+        owner: VerifiedLocalOwner,
+        target: &RemoteTarget,
+    ) -> Result<(se_store::Revision, se_store::Profile)> {
+        self.owner(&owner)?;
+        self.store.read(|phase| phase.remote_launch_profile(target))
+    }
+
     pub async fn set_launch_permission(
         &self,
         owner: VerifiedLocalOwner,
@@ -44,6 +54,7 @@ impl Security {
             target: change.target.clone(),
             allowed: change.allowed,
             revision: se_store::Revision { value: revision },
+            reviewed: change.reviewed.clone().filter(|_| change.allowed),
         };
         let intent = serde_json::to_value(&change)
             .map_err(|_| refused("launch permission intent cannot be encoded"))?;
