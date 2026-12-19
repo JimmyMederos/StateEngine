@@ -590,6 +590,11 @@ fn input_command_continuity(name: &str, c: Command) -> Command {
                     .help("Owner: inspect this saved agent without binding or acknowledging it"),
             ),
         "handoff.export" => c
+            .arg(
+                positional("agent", 1, false)
+                    .conflicts_with("from")
+                    .help("Agent name or ID to export; same as --from"),
+            )
             .arg(value("from").help(
                 "Agent name or ID to export (required for owner; bound agents default to self)",
             ))
