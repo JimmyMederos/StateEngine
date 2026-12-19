@@ -1,11 +1,17 @@
 //! A streamed prefix is provisional. Only a terminal prompt response seals it.
 use super::failure;
+use crate::tool_capture::{summary::RAW_COMMAND_KEYS_NORM, workspace_targets as targets};
 use se_types::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_TURN: usize = 8 * 1024 * 1024;
+/// A tool-call string longer than this is captured as `{"omitted": true,
+/// "bytes": N}`, so one large edit or output cannot exhaust the turn bound.
+const MAX_TOOL_STRING: usize = 64 * 1024;
+/// One captured message becomes one canonical body, which has this bound.
+const MAX_MESSAGE: usize = se_types::Body::MAX_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapturedMessage {
@@ -280,13 +286,20 @@ impl Turn {
             })
             .transpose()?;
         let identity = ("assistant".to_owned(), id);
+        // A long reply continues in further messages, each one canonical body.
+        let mut rest = text;
         if self.last_message.as_ref() == Some(&identity) {
-            self.messages
+            let last = self
+                .messages
                 .last_mut()
-                .ok_or_else(|| failure("ACP message", "missing streamed message"))?
-                .text
-                .push_str(text);
-        } else {
+                .ok_or_else(|| failure("ACP message", "missing streamed message"))?;
+            let (head, tail) =
+                rest.split_at(fit(rest, MAX_MESSAGE.saturating_sub(last.text.len())));
+            last.text.push_str(head);
+            rest = tail;
+        }
+        while !rest.is_empty() {
+            let (head, tail) = rest.split_at(fit(rest, MAX_MESSAGE));
             self.count(
                 std::mem::size_of::<CapturedMessage>()
                     + std::mem::size_of::<TurnItem>()
@@ -297,10 +310,11 @@ impl Turn {
             });
             self.messages.push(CapturedMessage {
                 role: "assistant".into(),
-                text: text.into(),
+                text: head.into(),
             });
-            self.last_message = Some(identity);
+            rest = tail;
         }
+        self.last_message = Some(identity);
         Ok(())
     }
     fn tool_call(&mut self, kind: &str, update: &Value) -> Result<()> {
@@ -337,14 +351,15 @@ impl Turn {
         }) {
             return Err(failure("ACP tool", "unknown tool state"));
         }
-        let bytes = serde_json::to_vec(update)
+        let update = bounded_tool_update(update);
+        let bytes = serde_json::to_vec(&update)
             .map_err(|_| failure("ACP tool", "encoding failed"))?
             .len();
         self.count(bytes)?;
         self.order.push(TurnItem::Tool {
             index: self.tools.len(),
         });
-        self.tools.push(update.clone());
+        self.tools.push(update);
         self.last_message = None;
         Ok(())
     }
@@ -438,6 +453,59 @@ impl Turn {
             "unrecognized": self.unrecognized,
             "order": self.order,
         })
+    }
+}
+/// The longest prefix of `text` within `max` bytes that ends on a character boundary.
+fn fit(text: &str, max: usize) -> usize {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+/// A copy of a tool update whose long payload strings are omission markers.
+/// Patch text and commands stay whole: permission checks read them from the
+/// captured call, and a marker in their place would leave targets unverified.
+pub(super) fn bounded_tool_update(update: &Value) -> Value {
+    map_fields(update, |key, value| match key {
+        "rawInput" => bounded_raw_input(value),
+        "rawOutput" | "content" | "_meta" => bounded_value(value),
+        _ => value.clone(),
+    })
+}
+fn bounded_raw_input(raw: &Value) -> Value {
+    map_fields(raw, |key, value| {
+        if targets::matches_any_norm(key, &targets::PATCH_KEYS_NORM)
+            || targets::matches_any_norm(key, &RAW_COMMAND_KEYS_NORM)
+        {
+            value.clone()
+        } else if targets::eq_key_norm(key, "arguments") {
+            bounded_raw_input(value)
+        } else {
+            bounded_value(value)
+        }
+    })
+}
+fn bounded_value(value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.len() > MAX_TOOL_STRING => {
+            json!({"omitted": true, "bytes": text.len()})
+        }
+        Value::Array(items) => Value::Array(items.iter().map(bounded_value).collect()),
+        Value::Object(_) => map_fields(value, |_, value| bounded_value(value)),
+        other => other.clone(),
+    }
+}
+/// An object with each field mapped; any other value bounded whole.
+fn map_fields(value: &Value, map: impl Fn(&str, &Value) -> Value) -> Value {
+    match value.as_object() {
+        Some(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(key, value)| (key.clone(), map(key, value)))
+                .collect(),
+        ),
+        None => bounded_value(value),
     }
 }
 /// The text of a content block, or `None` for another named block type

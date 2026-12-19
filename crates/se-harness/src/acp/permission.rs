@@ -298,13 +298,15 @@ pub(super) struct Permission {
 }
 impl Permission {
     pub fn parse(number: u64, id: Value, params: &Value) -> Result<Self> {
+        // A large edit's request carries its old and new text: keep that only
+        // as omission markers, and every target, patch and command whole.
         let tool = params
             .get("toolCall")
             .filter(|v| v.is_object())
-            .ok_or_else(|| failure("ACP permission", "original tool call is absent"))?
-            .clone();
-        let encoded =
-            serde_json::to_vec(params).map_err(|_| failure("ACP permission", "invalid request"))?;
+            .map(super::turn::bounded_tool_update)
+            .ok_or_else(|| failure("ACP permission", "original tool call is absent"))?;
+        let encoded = serde_json::to_vec(&(&tool, params.get("options")))
+            .map_err(|_| failure("ACP permission", "invalid request"))?;
         if encoded.len() > 64 * 1024 {
             return Err(failure(
                 "ACP permission",
