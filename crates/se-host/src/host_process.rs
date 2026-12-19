@@ -53,7 +53,7 @@ pub fn replaced_executable(pid: u32) -> se_types::SeError {
     se_types::SeError::new(se_types::Detail::RuntimeIncompatible(
         se_types::details::RuntimeIncompatible {
             subject: "host".into(),
-            reason: format!("the running host (PID {pid}) started from an se that has since been replaced or moved, such as by an upgrade; run `se down` to stop it"),
+            reason: format!("the running host (PID {pid}) may have started from an se binary that has since been replaced or moved, such as by an upgrade; run `se down` to stop it"),
             next_step: "Run `se down` for this data home, then run the command again: the next start uses the new se, and saved agents and conversations are kept.".into(),
         },
     ))

@@ -513,3 +513,17 @@ fn socket_link_removal_keeps_every_other_entry_and_unsafe_parent() -> Check {
     );
     Ok(())
 }
+
+#[test]
+fn socket_link_removal_refuses_a_live_listener() -> Check {
+    let scratch = Scratch::new()?;
+    let daemon = Scratch::new()?;
+    let live_target = daemon.socket();
+    let _listener = UnixListener::bind(&live_target)?;
+    let link = scratch.socket();
+    symlink(&live_target, &link)?;
+    let refused = remove_socket_link(&link).err().map(|e| e.code);
+    assert_eq!(refused, Some(Code::AlreadyExists));
+    assert!(fs::symlink_metadata(&link)?.file_type().is_symlink());
+    Ok(())
+}

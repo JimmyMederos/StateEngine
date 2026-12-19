@@ -474,12 +474,16 @@ impl LaunchCoordinator {
         control: Option<PathBuf>,
         deadline: &Deadline,
     ) -> Result<()> {
+        let retire = match control {
+            Some(c) if matches!(probe_served(&c).await, Ok(None)) => Some(c),
+            _ => None,
+        };
         let path = path.to_path_buf();
         self.store
             .pool
             .run_owned(deadline, move || {
                 remove_record(&path)?;
-                if let Some(control) = control {
+                if let Some(control) = retire {
                     retire_control_socket(&control);
                 }
                 Ok(())

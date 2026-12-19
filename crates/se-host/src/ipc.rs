@@ -54,20 +54,24 @@ impl NativeIpcPlatform {
         endpoint: &EndpointRecord,
         bound: &se_proc::native_ipc::IpcIoBound,
     ) -> se_types::Result<PeerProof> {
+        let owner = &endpoint.epoch.owner;
+        let map_err = |err| {
+            if se_proc::native_ipc::verify_ipc_stop_server(channel, owner, bound).is_ok() {
+                crate::host_process::replaced_executable(owner.fields().pid.get()).with_cause(err)
+            } else {
+                crate::client::lease::native_error(err)
+            }
+        };
         let native = se_proc::native_ipc::observe_ipc_peer_bounded(
             channel,
             se_proc::native_ipc::IpcPeerSide::Server,
             bound,
         )
-        .map_err(crate::client::lease::native_error)?;
-        let owner = endpoint.epoch.owner.fields();
-        match native.verify_instance(&endpoint.epoch.owner, endpoint.image_sha256) {
-            Ok(()) => Ok(PeerProof { native }),
-            Err(error) if native.pid() == owner.pid.get() && native.started() == &owner.started => {
-                Err(crate::host_process::replaced_executable(native.pid()).with_cause(error))
-            }
-            Err(error) => Err(crate::client::lease::native_error(error)),
-        }
+        .map_err(map_err)?;
+        native
+            .verify_instance(owner, endpoint.image_sha256)
+            .map_err(map_err)?;
+        Ok(PeerProof { native })
     }
 }
 #[derive(Clone, Debug)]

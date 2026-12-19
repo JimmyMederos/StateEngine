@@ -3,71 +3,110 @@ use super::*;
 use std::{ffi::CString, os::fd::AsRawFd};
 
 #[derive(Eq, PartialEq)]
-struct SocketIdentity {
+struct EntryIdentity {
     device: libc::dev_t,
     inode: libc::ino_t,
     changed: (libc::time_t, libc::c_long),
 }
 
-/// The held private parent of `path` and its one-component leaf name.
 fn held_leaf(path: &Path) -> IpcNativeResult<(&Path, File, CString)> {
-    let unsafe_endpoint = |reason| refuse(IpcNativeErrorCode::UnsafeEndpoint, reason);
+    let bad = |reason| refuse(IpcNativeErrorCode::UnsafeEndpoint, reason);
     let parent = path
         .parent()
-        .ok_or_else(|| unsafe_endpoint("IPC socket parent required"))?;
+        .ok_or_else(|| bad("IPC socket parent required"))?;
     let leaf = path
         .file_name()
-        .ok_or_else(|| unsafe_endpoint("IPC socket name required"))?;
-    let name = CString::new(leaf.as_bytes())
-        .map_err(|_| unsafe_endpoint("IPC socket name contains NUL"))?;
+        .ok_or_else(|| bad("IPC socket name required"))?;
+    let name = CString::new(leaf.as_bytes()).map_err(|_| bad("IPC socket name contains NUL"))?;
     Ok((parent, private_directory(parent)?, name))
 }
 
-/// One entry of the held directory, never following a final link. `None` is
-/// witnessed absence.
-fn entry_at(directory: &File, name: &CString) -> IpcNativeResult<Option<libc::stat>> {
+fn verify_parent(parent: &Path, directory: &File) -> IpcNativeResult<()> {
+    if stamp(&private_directory(parent)?)? != stamp(directory)? {
+        return Err(refuse(
+            IpcNativeErrorCode::PeerChanged,
+            "IPC parent changed",
+        ));
+    }
+    Ok(())
+}
+
+fn retry_eintr(mut op: impl FnMut() -> libc::c_int) -> Result<(), io::Error> {
+    loop {
+        if op() == 0 {
+            return Ok(());
+        }
+        let cause = io::Error::last_os_error();
+        if cause.kind() != io::ErrorKind::Interrupted {
+            return Err(cause);
+        }
+    }
+}
+
+/// One entry of the held directory, never following a final link.
+fn entry_identity(
+    directory: &File,
+    name: &CString,
+    expect_link: bool,
+) -> IpcNativeResult<Option<EntryIdentity>> {
     // SAFETY: zeroed stat is writable native output storage.
-    let mut metadata: libc::stat = unsafe { zeroed() };
-    // SAFETY: a held directory, one nul-terminated name and initialized output;
-    // no-follow inspection never traverses a replacement symlink.
-    if unsafe {
+    let mut m: libc::stat = unsafe { zeroed() };
+    // SAFETY: held directory, nul-terminated leaf, initialized stat, AT_SYMLINK_NOFOLLOW.
+    let res = retry_eintr(|| unsafe {
         libc::fstatat(
             directory.as_raw_fd(),
             name.as_ptr(),
-            &mut metadata,
+            &mut m,
             libc::AT_SYMLINK_NOFOLLOW,
         )
-    } < 0
-    {
-        let cause = io::Error::last_os_error();
-        return if cause.kind() == io::ErrorKind::NotFound {
-            Ok(None)
-        } else {
-            Err(error("observe stale IPC socket", cause))
-        };
+    });
+    match res {
+        Ok(()) => {}
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(cause) => return Err(error("observe stale IPC socket", cause)),
     }
-    Ok(Some(metadata))
+    let valid = if expect_link {
+        m.st_mode & libc::S_IFMT == libc::S_IFLNK && m.st_uid == current_uid()
+    } else {
+        m.st_mode & libc::S_IFMT == libc::S_IFSOCK
+            && m.st_mode & 0o7777 == 0o600
+            && m.st_uid == current_uid()
+            && m.st_nlink == 1
+    };
+    if !valid {
+        let msg = if expect_link {
+            "only a current-owner symbolic link is removed in place of an IPC socket"
+        } else {
+            "stale IPC socket must be a single-link current-owner socket with mode 0600"
+        };
+        return Err(refuse(IpcNativeErrorCode::UnsafeEndpoint, msg));
+    }
+    Ok(Some(EntryIdentity {
+        device: m.st_dev,
+        inode: m.st_ino,
+        changed: (m.st_ctime, m.st_ctime_nsec),
+    }))
 }
 
-fn socket_at(directory: &File, name: &CString) -> IpcNativeResult<Option<SocketIdentity>> {
-    let Some(metadata) = entry_at(directory, name)? else {
-        return Ok(None);
-    };
-    if metadata.st_mode & libc::S_IFMT != libc::S_IFSOCK
-        || metadata.st_mode & 0o7777 != 0o600
-        || metadata.st_uid != current_uid()
-        || metadata.st_nlink != 1
-    {
-        return Err(refuse(
-            IpcNativeErrorCode::UnsafeEndpoint,
-            "stale IPC socket must be a single-link current-owner socket with mode 0600",
-        ));
+fn not_listening_link(path: &Path) -> IpcNativeResult<()> {
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(refuse(
+            IpcNativeErrorCode::AlreadyExists,
+            "IPC socket link has a live listener",
+        )),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) || matches!(
+                e.raw_os_error(),
+                Some(libc::ENOTSOCK | libc::ENOTDIR | libc::EISDIR)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(error("probe IPC socket link", e)),
     }
-    Ok(Some(SocketIdentity {
-        device: metadata.st_dev,
-        inode: metadata.st_ino,
-        changed: (metadata.st_ctime, metadata.st_ctime_nsec),
-    }))
 }
 
 fn check(bound: &IpcIoBound) -> IpcNativeResult<()> {
@@ -77,34 +116,30 @@ fn check(bound: &IpcIoBound) -> IpcNativeResult<()> {
         .map_err(|e| error("stale IPC socket cleanup deadline", e))
 }
 
-/// Unlink the symbolic link a provider left where its local socket belongs,
-/// relative to the held 0700 current-owner parent. Only the link entry goes:
-/// it is never followed, so whatever it names is never opened or removed.
-/// `false` is witnessed absence. The caller proves nothing serves the name.
+/// Unlink a dead symbolic link left where a local socket belongs, relative to
+/// its held 0700 current-owner parent. Proves nothing listens, rechecks parent
+/// and link identity immediately before unlink, and never follows the target.
 pub fn remove_socket_link(path: &Path) -> IpcNativeResult<bool> {
     let (parent, directory, name) = held_leaf(path)?;
-    let Some(link) = entry_at(&directory, &name)? else {
+    let Some(observed) = entry_identity(&directory, &name, true)? else {
         return Ok(false);
     };
-    if link.st_mode & libc::S_IFMT != libc::S_IFLNK || link.st_uid != current_uid() {
-        return Err(refuse(
-            IpcNativeErrorCode::UnsafeEndpoint,
-            "only a current-owner symbolic link is removed in place of an IPC socket",
-        ));
-    }
-    if stamp(&private_directory(parent)?)? != stamp(&directory)? {
+    verify_parent(parent, &directory)?;
+    not_listening_link(path)?;
+    verify_parent(parent, &directory)?;
+    if entry_identity(&directory, &name, true)?.as_ref() != Some(&observed) {
         return Err(refuse(
             IpcNativeErrorCode::PeerChanged,
-            "IPC parent changed during observation",
+            "IPC socket link changed",
         ));
     }
-    // SAFETY: the private directory is held and rechecked and the one-component
-    // name is a no-follow link; unlinkat without AT_REMOVEDIR removes that entry
-    // itself and never resolves its target.
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } < 0 {
-        return Err(last("remove IPC socket link"));
+    // SAFETY: private directory and exact link identity rechecked above;
+    // unlinkat without AT_REMOVEDIR removes only the leaf entry, never its target.
+    match retry_eintr(|| unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) }) {
+        Ok(()) => Ok(true),
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(cause) => Err(error("remove IPC socket link", cause)),
     }
-    Ok(true)
 }
 
 /// Never inferred from an IPC request. The caller must retain the exclusive
@@ -114,21 +149,17 @@ pub struct NativeUnixSocketCleanup {
     path: PathBuf,
     directory: File,
     name: CString,
-    socket: SocketIdentity,
+    socket: EntryIdentity,
 }
+
 impl NativeUnixSocketCleanup {
     /// Absence is distinct from unreadable or unsafe. A bounded connection
     /// probe sends no bytes: only ECONNREFUSED proves the socket is not listening.
     pub fn observe(path: &Path, bound: &IpcIoBound) -> IpcNativeResult<Option<Self>> {
         check(bound)?;
         let (parent, directory, name) = held_leaf(path)?;
-        let socket = socket_at(&directory, &name)?;
-        if stamp(&private_directory(parent)?)? != stamp(&directory)? {
-            return Err(refuse(
-                IpcNativeErrorCode::PeerChanged,
-                "IPC parent changed during observation",
-            ));
-        }
+        let socket = entry_identity(&directory, &name, false)?;
+        verify_parent(parent, &directory)?;
         check(bound)?;
         let Some(socket) = socket else {
             return Ok(None);
@@ -143,6 +174,7 @@ impl NativeUnixSocketCleanup {
         observed.verify(bound)?;
         Ok(Some(observed))
     }
+
     fn verify(&self, bound: &IpcIoBound) -> IpcNativeResult<()> {
         check(bound)?;
         let parent = self.path.parent().ok_or_else(|| {
@@ -151,34 +183,29 @@ impl NativeUnixSocketCleanup {
                 "IPC socket parent required",
             )
         })?;
-        if stamp(&private_directory(parent)?)? != stamp(&self.directory)?
-            || socket_at(&self.directory, &self.name)?.as_ref() != Some(&self.socket)
-        {
+        verify_parent(parent, &self.directory)?;
+        if entry_identity(&self.directory, &self.name, false)?.as_ref() != Some(&self.socket) {
             return Err(refuse(
                 IpcNativeErrorCode::PeerChanged,
-                "stale IPC socket or parent changed",
+                "stale IPC socket changed",
             ));
         }
         check(bound)
     }
+
     /// Rechecks protection, parent/socket identity and liveness before removing
-    /// just the observed entry relative to the held parent. Never repairs a
-    /// collision, removes a live listener, or extends the caller's deadline.
+    /// just the observed entry relative to the held parent.
     pub fn compare_remove(self, bound: &IpcIoBound) -> IpcNativeResult<()> {
         self.verify(bound)?;
         self.not_listening(bound)?;
         self.verify(bound)?;
-        // SAFETY: the private directory is held, the one-component name and
-        // socket identity were rechecked, and the caller still holds its lease.
-        if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } < 0 {
-            return Err(last("remove observed stale IPC socket"));
-        }
-        Ok(())
+        // SAFETY: private directory held, one-component name and socket identity rechecked.
+        retry_eintr(|| unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) })
+            .map_err(|cause| error("remove observed stale IPC socket", cause))
     }
+
     fn not_listening(&self, bound: &IpcIoBound) -> IpcNativeResult<()> {
         check(bound)?;
-        // Reuse the bounded native connector without sending any bytes or
-        // retaining the connection. A live or unreadable peer is never removed.
         let result = NativeUnixStream::connect(&self.path, bound.clone());
         check(bound)?;
         match result {
