@@ -150,7 +150,11 @@ fn slice_event_text(
                 mid -= 1;
             }
             if mid == lo {
-                break;
+                let step = tail[lo..].chars().next().map_or(0, char::len_utf8);
+                if step == 0 || lo + step > hi {
+                    break;
+                }
+                mid = lo + step;
             }
             if terminal_json_len(&tail[..mid])? <= limit {
                 lo = mid;

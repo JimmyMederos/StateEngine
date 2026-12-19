@@ -5,8 +5,8 @@
   "default_directory_lines": 2000,
   "crates": {
     "se-host": 68812,
-    "se-core": 32136,
-    "se-store": 35893,
+    "se-core": 32140,
+    "se-store": 35915,
     "se": 29598,
     "se-harness": 36679,
     "se-native-proc": 18219,
@@ -26,7 +26,7 @@
     "se-atlas-host": 9359,
     "se-uninstall": 2130,
     "se-custody": 2063,
-    "se-mcp": 1652,
+    "se-mcp": 1731,
     "se-windows-ipc-client": 1568,
     "se-native-path": 1705,
     "se-config": 2126,
@@ -34,7 +34,7 @@
     "se-local-socket": 828
   },
   "directories": {
-    "crates/se-core/src/ops": 25649,
+    "crates/se-core/src/ops": 25653,
     "crates/se-host/src/runtime": 22818,
     "crates/se-host/src/process": 20220,
     "crates/se/src/route": 13179,

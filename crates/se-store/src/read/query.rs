@@ -101,12 +101,8 @@ impl SqliteSnapshot {
 }
 
 pub(super) fn event_size(e: &StoredEvent) -> StoreResult<u64> {
-    let text_bytes = std::cell::Cell::new(0usize);
     let body = crate::transaction::descriptor(&e.body, |t| match t {
-        StoredText::Present(s) => {
-            text_bytes.set(text_bytes.get().saturating_add(s.len()));
-            Ok(String::new())
-        }
+        StoredText::Present(s) => Ok(s.clone()),
         StoredText::Erased { .. } => Ok(String::new()),
     })?;
     let h = &e.header;
@@ -121,7 +117,35 @@ pub(super) fn event_size(e: &StoredEvent) -> StoreResult<u64> {
         &h.cause,
         &h.supersedes,
     ))?;
-    Ok((body.len() + text_bytes.get() + header.len()) as u64 + 512)
+    Ok((body.len() + header.len()) as u64 + 512)
+}
+
+fn valid_bounded_turn(e: &StoredEvent) -> bool {
+    match &e.body {
+        EventBody::SessionTurn {
+            text: StoredText::Present(text),
+            ..
+        }
+        | EventBody::SessionTurnPublished {
+            body: Some(StoredText::Present(text)),
+            ..
+        } => text.len() <= se_types::SESSION_TURN_MAX_TEXT_BYTES,
+        _ => false,
+    }
+}
+
+/// Charge JSON-escaped `event_size`, except when the caller already requested
+/// the store's full 2 MiB maximum page budget and a valid stored turn (raw
+/// UTF-8 <= `SESSION_TURN_MAX_TEXT_BYTES`) exceeds 2 MiB solely due to JSON
+/// escaping: cap its cost at 2 MiB so it reads as the sole row of the page.
+pub(super) fn turn_page_cost(e: &StoredEvent, max_bytes: u32) -> StoreResult<u64> {
+    let cost = event_size(e)?;
+    let max = u64::from(max_bytes);
+    if cost > max && max_bytes == 2 * 1024 * 1024 && valid_bounded_turn(e) {
+        Ok(max)
+    } else {
+        Ok(cost)
+    }
 }
 pub(super) fn kind_name(k: EventKind) -> &'static str {
     match k {
