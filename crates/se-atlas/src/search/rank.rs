@@ -3,12 +3,66 @@
 //! Each candidate records the best evidence it holds for every query term.
 //! Order is: more terms matched first, then fewer typo-matched terms (so an
 //! exact match always outranks a typo match covering the same terms), then
-//! score, then path and line. The score adds per-term evidence and live idf,
-//! subtracts a field penalty, and adds bonuses for a full separator-stripped
-//! match and for matching every term.
+//! [`Signal`], then score, then path and line. The score adds per-term
+//! evidence and live idf, subtracts a field penalty, and adds bonuses for a
+//! full separator-stripped match and for matching every term.
 use crate::index::extract::SymbolKind;
 use crate::search::{Hit, HitField, HitSource, MatchKind, PageEnd};
-use std::collections::HashMap;
+use std::{cmp::Reverse, collections::HashMap};
+
+/// What kind of place a hit is, best first: among hits with equal evidence,
+/// a definition in production code leads, then other production source,
+/// then tests, then docs and fixtures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Signal {
+    Definition,
+    Source,
+    Test,
+    Docs,
+}
+
+impl Signal {
+    /// The signal of a hit at root-relative `path`; `definition` marks a
+    /// symbol declaration. Directory and file names compare ignoring ASCII
+    /// case, and docs win over tests, so `tests/fixtures/` is a fixture.
+    pub fn of(path: &str, definition: bool) -> Self {
+        let mut parts = path.rsplit(['/', '\\']);
+        let name = parts.next().unwrap_or_default().to_ascii_lowercase();
+        let in_dir = |names: &[&str]| {
+            parts
+                .clone()
+                .any(|dir| names.iter().any(|name| dir.eq_ignore_ascii_case(name)))
+        };
+        let (stem, extension) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
+        if in_dir(&["docs", "doc", "fixtures", "__fixtures__", "testdata"])
+            || matches!(extension, "md" | "mdx" | "markdown" | "rst" | "txt")
+        {
+            Self::Docs
+        } else if in_dir(&["tests", "test", "__tests__"])
+            || name.contains(".test.")
+            || name.contains(".spec.")
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests")
+            || stem.starts_with("test_")
+            || matches!(stem, "test" | "tests")
+        {
+            Self::Test
+        } else if definition {
+            Self::Definition
+        } else {
+            Self::Source
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Definition => "definition",
+            Self::Source => "source",
+            Self::Test => "test",
+            Self::Docs => "docs",
+        }
+    }
+}
 
 const FULL_COMPACT_BONUS: i64 = 500;
 const ALL_TERMS_BONUS: i64 = 300;
@@ -120,7 +174,7 @@ impl Candidate {
         self.terms
             .iter()
             .flatten()
-            .min_by_key(|hit| (hit.evidence, std::cmp::Reverse(hit.kind.distance())))
+            .min_by_key(|hit| (hit.evidence, Reverse(hit.kind.distance())))
             .map_or(MatchKind::Exact, |hit| hit.kind)
     }
 
@@ -173,26 +227,27 @@ impl Candidates {
     }
 
     pub fn into_ranked(self, keep: impl Fn(&Candidate) -> bool) -> Vec<Candidate> {
-        let mut ranked: Vec<(usize, usize, i64, Candidate)> = self
+        let mut ranked: Vec<_> = self
             .by_place
             .into_values()
             .filter(|candidate| keep(candidate))
             .map(|candidate| {
-                let key = (candidate.matched(), candidate.typos(), candidate.score());
-                (key.0, key.1, key.2, candidate)
+                let signal = Signal::of(&candidate.path, candidate.field == HitField::Symbol);
+                let key = (
+                    Reverse(candidate.matched()),
+                    candidate.typos(),
+                    signal,
+                    Reverse(candidate.score()),
+                );
+                (key, candidate)
             })
             .collect();
         ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(a.1.cmp(&b.1))
-                .then(b.2.cmp(&a.2))
-                .then_with(|| a.3.path.cmp(&b.3.path))
-                .then(a.3.line.cmp(&b.3.line))
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.path.cmp(&b.1.path))
+                .then(a.1.line.cmp(&b.1.line))
         });
-        ranked
-            .into_iter()
-            .map(|(.., candidate)| candidate)
-            .collect()
+        ranked.into_iter().map(|(_, candidate)| candidate).collect()
     }
 }
 

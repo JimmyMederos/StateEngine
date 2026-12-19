@@ -57,7 +57,7 @@ fn finish(
         output.push_str("[partial; inspect coverage or narrow the query]\n");
     }
     if let Some(next) = next {
-        output.push_str(&format!("more: {}\n", next.as_str()));
+        output.push_str(&more(next.as_str()));
     }
     output.push_str(&footer(index));
     if output.len() > max {

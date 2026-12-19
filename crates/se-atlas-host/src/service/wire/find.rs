@@ -21,7 +21,7 @@ use se_atlas::index::{
     store::Reader,
 };
 use se_atlas::search::{
-    Hit, HitField, KindFilter, MatchKind, QueryMode, SearchOutcome, SearchRequest,
+    Hit, HitField, KindFilter, MatchKind, QueryMode, SearchOutcome, SearchRequest, Signal,
 };
 use se_types::code::AtlasText as _;
 use se_types::{
@@ -36,7 +36,7 @@ use se_types::{
 use std::collections::BTreeSet;
 
 /// Ranking version reported with every v5 hit.
-pub const RANK_VERSION: u32 = 5;
+pub const RANK_VERSION: u32 = 6;
 /// Whole-response ceiling when bodies are included.
 const FULL_RESPONSE: usize = 12 * 1024;
 
@@ -203,6 +203,8 @@ fn assemble(
         .map(String::as_str)
         .filter(|path| !fresh.stale.contains(*path))
         .collect();
+    // Live lines lead the page; among them, the same signal order as the index.
+    fresh.hits.sort_by_key(|hit| Signal::of(&hit.path, false));
     let mut rows: Vec<Row<'_>> = fresh.hits.drain(..).map(Row::Fresh).collect();
     rows.extend(
         outcome

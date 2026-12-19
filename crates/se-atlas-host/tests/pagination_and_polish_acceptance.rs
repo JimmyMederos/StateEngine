@@ -10,12 +10,16 @@ use se_atlas::index::{
     store::{BuildOptions, Reader, Store, StoreIdentity},
 };
 use se_atlas::query::{Answer as Found, Target, refs::RefsRequest};
+use se_atlas::{
+    render::{self, HITS_PER_FILE},
+    search::Signal,
+};
 use se_types::{
     Cursor, Detail, Page, Read, SeError, StopReason,
     code::{
         Accuracy, AtlasCursor, AtlasTarget, AtlasText as _, ChangeBaseline, CodeChange,
-        CoverageReason, ImpactQuery, IndexState, OutlineQuery, QueryBudget, ReferenceHit,
-        RefsQuery, RelativePath, SearchScope,
+        CoverageReason, HitTarget, ImpactQuery, IndexState, OutlineQuery, QueryBudget,
+        ReferenceHit, RefsQuery, RelativePath, SearchKind, SearchResults, SearchScope,
     },
 };
 use std::collections::BTreeSet;
@@ -642,6 +646,160 @@ fn impact_imported_file_accuracy_and_deadline_stop_reason() -> TestResult {
             .coverage
             .reasons
             .contains(&CoverageReason::TimeLimit)
+    );
+
+    live.stop(STOP_TIMEOUT)
+}
+
+/// Each code hit's path, first line and signal, in page order.
+fn signal_places(results: &SearchResults) -> Vec<(String, u32, Signal)> {
+    results
+        .page
+        .items()
+        .iter()
+        .filter_map(|hit| match &hit.target {
+            HitTarget::Code(code) => Some((
+                code.pointer.path.as_str().to_owned(),
+                code.pointer.span.map_or(0, |span| span.start.line),
+                Signal::of(code.pointer.path.as_str(), code.kind.is_some()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn find_ranks_by_signal_pages_in_that_order_and_renders_grouped() -> TestResult {
+    let noisy: String = std::iter::once("pub fn noisy() {\n".to_owned())
+        .chain((1..=6).map(|n| format!("    let v{n} = frobnicate();\n")))
+        .chain(std::iter::once("}\n".to_owned()))
+        .collect();
+    let mut live = LiveRoot::start(
+        "find-signal",
+        &[
+            ("guide.md", "Call frobnicate to get seven.\n"),
+            ("docs/example.rs", "fn main() {\n    frobnicate();\n}\n"),
+            (
+                "tests/widget_test.rs",
+                "#[test]\nfn calls_frobnicate() {\n    assert_eq!(frobnicate(), 7);\n}\n",
+            ),
+            ("src/noisy.rs", &noisy),
+            (
+                "src/hostile.rs",
+                "pub fn hostile() {\n    frobnicate(); \"\u{1b}[31m\u{202e}\u{200b}\u{e9}\"\n}\n",
+            ),
+            (
+                "src/user.rs",
+                "pub fn caller() -> u32 {\n    frobnicate()\n}\n",
+            ),
+            ("src/widget.rs", "pub fn frobnicate() -> u32 {\n    7\n}\n"),
+        ],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let roomy = |max_results| {
+        QueryBudget {
+            max_results,
+            max_bytes: 65_536,
+            work: Duration::from_millis(250),
+        }
+        .checked()
+    };
+    let query =
+        |max_results, next| find_query(SearchKind::All, "frobnicate", roomy(max_results)?, next);
+
+    // One page holds every hit: the definition first, then each signal in turn.
+    let answer = live.root()?.find(&query(50, None)?, &DenyAllRecords)?;
+    let rendered = render::search(&answer, 65_536, false)?;
+    let explained = render::search(&answer, 65_536, true)?;
+    let whole = signal_places(&present(answer.data)?);
+    assert_eq!(
+        whole.first(),
+        Some(&("src/widget.rs".to_owned(), 1, Signal::Definition)),
+        "{whole:?}"
+    );
+    assert!(
+        whole.windows(2).all(|pair| pair[0].2 <= pair[1].2),
+        "{whole:?}"
+    );
+    for signal in [Signal::Source, Signal::Test, Signal::Docs] {
+        assert!(
+            whole.iter().any(|place| place.2 == signal),
+            "{signal:?}: {whole:?}"
+        );
+    }
+    let unique: BTreeSet<_> = whole.iter().map(|place| (&place.0, place.1)).collect();
+    assert_eq!(unique.len(), whole.len(), "{whole:?}");
+    assert!(!rendered.contains("more:"), "{rendered}");
+
+    // Two hits a page, following each printed cursor, replays the same order.
+    let (mut paged, mut cursor, mut pages) = (Vec::new(), None, 0);
+    loop {
+        pages += 1;
+        assert!(pages <= whole.len(), "paging must end: {paged:?}");
+        let answer = live
+            .root()?
+            .find(&query(2, cursor.take())?, &DenyAllRecords)?;
+        let text = render::search(&answer, 65_536, false)?;
+        let page = present(answer.data)?;
+        paged.extend(signal_places(&page));
+        let Some(next) = page.page.next().map(cursor_to_atlas).transpose()? else {
+            assert!(!text.contains("more:"), "{text}");
+            break;
+        };
+        let footer = format!("\nmore: --cursor {}\n", next.as_str());
+        assert!(text.contains(&footer), "{text}");
+        cursor = Some(next);
+    }
+    assert_eq!(paged, whole, "pages must replay the one-page order exactly");
+
+    // Grouped: each path once as a header, at most HITS_PER_FILE entries, the
+    // rest counted, and untrusted text escaped.
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(lines.first(), Some(&"src/widget.rs"), "{rendered}");
+    assert!(
+        lines.get(1).is_some_and(|line| line.starts_with("  L1")),
+        "{rendered}"
+    );
+    let header = lines.iter().position(|line| *line == "src/noisy.rs");
+    let header = header.ok_or_else(|| format!("no noisy header: {rendered}"))?;
+    assert_eq!(
+        lines.iter().filter(|line| **line == "src/noisy.rs").count(),
+        1
+    );
+    assert!(!rendered.contains("src/noisy.rs:"), "{rendered}");
+    let noisy_hits = whole
+        .iter()
+        .filter(|place| place.0 == "src/noisy.rs")
+        .count();
+    assert_eq!(noisy_hits, 6, "{whole:?}");
+    let group: Vec<&str> = lines[header + 1..]
+        .iter()
+        .take_while(|line| line.starts_with("  "))
+        .copied()
+        .collect();
+    assert_eq!(group.len(), HITS_PER_FILE + 1, "{rendered}");
+    assert_eq!(
+        group.last(),
+        Some(&"  (+3 more in this file; narrow with --in src/noisy.rs)"),
+        "{rendered}"
+    );
+    for raw in ['\u{1b}', '\u{202e}', '\u{200b}'] {
+        assert!(
+            !rendered.contains(raw),
+            "{raw:?} reached the terminal: {rendered}"
+        );
+    }
+    assert!(
+        rendered.contains("\\u{1b}[31m\\u{202e}\\u{200b}\u{e9}"),
+        "{rendered}"
+    );
+    assert!(
+        explained.contains(" · signal definition · evidence 100"),
+        "{explained}"
+    );
+    assert!(
+        explained.contains("order: terms matched, typo-free, signal"),
+        "{explained}"
     );
 
     live.stop(STOP_TIMEOUT)

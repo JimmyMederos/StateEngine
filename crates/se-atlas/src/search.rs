@@ -40,6 +40,7 @@ use crate::index::{
 pub use confirm::{FileRead, LiteralLines, hit_text};
 pub use fuzzy::spellings;
 use query::Parsed;
+pub use rank::Signal;
 use rusqlite::OptionalExtension;
 use std::time::{Duration, Instant};
 
