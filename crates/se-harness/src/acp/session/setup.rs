@@ -203,14 +203,8 @@ impl Session {
                 }
             };
         let initial_manual = self.initial_manual_permissions(&state);
-        if initial_manual
-            == ManualPermissionsPolicy::Negotiating(ManualApprovalKind::CopilotAllowAll)
-        {
-            crate::acp::config_options::reject_copilot_autopilot_for_non_bypass(
-                (!request.required_mode.is_empty()).then_some(request.required_mode),
-                None,
-            )?;
-        }
+        let req_mode = (!request.required_mode.is_empty()).then_some(request.required_mode);
+        crate::acp::config_options::preflight_manual_approval_mode(initial_manual, req_mode)?;
         state.attached_stateengine_server =
             crate::acp::permission::attached_stateengine_server(&request.mcp_servers);
         reset_open_negotiation(&mut state, initial_manual);
@@ -229,13 +223,10 @@ impl Session {
     }
 
     fn initial_manual_permissions(&self, state: &State) -> ManualPermissionsPolicy {
-        if !matches!(self.policy, PermissionPolicy::NeverAsk)
-            && let Some(kind) = state.manual_approval_kind()
-        {
-            ManualPermissionsPolicy::Negotiating(kind)
-        } else {
-            ManualPermissionsPolicy::Unconstrained
-        }
+        state.manual_approval_kind().map_or(
+            ManualPermissionsPolicy::Unconstrained,
+            ManualPermissionsPolicy::Negotiating,
+        )
     }
 
     fn reset_idle_if_opening(&self) -> Result<()> {
@@ -411,74 +402,84 @@ impl Session {
         until: tokio::time::Instant,
     ) -> Result<()> {
         use crate::acp::config_options as co;
-        if matches!(self.policy, PermissionPolicy::NeverAsk) {
-            return Ok(());
-        }
-        let (kind, needs_switch) = {
+        let (kind, switches) = {
             let mut state = self.lock()?;
             ready(&state)?;
             let Some(kind) = state.manual_approval_kind() else {
                 return Ok(());
             };
-            if kind == ManualApprovalKind::CopilotAllowAll {
-                if state.duplicate_mode_option {
-                    drop(state);
-                    return Err(self.fail_and_return(mode_err(format!(
-                        "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
-                    ))));
-                }
-                if let Err(err) = co::reject_copilot_autopilot_for_non_bypass(
-                    required_mode,
-                    state.current_mode.as_deref(),
-                ) {
-                    drop(state);
-                    return Err(self.fail_and_return(err));
-                }
+            if kind == ManualApprovalKind::CopilotAllowAll
+                && let Err(err) = check_manual_approval_mode(kind, &state, required_mode)
+            {
+                drop(state);
+                return Err(self.fail_and_return(err));
+            }
+            if matches!(
+                kind,
+                ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly
+            ) && let Err(err) = co::reject_amp_conflicting_mode(kind, required_mode, None)
+            {
+                drop(state);
+                return Err(self.fail_and_return(err));
             }
             let slot = state.manual_approval.clone();
             match co::plan_manual_approval_open(kind, &mut state.manual_permissions, &slot) {
-                Ok(switch) => (kind, switch),
+                Ok(switches) => {
+                    if switches.is_empty()
+                        && kind != ManualApprovalKind::CopilotAllowAll
+                        && let Err(err) = check_manual_approval_mode(kind, &state, required_mode)
+                    {
+                        drop(state);
+                        return Err(self.fail_and_return(err));
+                    }
+                    (kind, switches)
+                }
                 Err(err) => {
                     drop(state);
                     return Err(self.fail_and_return(err));
                 }
             }
         };
-        if !needs_switch {
+        if switches.is_empty() {
             return Ok(());
         }
-        let set_cx = remaining(cx, until).map_err(|err| self.fail_and_return(err))?;
-        let params = json!({"sessionId": conversation, "configId": kind.config_id(), "value": kind.expected_value()});
-        self.connection
-            .request("session/set_config_option", params, set_cx)
-            .await
-            .map_err(|err| {
-                self.fail_and_return(co::manual_approval_switch_rejected(
-                    kind,
-                    &err.body.message(),
-                ))
-            })?;
-        self.synchronize(until)
-            .await
-            .map_err(|err| self.fail_and_return(err))?;
+        for (config_id, expected) in switches {
+            {
+                let mut state = self.lock()?;
+                ready(&state)?;
+                if state.manual_approval != co::ManualApprovalSlot::Ambiguous {
+                    state.manual_approval = co::ManualApprovalSlot::Absent;
+                }
+            }
+            let set_cx = remaining(cx, until).map_err(|err| self.fail_and_return(err))?;
+            let params =
+                json!({"sessionId": conversation, "configId": config_id, "value": expected});
+            self.connection
+                .request("session/set_config_option", params, set_cx)
+                .await
+                .map_err(|err| {
+                    self.fail_and_return(co::manual_approval_switch_rejected(
+                        kind,
+                        config_id,
+                        expected,
+                        &err.body.message(),
+                    ))
+                })?;
+            self.synchronize(until)
+                .await
+                .map_err(|err| self.fail_and_return(err))?;
+            let step_ok = {
+                let state = self.lock()?;
+                ready(&state)?;
+                co::verify_manual_approval_step(kind, config_id, expected, &state.manual_approval)
+            };
+            step_ok.map_err(|err| self.fail_and_return(err))?;
+        }
         let outcome = {
             let mut state = self.lock()?;
             ready(&state)?;
-            let copilot_ok = if kind == ManualApprovalKind::CopilotAllowAll {
-                if state.duplicate_mode_option {
-                    Err(mode_err(format!(
-                        "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
-                    )))
-                } else {
-                    co::reject_copilot_autopilot_for_non_bypass(
-                        required_mode,
-                        state.current_mode.as_deref(),
-                    )
-                }
-            } else {
-                Ok(())
-            };
-            copilot_ok.and_then(|()| {
+            let mode_ok = check_manual_approval_mode(kind, &state, required_mode);
+            mode_ok.and_then(|()| {
                 let slot = state.manual_approval.clone();
                 co::finish_manual_approval_switch(kind, &mut state.manual_permissions, &slot)
             })
@@ -650,4 +651,30 @@ fn reset_open_negotiation(state: &mut State, manual_permissions: ManualPermissio
     state.duplicate_mode_option = false;
     state.manual_approval = ManualApprovalSlot::Absent;
     state.manual_permissions = manual_permissions;
+}
+
+fn check_manual_approval_mode(
+    kind: ManualApprovalKind,
+    state: &State,
+    required_mode: Option<&str>,
+) -> Result<()> {
+    use crate::acp::config_options as co;
+    match kind {
+        ManualApprovalKind::CopilotAllowAll => {
+            if state.duplicate_mode_option {
+                Err(mode_err(format!(
+                    "Copilot advertised duplicate mode config options under a non-bypass profile. {MODE_LAUNCH_RECOVERY}"
+                )))
+            } else {
+                co::reject_copilot_autopilot_for_non_bypass(
+                    required_mode,
+                    state.current_mode.as_deref(),
+                )
+            }
+        }
+        ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly => {
+            co::reject_amp_conflicting_mode(kind, required_mode, state.current_mode.as_deref())
+        }
+        ManualApprovalKind::ClineAutoApprove => Ok(()),
+    }
 }

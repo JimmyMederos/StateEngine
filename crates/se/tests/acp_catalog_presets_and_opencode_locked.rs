@@ -161,7 +161,14 @@ fn catalog_maps_full_everywhere_and_locked_only_where_verified() -> Check {
     assert!(!presets.is_empty(), "catalog must not be empty");
     for (name, preset) in presets {
         let perms = &preset.descriptor.permissions;
-        assert!(perms.contains_key("default"), "{name} missing default");
+        if name == "amp" {
+            assert!(
+                !perms.contains_key("default"),
+                "amp must stay fail-closed without default"
+            );
+        } else {
+            assert!(perms.contains_key("default"), "{name} missing default");
+        }
         assert!(perms.contains_key("full"), "{name} missing full");
         if matches!(name.as_str(), "opencode" | "pi") {
             assert!(perms.contains_key("locked"), "{name} missing locked");

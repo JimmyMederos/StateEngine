@@ -85,11 +85,17 @@ pub(crate) fn preview_preset_and_harness(
     configuration: &ConfigFile,
     input: &se_core::ops::ProjectInit,
 ) -> Result<()> {
-    let Some(preset) = input.preset else {
-        return Ok(());
+    let profile = match input.preset {
+        Some(preset) => preset.name(),
+        None if input.harness.is_some() => configuration.providers.acp.profile.as_str(),
+        None => return Ok(()),
     };
     let mut preview = configuration.clone();
-    project::ensure_preset_profile(&mut preview, input.provider, preset)?;
+    if let Some(preset) = input.preset {
+        project::ensure_preset_profile(&mut preview, input.provider, preset)?;
+    } else {
+        project::ensure_builtin_profiles(&mut preview);
+    }
     if let Some(name) = input.harness.as_deref() {
         let is_builtin = Provider::from_id(name).is_some_and(|p| p.registration().selectable);
         if !is_builtin
@@ -104,10 +110,10 @@ pub(crate) fn preview_preset_and_harness(
                 .harness
                 .as_deref()
                 .or(preview.acp.harness.as_deref());
-            preview.acp_settings(harness, preset.name())?;
+            preview.acp_settings(harness, profile)?;
         }
     } else if input.provider == Some(Provider::Acp) {
-        preview.acp_settings(preview.acp.harness.as_deref(), preset.name())?;
+        preview.acp_settings(preview.acp.harness.as_deref(), profile)?;
     }
     Ok(())
 }

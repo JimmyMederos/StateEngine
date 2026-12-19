@@ -189,10 +189,17 @@ impl ConfigFile {
         let permission = explicit
             .or_else(|| descriptor.permissions.get(preset_name))
             .ok_or_else(|| {
+                let mapped: Vec<&str> = descriptor.permissions.keys().map(String::as_str).collect();
+                let hint = if descriptor.permissions.contains_key("full") {
+                    "select a mapped profile (such as `--preset full`)"
+                } else {
+                    "select a mapped profile"
+                };
                 invalid(
                     "harness permission",
                     &format!(
-                        "descriptor {name:?} has no mapping for launch profile {profile:?} (preset {preset_name:?}); add [harnesses.{name}.permissions.{profile}] in config.toml or select a mapped profile"
+                        "descriptor {name:?} has no mapping for launch profile {profile:?} (preset {preset_name:?}; mapped: {}); {hint} or add [harnesses.{name}.permissions.{profile}] in config.toml",
+                        mapped.join(", ")
                     ),
                 )
             })?;

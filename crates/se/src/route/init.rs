@@ -92,13 +92,16 @@ fn prepare_input(
         input.harness = binding.harness;
     }
     if input.provider == Some(se_types::Provider::Acp)
-        && let Some(preset) = input.preset
+        && (input.preset.is_some() || input.harness.is_some())
     {
+        let profile = input
+            .preset
+            .map_or(configuration.providers.acp.profile.as_str(), |p| p.name());
         let harness = input
             .harness
             .as_deref()
             .or(configuration.acp.harness.as_deref());
-        configuration.acp_settings(harness, preset.name())?;
+        configuration.acp_settings(harness, profile)?;
     }
     if input.adopt && input.harness.is_some() {
         return Err(SeError::invalid(

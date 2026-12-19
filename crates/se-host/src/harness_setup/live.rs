@@ -70,10 +70,12 @@ pub fn prepare_preset(
     }
     let mut updated = base.clone();
     let mut descriptor = preset.descriptor.clone();
-    if !descriptor.permissions.contains_key("default") {
+    if !descriptor.permissions.contains_key("default")
+        && !descriptor.permissions.contains_key("full")
+    {
         return Err(SeError::invalid(
             "harness catalogue",
-            "an announced native permission default",
+            "an announced native permission mapping for default or full",
         ));
     }
     updated.harnesses.insert(name.into(), descriptor.clone());
