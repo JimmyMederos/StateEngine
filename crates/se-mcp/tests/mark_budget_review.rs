@@ -143,3 +143,59 @@ fn every_message_id_tool_decodes_the_msg_id_alias() -> Check {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn escaped_request_id_clamps_and_refuses_before_any_mark() -> Check {
+    let capability = Arc::new(Secret::new(vec![7; 32])?);
+    // 170,000 U+061C chars are 340,002 bytes in raw JSON but 1,020,002 bytes
+    // after terminal JSON escaping: budget must clamp to 6,794 (< 16 KiB).
+    let tight_id = "\u{061c}".repeat(170_000);
+    let expected = u32::try_from((1_048_576 - 1_020_002 - RESERVED) / 3)?;
+    for (tool, arguments) in reads() {
+        let mut recorder = Recorder {
+            limit: 1_048_576,
+            budgets: Vec::new(),
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": tight_id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        });
+        let body = serde_json::to_vec(&request)?;
+        let McpReply::Json(reply) =
+            dispatch(&body, Some(Arc::clone(&capability)), &mut recorder).await
+        else {
+            return Err("expected json reply".into());
+        };
+        assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
+        assert_eq!(recorder.budgets, [expected], "{tool}");
+    }
+    // 173,500 U+061C chars expand to 1,041,002 bytes (> 1 MiB - RESERVED),
+    // so the read must refuse before reaching the host.
+    let huge_id = "\u{061c}".repeat(173_500);
+    for (tool, arguments) in reads() {
+        let mut recorder = Recorder {
+            limit: 1_048_576,
+            budgets: Vec::new(),
+        };
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": huge_id,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        });
+        let body = serde_json::to_vec(&request)?;
+        let McpReply::Json(reply) =
+            dispatch(&body, Some(Arc::clone(&capability)), &mut recorder).await
+        else {
+            return Err("expected json reply".into());
+        };
+        assert!(reply.get("error").is_some(), "{tool}: {reply}");
+        assert!(
+            recorder.budgets.is_empty(),
+            "{tool} marked mail read despite terminal-escaped request ID exhausting the reply limit"
+        );
+    }
+    Ok(())
+}

@@ -12,7 +12,7 @@ pub(super) async fn call(
     let response = select(backend, capability, id, input, limit).await;
     let response = budgeted(response, limit.saturating_sub(1));
     // Even an error cannot echo an ID that consumes the whole caller budget.
-    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() < limit) {
+    if terminal_encoded_len(&response).is_ok_and(|len| len < limit) {
         response
     } else {
         rpc_error(

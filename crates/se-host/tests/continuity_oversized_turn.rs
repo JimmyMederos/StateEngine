@@ -573,7 +573,7 @@ fn mcp_event_read_fits_escaped_metadata_plus_quote_heavy_text_under_one_mib() ->
                 return Err(se_core::scope::unreadable("test", "unexpected op"));
             };
             let start = input.offset.unwrap_or(0) as usize;
-            let end = (start + 120 * 1024).min(self.full_text.len());
+            let end = (start + 130 * 1024).min(self.full_text.len());
             let mut body = serde_json::json!({
                 "text": &self.full_text[start..end],
                 "bytes": self.full_text.len(),
@@ -597,8 +597,8 @@ fn mcp_event_read_fits_escaped_metadata_plus_quote_heavy_text_under_one_mib() ->
         }
     }
 
-    let full_text = "\"".repeat(240 * 1024);
-    let heavy_paths = "\u{061c}".repeat(16_000);
+    let full_text = "\"".repeat(260 * 1024);
+    let heavy_paths = "\u{061c}".repeat(30_000);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -610,6 +610,7 @@ fn mcp_event_read_fits_escaped_metadata_plus_quote_heavy_text_under_one_mib() ->
     };
     let cap = Some(Arc::new(se_types::Secret::new("test-cap".into())?));
     let mut reassembled = String::new();
+    let mut first_slice_len = None;
     let mut offset: Option<u64> = None;
     for page in 1usize..=64 {
         let mut args = serde_json::json!({ "event_id": "evt_test" });
@@ -633,7 +634,11 @@ fn mcp_event_read_fits_escaped_metadata_plus_quote_heavy_text_under_one_mib() ->
         assert!(wire.len() < limit, "reply {} exceeded 1 MiB", wire.len());
         assert!(resp.get("error").is_none(), "unexpected rpc error: {resp}");
         let prose = &resp["result"]["structuredContent"]["payload"]["prose"];
-        reassembled.push_str(prose["text"].as_str().ok_or("missing text")?);
+        let slice = prose["text"].as_str().ok_or("missing text")?;
+        if first_slice_len.is_none() {
+            first_slice_len = Some(slice.len());
+        }
+        reassembled.push_str(slice);
         match prose.get("next_offset").and_then(serde_json::Value::as_u64) {
             Some(next) => {
                 assert!(next > offset.unwrap_or(0));
@@ -642,6 +647,11 @@ fn mcp_event_read_fits_escaped_metadata_plus_quote_heavy_text_under_one_mib() ->
             None => break,
         }
     }
+    let first_len = first_slice_len.ok_or("missing first slice")?;
+    assert!(
+        first_len < 130 * 1024,
+        "expected envelope fitting to shrink the first slice below 130 KiB, got {first_len}"
+    );
     assert_eq!(reassembled, full_text);
     Ok(())
 }

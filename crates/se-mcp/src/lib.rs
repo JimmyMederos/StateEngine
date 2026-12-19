@@ -383,9 +383,7 @@ async fn call(
                 return resume::call(backend, capability, id, input).await;
             }
             if operation.is_remote() {
-                let id_bytes = serde_json::to_vec(&id)
-                    .map(|b| b.len())
-                    .unwrap_or(usize::MAX);
+                let id_bytes = terminal_encoded_len(&id).unwrap_or(usize::MAX);
                 let available = backend
                     .response_limit()
                     .saturating_sub(id_bytes)

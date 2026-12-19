@@ -182,7 +182,8 @@ fn row<S: Snapshot>(cx: &mut Cx<'_, S>, record: MessageRecord) -> Result<Message
     })
 }
 fn fits(output: &AnyOutput, budget: u32, reader: &se_store::Actor, recipient: bool) -> Result<()> {
-    let bytes = serde_json::to_vec(output)
+    let mut bytes = Vec::new();
+    se_types::terminal::write_json(&mut bytes, output)
         .map_err(|error| scope::unreadable("complete message response", &error.to_string()))?;
     if bytes.len() > budget as usize {
         // Only a recipient acks, and the Chief of Staff has no ack in a
