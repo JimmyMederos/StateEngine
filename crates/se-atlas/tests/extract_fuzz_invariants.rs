@@ -353,8 +353,9 @@ fn check(path: &str, bytes: &[u8], prefix_only: bool) -> Result<(usize, usize), 
             return fail(format!("symbol {index} repeats another symbol's key"));
         }
     }
-    check_parent_chains(&out.symbols).or_else(fail)?;
-    check_tokens(&out.tokens, bytes.len() + path.len() + out.symbols.len()).or_else(fail)?;
+    let context = |what: String| format!("{path} ({} bytes): {what}", bytes.len());
+    check_parent_chains(&out.symbols).map_err(context)?;
+    check_tokens(&out.tokens, bytes.len() + path.len() + out.symbols.len()).map_err(context)?;
     if out.imports.len() > 512 || out.imports.iter().any(|spec| spec.spelling.is_empty()) {
         return fail(format!("{} imports out of contract", out.imports.len()));
     }

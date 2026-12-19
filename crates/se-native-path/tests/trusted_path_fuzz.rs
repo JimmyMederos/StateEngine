@@ -8,7 +8,7 @@
 //! the same file the kernel finds for the input; a refusal matches a path the
 //! kernel cannot walk either. Elsewhere the documented contract is identity.
 use se_native_path::trusted_path::resolve;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 type Check<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -132,8 +132,11 @@ fn every_path_comes_back_unchanged_off_unix() -> Check {
 
 #[cfg(unix)]
 mod unix {
-    use super::{Check, Path, PathBuf, Rng, components, resolve};
-    use std::{os::unix::fs::MetadataExt, path::Component};
+    use super::{Check, Path, Rng, components, resolve};
+    use std::{
+        os::unix::fs::MetadataExt,
+        path::{Component, PathBuf},
+    };
 
     /// A tree of directories and the current user's own links, removed on drop.
     pub struct Tree(pub PathBuf);
