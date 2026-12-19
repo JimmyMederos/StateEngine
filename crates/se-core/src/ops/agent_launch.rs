@@ -201,6 +201,17 @@ pub enum LaunchWorkspace {
 }
 /// Finite admitted metadata, consumed by the host after its planning snapshot
 /// closes. The coordinator never substitutes a different target or profile.
+/// Whether a planned workspace launch may write to Git metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GitWriteAccess {
+    ReadOnly,
+    Allow,
+}
+impl GitWriteAccess {
+    pub const fn allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
 #[derive(Clone)]
 pub struct LaunchPlan {
     pub(crate) delegated: Option<se_store::DelegatedWrite>,
@@ -218,6 +229,7 @@ pub struct LaunchPlan {
     pub workspace: LaunchWorkspace,
     pub profile: se_store::Profile,
     pub resolved: ResolvedProfile,
+    pub git_write: GitWriteAccess,
     pub conversation: Read<ProviderSessionId>,
     pub saved_conversation_age: Read<SavedConversationAge>,
     pub capture: bool,

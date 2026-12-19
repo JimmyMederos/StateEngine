@@ -64,15 +64,15 @@ pub fn admit_source_launch<R: Snapshot>(
         )
     })?;
     let (parent, _) = crate::ops::agent::caller_profile(&caller, cx)?;
-    request.ceiling = Some(source_ceiling(configuration, &parent));
+    request.ceiling = Some(source_ceiling(configuration, &parent)?);
     Ok(())
 }
 
 /// The caller's own effective capabilities, as local delegation compares them:
-/// its saved sandbox lowered to `[delegation].max_preset` and below full
-/// bypass, which remote delegation never admits, and the network access and
-/// Git metadata writes its resolved profile grants.
-fn source_ceiling(configuration: &ConfigFile, caller: &Profile) -> LaunchAccess {
+/// its saved sandbox and effective preset lowered to `[delegation].max_preset`
+/// and below full bypass, which remote delegation never admits, and the network
+/// access and Git metadata writes its resolved profile grants.
+fn source_ceiling(configuration: &ConfigFile, caller: &Profile) -> Result<LaunchAccess> {
     let sandbox = match caller.permission {
         PermissionProfile::ReadOnly => LaunchSandbox::ReadOnly,
         PermissionProfile::WorkspaceWrite | PermissionProfile::NamedFullBypass => {
@@ -83,17 +83,23 @@ fn source_ceiling(configuration: &ConfigFile, caller: &Profile) -> LaunchAccess 
         Some(Preset::Locked) => LaunchSandbox::ReadOnly,
         Some(Preset::Default | Preset::Full) | None => LaunchSandbox::WorkspaceWrite,
     };
+    let parent_preset = crate::ops::agent::parent_preset(configuration, caller)?;
+    let preset = match configuration.delegation.max_preset {
+        Some(max) => parent_preset.min(max),
+        None => parent_preset,
+    };
     let (network, git_write) = crate::ops::agent::parent_network_and_git(configuration, caller);
-    LaunchAccess {
+    Ok(LaunchAccess {
         sandbox: sandbox.min(policy),
+        preset: launch_preset(preset),
         network,
         git_write,
-    }
+    })
 }
 
 /// What `profile`, saved at `revision`, may do under `configuration`, as its
 /// Owner reviews it: the broader of its saved and resolved sandbox, its
-/// resolved network access and preset, and its Git metadata write grant.
+/// resolved preset and network access, and its Git metadata write grant.
 pub fn launch_review(
     configuration: &ConfigFile,
     revision: Revision,
@@ -114,13 +120,18 @@ pub fn launch_review(
     };
     let access = LaunchAccess {
         sandbox: resolved_sandbox.max(saved_sandbox),
+        preset: if saved_sandbox == LaunchSandbox::FullAccess {
+            LaunchPreset::Full
+        } else {
+            launch_preset(resolved.preset)
+        },
         network: resolved.network,
         git_write: configuration
             .profiles
             .get(&profile.named_profile)
             .is_some_and(|p| p.git_write),
     };
-    se_store::remote::launch_review(revision, profile, access, launch_preset(resolved.preset))
+    se_store::remote::launch_review(revision, profile, access)
         .map_err(|error| crate::store_error::store_error(&error))
 }
 
@@ -161,7 +172,7 @@ fn require_remote_child(
     })?;
     if !ceiling.admits(&review.access) {
         return Err(refusal(
-            "the saved agent's sandbox, network access or Git writes are broader than the calling agent's, or it has full access, which remote delegation never admits",
+            "the saved agent's sandbox, preset, network access or Git writes are broader than the calling agent's, or it has full access, which remote delegation never admits",
             "Launch a destination agent whose saved profile is no broader than yours and below full access, or ask the destination Owner to narrow its profile.",
         ));
     }

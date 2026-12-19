@@ -250,10 +250,10 @@ fn reviewed(network: bool) -> se_types::remote::LaunchReview {
         profile: 1,
         access: LaunchAccess {
             sandbox: LaunchSandbox::WorkspaceWrite,
+            preset: LaunchPreset::Default,
             network,
             git_write: false,
         },
-        preset: LaunchPreset::Default,
         digest: format!("digest-{network}"),
     }
 }

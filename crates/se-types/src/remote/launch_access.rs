@@ -25,12 +25,13 @@ pub enum LaunchPreset {
     Full,
 }
 
-/// Every capability dimension delegation compares: the sandbox, network
-/// access, and writes to a dedicated workspace's Git metadata.
+/// Every capability dimension delegation compares: the sandbox, unattended
+/// preset, network access, and writes to a dedicated workspace's Git metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchAccess {
     pub sandbox: LaunchSandbox,
+    pub preset: LaunchPreset,
     pub network: bool,
     pub git_write: bool,
 }
@@ -41,6 +42,7 @@ impl LaunchAccess {
     pub fn admits(&self, child: &Self) -> bool {
         child.sandbox != LaunchSandbox::FullAccess
             && child.sandbox <= self.sandbox
+            && child.preset <= self.preset
             && (self.network || !child.network)
             && (self.git_write || !child.git_write)
     }
@@ -55,6 +57,5 @@ impl LaunchAccess {
 pub struct LaunchReview {
     pub profile: u64,
     pub access: LaunchAccess,
-    pub preset: LaunchPreset,
     pub digest: String,
 }

@@ -8,7 +8,7 @@ use se_core::{commit::Cx, remote::admit_source_launch};
 use se_store::*;
 use se_types::{
     Detail, IdempotencyKey,
-    remote::{LaunchAccess, LaunchSandbox, RemoteLaunch, RemoteTarget},
+    remote::{LaunchAccess, LaunchPreset, LaunchSandbox, RemoteLaunch, RemoteTarget},
 };
 #[path = "../../se-store/tests/support/store_fixture.rs"]
 mod fixture;
@@ -30,7 +30,12 @@ fn admit(
         resume: None,
         idempotency_key: IdempotencyKey::new(format!("source-launch-{}", serial()))?,
         // A caller cannot choose its own ceiling.
-        ceiling: Some(access(LaunchSandbox::WorkspaceWrite, true, true)),
+        ceiling: Some(access(
+            LaunchSandbox::WorkspaceWrite,
+            LaunchPreset::Full,
+            true,
+            true,
+        )),
     };
     let mut read = direct.snapshot(scope.clone())?;
     let admitted = admit_source_launch(
@@ -45,9 +50,15 @@ fn admit(
     Ok(admitted.map(|()| request))
 }
 
-fn access(sandbox: LaunchSandbox, network: bool, git_write: bool) -> LaunchAccess {
+fn access(
+    sandbox: LaunchSandbox,
+    preset: LaunchPreset,
+    network: bool,
+    git_write: bool,
+) -> LaunchAccess {
     LaunchAccess {
         sandbox,
+        preset,
         network,
         git_write,
     }
@@ -183,15 +194,25 @@ fn the_source_stamps_its_callers_ceiling_below_full_access_and_max_preset() -> C
     let (mut direct, lease) = f.direct()?;
     let mut config = ConfigFile::default();
     grant_create(&mut direct, &*lease, &f)?;
-    let full = access(LaunchSandbox::WorkspaceWrite, true, true);
+    let full = access(
+        LaunchSandbox::WorkspaceWrite,
+        LaunchPreset::Full,
+        true,
+        true,
+    );
     for (saved, (permission, ceiling)) in [
         (
             PermissionProfile::ReadOnly,
-            access(LaunchSandbox::ReadOnly, false, false),
+            access(LaunchSandbox::ReadOnly, LaunchPreset::Locked, false, false),
         ),
         (
             PermissionProfile::WorkspaceWrite,
-            access(LaunchSandbox::WorkspaceWrite, false, false),
+            access(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Default,
+                false,
+                false,
+            ),
         ),
         // Like local delegation, full bypass passes on network and Git writes.
         (PermissionProfile::NamedFullBypass, full),
@@ -211,7 +232,12 @@ fn the_source_stamps_its_callers_ceiling_below_full_access_and_max_preset() -> C
     let capped = admit(&direct, &f, f.self_scope(&f.a), &config)??;
     assert_eq!(
         capped.ceiling,
-        Some(access(LaunchSandbox::ReadOnly, true, true))
+        Some(access(
+            LaunchSandbox::ReadOnly,
+            LaunchPreset::Locked,
+            true,
+            true
+        ))
     );
     Ok(())
 }
@@ -237,10 +263,31 @@ fn the_source_ceiling_carries_its_callers_network_and_git_writes() -> Check {
     for (saved, (named, ceiling)) in [
         (
             "default",
-            access(LaunchSandbox::WorkspaceWrite, false, false),
+            access(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Default,
+                false,
+                false,
+            ),
         ),
-        ("online", access(LaunchSandbox::WorkspaceWrite, true, false)),
-        ("git", access(LaunchSandbox::WorkspaceWrite, false, true)),
+        (
+            "online",
+            access(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Default,
+                true,
+                false,
+            ),
+        ),
+        (
+            "git",
+            access(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Default,
+                false,
+                true,
+            ),
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -254,6 +301,65 @@ fn the_source_ceiling_carries_its_callers_network_and_git_writes() -> Check {
         let admitted = admit(&direct, &f, f.self_scope(&f.a), &config)??;
         assert_eq!(admitted.ceiling, Some(ceiling), "caller {named}");
     }
+    Ok(())
+}
+
+/// Protects: a workspace-write caller with preset = full (bypass = false)
+/// stamps Full, [delegation].max_preset = Default lowers it to Default, and
+/// widening the saved caller's profile to bypass fails closed.
+#[test]
+fn the_source_ceiling_carries_effective_preset_and_refuses_widened_profiles() -> Check {
+    use se_config::config_policy::Profile as ConfigProfile;
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    let mut config = ConfigFile::default();
+    let workspace = ConfigProfile::for_preset(Preset::Default);
+    let full_workspace = ConfigProfile {
+        preset: Some(Preset::Full),
+        ..workspace
+    };
+    config
+        .profiles
+        .insert("full_workspace".into(), full_workspace);
+    grant_create(&mut direct, &*lease, &f)?;
+    save_caller(
+        &mut direct,
+        &*lease,
+        &f,
+        ("full_workspace", PermissionProfile::WorkspaceWrite),
+        Expected::Absent,
+    )?;
+    let full_ws = admit(&direct, &f, f.self_scope(&f.a), &config)??;
+    assert_eq!(
+        full_ws.ceiling,
+        Some(access(
+            LaunchSandbox::WorkspaceWrite,
+            LaunchPreset::Full,
+            false,
+            false,
+        ))
+    );
+    config.delegation.max_preset = Some(Preset::Default);
+    let capped = admit(&direct, &f, f.self_scope(&f.a), &config)??;
+    assert_eq!(
+        capped.ceiling,
+        Some(access(
+            LaunchSandbox::WorkspaceWrite,
+            LaunchPreset::Default,
+            false,
+            false,
+        ))
+    );
+    config.delegation.max_preset = None;
+    config.profiles.insert(
+        "full_workspace".into(),
+        ConfigProfile::for_preset(Preset::Full),
+    );
+    let widened = admit(&direct, &f, f.self_scope(&f.a), &config)?;
+    assert!(
+        widened.is_err(),
+        "widening a saved WorkspaceWrite caller's profile to bypass must fail closed"
+    );
     Ok(())
 }
 

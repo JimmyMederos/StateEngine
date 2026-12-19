@@ -167,7 +167,7 @@ fn show_review(
         LaunchSandbox::WorkspaceWrite => "workspace writes",
         LaunchSandbox::FullAccess => "full access",
     };
-    let preset = match review.preset {
+    let preset = match review.access.preset {
         LaunchPreset::Locked => "locked",
         LaunchPreset::Default => "default",
         LaunchPreset::Full => "full",

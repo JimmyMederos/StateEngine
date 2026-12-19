@@ -481,14 +481,8 @@ impl LaunchCoordinator {
             http: Sha256::digest(bearer.expose()).into(),
         };
         let live_configuration = self.live_configuration();
-        let mut permissions = live_configuration
-            .launch_permissions(&plan.profile.named_profile, plan.profile.provider.into())?;
-        if plan.remote.is_some()
-            || matches!(work.admission.actor, se_store::Actor::Remote(_))
-            || plan.resolved.approval == se_config::config_policy::Approval::Never
-        {
-            permissions.approval = se_config::config_policy::ApprovalMode::NonInteractive;
-        }
+        super::launch_util::verify_launch_config_unchanged(&plan, &live_configuration)?;
+        let permissions = super::launch_util::launch_permissions(&plan, &work.admission);
         let request = HarnessRequest {
             permissions,
             identity: SessionIdentity {
@@ -531,6 +525,7 @@ impl LaunchCoordinator {
                 deadline,
             )
             .await?;
+        super::launch_util::verify_launch_config_unchanged(&plan, &self.live_configuration())?;
         let reservation = self
             .commit_reservation(work, &plan, &hashes, deadline)
             .await;
@@ -742,7 +737,7 @@ impl LaunchCoordinator {
         let (window, policy) = self
             .on_pool(deadline, move || {
                 let window = super::window::select(&selected, &configuration)?;
-                Ok((window, policy(&selected, &home, &configuration)?))
+                Ok((window, policy(&selected, &home)?))
             })
             .await?;
         let mode = if window.is_some() {

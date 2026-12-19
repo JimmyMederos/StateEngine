@@ -190,20 +190,17 @@ fn review(profile: &Profile, revision: u64, network: bool) -> Case<LaunchReview>
     };
     let access = LaunchAccess {
         sandbox,
+        preset: LaunchPreset::Default,
         network,
         git_write: false,
     };
-    Ok(launch_review(
-        nth(revision)?,
-        profile,
-        access,
-        LaunchPreset::Default,
-    )?)
+    Ok(launch_review(nth(revision)?, profile, access)?)
 }
 
 /// A source agent ceiling that admits every workspace launch.
 const WIDE: LaunchAccess = LaunchAccess {
     sandbox: LaunchSandbox::WorkspaceWrite,
+    preset: LaunchPreset::Full,
     network: true,
     git_write: true,
 };
@@ -746,7 +743,7 @@ fn writer_holds_an_agent_launch_to_its_ceiling_in_every_dimension() -> Check {
         agent: f.a.clone(),
     };
     let profile = saved(PermissionProfile::WorkspaceWrite, false);
-    let shown = launch_review(nth(1)?, &profile, WIDE, LaunchPreset::Default)?;
+    let shown = launch_review(nth(1)?, &profile, WIDE)?;
     save(&f, &client, &target, profile, Expected::Absent, "ceiling")?;
     consent(
         &f,
@@ -756,16 +753,45 @@ fn writer_holds_an_agent_launch_to_its_ceiling_in_every_dimension() -> Check {
         (true, None, Some(&shown)),
         "ceiling",
     )?;
-    let narrower = |sandbox, network, git_write| LaunchAccess {
+    let narrower = |sandbox, preset, network, git_write| LaunchAccess {
         sandbox,
+        preset,
         network,
         git_write,
     };
     let limits = [
-        (narrower(LaunchSandbox::ReadOnly, true, true), None),
-        (narrower(LaunchSandbox::WorkspaceWrite, false, true), None),
-        (narrower(LaunchSandbox::WorkspaceWrite, true, false), None),
-        (WIDE, Some(LaunchPreset::Locked)),
+        (
+            narrower(LaunchSandbox::ReadOnly, LaunchPreset::Full, true, true),
+            None,
+        ),
+        (
+            narrower(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Default,
+                true,
+                true,
+            ),
+            None,
+        ),
+        (
+            narrower(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Full,
+                false,
+                true,
+            ),
+            None,
+        ),
+        (
+            narrower(
+                LaunchSandbox::WorkspaceWrite,
+                LaunchPreset::Full,
+                true,
+                false,
+            ),
+            None,
+        ),
+        (WIDE, Some(LaunchPreset::Default)),
     ];
     for (number, (ceiling, max_preset)) in (80..).zip(limits) {
         let child = Some(RemoteChild {

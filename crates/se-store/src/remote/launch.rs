@@ -112,7 +112,9 @@ fn require_remote_child(profile: &Profile, basis: Option<&LaunchBasis>) -> Store
     })?;
     let review = &basis.review;
     if !child.ceiling.admits(&review.access)
-        || child.max_preset.is_some_and(|max| review.preset > max)
+        || child
+            .max_preset
+            .is_some_and(|max| review.access.preset > max)
     {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,

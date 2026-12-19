@@ -10,20 +10,17 @@ pub fn launch_review(
     revision: Revision,
     profile: &Profile,
     access: LaunchAccess,
-    preset: LaunchPreset,
 ) -> StoreResult<LaunchReview> {
     let sealed = serde_json::to_vec(&(
         "remote-launch-review/v1",
         revision.value.get(),
         profile,
         access,
-        preset,
     ))
     .map_err(invalid)?;
     Ok(LaunchReview {
         profile: revision.value.get(),
         access,
-        preset,
         digest: se_types::hex_lower(&Sha256::digest(sealed)),
     })
 }
@@ -116,7 +113,7 @@ fn require_current(
 ) -> StoreResult<()> {
     let (revision, profile) = super::delegate::saved_profile(c, info, target)?;
     let current = review
-        .map(|review| launch_review(revision, &profile, review.access, review.preset))
+        .map(|review| launch_review(revision, &profile, review.access))
         .transpose()?;
     if current.is_none() || current.as_ref() != review {
         return Err(fail(

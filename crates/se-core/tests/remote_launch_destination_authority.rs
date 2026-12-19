@@ -20,9 +20,9 @@ use se_store::{
 use se_types::{
     Generation, IdempotencyKey, RemoteDeviceId, RemoteGrantId, RemotePrincipalId, SessionId,
     remote::{
-        CredentialDigest, LaunchAccess, LaunchReview, LaunchSandbox, RemoteAttribution,
-        RemoteHostId, RemoteLaunch, RemoteScope, RemoteSourceSession, RemoteSubject, RemoteTarget,
-        RemoteVerb,
+        CredentialDigest, LaunchAccess, LaunchPreset, LaunchReview, LaunchSandbox,
+        RemoteAttribution, RemoteHostId, RemoteLaunch, RemoteScope, RemoteSourceSession,
+        RemoteSubject, RemoteTarget, RemoteVerb,
     },
 };
 #[path = "../../se-store/tests/support/store_fixture.rs"]
@@ -82,13 +82,27 @@ fn remote_config() -> ConfigFile {
         };
         config.profiles.insert(name.into(), profile);
     }
-    config.delegation.remote_allow = ["locked", "default", "full", "online", "git"]
-        .into_iter()
-        .map(|profile| DelegationAllowEntry {
-            provider: ConfigProvider::Claude,
-            profile: profile.into(),
-        })
-        .collect();
+    config.profiles.insert(
+        "full_workspace".into(),
+        ConfigProfile {
+            preset: Some(Preset::Full),
+            ..workspace.clone()
+        },
+    );
+    config.delegation.remote_allow = [
+        "locked",
+        "default",
+        "full",
+        "online",
+        "git",
+        "full_workspace",
+    ]
+    .into_iter()
+    .map(|profile| DelegationAllowEntry {
+        provider: ConfigProvider::Claude,
+        profile: profile.into(),
+    })
+    .collect();
     config
 }
 
@@ -293,15 +307,26 @@ fn refused<T>(planned: se_types::Result<T>, why: &str, names: &str) -> Check {
     Ok(())
 }
 
-const fn ceiling(sandbox: LaunchSandbox, network: bool, git_write: bool) -> Option<LaunchAccess> {
+const fn ceiling(
+    sandbox: LaunchSandbox,
+    preset: LaunchPreset,
+    network: bool,
+    git_write: bool,
+) -> Option<LaunchAccess> {
     Some(LaunchAccess {
         sandbox,
+        preset,
         network,
         git_write,
     })
 }
 
-const WIDE: Option<LaunchAccess> = ceiling(LaunchSandbox::WorkspaceWrite, true, true);
+const WIDE: Option<LaunchAccess> = ceiling(
+    LaunchSandbox::WorkspaceWrite,
+    LaunchPreset::Full,
+    true,
+    true,
+);
 
 #[test]
 fn an_agent_cannot_launch_a_saved_pair_outside_remote_allow() -> Check {
@@ -333,7 +358,11 @@ fn an_agent_cannot_launch_full_access_or_beyond_its_ceiling_or_max_preset() -> C
 
     let write = Destination::new("default", PermissionProfile::WorkspaceWrite, false)?;
     refused(
-        write.plan(&config, true, ceiling(LaunchSandbox::ReadOnly, true, true))?,
+        write.plan(
+            &config,
+            true,
+            ceiling(LaunchSandbox::ReadOnly, LaunchPreset::Locked, true, true),
+        )?,
         "a target broader than the calling agent",
         "broader than the calling agent",
     )?;
@@ -350,8 +379,42 @@ fn an_agent_cannot_launch_full_access_or_beyond_its_ceiling_or_max_preset() -> C
     )?;
 
     let locked = Destination::new("locked", PermissionProfile::ReadOnly, false)?;
-    let offline = ceiling(LaunchSandbox::ReadOnly, false, false);
+    let offline = ceiling(LaunchSandbox::ReadOnly, LaunchPreset::Locked, false, false);
     locked.plan(&config, true, offline)??;
+    Ok(())
+}
+
+/// Protects: a Default workspace-write parent cannot launch a destination
+/// workspace-write agent whose effective preset is Full (bypass disabled).
+#[test]
+fn a_default_agent_cannot_launch_a_full_preset_workspace_target() -> Check {
+    let config = remote_config();
+    let full_ws = Destination::new("full_workspace", PermissionProfile::WorkspaceWrite, false)?;
+    let default_parent = ceiling(
+        LaunchSandbox::WorkspaceWrite,
+        LaunchPreset::Default,
+        true,
+        true,
+    );
+    refused(
+        full_ws.plan(&config, true, default_parent)?,
+        "a Default parent launching a Full-preset workspace target",
+        "broader than the calling agent",
+    )?;
+    let full_parent = ceiling(
+        LaunchSandbox::WorkspaceWrite,
+        LaunchPreset::Full,
+        false,
+        false,
+    );
+    let basis = full_ws
+        .plan(&config, true, full_parent)??
+        .ok_or("a planned agent launch carries no basis")?;
+    assert_eq!(basis.review.access.preset, LaunchPreset::Full);
+    assert_eq!(
+        basis.child.ok_or("missing child limits")?.ceiling.preset,
+        LaunchPreset::Full
+    );
     Ok(())
 }
 
@@ -362,8 +425,18 @@ fn an_agent_cannot_launch_network_or_git_writes_beyond_its_ceiling() -> Check {
     let config = remote_config();
     let online = Destination::new("online", PermissionProfile::WorkspaceWrite, false)?;
     let git = Destination::new("git", PermissionProfile::WorkspaceWrite, false)?;
-    let offline = ceiling(LaunchSandbox::WorkspaceWrite, false, true);
-    let no_git = ceiling(LaunchSandbox::WorkspaceWrite, true, false);
+    let offline = ceiling(
+        LaunchSandbox::WorkspaceWrite,
+        LaunchPreset::Default,
+        false,
+        true,
+    );
+    let no_git = ceiling(
+        LaunchSandbox::WorkspaceWrite,
+        LaunchPreset::Default,
+        true,
+        false,
+    );
     for (target, limit, why) in [
         (
             &online,

@@ -209,6 +209,15 @@ pub fn launch<R: Snapshot>(
         None
     };
     let resolved = resolve_launch_profile(configuration, &profile, provider, input.detach)?;
+    let git_write = if configuration
+        .profiles
+        .get(&profile.named_profile)
+        .is_some_and(|named| named.git_write)
+    {
+        super::agent_launch::GitWriteAccess::Allow
+    } else {
+        super::agent_launch::GitWriteAccess::ReadOnly
+    };
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
     }
@@ -241,6 +250,7 @@ pub fn launch<R: Snapshot>(
         workspace,
         profile,
         resolved,
+        git_write,
         conversation,
         saved_conversation_age,
         capture: configuration.capture.enabled,

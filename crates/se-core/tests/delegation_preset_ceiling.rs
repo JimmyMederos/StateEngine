@@ -537,15 +537,11 @@ fn current_review(
     let (revision, profile) = reader.read_phase()?.remote_launch_profile(target)?;
     let access = LaunchAccess {
         sandbox: LaunchSandbox::WorkspaceWrite,
+        preset: LaunchPreset::Default,
         network: false,
         git_write: false,
     };
-    Ok(se_store::remote::launch_review(
-        revision,
-        &profile,
-        access,
-        LaunchPreset::Default,
-    )?)
+    Ok(se_store::remote::launch_review(revision, &profile, access)?)
 }
 
 #[test]

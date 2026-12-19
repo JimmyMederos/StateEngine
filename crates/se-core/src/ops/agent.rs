@@ -211,9 +211,20 @@ pub(crate) fn parent_preset(configuration: &ConfigFile, parent: &Profile) -> Res
     match parent.permission {
         PermissionProfile::ReadOnly => Ok(Preset::Locked),
         PermissionProfile::NamedFullBypass => Ok(Preset::Full),
-        PermissionProfile::WorkspaceWrite => Ok(configuration
-            .resolve_profile(&parent.named_profile, parent.provider.into(), true)?
-            .preset),
+        PermissionProfile::WorkspaceWrite => {
+            let resolved = configuration.resolve_profile(
+                &parent.named_profile,
+                parent.provider.into(),
+                true,
+            )?;
+            if permission_of(&resolved) > parent.permission {
+                return Err(SeError::invalid(
+                    "calling agent profile",
+                    "the calling agent's named profile was widened in configuration; re-save it as Owner before delegating",
+                ));
+            }
+            Ok(resolved.preset)
+        }
     }
 }
 
