@@ -494,6 +494,8 @@ pub fn decode_response(
 
 /// Decodes a bootstrap IPC reply directly into the zeroized `BootstrapSession`
 /// without materializing its `LinkSecret` inside an ordinary `serde_json::Value`.
+/// Outer `Err` reports a malformed or mismatched wire reply (channel unusable);
+/// inner `Err` reports an authoritative host error on a valid validated reply.
 #[cfg(feature = "remote")]
 pub fn decode_bootstrap_response(
     payload: &[u8],
@@ -501,7 +503,7 @@ pub fn decode_bootstrap_response(
     generation: se_types::Generation,
     request_id: u64,
     limit: usize,
-) -> Result<(String, crate::remote::BootstrapSession)> {
+) -> Result<Result<(String, crate::remote::BootstrapSession)>> {
     let wire: ResponseWire<crate::remote::BootstrapSession> = decode_json(payload, limit)?;
     if se_types::ApiVersion::from(wire.version) != version
         || wire.generation != generation
@@ -512,7 +514,7 @@ pub fn decode_bootstrap_response(
         ));
     }
     match wire.result {
-        ResultWire::Output(output) => Ok((output.schema, output.value)),
-        ResultWire::Error(error) => Err(error.body().clone().into()),
+        ResultWire::Output(output) => Ok(Ok((output.schema, output.value))),
+        ResultWire::Error(error) => Ok(Err(error.body().clone().into())),
     }
 }

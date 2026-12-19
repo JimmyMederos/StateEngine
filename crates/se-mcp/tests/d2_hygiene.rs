@@ -138,3 +138,48 @@ async fn atlas_error_wire_budget_measures_terminal_escaped_bytes() -> Check {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn ping_unknown_and_capability_refusals_respect_wire_budget_for_escaped_id() -> Check {
+    let limit = 2048;
+    let huge_id = "\u{200b}".repeat(500);
+    for (cap, request) in [
+        (
+            Some(Arc::new(Secret::new(vec![1; 32])?)),
+            json!({"jsonrpc": "2.0", "id": huge_id, "method": "ping"}),
+        ),
+        (
+            Some(Arc::new(Secret::new(vec![1; 32])?)),
+            json!({"jsonrpc": "2.0", "id": huge_id, "method": "no/such_method"}),
+        ),
+        (
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": huge_id,
+                "method": "tools/call",
+                "params": {"name": "stateengine_status", "arguments": {}}
+            }),
+        ),
+    ] {
+        let mut backend = StaticBackend {
+            limit,
+            reply: Some(Ok(json!({"ok": true}))),
+        };
+        let body = serde_json::to_vec(&request)?;
+        let McpReply::Json(reply) = dispatch(&body, cap, &mut backend).await else {
+            return Err("expected JSON-RPC reply".into());
+        };
+        assert_eq!(reply["id"], Value::Null, "expected null id: {reply}");
+        assert!(reply["error"].is_object(), "expected refusal: {reply}");
+        let mut encoded = Vec::new();
+        se_types::terminal::write_json(&mut encoded, &reply)?;
+        assert!(
+            encoded.len() <= limit,
+            "reply exceeded wire limit: {} > {}",
+            encoded.len(),
+            limit
+        );
+    }
+    Ok(())
+}

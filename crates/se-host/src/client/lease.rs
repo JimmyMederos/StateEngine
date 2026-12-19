@@ -486,21 +486,25 @@ impl BlockingConnection {
                 .map(|output| crate::remote::OwnerOutput::Plain(Box::new(output)));
         }
         let (version, generation, request_id) = (call.version, call.generation, call.request_id);
-        let (bytes, limit) = self.exchange_payload(call, options, deadline, progress)?;
-        let (schema, session) = super::wire::decode_bootstrap_response(
+        let (stream, bytes, limit) = self.exchange_payload(call, options, deadline, progress)?;
+        let validated = super::wire::decode_bootstrap_response(
             bytes.as_bytes(),
             version,
             generation,
             request_id,
             limit,
         )?;
+        // Restore the stream only after wire validation succeeds, including
+        // authoritative host errors; malformed or mismatched frames drop it.
+        *progress = ExchangeProgress::ReplyReceived;
+        self.stream = Some(stream);
+        let (schema, session) = validated?;
         if schema != "stateengine.remote-control/v1" {
             return Err(SeError::invalid(
                 "remote bootstrap",
                 "the closed remote Owner control response",
             ));
         }
-        *progress = ExchangeProgress::ReplyReceived;
         Ok(crate::remote::OwnerOutput::Bootstrap(Box::new(session)))
     }
     /// Bounded exchange for external wait requests and watch pages.
@@ -567,12 +571,13 @@ impl BlockingConnection {
         progress: &mut ExchangeProgress,
     ) -> Result<crate::OperationOutput> {
         let (version, generation, request_id) = (call.version, call.generation, call.request_id);
-        let (bytes, limit) = self.exchange_payload(call, options, deadline, progress)?;
+        let (stream, bytes, limit) = self.exchange_payload(call, options, deadline, progress)?;
         let response =
             super::wire::decode_response(bytes.as_bytes(), version, generation, request_id, limit)?;
-        // Preserve a fully received and validated outcome. The native reads
-        // were deadline-bound; a late decode cannot erase a confirmed commit.
+        // Restore the stream only after wire validation succeeds, including
+        // authoritative host errors; malformed or mismatched frames drop it.
         *progress = ExchangeProgress::ReplyReceived;
+        self.stream = Some(stream);
         match response.result {
             crate::IpcResult::Output(output) => Ok(*output),
             #[cfg(feature = "remote")]
@@ -588,7 +593,7 @@ impl BlockingConnection {
         options: &ClientOptions,
         deadline: Deadline,
         progress: &mut ExchangeProgress,
-    ) -> Result<(super::wire::WireBytes, usize)> {
+    ) -> Result<(NativeStream, super::wire::WireBytes, usize)> {
         *progress = ExchangeProgress::NotSent;
         use super::wire;
         if call.version != self.hello.version
@@ -679,8 +684,7 @@ impl BlockingConnection {
         stream.set_bound(deadline.native_bound());
         let limit = self.hello.maximum_reply_bytes.get() as usize;
         let bytes = wire::read_payload_bounded(&mut stream, limit, &deadline)?;
-        self.stream = Some(stream);
-        Ok((bytes, limit))
+        Ok((stream, bytes, limit))
     }
 }
 

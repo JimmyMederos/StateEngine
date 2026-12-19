@@ -165,6 +165,17 @@ pub async fn dispatch(
     capability: Option<Arc<Secret>>,
     backend: &mut impl McpBackend,
 ) -> McpReply {
+    match dispatch_inner(body, capability, backend).await {
+        McpReply::Accepted => McpReply::Accepted,
+        McpReply::Json(reply) => McpReply::Json(budgeted(reply, backend.response_limit())),
+    }
+}
+
+async fn dispatch_inner(
+    body: &[u8],
+    capability: Option<Arc<Secret>>,
+    backend: &mut impl McpBackend,
+) -> McpReply {
     // The common decoder refuses duplicate keys and excessive depth before any
     // field is interpreted. Batches were removed from MCP in 2025-06-18.
     let message: Value = match crate::wire::decode_json(body, crate::wire::MAX_FRAME_BYTES) {
@@ -206,7 +217,6 @@ pub async fn dispatch(
         "initialize" => {
             let unbound_note = unbound_note(backend, capability.as_ref());
             let presented = capability.clone();
-            let limit = backend.response_limit();
             let reply = match backend.witness_initialization(capability).await {
                 Ok(()) => {
                     let atlas = backend.initialize_atlas(presented.clone()).await;
@@ -224,8 +234,7 @@ pub async fn dispatch(
                     ),
                 ),
             };
-            // Configured project instructions make this reply variable-sized.
-            return McpReply::Json(budgeted(reply, limit));
+            return McpReply::Json(reply);
         }
         "ping" => return McpReply::Json(success(id, json!({}))),
         "tools/list" | "tools/call" => (),
@@ -234,7 +243,7 @@ pub async fn dispatch(
     if method == "tools/list"
         && let Some(reply) = unauthenticated_tools_list(backend, &params, &capability, &id)
     {
-        return McpReply::Json(budgeted(reply, backend.response_limit()));
+        return McpReply::Json(reply);
     }
     let capability = match backend.capability(params.get("_meta"), capability) {
         Ok(Some(capability)) => capability,
@@ -269,7 +278,7 @@ pub async fn dispatch(
     } else {
         call(backend, capability, id, &params).await
     };
-    McpReply::Json(budgeted(response, backend.response_limit()))
+    McpReply::Json(response)
 }
 
 fn valid_id(id: &Value) -> bool {
