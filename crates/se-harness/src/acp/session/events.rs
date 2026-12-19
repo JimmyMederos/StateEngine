@@ -183,8 +183,14 @@ impl Session {
         ensure_permission_slot(&state, &id)?;
         let mut parsed = Permission::parse(0, id, params)?;
         let inspected = if let Some(active) = state.active.as_ref() {
+            let own = state.attached_stateengine_server.as_deref();
             parsed.correlated =
-                crate::acp::permission::correlate_tool_call(&parsed.view.tool, &active.tools);
+                crate::acp::permission::correlate_tool_call(&parsed.view.tool, &active.tools, own);
+            parsed.stateengine_mcp = crate::acp::permission::is_own_stateengine_mcp(
+                own,
+                &parsed.correlated,
+                &active.tools,
+            );
             crate::acp::permission::inspect_correlated_targets(&parsed.view.tool, &active.tools)
         } else {
             crate::tool_capture::workspace_targets::inspect_target_paths(&parsed.view.tool)
@@ -230,8 +236,6 @@ impl Session {
                 .pointer("/toolCall/toolCallId")
                 .and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 512);
-            permission.stateengine_mcp =
-                resolve_stateengine_mcp_identity(&state, &permission.view.tool, tool);
             if let Some(active) = state.active.as_mut()
                 && let Some(tool) = tool
             {
@@ -766,23 +770,4 @@ fn ensure_permission_slot(state: &State, id: &Value) -> Result<()> {
             "no active prompt, duplicate request or permission bound exceeded",
         )
     })
-}
-
-fn resolve_stateengine_mcp_identity(
-    state: &State,
-    tool_value: &Value,
-    tool_call_id: Option<&str>,
-) -> crate::acp::permission::StateEngineMcpIdentity {
-    if !state.is_copilot_agent() {
-        return crate::acp::permission::StateEngineMcpIdentity::GenericHeuristic;
-    }
-    let verified = state.active.as_ref().is_some_and(|active| {
-        crate::acp::permission::is_verified_copilot_stateengine_mcp(
-            state.attached_stateengine_server.as_deref(),
-            tool_value,
-            tool_call_id,
-            &active.tools,
-        )
-    });
-    crate::acp::permission::StateEngineMcpIdentity::CorrelatedOnly { verified }
 }

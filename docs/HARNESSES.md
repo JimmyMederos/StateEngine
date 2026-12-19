@@ -77,7 +77,11 @@ An ACP agent is a separately installed assistant that speaks Agent Client Protoc
 version 1 over standard input and output. Configure its executable and arguments in
 your state home's `config.toml`; StateEngine does not run a shell to interpret those
 arguments. StateEngine gives the agent its tools over authenticated HTTP MCP when the
-agent advertises support, and otherwise attaches `se mcp --stdio`. Resuming also
+agent advertises support, and otherwise attaches `se mcp --stdio`. Each launch attaches
+that server under a fresh `stateengine_<hex>` name, and a permission request counts as
+a StateEngine tool call only when it names that exact server, so a decoy `"stateengine"`
+MCP server in the agent's own configuration, or a tool with a crafted
+`mcp__stateengine__...` title, is never approved as one. Resuming also
 requires loading saved sessions; agents without that capability can start fresh by
 omitting `--resume`. Sign in and select a model using that agent's own setup.
 
@@ -151,12 +155,10 @@ ACP `session/set_mode`, and under every non-bypass profile enforces Copilot's
 `allow_all` permission option to `"off"` (Manual) via ACP `session/set_config_option`
 on both new and resumed sessions (refusing `autopilot` and failing closed if `allow_all`
 is absent, ambiguous, or unconfirmed) so persisted Allow-All or Assisted states cannot
-bypass StateEngine permission checks. StateEngine attaches its authenticated MCP server
-under a unique per-launch `stateengine_<hex>` server name and verifies Copilot MCP
-permissions exclusively against that server's correlated `tool_call` update (disabling
-generic title/label heuristics) so neither a decoy `"stateengine"` entry in
-`~/.copilot/mcp-config.json` nor a third-party MCP tool with a crafted title can spoof
-StateEngine's MCP permissions.
+bypass StateEngine permission checks. Copilot titles a permission request with only
+the tool's display name, so StateEngine matches it to the earlier `tool_call` update for
+the same call, which names the per-launch server; a decoy `"stateengine"` entry in
+`~/.copilot/mcp-config.json` cannot spoof StateEngine's MCP permissions.
 Saved repository/user allow rules (`~/.copilot/permissions-config.json`), user and
 repository hooks, plugins, and built-in GitHub MCP servers still apply under `default`
 and `full`, so GitHub Copilot remains unavailable under `locked`.

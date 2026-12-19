@@ -86,6 +86,7 @@ const MODEL_PRO = JSON.stringify(["deepseek-official", "deepseek-v4-pro"]);
 let model = MODEL_FLASH;
 let effort = "high";
 let permSeq = 700;
+let seServer = "";
 const pendingPerms = new Map();
 
 function record(kind, payload) {
@@ -218,6 +219,7 @@ rl.on("line", async (line) => {
     });
   } else if (method === "session/new") {
     const servers = (params.mcpServers || []).filter((s) => s && typeof s === "object");
+    seServer = servers.length ? String(servers[0].name) : "";
     record("session/new", {
       mcp_servers: servers.map((s) => ({
         name: s.name,
@@ -258,7 +260,7 @@ rl.on("line", async (line) => {
       });
       return;
     }
-    const o1 = await askPermission(sid, "tc-mcp", "mcp__stateengine__stateengine_status", {});
+    const o1 = await askPermission(sid, "tc-mcp", `mcp__${seServer}__stateengine_status`, {});
     const o2 = await askPermission(sid, "tc-bash", "bash", { command: "echo hi" });
     record("perm_outcomes", { mcp: o1, bash: o2 });
     const reply = `dsh:${o1},${o2}:${model}:${effort}`;
@@ -485,9 +487,14 @@ fn assert_dsh_trace(trace: &Path) -> Check {
         new_ev["payload"]["mcp_servers"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|s| {
-                s["name"] == "stateengine" && s["type"] == "http" && s["has_auth_header"] == true
+                s["name"]
+                    .as_str()
+                    .and_then(|n| n.strip_prefix("stateengine_"))
+                    .is_some_and(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && s["type"] == "http"
+                    && s["has_auth_header"] == true
             })),
-        "expected authenticated HTTP stateengine MCP on session/new: {new_ev}"
+        "expected authenticated HTTP per-launch stateengine MCP on session/new: {new_ev}"
     );
     let set_model = events
         .iter()

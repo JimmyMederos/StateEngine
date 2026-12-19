@@ -7,6 +7,7 @@ mod offer;
 pub(crate) mod permission;
 pub(crate) use permission::sanitize_summary;
 mod correlate;
+pub(crate) use permission::per_launch_server_name;
 pub(crate) mod session;
 pub(crate) mod turn;
 mod wire;

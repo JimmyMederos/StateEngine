@@ -434,9 +434,14 @@ fn assert_amp_trace(trace: &Path) -> Check {
         new_ev["payload"]["mcp_servers"]
             .as_array()
             .is_some_and(|arr| arr.iter().any(|s| {
-                s["name"] == "stateengine" && s["type"] == "http" && s["has_auth_header"] == true
+                s["name"]
+                    .as_str()
+                    .and_then(|n| n.strip_prefix("stateengine_"))
+                    .is_some_and(|h| h.len() == 8 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && s["type"] == "http"
+                    && s["has_auth_header"] == true
             })),
-        "expected authenticated HTTP stateengine MCP on session/new: {new_ev}"
+        "expected authenticated HTTP per-launch stateengine MCP on session/new: {new_ev}"
     );
     assert!(
         events
