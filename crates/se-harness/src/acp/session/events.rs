@@ -188,6 +188,7 @@ impl Session {
                 crate::acp::permission::correlate_tool_call(&parsed.view.tool, &active.tools, own);
             parsed.stateengine_mcp = crate::acp::permission::is_own_stateengine_mcp(
                 own,
+                state.server_match_mode(),
                 &parsed.correlated,
                 &active.tools,
             );
