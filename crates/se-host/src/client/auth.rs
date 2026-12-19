@@ -108,6 +108,7 @@ pub fn encode_client_hello(hello: &crate::ClientHello) -> Result<super::wire::Wi
 
 /// Negotiation alone confers no authority; runtime admission validates the
 /// presented credential and rechecks revocation/scope for every request.
+#[cfg(feature = "listener")]
 pub(crate) fn negotiate_hello_with_store(
     hello: &crate::ClientHello,
     endpoint: &EndpointRecord,
