@@ -387,7 +387,7 @@ fn check_tokens(tokens: &[(String, u32)], input_bytes: usize) -> Result<(), Stri
     }
     for pair in tokens.windows(2) {
         if pair[0].0 >= pair[1].0 {
-            return Err(format!("tokens unsorted or repeated: {:?}", &pair));
+            return Err(format!("tokens unsorted or repeated: {pair:?}"));
         }
     }
     match tokens
