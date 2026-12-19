@@ -413,6 +413,13 @@ fn set_blocking(
             path.clone(),
             edited.bytes.as_bytes(),
         )?;
+    } else if let Some(prior_bytes) = prior.as_deref()
+        && live.file()?.is_none()
+    {
+        if let Some(custody) = custody {
+            custody.reload_configuration(edited.updated.clone())?;
+        }
+        live.replace_published(edited.updated.clone(), path.clone(), prior_bytes)?;
     }
     Ok(edited.output(&input, &path))
 }
@@ -491,13 +498,12 @@ fn read_blocking(
     custody: Option<&dyn crate::runtime::CustodyExecutor>,
     read: HomeConfigRead,
 ) -> Result<AnyOutput> {
-    let home_config = require_home_bound_live_file(state_dir, live)?;
+    let _ = require_home_bound_live_file(state_dir, live)?;
     let effective = live
         .refresh_from_disk(state_dir, custody)?
         .unwrap_or_default();
     let origin = match live.file()? {
         Some(path) => format!("config.toml {}", path.display()),
-        None if home_config.exists() => format!("config.toml {}", home_config.display()),
         None => "built-in defaults".to_owned(),
     };
     match read {

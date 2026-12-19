@@ -673,3 +673,42 @@ fn live_host_binds_created_config_for_disk_revocation_and_reads_refuse_cross_hom
     fixture.json(&["down"])?;
     Ok(())
 }
+
+#[test]
+fn unchanged_set_binds_manually_created_config_without_rewriting_it() -> Check {
+    let fixture = Fixture::new("delegation-r4-unchanged")?;
+    fixture.init("")?;
+    let template = fs::read_to_string(fixture.config())?;
+    fs::remove_file(fixture.config())?;
+
+    // Start the host with no config.toml so live.file() begins as None.
+    fixture.json(&["up"])?;
+    let manual = format!("{template}\n[delegation]\nallow = [\"claude\"] # manual note\n");
+    fs::write(fixture.config(), &manual)?;
+
+    // Unchanged set must not rewrite config.toml, yet must bind & reload it into the live host.
+    let set = fixture.json(&["config", "set", "delegation.allow", "claude"])?;
+    assert_eq!(set["changed"], false);
+    assert_eq!(fs::read_to_string(fixture.config())?, manual);
+
+    let got = fixture.json(&["config", "get", "delegation.allow", "--origin"])?;
+    assert_eq!(got["value"]["state"], "present");
+    assert_eq!(pairs_of(&got["value"]["value"]), vec!["claude:default"]);
+    assert!(
+        got["origin"]
+            .as_str()
+            .is_some_and(|origin| origin.starts_with("config.toml ")),
+        "expected bound file origin: {got}"
+    );
+
+    // Subsequent on-disk revocation must take effect immediately.
+    let revoked = manual.replace("[\"claude\"]", "[]");
+    fs::write(fixture.config(), &revoked)?;
+    let after = fixture.json(&["config", "get", "delegation.allow"])?;
+    assert!(
+        pairs_of(&after["value"]["value"]).is_empty(),
+        "live host must observe revocation after binding unchanged file: {after}"
+    );
+    fixture.json(&["down"])?;
+    Ok(())
+}
