@@ -124,7 +124,10 @@ fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<O
 /// The root-relative, `/`-separated spelling of a path inside the root.
 fn relative(engine: &Root, path: &std::path::Path) -> Option<String> {
     let raw = path.to_str()?;
-    if raw.ends_with('/') || raw.ends_with(std::path::MAIN_SEPARATOR) {
+    if matches!(
+        raw.rsplit(['/', std::path::MAIN_SEPARATOR]).next(),
+        Some("" | "." | "..")
+    ) {
         return None;
     }
     let relative = path.strip_prefix(&engine.spec().source).ok()?.to_str()?;

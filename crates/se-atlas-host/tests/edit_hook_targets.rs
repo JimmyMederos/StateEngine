@@ -503,6 +503,8 @@ mod consumer_heads_up {
         assert_eq!(h.augment(outsider_scope, "src/alone.js")?, None);
         assert_eq!(h.augment(owner_scope.clone(), "src/door.js ")?, None);
         assert_eq!(h.augment(owner_scope.clone(), "src/door.js/")?, None);
+        assert_eq!(h.augment(owner_scope.clone(), "src/door.js/.")?, None);
+        assert_eq!(h.augment(owner_scope.clone(), "src/door.js/./.")?, None);
         assert_eq!(h.augment(owner_scope.clone(), "src/new.js")?, None);
 
         #[cfg(unix)]
