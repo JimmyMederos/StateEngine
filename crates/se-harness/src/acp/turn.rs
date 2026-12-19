@@ -521,21 +521,15 @@ fn bounded_tool_capture(update: &Value) -> Value {
     })
 }
 
-/// Only recognized top-level edit fields (or direct `arguments` object /
-/// `edits` array of edit objects); unknown nested structures stay verbatim.
+/// Only recognized top-level edit fields or a direct `arguments` object
+/// (matching the schemas `workspace_targets` inspects); `edits[]` and any
+/// other nested structures stay verbatim so oversized evidence fails closed.
 fn bounded_edit_raw_input(value: &Value) -> Value {
     map_object(value, |key, val| {
         if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
             omit_long_string(val)
         } else if targets::eq_key_norm(key, "arguments") && val.is_object() {
             bounded_edit_fields(val)
-        } else if targets::eq_key_norm(key, "edits") {
-            match val {
-                Value::Array(items) => {
-                    Value::Array(items.iter().map(bounded_edit_fields).collect())
-                }
-                _ => val.clone(),
-            }
         } else {
             val.clone()
         }

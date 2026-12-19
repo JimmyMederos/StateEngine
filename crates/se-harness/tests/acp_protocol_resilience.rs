@@ -589,6 +589,7 @@ async fn oversized_permission_evidence_is_never_omitted_and_fails_closed() -> Ch
         json!({"sessionId":"conversation","extraParam":big,"toolCall":{"toolCallId":"t5","kind":"edit"},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
         json!({"sessionId":"conversation","toolCall":{"toolCallId":"t6","kind":"other","rawInput":{"content":big}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
         json!({"sessionId":"conversation","toolCall":{"toolCallId":"t7","kind":"edit","rawInput":{"nestedUnknown":{"content":big}}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
+        json!({"sessionId":"conversation","toolCall":{"toolCallId":"t8","kind":"edit","rawInput":{"edits":[{"new_string":big}]}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}),
     ];
     for (idx, params) in cases.into_iter().enumerate() {
         let f = Fixture::ready().await?;
