@@ -131,6 +131,7 @@ struct State {
     handshake: Handshake,
     agent_name: Option<String>,
     configured_manual: Option<ManualApprovalKind>,
+    allow_permission_bypass: bool,
     auth_remedy: Option<&'static str>,
     auth_methods: Vec<String>,
     mode_policy: ModePolicy,
@@ -196,7 +197,7 @@ impl State {
     }
     fn is_amp_agent(&self) -> bool {
         match self.configured_manual {
-            Some(ManualApprovalKind::AmpLocalDefault) => true,
+            Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly) => true,
             Some(_) => false,
             None => self
                 .agent_name
@@ -205,10 +206,9 @@ impl State {
         }
     }
     fn manual_approval_kind(&self) -> Option<ManualApprovalKind> {
-        if let Some(kind) = self.configured_manual {
-            return Some(kind);
-        }
-        if self.is_copilot_agent() {
+        let detected = if let Some(kind) = self.configured_manual {
+            Some(kind)
+        } else if self.is_copilot_agent() {
             Some(ManualApprovalKind::CopilotAllowAll)
         } else if self.is_cline_agent() {
             Some(ManualApprovalKind::ClineAutoApprove)
@@ -216,6 +216,14 @@ impl State {
             Some(ManualApprovalKind::AmpLocalDefault)
         } else {
             None
+        };
+        match (self.allow_permission_bypass, detected) {
+            (
+                true,
+                Some(ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
+            ) => Some(ManualApprovalKind::AmpLocalOnly),
+            (true, _) => None,
+            (false, kind) => kind,
         }
     }
 }
@@ -239,9 +247,13 @@ impl Session {
         allow_terminal: bool,
         provider_exit: crate::harness::ProviderExitProof,
     ) -> Arc<Self> {
+        let initial_state = State {
+            allow_permission_bypass: matches!(policy, PermissionPolicy::NeverAsk),
+            ..State::default()
+        };
         let session = Arc::new(Self {
             connection,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(initial_state),
             input: tokio::sync::Mutex::new(()),
             changed: watch::channel(0).0,
             pump: tokio::sync::Mutex::new(None),

@@ -30,7 +30,7 @@
   "crates/se-host/src/client": 12,
   "crates/se-harness/src/harness/grapt_process": 10,
   "crates/se-store/src/remote": 13,
-  "crates/se-harness/src/acp": 15,
+  "crates/se-harness/src/acp": 16,
   "crates/se-host/src/remote/control": 11,
   "crates/se-uninstall/src/uninstall": 11,
   "crates/se/src/runtime/host": 10,

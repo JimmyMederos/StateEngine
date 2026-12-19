@@ -458,11 +458,9 @@ fn assert_amp_trace(trace: &Path) -> Check {
         cfgs,
         vec![
             ("execution-environment", "local"),
-            ("permission", "default"),
             ("amp-model", AMP_MODEL_SONNET),
             ("reasoning-effort", "high"),
             ("execution-environment", "local"),
-            ("permission", "default"),
             ("amp-model", AMP_MODEL_SONNET),
             ("reasoning-effort", "high"),
         ]
@@ -472,24 +470,67 @@ fn assert_amp_trace(trace: &Path) -> Check {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn amp_locked_preset_refuses_fail_closed() -> Check {
-    let root = TempRoot::new("locked")?;
+fn amp_locked_and_default_presets_refuse_fail_closed() -> Check {
+    for (label, args, expected_profile) in [
+        (
+            "locked",
+            vec!["init", "--harness", "amp", "--preset", "locked"],
+            "locked",
+        ),
+        (
+            "default-explicit",
+            vec!["init", "--harness", "amp", "--preset", "default"],
+            "default",
+        ),
+    ] {
+        let root = TempRoot::new(label)?;
+        let home = root.path().join("home");
+        let repo = root.path().join("repo");
+        let bin = install_fake_amp_acp_package(&root.path().join("prefix"))?;
+        init_git_repo(&repo)?;
+        let (ok, stdout, stderr) = run_se(&home, &repo, &bin, &[], &args)?;
+        assert!(!ok, "{label}: amp must fail closed for {expected_profile}");
+        let combined = format!("{stdout}{stderr}");
+        assert!(
+            combined.contains("has no mapping for launch profile")
+                && combined.contains(expected_profile)
+                && combined.contains("amp")
+                && combined.contains("--preset full"),
+            "{label}: expected actionable mapping refusal, got: {combined}"
+        );
+        assert!(
+            !home.join("config.toml").exists(),
+            "{label}: refused init must not write config.toml"
+        );
+    }
+
+    // Existing home pinned to `default` ACP profile must also refuse `se init --harness amp` without `--preset`.
+    let root = TempRoot::new("default-existing-home")?;
     let home = root.path().join("home");
     let repo = root.path().join("repo");
     let bin = install_fake_amp_acp_package(&root.path().join("prefix"))?;
     init_git_repo(&repo)?;
-    let (ok, stdout, stderr) = run_se(
-        &home,
-        &repo,
-        &bin,
-        &[],
-        &["init", "--harness", "amp", "--preset", "locked"],
-    )?;
-    assert!(!ok, "amp locked preset must fail closed");
+    fs::create_dir_all(&home)?;
+    let cfg_path = home.join("config.toml");
+    let original_cfg = "version = 1\n\n[providers.acp]\nprofile = \"default\"\n";
+    fs::write(&cfg_path, original_cfg)?;
+    let (ok, stdout, stderr) = run_se(&home, &repo, &bin, &[], &["init", "--harness", "amp"])?;
+    assert!(
+        !ok,
+        "existing default home must refuse amp without --preset full"
+    );
     let combined = format!("{stdout}{stderr}");
     assert!(
-        combined.contains("locked") && combined.contains("amp"),
-        "expected locked refusal naming amp, got: {combined}"
+        combined.contains("has no mapping for launch profile")
+            && combined.contains("default")
+            && combined.contains("amp")
+            && combined.contains("--preset full"),
+        "expected actionable mapping refusal on existing default home, got: {combined}"
+    );
+    assert_eq!(
+        fs::read_to_string(&cfg_path)?,
+        original_cfg,
+        "refused init must leave existing config.toml unchanged"
     );
     Ok(())
 }
@@ -526,7 +567,7 @@ fn amp_first_class_init_launch_reset_model_effort_and_resume() -> Check {
             "--harness",
             "amp",
             "--preset",
-            "default",
+            "full",
             "--model",
             AMP_MODEL_SONNET,
         ],
@@ -555,7 +596,7 @@ fn amp_first_class_init_launch_reset_model_effort_and_resume() -> Check {
         &repo,
         &bin,
         &env,
-        &format!("amp:local:default:{AMP_MODEL_SONNET}:high:first"),
+        &format!("amp:local:bypass:{AMP_MODEL_SONNET}:high:first"),
     )?;
     let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["stop", "main"])?;
     assert!(ok, "stop failed: {out}{err}");
@@ -573,7 +614,7 @@ fn amp_first_class_init_launch_reset_model_effort_and_resume() -> Check {
         &repo,
         &bin,
         &env,
-        &format!("amp:local:default:{AMP_MODEL_SONNET}:high:second"),
+        &format!("amp:local:bypass:{AMP_MODEL_SONNET}:high:second"),
     )?;
     let (ok, out, err) = run_se(&home, &repo, &bin, &env, &["down"])?;
     assert!(ok, "final down failed: {out}{err}");
@@ -594,7 +635,7 @@ fn amp_unauthenticated_prompt_surfaces_remedy_gated_on_forwarded_env() -> Check 
         &repo,
         &bin,
         &[],
-        &["init", "--harness", "amp", "--preset", "default"],
+        &["init", "--harness", "amp", "--preset", "full"],
     )?;
     assert!(ok, "init failed: {out}{err}");
     let (ok, out, err) = run_se(
@@ -638,13 +679,37 @@ fn amp_unauthenticated_prompt_surfaces_remedy_gated_on_forwarded_env() -> Check 
         status2.contains("amp login") && !status2.contains("AMP_API_KEY"),
         "expected Amp remedy without AMP_API_KEY when unforwarded: {status2}"
     );
-    let _ = run_se(&home, &repo, &bin, &[], &["down"]);
+    let (ok, out, err) = run_se(&home, &repo, &bin, &[], &["down"])?;
+    assert!(ok, "final down failed: {out}{err}");
     Ok(())
 }
 
 #[test]
 fn amp_delegation_shorthand_resolves_to_acp() -> Check {
-    let cfg: ConfigFile = toml::from_str(
+    let configured_full: ConfigFile = toml::from_str(
+        r#"
+version = 1
+
+[profiles.full]
+preset = "full"
+
+[harnesses.amp]
+driver = "acp-stdio"
+command = "node"
+[harnesses.amp.permissions.full]
+
+[delegation]
+allow = ["amp"]
+"#,
+    )?;
+    assert!(configured_full.delegation.is_allowed(Provider::Acp, "full"));
+    assert!(
+        !configured_full
+            .delegation
+            .is_allowed(Provider::Acp, "default")
+    );
+
+    let unconfigured: ConfigFile = toml::from_str(
         r#"
 version = 1
 
@@ -652,6 +717,7 @@ version = 1
 allow = ["amp"]
 "#,
     )?;
-    assert!(cfg.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(unconfigured.delegation.is_allowed(Provider::Acp, "default"));
+    assert!(!unconfigured.delegation.is_allowed(Provider::Acp, "full"));
     Ok(())
 }

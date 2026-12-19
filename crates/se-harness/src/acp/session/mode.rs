@@ -148,6 +148,16 @@ pub(super) fn observe_mode(state: &mut State, mode: Option<&str>) -> Result<()> 
             crate::acp::config_options::COPILOT_AUTOPILOT_MODE
         )));
     }
+    if let ManualPermissionsPolicy::Enforced(
+        kind @ (ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
+    ) = state.manual_permissions
+        && let Some(m) = mode
+        && crate::acp::config_options::is_amp_conflicting_mode(kind, m)
+    {
+        return Err(mode_err(format!(
+            "Amp switched to conflicting mode {m:?}. {MODE_RUNTIME_RECOVERY}"
+        )));
+    }
     state.current_mode = mode.map(str::to_owned);
     Ok(())
 }

@@ -132,13 +132,6 @@ pub(super) fn select_env_auth_method(
     {
         return crate::acp::OpenAuth::Advertised("factory-api-key");
     }
-    // `"setup"` is a generic ACP auth ID, so select it only when Amp is explicitly configured.
-    if configured == Some(AuthHarness::Amp)
-        && has("setup")
-        && env_non_empty(settings, "AMP_API_KEY")
-    {
-        return crate::acp::OpenAuth::Advertised("setup");
-    }
     crate::acp::OpenAuth::None
 }
 
@@ -369,12 +362,14 @@ mod tests {
     }
 
     #[test]
-    fn configured_amp_remedy_and_strict_setup_env_auth_isolation() {
+    fn configured_amp_remedy_and_no_setup_open_retry() {
         let adv = vec!["copilot-login".into(), "setup".into()];
         let no_key = open_auth_remedy(Some("amp"), &adv, &[]).unwrap_or("");
         assert!(no_key.contains("amp login") && !no_key.contains("AMP_API_KEY"));
         let with_key = open_auth_remedy(Some("amp"), &adv, &["AMP_API_KEY".into()]).unwrap_or("");
         assert!(with_key.contains("amp login") && with_key.contains("AMP_API_KEY"));
+        // Real amp-acp only surfaces auth failures on session/prompt and never triggers an
+        // open-time authenticate("setup") retry, even when AMP_API_KEY is forwarded.
         let amp_settings = InvocationSettings {
             environment: vec!["AMP_API_KEY".into()],
             values: BTreeMap::from([("AMP_API_KEY".into(), "amp-test-key".into())]),
@@ -382,15 +377,10 @@ mod tests {
         };
         assert_eq!(
             select_env_auth_method(Some("amp"), &adv, &amp_settings),
-            crate::acp::OpenAuth::Advertised("setup")
-        );
-        // Unconfigured or other harnesses advertising "setup" must never pick Amp auth.
-        assert_eq!(
-            select_env_auth_method(None, &adv, &amp_settings),
             crate::acp::OpenAuth::None
         );
         assert_eq!(
-            select_env_auth_method(Some("droid"), &adv, &amp_settings),
+            select_env_auth_method(None, &adv, &amp_settings),
             crate::acp::OpenAuth::None
         );
         // Configured amp must never pick another provider's method even if keys are forwarded.

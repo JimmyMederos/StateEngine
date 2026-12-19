@@ -665,11 +665,6 @@
         "AMP_ACP_STATE_DIR"
       ],
       "permissions": {
-        "default": {
-          "arguments": [],
-          "environment": {},
-          "mode": ""
-        },
         "full": {
           "arguments": [],
           "environment": {},
