@@ -60,7 +60,7 @@ You don't have to abandon your editor, terminal, or favorite coding assistant. S
 | How you work | What StateEngine supports | How it connects |
 | --- | --- | --- |
 | **Claude Code & Codex** | First-class built-in support: auto-wired MCP, pre-edit Atlas hooks, verified session resume (Codex may continue a stuck thread as an attested fork), per-agent model/endpoint overrides, and session adoption (`se init --adopt` on Linux & Windows) | `se init --provider claude\|codex` |
-| **Universal ACP agents** | Works with virtually any agent that speaks Agent Client Protocol v1—auto-detects **Antigravity**, **Cursor**, **Grok**, **OpenCode**, **Gemini**, **DeepSeek**, **Oh My Pi**, **Qwen Code**, **Goose**, **Hermes**, **Kimi**, **Auggie**, and **Cline**, plus any custom ACP agent via `se harness add` | `se init --harness <name>` |
+| **Universal ACP agents** | Works with virtually any agent that speaks Agent Client Protocol v1—auto-detects **Amp**, **Antigravity**, **Auggie**, **Cline**, **Cursor**, **DeepSeek**, **Devin**, **Factory Droid**, **Gemini CLI**, **GitHub Copilot**, **Goose**, **Grok**, **Hermes**, **Kimi Code CLI**, **Muse Code**, **Oh My Pi**, **OpenCode**, and **Qwen Code**, plus **Pi** through its native RPC mode and any custom ACP agent via `se harness add` | `se init --harness <name>` |
 | **Desktop GUIs & Editors (External Seats)** | Keep using desktop apps, chat GUIs, or MCP-enabled editors as named agents on your project team, with the same tools as a launched agent. A bridge you start outside any StateEngine-managed agent tree approves itself as the Owner; otherwise approve it out of band with `se external approve` (child seats are refused) | `se agent add <name> --external` + `se mcp --stdio --as <name>` |
 | **Any MCP client** | Connect any read-only MCP tool to inspect project status, Atlas code navigation, captain state, and recorded history | `se mcp` |
 
@@ -149,7 +149,7 @@ se doctor
 
 ## What your agent can do
 
-Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **32 MCP tools** across **68 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
+Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogue (up to **41 MCP tools** across **85 registered operations**, scoped by each session's grants). Owner-approved external seats get the same tools as a launched agent, scoped the same way.
 
 ### Map the codebase before editing (Atlas)
 
@@ -267,7 +267,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 | [docs/USING.md](docs/USING.md) | Step-by-step walkthrough, status meanings, resume, adoption, Atlas, external seats, MCP arguments |
 | [docs/HARNESSES.md](docs/HARNESSES.md) | Providers, permission profiles, per-agent model overrides, ACP & custom harnesses |
 | [docs/REMOTE.md](docs/REMOTE.md) | SSH pairing, remote mail, permissions, remote launch, stop, and delegation |
-| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (68 CLI/core operations and 32 MCP tools) |
+| [docs/OPS.md](docs/OPS.md) | Complete operation inventory (85 registered operations and 41 MCP tools) |
 | [docs/IPC.md](docs/IPC.md) | Local-IPC v1 wire protocol, framing, mutual-auth handshake, and capability negotiation |
 
 Built-in help works anywhere, even without a project or running host: run `se guide` for short workflow topics, `se help <command>` for flags, or `se schema <operation> --json` for exact input/output schemas.
