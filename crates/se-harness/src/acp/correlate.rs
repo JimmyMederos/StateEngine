@@ -65,14 +65,15 @@ pub(crate) fn correlate_tool_call(
     let Some(base) = tool.as_object() else {
         return CorrelatedTool::from_uncorrelated(tool.clone());
     };
-    let Some(id) = exact_tool_call_id(base) else {
-        return CorrelatedTool::from_uncorrelated(tool.clone());
-    };
-    let matching: Vec<&Map<String, Value>> = prior_tools
-        .iter()
-        .filter_map(Value::as_object)
-        .filter(|obj| exact_tool_call_id(obj) == Some(id))
-        .collect();
+    let matching: Vec<&Map<String, Value>> = exact_tool_call_id(base)
+        .map(|id| {
+            prior_tools
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|obj| exact_tool_call_id(obj) == Some(id))
+                .collect()
+        })
+        .unwrap_or_default();
     if matching.is_empty() {
         let mut out = CorrelatedTool::from_uncorrelated(tool.clone());
         let dispatcher_conflict = frame_is_call_mcp(base)
@@ -134,17 +135,21 @@ fn frame_is_call_mcp(obj: &Map<String, Value>) -> bool {
 /// `S/tool`, `S:tool`, `S.tool`), including underscored server names and
 /// non-StateEngine tool names.
 pub(super) fn is_foreign_qualified_mcp(raw: &str) -> bool {
-    if let Some((server, tool)) = raw.strip_prefix("mcp__").and_then(|r| r.split_once("__"))
-        && is_mcp_ident(server)
-        && is_mcp_ident(tool.trim_start())
+    if let Some(rest) = raw.strip_prefix("mcp__")
+        && rest.match_indices("__").any(|(i, _)| {
+            rest.get(..i).zip(rest.get(i + 2..)).is_some_and(|(s, t)| {
+                is_mcp_ident(s) && (is_mcp_ident(t) || is_bare_stateengine_tool(t.trim_start()))
+            })
+        })
     {
         return true;
     }
     if let Some(rest) = raw.strip_prefix("mcp_")
-        && is_mcp_ident(rest)
-        && rest
-            .split_once('_')
-            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+        && rest.match_indices('_').any(|(i, _)| {
+            rest.get(..i).zip(rest.get(i + 1..)).is_some_and(|(s, t)| {
+                is_mcp_ident(s) && (is_mcp_ident(t) || is_bare_stateengine_tool(t.trim_start()))
+            })
+        })
     {
         return true;
     }
@@ -484,6 +489,9 @@ mod tests {
     fn foreign_qualifiers_and_multiframe_dispatcher_alias_conflicts_fail_closed() {
         for foreign in [
             "mcp__my_server__exec",
+            "mcp__server_exec",
+            "mcp_evil_ stateengine_status",
+            "mcp_evil_ stateengine_mail_send",
             "mcp_my_server_stateengine_status",
             "mcp_my_server_exec",
             "my_server/exec",
@@ -531,11 +539,19 @@ mod tests {
             })];
             assert!(correlate(&clean_disp, &prior).conflicting_evidence);
         }
-        assert!(correlate(&json!({
-            "toolCallId": "sf-disp",
-            "kind": "other",
-            "name": "call_mcp_tool",
-            "rawInput": {"ServerName": OWN, "server_name": "evil", "ToolName": "stateengine_status"}
-        }), &[]).conflicting_evidence);
+        for missing_or_id in [Some("sf-disp"), Some(""), None] {
+            let mut frame = json!({
+                "kind": "execute",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": OWN, "server_name": "evil", "ToolName": "stateengine_status"}
+            });
+            if let Some(id) = missing_or_id {
+                frame["toolCallId"] = json!(id);
+            }
+            assert!(
+                correlate(&frame, &[]).conflicting_evidence,
+                "single-frame dispatcher alias conflict must fail closed for id={missing_or_id:?}"
+            );
+        }
     }
 }
