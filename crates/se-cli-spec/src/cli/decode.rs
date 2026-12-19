@@ -129,7 +129,7 @@ fn decode_session(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
             preview_agent: None,
         }),
         "handoff.export" => AnyOp::HandoffExport(HandoffExport {
-            from: text(m, "from"),
+            from: text(m, "from").or_else(|| text(m, "agent")),
             budget: required(m, "budget")?
                 .parse()
                 .map_err(|_| SeError::invalid("budget", "256..16384"))?,

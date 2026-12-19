@@ -11,6 +11,7 @@ mod external;
 mod foreground;
 mod grammar;
 mod hook;
+mod implied_home;
 mod installation_error;
 mod installer;
 mod ipc;
@@ -71,7 +72,8 @@ pub fn run(
     }
     let prepared = operation
         .resolve_stdin(&mut bootstrap::text_input)
-        .and_then(|()| operation.validate());
+        .and_then(|()| operation.validate())
+        .and_then(|()| built_in(&operation));
     if let Err(error) = prepared {
         return refuse(
             &error,
@@ -201,6 +203,19 @@ fn fast_exit_output(
                 .map(Some)
         }
     }
+}
+/// `se watch` and `se remote` run on the optional remote subsystem. A build
+/// without it refuses them before any host contact, naming a build that has it.
+fn built_in(operation: &AnyOp) -> se_types::Result<()> {
+    if cfg!(feature = "remote") || !operation.is_client() {
+        return Ok(());
+    }
+    let watch = matches!(operation, AnyOp::ClientWatch(_));
+    Err(SeError::new(se_types::Detail::FeatureUnavailable(se_types::details::FeatureUnavailable {
+        subject: if watch { "`se watch`" } else { "`se remote`" }.into(),
+        reason: "this se was built without the optional `remote` feature, which provides live watch and remote access".into(),
+        next_step: "Install a StateEngine release build, which includes it, or rebuild from source with the feature: `cargo build --release --locked -p se --features remote`".into(),
+    })))
 }
 fn refuse(
     error: &SeError,
@@ -400,16 +415,27 @@ fn render_final(
         commands: Some(&setup_remedy),
         ..RenderCx::default()
     };
-    match result {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = match result {
         Ok(output) => {
-            let code = render::output_at(&output, json, quiet, &context.home, atlas, stdout)?;
+            let code = render::output_at(&output, json, quiet, &context.home, atlas, &mut out)?;
             if !json && !quiet {
-                warn_launch_workspace_mismatch(&output, context, stdout)?;
+                warn_launch_workspace_mismatch(&output, context, &mut out)?;
             }
-            Ok(code)
+            code
         }
-        Err(error) => render::error::write(&error, &render_context, json, stdout, stderr),
-    }
+        Err(error) => render::error::write(&error, &render_context, json, &mut out, &mut err)?,
+    };
+    let forms = if json {
+        Vec::new()
+    } else {
+        implied_home::forms(&context.home)
+    };
+    stdout.write_all(&implied_home::rewrite(out, &forms))?;
+    stderr.write_all(&implied_home::rewrite(err, &forms))?;
+    stdout.flush()?;
+    stderr.flush()?;
+    Ok(code)
 }
 
 fn warn_launch_workspace_mismatch(

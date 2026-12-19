@@ -199,6 +199,7 @@ pub async fn dispatch(
     // explicit first-use pair; every tool still checks its current capability.
     match method {
         "initialize" => {
+            let unbound = unbound(backend, capability.as_ref());
             let presented = capability.clone();
             let limit = backend.response_limit();
             let reply = match backend.witness_initialization(capability).await {
@@ -206,7 +207,8 @@ pub async fn dispatch(
                     let atlas = backend.initialize_atlas(presented.clone()).await;
                     let project = backend.initialize_project_instructions(presented).await;
                     let identity = backend.initialize_seat_identity();
-                    success(id, initialize(&params, atlas, identity.as_ref(), project))
+                    let result = initialize(&params, atlas, identity.as_ref(), project, unbound);
+                    success(id, result)
                 }
                 Err(error) => rpc_error(
                     id,
@@ -268,11 +270,17 @@ fn valid_id(id: &Value) -> bool {
     matches!(id, Value::String(_)) || id.as_i64().is_some() || id.as_u64().is_some()
 }
 
+/// An outside client with no session or seat; it first reads how to get one.
+fn unbound(backend: &impl McpBackend, capability: Option<&Arc<Secret>>) -> bool {
+    capability.is_none() && !backend.is_external_seat() && std::env::var_os("SE_SESSION").is_none()
+}
+
 fn initialize(
     params: &Value,
     atlas_enabled: bool,
     identity: Option<&crate::prompt::SeatIdentityHeader>,
     project: Result<Option<String>>,
+    unbound: bool,
 ) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = PROTOCOLS
@@ -286,14 +294,17 @@ fn initialize(
             "This project's instructions could not be loaded: {error}. Tell the Owner."
         ))
     });
+    let prompt = crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity);
+    let prompt = if unbound {
+        format!("{}\n\n{prompt}", crate::prompt::UNBOUND_CONNECTION_NOTE)
+    } else {
+        prompt
+    };
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": false}},
         "serverInfo": {"name": "stateengine", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": crate::prompt::with_project_instructions(
-            crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity),
-            project.as_deref(),
-        ),
+        "instructions": crate::prompt::with_project_instructions(prompt, project.as_deref()),
     })
 }
 

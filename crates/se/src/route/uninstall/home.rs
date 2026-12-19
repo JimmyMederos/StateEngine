@@ -356,9 +356,9 @@ fn preserved(root: &Path, home: &str, managed: bool) -> Vec<String> {
         "{home} (all other contents, including history, backups, transcripts and unrelated files)"
     )))
     .chain(std::iter::once(if managed {
-        "Executable is package-managed; PATH, repositories and provider login are unchanged".into()
+        "Executable is package-managed; PATH, repositories and provider login are unchanged; each repository keeps its .git/stateengine marker until `se remove`".into()
     } else {
-        "Executable, PATH, repositories and provider login are unchanged".into()
+        "Executable, PATH, repositories and provider login are unchanged; each repository keeps its .git/stateengine marker until `se remove`".into()
     }))
     .collect()
 }

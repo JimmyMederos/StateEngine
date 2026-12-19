@@ -251,6 +251,10 @@ pub fn seat_operating_prompt_with_identity(
     }
 }
 
+/// Read first by an outside MCP client connected without an agent identity.
+pub const UNBOUND_CONNECTION_NOTE: &str = "\
+This connection is not bound to a StateEngine agent. Read-only project tools such as `stateengine_status` and `stateengine_help` work now; mail, working notes and assignments act as an agent and refuse until this client has an identity. To give it one, the Owner either launches a saved agent with `se launch AGENT`, or marks an agent external-eligible and starts this client's bridge as `se mcp --stdio --as AGENT` (see `se guide external-seats`). The ritual below applies once bound.";
+
 /// The Owner's private per-project instructions as one delimited section, or
 /// `None` when absent or blank.
 pub fn project_instructions_section(instructions: Option<&str>) -> Option<String> {
