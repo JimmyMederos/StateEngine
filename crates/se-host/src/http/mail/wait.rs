@@ -88,13 +88,17 @@ fn require_session_recipient(admission: &Admission) -> Result<(ProjectId, AgentI
         (Scope::Project(project), Actor::Agent(agent), Some(session)) => {
             Ok((project.clone(), agent.clone(), session.clone()))
         }
-        _ => Err(SeError::new(se_types::Detail::CapabilityInvalid(
-            se_types::details::CapabilityInvalid {
-                subject: "message.wait".into(),
-                reason: "waiting for mail requires an active agent session capability".into(),
-                next_step: "Call stateengine_msg_wait from an active agent MCP session.".into(),
-            },
-        ))),
+        (Scope::Registry, Actor::Agent(_), _)
+        | (_, Actor::Agent(_), None)
+        | (_, Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
+            Err(SeError::new(se_types::Detail::CapabilityInvalid(
+                se_types::details::CapabilityInvalid {
+                    subject: "message.wait".into(),
+                    reason: "waiting for mail requires an active agent session capability".into(),
+                    next_step: "Call stateengine_msg_wait from an active agent MCP session.".into(),
+                },
+            )))
+        }
     }
 }
 

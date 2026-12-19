@@ -43,7 +43,7 @@ impl LaunchCoordinator {
         }
         self.restore_capture_status(&mut work, deadline).await?;
         if work.meta.provider == se_store::Provider::Grapt
-            && !(work.retirement.session_retired && work.capture.flushed)
+            && !(work.retirement.session_retired && work.capture.flushed())
         {
             self.restore_grapt_work(&mut work, deadline).await?;
         }
@@ -77,7 +77,9 @@ impl LaunchCoordinator {
         };
         let target = match &identity.principal {
             Actor::Agent(agent) => agent.clone(),
-            _ => return Err(error("cold stop inventory", "not an agent lifecycle")),
+            Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
+                return Err(error("cold stop inventory", "not an agent lifecycle"));
+            }
         };
         let row = OwnerGuardProcess {
             project: project.clone(),
@@ -94,12 +96,11 @@ impl LaunchCoordinator {
         released: Option<se_proc::UnwitnessedRelease>,
         deadline: &Deadline,
     ) -> Result<Work> {
-        let (meta, active, retired, activated) = self
+        let (meta, phase, retired) = self
             .recovery_metadata(row, admission.clone(), deadline)
             .await?;
         let mut work = Work::recovered(meta, admission);
-        work.session.active = active;
-        work.session.activated = activated;
+        work.session.phase = phase;
         work.retirement.session_retired = retired;
         if let Some(release) = released {
             work.custody.ownership_release = Some(release);
@@ -115,8 +116,7 @@ impl LaunchCoordinator {
     ) {
         match outcome {
             se_proc::RecoveryOutcome::Exited(witness) => {
-                work.custody.reconciled = true;
-                work.custody.witness = Some((*witness).clone());
+                work.custody.mark_reconciled((*witness).clone());
                 work.custody.method =
                     Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
                 if let Err(error) = self.finish(work, *witness, deadline).await {

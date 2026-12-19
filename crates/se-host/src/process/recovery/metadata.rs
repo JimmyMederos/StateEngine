@@ -20,19 +20,12 @@ fn project_recovery_info<S: Snapshot>(
     }
 }
 
-enum SessionLifecycleState {
-    Prepared,
-    Active,
-    Ended,
-    Revoked,
-}
-
 struct SessionRecovery {
     conversation: Read<se_types::ProviderSessionId>,
     capture: bool,
     provider: se_store::Provider,
     attended: bool,
-    state: SessionLifecycleState,
+    state: se_store::SessionLifecycle,
 }
 
 fn session_recovery_info<S: Snapshot>(
@@ -70,12 +63,16 @@ fn session_recovery_info<S: Snapshot>(
             ));
         }
     };
-    let state = match session_head.current.body {
-        EventBody::SessionActivated { .. } => SessionLifecycleState::Active,
-        EventBody::SessionEnded { .. } => SessionLifecycleState::Ended,
-        EventBody::SessionRevoked { .. } => SessionLifecycleState::Revoked,
-        _ => SessionLifecycleState::Prepared,
-    };
+    let state = session_head
+        .current
+        .body
+        .session_lifecycle()
+        .ok_or_else(|| {
+            error(
+                "recovery session",
+                "current session head is not a session lifecycle event",
+            )
+        })?;
     Ok(SessionRecovery {
         conversation,
         capture,
@@ -91,10 +88,10 @@ impl LaunchCoordinator {
         retained: &OwnerGuardProcess,
         admission: Admission,
         deadline: &Deadline,
-    ) -> Result<(LifecycleMetadata, bool, bool, bool)> {
+    ) -> Result<(LifecycleMetadata, SessionPhase, bool)> {
         let agent = match &retained.identity.principal {
             Actor::Agent(agent) => agent.clone(),
-            _ => {
+            Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
                 return Err(error(
                     "managed recovery",
                     "record is not an agent lifecycle",
@@ -144,11 +141,11 @@ impl LaunchCoordinator {
                 // Recovery phase keys are bound to the original session rather
                 // than inventing the disconnected caller's request identity.
                 let request = format!("recovered-{session}").parse()?;
-                let (active, retired, activated) = match session_info.state {
-                    SessionLifecycleState::Active => (true, false, true),
-                    SessionLifecycleState::Ended => (false, true, true),
-                    SessionLifecycleState::Revoked => (false, true, false),
-                    SessionLifecycleState::Prepared => (false, false, false),
+                let (phase, retired) = match session_info.state {
+                    se_store::SessionLifecycle::Active => (SessionPhase::Active, false),
+                    se_store::SessionLifecycle::Ended => (SessionPhase::Inactive, true),
+                    se_store::SessionLifecycle::Revoked => (SessionPhase::Prepared, true),
+                    se_store::SessionLifecycle::Prepared => (SessionPhase::Prepared, false),
                 };
                 Ok((
                     LifecycleMetadata {
@@ -168,9 +165,8 @@ impl LaunchCoordinator {
                         attended: session_info.attended,
                         ephemeral_one_shot,
                     },
-                    active,
+                    phase,
                     retired,
-                    activated,
                 ))
             })
             .await

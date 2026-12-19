@@ -219,11 +219,11 @@ impl LaunchCoordinator {
             }
             Err(err) => return Err(err),
         };
-        let Some(witness) = work.custody.witness.clone() else {
+        let Some(witness) = work.custody.witness().cloned() else {
             return Ok(false);
         };
         if !work.custody.released {
-            if work.custody.reconciled {
+            if work.custody.reconciled() {
                 self.capture.wait_until_open(deadline).await?;
             }
             work.admission = work.cleanup_admission.clone();
@@ -279,7 +279,7 @@ impl LaunchCoordinator {
         )?);
         work.admission = ctx.admission.clone();
         let witness = self.stop_native(work, ctx.deadline).await.map_err(|failure| error("takeover stop incomplete", format!("selected jobs: {}; their stop outcome is unproved; inspect the original lifecycle before retrying: {failure}", job_names(&report.jobs_remaining))))?;
-        work.custody.witness = Some(witness.clone());
+        work.custody.record_witness(witness.clone());
         report.witness =
             "native root exit and empty owned scope witnessed; capture and lifecycle cleanup pending"
                 .into();
@@ -288,7 +288,7 @@ impl LaunchCoordinator {
             .await
             .map_err(|failure| successor_failure(report, failure))?;
         self.settle(ctx.job);
-        if let Some(failure) = &work.capture.failure
+        if let Some(failure) = work.capture.failure()
             && !ctx.plan.input.override_live
         {
             return Err(successor_failure(
@@ -328,8 +328,8 @@ impl LaunchCoordinator {
         report.jobs_stopped = stopped;
         report.jobs_remaining = remaining;
         report.jobs_unproved = unproved;
-        report.new_conversation = work.capture.service_lost || work.capture.failure.is_some();
-        report.witness = match &work.capture.failure {
+        report.new_conversation = work.capture.service_lost || work.capture.failure().is_some();
+        report.witness = match work.capture.failure() {
             Some(failure) => format!("native root exit and empty owned scope witnessed; session cleanup completed; final capture unavailable: {}", failure.message()),
             None => "native root exit and empty owned scope witnessed; capture and lifecycle cleanup completed".into(),
         };
@@ -377,19 +377,18 @@ impl LaunchCoordinator {
             ));
         }
         if stop
-            && work.custody.reconciled
             && !work.custody.released
-            && let Some(witness) = work.custody.witness.clone()
+            && let Some(witness) = work.custody.reconciled_witness().cloned()
         {
             self.finish(&mut work, witness, deadline).await?;
         }
-        if work.custody.released && work.custody.witness.is_some() {
+        if work.custody.released && work.custody.witness().is_some() {
             let mut report = empty_report(
                 work.meta.session.clone(),
                 "the original retained native scope".into(),
                 "original native scope already closed; retained session cleanup completed".into(),
             );
-            report.new_conversation = work.capture.service_lost || work.capture.failure.is_some();
+            report.new_conversation = work.capture.service_lost || work.capture.failure().is_some();
             return Ok(report);
         }
         let native = self.native.clone();

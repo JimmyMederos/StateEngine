@@ -228,7 +228,10 @@ impl LaunchCoordinator {
         };
         let cleanup = match admission.actor {
             se_store::Actor::Remote(_) => self.owner_project_admission(&plan.project.id),
-            _ => admission.clone(),
+            se_store::Actor::Agent(_)
+            | se_store::Actor::Human(_)
+            | se_store::Actor::Guest
+            | se_store::Actor::Chief(_) => admission.clone(),
         };
         if newly_created
             && let Err(cleanup_err) = self
@@ -404,8 +407,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> super::monitor::StopOutcome {
         if !work.meta.ephemeral_one_shot
-            || !work.session.active
-            || !work.session.activated
+            || !work.session.active()
             || work.retirement.session_retired
             || work.custody.key.is_some()
             || !work.mail.turn.settled_for_one_shot()

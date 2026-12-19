@@ -357,17 +357,7 @@ impl AnyOp {
     }
     /// The Chief of Staff's operations the host runs on attached projects.
     pub fn is_chief_routed(&self) -> bool {
-        matches!(
-            self,
-            Self::ChiefStatus(_)
-                | Self::ChiefInbox(_)
-                | Self::ChiefSend(_)
-                | Self::ChiefAssign(_)
-                | Self::ChiefWake(_)
-                | Self::ChiefRead(_)
-                | Self::ChiefDismiss(_)
-                | Self::ChiefEscalate(_)
-        )
+        self.chief_route().is_some()
     }
     pub fn is_client(&self) -> bool {
         self.is_remote() || matches!(self, Self::ClientWatch(_))

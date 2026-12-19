@@ -3,7 +3,7 @@
 mod metadata;
 mod provider;
 use super::{
-    owned::{LifecycleMetadata, Work},
+    owned::{LifecycleMetadata, SessionPhase, Work},
     supervisor::Job,
     *,
 };
@@ -180,7 +180,7 @@ impl LaunchCoordinator {
             deadline,
         )
         .await?;
-        let serving = work.session.active && !work.retirement.session_retired;
+        let serving = work.session.active() && !work.retirement.session_retired;
         work.launch.recover_provider = failure.is_none() && serving && !stopping;
         let job = self.retain_recovered(work)?;
         if failure.is_none() {
@@ -190,7 +190,7 @@ impl LaunchCoordinator {
         Ok(())
     }
     async fn retire_unactivated(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        if !work.session.active && !work.retirement.session_retired {
+        if !work.session.active() && !work.retirement.session_retired {
             self.retire_session(work, "prepared launch interrupted before C3", deadline)
                 .await?;
         }
@@ -198,7 +198,7 @@ impl LaunchCoordinator {
     }
     async fn restore_work_state(&self, work: &mut Work, deadline: &Deadline) {
         if let Err(error) = self.restore_capture_status(work, deadline).await {
-            work.capture.failure = Some(error.body);
+            work.capture.set_failure(error.body, false);
         }
         if let Err(error) = self.restore_cleanup(work, deadline).await {
             work.cleanup.failure = Some(error.body);
@@ -272,10 +272,9 @@ impl LaunchCoordinator {
             .recovery_metadata(&retained, admission.clone(), deadline)
             .await
         {
-            Ok((meta, active, retired, activated)) => {
+            Ok((meta, phase, retired)) => {
                 let mut work = Work::recovered(meta, admission.clone());
-                work.session.active = active;
-                work.session.activated = activated;
+                work.session.phase = phase;
                 work.retirement.session_retired = retired;
                 work
             }
@@ -309,8 +308,7 @@ impl LaunchCoordinator {
                     .await;
             }
             Ok(RecoveryOutcome::Exited(witness)) => {
-                work.custody.reconciled = true;
-                work.custody.witness = Some((*witness).clone());
+                work.custody.mark_reconciled((*witness).clone());
                 work.custody.method =
                     Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
                 // Trusted capture opens at listener publication. Keep the
@@ -445,7 +443,7 @@ impl LaunchCoordinator {
             None
         };
         let job = Arc::new(Job {
-            recovered_exited: work.custody.reconciled && work.custody.witness.is_some(),
+            recovered_exited: work.custody.reconciled(),
             fault: std::sync::Mutex::new(work.launch.recover_provider.then(|| {
                 format!(
                     "Restoring {:?} provider control for agent {} ({}) in its original session {}",

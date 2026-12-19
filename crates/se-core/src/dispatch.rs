@@ -348,7 +348,9 @@ pub(crate) fn admitted<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
     scope::project(cx.admission)?;
     match (&cx.admission.actor, &cx.admission.session) {
         (Actor::Agent(_), Some(_)) | (Actor::Human(_), None) => Ok(()),
-        _ => Err(scope::unreadable(
+        (Actor::Agent(_), None)
+        | (Actor::Human(_), Some(_))
+        | (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => Err(scope::unreadable(
             "admitted write",
             "actor and session binding disagree",
         )),

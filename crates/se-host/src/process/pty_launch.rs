@@ -242,7 +242,7 @@ impl LaunchCoordinator {
             .pty_bridge
             .as_ref()
             .is_some_and(|bridge| bridge.viewer_disconnected())
-            || !work.session.active
+            || !work.session.active()
             || work.retirement.session_retired
             || work.custody.key.is_some()
         {

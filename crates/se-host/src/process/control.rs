@@ -170,7 +170,7 @@ impl LaunchCoordinator {
         work.admission = work.cleanup_admission.clone();
         work.custody.fence = None;
         let witness = witness?;
-        work.custody.witness = Some(witness.clone());
+        work.custody.record_witness(witness.clone());
         self.finish(work, witness, deadline).await
     }
     async fn stop_target(
@@ -237,7 +237,7 @@ impl LaunchCoordinator {
             }
             if work.custody.released {
                 if let Err(error) = self.flush_capture(&mut work, deadline).await
-                    && work.capture.failure.is_none()
+                    && work.capture.failure().is_none()
                 {
                     return Err(error);
                 }
@@ -523,7 +523,7 @@ fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
 fn own_stop_unfinished(job: &Job) -> bool {
     !job.settled.load(Ordering::Acquire)
         || job.state.try_lock().map_or(true, |work| {
-            !(work.capture.flushed || !work.meta.capture || !work.session.activated)
+            !(work.capture.flushed() || !work.meta.capture || !work.session.activated())
         })
 }
 pub(super) fn fill_stopped(
@@ -532,7 +532,7 @@ pub(super) fn fill_stopped(
     already: bool,
     home: &std::path::Path,
 ) -> Result<()> {
-    let witness = work.custody.witness.as_ref().ok_or_else(|| {
+    let witness = work.custody.witness().ok_or_else(|| {
         se_core::scope::unreadable("stop receipt", "no retained outside exit witness")
     })?;
     row.result = if already {
@@ -577,10 +577,10 @@ pub(super) fn fill_stopped(
         );
     }
     row.capture = StopCapture {
-        flushed: work.capture.flushed,
+        flushed: work.capture.flushed(),
         last_event_id: work.capture.last_event.clone(),
     };
-    if let Some(failure) = &work.capture.failure {
+    if let Some(failure) = work.capture.failure() {
         capture_incomplete(row, work, failure, home);
         return Ok(());
     }
@@ -638,7 +638,7 @@ fn capture_incomplete(
     row.resume.state = "capture-incomplete".into();
     let remedy = if work.meta.provider == se_store::Provider::Grapt {
         "Restore the original authenticated service and retry stop to capture its pending records."
-    } else if work.meta.provider == se_store::Provider::Acp && work.capture.acp_crash_resumable {
+    } else if work.meta.provider == se_store::Provider::Acp && work.capture.acp_crash_resumable() {
         "The live protocol connection ended before final capture. Preserve captured history and run se launch <agent> --resume to reload and verify the saved conversation (when the harness supports session/load), or omit --resume for a separate conversation."
     } else if work.meta.provider == se_store::Provider::Acp {
         "The closed protocol source cannot supply another terminal reply. Preserve captured history and use se launch <agent> for a separate conversation without replaying the interrupted input."
@@ -676,7 +676,7 @@ fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
         row.resume.command.clear();
         return;
     }
-    match (&work.meta.conversation, work.session.activated) {
+    match (&work.meta.conversation, work.session.activated()) {
         (se_types::Read::Present { value }, true) if !row.resume.argv.is_empty() => {
             row.resume.state = "ready".into();
             row.resume.reason = None;

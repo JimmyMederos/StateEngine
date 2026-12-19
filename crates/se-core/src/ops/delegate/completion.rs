@@ -52,11 +52,13 @@ pub fn completion_notice_batch<R: Snapshot>(
             }
         }
         Some(Actor::Human(human)) => Actor::Human(human),
-        _ => Actor::Human(input.owner.clone()),
+        None | Some(Actor::Remote(_) | Actor::Guest | Actor::Chief(_)) => {
+            Actor::Human(input.owner.clone())
+        }
     };
     let notify_agent = match &recipient {
         Actor::Agent(agent) => Some(agent.clone()),
-        _ => None,
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => None,
     };
     let excerpt = if input.capture == CaptureOutcome::Verified {
         latest_assistant_excerpt(&input.child_session, cx)?

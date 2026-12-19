@@ -390,7 +390,12 @@ impl AdmissionContext {
                     | PresentedAuthority::ExternalSession(secret) => {
                         Some(remote_credential(&phase, secret)?)
                     }
-                    _ => None,
+                    PresentedAuthority::OwnerProof { .. }
+                    | PresentedAuthority::Launch(_)
+                    | PresentedAuthority::GuestBootstrap(_)
+                    | PresentedAuthority::SessionBootstrap(_)
+                    | PresentedAuthority::Lease(_)
+                    | PresentedAuthority::ExternalClaim(_) => None,
                 }
             } else {
                 None
@@ -456,10 +461,10 @@ impl AdmissionContext {
                     project,
                     agent: Some(agent),
                 }),
-                _ => Err(SeError::invalid(
-                    "MCP caller",
-                    "an authenticated agent in its bound project",
-                )),
+                (Scope::Registry, Actor::Agent(_))
+                | (_, Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_)) => Err(
+                    SeError::invalid("MCP caller", "an authenticated agent in its bound project"),
+                ),
             }
         })();
         super::executor::close_read(result, phase.close())

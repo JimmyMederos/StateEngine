@@ -42,7 +42,7 @@ pub fn plan_start<R: Snapshot>(
     }
     let requester = match cx.admission.actor {
         Actor::Agent(_) => Requester::Agent,
-        _ => Requester::Owner,
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => Requester::Owner,
     };
     plan_worker(kernel, input, configuration, requester, cx)
 }
@@ -466,7 +466,7 @@ fn over_cap(active: u32, cap: u32, actor: &Actor) -> SeError {
             ),
             "Wait for one of its workers to finish its turn; the destination Owner can cancel one with se delegate cancel <agent>.",
         ),
-        _ => (
+        Actor::Agent(_) | Actor::Human(_) | Actor::Guest | Actor::Chief(_) => (
             "delegate.start",
             format!(
                 "this delegation tree already has {active} active agents across all its levels (cap is {cap})"

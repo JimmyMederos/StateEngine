@@ -48,33 +48,67 @@ pub(super) enum OneShotExit {
     FailedPreparation,
 }
 
+/// Whether this launch's durable reservation is proved committed.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Commit {
+    /// A fresh launch before its reservation commits.
+    #[default]
+    Pending,
+    /// The reservation commit returned no outcome; cleanup must verify it.
+    Uncertain,
+    Committed,
+}
 /// This lifecycle's launch: plan, timing, takeover, reservation, commit, proof.
 #[derive(Default)]
 pub(super) struct Launch {
-    pub committed: bool,
+    pub commit: Commit,
     pub exec_observed: bool,
     /// Provider control restoration this recovered lifecycle still owes.
     pub recover_provider: bool,
-    pub reservation: Reservation,
+    /// The durable launch reservation this launch planned.
+    pub reservation: Option<se_proc::LaunchReservation>,
     pub plan: Option<Arc<LaunchPlan>>,
     pub startup_timing: Option<crate::startup_timing::Timing>,
     pub takeover: Option<se_core::ops::agent_launch::TakeoverReport>,
     /// The Chief of Staff's coordination folder as checked for this launch.
     pub chief_folder: Option<crate::chief::workdir::PreparedDir>,
 }
-/// The durable launch reservation and whether its commit outcome is unproved.
-#[derive(Default)]
-pub(super) struct Reservation {
-    pub held: Option<se_proc::LaunchReservation>,
-    pub uncertain: bool,
+/// Session activation, from its prepared credential to its last serving moment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum SessionPhase {
+    /// Activation is not proved.
+    #[default]
+    Prepared,
+    /// Activation is proved and the session serves.
+    Active,
+    /// Activation was proved; the session no longer serves.
+    Inactive,
+    /// The attended setup window closed before activation, retiring the session.
+    SetupExpired,
 }
-/// Session liveness, the activation proof, and the attended setup window.
+/// Session activation and the attended setup window.
 #[derive(Default)]
 pub(super) struct Session {
-    pub active: bool,
-    pub activated: bool,
-    pub setup_expired: bool,
+    pub phase: SessionPhase,
     pub setup_deadline: Option<i64>,
+}
+impl Session {
+    pub fn active(&self) -> bool {
+        self.phase == SessionPhase::Active
+    }
+    /// Whether activation was ever proved, serving or not.
+    pub fn activated(&self) -> bool {
+        matches!(self.phase, SessionPhase::Active | SessionPhase::Inactive)
+    }
+    pub fn setup_expired(&self) -> bool {
+        self.phase == SessionPhase::SetupExpired
+    }
+    /// Stop serving; an activation proof is kept.
+    pub fn deactivate(&mut self) {
+        if self.phase == SessionPhase::Active {
+            self.phase = SessionPhase::Inactive;
+        }
+    }
 }
 /// Durable retirement progress: credentials, native process state, then session.
 #[derive(Default)]
@@ -83,15 +117,24 @@ pub(super) struct Retirement {
     pub process_retired: bool,
     pub session_retired: bool,
 }
+/// Whether native custody has witnessed an exit and whether that exit was
+/// reconciled natively (leaving no live handle to release). Reconciled custody
+/// always carries its native witness.
+#[derive(Clone, Debug, Default)]
+pub(super) enum CustodyExit {
+    #[default]
+    Live,
+    Witnessed(se_proc::StopWitness),
+    Reconciled(se_proc::StopWitness),
+}
+
 /// Native custody and this lifecycle's stop attempt, from fence to release.
 #[derive(Default)]
 pub(super) struct Custody {
     pub released: bool,
     /// Its owner is relinquishing this scope, whose exit may never be proved.
     pub releasing: bool,
-    /// Reconciled natively, leaving no live handle to release.
-    pub reconciled: bool,
-    pub witness: Option<se_proc::StopWitness>,
+    pub exit: CustodyExit,
     pub exit_watch: Option<se_proc::ExitWatch>,
     pub ownership_release: Option<se_proc::UnwitnessedRelease>,
     /// A remote stop's grant fences for its remote-actor commits.
@@ -107,19 +150,107 @@ pub(super) struct Custody {
     /// Provider-owned cleanup a graceful stop could not confirm.
     pub unconfirmed_cleanup: Option<String>,
 }
+impl Custody {
+    pub fn reconciled(&self) -> bool {
+        matches!(self.exit, CustodyExit::Reconciled(_))
+    }
+    pub fn reconciled_witness(&self) -> Option<&se_proc::StopWitness> {
+        match &self.exit {
+            CustodyExit::Reconciled(witness) => Some(witness),
+            CustodyExit::Live | CustodyExit::Witnessed(_) => None,
+        }
+    }
+    pub fn witness(&self) -> Option<&se_proc::StopWitness> {
+        match &self.exit {
+            CustodyExit::Live => None,
+            CustodyExit::Witnessed(witness) | CustodyExit::Reconciled(witness) => Some(witness),
+        }
+    }
+    pub fn mark_reconciled(&mut self, witness: se_proc::StopWitness) {
+        self.exit = CustodyExit::Reconciled(witness);
+    }
+    pub fn record_witness(&mut self, witness: se_proc::StopWitness) {
+        self.exit = match self.exit {
+            CustodyExit::Reconciled(_) => CustodyExit::Reconciled(witness),
+            CustodyExit::Live | CustodyExit::Witnessed(_) => CustodyExit::Witnessed(witness),
+        };
+    }
+}
+
+/// Durable transcript capture outcome: pending, flushed cleanly, or failed.
+/// `acp_crash_resumable` exists only on a failed capture.
+#[derive(Clone, Debug, Default)]
+pub(super) enum CaptureOutcome {
+    #[default]
+    Pending,
+    Flushed,
+    Failed {
+        error: se_types::ErrorBody,
+        /// True only when an ACP session lost its live pipe after a witnessed exit
+        /// with a durably settled completed turn and no other capture failure.
+        acp_crash_resumable: bool,
+    },
+}
+
 /// Durable transcript capture progress and the source it is proved against.
 #[derive(Default)]
 pub(super) struct Capture {
-    pub flushed: bool,
+    pub outcome: CaptureOutcome,
     /// The original service is gone, so its capture can never be completed.
     pub service_lost: bool,
-    /// True only when an ACP session lost its live pipe after a witnessed exit
-    /// with a durably settled completed turn and no other capture failure.
-    pub acp_crash_resumable: bool,
-    pub failure: Option<se_types::ErrorBody>,
     pub last_event: Option<se_types::EventId>,
     pub transcript: Option<crate::TranscriptPin>,
     pub source: Option<se_store::RecordId>,
+}
+impl Capture {
+    pub fn flushed(&self) -> bool {
+        matches!(self.outcome, CaptureOutcome::Flushed)
+    }
+    pub fn failure(&self) -> Option<&se_types::ErrorBody> {
+        match &self.outcome {
+            CaptureOutcome::Failed { error, .. } => Some(error),
+            CaptureOutcome::Pending | CaptureOutcome::Flushed => None,
+        }
+    }
+    pub fn acp_crash_resumable(&self) -> bool {
+        matches!(
+            self.outcome,
+            CaptureOutcome::Failed {
+                acp_crash_resumable: true,
+                ..
+            }
+        )
+    }
+    pub fn mark_flushed(&mut self) {
+        self.outcome = CaptureOutcome::Flushed;
+    }
+    pub fn set_flushed(&mut self, flushed: bool) {
+        if flushed {
+            self.outcome = CaptureOutcome::Flushed;
+        } else if matches!(self.outcome, CaptureOutcome::Flushed) {
+            self.outcome = CaptureOutcome::Pending;
+        }
+    }
+    pub fn clear_failure(&mut self) {
+        if matches!(self.outcome, CaptureOutcome::Failed { .. }) {
+            self.outcome = CaptureOutcome::Pending;
+        }
+    }
+    pub fn set_failure(&mut self, error: se_types::ErrorBody, acp_crash_resumable: bool) {
+        self.outcome = CaptureOutcome::Failed {
+            error,
+            acp_crash_resumable,
+        };
+    }
+    pub fn set_acp_crash_resumable(&mut self, resumable: bool) {
+        if let CaptureOutcome::Failed {
+            acp_crash_resumable,
+            ..
+        } = &mut self.outcome
+        {
+            *acp_crash_resumable = resumable;
+        }
+    }
 }
 /// Provider-owned cleanup obligations, proved only once their inventory is known.
 #[derive(Default)]
@@ -171,7 +302,7 @@ impl Work {
     pub fn new(plan: Arc<LaunchPlan>, admission: Admission) -> Self {
         let mut work = Self::recovered(LifecycleMetadata::from_launch(&plan), admission);
         work.launch.plan = Some(plan);
-        work.launch.committed = false;
+        work.launch.commit = Commit::Pending;
         work.cleanup.known = true;
         work
     }
@@ -179,14 +310,17 @@ impl Work {
         let mut cleanup_admission = admission.clone();
         cleanup_admission.actor = se_store::Actor::Human(meta.owner.clone());
         cleanup_admission.session = None;
-        let mut work = Self {
+        Self {
             one_shot_exit: OneShotExit::Natural,
             meta,
             admission,
             #[cfg(feature = "remote")]
             remote_permit: None,
             cleanup_admission,
-            launch: Launch::default(),
+            launch: Launch {
+                commit: Commit::Committed,
+                ..Launch::default()
+            },
             session: Session::default(),
             retirement: Retirement::default(),
             custody: Custody::default(),
@@ -204,8 +338,29 @@ impl Work {
             remote_live: None,
             mail: super::mail::State::default(),
             wake: Arc::new(events::Wake::default()),
-        };
-        work.launch.committed = true;
-        work
+        }
+    }
+}
+
+#[cfg(test)]
+mod session_phase_tests {
+    use super::{Session, SessionPhase};
+
+    #[test]
+    fn deactivation_keeps_the_activation_proof_only_once_proved() {
+        for (from, to) in [
+            (SessionPhase::Active, SessionPhase::Inactive),
+            (SessionPhase::Prepared, SessionPhase::Prepared),
+            (SessionPhase::SetupExpired, SessionPhase::SetupExpired),
+        ] {
+            let mut session = Session {
+                phase: from,
+                setup_deadline: None,
+            };
+            session.deactivate();
+            assert_eq!(session.phase, to);
+            assert!(!session.active());
+            assert_eq!(session.activated(), from == SessionPhase::Active);
+        }
     }
 }

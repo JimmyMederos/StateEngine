@@ -705,11 +705,14 @@ fn project_scope(human: &HumanId, id: &ProjectId, generation: u64) -> Admission 
 fn require_registry_owner(admission: &Admission) -> Result<HumanId> {
     match (&admission.actor, admission.session.is_none()) {
         (Actor::Human(owner), true) if admission.scope == Scope::Registry => Ok(owner.clone()),
-        _ => Err(SeError::new(se_types::Detail::OwnerRequired(
-            se_types::details::OwnerRequired {
-                op: "project.init".into(),
-            },
-        ))),
+        (Actor::Human(_), _)
+        | (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
+            Err(SeError::new(se_types::Detail::OwnerRequired(
+                se_types::details::OwnerRequired {
+                    op: "project.init".into(),
+                },
+            )))
+        }
     }
 }
 

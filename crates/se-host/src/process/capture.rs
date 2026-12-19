@@ -49,31 +49,32 @@ impl LaunchCoordinator {
             &work.meta.session,
             "capture-source",
         ) else {
-            work.capture.acp_crash_resumable = false;
+            work.capture.set_acp_crash_resumable(false);
             return;
         };
         let session = work.meta.session.clone();
         // Advice-only fail-closed check: if the store cannot confirm a settled
         // crash boundary, omit `--resume` advice rather than overclaiming it.
-        work.capture.acp_crash_resumable = self
+        let settled = self
             .store
             .read(work.cleanup_admission.clone(), deadline, move |cx| {
                 se_harness::observation::acp_crash_source_settled(cx.read, source_id, &session)
             })
             .await
             .is_ok_and(|settled| settled);
+        work.capture.set_acp_crash_resumable(settled);
     }
     pub(super) async fn flush_capture(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
         // A closed protocol stream cannot be reopened as a vendor transcript.
         // Keep its durable incomplete outcome rather than replacing it on retry.
         if work.meta.provider == se_store::Provider::Acp
             && (work.custody.released || work.binding.is_none())
-            && let Some(failure) = work.capture.failure.clone()
+            && let Some(failure) = work.capture.failure().cloned()
         {
             self.refresh_acp_crash_resumable(work, deadline).await;
             return Err(failure.into());
         }
-        if work.capture.flushed || !work.meta.capture || !work.session.activated {
+        if work.capture.flushed() || !work.meta.capture || !work.session.activated() {
             return self.retire_capture(work, deadline).await;
         }
         self.capture_progress(work, deadline).await?;
@@ -83,10 +84,10 @@ impl LaunchCoordinator {
             .await
         {
             self.report_capture_failure(work, &error).await?;
-            work.capture.failure = Some(error.body.clone());
+            work.capture.set_failure(error.body.clone(), false);
             return Err(error);
         }
-        work.capture.flushed = true;
+        work.capture.mark_flushed();
         self.retire_capture(work, deadline).await
     }
     pub(super) async fn retire_capture(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
@@ -99,7 +100,7 @@ impl LaunchCoordinator {
         self.capture
             .retire(
                 work.session_identity(),
-                work.capture.flushed || !work.session.activated || !work.meta.capture,
+                work.capture.flushed() || !work.session.activated() || !work.meta.capture,
                 deadline,
             )
             .await
@@ -118,18 +119,16 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
-        work.capture.failure = None;
+        work.capture.clear_failure();
         self.report_codex_capture_overflow(work).await?;
         let result = self.capture_progress_inner(work, deadline, capture).await;
         if let Err(error) = &result {
             self.report_capture_failure(work, error).await?;
-            work.capture.failure = Some(error.body.clone());
+            work.capture.set_failure(error.body.clone(), false);
             if work.meta.provider == se_store::Provider::Acp
                 && se_types::is_acp_live_source_unavailable(error.code(), &error.body.message())
             {
                 self.refresh_acp_crash_resumable(work, deadline).await;
-            } else {
-                work.capture.acp_crash_resumable = false;
             }
         }
         result
@@ -139,7 +138,7 @@ impl LaunchCoordinator {
         work: &Work,
         failure: &se_types::SeError,
     ) -> Result<()> {
-        if !work.meta.capture || !work.session.activated {
+        if !work.meta.capture || !work.session.activated() {
             return Ok(());
         }
         // The supervisor retains the failed capture after its caller's bound.
@@ -171,7 +170,7 @@ impl LaunchCoordinator {
             return Ok(transcript);
         }
         let identity = work.session_identity();
-        let restored = if work.custody.reconciled || work.retirement.session_retired {
+        let restored = if work.custody.reconciled() || work.retirement.session_retired {
             capture.recover_binding(identity, deadline).await?
         } else {
             capture.binding(identity)?
@@ -215,11 +214,11 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
-        let grapt_live = work.session.active && !work.retirement.process_retired;
+        let grapt_live = work.session.active() && !work.retirement.process_retired;
         if work.meta.provider == se_store::Provider::Grapt && grapt_live {
             self.deny_grapt_approvals(work, deadline).await?;
         }
-        if work.capture.flushed || !work.meta.capture || !work.session.activated {
+        if work.capture.flushed() || !work.meta.capture || !work.session.activated() {
             return Ok(());
         }
         if work.meta.provider == se_store::Provider::Grapt {
@@ -232,8 +231,8 @@ impl LaunchCoordinator {
             .ensure_transcript_binding(work, deadline, capture)
             .await?;
         let admission = self.session_admission(work);
-        let result = if (work.retirement.process_retired || work.custody.reconciled)
-            && work.custody.witness.is_some()
+        let result = if (work.retirement.process_retired || work.custody.reconciled())
+            && work.custody.witness().is_some()
         {
             capture
                 .catch_up_final(
@@ -277,7 +276,7 @@ impl LaunchCoordinator {
         // diagnostic. Replaying that write leaves the cursor unchanged, so
         // acknowledge only a fresh pinned EOF observation of that failure.
         if !work.retirement.session_retired
-            && !work.custody.reconciled
+            && !work.custody.reconciled()
             && let Some(observed) = capture
                 .unresolved_at_eof(admission.clone(), deadline)
                 .await?
