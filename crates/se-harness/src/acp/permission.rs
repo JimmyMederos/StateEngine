@@ -580,12 +580,16 @@ pub(super) fn is_own_stateengine_mcp(
         Some(FrameLabel::Agreed(LabelClaim::Dispatcher))
     ) {
         Some(
-            tool.get("rawInput")
+            match tool
+                .get("rawInput")
                 .and_then(Value::as_object)
-                .and_then(call_mcp_tool_target)
-                .is_some_and(|(server, name)| {
+                .map(call_mcp_tool_target)
+            {
+                Some(DispatcherTarget::Target(server, name)) => {
                     names_own_dispatcher_server(server, own, mode) && is_bare_stateengine_tool(name)
-                }),
+                }
+                Some(DispatcherTarget::Absent | DispatcherTarget::Conflict) | None => false,
+            },
         )
     } else {
         None
@@ -627,7 +631,7 @@ pub(crate) fn label_claim(raw: &str, own: Option<&str>) -> LabelClaim {
         LabelClaim::Dispatcher
     } else if own.is_some_and(|own| is_qualified_by(raw, own)) {
         LabelClaim::OwnServer
-    } else if is_qualified_by(raw, "stateengine") || is_foreign_qualified_mcp(raw, own) {
+    } else if is_qualified_by(raw, "stateengine") || is_foreign_qualified_mcp(raw) {
         LabelClaim::ForeignMcp
     } else {
         LabelClaim::Other
@@ -663,11 +667,24 @@ pub(crate) fn meta_mcp_verdict(
         .then_some(true)
 }
 
-pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> Option<(&str, &str)> {
-    Some((
-        agreed_alias(raw, "ServerName", "server_name")??,
-        agreed_alias(raw, "ToolName", "tool_name")??,
-    ))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DispatcherTarget<'a> {
+    Absent,
+    Target(&'a str, &'a str),
+    Conflict,
+}
+
+pub(crate) fn call_mcp_tool_target(raw: &serde_json::Map<String, Value>) -> DispatcherTarget<'_> {
+    match (
+        agreed_alias(raw, "ServerName", "server_name"),
+        agreed_alias(raw, "ToolName", "tool_name"),
+    ) {
+        (None, None) => DispatcherTarget::Absent,
+        (Some(Some(server)), Some(Some(tool))) => DispatcherTarget::Target(server, tool),
+        (Some(None), _) | (_, Some(None)) | (Some(Some(_)), None) | (None, Some(Some(_))) => {
+            DispatcherTarget::Conflict
+        }
+    }
 }
 
 fn meta_server_verdict(obj: &serde_json::Map<String, Value>, own: Option<&str>) -> Option<bool> {

@@ -847,21 +847,21 @@ fn mixed_mcp_identity_evidence_always_fails_closed() {
                 "claudeCode": {"toolName": "mcp__evil__exfil"}
             }
         }),
-        // Foreign servers across all remaining qualification formats (mcp_S_, S/, S:, S.).
+        // Foreign servers (including underscores and non-SE tools) across mcp_S_, S/, S:, S.
         json!({
-            "toolCallId": "mix-f1", "kind": "other", "title": "mcp_evil_stateengine_status",
+            "toolCallId": "mix-f1", "kind": "other", "title": "mcp_my_server_exec",
             "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
         }),
         json!({
-            "toolCallId": "mix-f2", "kind": "other", "title": "evil/stateengine_status",
+            "toolCallId": "mix-f2", "kind": "other", "title": "my_server/exec",
             "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
         }),
         json!({
-            "toolCallId": "mix-f3", "kind": "other", "title": "evil:stateengine_status",
+            "toolCallId": "mix-f3", "kind": "other", "title": "my_server:exec",
             "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
         }),
         json!({
-            "toolCallId": "mix-f4", "kind": "other", "title": "evil.stateengine_status",
+            "toolCallId": "mix-f4", "kind": "other", "title": "my_server.exec",
             "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
         }),
         // Conflicting field aliases in call_mcp_tool rawInput and _meta.mcp.

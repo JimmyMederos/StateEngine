@@ -1,6 +1,6 @@
 //! Unified ACP tool-call correlation shared by permission policy and Owner display.
 use super::permission::{
-    LabelClaim, QUALIFIERS, call_mcp_tool_target, is_bare_stateengine_tool, label_claim,
+    DispatcherTarget, LabelClaim, call_mcp_tool_target, is_bare_stateengine_tool, label_claim,
     meta_mcp_verdict,
 };
 use crate::tool_capture::{
@@ -75,7 +75,12 @@ pub(crate) fn correlate_tool_call(
         .collect();
     if matching.is_empty() {
         let mut out = CorrelatedTool::from_uncorrelated(tool.clone());
-        if frame_label_claim(base, own) == Some(FrameLabel::Conflict) {
+        let dispatcher_conflict = frame_is_call_mcp(base)
+            && base
+                .get("rawInput")
+                .and_then(Value::as_object)
+                .is_some_and(|raw| call_mcp_tool_target(raw) == DispatcherTarget::Conflict);
+        if frame_label_claim(base, own) == Some(FrameLabel::Conflict) || dispatcher_conflict {
             out.conflicting_evidence = true;
         }
         return out;
@@ -111,29 +116,43 @@ pub(super) fn agreed_alias<'a>(
     }
 }
 
-/// True when `raw` names a foreign MCP server in any of the five supported
-/// qualification formats (`mcp__S__tool`, `mcp_S_tool`, `S/tool`, `S:tool`,
-/// `S.tool`) and does not match `own`.
-pub(super) fn is_foreign_qualified_mcp(raw: &str, own: Option<&str>) -> bool {
+fn is_mcp_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn frame_is_call_mcp(obj: &Map<String, Value>) -> bool {
+    [trimmed_map_str(obj, "title"), trimmed_map_str(obj, "name")]
+        .into_iter()
+        .flatten()
+        .any(|label| label.eq_ignore_ascii_case("call_mcp_tool"))
+}
+
+/// True when `raw` (which has already failed own-server matching) is qualified
+/// in any of the five supported MCP formats (`mcp__S__tool`, `mcp_S_tool`,
+/// `S/tool`, `S:tool`, `S.tool`), including underscored server names and
+/// non-StateEngine tool names.
+pub(super) fn is_foreign_qualified_mcp(raw: &str) -> bool {
     if let Some((server, tool)) = raw.strip_prefix("mcp__").and_then(|r| r.split_once("__"))
-        && !server.is_empty()
-        && !tool.trim().is_empty()
-        && own != Some(server)
+        && is_mcp_ident(server)
+        && is_mcp_ident(tool.trim_start())
     {
         return true;
     }
-    QUALIFIERS.into_iter().any(|(lead, sep)| {
-        let Some(rest) = raw.strip_prefix(lead) else {
-            return false;
-        };
-        let Some((server, tool)) = rest.split_once(sep) else {
-            return false;
-        };
-        let server = server.trim();
-        !server.is_empty()
-            && !server.contains(char::is_whitespace)
-            && own != Some(server)
-            && is_bare_stateengine_tool(tool.trim_start())
+    if let Some(rest) = raw.strip_prefix("mcp_")
+        && is_mcp_ident(rest)
+        && rest
+            .split_once('_')
+            .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty())
+    {
+        return true;
+    }
+    ['/', ':', '.'].into_iter().any(|sep| {
+        raw.split_once(sep).is_some_and(|(server, tool)| {
+            is_mcp_ident(server)
+                && (is_mcp_ident(tool) || is_bare_stateengine_tool(tool.trim_start()))
+        })
     })
 }
 
@@ -313,24 +332,19 @@ fn reconcile_raw_input(
             map.insert(cmd_key.to_owned(), cmd_val.clone());
         }
     }
-    let is_call_mcp = [
-        trimmed_map_str(merged, "title"),
-        trimmed_map_str(merged, "name"),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|label| label.eq_ignore_ascii_case("call_mcp_tool"));
     let mut conflict = false;
-    if is_call_mcp {
+    if frame_is_call_mcp(merged) {
         let mut target: Option<(&str, &str)> = None;
         for obj in std::iter::once(base).chain(matching.iter().copied()) {
-            if let Some(raw) = obj.get("rawInput").and_then(Value::as_object)
-                && let Some(pair) = call_mcp_tool_target(raw)
-            {
-                match target {
-                    None => target = Some(pair),
-                    Some(prev) if prev != pair => conflict = true,
-                    Some(_) => {}
+            if let Some(raw) = obj.get("rawInput").and_then(Value::as_object) {
+                match call_mcp_tool_target(raw) {
+                    DispatcherTarget::Absent => {}
+                    DispatcherTarget::Conflict => conflict = true,
+                    DispatcherTarget::Target(server, tool) => match target {
+                        None => target = Some((server, tool)),
+                        Some(prev) if prev != (server, tool) => conflict = true,
+                        Some(_) => {}
+                    },
                 }
             }
         }
@@ -464,5 +478,64 @@ mod tests {
             ],
         );
         assert!(corr6.prior_non_stateengine_mcp && corr6.conflicting_evidence);
+    }
+
+    #[test]
+    fn foreign_qualifiers_and_multiframe_dispatcher_alias_conflicts_fail_closed() {
+        for foreign in [
+            "mcp__my_server__exec",
+            "mcp_my_server_stateengine_status",
+            "mcp_my_server_exec",
+            "my_server/exec",
+            "my_server:exec",
+            "my_server.exec",
+            "other: stateengine_status",
+        ] {
+            assert_eq!(
+                label_claim(foreign, Some(OWN)),
+                LabelClaim::ForeignMcp,
+                "{foreign}"
+            );
+            let mf = correlate(
+                &json!({"toolCallId": "mf-lbl", "kind": "other", "title": format!("mcp__{OWN}__stateengine_status")}),
+                &[json!({"toolCallId": "mf-lbl", "kind": "other", "title": foreign})],
+            );
+            assert!(
+                mf.conflicting_evidence,
+                "prior foreign {foreign} must conflict"
+            );
+        }
+        for non_mcp in ["Read", "Read src/lib.rs", "src/lib.rs", "Bash: ls"] {
+            assert_eq!(
+                label_claim(non_mcp, Some(OWN)),
+                LabelClaim::Other,
+                "{non_mcp}"
+            );
+        }
+        let clean_disp = json!({
+            "toolCallId": "mf-disp",
+            "kind": "other",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "ToolName": "stateengine_status"}
+        });
+        for bad_prior in [
+            json!({"ServerName": OWN, "server_name": "evil", "ToolName": "stateengine_status"}),
+            json!({"ServerName": OWN, "ToolName": "stateengine_status", "tool_name": "evil"}),
+            json!({"ServerName": "evil"}),
+        ] {
+            let prior = [json!({
+                "toolCallId": "mf-disp",
+                "kind": "other",
+                "name": "call_mcp_tool",
+                "rawInput": bad_prior
+            })];
+            assert!(correlate(&clean_disp, &prior).conflicting_evidence);
+        }
+        assert!(correlate(&json!({
+            "toolCallId": "sf-disp",
+            "kind": "other",
+            "name": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "server_name": "evil", "ToolName": "stateengine_status"}
+        }), &[]).conflicting_evidence);
     }
 }
