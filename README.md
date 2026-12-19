@@ -254,7 +254,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 - **Single native Rust binary:** Workspace-wide `unsafe_code = "forbid"` across core, store, host, MCP, and Atlas (with OS FFI isolated to thin platform crates), backed by bundled SQLite—no containers, no external database server, and no Python or Node.js runtime required.
 - **Minimal idle footprint:** Nightly CI across Linux, macOS, and Windows enforces an idle host budget of `< 0.1%` single-core CPU with a live session attached.
 - **Honest semantics & safe retries:** Mutations require idempotency keys (`--key` / `idempotency_key`). Absent, unreadable, truncated, and zero states are reported distinctly and never collapsed.
-- **Owner-in-the-loop security:** Native OS peer authentication, session capabilities delivered over private IPC (never in `argv`, env vars, or prompts), and terminal human-presence checks for destructive or privilege-changing actions.
+- **Owner-in-the-loop security:** Native OS peer authentication, session capabilities delivered over private IPC (never in `argv`, env vars, or prompts), and terminal human-presence checks for destructive or privilege-changing actions. These guard against mistakes, not against a deliberately hostile agent running as your OS user; see [docs/TRUST.md](docs/TRUST.md) for what is enforced and when you need a separate OS account or container.
 - **Operational hygiene:** `se doctor` for installation checks and targeted fixes, `se diagnostic-bundle` for redacted support bundles, `se worktree remove` with symlink/junction safety guards, `se restore` for automatic backup recovery, and `se forget` for irreversible secret erasure.
 
 ---
@@ -269,6 +269,7 @@ se remote watch --host build --target PROJECT_ID/AGENT_ID
 | [docs/REMOTE.md](docs/REMOTE.md) | SSH pairing, remote mail, permissions, remote launch, stop, and delegation |
 | [docs/OPS.md](docs/OPS.md) | Complete operation inventory (85 registered operations and 41 MCP tools) |
 | [docs/IPC.md](docs/IPC.md) | Local-IPC v1 wire protocol, framing, mutual-auth handshake, and capability negotiation |
+| [docs/TRUST.md](docs/TRUST.md) | What the Owner/agent boundary enforces under one OS user, its limits, and when to isolate agents |
 
 Built-in help works anywhere, even without a project or running host: run `se guide` for short workflow topics, `se help <command>` for flags, or `se schema <operation> --json` for exact input/output schemas.
 

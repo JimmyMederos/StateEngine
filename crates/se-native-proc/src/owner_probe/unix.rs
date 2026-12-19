@@ -154,7 +154,7 @@ fn record_basis(
     if record.root.boot != *boot {
         return Ok(None);
     }
-    Ok(if current.instance_matches(&record.root) {
+    let basis = if current.instance_matches(&record.root) {
         Some(AgentTreeBasis::ExactRoot)
     } else if ancestry
         .iter()
@@ -223,5 +223,22 @@ fn record_basis(
                 ));
             }
         }
-    })
+    };
+    Ok(basis.or_else(|| tracked_member(record, ancestry)))
+}
+
+/// A tracked group is not a kernel scope: a member can leave its group and
+/// session and be reparented away from the root. Every member the host
+/// witnessed is retained in the record by exact birth, so that member and any
+/// live process still descending from it stay inside the tree.
+fn tracked_member(record: &ProcessRecord, ancestry: &[ProcessStamp]) -> Option<AgentTreeBasis> {
+    let members = &record.tracked_obligations.as_ref()?.members;
+    ancestry
+        .iter()
+        .any(|process| {
+            members
+                .iter()
+                .any(|member| process.instance_matches(member))
+        })
+        .then_some(AgentTreeBasis::TrackedMember)
 }

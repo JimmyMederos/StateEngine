@@ -1,0 +1,65 @@
+# Owner and agent trust boundary
+
+You and the agents StateEngine launches for you usually run as the same OS user. StateEngine
+still treats you, the Owner, differently from its agents: some operations are only for you.
+This page explains what that check enforces and where it stops.
+
+## What StateEngine checks
+
+Owner-only operations include approving an external seat (`se external approve`, and a bridge
+approving its own claim), `se doctor --fix`, `se diagnostic-bundle` and the host's `Rebind`
+handshake (see [IPC.md](IPC.md)). They run only when every check below passes:
+
+- **The OS says who is calling.** The host learns the caller's OS user and process from the
+  local IPC connection itself (Unix peer credentials or the Windows pipe client), never from
+  arguments, environment variables or a label. It reads the caller's process start time
+  before and after its checks, so a process ID that was reused by another process is refused.
+- **The caller is outside every agent tree StateEngine manages.** Each unfinished agent launch
+  is recorded. A caller counts as inside an agent's tree when any of these is true:
+  - it is the agent's root process, or one of its ancestors is;
+  - it shares the agent's process group or session (Linux and macOS);
+  - it is in the agent's Windows Job object, including through a nested job;
+  - it is in a Linux cgroup recorded for the agent, or in any cgroup below it. Cgroups are
+    compared as kernel objects, not by path text, so `agent2` never matches a recorded
+    `agent`;
+  - it, or a process it still descends from, is a process StateEngine saw in the agent's
+    process group, even after that process left the group or session.
+- **Anything unreadable is refused.** If the caller's process, its ancestors, its cgroup, or a
+  recorded agent's scope cannot be read, or changes while it is being checked, the operation
+  is refused. It is never treated as "outside".
+- **Agent markers.** A process with `SE_SESSION` set is treated as an agent. Operations that
+  need a human (destructive removal, secret erasure, `doctor --fix`) also require stdin and
+  stdout on a terminal and none of the coding-agent markers StateEngine knows
+  (`CLAUDECODE`, `CODEX_THREAD_ID`, `CODEX_CI`). Other harnesses may set no marker, so a
+  marker is a hint, not a check you can rely on.
+
+## What it cannot guarantee
+
+These checks stop mistakes and drift: an agent running an Owner command by accident, a
+child of an agent approving itself, a stale process ID. They are not a security boundary
+against an agent that is deliberately trying to act as you while it runs as your OS user.
+
+- **Process groups are not containers.** On Linux and macOS, StateEngine tracks each agent's
+  process group and session; it does not place agents in a cgroup or other kernel container.
+  An agent's process can start a new session, fork twice so that it is reparented away from
+  the agent, and clear `SE_SESSION`. If StateEngine never saw that process in the agent's
+  group, nothing in its ancestry, group or session ties it to the agent any more, and it
+  looks like any other process you started.
+- **Your OS user can reach outside any tree.** Any process running as you can start programs
+  through the operating system's own launchers (a login item, a scheduled task, a user
+  service), edit your shell startup files, or control your other processes. Programs started
+  that way run outside every agent tree, even on Windows, where a Job object keeps the
+  agent's own descendants inside.
+- **Bypass profiles add no sandbox.** With the `full` preset (`bypass = true`), each harness
+  runs in its native full-access mode, so nothing limits the steps above. The `default` and
+  `locked` presets narrow what an agent may run, using each harness's own sandbox or
+  permission mode; see [Permission profiles and presets](HARNESSES.md#permission-profiles-and-presets).
+
+## When you need a hard boundary
+
+The operating system enforces the boundary between OS users, and between a machine and the
+containers or virtual machines on it. To keep an agent away from your own files,
+credentials and Owner authority, run StateEngine and its agents under a separate OS account,
+or inside a container or virtual machine, and keep your own account's credentials out of it.
+StateEngine's Owner checks then work on top of that boundary: a process running as a
+different OS user can never pass the OS identity check.

@@ -81,6 +81,7 @@ impl AdmissionContext {
                     se_proc::AgentTreeBasis::ProcessGroup
                     | se_proc::AgentTreeBasis::Session
                     | se_proc::AgentTreeBasis::Cgroup
+                    | se_proc::AgentTreeBasis::TrackedMember
                     | se_proc::AgentTreeBasis::VanishedPersistentJob => return false,
                 }
                 records.get(matched.record_index).is_some_and(|record| {
