@@ -55,10 +55,10 @@ pub(super) fn command(text: &str) -> Option<Command> {
     {
         return None;
     }
-    let (program, arguments) = primary.split_first()?;
-    if program.expanded {
+    if primary.iter().any(|word| word.expanded) {
         return None;
     }
+    let (program, arguments) = primary.split_first()?;
     let path = match program.text.as_str() {
         "rg" => return pattern(arguments, Program::Ripgrep).map(Command::Search),
         "grep" => return pattern(arguments, Program::Grep).map(Command::Search),
@@ -66,19 +66,12 @@ pub(super) fn command(text: &str) -> Option<Command> {
         "head" | "tail" => file(arguments, "", "nc")?,
         "nl" => file(arguments, "p", "bdfhilnsvw")?,
         "sed" => match arguments {
-            [quiet, script, path]
-                if !quiet.expanded
-                    && quiet.text == "-n"
-                    && !script.expanded
-                    && printing(&script.text) =>
-            {
-                path
-            }
+            [quiet, script, path] if quiet.text == "-n" && printing(&script.text) => path,
             _ => return None,
         },
         _ => return None,
     };
-    (!path.expanded && !path.text.is_empty() && !path.text.starts_with('-'))
+    (!path.text.is_empty() && !path.text.starts_with('-'))
         .then(|| Command::Read(directory.join(&path.text)))
 }
 
@@ -124,7 +117,8 @@ fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
                 return None;
             }
             other => {
-                if matches!(other, '*' | '?' | '[' | ']' | '{' | '}') || (!started && other == '~')
+                if matches!(other, '*' | '?' | '[' | ']' | '{' | '}')
+                    || (other == '~' && (!started || word.ends_with('=')))
                 {
                     expanded = true;
                 }

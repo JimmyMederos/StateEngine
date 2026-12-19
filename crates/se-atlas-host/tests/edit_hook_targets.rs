@@ -232,9 +232,12 @@ fn an_unsure_shell_line_stays_silent() {
         "cd src | cat lib.rs",
         "cd src/* && cat lib.rs",
         "cd sub && echo hello",
-        // Search paths leaving the working directory.
+        // Search paths or options using unquoted expansions or leaving cwd.
         "rg Foo ../outside",
         "rg Foo /outside",
+        "rg Foo {..,src}",
+        "rg -g {a,b} Foo src",
+        "head -n {1,2} src/lib.rs",
         // Ambiguous unquoted glob or brace expansions on file operands.
         "cat src/{a,b}.rs",
         "cat src/*.rs",
@@ -499,6 +502,7 @@ mod consumer_heads_up {
         ));
         assert_eq!(h.augment(outsider_scope, "src/alone.js")?, None);
         assert_eq!(h.augment(owner_scope.clone(), "src/door.js ")?, None);
+        assert_eq!(h.augment(owner_scope.clone(), "src/door.js/")?, None);
         assert_eq!(h.augment(owner_scope.clone(), "src/new.js")?, None);
 
         #[cfg(unix)]
