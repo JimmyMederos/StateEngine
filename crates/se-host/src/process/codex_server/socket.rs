@@ -26,31 +26,42 @@ pub(super) fn socket_fits(control: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove a verified dead local socket leaf at `control`, refusing non-sockets.
-fn remove_stale_socket(control: &Path) -> Result<()> {
+/// A control-socket path StateEngine may not clear itself, and how to clear it.
+fn refusal(subject: &str, path: &Path, reason: impl std::fmt::Display) -> se_types::SeError {
+    se_core::scope::unreadable_with(
+        subject,
+        &reason.to_string(),
+        &format!(
+            "Only StateEngine's private Codex control socket belongs at {}: stop any Codex app-server still using it, remove it so StateEngine recreates it, then relaunch.",
+            path.display()
+        ),
+    )
+}
+
+/// The control-socket entry itself, never what a final link names.
+fn leaf(control: &Path) -> Result<Option<std::fs::Metadata>> {
     match std::fs::symlink_metadata(control) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(se_core::scope::unreadable(
-                "Codex control socket",
-                &e.to_string(),
-            ));
-        }
-        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(refusal("Codex control socket", control, e)),
+        Ok(entry) => Ok(Some(entry)),
     }
-    let id = se_harness::LocalSocketId::local_socket(control).map_err(|e| {
-        se_core::scope::unreadable(
-            "Codex control socket",
-            &format!("{} is not a local socket: {e}", control.display()),
-        )
-    })?;
-    id.remove_local_socket(control).map_err(|e| {
-        se_core::scope::unreadable(
-            "Codex control socket",
-            &format!("stale socket {} was not removed: {e}", control.display()),
-        )
-    })?;
-    Ok(())
+}
+
+/// Remove a verified dead control-socket entry. Codex 0.177 and later leave a
+/// link there instead: only the link goes, through its parent, never followed.
+fn remove_stale_socket(control: &Path) -> Result<()> {
+    match leaf(control)? {
+        None => Ok(()),
+        Some(entry) if entry.file_type().is_symlink() => {
+            se_proc::native_ipc::remove_socket_link(control)
+                .map(drop)
+                .map_err(|e| refusal("Codex control socket", control, e))
+        }
+        Some(_) => se_harness::LocalSocketId::local_socket(control)
+            .and_then(|id| id.remove_local_socket(control))
+            .map(drop)
+            .map_err(|e| refusal("Codex control socket", control, e)),
+    }
 }
 
 /// Prepare the private directory for this home's scoped Codex control socket
@@ -67,16 +78,12 @@ pub(super) fn prepare_control_socket(control: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let short_root = se_proc::native_ipc::UnixSocketPaths::short_provider_root();
-        let _held = if parent.parent() == Some(short_root.as_path()) {
-            Some(
-                se_proc::NativeStateFiles::create(&short_root)
-                    .map_err(|e| super::error("Codex server socket root", e))?,
-            )
-        } else {
-            None
-        };
+        let _held = (parent.parent() == Some(short_root.as_path()))
+            .then(|| se_proc::NativeStateFiles::create(&short_root))
+            .transpose()
+            .map_err(|e| refusal("Codex server socket root", &short_root, e))?;
         let _dir = se_proc::NativeStateFiles::create(parent)
-            .map_err(|e| super::error("Codex server socket directory", e))?;
+            .map_err(|e| refusal("Codex server socket directory", parent, e))?;
         remove_stale_socket(control)?;
     }
     #[cfg(windows)]
@@ -85,22 +92,14 @@ pub(super) fn prepare_control_socket(control: &Path) -> Result<()> {
             se_types::SeError::invalid("Codex control socket", "a socket root directory")
         })?;
         let _held = se_proc::NativeStateFiles::create(root)
-            .map_err(|e| super::error("Codex server socket root", e))?;
+            .map_err(|e| refusal("Codex server socket root", root, e))?;
+        let subject = "Codex control socket directory";
         match std::fs::symlink_metadata(parent) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(se_core::scope::unreadable(
-                    "Codex control socket directory",
-                    &e.to_string(),
-                ));
-            }
+            Err(e) => return Err(refusal(subject, parent, e)),
             Ok(_) => {
-                se_harness::LocalSocketId::directory(parent).map_err(|e| {
-                    se_core::scope::unreadable(
-                        "Codex control socket directory",
-                        &format!("{} is not a plain directory: {e}", parent.display()),
-                    )
-                })?;
+                se_harness::LocalSocketId::directory(parent)
+                    .map_err(|e| refusal(subject, parent, e))?;
                 remove_stale_socket(control)?;
             }
         }
@@ -122,9 +121,14 @@ pub(super) fn retire_control_socket(control: &Path) {
         return;
     }
     if let Some(parent) = control.parent()
-        && let Ok(id) = se_harness::LocalSocketId::directory(parent)
+        && let Err(e) =
+            se_harness::LocalSocketId::directory(parent).and_then(|id| id.remove_directory(parent))
+        && e.kind() != std::io::ErrorKind::NotFound
     {
-        let _ = id.remove_directory(parent);
+        diagnostic!(
+            "Codex control socket folder {} was not removed on retirement: {e}",
+            parent.display()
+        );
     }
 }
 
@@ -180,24 +184,17 @@ pub(super) fn unrecorded_server(
 pub(super) async fn probe_served(
     control: &Path,
 ) -> Result<Option<Option<se_harness::LocalSocketPeer>>> {
-    match std::fs::symlink_metadata(control) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(se_core::scope::unreadable(
-                "Codex control socket",
-                &e.to_string(),
-            ));
-        }
-        Ok(_) => {}
+    if leaf(control)?.is_none() {
+        return Ok(None);
     }
     #[cfg(unix)]
     if let Some(parent) = control.parent() {
         let short_root = se_proc::native_ipc::UnixSocketPaths::short_provider_root();
         if parent.parent() == Some(short_root.as_path()) {
             se_proc::NativeStateFiles::open(&short_root)
-                .map_err(|e| super::error("Codex server socket root", e))?;
+                .map_err(|e| refusal("Codex server socket root", &short_root, e))?;
             se_proc::NativeStateFiles::open(parent)
-                .map_err(|e| super::error("Codex server socket directory", e))?;
+                .map_err(|e| refusal("Codex server socket directory", parent, e))?;
         }
     }
     se_harness::probe_local_socket_peer(control)
@@ -267,5 +264,29 @@ pub(super) async fn wait_served(
             ));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #[test]
+    fn a_stale_codex_control_link_goes_and_its_target_stays()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = crate::test_directory::private_directory()?;
+        let control = home.join("cs").join("0123456789abcdef").join("s");
+        let target = home.join("daemon-socket");
+        std::fs::write(&target, b"daemon")?;
+        super::prepare_control_socket(&control)?;
+        std::os::unix::fs::symlink(&target, &control)?;
+        super::retire_control_socket(&control);
+        super::prepare_control_socket(&control)?;
+        std::os::unix::fs::symlink(&target, &control)?;
+        super::prepare_control_socket(&control)?;
+        assert!(super::leaf(&control)?.is_none(), "the stale link survived");
+        assert_eq!(std::fs::read(&target)?, b"daemon");
+        std::fs::write(&control, b"not a socket")?;
+        let refused = format!("{:?}", super::prepare_control_socket(&control));
+        assert!(refused.contains("stop any Codex app-server still using it"));
+        Ok(())
     }
 }

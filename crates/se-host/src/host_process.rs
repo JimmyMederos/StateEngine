@@ -35,15 +35,28 @@ pub fn observe(endpoint: &EndpointRecord, bound: &Deadline) -> Result<ProcessVie
                 ));
             }
         };
-    if same_start(&live.identity.start, &fields.started) != Some(true)
-        || live.identity.image != fields.executable.to_local()?
-    {
+    if same_start(&live.identity.start, &fields.started) != Some(true) {
         return Err(scope::unreadable(
             "host birth identity",
-            "native start or executable changed since protected endpoint publication",
+            "native start changed since protected endpoint publication",
         ));
     }
+    if live.identity.image != fields.executable.to_local()? {
+        return Err(replaced_executable(fields.pid.get()));
+    }
     from_identity(&live.identity, bound)
+}
+
+/// The recorded host still runs, but the `se` it started from was replaced or
+/// moved, as an upgrade does; `se down` stops it by its process instance alone.
+pub fn replaced_executable(pid: u32) -> se_types::SeError {
+    se_types::SeError::new(se_types::Detail::RuntimeIncompatible(
+        se_types::details::RuntimeIncompatible {
+            subject: "host".into(),
+            reason: format!("the running host (PID {pid}) started from an se that has since been replaced or moved, such as by an upgrade; run `se down` to stop it"),
+            next_step: "Run `se down` for this data home, then run the command again: the next start uses the new se, and saved agents and conversations are kept.".into(),
+        },
+    ))
 }
 
 pub fn same_start(

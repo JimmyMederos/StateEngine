@@ -37,9 +37,20 @@ mod windows_peer;
 #[cfg(windows)]
 mod windows_security;
 #[cfg(unix)]
-pub use unix::{NativeUnixEndpoint, NativeUnixSocketCleanup, NativeUnixStream, UnixSocketPaths};
+pub use unix::{
+    NativeUnixEndpoint, NativeUnixSocketCleanup, NativeUnixStream, UnixSocketPaths,
+    remove_socket_link,
+};
 #[cfg(windows)]
 pub use windows::{NativePipeReservation, NativePipeStream};
+/// Only Unix provider sockets are cleared through a final symbolic link.
+#[cfg(windows)]
+pub fn remove_socket_link(_: &Path) -> IpcNativeResult<bool> {
+    Err(refuse(
+        IpcNativeErrorCode::Unsupported,
+        "a symbolic link in place of an IPC socket is not removed on Windows",
+    ))
+}
 #[cfg(unix)]
 pub type BorrowedIpc<'a> = std::os::fd::BorrowedFd<'a>;
 #[cfg(windows)]
