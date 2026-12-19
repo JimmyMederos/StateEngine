@@ -549,13 +549,7 @@ pub fn committed<R: Snapshot>(
             },
             session_id: then.session,
             turn_id: then.vendor_turn,
-            role: match role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-                Role::System => "system",
-            }
-            .into(),
+            role: role.as_str().into(),
             bytes,
             event_id: receipt.primary_event.clone(),
             writer: super::receipt::writer(&receipt),

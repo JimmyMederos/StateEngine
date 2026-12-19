@@ -229,9 +229,10 @@ pub(crate) fn wire_bytes<T: serde::Serialize>(schema: &str, value: &T) -> Result
         .as_object_mut()
         .ok_or_else(|| scope::unreadable("continuity encoding", "object output required"))?
         .insert("schema".into(), schema.into());
-    serde_json::to_vec(&value)
-        .map(|v| v.len())
-        .map_err(|e| scope::unreadable("continuity encoding", &e.to_string()))
+    let mut encoded = Vec::new();
+    se_types::terminal::write_json(&mut encoded, &value)
+        .map_err(|e| scope::unreadable("continuity encoding", &e.to_string()))?;
+    Ok(encoded.len())
 }
 fn refresh(result: &mut ResumeOutput, data: &Gathered) {
     let unreadable = matches!(
@@ -319,7 +320,7 @@ fn fit<R: Snapshot, F: Fn(&ResumeOutput, &Gathered) -> Result<usize>>(
             && input.byte_budget <= DEFAULT_BYTES
             && super::compact::expanded(
                 result,
-                read::resume_command(identity, input.since.as_ref())?,
+                read::resume_command(identity, input.since.as_ref(), 100, MAX_BYTES as usize)?,
             )
         {
             continue;
@@ -501,16 +502,11 @@ fn trim_turn(
         };
         if protected == Some(0) && result.recent_turns.len() == 1 {
             let turn = &mut result.recent_turns[0];
-            let limit = turn
-                .preview
-                .len()
-                .saturating_sub(needed - input.byte_budget as usize + 8)
-                .max(64);
-            if limit >= turn.preview.len() {
+            let shown = turn.preview.len() + turn.tail.len();
+            let limit = shown.saturating_sub(needed - input.byte_budget as usize + 8);
+            if !turn.shrink(limit.max(64)) {
                 return Ok(false);
             }
-            turn.preview = read::clip(&turn.preview, limit).into();
-            turn.complete = false;
             let command = crate::ops::AgentCommand {
                 command: turn.command.clone(),
                 argv: turn.argv.clone(),

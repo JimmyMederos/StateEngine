@@ -12,7 +12,7 @@ pub(super) async fn call(
     let response = select(backend, capability, id, input, limit).await;
     let response = budgeted(response, limit.saturating_sub(1));
     // Even an error cannot echo an ID that consumes the whole caller budget.
-    if serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() < limit) {
+    if terminal_encoded_len(&response).is_ok_and(|len| len < limit) {
         response
     } else {
         rpc_error(
@@ -137,10 +137,10 @@ fn measured(id: Value, mut output: Value, limit: usize) -> Result<(Value, usize)
         }
         let response = success(id.clone(), text(&output, false));
         // Stdio's line terminator is included. HTTP has this one-byte reserve.
-        let needed = serde_json::to_vec(&response)
-            .map_err(|e| se_core::scope::unreadable("MCP resume encoding", &e.to_string()))?
-            .len()
-            .saturating_add(1);
+        let mut encoded = Vec::new();
+        se_types::terminal::write_json(&mut encoded, &response)
+            .map_err(|e| se_core::scope::unreadable("MCP resume encoding", &e.to_string()))?;
+        let needed = encoded.len().saturating_add(1);
         if needed == used {
             return Ok((response, needed));
         }

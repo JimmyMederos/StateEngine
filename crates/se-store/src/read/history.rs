@@ -330,7 +330,7 @@ impl SqliteSnapshot {
             },
             |(_, seq, _)| {
                 let event = self.history_event(seq, &stream)?;
-                let cost = query::event_size(&event)?;
+                let cost = query::turn_page_cost(&event, budget.page.max_bytes.get())?;
                 Ok((event, cost, seq as u64))
             },
         )

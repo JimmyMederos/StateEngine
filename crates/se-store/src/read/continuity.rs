@@ -67,7 +67,7 @@ impl SqliteSnapshot {
         for (_, seq, _) in rows {
             query::check_deadline(deadline)?;
             let e = self.record(seq)?;
-            let cost = query::event_size(&e)?;
+            let cost = query::turn_page_cost(&e, budget.page.max_bytes.get())?;
             if bytes + cost > u64::from(budget.page.max_bytes.get()) {
                 if items.is_empty() {
                     return Err(query::budget_failure(

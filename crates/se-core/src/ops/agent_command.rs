@@ -1,7 +1,7 @@
 //! CLI receipt commands use the same positional selectors as the live grammar.
 use se_types::{AgentId, ProjectId};
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct AgentCommand {
     pub command: String,
     pub argv: Vec<String>,

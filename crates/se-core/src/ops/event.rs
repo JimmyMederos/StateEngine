@@ -11,10 +11,23 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct EventRead {
     pub event_id: String,
+    /// Optional UTF-8 byte offset into a large text payload (`text`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// Optional JSON-serialized byte ceiling for a large text payload slice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u32>,
 }
 impl Validate for EventRead {
     fn validate(&self) -> Result<()> {
-        super::inputs::bounded("event_id", &self.event_id, 512, false)
+        super::inputs::bounded("event_id", &self.event_id, 512, false)?;
+        if self.max_bytes == Some(0) {
+            return Err(se_types::SeError::invalid(
+                "max_bytes",
+                "a positive byte budget",
+            ));
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -60,7 +73,119 @@ pub fn read<R: Snapshot>(input: EventRead, cx: &mut Cx<'_, R>) -> Result<EventOu
         }
         Read::Unknown { what } => return Ok(EventOutput::Other(Read::Unknown { what })),
     };
-    Ok(EventOutput::Present(project_event(event, cx)?))
+    let mut projected = project_event(event, cx)?;
+    if input.offset.is_some() || input.max_bytes.is_some() {
+        slice_event_text(&mut projected.payload, input.offset, input.max_bytes)?;
+    }
+    Ok(EventOutput::Present(projected))
+}
+
+const DEFAULT_EVENT_TEXT_SLICE_BYTES: usize = 256 * 1024;
+
+fn terminal_json_len(value: &str) -> Result<usize> {
+    let mut buf = Vec::new();
+    se_types::terminal::write_json(&mut buf, &value)
+        .map_err(|e| scope::unreadable("event text encoding", &e.to_string()))?;
+    Ok(buf.len())
+}
+
+fn text_container_mut(
+    payload: &mut serde_json::Value,
+) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
+    let root = payload.as_object_mut()?;
+    for key in ["body", "prose"] {
+        if root
+            .get(key)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|obj| {
+                obj.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            })
+        {
+            return root.get_mut(key).and_then(serde_json::Value::as_object_mut);
+        }
+    }
+    None
+}
+
+fn slice_event_text(
+    payload: &mut serde_json::Value,
+    offset: Option<u64>,
+    max_bytes: Option<u32>,
+) -> Result<()> {
+    let Some(obj) = text_container_mut(payload) else {
+        if offset.is_some_and(|n| n > 0) {
+            return Err(se_types::SeError::invalid(
+                "offset",
+                "an event with a text body",
+            ));
+        }
+        return Ok(());
+    };
+    let Some(full) = obj.get("text").and_then(serde_json::Value::as_str) else {
+        return Ok(());
+    };
+    let start = usize::try_from(offset.unwrap_or(0))
+        .map_err(|_| se_types::SeError::invalid("offset", "within the event text length"))?;
+    if start > full.len() || !full.is_char_boundary(start) {
+        return Err(se_types::SeError::invalid(
+            "offset",
+            "a UTF-8 character boundary within the event text",
+        ));
+    }
+    let limit = max_bytes.map_or(DEFAULT_EVENT_TEXT_SLICE_BYTES, |n| n as usize);
+    let tail = &full[start..];
+    let slice_len = if terminal_json_len(tail)? <= limit {
+        tail.len()
+    } else {
+        let mut lo = 0usize;
+        let mut hi = tail.len().min(limit);
+        while hi > 0 && !tail.is_char_boundary(hi) {
+            hi -= 1;
+        }
+        while lo < hi {
+            let mut mid = lo + (hi - lo).div_ceil(2);
+            while mid > lo && !tail.is_char_boundary(mid) {
+                mid -= 1;
+            }
+            if mid == lo {
+                let step = tail[lo..].chars().next().map_or(0, char::len_utf8);
+                if step == 0 || lo + step > hi {
+                    break;
+                }
+                mid = lo + step;
+            }
+            if terminal_json_len(&tail[..mid])? <= limit {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+                while hi > lo && !tail.is_char_boundary(hi) {
+                    hi -= 1;
+                }
+            }
+        }
+        if lo == 0 && !tail.is_empty() {
+            let first = tail.chars().next().map_or(0, char::len_utf8);
+            let needed = terminal_json_len(&tail[..first])?;
+            return Err(se_types::SeError::too_large("event text", limit, needed));
+        }
+        lo
+    };
+    let end = start + slice_len;
+    if start == 0 && end == full.len() {
+        return Ok(());
+    }
+    let total = full.len();
+    let chunk = full[start..end].to_owned();
+    obj.insert("text".into(), serde_json::Value::String(chunk));
+    obj.insert("bytes".into(), serde_json::json!(total));
+    obj.insert("offset".into(), serde_json::json!(start));
+    obj.insert("complete".into(), serde_json::json!(false));
+    if end < total {
+        obj.insert("next_offset".into(), serde_json::json!(end));
+    }
+    Ok(())
 }
 
 /// Shared complete public projection for exact reads and paged history. The

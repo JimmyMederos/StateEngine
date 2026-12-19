@@ -52,7 +52,5 @@ pub const MAX_BLOCKING_JOBS: u32 = 8;
 pub const MESSAGE_BODY_MAX_BYTES: usize = 32 * 1024;
 pub const WORKING_STATE_MAX_BYTES: usize = 16 * 1024;
 
-/// Public session.turn transport input; trusted pinned-source capture stages separately.
-pub const SESSION_TURN_MAX_CONTENT_BYTES: usize = 128 * 1024;
-pub const SESSION_TURN_MAX_METADATA_BYTES: usize = 256 * 1024;
-pub const SESSION_TURN_MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Largest stored turn text, captured or published; every turn reader admits it.
+pub const SESSION_TURN_MAX_TEXT_BYTES: usize = 1024 * 1024;

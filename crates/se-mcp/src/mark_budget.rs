@@ -17,9 +17,7 @@ pub(crate) fn clamp(operation: &mut AnyOp, id: &Value, response_limit: usize) ->
     let Some(budget) = operation.marking_read_budget() else {
         return Ok(());
     };
-    let id_bytes = serde_json::to_vec(id)
-        .map(|bytes| bytes.len())
-        .unwrap_or(usize::MAX);
+    let id_bytes = crate::terminal_encoded_len(id).unwrap_or(usize::MAX);
     let available = response_limit
         .saturating_sub(id_bytes)
         .saturating_sub(RESERVED)

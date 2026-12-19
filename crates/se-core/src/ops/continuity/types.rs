@@ -51,26 +51,24 @@ pub struct SessionContextRequest {
     #[serde(default = "default_context_bytes")]
     pub byte_budget: u32,
 }
-fn bytes(value: u32) -> Result<()> {
-    if !(1024..=MAX_BYTES).contains(&value) {
+/// Both continuity reads take the same turn limit and byte budget ranges.
+fn bounds(limit: u16, bytes: u32) -> Result<()> {
+    if !(1..=100).contains(&limit) {
+        return Err(SeError::invalid("limit", "1..100"));
+    }
+    if !(1024..=MAX_BYTES).contains(&bytes) {
         return Err(SeError::invalid("byte_budget", "1024..1048576 UTF-8 bytes"));
     }
     Ok(())
 }
 impl Validate for Resume {
     fn validate(&self) -> Result<()> {
-        if !(1..=100).contains(&self.limit) {
-            return Err(SeError::invalid("limit", "1..100"));
-        }
-        bytes(self.byte_budget)
+        bounds(self.limit, self.byte_budget)
     }
 }
 impl Validate for SessionContextRequest {
     fn validate(&self) -> Result<()> {
-        if !(1..=100).contains(&self.limit) {
-            return Err(SeError::invalid("limit", "1..100"));
-        }
-        bytes(self.byte_budget)
+        bounds(self.limit, self.byte_budget)
     }
 }
 impl Resume {
@@ -106,11 +104,59 @@ pub struct RecentTurn {
     pub event_id: se_types::EventId,
     pub at: String,
     pub role: String,
+    /// The turn's text, or its start when the whole text does not fit.
     pub preview: String,
+    /// The turn's end, kept when only part of a longer text fits.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tail: String,
+    /// Bytes between `preview` and `tail` that only the durable event holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_bytes: Option<u64>,
     pub complete: bool,
     pub bytes: u64,
     pub command: String,
     pub argv: Vec<String>,
+}
+impl RecentTurn {
+    /// A turn's whole text, before any preview width applies.
+    pub(super) fn whole(
+        header: se_store::EventHeader,
+        role: se_store::Role,
+        text: String,
+        command: crate::ops::AgentCommand,
+    ) -> Result<Self> {
+        Ok(Self {
+            event_id: header.event,
+            at: crate::ops::receipt::timestamp(header.occurred_at_us)?,
+            role: role.as_str().into(),
+            complete: true,
+            bytes: text.len() as u64,
+            preview: text,
+            tail: String::new(),
+            omitted_bytes: None,
+            command: command.command,
+            argv: command.argv,
+        })
+    }
+    /// Keep at most `width` UTF-8 bytes: the start, and the end beside it,
+    /// counting the gap left in the durable event. False when it already fits.
+    pub(super) fn shrink(&mut self, width: usize) -> bool {
+        if self.preview.len() + self.tail.len() <= width {
+            return false;
+        }
+        // A whole text supplies its own end; a partial one keeps the end it has.
+        let end = if self.complete {
+            &self.preview
+        } else {
+            &self.tail
+        };
+        let tail = super::read::suffix(end, width / 2).to_owned();
+        self.preview = super::read::clip(&self.preview, width - tail.len()).to_owned();
+        let kept = (self.preview.len() + tail.len()) as u64;
+        (self.tail, self.complete) = (tail, false);
+        self.omitted_bytes = Some(self.bytes.saturating_sub(kept));
+        true
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Omission {

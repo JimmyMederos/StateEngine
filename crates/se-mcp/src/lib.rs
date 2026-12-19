@@ -383,9 +383,7 @@ async fn call(
                 return resume::call(backend, capability, id, input).await;
             }
             if operation.is_remote() {
-                let id_bytes = serde_json::to_vec(&id)
-                    .map(|b| b.len())
-                    .unwrap_or(usize::MAX);
+                let id_bytes = terminal_encoded_len(&id).unwrap_or(usize::MAX);
                 let available = backend
                     .response_limit()
                     .saturating_sub(id_bytes)
@@ -407,11 +405,32 @@ async fn call(
                     *budget = (*budget).min(available.min(65536) as u32);
                 }
             }
+            let event_read_offset = if let se_core::ops::AnyOp::EventRead(input) = &mut operation {
+                let cap = u32::try_from((backend.response_limit() / 3).min(256 * 1024))
+                    .unwrap_or(u32::MAX)
+                    .max(64);
+                input.max_bytes = Some(input.max_bytes.map_or(cap, |requested| requested.min(cap)));
+                Some(input.offset.unwrap_or(0))
+            } else {
+                None
+            };
             // Every marking read fits its reply before the host marks it.
             if let Err(error) = mark_budget::clamp(&mut operation, &id, backend.response_limit()) {
                 return rpc_error(id, -32603, &error.to_string());
             }
-            backend.call(capability, operation).await
+            let outcome = backend.call(capability, operation).await;
+            match (outcome, event_read_offset) {
+                (Ok(mut output), Some(offset)) => {
+                    fit_event_read_envelope(
+                        &id,
+                        &mut output,
+                        offset,
+                        backend.response_limit().saturating_sub(1),
+                    );
+                    Ok(output)
+                }
+                (other, _) => other,
+            }
         }
         Err(error) => Err(error),
     };
@@ -425,15 +444,97 @@ async fn call(
     success(id, result)
 }
 
+fn terminal_encoded_len(value: &Value) -> std::io::Result<usize> {
+    let mut encoded = Vec::new();
+    se_types::terminal::write_json(&mut encoded, value)?;
+    Ok(encoded.len())
+}
+
+/// If escaped metadata (such as BiDi paths on a published turn) pushes a
+/// sliced `EventRead` reply past the transport limit, shrink its text slice in
+/// place and advance `next_offset` so the full terminal-encoded MCP envelope
+/// fits without losing bytes.
+fn fit_event_read_envelope(id: &Value, output: &mut Value, start: u64, limit: usize) {
+    let fits = |val: &Value| {
+        let env = success(id.clone(), tool_result(val, false));
+        terminal_encoded_len(&env).is_ok_and(|n| n <= limit)
+    };
+    if fits(output) {
+        return;
+    }
+    let Some(key) = ["body", "prose"].into_iter().find(|k| {
+        output
+            .pointer(&format!("/payload/{k}/text"))
+            .and_then(Value::as_str)
+            .is_some()
+    }) else {
+        return;
+    };
+    let Some(chunk) = output
+        .pointer(&format!("/payload/{key}/text"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let total = output
+        .pointer(&format!("/payload/{key}/bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(start.saturating_add(chunk.len() as u64));
+    let mut lo = 0usize;
+    let mut hi = chunk.len();
+    let apply = |val: &mut Value, len: usize| {
+        if let Some(obj) = val
+            .get_mut("payload")
+            .and_then(Value::as_object_mut)
+            .and_then(|p| p.get_mut(key))
+            .and_then(Value::as_object_mut)
+        {
+            obj.insert("text".into(), Value::String(chunk[..len].to_owned()));
+            obj.insert("bytes".into(), json!(total));
+            obj.insert("offset".into(), json!(start));
+            obj.insert("complete".into(), json!(false));
+            obj.insert("next_offset".into(), json!(start + len as u64));
+        }
+    };
+    while lo < hi {
+        let mut mid = lo + (hi - lo).div_ceil(2);
+        while mid > lo && !chunk.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if mid == lo {
+            let step = chunk[lo..].chars().next().map_or(0, char::len_utf8);
+            if step == 0 || lo + step > hi {
+                break;
+            }
+            mid = lo + step;
+        }
+        apply(output, mid);
+        if fits(output) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+            while hi > lo && !chunk.is_char_boundary(hi) {
+                hi -= 1;
+            }
+        }
+    }
+    if lo > 0 {
+        apply(output, lo);
+    } else {
+        apply(output, chunk.len());
+    }
+}
+
 /// Budget the complete final envelope, both copies included. An unfit result
 /// is a precise refusal, never a silent truncation.
 fn budgeted(response: Value, limit: usize) -> Value {
-    match serde_json::to_vec(&response) {
-        Ok(bytes) if bytes.len() <= limit => response,
-        Ok(bytes) => rpc_error(
+    match terminal_encoded_len(&response) {
+        Ok(len) if len <= limit => response,
+        Ok(len) => rpc_error(
             response.get("id").cloned().unwrap_or(Value::Null),
             -32603,
-            &SeError::too_large("MCP response", limit, bytes.len()).to_string(),
+            &SeError::too_large("MCP response", limit, len).to_string(),
         ),
         Err(error) => rpc_error(Value::Null, -32603, &error.to_string()),
     }

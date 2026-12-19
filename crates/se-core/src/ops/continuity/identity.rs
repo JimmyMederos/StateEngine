@@ -12,6 +12,7 @@ pub(super) struct Identity {
     pub conversation: Option<String>,
 }
 pub(super) struct HandoffIdentity {
+    pub command_home: Option<std::path::PathBuf>,
     pub project: se_types::Named<se_types::ProjectId>,
     pub agent: se_types::Named<AgentId>,
     pub session_id: Option<se_types::SessionId>,
@@ -83,6 +84,7 @@ pub(super) fn resolve_handoff<R: Snapshot>(
         },
     };
     Ok(HandoffIdentity {
+        command_home: None,
         project,
         agent: se_types::Named { id: agent, name },
         session_id,

@@ -2,7 +2,7 @@
 //! Reads strictly through the caller's admitted Snapshot from committed
 //! captured and published turns, working state, and active ratified decisions.
 //! Every exported text passes the shared credential redaction first.
-use super::{identity, packet, read};
+use super::{identity, packet, read, types::RecentTurn};
 use crate::{
     commit::Cx,
     ops::{
@@ -70,13 +70,6 @@ pub struct HandoffOutput {
     pub complete: bool,
 }
 
-struct HandoffTurn {
-    at: String,
-    role: &'static str,
-    text: String,
-    clipped: bool,
-}
-
 struct ActiveDecision {
     id: DecisionId,
     key: String,
@@ -95,7 +88,7 @@ struct PacketDraft {
     identity: identity::HandoffIdentity,
     working: WorkingNote,
     decisions: Vec<ActiveDecision>,
-    turns: Vec<HandoffTurn>,
+    turns: Vec<RecentTurn>,
     source_incomplete: bool,
     truncated: bool,
     budget: u32,
@@ -109,7 +102,7 @@ impl PacketDraft {
                 self.working,
                 WorkingNote::Unreadable | WorkingNote::Present { clipped: true, .. }
             )
-            && !self.turns.iter().any(|turn| turn.clipped)
+            && self.turns.iter().all(|turn| turn.complete)
     }
 
     fn render(&self) -> String {
@@ -160,9 +153,13 @@ impl PacketDraft {
         if !self.turns.is_empty() {
             let _ = writeln!(out, "\n## Recent Turns");
             for turn in &self.turns {
-                let _ = writeln!(out, "[{} {}]\n{}", turn.role, turn.at, turn.text);
-                if turn.clipped {
-                    let _ = writeln!(out, "[turn truncated]");
+                let _ = writeln!(out, "[{} {}]\n{}", turn.role, turn.at, turn.preview);
+                if let Some(omitted) = turn.omitted_bytes {
+                    let _ = writeln!(
+                        out,
+                        "[{omitted} bytes omitted; full turn: {}]\n{}",
+                        turn.command, turn.tail
+                    );
                 }
                 out.push('\n');
             }
@@ -199,13 +196,9 @@ impl PacketDraft {
             self.truncated = true;
             return true;
         }
-        if let Some(turn) = self.turns.first_mut()
-            && turn.text.len() > 128
-        {
-            let target = turn.text.len().saturating_sub(excess + 32).max(128);
-            if target < turn.text.len() {
-                turn.text = read::clip(&turn.text, target).to_owned();
-                turn.clipped = true;
+        if let Some(turn) = self.turns.first_mut() {
+            let shown = turn.preview.len() + turn.tail.len();
+            if turn.shrink(shown.saturating_sub(excess + 32).max(128)) {
                 self.truncated = true;
                 return true;
             }
@@ -236,8 +229,17 @@ impl PacketDraft {
 }
 
 pub fn export<R: Snapshot>(input: HandoffExport, cx: &mut Cx<'_, R>) -> Result<HandoffOutput> {
+    export_at_home(input, None, cx)
+}
+
+pub fn export_at_home<R: Snapshot>(
+    input: HandoffExport,
+    home: Option<&std::path::Path>,
+    cx: &mut Cx<'_, R>,
+) -> Result<HandoffOutput> {
     input.validate()?;
-    let identity = identity::resolve_handoff(input.from.as_deref(), cx)?;
+    let mut identity = identity::resolve_handoff(input.from.as_deref(), cx)?;
+    identity.command_home = home.map(std::path::Path::to_owned);
     let agent = identity.agent.id.clone();
     let (since, _resume_head, cursor) = read::checkpoint(&agent, input.since.as_ref(), cx)?;
     let mut source_incomplete = false;
@@ -259,7 +261,7 @@ pub fn export<R: Snapshot>(input: HandoffExport, cx: &mut Cx<'_, R>) -> Result<H
         source_incomplete = true;
     }
 
-    let (turns, turns_incomplete) = committed_turns(&agent, since, cx)?;
+    let (turns, turns_incomplete) = committed_turns(&identity, since, input.budget, cx)?;
     if turns_incomplete {
         source_incomplete = true;
     }
@@ -299,10 +301,12 @@ fn clean(text: &str) -> Result<String> {
 }
 
 fn committed_turns<R: Snapshot>(
-    agent: &AgentId,
+    identity: &identity::HandoffIdentity,
     since: Option<se_store::StorePosition>,
+    budget: u32,
     cx: &mut Cx<'_, R>,
-) -> Result<(Vec<HandoffTurn>, bool)> {
+) -> Result<(Vec<RecentTurn>, bool)> {
+    let agent = &identity.agent.id;
     // Captured and published turns alike, newest first, without notice rows.
     let query = HistoryQuery {
         agent: Some(agent.clone()),
@@ -354,17 +358,16 @@ fn committed_turns<R: Snapshot>(
             Role::User => abbreviate_notice(&text).unwrap_or(text),
             _ => text,
         };
-        turns.push(HandoffTurn {
-            at: receipt::timestamp(event.header.occurred_at_us)?,
-            role: match role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-            },
-            text: clean(&text)?,
-            clipped: false,
-        });
+        let command = identity.command([
+            "history".into(),
+            "--event".into(),
+            event.header.event.to_string(),
+        ])?;
+        // Redact the whole text before keeping its start and end, so a cut
+        // never splits a credential the redactor would otherwise match.
+        let mut turn = RecentTurn::whole(event.header, role, clean(&text)?, command)?;
+        turn.shrink(budget as usize);
+        turns.push(turn);
     }
     Ok((turns, incomplete))
 }
