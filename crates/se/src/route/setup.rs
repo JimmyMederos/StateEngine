@@ -231,10 +231,10 @@ impl se_types::OperationCommand for RecoveryInHome<'_> {
 pub fn required(cx: &crate::bootstrap::Bootstrap) -> se_types::SeError {
     use se_core::ops::AgentCommand;
     use se_types::{Detail, SeError, details};
-    let se = AgentCommand::se_prefix(crate::hint_home(&cx.home, false));
-    let next_step = AgentCommand::home_argument(&cx.cwd)
+    let next_step = AgentCommand::home_argument(&cx.home)
         .and_then(AgentCommand::quoted_word)
-        .map(|repo| format!("Run {se} init --repo {repo}"))
+        .zip(AgentCommand::home_argument(&cx.cwd).and_then(AgentCommand::quoted_word))
+        .map(|(home, repo)| format!("Run se --home {home} init --repo {repo}"))
         .unwrap_or_else(|| AgentCommand::HOME_UNAVAILABLE.into());
     SeError::new(Detail::SetupRequired(details::SetupRequired {
         subject: "StateEngine store".into(),

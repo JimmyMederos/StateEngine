@@ -222,55 +222,25 @@ fn built_in(operation: &AnyOp) -> se_types::Result<()> {
     Err(remote_unavailable_error(subject))
 }
 
-#[cfg(any(not(feature = "remote"), test))]
-fn remote_feature_unavailable_subject(args: &[OsString]) -> Option<&'static str> {
-    if args
-        .iter()
-        .skip(1)
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--help" || a == "-h" || a == "--version" || a == "-V")
-    {
-        return None;
-    }
-    let mut skip_value = false;
-    for arg in args.iter().skip(1) {
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        let s = arg.to_str()?;
-        if s == "--" {
-            return None;
-        }
-        if matches!(
-            s,
-            "--as" | "--home" | "--project" | "-p" | "--config" | "--idempotency-key"
-        ) {
-            skip_value = true;
-            continue;
-        }
-        if s.starts_with('-') {
-            continue;
-        }
-        return match s {
-            "watch" => Some("`se watch`"),
-            "remote" => Some("`se remote`"),
-            _ => None,
-        };
-    }
-    None
-}
-
 #[cfg(not(feature = "remote"))]
 fn remote_feature_unavailable(args: &[OsString]) -> Option<io::Result<u8>> {
-    let subject = remote_feature_unavailable_subject(args)?;
+    let (subject, remote) = grammar::unavailable_remote_subject(args)?;
     let error = remote_unavailable_error(subject);
+    let json = grammar::json_requested(args);
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
+    if let Some(remote) = remote {
+        return Some(remote::parse_refusal(
+            &error,
+            json,
+            remote.key.as_ref(),
+            &mut stderr,
+        ));
+    }
     Some(render::error::write(
         &error,
         &RenderCx::default(),
-        grammar::json_requested(args),
+        json,
         &mut stdout,
         &mut stderr,
     ))
@@ -685,7 +655,7 @@ fn invalid_flag_assignments_stay_private_in_both_renderers()
 
 #[cfg(test)]
 mod launch_workspace_note_tests {
-    use super::{launch_workspace_mismatch_note, remote_feature_unavailable_subject};
+    use super::{grammar, launch_workspace_mismatch_note, remote, remote_unavailable_error};
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -766,37 +736,64 @@ mod launch_workspace_note_tests {
     }
 
     #[test]
-    fn remote_feature_unavailable_catches_bare_owner_and_stdin_forms_before_parse() {
+    fn remote_feature_unavailable_uses_real_grammar_and_preserves_keyed_json_stderr()
+    -> Result<(), Box<dyn std::error::Error>> {
         let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
-            remote_feature_unavailable_subject(&os(&["se", "remote"])),
+            grammar::unavailable_remote_subject(&os(&["se", "remote"])).map(|(s, _)| s),
             Some("`se remote`")
         );
         assert_eq!(
-            remote_feature_unavailable_subject(&os(&["se", "remote", "init"])),
+            grammar::unavailable_remote_subject(&os(&["se", "remote", "init"])).map(|(s, _)| s),
             Some("`se remote`")
         );
         assert_eq!(
-            remote_feature_unavailable_subject(&os(&["se", "remote", "send", "a", "-"])),
-            Some("`se remote`")
-        );
-        assert_eq!(
-            remote_feature_unavailable_subject(&os(&[
+            grammar::unavailable_remote_subject(&os(&[
                 "se", "--home", "/tmp/h", "--as", "w", "watch"
-            ])),
+            ]))
+            .map(|(s, _)| s),
             Some("`se watch`")
         );
-        assert_eq!(
-            remote_feature_unavailable_subject(&os(&["se", "remote", "--help"])),
-            None
+        // Global `--key remote` belongs to `msg send`, never misclassified as `se remote`.
+        assert!(
+            grammar::unavailable_remote_subject(&os(&[
+                "se", "--key", "remote", "msg", "send", "worker", "hello"
+            ]))
+            .is_none()
         );
-        assert_eq!(
-            remote_feature_unavailable_subject(&os(&["se", "-h", "watch"])),
-            None
-        );
-        assert_eq!(
-            remote_feature_unavailable_subject(&os(&["se", "status"])),
-            None
-        );
+        assert!(grammar::unavailable_remote_subject(&os(&["se", "remote", "--help"])).is_none());
+        assert!(grammar::unavailable_remote_subject(&os(&["se", "-h", "watch"])).is_none());
+        assert!(grammar::unavailable_remote_subject(&os(&["se", "status"])).is_none());
+
+        // Remote JSON send refusal preserves the keyed stderr record and empty stdout.
+        let (subject, remote_failure) = grammar::unavailable_remote_subject(&os(&[
+            "se",
+            "remote",
+            "send",
+            "--json",
+            "--target",
+            "box",
+            "--session",
+            "s1",
+            "--key",
+            "k-refuse",
+            "-",
+        ]))
+        .ok_or("remote send must be classified")?;
+        assert_eq!(subject, "`se remote`");
+        let failure = remote_failure.ok_or("remote send must carry RemoteFailure")?;
+        let mut stderr = Vec::new();
+        let code = remote::parse_refusal(
+            &remote_unavailable_error(subject),
+            true,
+            failure.key.as_ref(),
+            &mut stderr,
+        )?;
+        assert_eq!(code, 1);
+        let row: serde_json::Value = serde_json::from_slice(&stderr)?;
+        assert_eq!(row["schema"], "stateengine.remote-send-status/v1");
+        assert_eq!(row["status"], "failed");
+        assert_eq!(row["idempotency_key"], "k-refuse");
+        Ok(())
     }
 }

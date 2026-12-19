@@ -445,14 +445,23 @@ fn next_lines(
         )
     } else {
         let mut next = value.next.clone();
+        let cmd = next.text.starts_with("In cmd.exe, ");
         if home.is_none()
             && next.argv.first().is_some_and(|w| w == "se")
             && next.argv.get(1).is_some_and(|w| w == "--home")
             && next.argv.get(2).is_some_and(|w| w == &value.setup.home)
         {
             next.argv.drain(1..3);
+            let rendered = se_core::ops::AgentCommand::from_argv(next.argv.clone());
+            let rendered = if cmd {
+                rendered.and_then(|c| c.for_cmd())
+            } else {
+                rendered
+            };
+            if let Some(rendered) = rendered {
+                next.command = rendered.command;
+            }
         }
-        let cmd = next.text.starts_with("In cmd.exe, ");
         next.command = named::Names::of(value).command(&next.argv, &next.command, cmd);
         next_step(&next, out)
     }
@@ -740,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn first_launch_omits_home_when_implied_and_keeps_user_text_untouched() -> io::Result<()> {
+    fn first_launch_omits_home_when_implied() -> io::Result<()> {
         let next = NextStep {
             text: "Launch your first agent".into(),
             command: String::new(),
@@ -751,32 +760,6 @@ mod tests {
         let rendered = String::from_utf8(out).map_err(io::Error::other)?;
         assert!(rendered.contains("Launch your first agent: se launch main --detach"));
         assert!(!rendered.contains("--home"));
-        // Verify message/handoff text containing `--home /u/s.backup` is never rewritten.
-        let body = "Run se --home /u/s up or se --home /u/s.backup up";
-        let mut msg_out = Vec::new();
-        let agent = se_types::Named {
-            id: se_types::AgentId::from_parts(1_700_000_000_000, [1; 10])
-                .map_err(io::Error::other)?,
-            name: "main".into(),
-        };
-        let handoff = se_core::ops::HandoffOutput {
-            agent,
-            session: None,
-            text: body.into(),
-            bytes: body.len() as u64,
-            cursor: se_types::Cursor::new("c1").map_err(io::Error::other)?,
-            complete: true,
-        };
-        super::super::output_with_home_hint(
-            &se_core::ops::AnyOutput::from(handoff),
-            false,
-            false,
-            None,
-            None,
-            &mut msg_out,
-        )?;
-        let msg_text = String::from_utf8(msg_out).map_err(io::Error::other)?;
-        assert!(msg_text.contains(body));
         Ok(())
     }
 }

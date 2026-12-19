@@ -69,6 +69,26 @@ pub fn json_requested(args: &[OsString]) -> bool {
     has_flag(args.get(1..).unwrap_or_default(), &["--json"])
 }
 
+#[cfg(any(not(feature = "remote"), test))]
+pub fn unavailable_remote_subject(
+    args: &[OsString],
+) -> Option<(&'static str, Option<RemoteFailure>)> {
+    let arguments = args.get(1..).unwrap_or_default();
+    if has_flag(arguments, &["--help", "-h", "--version", "-V"]) {
+        return None;
+    }
+    let matches = cli_spec::cli_command()
+        .ignore_errors(true)
+        .try_get_matches_from(args)
+        .ok()?;
+    let subject = match matches.subcommand_name() {
+        Some("watch") => "`se watch`",
+        Some("remote") => "`se remote`",
+        _ => return None,
+    };
+    Some((subject, remote_failure::classify(args)))
+}
+
 fn has_flag(args: &[OsString], names: &[&str]) -> bool {
     args.iter()
         .take_while(|arg| arg.as_os_str() != OsStr::new("--"))

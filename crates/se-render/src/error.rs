@@ -84,13 +84,25 @@ pub fn write(
         return Ok(error.class().exit_code());
     }
     let local_message = error.body.message();
+    let human_setup_remedy = (!json && !far && error.code() == se_types::Code::SetupRequired)
+        .then(|| match &remedy.command {
+            Some(se_types::Cmd::Se { argv })
+                if argv.as_slice().get(1).is_some_and(|w| w != "--home") =>
+            {
+                se_core::ops::AgentCommand::from_argv(argv.as_slice().to_vec())
+                    .map(|cmd| format!("Run {}", cmd.command))
+            }
+            _ => None,
+        })
+        .flatten();
     let (message, remedy_text) = if far {
         (
             envelope.message().into(),
             envelope.remedy().text.as_str().into(),
         )
     } else {
-        (terminal::text(&local_message), terminal::text(&remedy.text))
+        let text = human_setup_remedy.as_deref().unwrap_or(&remedy.text);
+        (terminal::text(&local_message), terminal::text(text))
     };
     let diagnostic = writeln!(
         stderr,
