@@ -495,13 +495,19 @@ pub(in crate::acp) fn preflight_manual_approval_mode(
     policy: ManualPermissionsPolicy,
     required_mode: Option<&str>,
 ) -> Result<()> {
-    match policy {
-        ManualPermissionsPolicy::Negotiating(ManualApprovalKind::CopilotAllowAll) => {
+    let kind = match policy {
+        ManualPermissionsPolicy::Negotiating(kind) | ManualPermissionsPolicy::Enforced(kind) => {
+            kind
+        }
+        ManualPermissionsPolicy::Unconstrained => return Ok(()),
+    };
+    match kind {
+        ManualApprovalKind::CopilotAllowAll => {
             reject_copilot_autopilot_for_non_bypass(required_mode, None)
         }
-        ManualPermissionsPolicy::Negotiating(
-            kind @ (ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
-        ) => reject_amp_conflicting_mode(kind, required_mode, None),
-        _ => Ok(()),
+        ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly => {
+            reject_amp_conflicting_mode(kind, required_mode, None)
+        }
+        ManualApprovalKind::ClineAutoApprove => Ok(()),
     }
 }
