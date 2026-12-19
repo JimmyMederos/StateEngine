@@ -84,17 +84,20 @@ pub fn write(
         return Ok(error.class().exit_code());
     }
     let local_message = error.body.message();
-    let human_setup_remedy = (!json && !far && error.code() == se_types::Code::SetupRequired)
-        .then(|| match &remedy.command {
-            Some(se_types::Cmd::Se { argv })
-                if argv.as_slice().get(1).is_some_and(|w| w != "--home") =>
-            {
-                se_core::ops::AgentCommand::from_argv(argv.as_slice().to_vec())
-                    .map(|cmd| format!("Run {}", cmd.command))
-            }
-            _ => None,
-        })
-        .flatten();
+    let human_setup_remedy = (!json
+        && !far
+        && error.code() == se_types::Code::SetupRequired
+        && remedy.text.starts_with("Run se --home "))
+    .then(|| match &remedy.command {
+        Some(se_types::Cmd::Se { argv })
+            if argv.as_slice().get(1).is_some_and(|w| w != "--home") =>
+        {
+            se_core::ops::AgentCommand::from_argv(argv.as_slice().to_vec())
+                .map(|cmd| format!("Run {}", cmd.command))
+        }
+        _ => None,
+    })
+    .flatten();
     let (message, remedy_text) = if far {
         (
             envelope.message().into(),

@@ -118,5 +118,20 @@ fn setup_required_keeps_json_text_and_elides_implied_home_in_human_mode() -> Che
         json_text.contains("Run se --home /default/home init --repo /repo"),
         "{json_text}"
     );
+
+    // Non-UTF-8 / unquotable paths emit HOME_UNAVAILABLE; human mode must never override it.
+    let unavailable = SeError::new(Detail::SetupRequired(details::SetupRequired {
+        subject: "StateEngine store".into(),
+        reason: "not initialized for the selected state home".into(),
+        next_step: se_core::ops::AgentCommand::HOME_UNAVAILABLE.into(),
+    }));
+    let (mut u_out, mut u_err) = (Vec::new(), Vec::new());
+    se_render::error::write(&unavailable, &cx, false, &mut u_out, &mut u_err)?;
+    let u_text = String::from_utf8(u_err)?;
+    assert!(
+        u_text.contains(se_core::ops::AgentCommand::HOME_UNAVAILABLE)
+            && !u_text.contains("Run se init --repo /repo"),
+        "{u_text}"
+    );
     Ok(())
 }
