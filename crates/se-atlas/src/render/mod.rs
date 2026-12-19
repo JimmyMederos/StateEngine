@@ -69,18 +69,19 @@ pub fn search(
         )),
     }
     output.push_str(&footer(&answer.index));
-    let has_bodies = matches!(
+    let full = matches!(
         &answer.data,
-        Read::Present { value } if value.page.items().iter().any(|h| h.body.is_some())
+        Read::Present { value }
+            if value.full || value.page.items().iter().any(|h| h.body.is_some())
     );
-    let limit = if has_bodies {
+    let limit = if full {
         max_bytes.min(12 * 1024)
     } else {
         max_bytes
     };
     if output.len() > limit {
         return Err(capacity(
-            if has_bodies {
+            if full {
                 "Atlas full-body response"
             } else {
                 "Atlas compact response bytes"
@@ -106,13 +107,19 @@ fn explain_summary(value: &SearchResults) -> String {
     let has_records = items
         .iter()
         .any(|hit| !matches!(hit.target, HitTarget::Code(_)));
-    let order = match (has_code, has_records) {
-        (true, false) => {
-            "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
-        }
-        (false, true) => "newest first (occurred_unix_ms desc)",
-        _ => {
-            "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+    let order = if value.fallback_from.is_some()
+        && matches!(value.mode, SearchMode::Broad | SearchMode::Related)
+    {
+        "near-match spelling suggestions (did you mean)"
+    } else {
+        match (has_code, has_records) {
+            (true, false) => {
+                "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
+            }
+            (false, true) => "newest first (occurred_unix_ms desc)",
+            _ => {
+                "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+            }
         }
     };
     format!(

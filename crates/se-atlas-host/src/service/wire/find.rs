@@ -370,12 +370,27 @@ fn finish(
             hit.body = None;
             bodies_omitted += 1;
         }
-        let mut cost = size(&hit) + 1;
+        let hit_cost = |hit: &SearchHit, body_len: usize| {
+            let wire = size(hit) + 1;
+            if query.full {
+                wire.max(se_atlas::render::hit_line(hit).len() + body_len + 8)
+            } else {
+                wire
+            }
+        };
+        let mut cost = hit_cost(
+            &hit,
+            if hit.body.is_some() {
+                escaped_body_len
+            } else {
+                0
+            },
+        );
         let max_bytes = budget.max_bytes as usize;
         // The first hit must fit, or the page could never progress.
         if items.is_empty() && bytes + cost > max_bytes && hit.body.take().is_some() {
             bodies_omitted += 1;
-            cost = size(&hit) + 1;
+            cost = hit_cost(&hit, 0);
         }
         if items.is_empty() && bytes + cost > max_bytes {
             return Err(super::records::over_budget(bytes + cost, budget.max_bytes));

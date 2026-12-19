@@ -868,31 +868,40 @@ fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> T
 }
 
 #[test]
-fn escaped_full_body_respects_12kib_ceiling_and_guesses_paginate() -> TestResult {
+fn escaped_full_body_and_previews_respect_12kib_ceiling() -> TestResult {
     let hostile = format!(
         "pub fn zwsp_target() {{ /* {} */ }}\n",
         "\u{200b}".repeat(1600)
     );
+    let del_lines: String = (0..10)
+        .map(|i| {
+            format!(
+                "pub fn del_target_{i}() {{ /* {} */ }}\n",
+                "\u{007f}".repeat(300)
+            )
+        })
+        .collect();
     let mut live = LiveRoot::start(
-        "full-escape-and-guesses",
+        "full-escape-ceiling",
         &[
             ("src/hostile.rs", &hostile),
-            ("src/a.rs", "pub fn alpha_beacon() {}\n"),
-            ("src/b.rs", "pub fn alpha_beacom() {}\n"),
-            ("src/c.rs", "pub fn alpha_beacox() {}\n"),
+            ("src/del.rs", &del_lines),
+            ("src/a.rs", "pub fn quartz_aa1() {}\n"),
         ],
     )?;
     let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
 
-    // 1600 U+200B chars = 4800 raw bytes, >12 KiB escaped: --full must stay <= 12 KiB.
-    let mut full_q = find_query(SearchKind::All, "zwsp_target", budget(10, 16_384)?, None)?;
-    full_q.full = true;
-    let ans = live.root()?.find(&full_q, &DenyAllRecords)?;
-    let rendered = render::search(&ans, 16_384, false)?;
-    assert!(rendered.len() <= 12 * 1024, "len={}", rendered.len());
+    for term in ["zwsp_target", "del_target"] {
+        let mut q = find_query(SearchKind::All, term, budget(10, 16_384)?, None)?;
+        q.full = true;
+        let ans = live.root()?.find(&q, &DenyAllRecords)?;
+        let rendered = render::search(&ans, 16_384, false)?;
+        assert!(rendered.len() <= 12 * 1024, "{term} len={}", rendered.len());
+    }
 
-    // Direct synthetic check: render::search refuses escaped body > 12 KiB even at 16 KiB budget.
-    let mut small_full = find_query(SearchKind::All, "alpha_beacon", budget(10, 16_384)?, None)?;
+    // Synthetic checks: render::search refuses --full > 12 KiB both with an escaped body
+    // and when every body is omitted (value.full == true) with escaped previews > 12 KiB.
+    let mut small_full = find_query(SearchKind::All, "quartz_aa1", budget(10, 16_384)?, None)?;
     small_full.full = true;
     let small_ans = live.root()?.find(&small_full, &DenyAllRecords)?;
     if let se_types::Read::Present { value } = &small_ans.data {
@@ -909,20 +918,62 @@ fn escaped_full_body_respects_12kib_ceiling_and_guesses_paginate() -> TestResult
             value: synthetic_value,
         };
         assert!(render::search(&synthetic, 16_384, false).is_err());
+
+        let mut preview_items = value.page.items().to_vec();
+        if let Some(hit) = preview_items.first_mut() {
+            hit.body = None;
+            if let se_types::code::HitTarget::Code(ref mut code) = hit.target {
+                code.name = "\u{007f}".repeat(2500);
+            }
+        }
+        let mut full_no_body = value.clone();
+        full_no_body.full = true;
+        full_no_body.bodies_omitted = 1;
+        full_no_body.page = se_types::Page::new(preview_items, value.page.window().clone(), None)?;
+        let mut synthetic_preview = small_ans.clone();
+        synthetic_preview.data = se_types::Read::Present {
+            value: full_no_body,
+        };
+        assert!(render::search(&synthetic_preview, 16_384, false).is_err());
     }
 
-    // Spelling suggestions paginate cleanly at limit 1 without repeating the first guess.
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn near_miss_spelling_suggestions_paginate_and_explain_honestly() -> TestResult {
+    let mut live = LiveRoot::start(
+        "near-miss-guesses",
+        &[
+            ("src/a.rs", "pub fn quartz_aa1() {}\n"),
+            ("src/b.rs", "pub fn quartz_bb1() {}\n"),
+            ("src/c.rs", "pub fn quartz_cc1() {}\n"),
+        ],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    // Distance 3 > band 2 (len 9) triggers near-miss spelling suggestions (not fuzzy matches).
     let mut cursor = None;
     let mut seen = Vec::new();
     for _ in 0..5 {
         let q = find_query(
             SearchKind::All,
-            "alpha_beacoz",
+            "quartz_zz9",
             budget(1, 16_384)?,
             cursor.take(),
         )?;
         let ans = live.root()?.find(&q, &DenyAllRecords)?;
+        let explained = render::search(&ans, 16_384, true)?;
+        assert!(
+            explained.contains("order: near-match spelling suggestions (did you mean)"),
+            "{explained}"
+        );
         let res = present(ans.data)?;
+        assert_eq!(
+            res.fallback_from,
+            Some(se_types::code::SearchMode::Exact),
+            "expected near-miss suggestion fallback"
+        );
         for hit in res.page.items() {
             if let se_types::code::HitTarget::Code(code) = &hit.target {
                 seen.push(code.name.clone());
