@@ -122,33 +122,15 @@ fn running_captain(cx: &mut se_core::commit::Cx<'_, se_store::SqliteSnapshot>) -
     }
 }
 
-fn selector(op: &AnyOp) -> Result<String> {
-    Ok(match op {
-        AnyOp::ChiefSend(input) => input.project.clone(),
-        AnyOp::ChiefAssign(input) => input.project.clone(),
-        AnyOp::ChiefWake(input) => input.project.clone(),
-        AnyOp::ChiefRead(input) => input.project.clone(),
-        AnyOp::ChiefDismiss(input) => input.project.clone(),
-        other => {
-            return Err(SeError::invalid(
-                other.meta().name,
-                "a Chief of Staff directive that names an attached project",
-            ));
-        }
-    })
-}
-
 /// Send, assign, read, dismiss or wake on the one attached project named.
 pub(super) async fn direct(
     context: &ExecutionContext,
     mut call: HostedCall,
+    selector: String,
+    kind: se_core::chief::ChiefDirectiveKind,
     deadline: &Deadline,
 ) -> Result<ExecutedCall> {
-    let HostedInput::Operation(op) = &call.input else {
-        return Err(SeError::invalid("Chief of Staff directive", "an operation"));
-    };
-    let selector = selector(op)?;
-    let wake = matches!(op, AnyOp::ChiefWake(_));
+    let wake = kind == se_core::chief::ChiefDirectiveKind::Wake;
     let caller = call.admission.clone();
     let (admission, captain, attached) = context
         .run_foreground(deadline, move |context| {
@@ -175,8 +157,8 @@ pub(super) async fn direct(
         .await?;
     call.admission = admission;
     call.selections = None;
-    match (&mut call.input, captain) {
-        (_, Some(captain)) => {
+    match (kind, captain) {
+        (se_core::chief::ChiefDirectiveKind::Wake, Some(captain)) => {
             // A wake only offers the captain its own pending mail: the host
             // runs it as its Owner, re-checks the attachment and the captain
             // just before the offer, and writes no fact for the Chief of Staff.
@@ -187,10 +169,24 @@ pub(super) async fn direct(
                 directive: Some(attached),
             }));
         }
+        (se_core::chief::ChiefDirectiveKind::Wake, None) => {
+            return Err(SeError::invalid("chief.wake", "a resolved running captain"));
+        }
         // The Owner writes as itself; the store re-checks this attachment.
-        (HostedInput::Operation(AnyOp::ChiefSend(input)), None) => input.chief = Some(attached),
-        (HostedInput::Operation(AnyOp::ChiefAssign(input)), None) => input.chief = Some(attached),
-        _ => (),
+        (se_core::chief::ChiefDirectiveKind::Send, _) => {
+            if let HostedInput::Operation(AnyOp::ChiefSend(input)) = &mut call.input {
+                input.chief = Some(attached);
+            }
+        }
+        (se_core::chief::ChiefDirectiveKind::Assign, _) => {
+            if let HostedInput::Operation(AnyOp::ChiefAssign(input)) = &mut call.input {
+                input.chief = Some(attached);
+            }
+        }
+        (
+            se_core::chief::ChiefDirectiveKind::Read | se_core::chief::ChiefDirectiveKind::Dismiss,
+            _,
+        ) => {}
     }
     crate::runtime::executor::run(context.clone(), call, deadline.clone()).await
 }

@@ -390,7 +390,12 @@ impl AdmissionContext {
                     | PresentedAuthority::ExternalSession(secret) => {
                         Some(remote_credential(&phase, secret)?)
                     }
-                    _ => None,
+                    PresentedAuthority::OwnerProof { .. }
+                    | PresentedAuthority::Launch(_)
+                    | PresentedAuthority::GuestBootstrap(_)
+                    | PresentedAuthority::SessionBootstrap(_)
+                    | PresentedAuthority::Lease(_)
+                    | PresentedAuthority::ExternalClaim(_) => None,
                 }
             } else {
                 None

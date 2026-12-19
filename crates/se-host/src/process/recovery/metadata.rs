@@ -20,19 +20,12 @@ fn project_recovery_info<S: Snapshot>(
     }
 }
 
-enum SessionLifecycleState {
-    Prepared,
-    Active,
-    Ended,
-    Revoked,
-}
-
 struct SessionRecovery {
     conversation: Read<se_types::ProviderSessionId>,
     capture: bool,
     provider: se_store::Provider,
     attended: bool,
-    state: SessionLifecycleState,
+    state: se_store::SessionLifecycle,
 }
 
 fn session_recovery_info<S: Snapshot>(
@@ -70,18 +63,16 @@ fn session_recovery_info<S: Snapshot>(
             ));
         }
     };
-    let state = match session_head.current.body {
-        EventBody::SessionPrepared { .. } => SessionLifecycleState::Prepared,
-        EventBody::SessionActivated { .. } => SessionLifecycleState::Active,
-        EventBody::SessionEnded { .. } => SessionLifecycleState::Ended,
-        EventBody::SessionRevoked { .. } => SessionLifecycleState::Revoked,
-        _ => {
-            return Err(error(
+    let state = session_head
+        .current
+        .body
+        .session_lifecycle()
+        .ok_or_else(|| {
+            error(
                 "recovery session",
                 "current session head is not a session lifecycle event",
-            ));
-        }
-    };
+            )
+        })?;
     Ok(SessionRecovery {
         conversation,
         capture,
@@ -151,10 +142,10 @@ impl LaunchCoordinator {
                 // than inventing the disconnected caller's request identity.
                 let request = format!("recovered-{session}").parse()?;
                 let (phase, retired) = match session_info.state {
-                    SessionLifecycleState::Active => (SessionPhase::Active, false),
-                    SessionLifecycleState::Ended => (SessionPhase::Inactive, true),
-                    SessionLifecycleState::Revoked => (SessionPhase::Prepared, true),
-                    SessionLifecycleState::Prepared => (SessionPhase::Prepared, false),
+                    se_store::SessionLifecycle::Active => (SessionPhase::Active, false),
+                    se_store::SessionLifecycle::Ended => (SessionPhase::Inactive, true),
+                    se_store::SessionLifecycle::Revoked => (SessionPhase::Prepared, true),
+                    se_store::SessionLifecycle::Prepared => (SessionPhase::Prepared, false),
                 };
                 Ok((
                     LifecycleMetadata {

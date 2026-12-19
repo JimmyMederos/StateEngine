@@ -113,7 +113,7 @@ impl LaunchCoordinator {
                 return Pass::Done;
             }
         };
-        if state.custody.reconciled
+        if state.custody.reconciled()
             && let Err(error) = self.capture.wait_until_open(&deadline).await
         {
             state.cleanup.failure = Some(error.body);
@@ -315,7 +315,7 @@ impl LaunchCoordinator {
         work.admission = work.cleanup_admission.clone();
         match self.stop_native(work, &bound).await {
             Ok(witness) => {
-                work.custody.witness = Some(witness.clone());
+                work.custody.record_witness(witness.clone());
                 match self.finish(work, witness, &bound).await {
                     Ok(()) => {
                         self.settle(job);
@@ -350,7 +350,7 @@ impl LaunchCoordinator {
                 true
             }
             Err(error) => {
-                if state.custody.reconciled
+                if state.custody.reconciled()
                     && let Ok(mut fault) = job.fault.lock()
                 {
                     *fault = Some(error.to_string());

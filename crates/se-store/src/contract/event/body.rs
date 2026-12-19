@@ -574,3 +574,94 @@ pub enum EventBody<T> {
         receipt: T,
     },
 }
+
+/// Closed session lifecycle head states carried by `EventBody`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionLifecycle {
+    Prepared,
+    Active,
+    Ended,
+    Revoked,
+}
+
+impl<T> EventBody<T> {
+    /// Exhaustively classify session lifecycle events; adding a future event
+    /// variant forces compile-time review here.
+    pub fn session_lifecycle(&self) -> Option<SessionLifecycle> {
+        match self {
+            Self::SessionPrepared { .. } => Some(SessionLifecycle::Prepared),
+            Self::SessionActivated { .. } => Some(SessionLifecycle::Active),
+            Self::SessionEnded { .. } => Some(SessionLifecycle::Ended),
+            Self::SessionRevoked { .. } => Some(SessionLifecycle::Revoked),
+            Self::RemoteSecurity { .. }
+            | Self::RemoteMessageAttributed { .. }
+            | Self::RemoteLaunchAttributed { .. }
+            | Self::RemoteDelegateAttributed { .. }
+            | Self::RemoteMailboxRecorded { .. }
+            | Self::ProjectCaptainChanged { .. }
+            | Self::CoordinationHomeCreated { .. }
+            | Self::ChiefDesignated { .. }
+            | Self::ProjectAttached { .. }
+            | Self::ProjectAttachmentRevoked { .. }
+            | Self::ChiefDirectiveRouted { .. }
+            | Self::AssignmentOpened { .. }
+            | Self::AssignmentTransitioned { .. }
+            | Self::CaptainMessageRouted { .. }
+            | Self::ProjectRegistered { .. }
+            | Self::ProjectUpdated { .. }
+            | Self::ProjectMoved { .. }
+            | Self::ProjectRemoved { .. }
+            | Self::PrincipalRegistered { .. }
+            | Self::PrincipalRenamed { .. }
+            | Self::AgentRetired { .. }
+            | Self::AliasImported { .. }
+            | Self::ProfileSaved { .. }
+            | Self::GrantRecorded { .. }
+            | Self::CredentialIssued { .. }
+            | Self::CredentialActivated { .. }
+            | Self::CredentialRevoked { .. }
+            | Self::CredentialRotated { .. }
+            | Self::MessageSent { .. }
+            | Self::WorkMessageSent { .. }
+            | Self::MessageDelivered { .. }
+            | Self::MessageRead { .. }
+            | Self::MessageDismissed { .. }
+            | Self::MessageSuperseded { .. }
+            | Self::DecisionProposed { .. }
+            | Self::DecisionRatified { .. }
+            | Self::DecisionRejected { .. }
+            | Self::DecisionRetracted { .. }
+            | Self::DecisionSuperseded { .. }
+            | Self::SessionTurn { .. }
+            | Self::SessionTurnPublished { .. }
+            | Self::CaptureSource { .. }
+            | Self::CaptureProgress { .. }
+            | Self::CaptureFailed { .. }
+            | Self::CaptureVerified { .. }
+            | Self::CaptureSuppressed { .. }
+            | Self::ProcessRegistered { .. }
+            | Self::ProcessTransition { .. }
+            | Self::WorkingStateSet { .. }
+            | Self::CursorRecorded { .. }
+            | Self::CursorAcknowledged { .. }
+            | Self::EffectRequested { .. }
+            | Self::EffectOffered { .. }
+            | Self::EffectSettled { .. }
+            | Self::IntegrationRecorded { .. }
+            | Self::ChannelRecorded { .. }
+            | Self::RuntimeOwnerEstablished { .. }
+            | Self::RuntimeHandoverRecorded { .. }
+            | Self::BackupRecorded { .. }
+            | Self::ImportStarted { .. }
+            | Self::ImportProgress { .. }
+            | Self::ImportFinished { .. }
+            | Self::ImportUnreadable { .. }
+            | Self::LegacyRetained { .. }
+            | Self::TurnErased { .. }
+            | Self::MessageErased { .. }
+            | Self::ErasureRequested { .. }
+            | Self::ErasureCompleted { .. }
+            | Self::RecoveryRecorded { .. } => None,
+        }
+    }
+}

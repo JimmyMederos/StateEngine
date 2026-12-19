@@ -6,12 +6,14 @@ pub mod directive;
 pub mod inbox;
 mod plan;
 pub mod rollup;
+mod route;
 pub use control::{
     ChiefLaunch, ChiefLaunchOutput, ChiefResume, ChiefResumeOutput, ChiefStop, ChiefStopOutput,
 };
 pub use directive::{arrival_notice, directs};
 pub use plan::{attachment, committed, init, show};
 pub use rollup::{ChiefStatus, ChiefStatusOutput};
+pub use route::{ChiefDirectiveKind, ChiefRoute};
 
 use crate::ops::inputs::{Validate, name};
 use schemars::JsonSchema;

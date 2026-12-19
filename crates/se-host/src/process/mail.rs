@@ -111,7 +111,7 @@ impl LaunchCoordinator {
         work: &mut owned::Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        if work.grapt.is_none() || work.mail.flight.is_none() || !work.capture.flushed {
+        if work.grapt.is_none() || work.mail.flight.is_none() || !work.capture.flushed() {
             return Ok(());
         }
         let target = self.mail_target(work)?;

@@ -338,16 +338,19 @@ impl GraptWork for owned::Work {
         self.capture.last_event = event;
     }
     fn capture_failure(&self) -> Option<&se_types::ErrorBody> {
-        self.capture.failure.as_ref()
+        self.capture.failure()
     }
     fn set_capture_failure(&mut self, failure: Option<se_types::ErrorBody>) {
-        self.capture.failure = failure;
+        match failure {
+            Some(error) => self.capture.set_failure(error, false),
+            None => self.capture.clear_failure(),
+        }
     }
     fn capture_flushed(&self) -> bool {
-        self.capture.flushed
+        self.capture.flushed()
     }
     fn set_capture_flushed(&mut self, flushed: bool) {
-        self.capture.flushed = flushed;
+        self.capture.set_flushed(flushed);
     }
     fn set_model(&mut self, model: Option<String>) {
         self.meta.model = model;
@@ -356,7 +359,7 @@ impl GraptWork for owned::Work {
         self.retirement.process_retired
     }
     fn native_already_reconciled(&self) -> bool {
-        self.custody.reconciled
+        self.custody.reconciled()
     }
     fn session_retired(&self) -> bool {
         self.retirement.session_retired

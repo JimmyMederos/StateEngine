@@ -23,13 +23,26 @@ pub(crate) async fn execute(
     call: HostedCall,
     deadline: &Deadline,
 ) -> Result<ExecutedCall> {
-    match &call.input {
-        HostedInput::Operation(AnyOp::ChiefStatus(_)) => status(context, call, deadline).await,
-        HostedInput::Operation(AnyOp::ChiefInbox(_)) => read_inbox(context, call, deadline).await,
-        HostedInput::Operation(AnyOp::ChiefEscalate(_)) => {
+    let HostedInput::Operation(op) = &call.input else {
+        return Err(se_types::SeError::invalid(
+            "Chief of Staff operation",
+            "an operation",
+        ));
+    };
+    match op.chief_route() {
+        Some(se_core::chief::ChiefRoute::Status) => status(context, call, deadline).await,
+        Some(se_core::chief::ChiefRoute::Inbox) => read_inbox(context, call, deadline).await,
+        Some(se_core::chief::ChiefRoute::Escalate) => {
             directive::escalate(context, call, deadline).await
         }
-        _ => directive::direct(context, call, deadline).await,
+        Some(se_core::chief::ChiefRoute::Direct { project, kind }) => {
+            let selector = project.to_owned();
+            directive::direct(context, call, selector, kind, deadline).await
+        }
+        None => Err(se_types::SeError::invalid(
+            op.meta().name,
+            "a Chief of Staff host-routed operation",
+        )),
     }
 }
 

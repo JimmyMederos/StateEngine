@@ -119,7 +119,7 @@ impl LaunchCoordinator {
         };
         work.custody.published = Some(event);
         work.retirement.process_retired = true;
-        work.custody.witness = Some(witness.clone());
+        work.custody.record_witness(witness.clone());
         Ok(())
     }
 
@@ -136,7 +136,7 @@ impl LaunchCoordinator {
             self.settle_grapt(work, &witness, deadline).await?;
         }
         // ACP has no disk transcript; without its live connection, retire with incomplete capture.
-        if work.custody.reconciled
+        if work.custody.reconciled()
             && !witness.ended_by_reboot()
             && !work.retirement.session_retired
             && !work.capture.service_lost
@@ -161,9 +161,9 @@ impl LaunchCoordinator {
         if !work.retirement.session_retired {
             let reason = crate::reboot::exit_reason(&witness, "native scope exit witnessed");
             self.retire_session(work, reason, deadline).await?;
-        } else if work.capture.failure.is_some()
+        } else if work.capture.failure().is_some()
             && let Err(error) = self.flush_capture(work, deadline).await
-            && work.capture.failure.is_none()
+            && work.capture.failure().is_none()
         {
             return Err(error);
         }
@@ -171,7 +171,7 @@ impl LaunchCoordinator {
         if work.meta.provider == se_store::Provider::Grapt {
             self.grapt_client_closed(work, &witness, deadline).await?;
         }
-        if !work.custody.reconciled {
+        if !work.custody.reconciled() {
             let native = self.native.clone();
             let process = work.process.clone().ok_or_else(|| {
                 se_core::scope::unreadable("native release", "owned reference is absent")
@@ -213,7 +213,7 @@ impl LaunchCoordinator {
         if work.meta.capture
             && work.session.activated()
             // A release never waits for capture its owner's receipt reports failed.
-            && !(work.custody.releasing && work.capture.failure.is_some())
+            && !(work.custody.releasing && work.capture.failure().is_some())
             && let Some(binding) = work
                 .binding
                 .as_ref()
@@ -222,8 +222,8 @@ impl LaunchCoordinator {
         {
             return Err(work
                 .capture
-                .failure
-                .clone()
+                .failure()
+                .cloned()
                 .map_or(pending, se_types::SeError::from));
         }
         self.retire_capture(work, deadline).await?;

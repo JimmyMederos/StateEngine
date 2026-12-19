@@ -198,7 +198,7 @@ impl LaunchCoordinator {
     }
     async fn restore_work_state(&self, work: &mut Work, deadline: &Deadline) {
         if let Err(error) = self.restore_capture_status(work, deadline).await {
-            work.capture.failure = Some(error.body);
+            work.capture.set_failure(error.body, false);
         }
         if let Err(error) = self.restore_cleanup(work, deadline).await {
             work.cleanup.failure = Some(error.body);
@@ -308,8 +308,7 @@ impl LaunchCoordinator {
                     .await;
             }
             Ok(RecoveryOutcome::Exited(witness)) => {
-                work.custody.reconciled = true;
-                work.custody.witness = Some((*witness).clone());
+                work.custody.mark_reconciled((*witness).clone());
                 work.custody.method =
                     Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
                 // Trusted capture opens at listener publication. Keep the
@@ -444,7 +443,7 @@ impl LaunchCoordinator {
             None
         };
         let job = Arc::new(Job {
-            recovered_exited: work.custody.reconciled && work.custody.witness.is_some(),
+            recovered_exited: work.custody.reconciled(),
             fault: std::sync::Mutex::new(work.launch.recover_provider.then(|| {
                 format!(
                     "Restoring {:?} provider control for agent {} ({}) in its original session {}",

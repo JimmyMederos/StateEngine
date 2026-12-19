@@ -31,19 +31,25 @@ impl LaunchCoordinator {
         if work.launch.commit != owned::Commit::Committed {
             return Ok(());
         }
-        if work.custody.reconciled {
+        if work.custody.reconciled() {
             let witness = self.stop_native(work, deadline).await?;
             return self.finish(work, witness, deadline).await;
         }
         let actual = self.committed_body(work, deadline).await?;
-        match actual {
-            EventBody::SessionActivated { .. } => {
+        match actual.session_lifecycle() {
+            Some(se_store::SessionLifecycle::Prepared) => {}
+            Some(se_store::SessionLifecycle::Active) => {
                 work.session.phase = owned::SessionPhase::Active;
             }
-            EventBody::SessionEnded { .. } | EventBody::SessionRevoked { .. } => {
-                work.retirement.session_retired = true
+            Some(se_store::SessionLifecycle::Ended | se_store::SessionLifecycle::Revoked) => {
+                work.retirement.session_retired = true;
             }
-            _ => (),
+            None => {
+                return Err(error(
+                    "failed launch cleanup",
+                    "committed session head is not a session lifecycle event",
+                ));
+            }
         }
         // Failed preparation loses both capabilities immediately, even when
         // native termination or file cleanup subsequently remains unproved.
@@ -62,13 +68,8 @@ impl LaunchCoordinator {
         work: &Work,
         deadline: &Deadline,
     ) -> Result<StopObservation> {
-        if work.custody.reconciled {
-            return work
-                .custody
-                .witness
-                .clone()
-                .map(|witness| StopObservation::Complete(Box::new(witness)))
-                .ok_or_else(|| error("recovered exit", "no retained native exit proof"));
+        if let Some(witness) = work.custody.reconciled_witness() {
+            return Ok(StopObservation::Complete(Box::new(witness.clone())));
         }
         let owner = work.process.clone().ok_or_else(|| {
             se_core::scope::unreadable("native exit observation", "owned reference is unavailable")
@@ -91,12 +92,8 @@ impl LaunchCoordinator {
         // Recovery can prove exit without adopting a live native handle. Both
         // explicit stop and host shutdown must retain that fresh proof while
         // retrying later capture, session or file cleanup.
-        if work.custody.reconciled {
-            return work
-                .custody
-                .witness
-                .clone()
-                .ok_or_else(|| error("cold stop", "no fresh native exit proof"));
+        if let Some(witness) = work.custody.reconciled_witness() {
+            return Ok(witness.clone());
         }
         if let StopObservation::Complete(witness) = self.exit_observation(work, deadline).await? {
             return Ok(*witness);
@@ -272,8 +269,7 @@ impl LaunchCoordinator {
                 work.process = Some(Arc::new(process))
             }
             se_proc::RecoveryOutcome::Exited(witness) => {
-                work.custody.reconciled = true;
-                work.custody.witness = Some((*witness).clone());
+                work.custody.mark_reconciled((*witness).clone());
                 return Ok(Some(*witness));
             }
             _ => {
@@ -530,8 +526,8 @@ impl LaunchCoordinator {
             // or one its owner relinquishes, and its revoked agent session
             // active forever. Publication of that failure must have succeeded
             // before this retirement is legal.
-            let exited = work.retirement.process_retired && work.custody.witness.is_some();
-            if !(exited || work.custody.releasing) || work.capture.failure.is_none() {
+            let exited = work.retirement.process_retired && work.custody.witness().is_some();
+            if !(exited || work.custody.releasing) || work.capture.failure().is_none() {
                 return Err(error);
             }
         }
@@ -539,7 +535,7 @@ impl LaunchCoordinator {
         // notices proved by the final canonical capture before ending its
         // recipient session; uncertain admissions remain retained and unread.
         self.reconcile_stopped_grapt_mail(work, deadline).await?;
-        let reason = match &work.capture.failure {
+        let reason = match work.capture.failure() {
             Some(_) if work.capture.service_lost => format!(
                 "{reason}; original Grapt service lost; final capture and uncertain input remain unproved; preserve the original history and start a fresh conversation by omitting --resume"
             ),
@@ -597,7 +593,7 @@ impl LaunchCoordinator {
             {
                 let capture = if !work.meta.capture {
                     se_core::ops::delegate::CaptureOutcome::Disabled
-                } else if work.capture.failure.is_some() || work.capture.service_lost {
+                } else if work.capture.failure().is_some() || work.capture.service_lost {
                     se_core::ops::delegate::CaptureOutcome::Incomplete
                 } else {
                     se_core::ops::delegate::CaptureOutcome::Verified

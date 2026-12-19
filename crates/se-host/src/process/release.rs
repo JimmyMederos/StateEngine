@@ -56,9 +56,9 @@ impl LaunchCoordinator {
         if !work.retirement.session_retired {
             self.retire_session(work, "owner released an unproved tracked process", deadline)
                 .await?;
-        } else if !work.capture.flushed
+        } else if !work.capture.flushed()
             && let Err(error) = self.flush_capture(work, deadline).await
-            && work.capture.failure.is_none()
+            && work.capture.failure().is_none()
         {
             return Err(error);
         }
@@ -209,7 +209,7 @@ impl LaunchCoordinator {
             observed_at: None,
             detail: Some("This is a human ownership release, not a process exit witness.".into()),
         };
-        row.capture.flushed = work.capture.flushed;
+        row.capture.flushed = work.capture.flushed();
         row.capture.last_event_id = work.capture.last_event.clone();
         row.resume.state = "unavailable".into();
         row.resume.reason = Some(

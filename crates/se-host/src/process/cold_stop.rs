@@ -43,7 +43,7 @@ impl LaunchCoordinator {
         }
         self.restore_capture_status(&mut work, deadline).await?;
         if work.meta.provider == se_store::Provider::Grapt
-            && !(work.retirement.session_retired && work.capture.flushed)
+            && !(work.retirement.session_retired && work.capture.flushed())
         {
             self.restore_grapt_work(&mut work, deadline).await?;
         }
@@ -116,8 +116,7 @@ impl LaunchCoordinator {
     ) {
         match outcome {
             se_proc::RecoveryOutcome::Exited(witness) => {
-                work.custody.reconciled = true;
-                work.custody.witness = Some((*witness).clone());
+                work.custody.mark_reconciled((*witness).clone());
                 work.custody.method =
                     Some(crate::reboot::exit_reason(&witness, "native-reconciliation").into());
                 if let Err(error) = self.finish(work, *witness, deadline).await {
