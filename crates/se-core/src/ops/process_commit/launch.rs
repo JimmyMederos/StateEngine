@@ -177,6 +177,7 @@ fn remote_body(plan: &LaunchPlan) -> Result<Option<EventBody<InputText>>> {
                 attribution: attribution.clone(),
                 details: Some(plan.details()),
                 delegated_from: plan.delegated_from.clone(),
+                basis: plan.remote_basis.clone().map(Box::new),
             },
         }));
     }

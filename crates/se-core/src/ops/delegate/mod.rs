@@ -175,6 +175,14 @@ pub struct DelegateStartPlan {
 pub struct RemoteDelegation {
     pub anchor: se_types::remote::RemoteTarget,
     pub attribution: se_types::remote::RemoteAttribution,
+    /// The anchor's saved profile, so live policy fences re-resolve the anchor
+    /// under the same live configuration lock as the worker.
+    pub anchor_profile: se_store::Profile,
+    /// The anchor's review under this machine's configuration, which its
+    /// Owner's consent must cover.
+    pub review: se_types::remote::LaunchReview,
+    /// The planned worker's resolved access under this machine's configuration.
+    pub worker_access: Option<se_types::remote::LaunchAccess>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

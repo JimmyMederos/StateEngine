@@ -27,7 +27,14 @@ pub(crate) fn validate_create(
     if info.schema_version < 17 || batch.request.is_none() || batch.events.len() != 3 {
         return Err(denied());
     }
-    super::launch::consented(c, batch, info, now, &record.attribution, &record.anchor)?;
+    super::launch::consented(
+        c,
+        batch,
+        info,
+        now,
+        (&record.attribution, &record.anchor),
+        record.review.as_ref(),
+    )?;
     launch_permission::require_saved_target(c, &record.anchor)?;
     let anchor = principal_key(c, &record.anchor.project, &record.anchor.agent)?;
     let (ephemeral, retired, anchor_owner): (bool, bool, Vec<u8>) = c
@@ -83,7 +90,18 @@ pub(crate) fn validate_create(
     {
         return Err(denied());
     }
-    if !saved.provider_settings.is_empty()
+    require_worker_create_bounds(c, info, saved, record)?;
+    Ok(true)
+}
+
+fn require_worker_create_bounds(
+    c: &Connection,
+    info: &StoreInfo,
+    saved: &Profile,
+    record: &super::DelegateAttribution,
+) -> StoreResult<()> {
+    if saved.external
+        || !saved.provider_settings.is_empty()
         || saved.permission == PermissionProfile::NamedFullBypass
         || rank(saved.permission) > rank(saved_permission(c, info, &record.anchor)?)
     {
@@ -92,7 +110,20 @@ pub(crate) fn validate_create(
             "a remote worker cannot hold more permission than its anchor's saved profile, full bypass, or custom provider settings; choose a narrower profile listed in the destination's [delegation].remote_allow",
         ));
     }
-    Ok(true)
+    if let Some(anchor_review) = &record.review {
+        let Some(worker_access) = record.worker_access else {
+            return Err(denied());
+        };
+        if worker_access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+            || !anchor_review.access.admits(&worker_access)
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "a remote worker's sandbox, network, Git write access or preset cannot exceed its anchor's Owner-approved permissions; choose a narrower profile listed in the destination's [delegation].remote_allow",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The validator has already checked the batch; this only refuses a marker
@@ -132,6 +163,7 @@ pub(super) fn require_worker(
     grant: &GrantRecord,
     anchor: &RemoteTarget,
     worker: &RemoteTarget,
+    basis: Option<&LaunchBasis>,
 ) -> StoreResult<()> {
     if anchor.project != worker.project || anchor.agent == worker.agent {
         return Err(denied());
@@ -152,12 +184,28 @@ pub(super) fn require_worker(
         return Err(denied());
     }
     let ceiling = saved_permission(c, info, anchor)?;
-    let permission = saved_permission(c, info, worker)?;
-    if permission == PermissionProfile::NamedFullBypass || rank(permission) > rank(ceiling) {
+    let (_, worker_profile) = saved_profile(c, info, worker)?;
+    if worker_profile.external
+        || !worker_profile.provider_settings.is_empty()
+        || worker_profile.permission == PermissionProfile::NamedFullBypass
+        || rank(worker_profile.permission) > rank(ceiling)
+    {
         return Err(fail(
             StoreErrorCode::ScopeMismatch,
             "the anchor's saved profile is now narrower than this worker's, so the worker cannot start; send a new remote delegate request with a profile no broader than the anchor's",
         ));
+    }
+    if let Some(basis) = basis {
+        let worker_review = basis.worker_review.as_ref().ok_or_else(denied)?;
+        launch_permission::require_current(c, info, worker, Some(worker_review))?;
+        if worker_review.access.sandbox == se_types::remote::LaunchSandbox::FullAccess
+            || !basis.review.access.admits(&worker_review.access)
+        {
+            return Err(fail(
+                StoreErrorCode::ScopeMismatch,
+                "this worker's sandbox, network, Git write access or preset exceeds its anchor's Owner-approved permissions, so the worker cannot start; send a new remote delegate request with a narrower profile",
+            ));
+        }
     }
     Ok(())
 }
@@ -198,16 +246,26 @@ fn saved_permission(
     info: &StoreInfo,
     target: &RemoteTarget,
 ) -> StoreResult<PermissionProfile> {
+    Ok(saved_profile(c, info, target)?.1.permission)
+}
+
+/// `target`'s current saved profile and its revision.
+pub(super) fn saved_profile(
+    c: &Connection,
+    info: &StoreInfo,
+    target: &RemoteTarget,
+) -> StoreResult<(Revision, Profile)> {
     let (project, agent) = principal_key(c, &target.project, &target.agent)?;
-    let seq: i64 = c
+    let (revision, seq): (i64, i64) = c
         .query_row(
-            "SELECT last_seq FROM profiles WHERE project_id=? AND agent_id=?",
+            "SELECT revision,last_seq FROM profiles WHERE project_id=? AND agent_id=?",
             rusqlite::params![project, agent],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql)?;
+    let revision = crate::codec::revision(u64::try_from(revision).map_err(invalid)?)?;
     match crate::codec::event::load_event(c, seq, info)?.body {
-        EventBody::ProfileSaved { profile, .. } => Ok(profile.permission),
+        EventBody::ProfileSaved { profile, .. } => Ok((revision, profile)),
         _ => Err(denied()),
     }
 }

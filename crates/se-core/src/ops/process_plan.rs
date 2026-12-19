@@ -209,6 +209,7 @@ pub fn launch<R: Snapshot>(
         None
     };
     let resolved = resolve_launch_profile(configuration, &profile, provider, input.detach)?;
+    let git_write = git_write_access(configuration, &profile.named_profile);
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
     }
@@ -228,7 +229,10 @@ pub fn launch<R: Snapshot>(
         delegated: matches!(cx.admission.actor, Actor::Agent(_)).then(|| {
             super::agent::delegated_write(configuration, Some(profile_revision), parent_profile)
         }),
+        delegation: launch_delegation(&cx.admission.actor, owner_seat),
         delegated_from: None,
+        remote_basis: None,
+        remote_anchor_profile: None,
         input,
         owner,
         project: Named {
@@ -240,6 +244,7 @@ pub fn launch<R: Snapshot>(
         workspace,
         profile,
         resolved,
+        git_write,
         conversation,
         saved_conversation_age,
         capture: configuration.capture.enabled,
@@ -726,5 +731,30 @@ mod delegation_tests {
             }
         }
         Ok(())
+    }
+}
+
+fn git_write_access(
+    configuration: &ConfigFile,
+    named_profile: &str,
+) -> super::agent_launch::GitWriteAccess {
+    if configuration
+        .profiles
+        .get(named_profile)
+        .is_some_and(|named| named.git_write)
+    {
+        super::agent_launch::GitWriteAccess::Allow
+    } else {
+        super::agent_launch::GitWriteAccess::ReadOnly
+    }
+}
+
+fn launch_delegation(actor: &Actor, owner_seat: bool) -> super::agent_launch::LaunchDelegation {
+    match (actor, owner_seat) {
+        (Actor::Agent(_), true) => super::agent_launch::LaunchDelegation::OwnerSeat,
+        (Actor::Agent(_), false) => super::agent_launch::LaunchDelegation::Local,
+        (Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
+            super::agent_launch::LaunchDelegation::None
+        }
     }
 }

@@ -35,23 +35,21 @@ pub(crate) fn validate_launch(
         return Err(denied());
     }
     let record = records[0];
+    let basis = record.basis.as_deref();
     // A delegated worker starts under its anchor's consent, never its own.
     let consent = record.delegated_from.as_ref().unwrap_or(&record.target);
-    let grant = consented(c, batch, info, now, &record.attribution, consent)?;
+    let caller = (&record.attribution, consent);
+    let grant = consented(c, batch, info, now, caller, basis.map(|b| &b.review))?;
     if let Some(anchor) = &record.delegated_from {
-        super::delegate::require_worker(c, info, &grant, anchor, &record.target)?;
+        super::delegate::require_worker(c, info, &grant, anchor, &record.target, basis)?;
     }
     launch_permission::require_saved_target(c, &record.target)?;
-    let (project, agent) =
-        super::delegate::principal_key(c, &record.target.project, &record.target.agent)?;
-    let profile: i64 = c
-        .query_row(
-            "SELECT revision FROM profiles WHERE project_id=? AND agent_id=?",
-            rusqlite::params![project, agent],
-            |r| r.get(0),
-        )
-        .map_err(sql)?;
-    if u64::try_from(profile).ok() != Some(record.expected_profile.value.get()) {
+    let (revision, profile) = super::delegate::saved_profile(c, info, &record.target)?;
+    if record.attribution.source.is_some() {
+        // A worker's own ceiling is its anchor's, which `require_worker` holds.
+        require_remote_child(&profile, basis.filter(|_| record.delegated_from.is_none()))?;
+    }
+    if revision != record.expected_profile {
         return Err(fail(
             StoreErrorCode::RevisionConflict,
             "the saved launch profile changed before native creation; review the updated profile with se remote permissions --name <saved-alias> --launch in a terminal, then submit a new launch key",
@@ -87,21 +85,65 @@ pub(crate) fn validate_launch(
     Ok(true)
 }
 
-/// The grant behind `stamp` is current, matches this batch's admission, and
-/// holds the Owner's launch consent for `consent` in the admitted project.
+/// An agent on the source machine starts only a saved profile that remote
+/// delegation admits. For its own launch, `basis` is the target's review,
+/// already sealed to its current saved profile and the Owner's consent: its
+/// access stays within the source's stamped ceiling in every dimension and its
+/// preset within this machine's `[delegation].max_preset`, as the caller
+/// checked against the same configuration with `[delegation].remote_allow`.
+fn require_remote_child(profile: &Profile, basis: Option<&LaunchBasis>) -> StoreResult<()> {
+    if profile.external
+        || !profile.provider_settings.is_empty()
+        || profile.permission == PermissionProfile::NamedFullBypass
+    {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "an agent on a paired machine cannot start an external agent, one with custom provider settings, or one with full access; choose another destination agent or ask its Owner to narrow its saved profile",
+        ));
+    }
+    let Some(basis) = basis else {
+        return Ok(());
+    };
+    let child = basis.child.as_ref().ok_or_else(|| {
+        fail(
+            StoreErrorCode::ScopeMismatch,
+            "the source machine did not state its agent's ceiling; update StateEngine on the source machine, then retry the launch with a new key",
+        )
+    })?;
+    let review = &basis.review;
+    if !child.ceiling.admits(&review.access)
+        || child
+            .max_preset
+            .is_some_and(|max| review.access.preset > max)
+    {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "the destination agent's sandbox, network, Git write access or preset is broader than the calling agent's or this machine's [delegation].max_preset allows; launch a narrower destination agent or ask its Owner to narrow its profile",
+        ));
+    }
+    Ok(())
+}
+
+/// The grant behind the caller's stamp is current, matches this batch's
+/// admission, and holds the Owner's launch consent for the consented agent in
+/// the admitted project, covering exactly `review`.
 pub(super) fn consented(
     c: &Connection,
     batch: &AtomicBatch,
     info: &StoreInfo,
     now: i64,
-    stamp: &se_types::remote::RemoteAttribution,
-    consent: &se_types::remote::RemoteTarget,
+    (stamp, consent): (
+        &se_types::remote::RemoteAttribution,
+        &se_types::remote::RemoteTarget,
+    ),
+    review: Option<&se_types::remote::LaunchReview>,
 ) -> StoreResult<GrantRecord> {
     let grant = read::grant_for(c, batch, info, now, stamp, &consent.project)?;
     let permission = launch_permission::permission(c, &grant.grant, consent)?.ok_or_else(denied)?;
     if !permission.allowed {
         return Err(denied());
     }
+    launch_permission::require_reviewed(c, info, &permission, review)?;
     Ok(grant)
 }
 

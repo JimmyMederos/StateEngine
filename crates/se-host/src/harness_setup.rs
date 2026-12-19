@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 pub(crate) mod config_reload;
 #[cfg(feature = "listener")]
 pub(crate) mod delegate_prep;
+#[cfg(feature = "listener")]
+pub(crate) mod launch_policy;
 pub mod live;
 #[cfg(feature = "listener")]
 pub(crate) mod preset;

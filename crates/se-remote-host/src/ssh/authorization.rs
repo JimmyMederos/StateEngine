@@ -10,6 +10,10 @@ pub struct LaunchPermissionChange {
     pub allowed: bool,
     pub expected_revision: Option<u64>,
     pub key: IdempotencyKey,
+    /// The saved profile and permissions shown to the Owner; an allow covers
+    /// only this review, and the destination refuses one that is not current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<se_types::remote::LaunchReview>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]

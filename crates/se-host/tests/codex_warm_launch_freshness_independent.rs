@@ -18,6 +18,14 @@ use serde_json::json;
 fn request(f: &Fixture, sequence: u8) -> Check<HarnessRequest> {
     Ok(HarnessRequest {
         permissions: Default::default(),
+        resolved: se_config::config_policy::ResolvedProfile {
+            name: "default".into(),
+            sandbox: se_config::config_policy::EffectiveSandbox::WorkspaceWrite,
+            approval: se_config::config_policy::Approval::OnRequest,
+            network: false,
+            bypass: false,
+            preset: se_config::config_policy::Preset::Default,
+        },
         identity: SessionIdentity {
             project: se_types::ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             agent: se_types::AgentId::from_parts(1_700_000_000_000, [2; 10])?,

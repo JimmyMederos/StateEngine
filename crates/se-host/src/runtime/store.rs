@@ -137,18 +137,36 @@ impl Store {
         let _ = fence;
         self.submit_unpermitted(batch, deadline).await
     }
+    pub(crate) async fn commit_with_policy_fence(
+        &self,
+        admission: Admission,
+        deadline: &Deadline,
+        seed: Option<se_types::EventId>,
+        fence: LaunchPolicyFence,
+        work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
+    ) -> Result<CommitReceipt> {
+        let batch = self.plan(admission, deadline, seed, work).await?;
+        self.submit_lifecycle_fenced(batch, deadline, None, Some(fence))
+            .await
+    }
     #[cfg(feature = "remote")]
-    pub async fn commit_remote(
+    pub(crate) async fn commit_remote_with_policy_fence(
         &self,
         admission: Admission,
         deadline: &Deadline,
         seed: Option<se_types::EventId>,
         permit: crate::remote::auth::AdmissionPermit,
+        fence: LaunchPolicyFence,
         work: impl FnOnce(&Kernel, &mut Cx<'_, SqliteSnapshot>) -> Result<AtomicBatch> + Send + 'static,
     ) -> Result<CommitReceipt> {
         let batch = self.plan(admission, deadline, seed, work).await?;
-        self.submit_lifecycle(batch, deadline, Some(std::sync::Arc::new(permit)))
-            .await
+        self.submit_lifecycle_fenced(
+            batch,
+            deadline,
+            Some(std::sync::Arc::new(permit)),
+            Some(fence),
+        )
+        .await
     }
     /// Reads through a planning kernel with fresh facts, bound to this data
     /// home so plans that need it (a Chief of Staff launch) never lack it.
@@ -176,7 +194,20 @@ impl Store {
         #[cfg(feature = "remote")] permit: Option<
             std::sync::Arc<crate::remote::auth::AdmissionPermit>,
         >,
+        #[cfg(not(feature = "remote"))] permit: Option<()>,
+    ) -> Result<CommitReceipt> {
+        self.submit_lifecycle_fenced(batch, deadline, permit, None)
+            .await
+    }
+    async fn submit_lifecycle_fenced(
+        &self,
+        batch: AtomicBatch,
+        deadline: &Deadline,
+        #[cfg(feature = "remote")] permit: Option<
+            std::sync::Arc<crate::remote::auth::AdmissionPermit>,
+        >,
         #[cfg(not(feature = "remote"))] _permit: Option<()>,
+        policy_fence: Option<LaunchPolicyFence>,
     ) -> Result<CommitReceipt> {
         let request = batch.request.as_ref().ok_or_else(|| {
             se_core::scope::unreadable(
@@ -195,15 +226,35 @@ impl Store {
             let fault = self.fault.clone();
             let submitted = identity.clone();
             return self
-                .submit_with(batch, identity, deadline, move |writer, batch| {
-                    permit.submit_ref(writer, batch, |error| {
-                        fault.observe_writer(error);
-                        submitted.store_error(error)
-                    })
-                })
+                .submit_with(
+                    batch,
+                    identity,
+                    deadline,
+                    policy_fence,
+                    move |writer, batch| {
+                        permit.submit_ref(writer, batch, |error| {
+                            fault.observe_writer(error);
+                            submitted.store_error(error)
+                        })
+                    },
+                )
                 .await;
         }
-        self.submit(batch, identity, deadline).await
+        let fault = self.fault.clone();
+        let submitted = identity.clone();
+        self.submit_with(
+            batch,
+            identity,
+            deadline,
+            policy_fence,
+            move |writer, batch| {
+                writer.submit(batch).map_err(|error| {
+                    fault.observe_writer(&error);
+                    submitted.store_error(&error)
+                })
+            },
+        )
+        .await
     }
     /// Capture uses the store's immutable session/provider/native-turn identity,
     /// with the original event IDs retained across an uncertain submission.
@@ -272,7 +323,7 @@ impl Store {
     ) -> Result<CommitReceipt> {
         let fault = self.fault.clone();
         let submitted = identity.clone();
-        self.submit_with(batch, identity, deadline, move |writer, batch| {
+        self.submit_with(batch, identity, deadline, None, move |writer, batch| {
             writer.submit(batch).map_err(|error| {
                 fault.observe_writer(&error);
                 submitted.store_error(&error)
@@ -285,6 +336,7 @@ impl Store {
         batch: AtomicBatch,
         identity: crate::runtime::WriteIdentity,
         deadline: &Deadline,
+        policy_fence: Option<LaunchPolicyFence>,
         enqueue: impl FnOnce(
             &se_store::SqliteClient,
             AtomicBatch,
@@ -307,7 +359,19 @@ impl Store {
                 let record_write = record_feed.before_scoped_write(&batch.admission.scope)?;
                 pending.register(&submitted)?;
                 mail_waits.fence_remote(&revocations)?;
-                match enqueue(&writer, batch) {
+                let enqueued = match policy_fence {
+                    Some(fence) => fence.live.with_fresh_read_lock(
+                        &fence.state_dir,
+                        fence.custody.as_deref(),
+                        &fence.fallback,
+                        |cfg| {
+                            (fence.verify)(cfg)?;
+                            enqueue(&writer, batch)
+                        },
+                    ),
+                    None => enqueue(&writer, batch),
+                };
+                match enqueued {
                     Ok(completion) => Ok(super::submit::CommitObserver {
                         completion,
                         record_write,
@@ -374,3 +438,16 @@ pub type StopFence = Option<NoPermit>;
 #[cfg(not(feature = "remote"))]
 #[derive(Clone)]
 pub enum NoPermit {}
+
+pub(crate) type PolicyVerifier =
+    Box<dyn FnOnce(&se_config::config_policy::ConfigFile) -> Result<()> + Send>;
+
+/// Serializes a launch or worker-creation policy recheck with live
+/// configuration reloads and nonblocking SQLite writer enqueue.
+pub(crate) struct LaunchPolicyFence {
+    pub(crate) live: crate::harness_setup::config_reload::LiveConfig,
+    pub(crate) state_dir: std::path::PathBuf,
+    pub(crate) custody: Option<Arc<dyn crate::runtime::CustodyExecutor>>,
+    pub(crate) fallback: se_config::config_policy::ConfigFile,
+    pub(crate) verify: PolicyVerifier,
+}

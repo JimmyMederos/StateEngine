@@ -1,6 +1,29 @@
 //! Native Owner consent for one paired machine and one saved destination agent.
 use super::*;
 use se_types::{Read, remote::*};
+use sha2::{Digest, Sha256};
+
+/// The review of `profile`, saved at `revision`, with the access and preset
+/// this machine's configuration resolves for it, sealed by a digest of all of
+/// them: any later profile save or configuration change yields another review.
+pub fn launch_review(
+    revision: Revision,
+    profile: &Profile,
+    access: LaunchAccess,
+) -> StoreResult<LaunchReview> {
+    let sealed = serde_json::to_vec(&(
+        "remote-launch-review/v1",
+        revision.value.get(),
+        profile,
+        access,
+    ))
+    .map_err(invalid)?;
+    Ok(LaunchReview {
+        profile: revision.value.get(),
+        access,
+        digest: se_types::hex_lower(&Sha256::digest(sealed)),
+    })
+}
 
 pub(super) fn permission(
     c: &Connection,
@@ -8,21 +31,33 @@ pub(super) fn permission(
     target: &RemoteTarget,
 ) -> StoreResult<Option<LaunchPermission>> {
     c.query_row(
-        "SELECT allowed,revision FROM remote_launch_permissions WHERE grant_id=? AND target=?",
+        "SELECT allowed,revision,last_seq FROM remote_launch_permissions WHERE grant_id=? AND target=?",
         rusqlite::params![key(grant.as_str())?, encode(target)?],
-        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
     )
     .optional()
     .map_err(sql)?
-    .map(|(allowed, revision)| {
+    .map(|(allowed, revision, seq)| {
         Ok(LaunchPermission {
             grant: grant.clone(),
             target: target.clone(),
             allowed,
             revision: crate::codec::revision(u64::try_from(revision).map_err(invalid)?)?,
+            reviewed: if allowed { allowed_review(c, seq)? } else { None },
         })
     })
     .transpose()
+}
+
+/// The review the Owner's allow at `seq` covers.
+fn allowed_review(c: &Connection, seq: i64) -> StoreResult<Option<LaunchReview>> {
+    let info = crate::connection::info(c)?;
+    match crate::codec::event::load_event(c, seq, &info)?.body {
+        EventBody::RemoteSecurity {
+            transition: SecurityTransition::LaunchPermission { change },
+        } => Ok(change.reviewed),
+        _ => Err(invalid("launch consent names an event of another kind")),
+    }
 }
 
 pub(super) fn revision(
@@ -59,10 +94,56 @@ pub(super) fn apply(
             return Err(denied());
         }
         require_saved_target(c, &change.target)?;
+        let info = crate::connection::info(c)?;
+        require_current(c, &info, &change.target, change.reviewed.as_ref())?;
     }
     c.execute("INSERT INTO remote_launch_permissions(grant_id,target,allowed,revision,last_seq) VALUES(?,?,?,?,?) ON CONFLICT(grant_id,target) DO UPDATE SET allowed=excluded.allowed,revision=excluded.revision,last_seq=excluded.last_seq",
         rusqlite::params![key(change.grant.as_str())?,encode(&change.target)?,change.allowed,i64::try_from(revision).map_err(invalid)?,seq]).map_err(sql)?;
     Ok(())
+}
+
+/// `review` describes `target`'s current saved profile: its revision, and a
+/// digest over that profile with the access and preset the caller resolved
+/// from this machine's current configuration.
+pub(super) fn require_current(
+    c: &Connection,
+    info: &StoreInfo,
+    target: &RemoteTarget,
+    review: Option<&LaunchReview>,
+) -> StoreResult<()> {
+    let (revision, profile) = super::delegate::saved_profile(c, info, target)?;
+    let current = review
+        .map(|review| launch_review(revision, &profile, review.access))
+        .transpose()?;
+    if current.is_none() || current.as_ref() != review {
+        return Err(fail(
+            StoreErrorCode::RevisionConflict,
+            "the destination agent's saved launch profile or its permissions changed after they were shown to its Owner; review them again with se remote permissions --name <saved-alias> --launch in a terminal",
+        ));
+    }
+    Ok(())
+}
+
+/// Consent covers exactly the review its Owner allowed. The launch's review,
+/// resolved from this machine's current configuration, must describe the
+/// consented agent's current saved profile and equal the allowed one, so a
+/// later profile save or configuration change needs the Owner's fresh consent.
+pub(super) fn require_reviewed(
+    c: &Connection,
+    info: &StoreInfo,
+    permission: &LaunchPermission,
+    review: Option<&LaunchReview>,
+) -> StoreResult<()> {
+    let stale = || {
+        fail(
+            StoreErrorCode::ScopeMismatch,
+            "the destination agent's saved launch profile or its effective permissions changed after its Owner allowed this paired machine to start it; the Owner must review them and allow it again with se remote permissions --name <saved-alias> --launch in a terminal",
+        )
+    };
+    if review.is_none() || permission.reviewed.as_ref() != review {
+        return Err(stale());
+    }
+    require_current(c, info, &permission.target, review).map_err(|_| stale())
 }
 
 pub(super) fn require_saved_target(c: &Connection, target: &RemoteTarget) -> StoreResult<()> {
@@ -81,6 +162,14 @@ pub(super) fn require_saved_target(c: &Connection, target: &RemoteTarget) -> Sto
 }
 
 impl ReadPhase {
+    /// `target`'s current saved profile and its revision, which an Owner's
+    /// allow must have reviewed under this machine's configuration.
+    pub fn remote_launch_profile(&self, target: &RemoteTarget) -> StoreResult<(Revision, Profile)> {
+        ready(&self.info)?;
+        require_saved_target(&self.db, target)?;
+        super::delegate::saved_profile(&self.db, &self.info, target)
+    }
+
     pub fn remote_launch_permission(
         &self,
         grant: &RemoteGrantId,

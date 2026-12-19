@@ -488,7 +488,9 @@ fn make_remote_grant(
         revision: Revision {
             value: std::num::NonZeroU64::MIN,
         },
+        reviewed: None,
     };
+    let reviewed = current_review(&present(SqliteFactory::open_reader(&f.options)?)?, target)?;
     let attribution = RemoteAttribution {
         host: grant.host,
         store: grant.store.clone(),
@@ -515,6 +517,7 @@ fn make_remote_grant(
                             target: target.clone(),
                             allowed: true,
                             expected: None,
+                            reviewed: Some(reviewed),
                         },
                     },
                 },
@@ -523,6 +526,22 @@ fn make_remote_grant(
         lease,
     )?;
     Ok((grant, permission, attribution))
+}
+
+/// The review an Owner is shown for `target`'s current saved profile.
+fn current_review(
+    reader: &SqliteReader,
+    target: &se_types::remote::RemoteTarget,
+) -> Result<se_types::remote::LaunchReview, Box<dyn std::error::Error>> {
+    use se_types::remote::{LaunchAccess, LaunchPreset, LaunchSandbox};
+    let (revision, profile) = reader.read_phase()?.remote_launch_profile(target)?;
+    let access = LaunchAccess {
+        sandbox: LaunchSandbox::WorkspaceWrite,
+        preset: LaunchPreset::Default,
+        network: false,
+        git_write: false,
+    };
+    Ok(se_store::remote::launch_review(revision, &profile, access)?)
 }
 
 #[test]

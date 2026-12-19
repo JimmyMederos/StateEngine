@@ -88,6 +88,24 @@ impl LiveConfig {
         Ok(())
     }
 
+    /// Refresh `config.toml` from disk if changed, then run `action` while
+    /// holding the live-config read lock so concurrent reloads serialize with
+    /// policy verification and nonblocking writer enqueue. Blocking threads only.
+    pub(crate) fn with_fresh_read_lock<T>(
+        &self,
+        state_dir: &Path,
+        custody: Option<&dyn CustodyExecutor>,
+        fallback: &ConfigFile,
+        action: impl FnOnce(&ConfigFile) -> Result<T>,
+    ) -> Result<T> {
+        let _ = self.refresh_from_disk(state_dir, custody)?;
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| scope::unreadable("host configuration", "live config lock is poisoned"))?;
+        action(guard.current.as_ref().unwrap_or(fallback))
+    }
+
     /// Pure non-blocking snapshot of the latest validated in-memory config.
     pub(crate) fn snapshot(&self) -> Result<Option<ConfigFile>> {
         Ok(self
@@ -309,4 +327,65 @@ fn read_config_bounded(
         ));
     }
     Ok((bytes, modified))
+}
+
+#[cfg(test)]
+mod policy_fence_tests {
+    use super::*;
+    use se_config::config_policy::{DelegationAllowEntry, Preset, Profile, Provider};
+
+    #[test]
+    fn with_fresh_read_lock_refuses_on_disk_policy_revocation_before_enqueue() -> Result<()> {
+        struct Guard(PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir_path =
+            std::env::temp_dir().join(format!("se-policy-fence-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir_path).map_err(|e| scope::unreadable("tempdir", &e.to_string()))?;
+        let dir = Guard(dir_path);
+        let config_path = dir.0.join("config.toml");
+        let mut initial = ConfigFile::default();
+        initial
+            .profiles
+            .insert("worker".into(), Profile::for_preset(Preset::Default));
+        initial.delegation.remote_allow.push(DelegationAllowEntry {
+            provider: Provider::Claude,
+            profile: "worker".into(),
+        });
+        let encoded = toml::to_string_pretty(&initial)
+            .map_err(|e| scope::unreadable("config encode", &e.to_string()))?;
+        std::fs::write(&config_path, encoded)
+            .map_err(|e| scope::unreadable("config write", &e.to_string()))?;
+        let live = LiveConfig::default();
+        live.set(initial.clone(), Some(config_path.clone()))?;
+
+        // Simulate concurrent on-disk revocation of remote_allow and max_preset before enqueue.
+        let mut revoked = initial.clone();
+        revoked.delegation.remote_allow.clear();
+        revoked.delegation.max_preset = Some(Preset::Locked);
+        let revoked_toml = toml::to_string_pretty(&revoked)
+            .map_err(|e| scope::unreadable("config encode", &e.to_string()))?;
+        std::fs::write(&config_path, revoked_toml)
+            .map_err(|e| scope::unreadable("config write", &e.to_string()))?;
+
+        let mut enqueued = false;
+        let res = live.with_fresh_read_lock(&dir.0, None, &initial, |cfg| {
+            cfg.require_delegation_allowed(Provider::Claude, "worker", true)?;
+            cfg.require_within_max_preset(Preset::Default, "agent.launch")?;
+            enqueued = true;
+            Ok(())
+        });
+        assert!(res.is_err(), "revoked on-disk policy must refuse at fence");
+        assert!(
+            !enqueued,
+            "enqueue callback must not execute after revocation"
+        );
+        Ok(())
+    }
 }

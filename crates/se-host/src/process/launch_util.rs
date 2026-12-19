@@ -186,11 +186,33 @@ pub(super) fn stabilize_alias(
     invocation.arguments = arguments;
     Ok(invocation)
 }
-pub(super) fn policy(
+/// The harness permissions this planned launch enforces, pinned to the exact
+/// snapshot resolved at planning time rather than re-reading live configuration.
+pub(super) fn launch_permissions(
     plan: &LaunchPlan,
-    home: &std::path::Path,
-    configuration: &se_config::config_policy::ConfigFile,
-) -> Result<se_proc::LaunchPolicy> {
+    admission: &se_store::Admission,
+) -> se_config::config_policy::LaunchPermissions {
+    let force_non_interactive =
+        plan.remote.is_some() || matches!(admission.actor, se_store::Actor::Remote(_));
+    launch_permissions_for(&plan.resolved, force_non_interactive)
+}
+
+pub(crate) fn launch_permissions_for(
+    resolved: &se_config::config_policy::ResolvedProfile,
+    force_non_interactive: bool,
+) -> se_config::config_policy::LaunchPermissions {
+    let mut permissions = resolved.launch_permissions();
+    if force_non_interactive || resolved.approval == se_config::config_policy::Approval::Never {
+        permissions.approval = se_config::config_policy::ApprovalMode::NonInteractive;
+    }
+    permissions
+}
+
+pub(super) use crate::harness_setup::launch_policy::{
+    verify_delegate_create_config, verify_launch_config_unchanged,
+};
+
+pub(super) fn policy(plan: &LaunchPlan, home: &std::path::Path) -> Result<se_proc::LaunchPolicy> {
     let scratch = super::files::temporary_directory(home, &plan.session)?;
     if plan.workspace == se_core::ops::agent_launch::LaunchWorkspace::CoordinationHome {
         crate::chief::workdir::prepare(home, &plan.cwd)?;
@@ -205,10 +227,7 @@ pub(super) fn policy(
                 se_proc::WritePolicy::Workspace {
                     roots: super::git_workspace::roots(
                         plan.cwd.to_local()?,
-                        configuration
-                            .profiles
-                            .get(&plan.profile.named_profile)
-                            .is_some_and(|profile| profile.git_write),
+                        plan.git_write.allowed(),
                     )?,
                     scratch,
                 }

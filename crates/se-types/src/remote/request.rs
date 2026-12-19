@@ -165,6 +165,12 @@ pub struct RemoteLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<crate::ResumeSelection>,
     pub idempotency_key: IdempotencyKey,
+    /// Stamped by the source host, never chosen by the caller: the most an
+    /// agent caller may start on the destination, in every capability
+    /// dimension. Absent for the Owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub ceiling: Option<super::LaunchAccess>,
 }
 
 /// Stop one exact session this paired machine launched. The destination

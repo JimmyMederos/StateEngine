@@ -42,14 +42,15 @@ pub(super) async fn execute(
         deadline,
     )
     .await?;
-    if matches!(operation, se_core::ops::AnyOp::RemoteLaunch(_)) {
-        super::store::Store::for_execution(context)
-            .read(
-                call.admission.clone(),
-                deadline,
-                se_core::remote::admit_source_launch,
-            )
-            .await?;
+    if let se_core::ops::AnyOp::RemoteLaunch(input) = &mut operation {
+        admit_launch(
+            context,
+            &call.kernel,
+            &call.admission,
+            &mut input.request,
+            deadline,
+        )
+        .await?;
     }
     if let se_core::ops::AnyOp::RemoteDelegate(input) = &mut operation {
         admit_delegate(
@@ -223,6 +224,26 @@ async fn admit_delegate(
     *request = super::store::Store::for_execution(context)
         .read(admission.clone(), deadline, move |cx| {
             se_core::remote::admit_source_delegate(configuration.as_ref(), &mut admitted, cx)?;
+            Ok(admitted)
+        })
+        .await?;
+    Ok(())
+}
+
+/// The launch twin of `admit_delegate`: the source stamps its agent caller's
+/// ceiling, replacing any value the caller supplied.
+async fn admit_launch(
+    context: &ExecutionContext,
+    kernel: &se_core::dispatch::Kernel,
+    admission: &se_store::Admission,
+    request: &mut se_types::remote::RemoteLaunch,
+    deadline: &crate::client::lease::Deadline,
+) -> Result<()> {
+    let configuration = kernel.configuration().cloned();
+    let mut admitted = request.clone();
+    *request = super::store::Store::for_execution(context)
+        .read(admission.clone(), deadline, move |cx| {
+            se_core::remote::admit_source_launch(configuration.as_ref(), &mut admitted, cx)?;
             Ok(admitted)
         })
         .await?;

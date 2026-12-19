@@ -1,8 +1,9 @@
 //! Durable public authority facts. Machine credentials never enter the store.
 use crate::contract::{Revision, StoreId};
 use se_types::remote::{
-    CredentialDigest, RemoteAgentAddress, RemoteAttribution, RemoteDeviceId, RemoteGrantId,
-    RemoteHostId, RemotePrincipalId, RemoteScope, RemoteSubject, RemoteTarget,
+    CredentialDigest, LaunchAccess, LaunchPreset, LaunchReview, RemoteAgentAddress,
+    RemoteAttribution, RemoteDeviceId, RemoteGrantId, RemoteHostId, RemotePrincipalId, RemoteScope,
+    RemoteSubject, RemoteTarget,
 };
 use se_types::{MessageId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -114,6 +115,9 @@ pub struct LaunchPermissionChange {
     pub target: RemoteTarget,
     pub allowed: bool,
     pub expected: Option<Revision>,
+    /// The review the Owner was shown; an allow covers only this review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<LaunchReview>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +126,35 @@ pub struct LaunchPermission {
     pub target: RemoteTarget,
     pub allowed: bool,
     pub revision: Revision,
+    /// The review the current allow covers; absent for a revocation or for
+    /// consent given before reviews were recorded, which needs a fresh allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed: Option<LaunchReview>,
+}
+
+/// What a remote launch was planned against, rechecked inside the writer's
+/// transaction: the consented agent's review under this machine's current
+/// configuration and, for an agent caller, the limits it launches within.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchBasis {
+    pub review: LaunchReview,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<RemoteChild>,
+    /// For a delegated worker: the worker's own review under this machine's
+    /// current configuration, verified against its saved profile and bounded
+    /// by the anchor's `review.access` inside the write transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_review: Option<LaunchReview>,
+}
+
+/// An agent on the source machine starts a remote child no broader than its
+/// stamped ceiling and within this machine's `[delegation].max_preset`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteChild {
+    pub ceiling: LaunchAccess,
+    pub max_preset: Option<LaunchPreset>,
 }
 
 /// Native C1 proof that this actual remote caller admitted one local lifecycle.
@@ -138,6 +171,9 @@ pub struct LaunchAttribution {
     /// For a delegated worker: the approved agent whose consent admits it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated_from: Option<RemoteTarget>,
+    /// Required on every new launch; older records predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<Box<LaunchBasis>>,
 }
 
 impl LaunchAttribution {
@@ -171,6 +207,14 @@ pub struct DelegateAttribution {
     pub anchor: RemoteTarget,
     pub worker: se_types::AgentId,
     pub attribution: RemoteAttribution,
+    /// The anchor's review under this machine's current configuration, which
+    /// its Owner's consent must cover. Required on every new creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<LaunchReview>,
+    /// The worker's resolved access under this machine's current configuration,
+    /// bounded by the anchor's `review.access` inside the write transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_access: Option<LaunchAccess>,
 }
 
 mod mailbox;

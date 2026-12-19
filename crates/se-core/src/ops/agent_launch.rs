@@ -99,7 +99,20 @@ impl AgentLaunch {
         Ok(value)
     }
 }
+/// Local agent delegation mode for a planned launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchDelegation {
+    None,
+    /// Project captain launching an Owner-authored permanent seat.
+    OwnerSeat,
+    /// Ordinary local agent delegation (subject to `[delegation].allow`).
+    Local,
+}
+
 impl LaunchPlan {
+    pub fn delegation(&self) -> LaunchDelegation {
+        self.delegation
+    }
     /// Preserve the preflight decision when replanning after a forced stop.
     pub fn prepare_replacement(
         &mut self,
@@ -201,13 +214,30 @@ pub enum LaunchWorkspace {
 }
 /// Finite admitted metadata, consumed by the host after its planning snapshot
 /// closes. The coordinator never substitutes a different target or profile.
+/// Whether a planned workspace launch may write to Git metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GitWriteAccess {
+    ReadOnly,
+    Allow,
+}
+impl GitWriteAccess {
+    pub const fn allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
 #[derive(Clone)]
 pub struct LaunchPlan {
     pub(crate) delegated: Option<se_store::DelegatedWrite>,
+    pub delegation: LaunchDelegation,
     /// Native authenticated origin; never supplied by a local operation DTO.
     pub remote: Option<se_types::remote::RemoteAttribution>,
     /// A remote delegated worker's anchor, whose consent admits this start.
     pub delegated_from: Option<se_types::remote::RemoteTarget>,
+    /// What a remote launch was planned against, for the writer to recheck.
+    pub remote_basis: Option<se_store::remote::LaunchBasis>,
+    /// The anchor's saved profile for a remote delegated worker, so launch
+    /// policy fences re-resolve the anchor under the live configuration lock.
+    pub remote_anchor_profile: Option<se_store::Profile>,
     pub input: AgentLaunch,
     pub project: Named<ProjectId>,
     pub owner: se_types::HumanId,
@@ -216,6 +246,7 @@ pub struct LaunchPlan {
     pub workspace: LaunchWorkspace,
     pub profile: se_store::Profile,
     pub resolved: ResolvedProfile,
+    pub git_write: GitWriteAccess,
     pub conversation: Read<ProviderSessionId>,
     pub saved_conversation_age: Read<SavedConversationAge>,
     pub capture: bool,

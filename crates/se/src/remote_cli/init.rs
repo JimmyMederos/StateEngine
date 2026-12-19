@@ -7,16 +7,14 @@ use super::{OwnerCommands, Presentation, invalid, pair, progress, required, text
 use clap::ArgMatches;
 use se_core::ops::{IdentityOutcome, InitOutcome};
 use se_host::{
-    client::lease::{CALL_TIMEOUT, Deadline},
+    client::lease::Deadline,
     remote::{
-        LaunchPermissionChange, OwnerInput,
+        OwnerInput,
         ssh::{prepare_image, run_verified_se_command, validate_destination},
     },
 };
-use se_store::remote::{LaunchCandidate, launch_cursor_key};
 use se_types::{
-    AgentId, IdempotencyKey, NativePath, ProjectId, Read, Result, SeError, remote::RemoteTarget,
-    terminal,
+    AgentId, NativePath, ProjectId, Read, Result, SeError, remote::RemoteTarget, terminal,
 };
 use serde::Serialize;
 use std::{
@@ -405,15 +403,20 @@ async fn run_phases<H: OwnerCommands + Presentation + 'static>(
     }
 
     let consent = grant_launch_consent(host, context, &args.alias, &remote, cancelled).await;
-    if let Some(reused_grant) = report.settled(host, "grant_launch_permission", consent) {
+    if let Some(consent) = report.settled(host, "grant_launch_permission", consent) {
         report.launch_allowed = true;
+        let (status, detail) = match consent {
+            Consent::Current => ("reused", "launch consent active"),
+            Consent::Granted => ("ok", "launch consent active"),
+            Consent::Renewed => (
+                "ok",
+                "launch consent renewed for the agent's changed profile or permissions, now active",
+            ),
+        };
         report.phase(
             "grant_launch_permission",
-            if reused_grant { "reused" } else { "ok" },
-            format!(
-                "launch consent active for {}/{}",
-                remote.project_id, remote.agent_id
-            ),
+            status,
+            format!("{detail} for {}/{}", remote.project_id, remote.agent_id),
         );
         report.complete = true;
     }
@@ -567,160 +570,6 @@ fn record_remote_agent_and_phase(report: &mut InitReport, remote: &RemoteProject
     );
 }
 
-async fn grant_launch_consent<H: OwnerCommands + 'static>(
-    host: &'static H,
-    context: &H::Context,
-    alias: &str,
-    remote: &RemoteProjectInit,
-    cancelled: &Arc<AtomicBool>,
-) -> Result<bool> {
-    let target = RemoteTarget {
-        project: remote.project_id.clone(),
-        agent: remote.agent_id.clone(),
-    };
-    let inventory = Deadline::new(LAUNCH_INVENTORY_TIMEOUT, Arc::clone(cancelled))?;
-    let candidate = find_launch_candidate(&target, &inventory, async |after, bound: Deadline| {
-        pair::bounded_request(
-            host,
-            context,
-            OwnerInput::PairingLaunchPermissions {
-                alias: alias.to_owned(),
-                after,
-                change: None,
-            },
-            bound.stage(CALL_TIMEOUT)?,
-        )
-        .await
-        .map(|output| output.value)
-    })
-    .await?;
-
-    let expected_revision = match &candidate.permission {
-        Read::Present { value } if value.allowed => return Ok(true),
-        Read::Present { value } => Some(value.revision.value.get()),
-        Read::Absent { .. } => None,
-        _ => {
-            return Err(SeError::invalid(
-                "launch consent",
-                "readable current launch consent on the destination",
-            ));
-        }
-    };
-
-    let key = IdempotencyKey::new(uuid::Uuid::new_v4().to_string())?;
-    let receipt = pair::request(
-        host,
-        context,
-        OwnerInput::PairingLaunchPermissions {
-            alias: alias.to_owned(),
-            after: None,
-            change: Some(LaunchPermissionChange {
-                target: target.clone(),
-                allowed: true,
-                expected_revision,
-                key,
-            }),
-        },
-        Arc::clone(cancelled),
-    )
-    .await?;
-    verify_grant_receipt(&receipt.value, &target)?;
-    Ok(false)
-}
-
-const LAUNCH_INVENTORY_PAGES: usize = 256;
-const LAUNCH_INVENTORY_TIMEOUT: Duration = Duration::from_secs(90);
-
-#[derive(serde::Deserialize)]
-struct LaunchCandidatePage {
-    targets: Vec<LaunchCandidate>,
-    more: bool,
-    next: Option<RemoteTarget>,
-}
-
-async fn find_launch_candidate(
-    target: &RemoteTarget,
-    bound: &Deadline,
-    mut fetch: impl AsyncFnMut(Option<RemoteTarget>, Deadline) -> Result<serde_json::Value>,
-) -> Result<LaunchCandidate> {
-    let subject = "launch pairing permissions";
-    let invalid = |expected| SeError::invalid(subject, expected);
-    let cancelled = bound.cancelled();
-    let mut after = None;
-    let mut previous = None;
-    for _ in 0..LAUNCH_INVENTORY_PAGES {
-        bound.remaining()?;
-        let value = tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(bound.at().into()) => {
-                cancelled.store(true, Ordering::Release);
-                return Err(SeError::new(se_types::Detail::DeadlineExceeded(
-                    se_types::details::DeadlineExceeded {
-                        op: subject.into(),
-                        deadline_ms: bound.budget().as_millis() as u64,
-                    },
-                )));
-            }
-            result = fetch(after.take(), bound.clone()) => result?,
-        };
-        bound.remaining()?;
-        let page: LaunchCandidatePage = serde_json::from_value(value)
-            .map_err(|_| invalid("a compatible destination agent inventory"))?;
-        if page.more {
-            let next = page
-                .next
-                .filter(|next| page.targets.last().is_some_and(|row| row.target == *next));
-            let next =
-                next.ok_or_else(|| invalid("a valid pagination cursor at the end of each page"))?;
-            let order = launch_cursor_key(&next)?;
-            if previous.is_some_and(|last| order <= last) {
-                return Err(invalid("a strictly advancing pagination cursor"));
-            }
-            previous = Some(order);
-            after = Some(next);
-        }
-        if let Some(found) = page.targets.into_iter().find(|row| row.target == *target) {
-            return Ok(found);
-        }
-        if !page.more {
-            return Err(invalid(
-                "the initialized remote agent to appear in destination launch candidates",
-            ));
-        }
-    }
-    Err(invalid("a destination inventory within the 256-page limit"))
-}
-
-fn verify_grant_receipt(value: &serde_json::Value, expected: &RemoteTarget) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct ChangedReceipt {
-        permission: PermissionPart,
-        state: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct PermissionPart {
-        target: RemoteTarget,
-        allowed: bool,
-    }
-    let changed: ChangedReceipt =
-        serde_json::from_value(value["changed"].clone()).map_err(|_| {
-            SeError::invalid(
-                "launch consent receipt",
-                "a committed or replayed `changed` permission receipt from the destination",
-            )
-        })?;
-    if changed.permission.target != *expected
-        || !changed.permission.allowed
-        || !matches!(changed.state.as_str(), "committed" | "replayed")
-    {
-        return Err(SeError::invalid(
-            "launch consent receipt",
-            "a confirmed allowed launch permission receipt for the requested target",
-        ));
-    }
-    Ok(())
-}
-
 fn fail_phase<H: Presentation>(
     host: &H,
     report: &mut InitReport,
@@ -791,5 +640,7 @@ fn write_human(report: &InitReport, out: &mut impl Write) -> io::Result<()> {
     )
 }
 
+mod consent;
+use consent::{Consent, grant_launch_consent};
 #[cfg(test)]
 mod tests;

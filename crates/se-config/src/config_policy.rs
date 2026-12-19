@@ -505,16 +505,9 @@ impl ConfigFile {
     }
     /// The permissions a headless launch of this saved profile enforces.
     pub fn launch_permissions(&self, name: &str, provider: Provider) -> Result<LaunchPermissions> {
-        let resolved = self.resolve_profile(name, provider, true)?;
-        Ok(LaunchPermissions {
-            preset: resolved.preset,
-            network: resolved.network,
-            approval: if resolved.approval == Approval::Never {
-                ApprovalMode::NonInteractive
-            } else {
-                ApprovalMode::OwnerQueue
-            },
-        })
+        Ok(self
+            .resolve_profile(name, provider, true)?
+            .launch_permissions())
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -526,6 +519,20 @@ pub struct ResolvedProfile {
     pub bypass: bool,
     #[serde(default, skip_serializing_if = "Preset::is_default")]
     pub preset: Preset,
+}
+impl ResolvedProfile {
+    /// The permissions a headless launch of this resolved profile enforces.
+    pub fn launch_permissions(&self) -> LaunchPermissions {
+        LaunchPermissions {
+            preset: self.preset,
+            network: self.network,
+            approval: if self.approval == Approval::Never {
+                ApprovalMode::NonInteractive
+            } else {
+                ApprovalMode::OwnerQueue
+            },
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
