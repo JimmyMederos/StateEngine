@@ -611,11 +611,10 @@ async fn acp_frame_at_the_bound_passes_and_one_byte_more_fails_before_its_newlin
     assert!(!failed && seen.len() == 1 && seen[0].0 == after, "{seen:?}");
 
     // One byte over, with no newline and the stream still open: the decoder
-    // must refuse while reading, not buffer until the frame ends.
+    // must refuse while reading without ever seeing a newline or another frame.
     let mut over = update_line("before")?;
     over.extend(std::iter::repeat_n(b' ', MAX_INBOUND_FRAME + 1));
-    let mut reads = reads_of(&over);
-    reads.push(update_line("never")?);
+    let reads = reads_of(&over);
     let (seen, failed) = acp_outcome(Feed { reads, eof: false }).await?;
     let before = Seen::Update(json!({"marker":"before"}));
     assert!(failed && seen.len() == 1 && seen[0].0 == before, "{seen:?}");

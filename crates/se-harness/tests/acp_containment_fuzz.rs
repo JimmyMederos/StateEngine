@@ -70,6 +70,7 @@ impl Tree {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos()
         ));
+        std::fs::create_dir(&root)?;
         let guard = TempDirGuard(root.clone());
         let told = root.join("repo");
         std::fs::create_dir_all(told.join("src/nested/deep"))?;
@@ -286,7 +287,13 @@ fn inside_targets(tree: &Tree) -> Vec<String> {
     .map(|path| (*path).to_owned())
     .collect();
     out.push(format!("{}{sep}src{sep}lib.rs", tree.told.display()));
+    // On Windows `canonicalize` returns a `\\?\` verbatim path, which ACP
+    // workspace containment explicitly refuses; keep the positive control an
+    // ordinary absolute path and test verbatim refusal separately.
+    #[cfg(unix)]
     out.push(format!("{}{sep}inside.txt", tree.physical.display()));
+    #[cfg(windows)]
+    out.push(format!("{}{sep}inside.txt", tree.told.display()));
     out.push("  src/new.rs ".into());
     #[cfg(unix)]
     out.push("link_in/new.rs".into());
@@ -410,11 +417,21 @@ async fn default_preset_approves_only_edits_that_land_inside_the_workspace() -> 
     let mut next_id = 100u64;
     let (mut approved, mut refused) = (0, 0);
     let inside = inside_targets(&tree);
+    #[cfg(windows)]
+    let verbatim = [
+        r"\\?\C:\repo\inside.txt".to_owned(),
+        format!("{}\\inside.txt", tree.physical.display()),
+    ];
+    #[cfg(not(windows))]
+    let verbatim = [r"\\?\C:\repo\inside.txt".to_owned()];
     for batch in 0..20 {
         let mut requests = Vec::new();
         for slot in 0..12 {
             let paths = match (batch, slot) {
                 (0, slot) if slot < inside.len() => vec![inside[slot].clone()],
+                (0, slot) if slot < inside.len() + verbatim.len() => {
+                    vec![verbatim[slot - inside.len()].clone()]
+                }
                 _ if rng.chance(6) => vec![target(&mut rng, &tree), target(&mut rng, &tree)],
                 _ => vec![target(&mut rng, &tree)],
             };
@@ -425,6 +442,9 @@ async fn default_preset_approves_only_edits_that_land_inside_the_workspace() -> 
         for (paths, allowed) in decide(&io, requests).await? {
             if batch == 0 && paths.len() == 1 && inside.contains(&paths[0]) {
                 assert!(allowed, "an inside edit was refused: {paths:?}");
+            }
+            if batch == 0 && paths.len() == 1 && verbatim.contains(&paths[0]) {
+                assert!(!allowed, "a verbatim-prefix path was approved: {paths:?}");
             }
             if allowed {
                 approved += 1;

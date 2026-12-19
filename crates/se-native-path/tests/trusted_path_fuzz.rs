@@ -158,6 +158,7 @@ mod unix {
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_nanos()
             ));
+            std::fs::create_dir(&root)?;
             let tree = Self(root.clone());
             std::fs::create_dir_all(root.join("a/b/c"))?;
             std::fs::write(root.join("a/file.txt"), b"")?;
@@ -213,16 +214,44 @@ mod unix {
             Ok(again) if again == out => {}
             other => return Err(format!("resolving again gave {other:?}")),
         }
-        // A trailing `/` or `/.` makes the kernel follow a final link that the
-        // resolver deliberately leaves for the no-follow open (`Path` drops
-        // both). Either spelling names a directory, which no database open
-        // accepts, so only the refusal's wording can differ.
-        if !names_a_directory && identity(input) != identity(out) {
-            return Err(format!(
-                "names {:?}, the kernel finds {:?}",
-                identity(out),
-                identity(input)
-            ));
+        // `Path` strips trailing `/` and `/.`, so the resolver normalizes the
+        // final component without following a final symlink or enforcing
+        // ENOTDIR on a regular file. Check each case independently instead of
+        // skipping all trailing-slash inputs:
+        // - Without trailing `/` or `/.`, `out` must match the kernel's no-follow lookup.
+        // - With trailing `/` or `/.`, if `out` is a real directory, `identity(input)`
+        //   must still match `identity(out)`; if `out` is missing or a regular file,
+        //   the kernel lookup of `input` must not resolve to a real entry (`None`);
+        //   only when `out` itself is a symlink does the kernel follow it on `input`.
+        if !names_a_directory {
+            if identity(input) != identity(out) {
+                return Err(format!(
+                    "names {:?}, the kernel finds {:?}",
+                    identity(out),
+                    identity(input)
+                ));
+            }
+        } else {
+            match std::fs::symlink_metadata(out) {
+                Ok(meta) if meta.file_type().is_symlink() => {}
+                Ok(meta) if meta.is_dir() => {
+                    if identity(input) != identity(out) {
+                        return Err(format!(
+                            "dir {:?} resolved to {:?} with mismatched identity",
+                            input, out
+                        ));
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    if identity(input).is_some() {
+                        return Err(format!(
+                            "non-dir/missing {} unexpectedly resolved as directory via {}",
+                            out.display(),
+                            input.display()
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
