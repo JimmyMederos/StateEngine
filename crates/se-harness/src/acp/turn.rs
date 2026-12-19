@@ -488,14 +488,22 @@ fn omit_long_string(value: &Value) -> Value {
     }
 }
 
-/// Lossless permission view: omits only known large edit-body text strings in
-/// `rawInput` and `content` diff/text blocks. Every target path, patch, command,
-/// `_meta`, `rawOutput`, and unknown key stays whole so oversized permission
-/// evidence fails closed instead of being silently dropped.
+fn is_edit_tool(tool: &Value) -> bool {
+    tool.get("kind").and_then(Value::as_str) == Some("edit")
+}
+
+/// Lossless permission view: omits large literal edit-body text strings ONLY
+/// on explicit `kind == "edit"` tool calls (`rawInput` edit fields and ACP
+/// `diff` content blocks). Non-edit tools, unknown nested structures, paths,
+/// patches, commands, `_meta`, and `rawOutput` stay whole so oversized
+/// permission evidence fails closed instead of being silently dropped.
 pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
+    if !is_edit_tool(tool) {
+        return tool.clone();
+    }
     map_object(tool, |key, value| match key {
-        "rawInput" => bounded_edit_text(value),
-        "content" => bounded_tool_content(value),
+        "rawInput" => bounded_edit_raw_input(value),
+        "content" => bounded_diff_content(value),
         _ => value.clone(),
     })
 }
@@ -504,68 +512,67 @@ pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
 /// to `bounded_permission_tool`, and also omits oversized strings in
 /// `rawOutput` (execution output, never read by permission policy).
 fn bounded_tool_capture(update: &Value) -> Value {
+    let is_edit = is_edit_tool(update);
     map_object(update, |key, value| match key {
-        "rawInput" => bounded_edit_text(value),
-        "content" => bounded_tool_content(value),
+        "rawInput" if is_edit => bounded_edit_raw_input(value),
+        "content" if is_edit => bounded_diff_content(value),
         "rawOutput" => bounded_output_value(value),
         _ => value.clone(),
     })
 }
 
-fn bounded_edit_text(value: &Value) -> Value {
+/// Only recognized top-level edit fields (or direct `arguments` object /
+/// `edits` array of edit objects); unknown nested structures stay verbatim.
+fn bounded_edit_raw_input(value: &Value) -> Value {
+    map_object(value, |key, val| {
+        if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
+            omit_long_string(val)
+        } else if targets::eq_key_norm(key, "arguments") && val.is_object() {
+            bounded_edit_fields(val)
+        } else if targets::eq_key_norm(key, "edits") {
+            match val {
+                Value::Array(items) => {
+                    Value::Array(items.iter().map(bounded_edit_fields).collect())
+                }
+                _ => val.clone(),
+            }
+        } else {
+            val.clone()
+        }
+    })
+}
+
+fn bounded_edit_fields(value: &Value) -> Value {
+    map_object(value, |key, val| {
+        if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
+            omit_long_string(val)
+        } else {
+            val.clone()
+        }
+    })
+}
+
+fn bounded_diff_content(value: &Value) -> Value {
     match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, val)| {
-                    let mapped = if targets::matches_any_norm(key, &OMITTABLE_EDIT_TEXT_KEYS_NORM) {
-                        omit_long_string(val)
-                    } else {
-                        bounded_edit_text(val)
-                    };
-                    (key.clone(), mapped)
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(bounded_edit_text).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(bounded_diff_item).collect()),
         other => other.clone(),
     }
 }
 
-fn bounded_tool_content(value: &Value) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(items.iter().map(bounded_content_item).collect()),
-        other => other.clone(),
-    }
-}
-
-fn bounded_content_item(item: &Value) -> Value {
+fn bounded_diff_item(item: &Value) -> Value {
     let Some(obj) = item.as_object() else {
         return item.clone();
     };
-    match obj.get("type").and_then(Value::as_str) {
-        Some("diff") => map_object(item, |key, val| {
+    if obj.get("type").and_then(Value::as_str) == Some("diff") {
+        map_object(item, |key, val| {
             if key == "oldText" || key == "newText" {
                 omit_long_string(val)
             } else {
                 val.clone()
             }
-        }),
-        Some("content") => map_object(item, |key, val| {
-            if key == "content" {
-                bounded_content_item(val)
-            } else {
-                val.clone()
-            }
-        }),
-        Some("text") => map_object(item, |key, val| {
-            if key == "text" {
-                omit_long_string(val)
-            } else {
-                val.clone()
-            }
-        }),
-        _ => item.clone(),
+        })
+    } else {
+        item.clone()
     }
 }
 
