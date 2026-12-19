@@ -109,57 +109,89 @@ fn remote_batch(
     Ok(batch)
 }
 
-fn launch(
+fn saved(permission: PermissionProfile, external: bool) -> Profile {
+    Profile {
+        provider: Provider::Claude,
+        named_profile: "default".into(),
+        permission,
+        provider_settings: Default::default(),
+        harness: None,
+        model: None,
+        effort: None,
+        external,
+    }
+}
+
+fn save(
+    f: &Fixture,
+    client: &SqliteClient,
+    target: &RemoteTarget,
+    profile: Profile,
+    expected: Expected,
+    key: &str,
+) -> Check {
+    wait(client.submit(f.batch(
+        f.owner_project(),
+        Some(request(&format!("profile-{key}"))?),
+        vec![EventBody::ProfileSaved {
+            agent: target.agent.clone(),
+            profile,
+            expected,
+        }],
+    )?)?)??;
+    Ok(())
+}
+
+/// The Owner's launch consent for `target`, or its revocation.
+fn consent(
     f: &Fixture,
     client: &SqliteClient,
     caller: &RemoteAttribution,
-    target: RemoteTarget,
-    number: u8,
-) -> Case<LaunchAttribution> {
-    wait(client.submit(f.batch(
-        f.owner_project(),
-        Some(request(&format!("profile-{number}"))?),
-        vec![EventBody::ProfileSaved {
-            agent: target.agent.clone(),
-            profile: Profile {
-                provider: Provider::Claude,
-                named_profile: "default".into(),
-                permission: PermissionProfile::ReadOnly,
-                provider_settings: Default::default(),
-                harness: None,
-                model: None,
-                effort: None,
-                external: false,
-            },
-            expected: Expected::Absent,
-        }],
-    )?)?)??;
+    target: &RemoteTarget,
+    (allowed, expected): (bool, Option<Revision>),
+    key: &str,
+) -> Check {
     wait(client.submit(f.batch(
         f.admission(Scope::Registry, Actor::Human(f.owner.clone())),
-        Some(request(&format!("permission-{number}"))?),
+        Some(request(&format!("permission-{key}"))?),
         vec![EventBody::RemoteSecurity {
             transition: SecurityTransition::LaunchPermission {
                 change: LaunchPermissionChange {
                     grant: caller.grant.clone(),
                     target: target.clone(),
-                    allowed: true,
-                    expected: None,
+                    allowed,
+                    expected,
                 },
             },
         }],
     )?)?)??;
+    Ok(())
+}
+
+fn nth(value: u64) -> Case<Revision> {
+    Ok(Revision {
+        value: std::num::NonZeroU64::new(value).ok_or("revisions start at 1")?,
+    })
+}
+
+/// The C1 reservation a remote launch of `target` at its saved `profile` commits.
+fn reserve(
+    f: &Fixture,
+    client: &SqliteClient,
+    caller: &RemoteAttribution,
+    target: RemoteTarget,
+    (profile, number): (u64, u8),
+) -> Case<(LaunchAttribution, StoreResult<CommitReceipt>)> {
     let record = LaunchAttribution {
         target,
-        expected_profile: Revision {
-            value: std::num::NonZeroU64::MIN,
-        },
+        expected_profile: nth(profile)?,
         session: SessionId::from_parts(1, [number; 10])?,
         lifecycle: LifecycleId::from_parts(1, [number; 10])?,
         attribution: caller.clone(),
         details: None,
         delegated_from: None,
     };
-    wait(client.submit(remote_batch(
+    let committed = wait(client.submit(remote_batch(
         f,
         caller,
         &format!("launch-{number}"),
@@ -195,7 +227,23 @@ fn launch(
                 record: record.clone(),
             },
         ],
-    )?)?)??;
+    )?)?)?;
+    Ok((record, committed))
+}
+
+fn launch(
+    f: &Fixture,
+    client: &SqliteClient,
+    caller: &RemoteAttribution,
+    target: RemoteTarget,
+    number: u8,
+) -> Case<LaunchAttribution> {
+    let key = number.to_string();
+    let profile = saved(PermissionProfile::ReadOnly, false);
+    save(f, client, &target, profile, Expected::Absent, &key)?;
+    consent(f, client, caller, &target, (true, None), &key)?;
+    let (record, committed) = reserve(f, client, caller, target, (1, number))?;
+    committed?;
     Ok(record)
 }
 
@@ -360,5 +408,131 @@ fn a_source_agent_that_only_launched_is_listed_for_its_owner_to_revoke() -> Chec
         contacts.iter().any(|c| c.address == source.address()),
         "a launching source agent is absent from the permissions listing"
     );
+    Ok(())
+}
+
+fn refused(committed: StoreResult<CommitReceipt>, why: &str, names: &str) -> Check {
+    let error = committed.err().ok_or(format!("committed {why}"))?;
+    assert_eq!(error.code, StoreErrorCode::ScopeMismatch, "{why}");
+    assert!(
+        error.cause.contains(names),
+        "{why}: refusal does not name {names:?}: {}",
+        error.cause
+    );
+    Ok(())
+}
+
+#[test]
+fn launch_consent_covers_only_the_saved_profile_the_owner_reviewed() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(8)?, lease)?;
+    let client = writer.client();
+    let (grant, owner, _) = pairing(&f, GRANT_INACTIVITY_US)?;
+    connect(&f, &client, grant)?;
+    let target = RemoteTarget {
+        project: f.project.clone(),
+        agent: f.a.clone(),
+    };
+    let narrow = saved(PermissionProfile::ReadOnly, false);
+    save(&f, &client, &target, narrow, Expected::Absent, "reviewed")?;
+    consent(&f, &client, &owner, &target, (true, None), "reviewed")?;
+    // A profile widened after consent no longer carries it, even though the
+    // reservation names the current profile revision.
+    let wide = saved(PermissionProfile::WorkspaceWrite, false);
+    save(&f, &client, &target, wide, revision(1)?, "widened")?;
+    let (_, committed) = reserve(&f, &client, &owner, target.clone(), (2, 20))?;
+    refused(
+        committed,
+        "a launch past the reviewed profile",
+        "allow it again",
+    )?;
+    consent(&f, &client, &owner, &target, (true, Some(nth(1)?)), "again")?;
+    let (_, committed) = reserve(&f, &client, &owner, target, (2, 21))?;
+    assert_eq!(committed?.state, CommitState::Committed);
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}
+
+#[test]
+fn writer_refuses_an_agent_launch_of_a_profile_remote_delegation_never_admits() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(8)?, lease)?;
+    let client = writer.client();
+    let (grant, owner, source) = pairing(&f, GRANT_INACTIVITY_US)?;
+    connect(&f, &client, grant)?;
+    let origin = RemoteAttribution {
+        source: Some(source),
+        ..owner.clone()
+    };
+    for (agent, profile, number) in [
+        (
+            f.a.clone(),
+            saved(PermissionProfile::WorkspaceWrite, true),
+            30,
+        ),
+        (
+            f.b.clone(),
+            saved(PermissionProfile::NamedFullBypass, false),
+            32,
+        ),
+    ] {
+        let target = RemoteTarget {
+            project: f.project.clone(),
+            agent,
+        };
+        let key = number.to_string();
+        save(&f, &client, &target, profile, Expected::Absent, &key)?;
+        consent(&f, &client, &owner, &target, (true, None), &key)?;
+        let (_, committed) = reserve(&f, &client, &origin, target.clone(), (1, number))?;
+        refused(
+            committed,
+            "an agent launch past remote policy",
+            "full access",
+        )?;
+        // The Owner's own launch keeps the consent-only admission.
+        let (_, committed) = reserve(&f, &client, &owner, target, (1, number + 1))?;
+        assert_eq!(committed?.state, CommitState::Committed);
+    }
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
+    Ok(())
+}
+
+#[test]
+fn a_recorded_launch_stops_after_its_consent_is_revoked_and_its_profile_changes() -> Check {
+    let f = Fixture::new()?;
+    let (host, lease) = host(&f)?;
+    let writer = host.start_writer(options(8)?, lease)?;
+    let client = writer.client();
+    let (grant, owner, source) = pairing(&f, GRANT_INACTIVITY_US)?;
+    connect(&f, &client, grant)?;
+    let origin = RemoteAttribution {
+        source: Some(source),
+        ..owner.clone()
+    };
+    let target = RemoteTarget {
+        project: f.project.clone(),
+        agent: f.a.clone(),
+    };
+    let launched = launch(&f, &client, &origin, target.clone(), 40)?;
+    consent(
+        &f,
+        &client,
+        &owner,
+        &target,
+        (false, Some(nth(1)?)),
+        "revoked",
+    )?;
+    let wide = saved(PermissionProfile::WorkspaceWrite, false);
+    save(&f, &client, &target, wide, revision(1)?, "changed")?;
+    let (_, relaunch) = reserve(&f, &client, &origin, target, (2, 41))?;
+    assert_eq!(
+        relaunch.err().ok_or("revoked consent launched")?.code,
+        StoreErrorCode::ScopeMismatch
+    );
+    let receipt = stop(&f, &client, &origin, &launched, "stop-revoked")??;
+    assert_eq!(receipt.state, CommitState::Committed);
+    drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
     Ok(())
 }

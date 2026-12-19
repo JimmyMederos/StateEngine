@@ -203,7 +203,11 @@ delivery-latency bound, and does not measure interface paint.
 Agents may start an existing destination agent with MCP
 `stateengine_remote_launch` or CLI `se remote launch --host NAME --target
 PROJECT-ID/AGENT-ID`, using the destination agent's saved profile and the
-destination Owner's separate launch consent. It sends no work; send work
+destination Owner's separate launch consent. An agent caller needs its create
+grant, and the destination starts only a non-external pair listed in its
+`[delegation].remote_allow`, below full access and no broader than the
+caller's own profile. Consent covers the profile the Owner reviewed; after that
+profile changes, the Owner allows it again. It sends no work; send work
 through `remote send` after it runs. MCP `stateengine_remote_stop` or CLI
 `se remote stop --host NAME --target PROJECT-ID/AGENT-ID --session SESSION-ID`
 stops only a session your own remote launch started; for any other work, the

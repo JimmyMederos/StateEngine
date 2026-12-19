@@ -173,6 +173,7 @@ fn remote(
         target,
         resume,
         idempotency_key: se_types::IdempotencyKey::new(format!("remote-{}", serial()))?,
+        ceiling: None,
     };
     let origin = RemoteAttribution {
         host: g.host,

@@ -198,6 +198,15 @@ fn saved_permission(
     info: &StoreInfo,
     target: &RemoteTarget,
 ) -> StoreResult<PermissionProfile> {
+    Ok(saved_profile(c, info, target)?.permission)
+}
+
+/// `target`'s current saved profile.
+pub(super) fn saved_profile(
+    c: &Connection,
+    info: &StoreInfo,
+    target: &RemoteTarget,
+) -> StoreResult<Profile> {
     let (project, agent) = principal_key(c, &target.project, &target.agent)?;
     let seq: i64 = c
         .query_row(
@@ -207,7 +216,7 @@ fn saved_permission(
         )
         .map_err(sql)?;
     match crate::codec::event::load_event(c, seq, info)?.body {
-        EventBody::ProfileSaved { profile, .. } => Ok(profile.permission),
+        EventBody::ProfileSaved { profile, .. } => Ok(profile),
         _ => Err(denied()),
     }
 }

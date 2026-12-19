@@ -65,6 +65,30 @@ pub(super) fn apply(
     Ok(())
 }
 
+/// Consent covers the saved profile the Owner reviewed when allowing it: a
+/// profile saved after the latest allow needs the Owner's fresh consent.
+pub(super) fn require_reviewed_profile(
+    c: &Connection,
+    grant: &RemoteGrantId,
+    target: &RemoteTarget,
+) -> StoreResult<()> {
+    let (project, agent) = super::delegate::principal_key(c, &target.project, &target.agent)?;
+    let reviewed: bool = c
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_launch_permissions l JOIN profiles f ON f.project_id=? AND f.agent_id=? WHERE l.grant_id=? AND l.target=? AND l.allowed=1 AND f.last_seq<l.last_seq)",
+            rusqlite::params![project, agent, key(grant.as_str())?, encode(target)?],
+            |r| r.get(0),
+        )
+        .map_err(sql)?;
+    if !reviewed {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "the destination agent's saved launch profile changed after its Owner allowed this paired machine to start it; the Owner must review the profile and allow it again with se remote permissions --name <saved-alias> --launch in a terminal",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn require_saved_target(c: &Connection, target: &RemoteTarget) -> StoreResult<()> {
     let (project, agent) = super::delegate::principal_key(c, &target.project, &target.agent)?;
     // The coordination home's agents are never remote launch targets.

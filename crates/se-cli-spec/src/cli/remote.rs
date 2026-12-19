@@ -148,6 +148,7 @@ pub(super) fn decode(
                 target: parse_remote_target(&required(m, "target")?)?,
                 resume: se_types::ResumeSelection::from_cli(text(m, "resume"))?,
                 idempotency_key: key()?,
+                ceiling: None,
             },
         }),
         "remote.stop" => AnyOp::RemoteStop(RemoteStopCall {

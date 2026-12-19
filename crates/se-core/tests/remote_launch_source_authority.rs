@@ -1,18 +1,103 @@
 //! Author check: the source machine refuses `remote.launch` from a temporary
-//! worker before the request leaves it, while a saved agent and the Owner pass.
+//! worker or a saved agent without its create grant before the request leaves
+//! it, and stamps an admitted agent's ceiling, while the Owner passes unstamped.
 //! A real store snapshot supplies the caller's registration.
 #![cfg(any(target_os = "linux", windows))]
+use se_config::config_policy::{ConfigFile, Preset};
 use se_core::{commit::Cx, remote::admit_source_launch};
 use se_store::*;
-use se_types::Detail;
+use se_types::{
+    Detail, IdempotencyKey,
+    remote::{LaunchCeiling, RemoteLaunch, RemoteTarget},
+};
 #[path = "../../se-store/tests/support/store_fixture.rs"]
 mod fixture;
 use fixture::*;
+
+type Admitted = Result<se_types::Result<RemoteLaunch>, Box<dyn std::error::Error>>;
+
+fn admit(
+    direct: &SqliteDirect,
+    f: &Fixture,
+    scope: ReadScope,
+    configuration: &ConfigFile,
+) -> Admitted {
+    let mut request = RemoteLaunch {
+        target: RemoteTarget {
+            project: f.project.clone(),
+            agent: f.b.clone(),
+        },
+        resume: None,
+        idempotency_key: IdempotencyKey::new(format!("source-launch-{}", serial()))?,
+        // A caller cannot choose its own ceiling.
+        ceiling: Some(LaunchCeiling::WorkspaceWrite),
+    };
+    let mut read = direct.snapshot(scope.clone())?;
+    let admitted = admit_source_launch(
+        Some(configuration),
+        &mut request,
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    );
+    read.close()?;
+    Ok(admitted.map(|()| request))
+}
+
+fn save_caller(
+    direct: &mut SqliteDirect,
+    lease: &dyn RuntimeLease,
+    f: &Fixture,
+    permission: PermissionProfile,
+    expected: Expected,
+) -> Check {
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request(&format!("caller-profile-{}", serial()))?),
+            vec![EventBody::ProfileSaved {
+                agent: f.a.clone(),
+                profile: Profile {
+                    provider: Provider::Claude,
+                    named_profile: "default".into(),
+                    permission,
+                    provider_settings: Default::default(),
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    external: false,
+                },
+                expected,
+            }],
+        )?,
+        lease,
+    )?;
+    Ok(())
+}
+
+fn grant_create(direct: &mut SqliteDirect, lease: &dyn RuntimeLease, f: &Fixture) -> Check {
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("caller-create-grant")?),
+            vec![EventBody::GrantRecorded {
+                principal: Actor::Agent(f.a.clone()),
+                key: GrantKey::AgentCanCreate(f.a.clone()),
+                active: true,
+                expected: Expected::Absent,
+            }],
+        )?,
+        lease,
+    )?;
+    Ok(())
+}
 
 #[test]
 fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
     let f = Fixture::new()?;
     let (mut direct, lease) = f.direct()?;
+    let config = ConfigFile::default();
     let worker = agent()?;
     direct.append(
         f.batch(
@@ -34,15 +119,7 @@ fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
         )?,
         &*lease,
     )?;
-    type Admitted = Result<se_types::Result<()>, Box<dyn std::error::Error>>;
-    let admit = |direct: &SqliteDirect, scope: ReadScope| -> Admitted {
-        let mut read = direct.snapshot(scope.clone())?;
-        Ok(admit_source_launch(&mut Cx {
-            read: &mut read,
-            admission: &scope.admission,
-        }))
-    };
-    let refused = admit(&direct, f.self_scope(&worker))?
+    let refused = admit(&direct, &f, f.self_scope(&worker), &config)?
         .err()
         .ok_or("a temporary worker was admitted to remote.launch")?;
     assert!(
@@ -50,8 +127,79 @@ fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
         "unexpected refusal: {}",
         refused.body.message()
     );
-    admit(&direct, f.self_scope(&f.a))??;
-    admit(&direct, f.scoped(Visibility::Owner))??;
+    save_caller(
+        &mut direct,
+        &*lease,
+        &f,
+        PermissionProfile::WorkspaceWrite,
+        Expected::Absent,
+    )?;
+    grant_create(&mut direct, &*lease, &f)?;
+    admit(&direct, &f, f.self_scope(&f.a), &config)??;
+    let owner = admit(&direct, &f, f.scoped(Visibility::Owner), &config)??;
+    assert_eq!(
+        owner.ceiling, None,
+        "the Owner's request carries no ceiling"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_saved_agent_needs_its_create_grant_to_launch_remotely() -> Check {
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    let config = ConfigFile::default();
+    save_caller(
+        &mut direct,
+        &*lease,
+        &f,
+        PermissionProfile::WorkspaceWrite,
+        Expected::Absent,
+    )?;
+    let refused = admit(&direct, &f, f.self_scope(&f.a), &config)?
+        .err()
+        .ok_or("a saved agent without its create grant was admitted to remote.launch")?;
+    assert!(
+        matches!(refused.body.detail(), Detail::OwnerRequired(_)),
+        "unexpected refusal: {}",
+        refused.body.message()
+    );
+    grant_create(&mut direct, &*lease, &f)?;
+    admit(&direct, &f, f.self_scope(&f.a), &config)??;
+    Ok(())
+}
+
+#[test]
+fn the_source_stamps_its_callers_ceiling_below_full_access_and_max_preset() -> Check {
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    let mut config = ConfigFile::default();
+    grant_create(&mut direct, &*lease, &f)?;
+    for (saved, (permission, ceiling)) in [
+        (PermissionProfile::ReadOnly, LaunchCeiling::ReadOnly),
+        (
+            PermissionProfile::WorkspaceWrite,
+            LaunchCeiling::WorkspaceWrite,
+        ),
+        (
+            PermissionProfile::NamedFullBypass,
+            LaunchCeiling::WorkspaceWrite,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = match saved {
+            0 => Expected::Absent,
+            n => revision(u64::try_from(n)?)?,
+        };
+        save_caller(&mut direct, &*lease, &f, permission, expected)?;
+        let admitted = admit(&direct, &f, f.self_scope(&f.a), &config)??;
+        assert_eq!(admitted.ceiling, Some(ceiling), "caller {permission:?}");
+    }
+    config.delegation.max_preset = Some(Preset::Locked);
+    let capped = admit(&direct, &f, f.self_scope(&f.a), &config)??;
+    assert_eq!(capped.ceiling, Some(LaunchCeiling::ReadOnly));
     Ok(())
 }
 
@@ -62,10 +210,7 @@ fn admit_omitted_remote(
     key: &str,
 ) -> Result<se_types::remote::RemoteDelegate, Box<dyn std::error::Error>> {
     use se_core::remote::admit_source_delegate;
-    use se_types::{
-        IdempotencyKey,
-        remote::{RemoteDelegate, RemoteTarget},
-    };
+    use se_types::remote::RemoteDelegate;
     let mut scope = f.self_scope(&f.a);
     scope.admission.session = Some(se_types::SessionId::from_parts(
         1_700_000_000_000 + serial(),

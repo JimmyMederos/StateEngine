@@ -165,6 +165,22 @@ pub struct RemoteLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<crate::ResumeSelection>,
     pub idempotency_key: IdempotencyKey,
+    /// Stamped by the source host, never chosen by the caller: the most an
+    /// agent caller may start on the destination. Absent for the Owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub ceiling: Option<LaunchCeiling>,
+}
+
+/// The broadest saved permission an agent-initiated remote launch may start.
+/// Full bypass is unrepresentable: remote delegation never admits it.
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchCeiling {
+    ReadOnly,
+    WorkspaceWrite,
 }
 
 /// Stop one exact session this paired machine launched. The destination

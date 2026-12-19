@@ -42,6 +42,9 @@ pub(crate) fn validate_launch(
         super::delegate::require_worker(c, info, &grant, anchor, &record.target)?;
     }
     launch_permission::require_saved_target(c, &record.target)?;
+    if record.attribution.source.is_some() {
+        require_remote_child(&super::delegate::saved_profile(c, info, &record.target)?)?;
+    }
     let (project, agent) =
         super::delegate::principal_key(c, &record.target.project, &record.target.agent)?;
     let profile: i64 = c
@@ -87,8 +90,25 @@ pub(crate) fn validate_launch(
     Ok(true)
 }
 
+/// An agent on the source machine starts only a saved profile that remote
+/// delegation admits; the caller checked the same fenced revision against the
+/// destination's `[delegation].remote_allow` and the source's ceiling.
+fn require_remote_child(profile: &Profile) -> StoreResult<()> {
+    if profile.external
+        || !profile.provider_settings.is_empty()
+        || profile.permission == PermissionProfile::NamedFullBypass
+    {
+        return Err(fail(
+            StoreErrorCode::ScopeMismatch,
+            "an agent on a paired machine cannot start an external agent, one with custom provider settings, or one with full access; choose another destination agent or ask its Owner to narrow its saved profile",
+        ));
+    }
+    Ok(())
+}
+
 /// The grant behind `stamp` is current, matches this batch's admission, and
-/// holds the Owner's launch consent for `consent` in the admitted project.
+/// holds the Owner's launch consent for `consent` in the admitted project,
+/// given after the saved profile the Owner reviewed.
 pub(super) fn consented(
     c: &Connection,
     batch: &AtomicBatch,
@@ -102,6 +122,7 @@ pub(super) fn consented(
     if !permission.allowed {
         return Err(denied());
     }
+    launch_permission::require_reviewed_profile(c, &grant.grant, consent)?;
     Ok(grant)
 }
 
