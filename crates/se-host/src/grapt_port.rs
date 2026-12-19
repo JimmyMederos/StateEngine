@@ -365,13 +365,10 @@ impl GraptWork for owned::Work {
         self.retirement.credentials_revoked
     }
     fn active(&self) -> bool {
-        self.session.active
-    }
-    fn set_active(&mut self, active: bool) {
-        self.session.active = active;
+        self.session.active()
     }
     fn activated(&self) -> bool {
-        self.session.activated
+        self.session.activated()
     }
     fn stop_key(&self) -> Option<&se_types::IdempotencyKey> {
         self.custody.key.as_ref()

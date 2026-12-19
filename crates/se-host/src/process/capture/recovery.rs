@@ -7,7 +7,7 @@ impl LaunchCoordinator {
         work: &mut Work,
         deadline: &Deadline,
     ) -> Result<()> {
-        if !work.meta.capture || !work.session.activated || !work.retirement.session_retired {
+        if !work.meta.capture || !work.session.activated() || !work.retirement.session_retired {
             return Ok(());
         }
         let session = work.meta.session.clone();

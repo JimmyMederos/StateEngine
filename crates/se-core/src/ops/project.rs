@@ -529,7 +529,7 @@ pub fn ensure_preset_profile(
     if bad {
         let expectation = match preset {
             Preset::Full => "[profiles.full] in config.toml to give the full preset with bypass = true; update or remove [profiles.full], then retry".to_owned(),
-            _ => format!(
+            Preset::Default | Preset::Locked => format!(
                 "[profiles.{0}] in config.toml to give the {0} preset without bypass; rename or correct that profile, then retry",
                 preset.name()
             ),

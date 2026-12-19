@@ -429,8 +429,7 @@ impl LaunchCoordinator {
                 )
             })
             .await?;
-        work.session.active = true;
-        work.session.activated = true;
+        work.session.phase = owned::SessionPhase::Active;
         Ok(Activated {
             event_id: receipt.primary_event,
             containment_cause,

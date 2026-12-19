@@ -464,7 +464,7 @@ impl LaunchCoordinator {
             if !work.custody.released && !work.retirement.session_retired {
                 work.one_shot_exit = exit_kind;
                 work.admission = work.cleanup_admission.clone();
-                if !work.session.active {
+                if !work.session.active() {
                     self.cleanup_failed(&mut work, deadline).await?;
                 } else {
                     let witness = self.stop_native(&mut work, deadline).await?;

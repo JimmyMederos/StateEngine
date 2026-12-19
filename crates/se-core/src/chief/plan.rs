@@ -25,9 +25,12 @@ const RETRY: &str = "Run se up or restore access to this data home's store, then
 fn owner<R: Snapshot>(cx: &Cx<'_, R>, op: &str) -> Result<HumanId> {
     match (&cx.admission.actor, &cx.admission.session) {
         (Actor::Human(owner), None) => Ok(owner.clone()),
-        _ => Err(SeError::new(Detail::OwnerRequired(
-            details::OwnerRequired { op: op.into() },
-        ))),
+        (Actor::Human(_), Some(_))
+        | (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
+            Err(SeError::new(Detail::OwnerRequired(
+                details::OwnerRequired { op: op.into() },
+            )))
+        }
     }
 }
 

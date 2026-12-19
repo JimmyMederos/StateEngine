@@ -523,7 +523,7 @@ fn empty_row(target: ControlAgent, home: &std::path::Path) -> AgentStopResult {
 fn own_stop_unfinished(job: &Job) -> bool {
     !job.settled.load(Ordering::Acquire)
         || job.state.try_lock().map_or(true, |work| {
-            !(work.capture.flushed || !work.meta.capture || !work.session.activated)
+            !(work.capture.flushed || !work.meta.capture || !work.session.activated())
         })
 }
 pub(super) fn fill_stopped(
@@ -676,7 +676,7 @@ fn resume_after_stop(row: &mut AgentStopResult, work: &super::launch::Work) {
         row.resume.command.clear();
         return;
     }
-    match (&work.meta.conversation, work.session.activated) {
+    match (&work.meta.conversation, work.session.activated()) {
         (se_types::Read::Present { value }, true) if !row.resume.argv.is_empty() => {
             row.resume.state = "ready".into();
             row.resume.reason = None;

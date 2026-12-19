@@ -73,7 +73,7 @@ impl LaunchCoordinator {
             self.refresh_acp_crash_resumable(work, deadline).await;
             return Err(failure.into());
         }
-        if work.capture.flushed || !work.meta.capture || !work.session.activated {
+        if work.capture.flushed || !work.meta.capture || !work.session.activated() {
             return self.retire_capture(work, deadline).await;
         }
         self.capture_progress(work, deadline).await?;
@@ -99,7 +99,7 @@ impl LaunchCoordinator {
         self.capture
             .retire(
                 work.session_identity(),
-                work.capture.flushed || !work.session.activated || !work.meta.capture,
+                work.capture.flushed || !work.session.activated() || !work.meta.capture,
                 deadline,
             )
             .await
@@ -139,7 +139,7 @@ impl LaunchCoordinator {
         work: &Work,
         failure: &se_types::SeError,
     ) -> Result<()> {
-        if !work.meta.capture || !work.session.activated {
+        if !work.meta.capture || !work.session.activated() {
             return Ok(());
         }
         // The supervisor retains the failed capture after its caller's bound.
@@ -215,11 +215,11 @@ impl LaunchCoordinator {
         deadline: &Deadline,
         capture: &crate::runtime::CaptureHandle,
     ) -> Result<()> {
-        let grapt_live = work.session.active && !work.retirement.process_retired;
+        let grapt_live = work.session.active() && !work.retirement.process_retired;
         if work.meta.provider == se_store::Provider::Grapt && grapt_live {
             self.deny_grapt_approvals(work, deadline).await?;
         }
-        if work.capture.flushed || !work.meta.capture || !work.session.activated {
+        if work.capture.flushed || !work.meta.capture || !work.session.activated() {
             return Ok(());
         }
         if work.meta.provider == se_store::Provider::Grapt {

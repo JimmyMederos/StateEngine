@@ -23,13 +23,12 @@ impl LaunchCoordinator {
         AgentCommand::stop_in_home(agent, &self.options.home, project)
     }
     pub(super) async fn cleanup_failed(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        if work.launch.reservation.uncertain {
+        if work.launch.commit == owned::Commit::Uncertain {
             self.verify_uncertain_reservation(work, deadline).await?;
-            work.launch.committed = true;
-            work.launch.reservation.uncertain = false;
+            work.launch.commit = owned::Commit::Committed;
         }
         work.admission = work.cleanup_admission.clone();
-        if !work.launch.committed {
+        if work.launch.commit != owned::Commit::Committed {
             return Ok(());
         }
         if work.custody.reconciled {
@@ -39,8 +38,7 @@ impl LaunchCoordinator {
         let actual = self.committed_body(work, deadline).await?;
         match actual {
             EventBody::SessionActivated { .. } => {
-                work.session.active = true;
-                work.session.activated = true;
+                work.session.phase = owned::SessionPhase::Active;
             }
             EventBody::SessionEnded { .. } | EventBody::SessionRevoked { .. } => {
                 work.retirement.session_retired = true
@@ -49,7 +47,7 @@ impl LaunchCoordinator {
         }
         // Failed preparation loses both capabilities immediately, even when
         // native termination or file cleanup subsequently remains unproved.
-        if !work.session.active && !work.retirement.session_retired {
+        if !work.session.active() && !work.retirement.session_retired {
             self.retire_failed_preparation(work, deadline).await?;
         }
         if let Some(witness) = self.recover_failed_preparation(work, deadline).await? {
@@ -251,7 +249,7 @@ impl LaunchCoordinator {
         if work.process.is_some() {
             return Ok(None);
         }
-        let reservation = work.launch.reservation.held.clone().ok_or_else(|| {
+        let reservation = work.launch.reservation.clone().ok_or_else(|| {
             se_core::scope::unreadable("launch cleanup", "the durable reservation is unavailable")
         })?;
         let native = self.native.clone();
@@ -508,7 +506,7 @@ impl LaunchCoordinator {
     }
     async fn revoke_credentials(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
         if !work.retirement.credentials_revoked {
-            let (session, active) = (work.meta.session.clone(), work.session.active);
+            let (session, active) = (work.meta.session.clone(), work.session.active());
             self.store
                 .commit_if_needed(
                     work.cleanup_admission.clone(),
@@ -566,7 +564,7 @@ impl LaunchCoordinator {
             owned::OneShotExit::Natural | owned::OneShotExit::FailedPreparation => reason,
         };
         let session = work.meta.session.clone();
-        let active = work.session.active;
+        let active = work.session.active();
         let outcome = one_shot_outcome_detail(work, &reason);
         self.store
             .commit(

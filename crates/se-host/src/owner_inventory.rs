@@ -141,7 +141,10 @@ fn verify_checkpoint_header(
     let principal_matches = match (&checkpoint.principal, &identity.principal) {
         (CheckpointPrincipal::Agent(a), Actor::Agent(b)) => a == b,
         (CheckpointPrincipal::Human(a), Actor::Human(b)) => a == b,
-        _ => false,
+        (
+            _,
+            Actor::Agent(_) | Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_),
+        ) => false,
     };
     let root_matches = matches!(
         (&checkpoint.root_identity, &identity.root_identity),

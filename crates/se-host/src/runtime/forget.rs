@@ -97,7 +97,8 @@ pub(super) async fn execute(
 ) -> Result<AnyOutput> {
     let owner = match (&admission.actor, admission.session.is_none()) {
         (Actor::Human(owner), true) => owner.clone(),
-        _ => {
+        (Actor::Human(_), false)
+        | (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
             return Err(scope::unreadable(
                 "forget",
                 "the verified owner at a human terminal is required",

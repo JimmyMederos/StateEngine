@@ -170,7 +170,14 @@ impl Capturing<'_> {
                     agent: agent.clone(),
                 })
             }
-            _ => None,
+            (se_store::Scope::Registry, se_store::Actor::Agent(_))
+            | (
+                _,
+                se_store::Actor::Human(_)
+                | se_store::Actor::Remote(_)
+                | se_store::Actor::Guest
+                | se_store::Actor::Chief(_),
+            ) => None,
         };
         let role = match capture.request.role {
             se_store::Role::User => Some(crate::remote::RemoteTurnRole::User),

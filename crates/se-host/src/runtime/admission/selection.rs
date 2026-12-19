@@ -45,7 +45,7 @@ impl AdmissionContext {
                     );
                 }
                 (Actor::Human(_), _) => admission.scope = Scope::Project(project.clone()),
-                _ => (),
+                (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => (),
             }
         }
         let Some(seat) = &selections.act_as else {

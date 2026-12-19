@@ -168,7 +168,7 @@ pub(super) async fn direct(
                     session: None,
                     generation: caller.generation,
                 },
-                _ => chief,
+                Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => chief,
             };
             Ok((admission, captain, targets.chief))
         })

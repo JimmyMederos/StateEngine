@@ -179,7 +179,7 @@ impl LaunchCoordinator {
                 .map_err(|e| error("launch clock", e))?
                 .as_nanos(),
         };
-        work.launch.reservation.held = Some(reservation.clone());
+        work.launch.reservation = Some(reservation.clone());
         let stored = native_record::identity(
             plan,
             CheckpointKind::Reservation(reservation.clone()),
@@ -216,13 +216,15 @@ impl LaunchCoordinator {
             .commit_with_policy_fence(admission, deadline, seed, fence, reserve)
             .await;
         if let Err(failure) = reserved {
-            work.launch.reservation.uncertain = matches!(
+            if matches!(
                 failure.body.detail(),
                 Detail::CommitOutcomeUnknown(_) | Detail::CommittedResponseUnavailable(_)
-            );
+            ) {
+                work.launch.commit = owned::Commit::Uncertain;
+            }
             return Err(failure);
         }
-        work.launch.committed = true;
+        work.launch.commit = owned::Commit::Committed;
         Ok(reservation)
     }
 

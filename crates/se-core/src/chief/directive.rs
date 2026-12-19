@@ -181,7 +181,8 @@ fn director<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
     scope::project(cx.admission)?;
     match (&cx.admission.actor, &cx.admission.session) {
         (Actor::Chief(_), None) | (Actor::Human(_), None) => Ok(()),
-        _ => Err(refused(
+        (Actor::Chief(_) | Actor::Human(_), Some(_))
+        | (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest, _) => Err(refused(
             "Chief of Staff directive",
             "only the Chief of Staff and the Owner direct a project's captain this way",
             "Use se msg send or se assignment write inside your own project.",
@@ -193,11 +194,13 @@ fn director<R: Snapshot>(cx: &Cx<'_, R>) -> Result<()> {
 pub fn captain<R: Snapshot>(cx: &mut Cx<'_, R>) -> Result<AgentId> {
     match crate::ops::captain::active_captain(cx, scope::COMMITTED_READ_RECOVERY)? {
         Some(Actor::Agent(agent)) => Ok(agent),
-        _ => Err(refused(
-            "Chief of Staff directive",
-            "this project has no active agent captain to receive it",
-            "Ask the Owner to choose one with se captain set <agent> -p <project>, then retry.",
-        )),
+        None | Some(Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_)) => {
+            Err(refused(
+                "Chief of Staff directive",
+                "this project has no active agent captain to receive it",
+                "Ask the Owner to choose one with se captain set <agent> -p <project>, then retry.",
+            ))
+        }
     }
 }
 

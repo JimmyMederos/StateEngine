@@ -124,8 +124,7 @@ impl LaunchCoordinator {
         reoffer: bool,
         deadline: &Deadline,
     ) -> Result<()> {
-        if !work.session.active
-            || !work.session.activated
+        if !work.session.active()
             || work.retirement.session_retired
             || work.custody.key.is_some()
             || work.binding.is_none()
