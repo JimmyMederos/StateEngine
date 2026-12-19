@@ -182,15 +182,36 @@ fn readme_counts_match_the_ops_inventory() {
     let tools = counts_before(line, " MCP tools (");
     assert_eq!((operations.len(), tools.len()), (1, 1), "{line}");
     let (_, readme) = read("README.md");
+    let expected_ops = operations[0];
+    let expected_tools = tools[0];
     for (label, expected) in [
-        (" registered operations", operations[0]),
-        (" MCP tools", tools[0]),
+        (" registered operations", expected_ops),
+        (" MCP tools", expected_tools),
     ] {
         let named = counts_before(&readme, label);
-        assert!(!named.is_empty(), "README.md states no count of{label}");
+        assert_eq!(
+            named.len(),
+            2,
+            "README.md should state{label} in both the overview and the docs/OPS.md table (found {named:?})"
+        );
         assert!(
             named.iter().all(|count| *count == expected),
             "README.md counts{label} as {named:?}; docs/OPS.md registers {expected}"
         );
+    }
+    // Catch any alternate phrasing such as "68 CLI/core operations" or "68 operations".
+    for (at, _) in readme.match_indices(" operations") {
+        let prefix = readme[..at].trim_end();
+        let tokens: Vec<&str> = prefix.split_whitespace().rev().take(3).collect();
+        if let Some(count) = tokens.iter().find_map(|tok| {
+            tok.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<usize>()
+                .ok()
+        }) {
+            assert_eq!(
+                count, expected_ops,
+                "README.md mentions {count} operations near `{prefix}`; docs/OPS.md registers {expected_ops}"
+            );
+        }
     }
 }

@@ -52,10 +52,14 @@ to the state home's `config.toml` as `[profiles.NAME]`:
 | `full` | `workspace-write` | `true` | `true` |
 <!-- END GENERATED: preset-profiles -->
 
-A profile you write yourself with `preset = "full"` and without `bypass = true` stays
-sandboxed: Claude Code uses `acceptEdits` with shell allowed, Codex keeps
+A custom profile you write yourself with `preset = "full"` and without `bypass = true`
+stays sandboxed: Claude Code uses `acceptEdits` with shell allowed, Codex keeps
 `workspace-write`, and ACP agents have every request approved except web fetch while
-`network = false`. `[profiles.default]` never combines with `bypass`.
+`network = false`. Running `se init --preset full` explicitly upgrades a legacy
+`[profiles.full]` that has `sandbox = "workspace-write"`, `bypass = false`,
+`network = false`, `git_write = false`, and no `approval` to the built-in `full`
+bypass-and-network profile shown above. `[profiles.default]` never combines with
+`bypass`.
 
 Every headless harness enforces the same preset: Claude Code runs with explicit
 permission flags (`--setting-sources project,local`, keeping personal user plugins and
@@ -119,8 +123,9 @@ and other tool kinds such as `other` and `switch_mode`), requests pause for
 Owner approval via `se approve` / `se deny` under profiles with
 `approval = "on-request"`. Harnesses that do not ask before editing and shell commands
 are not OS-confined to the workspace. Only a named bypass profile with
-`approval = "never"`, such as the `full` profile `se init` saves, approves every call
-unconditionally. For Gemini CLI under `default` and `full`, StateEngine sets
+`approval = "never"`, such as the `full` profile `se init` saves, approves every
+permission request without preset filtering, and even then StateEngine still picks
+only an `"allow once"` option and cancels any request that does not offer one. For Gemini CLI under `default` and `full`, StateEngine sets
 `GEMINI_CLI_TRUST_WORKSPACE=true` for the Owner-registered project folder so Gemini
 loads its StateEngine MCP server (this also permits repo-local `.gemini/settings.json`;
 Gemini remains unavailable under `locked`). For Antigravity under `default`,
