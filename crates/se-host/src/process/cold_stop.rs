@@ -77,7 +77,9 @@ impl LaunchCoordinator {
         };
         let target = match &identity.principal {
             Actor::Agent(agent) => agent.clone(),
-            _ => return Err(error("cold stop inventory", "not an agent lifecycle")),
+            Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
+                return Err(error("cold stop inventory", "not an agent lifecycle"));
+            }
         };
         let row = OwnerGuardProcess {
             project: project.clone(),
@@ -94,12 +96,11 @@ impl LaunchCoordinator {
         released: Option<se_proc::UnwitnessedRelease>,
         deadline: &Deadline,
     ) -> Result<Work> {
-        let (meta, active, retired, activated) = self
+        let (meta, phase, retired) = self
             .recovery_metadata(row, admission.clone(), deadline)
             .await?;
         let mut work = Work::recovered(meta, admission);
-        work.session.active = active;
-        work.session.activated = activated;
+        work.session.phase = phase;
         work.retirement.session_retired = retired;
         if let Some(release) = released {
             work.custody.ownership_release = Some(release);

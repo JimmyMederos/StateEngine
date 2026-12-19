@@ -7,7 +7,7 @@ use se_types::{Read, Result};
 impl LaunchCoordinator {
     pub(super) async fn report_codex_capture_overflow(&self, work: &Work) -> Result<()> {
         if work.meta.capture
-            && work.session.activated
+            && work.session.activated()
             && let Some(binding) = work
                 .binding
                 .as_ref()

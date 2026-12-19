@@ -75,7 +75,12 @@ pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
                 },
             )));
         }
-        _ => (),
+        (Actor::Agent(_), Auth::Session | Auth::Either)
+        | (Actor::Human(_), Auth::Owner | Auth::Either)
+        | (
+            Actor::Remote(_) | Actor::Guest | Actor::Chief(_),
+            Auth::Owner | Auth::Session | Auth::Either,
+        ) => (),
     }
     match (&admission.actor, &admission.scope, &admission.session) {
         (Actor::Agent(_), Scope::Project(_), Some(_)) => (),
@@ -96,7 +101,10 @@ pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
         // one attached project, after checking who called.
         (Actor::Chief(_), Scope::Project(_), None) if crate::chief::directs(meta.name) => (),
         (Actor::Human(_), _, None) => (),
-        _ => return Err(SeError::new(Detail::CapabilityInvalid(details::CapabilityInvalid {subject:"admitted principal".into(),reason:"actor, project scope and session binding disagree".into(),next_step:"Reconnect with the launched session credential; owner commands require a verified owner terminal.".into()}))),
+        (Actor::Agent(_) | Actor::Guest | Actor::Chief(_), Scope::Registry, _)
+        | (Actor::Guest | Actor::Chief(_) | Actor::Human(_), _, Some(_))
+        | (Actor::Chief(_), Scope::Project(_), None)
+        | (Actor::Remote(_), _, _) => return Err(SeError::new(Detail::CapabilityInvalid(details::CapabilityInvalid {subject:"admitted principal".into(),reason:"actor, project scope and session binding disagree".into(),next_step:"Reconnect with the launched session credential; owner commands require a verified owner terminal.".into()}))),
     }
     if matches!(meta.scope, OpScope::Project | OpScope::Session)
         && !matches!(admission.scope, Scope::Project(_))

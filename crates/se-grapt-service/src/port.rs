@@ -159,7 +159,6 @@ pub trait GraptWork: Send {
     fn session_retired(&self) -> bool;
     fn credentials_revoked(&self) -> bool;
     fn active(&self) -> bool;
-    fn set_active(&mut self, active: bool);
     fn activated(&self) -> bool;
     fn stop_key(&self) -> Option<&se_types::IdempotencyKey>;
     fn mail_in_flight(&self) -> bool;

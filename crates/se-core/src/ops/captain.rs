@@ -69,7 +69,9 @@ pub(crate) fn actor_ref<R: Snapshot>(read: &mut R, actor: &Actor) -> Result<Acto
             id: id.to_string(),
             name: "Owner".into(),
         }),
-        _ => super::receipt::actor_ref(read, actor),
+        Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
+            super::receipt::actor_ref(read, actor)
+        }
     }
 }
 
@@ -144,10 +146,9 @@ fn resolve_captain_selector<R: Snapshot>(
                 }
                 Ok(Some(Actor::Agent(agent)))
             }
-            _ => Err(SeError::invalid(
-                "captain",
-                "a registered project agent or me",
-            )),
+            Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => Err(
+                SeError::invalid("captain", "a registered project agent or me"),
+            ),
         },
     }
 }

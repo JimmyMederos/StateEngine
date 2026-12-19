@@ -1,6 +1,10 @@
 //! Human onboarding has no short readiness clock. Native observations and
 //! publication remain bounded, and the ten-minute credential limit is unchanged.
-use super::{events::Wake, owned::Work, *};
+use super::{
+    events::Wake,
+    owned::{SessionPhase, Work},
+    *,
+};
 use crate::{LaunchOutcome, client::lease::Deadline};
 use se_core::ops::{AgentCommand, agent_launch::ATTENDED_SETUP_EXPIRED};
 use se_proc::{ProcessObservation, ProcessRuntime};
@@ -105,7 +109,7 @@ impl LaunchCoordinator {
         let Some(at) = work.session.setup_deadline else {
             return Ok(false);
         };
-        if work.session.activated || crate::runtime::start::now_unix_micros()? < at {
+        if work.session.activated() || crate::runtime::start::now_unix_micros()? < at {
             return Ok(false);
         }
         let Some(process) = work.process.clone() else {
@@ -133,7 +137,7 @@ impl LaunchCoordinator {
             .await?;
         self.retire_session(work, ATTENDED_SETUP_EXPIRED, &deadline)
             .await?;
-        work.session.setup_expired = true;
+        work.session.phase = SessionPhase::SetupExpired;
         Ok(true)
     }
 

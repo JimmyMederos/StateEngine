@@ -363,7 +363,9 @@ fn subject<R: Snapshot>(
                 "both target_agent_id and session_id when the owner publishes a turn",
             )),
         },
-        _ => Err(scope::unreadable(
+        (Actor::Agent(_), None)
+        | (Actor::Human(_), Some(_))
+        | (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => Err(scope::unreadable(
             "publish turn admission",
             "actor and session binding disagree",
         )),

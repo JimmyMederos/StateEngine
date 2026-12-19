@@ -48,7 +48,10 @@ pub(super) fn resolve_handoff<R: Snapshot>(
             });
             return Err(error);
         }
-        _ => scope::working_agent(cx.admission, selected.as_ref(), "handoff.export")?,
+        (Actor::Human(_), Some(_))
+        | (Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _) => {
+            scope::working_agent(cx.admission, selected.as_ref(), "handoff.export")?
+        }
     };
     let principal = scope::require_present(
         cx.read
@@ -60,7 +63,10 @@ pub(super) fn resolve_handoff<R: Snapshot>(
     let (name, _role) = principal_name_role(&principal)?;
     let session_id = match (&cx.admission.actor, &cx.admission.session) {
         (Actor::Agent(caller), Some(bound)) if caller == &agent => Some(bound.clone()),
-        _ => match cx
+        (
+            Actor::Agent(_) | Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_),
+            _,
+        ) => match cx
             .read
             .latest_session(agent.clone())
             .map_err(|e| store_error(&e))?
@@ -158,7 +164,9 @@ fn admit<R: Snapshot>(
                 op: "continuity preview".into(),
             },
         ))),
-        _ => Err(SeError::invalid(
+        (Actor::Agent(_), None, None)
+        | (Actor::Human(_), _, Some(_))
+        | (Actor::Remote(_) | Actor::Guest | Actor::Chief(_), _, _) => Err(SeError::invalid(
             "continuity authority",
             "a bound session, or owner CLI --preview AGENT without a session",
         )),

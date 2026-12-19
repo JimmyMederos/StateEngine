@@ -115,7 +115,11 @@ pub fn process_from_record(
         // later reuse of its numeric PID cannot bring that instance back.
         ProcessState::Exited => "stopped",
         ProcessState::Lost => "lost",
-        _ => "unknown",
+        // A recorded live or unproved state is not a fresh native observation.
+        ProcessState::Running
+        | ProcessState::LeaderExited
+        | ProcessState::StopUnproved
+        | ProcessState::Historical => "unknown",
     }
     .into();
     session.liveness = match &identity.instance {

@@ -15,7 +15,7 @@ pub fn plan_cancel<R: Snapshot>(
     let project = scope::project(cx.admission)?;
     let target = match scope::selected_actor(cx, &input.agent)? {
         Actor::Agent(agent) => agent,
-        _ => {
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
             return Err(SeError::invalid(
                 "delegate cancel target",
                 "a temporary agent ID or name in this project",

@@ -3,7 +3,7 @@
 mod metadata;
 mod provider;
 use super::{
-    owned::{LifecycleMetadata, Work},
+    owned::{LifecycleMetadata, SessionPhase, Work},
     supervisor::Job,
     *,
 };
@@ -180,7 +180,7 @@ impl LaunchCoordinator {
             deadline,
         )
         .await?;
-        let serving = work.session.active && !work.retirement.session_retired;
+        let serving = work.session.active() && !work.retirement.session_retired;
         work.launch.recover_provider = failure.is_none() && serving && !stopping;
         let job = self.retain_recovered(work)?;
         if failure.is_none() {
@@ -190,7 +190,7 @@ impl LaunchCoordinator {
         Ok(())
     }
     async fn retire_unactivated(&self, work: &mut Work, deadline: &Deadline) -> Result<()> {
-        if !work.session.active && !work.retirement.session_retired {
+        if !work.session.active() && !work.retirement.session_retired {
             self.retire_session(work, "prepared launch interrupted before C3", deadline)
                 .await?;
         }
@@ -272,10 +272,9 @@ impl LaunchCoordinator {
             .recovery_metadata(&retained, admission.clone(), deadline)
             .await
         {
-            Ok((meta, active, retired, activated)) => {
+            Ok((meta, phase, retired)) => {
                 let mut work = Work::recovered(meta, admission.clone());
-                work.session.active = active;
-                work.session.activated = activated;
+                work.session.phase = phase;
                 work.retirement.session_retired = retired;
                 work
             }

@@ -193,11 +193,9 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Option<Pass> {
         let failed_start =
-            !state.session.setup_expired && matches!(&*job.ready.borrow(), Some(Err(_)));
+            !state.session.setup_expired() && matches!(&*job.ready.borrow(), Some(Err(_)));
         if !(failed_start
-            || (state.meta.provider == se_store::Provider::Grapt
-                && !state.session.active
-                && !state.session.activated))
+            || (state.meta.provider == se_store::Provider::Grapt && !state.session.activated()))
         {
             return None;
         }
@@ -374,7 +372,7 @@ impl LaunchCoordinator {
         pace_at: Option<tokio::time::Instant>,
         deadline: &Deadline,
     ) -> Option<tokio::time::Instant> {
-        if !(!state.session.setup_expired
+        if !(!state.session.setup_expired()
             && retry.at.is_none_or(|at| tokio::time::Instant::now() >= at)
             && pace_at.is_none()
             && job.mail_pending.swap(false, Ordering::AcqRel))

@@ -95,7 +95,7 @@ impl LaunchCoordinator {
                 .await?;
         }
         work.custody.released = true;
-        work.session.active = false;
+        work.session.deactivate();
         work.binding = None;
         #[cfg(feature = "remote")]
         {

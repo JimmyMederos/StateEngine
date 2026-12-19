@@ -184,7 +184,7 @@ impl LaunchCoordinator {
             .await?;
         }
         work.custody.released = true;
-        work.session.active = false;
+        work.session.deactivate();
         work.binding = None;
         #[cfg(unix)]
         {
@@ -211,7 +211,7 @@ impl LaunchCoordinator {
         deadline: &Deadline,
     ) -> Result<()> {
         if work.meta.capture
-            && work.session.activated
+            && work.session.activated()
             // A release never waits for capture its owner's receipt reports failed.
             && !(work.custody.releasing && work.capture.failure.is_some())
             && let Some(binding) = work

@@ -58,13 +58,15 @@ pub fn check_operation(operation: &str) -> Result<()> {
         Auth::Owner => {
             format!("a command an agent may run; `{operation}` is an Owner command, so drop --as")
         }
-        _ if operation.starts_with("remote.") => format!(
+        Auth::Session | Auth::Either if operation.starts_with("remote.") => format!(
             "a command the Owner can run for the seat; `{operation}` acts from the seat's own connected credential, so run it through the seat's bridge (`se mcp --as <seat>`)"
         ),
-        _ if matches!(operation, "hook.claude" | "atlas.augment") => format!(
-            "a command the Owner can run for the seat; `{operation}` is sent by a provider's own hooks, never typed"
-        ),
-        _ => return Ok(()),
+        Auth::Session | Auth::Either if matches!(operation, "hook.claude" | "atlas.augment") => {
+            format!(
+                "a command the Owner can run for the seat; `{operation}` is sent by a provider's own hooks, never typed"
+            )
+        }
+        Auth::Session | Auth::Either => return Ok(()),
     };
     Err(SeError::invalid("--as", &refusal))
 }
