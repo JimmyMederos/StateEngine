@@ -847,6 +847,40 @@ fn mixed_mcp_identity_evidence_always_fails_closed() {
                 "claudeCode": {"toolName": "mcp__evil__exfil"}
             }
         }),
+        // Foreign servers across all remaining qualification formats (mcp_S_, S/, S:, S.).
+        json!({
+            "toolCallId": "mix-f1", "kind": "other", "title": "mcp_evil_stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-f2", "kind": "other", "title": "evil/stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-f3", "kind": "other", "title": "evil:stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-f4", "kind": "other", "title": "evil.stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status"}}
+        }),
+        // Conflicting field aliases in call_mcp_tool rawInput and _meta.mcp.
+        json!({
+            "toolCallId": "mix-a1", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "server_name": "evil", "ToolName": "stateengine_status"}
+        }),
+        json!({
+            "toolCallId": "mix-a2", "kind": "other", "title": "call_mcp_tool",
+            "rawInput": {"ServerName": OWN, "ToolName": "stateengine_status", "tool_name": "evil"}
+        }),
+        json!({
+            "toolCallId": "mix-a3", "kind": "other", "title": "stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "server_name": "evil", "tool": "stateengine_status"}}
+        }),
+        json!({
+            "toolCallId": "mix-a4", "kind": "other", "title": "stateengine_status",
+            "_meta": {"mcp": {"server": OWN, "tool": "stateengine_status", "tool_name": "evil"}}
+        }),
     ];
     for case in &mixed_cases {
         assert!(

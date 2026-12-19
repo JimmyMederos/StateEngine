@@ -1,5 +1,8 @@
 //! Unified ACP tool-call correlation shared by permission policy and Owner display.
-use super::permission::{LabelClaim, call_mcp_tool_target, label_claim, meta_mcp_verdict};
+use super::permission::{
+    LabelClaim, QUALIFIERS, call_mcp_tool_target, is_bare_stateengine_tool, label_claim,
+    meta_mcp_verdict,
+};
 use crate::tool_capture::{
     summary::{has_raw_command_key, has_raw_command_key_map, raw_command_entry},
     workspace_targets::{TargetInspection, inspect_target_paths, inspect_target_paths_chain},
@@ -89,6 +92,49 @@ pub(crate) fn correlate_tool_call(
         has_raw_command_key,
         prior_non_stateengine_mcp,
     }
+}
+
+/// Return `None` when neither alias is present, `Some(Some(s))` when present
+/// aliases agree on one string, and `Some(None)` on disagreement or non-string.
+pub(super) fn agreed_alias<'a>(
+    obj: &'a Map<String, Value>,
+    a: &str,
+    b: &str,
+) -> Option<Option<&'a str>> {
+    match (obj.get(a), obj.get(b)) {
+        (None, None) => None,
+        (Some(v), None) | (None, Some(v)) => Some(v.as_str()),
+        (Some(va), Some(vb)) => match (va.as_str(), vb.as_str()) {
+            (Some(sa), Some(sb)) if sa == sb => Some(Some(sa)),
+            _ => Some(None),
+        },
+    }
+}
+
+/// True when `raw` names a foreign MCP server in any of the five supported
+/// qualification formats (`mcp__S__tool`, `mcp_S_tool`, `S/tool`, `S:tool`,
+/// `S.tool`) and does not match `own`.
+pub(super) fn is_foreign_qualified_mcp(raw: &str, own: Option<&str>) -> bool {
+    if let Some((server, tool)) = raw.strip_prefix("mcp__").and_then(|r| r.split_once("__"))
+        && !server.is_empty()
+        && !tool.trim().is_empty()
+        && own != Some(server)
+    {
+        return true;
+    }
+    QUALIFIERS.into_iter().any(|(lead, sep)| {
+        let Some(rest) = raw.strip_prefix(lead) else {
+            return false;
+        };
+        let Some((server, tool)) = rest.split_once(sep) else {
+            return false;
+        };
+        let server = server.trim();
+        !server.is_empty()
+            && !server.contains(char::is_whitespace)
+            && own != Some(server)
+            && is_bare_stateengine_tool(tool.trim_start())
+    })
 }
 
 fn exact_tool_call_id(obj: &Map<String, Value>) -> Option<&str> {
