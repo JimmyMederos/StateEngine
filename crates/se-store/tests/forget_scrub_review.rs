@@ -518,30 +518,55 @@ fn erasure_rebuild_spills_only_live_rows() -> Check {
         let done = done.clone();
         std::thread::spawn(move || {
             // Which temporary files held live rows, and which held the erased body.
+            // SQLite closes a spill file as soon as the rebuild ends, which can
+            // be before a later poll sees its rows; holding an open handle keeps
+            // the inode, so its final content is read too.
             let observe = || -> R<(Vec<String>, Vec<String>)> {
+                use std::io::{Read, Seek};
+                use std::os::fd::AsRawFd;
                 let (mut live, mut erased) = (Vec::new(), Vec::new());
+                let mut held: Vec<(String, std::fs::File)> = Vec::new();
                 let holds =
                     |bytes: &[u8], needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+                let mut scan = |target: &str, file: &mut std::fs::File| -> R<()> {
+                    let mut bytes = Vec::new();
+                    file.rewind()?;
+                    file.read_to_end(&mut bytes)?;
+                    if holds(&bytes, KEPT) && !live.iter().any(|t| t == target) {
+                        live.push(target.to_owned());
+                    }
+                    if holds(&bytes, ERASED) && !erased.iter().any(|t| t == target) {
+                        erased.push(target.to_owned());
+                    }
+                    Ok(())
+                };
                 while !done.load(Ordering::Acquire) {
                     for entry in std::fs::read_dir("/proc/self/fd")?.flatten() {
                         let Ok(target) = std::fs::read_link(entry.path()) else {
                             continue;
                         };
                         let target = target.display().to_string();
-                        if !spilled(&target) {
+                        if !spilled(&target) || held.iter().any(|(t, _)| *t == target) {
                             continue;
                         }
-                        // A descriptor can close between listing and reading it.
-                        let Ok(bytes) = std::fs::read(entry.path()) else {
+                        // A descriptor can close between listing and opening it, and
+                        // its number can then name another file: keep only a handle
+                        // that itself resolves to this temporary file.
+                        let Ok(file) = std::fs::File::open(entry.path()) else {
                             continue;
                         };
-                        if holds(&bytes, KEPT) && !live.contains(&target) {
-                            live.push(target.clone());
-                        }
-                        if holds(&bytes, ERASED) && !erased.contains(&target) {
-                            erased.push(target);
+                        let own =
+                            std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+                        if own.display().to_string() == target {
+                            held.push((target, file));
                         }
                     }
+                    for (target, file) in &mut held {
+                        scan(target, file)?;
+                    }
+                }
+                for (target, file) in &mut held {
+                    scan(target, file)?;
                 }
                 Ok((live, erased))
             };
