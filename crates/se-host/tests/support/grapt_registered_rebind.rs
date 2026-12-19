@@ -271,6 +271,7 @@ async fn register_fixture(
                 ],
                 cwd: f.home.clone(),
                 policy,
+                withhold_ssh_agent: false,
                 input: None,
             },
             deadline,

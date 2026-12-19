@@ -7,6 +7,11 @@ use tokio::{task::JoinSet, time::Instant};
 /// pending contact instead waits out a delay that doubles to the ceiling.
 const SCAN: Duration = Duration::from_secs(2);
 const FAILURE_CEILING: Duration = Duration::from_secs(60);
+/// Hard memory ceiling on retained per-route backoff entries.
+const MAX_HELD_JOBS: usize = 1024;
+/// Maximum concurrent in-flight peer exchanges across pages so slow timeouts
+/// never stall healthy routes.
+const MAX_IN_FLIGHT: usize = 8;
 
 enum Job {
     Recover(PendingContact),
@@ -29,42 +34,164 @@ impl Job {
     }
 }
 
-/// A failed route or contact waits out its own doubling delay, so one
-/// unreachable peer neither costs an SSH attempt every scan nor slows the
-/// healthy routes; its last refusal stays reported while it waits.
+struct HeldEntry {
+    backoff: se_types::Backoff,
+    retry_at: Instant,
+    error: se_types::ErrorBody,
+    seen_cycle: u64,
+}
+
+/// Bounded per-route failure backoff. Tracks `seen_cycle` per failed entry so
+/// catalog scans never allocate a per-cycle set over every healthy route.
 #[derive(Default)]
 struct Held {
-    jobs: HashMap<String, (se_types::Backoff, Instant, se_types::ErrorBody)>,
-    seen: HashSet<String>,
+    jobs: HashMap<String, HeldEntry>,
 }
 impl Held {
     /// The retained refusal while this job still waits, else `None`.
-    fn waiting(&mut self, key: &str, now: Instant) -> Option<se_types::ErrorBody> {
-        self.seen.insert(key.to_owned());
-        self.jobs
-            .get(key)
-            .filter(|(_, at, _)| *at > now)
-            .map(|(_, _, error)| error.clone())
+    fn waiting(&mut self, key: &str, now: Instant, cycle: u64) -> Option<se_types::ErrorBody> {
+        let entry = self.jobs.get_mut(key)?;
+        entry.seen_cycle = cycle;
+        (entry.retry_at > now).then(|| entry.error.clone())
     }
-    fn finished(&mut self, key: String, failure: Option<&se_types::ErrorBody>) {
+    fn finished(&mut self, key: String, failure: Option<&se_types::ErrorBody>, cycle: u64) {
         let Some(error) = failure else {
             self.jobs.remove(&key);
             return;
         };
-        let (backoff, at, last) = self.jobs.entry(key).or_insert_with(|| {
-            (
-                se_types::Backoff::new(SCAN, FAILURE_CEILING),
-                Instant::now(),
-                error.clone(),
-            )
+        let now = Instant::now();
+        if !self.jobs.contains_key(&key) && self.jobs.len() >= MAX_HELD_JOBS {
+            self.jobs
+                .retain(|_, entry| entry.seen_cycle == cycle && entry.retry_at > now);
+            if self.jobs.len() >= MAX_HELD_JOBS
+                && let Some(evict) = self
+                    .jobs
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.retry_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.jobs.remove(&evict);
+            }
+        }
+        let entry = self.jobs.entry(key).or_insert_with(|| HeldEntry {
+            backoff: se_types::Backoff::new(SCAN, FAILURE_CEILING),
+            retry_at: now,
+            error: error.clone(),
+            seen_cycle: cycle,
         });
-        *at = Instant::now() + backoff.failed();
-        *last = error.clone();
+        entry.retry_at = now + entry.backoff.failed();
+        entry.error = error.clone();
+        entry.seen_cycle = cycle;
     }
-    /// After a full pass, forget routes and contacts that no longer exist.
-    fn end_cycle(&mut self) {
-        let seen = std::mem::take(&mut self.seen);
-        self.jobs.retain(|key, _| seen.contains(key));
+    /// After a full pass, forget routes and contacts that were neither seen nor in flight.
+    fn end_cycle(&mut self, cycle: u64, in_flight: &HashSet<String>) {
+        self.jobs
+            .retain(|key, entry| entry.seen_cycle == cycle || in_flight.contains(key));
+    }
+}
+
+struct CourierPool {
+    running: JoinSet<(String, Result<()>)>,
+    in_flight: HashSet<String>,
+}
+impl CourierPool {
+    fn new() -> Self {
+        Self {
+            running: JoinSet::new(),
+            in_flight: HashSet::new(),
+        }
+    }
+    fn record_join(
+        &mut self,
+        result: std::result::Result<(String, Result<()>), tokio::task::JoinError>,
+        held: &mut Held,
+        cycle: u64,
+    ) -> Option<se_types::ErrorBody> {
+        match result {
+            Ok((key, outcome)) => {
+                self.in_flight.remove(&key);
+                let body = outcome.err().map(SeError::into_body);
+                held.finished(key, body.as_ref(), cycle);
+                body
+            }
+            Err(_) => Some(
+                refused(
+                    "return-mail contact task ended without a completion witness; saved mail remains pending",
+                )
+                .into_body(),
+            ),
+        }
+    }
+    fn drain_ready(&mut self, held: &mut Held, cycle: u64) -> Option<se_types::ErrorBody> {
+        let mut first = None;
+        while let Some(result) = self.running.try_join_next() {
+            if let Some(body) = self.record_join(result, held, cycle)
+                && first.is_none()
+            {
+                first = Some(body);
+            }
+        }
+        first
+    }
+    async fn wait_one(&mut self, held: &mut Held, cycle: u64) -> Option<se_types::ErrorBody> {
+        let result = self.running.join_next().await?;
+        self.record_join(result, held, cycle)
+    }
+}
+
+fn interleave_jobs(routes: Vec<Route>, pending: Vec<(PendingContact, u64)>) -> Vec<Job> {
+    let mut routes = routes.into_iter();
+    let mut pending = pending.into_iter();
+    let mut jobs = Vec::with_capacity(40);
+    // Interleave recovery and delivery so neither stream can starve the other.
+    loop {
+        let next_pending = pending.next();
+        let next_route = routes.next();
+        if next_pending.is_none() && next_route.is_none() {
+            break;
+        }
+        if let Some((contact, _)) = next_pending {
+            jobs.push(Job::Recover(contact));
+        }
+        if let Some(route) = next_route {
+            jobs.push(Job::Exchange(route));
+        }
+    }
+    jobs
+}
+
+impl CourierPool {
+    fn spawn(
+        &mut self,
+        key: String,
+        job: Job,
+        mailboxes: Arc<Mailboxes>,
+        host: Arc<dyn ReturnMailHost>,
+        source: VerifiedSourceSession,
+    ) {
+        self.in_flight.insert(key.clone());
+        self.running.spawn(async move {
+            let result = tokio::time::timeout(Duration::from_secs(10), async {
+                source.context().check_current()?;
+                match job {
+                    Job::Recover(contact) => {
+                        mailboxes
+                            .recover_contact(host.as_ref(), &source, contact)
+                            .await
+                    }
+                    Job::Exchange(route) => {
+                        mailboxes.mail_cycle(host.as_ref(), &source, &route).await
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(refused(
+                    "return-mail contact timed out; saved messages and original send keys remain available for retry",
+                ))
+            });
+            (key, result)
+        });
     }
 }
 
@@ -81,10 +208,16 @@ impl Mailboxes {
         let mut routes_done = false;
         let mut pending_done = false;
         let mut held = Held::default();
+        let mut pool = CourierPool::new();
+        let mut cycle: u64 = 1;
         let mut scan = se_types::Backoff::new(SCAN, FAILURE_CEILING);
         loop {
             if host.check_open().is_err() || source.context().check_current().is_err() {
                 return Ok(());
+            }
+            if let Some(body) = pool.drain_ready(&mut held, cycle) {
+                *status.lock().map_err(|_| poisoned())? = Some(body.clone());
+                scan_failure.get_or_insert(body);
             }
             let address = source.source().address();
             let after = route_cursor.clone();
@@ -126,113 +259,66 @@ impl Mailboxes {
             } else {
                 0
             };
-            let mut routes = routes.into_iter();
-            let mut pending = pending.into_iter();
-            let mut jobs = Vec::with_capacity(40);
-            // Interleave recovery and delivery so neither stream can starve the other.
-            loop {
-                let next_pending = pending.next();
-                let next_route = routes.next();
-                if next_pending.is_none() && next_route.is_none() {
-                    break;
-                }
-                if let Some((contact, _)) = next_pending {
-                    jobs.push(Job::Recover(contact));
-                }
-                if let Some(route) = next_route {
-                    jobs.push(Job::Exchange(route));
-                }
-            }
             let now = Instant::now();
-            let mut due = Vec::with_capacity(jobs.len());
-            for job in jobs {
+            for job in interleave_jobs(routes, pending) {
                 let key = job.key()?;
-                match held.waiting(&key, now) {
-                    Some(error) => {
-                        scan_failure.get_or_insert(error);
+                if pool.in_flight.contains(&key) {
+                    continue;
+                }
+                if let Some(error) = held.waiting(&key, now, cycle) {
+                    scan_failure.get_or_insert(error);
+                    continue;
+                }
+                while pool.running.len() >= MAX_IN_FLIGHT {
+                    if let Some(body) = pool.wait_one(&mut held, cycle).await {
+                        *status.lock().map_err(|_| poisoned())? = Some(body.clone());
+                        scan_failure.get_or_insert(body);
                     }
-                    None => due.push((key, job)),
+                    if source.context().check_current().is_err() {
+                        return Ok(());
+                    }
                 }
+                pool.spawn(key, job, self.clone(), host.clone(), source.clone());
             }
-            if let Some(body) = self.run_mail_jobs(&host, &source, due, &mut held).await? {
+            if let Some(body) = pool.drain_ready(&mut held, cycle) {
                 *status.lock().map_err(|_| poisoned())? = Some(body.clone());
-                if scan_failure.is_none() {
-                    scan_failure = Some(body);
-                }
+                scan_failure.get_or_insert(body);
             }
             if !more_routes && !more_pending {
                 *status.lock().map_err(|_| poisoned())? = scan_failure.take();
                 routes_done = false;
                 pending_done = false;
-                held.end_cycle();
+                held.end_cycle(cycle, &pool.in_flight);
+                cycle = cycle.wrapping_add(1).max(1);
             }
-            tokio::time::sleep(if more_routes || more_pending {
+            let pause = if more_routes || more_pending {
                 Duration::from_millis(25)
             } else {
                 SCAN
-            })
-            .await;
+            };
+            tokio::time::sleep(pause).await;
         }
     }
 }
 
-impl Mailboxes {
-    async fn run_mail_jobs(
-        self: &Arc<Self>,
-        host: &Arc<dyn ReturnMailHost>,
-        source: &VerifiedSourceSession,
-        jobs: Vec<(String, Job)>,
-        held: &mut Held,
-    ) -> Result<Option<se_types::ErrorBody>> {
-        let mut failure = None;
-        let mut queued = jobs.into_iter();
-        let mut running = JoinSet::new();
-        loop {
-            while running.len() < 4 {
-                let Some((key, job)) = queued.next() else {
-                    break;
-                };
-                let mailboxes = self.clone();
-                let host = host.clone();
-                let source = source.clone();
-                running.spawn(async move {
-                        let result = tokio::time::timeout(Duration::from_secs(10), async {
-                            source.context().check_current()?;
-                            match job {
-                                Job::Recover(contact) => mailboxes.recover_contact(host.as_ref(), &source, contact).await,
-                                Job::Exchange(route) => mailboxes.mail_cycle(host.as_ref(), &source, &route).await,
-                            }
-                        }).await.unwrap_or_else(|_| Err(refused(
-                            "return-mail contact timed out; saved messages and original send keys remain available for retry",
-                        )));
-                        (key, result)
-                    });
-            }
-            let Some(result) = running.join_next().await else {
-                break;
-            };
-            let error = match result {
-                Ok((key, result)) => {
-                    let body = result.err().map(SeError::into_body);
-                    held.finished(key, body.as_ref());
-                    body
-                }
-                Err(_) => Some(
-                    refused(
-                        "return-mail contact task ended without a completion witness; saved mail remains pending",
-                    )
-                    .into_body(),
-                ),
-            };
-            if let Some(body) = error
-                && failure.is_none()
-            {
-                failure = Some(body);
-            }
-            if source.context().check_current().is_err() {
-                return Ok(failure);
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_retry_state_stays_bounded_and_prunes_stale_entries() {
+        let mut held = Held::default();
+        let err = refused("peer unreachable").into_body();
+        for i in 0..(MAX_HELD_JOBS + 256) {
+            held.finished(format!("route-{i}"), Some(&err), 1);
         }
-        Ok(failure)
+        assert!(held.jobs.len() <= MAX_HELD_JOBS);
+        let kept = held.jobs.keys().next().cloned();
+        if let Some(key) = kept {
+            assert!(held.waiting(&key, Instant::now(), 2).is_some());
+            held.end_cycle(2, &HashSet::new());
+            assert_eq!(held.jobs.len(), 1);
+            assert!(held.jobs.contains_key(&key));
+        }
     }
 }

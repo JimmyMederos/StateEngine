@@ -10,10 +10,10 @@ use std::{sync::atomic::Ordering, time::Duration};
 enum Pass {
     Done,
     /// Retain the lifecycle and retry after the failure backoff. Never replay input.
-    RetrySoon(Arc<events::Wake>),
+    RetrySoon,
     Wait {
-        wake: Arc<events::Wake>,
-        observation_retry_at: Option<tokio::time::Instant>,
+        observation_failed: bool,
+        approval_retry_at: Option<tokio::time::Instant>,
         capability_retry_at: Option<tokio::time::Instant>,
         pace_at: Option<tokio::time::Instant>,
         nudge_at: Option<tokio::time::Instant>,
@@ -44,34 +44,44 @@ impl LaunchCoordinator {
         };
         let mut observation_failed = false;
         let mut failure = se_types::Backoff::new(FAILURE_FIRST, FAILURE_CEILING);
+        let wake = job.state.lock().await.wake.clone();
         loop {
-            let streak = failure.failures();
+            // Register and arm the notification before reading shared state so
+            // any wake fired during this pass triggers immediately instead of
+            // sleeping until the next backoff retry.
+            let changed = wake.event.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             match self
-                .monitor_pass(&job, &mut mail_retry, &mut observation_failed, &mut failure)
+                .monitor_pass(&job, &mut mail_retry, &mut observation_failed)
                 .await
             {
                 Pass::Done => return,
-                Pass::RetrySoon(wake) => {
+                Pass::RetrySoon => {
                     let at = tokio::time::Instant::now() + failure.failed();
-                    monitor_wake(&wake.event, Some(at)).await;
+                    monitor_wake_pinned(changed, Some(at)).await;
                 }
                 Pass::Wait {
-                    wake,
-                    observation_retry_at,
+                    observation_failed: pass_failed,
+                    approval_retry_at,
                     capability_retry_at,
                     pace_at,
                     nudge_at,
                 } => {
-                    // A pass that failed nothing ends the streak.
-                    if failure.failures() == streak {
+                    // Bump the failure backoff at most once per pass; a clean pass resets it.
+                    let observation_retry_at = if pass_failed {
+                        Some(tokio::time::Instant::now() + failure.failed())
+                    } else {
                         failure.succeeded();
-                    }
+                        None
+                    };
                     // Mail cannot be delivered until native observation succeeds. Its
                     // expired retry clock must not spin while that observation is failing.
                     // Paced mail stays pending and wakes this loop when its gap ends.
                     let paced = pace_at.filter(|_| job.mail_pending.load(Ordering::Acquire));
                     let next = [
                         observation_retry_at.or(mail_retry.at),
+                        approval_retry_at,
                         capability_retry_at,
                         paced,
                         nudge_at,
@@ -79,7 +89,7 @@ impl LaunchCoordinator {
                     .into_iter()
                     .flatten()
                     .min();
-                    monitor_wake(&wake.event, next).await;
+                    monitor_wake_pinned(changed, next).await;
                 }
             }
         }
@@ -91,7 +101,6 @@ impl LaunchCoordinator {
         job: &Arc<Job>,
         mail_retry: &mut MailRetry,
         observation_failed: &mut bool,
-        failure: &mut se_types::Backoff,
     ) -> Pass {
         let mut state = job.state.lock().await;
         if state.custody.released {
@@ -118,12 +127,11 @@ impl LaunchCoordinator {
             return Pass::Done;
         }
         if state.launch.recover_provider {
-            return Pass::RetrySoon(state.wake.clone());
+            return Pass::RetrySoon;
         }
         let capability_retry_at = self.maintain_grapt_capability(&state, &deadline).await;
-        let observation_retry_at = self
-            .maintain_capture(job, &mut state, &mut deadline, failure)
-            .await;
+        let (capture_failed, approval_retry_at) =
+            self.maintain_capture(job, &mut state, &mut deadline).await;
         // Capture and mail each have a bounded maintenance window.
         // Release between them so an already queued stop acquires the
         // agent before another window starts; accepted work is joined.
@@ -147,13 +155,13 @@ impl LaunchCoordinator {
                 {
                     Pass::Done
                 } else {
-                    Pass::RetrySoon(state.wake.clone())
+                    Pass::RetrySoon
                 }
             }
             Ok(_) => {
                 match self.maybe_stop_one_shot(&mut state, job, &deadline).await {
                     StopOutcome::Settled => return Pass::Done,
-                    StopOutcome::RetrySoon => return Pass::RetrySoon(state.wake.clone()),
+                    StopOutcome::RetrySoon => return Pass::RetrySoon,
                     StopOutcome::NotNeeded => {}
                 }
                 #[cfg(unix)]
@@ -162,14 +170,14 @@ impl LaunchCoordinator {
                     .await
                 {
                     StopOutcome::Settled => return Pass::Done,
-                    StopOutcome::RetrySoon => return Pass::RetrySoon(state.wake.clone()),
+                    StopOutcome::RetrySoon => return Pass::RetrySoon,
                     StopOutcome::NotNeeded => {}
                 }
                 let pace_at = self.mail_pass(job, &mut state, mail_retry, &deadline).await;
                 let nudge_at = self.nudge(&mut state, job, &deadline).await;
                 Pass::Wait {
-                    wake: state.wake.clone(),
-                    observation_retry_at,
+                    observation_failed: capture_failed,
+                    approval_retry_at,
                     capability_retry_at,
                     pace_at,
                     nudge_at,
@@ -184,8 +192,8 @@ impl LaunchCoordinator {
                 *observation_failed = true;
                 state.cleanup.failure = Some(error.body);
                 Pass::Wait {
-                    wake: state.wake.clone(),
-                    observation_retry_at: Some(tokio::time::Instant::now() + failure.failed()),
+                    observation_failed: true,
+                    approval_retry_at,
                     capability_retry_at,
                     pace_at: None,
                     nudge_at: None,
@@ -223,7 +231,7 @@ impl LaunchCoordinator {
                 state.cleanup.failure = Some(error.body);
                 // Retain the original lifecycle and release its lock
                 // between bounded cleanup attempts. Never replay input.
-                Pass::RetrySoon(state.wake.clone())
+                Pass::RetrySoon
             }
         })
     }
@@ -234,11 +242,10 @@ impl LaunchCoordinator {
         job: &Job,
         state: &mut owned::Work,
         deadline: &mut Deadline,
-        failure: &mut se_types::Backoff,
-    ) -> Option<tokio::time::Instant> {
+    ) -> (bool, Option<tokio::time::Instant>) {
         if let Err(error) = self.report_codex_capture_overflow(state).await {
             state.cleanup.failure = Some(error.body);
-            return Some(tokio::time::Instant::now() + failure.failed());
+            return (true, None);
         }
         let mut capture_pending = job.capture_pending.swap(false, Ordering::AcqRel);
         if let Some(binding) = &state.binding {
@@ -294,7 +301,7 @@ impl LaunchCoordinator {
                 state.cleanup.failure = Some(error.body);
             }
         }
-        approval_retry
+        (false, approval_retry)
     }
     /// Single shared owned-scope stop + finish teardown helper used by both
     /// one-shot completion and attended PTY viewer disconnect.
@@ -475,14 +482,16 @@ impl LaunchCoordinator {
     }
 }
 
-async fn monitor_wake(wake: &tokio::sync::Notify, retry_at: Option<tokio::time::Instant>) {
+async fn monitor_wake_pinned(
+    mut changed: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    retry_at: Option<tokio::time::Instant>,
+) {
     let Some(at) = retry_at else {
-        return wake.notified().await;
+        return changed.await;
     };
     use std::{future::Future, task::Poll};
-    let changed = wake.notified();
     let delayed = tokio::time::sleep_until(at);
-    tokio::pin!(changed, delayed);
+    tokio::pin!(delayed);
     std::future::poll_fn(|cx| {
         if changed.as_mut().poll(cx).is_ready() {
             return Poll::Ready(());
@@ -490,6 +499,14 @@ async fn monitor_wake(wake: &tokio::sync::Notify, retry_at: Option<tokio::time::
         delayed.as_mut().poll(cx)
     })
     .await;
+}
+
+#[cfg(test)]
+async fn monitor_wake(wake: &tokio::sync::Notify, retry_at: Option<tokio::time::Instant>) {
+    let changed = wake.notified();
+    tokio::pin!(changed);
+    changed.as_mut().enable();
+    monitor_wake_pinned(changed, retry_at).await;
 }
 
 #[cfg(test)]

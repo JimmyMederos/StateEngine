@@ -211,3 +211,22 @@ fn one_page_larger_than_the_limit_is_refused() -> Check {
     d.close()?;
     Ok(())
 }
+
+/// Protects: an immediate idempotent replay of a previously committed full
+/// return-mail page returns `CommitState::Replayed` instead of failing with
+/// `MessageRateOverCap`.
+#[test]
+fn replaying_a_full_return_page_returns_replayed_instead_of_rate_over_cap() -> Check {
+    let f = Fixture::new()?;
+    let (mut d, lease) = f.direct()?;
+    let route = contact(&f, &mut d, &lease)?;
+    let full = usize::try_from(DIRECT_MESSAGE_LIMIT)?;
+    let first_commit = d.append(page(&f, &route, full, "first")?, &*lease)?;
+    assert_eq!(first_commit.state, CommitState::Committed);
+
+    let replayed = d.append(page(&f, &route, full, "first")?, &*lease)?;
+    assert_eq!(replayed.state, CommitState::Replayed);
+    assert_eq!(received(&f, &mut d)?, full);
+    d.close()?;
+    Ok(())
+}

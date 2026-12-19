@@ -325,15 +325,39 @@ fn insert_cached(stamp: ImageKey, digest: Sha256, self_mapped: bool) -> IpcNativ
 #[cfg(all(test, unix))]
 mod open_tests {
     use super::*;
-    use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+    use std::{
+        ffi::CString,
+        os::unix::ffi::{OsStrExt, OsStringExt},
+        sync::mpsc,
+        time::Duration,
+    };
 
     /// Base behavior blocked in open(2) until a writer appeared, so a FIFO at
     /// a selected image path hung the peer check before its file-type test.
     #[test]
     fn a_fifo_at_an_image_path_is_refused_without_blocking() -> std::io::Result<()> {
-        let root = std::env::temp_dir().join(format!("se-image-fifo-{}", std::process::id()));
-        std::fs::create_dir_all(&root)?;
-        let fifo = root.join("peer");
+        struct PrivateDir(std::path::PathBuf);
+        impl Drop for PrivateDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut template = std::env::temp_dir()
+            .join("se-image-fifo-XXXXXX")
+            .into_os_string()
+            .into_vec();
+        template.push(0);
+        // SAFETY: `template` is a NUL-terminated mutable buffer owned for this call;
+        // `mkdtemp` creates an exclusive 0700 directory in place and returns NULL on failure.
+        let created = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        if created.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        template.pop();
+        let root = PrivateDir(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            template,
+        )));
+        let fifo = root.0.join("peer");
         let name = CString::new(fifo.as_os_str().as_bytes())?;
         // SAFETY: a NUL-terminated path owned for the call; mkfifo only reads it.
         if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
@@ -351,7 +375,7 @@ mod open_tests {
         let outcome = receiver
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| std::io::Error::other("opening a FIFO image blocked"))?;
-        std::fs::remove_dir_all(&root)?;
+        drop(root);
         assert!(matches!(outcome, Ok(Err(IpcNativeErrorCode::Unreadable))));
         Ok(())
     }

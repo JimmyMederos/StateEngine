@@ -272,6 +272,7 @@ impl<H: HostPort> Coordinator<'_, H> {
                 ],
                 cwd: profile.clone(),
                 policy,
+                withhold_ssh_agent: true,
                 input: Some(credential),
             },
             deadline,

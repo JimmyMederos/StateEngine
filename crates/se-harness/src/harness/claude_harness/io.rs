@@ -187,7 +187,18 @@ async fn probe_output(
     let run_until = until - (timeout / 10).min(Duration::from_millis(500));
     let mut process = tokio::process::Command::from(se_proc::background_command(command));
     if let Some(environment) = environment {
-        process.env_clear().envs(environment.iter().cloned());
+        process.env_clear().envs(
+            environment
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case(crate::SSH_AGENT_SOCKET))
+                .cloned(),
+        );
+    } else {
+        for (k, _) in std::env::vars_os() {
+            if k.eq_ignore_ascii_case(crate::SSH_AGENT_SOCKET) {
+                process.env_remove(k);
+            }
+        }
     }
     let unreadable = |e: std::io::Error| se_core::scope::unreadable(subject, &e.to_string());
     let mut child = crate::child_io::spawn(

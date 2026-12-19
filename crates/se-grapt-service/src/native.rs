@@ -15,6 +15,7 @@ pub struct AuxiliaryLaunch {
     pub arguments: Vec<OsString>,
     pub cwd: PathBuf,
     pub policy: se_proc::LaunchPolicy,
+    pub withhold_ssh_agent: bool,
     pub input: Option<se_types::Secret>,
 }
 
@@ -148,13 +149,16 @@ impl<H: HostPort> Coordinator<'_, H> {
             arguments,
             cwd,
             policy,
+            withhold_ssh_agent,
             input,
         } = launch;
+        let withhold_ssh_agent =
+            withhold_ssh_agent || matches!(policy.writes, se_proc::WritePolicy::ReadOnly { .. });
         let reservation = self
             .reserve_grapt_auxiliary(service, auxiliary, deadline)
             .await?;
         let environment = self
-            .grapt_auxiliary_environment(service, auxiliary, deadline)
+            .grapt_auxiliary_environment(service, auxiliary, withhold_ssh_agent, deadline)
             .await?;
         let image_path = executable.original_path().to_owned();
         let spec = se_proc::LaunchSpec {
@@ -248,9 +252,11 @@ impl<H: HostPort> Coordinator<'_, H> {
         &self,
         service: &Service,
         auxiliary: Auxiliary,
+        withhold_ssh_agent: bool,
         deadline: &Deadline,
     ) -> Result<Vec<(OsString, OsString)>> {
         let mut environment = se_harness::grapt_process::provider_environment();
+        strip_ssh_agent(&mut environment, withhold_ssh_agent);
         let scratch = service
             .journal
             .profile
@@ -517,5 +523,30 @@ impl<H: HostPort> Coordinator<'_, H> {
                 .await?;
         }
         Ok(())
+    }
+}
+
+fn strip_ssh_agent(environment: &mut Vec<(OsString, OsString)>, withhold: bool) {
+    if withhold {
+        environment.retain(|(key, _)| !key.eq_ignore_ascii_case(se_harness::SSH_AGENT_SOCKET));
+    }
+}
+
+#[cfg(test)]
+mod ssh_agent_tests {
+    use super::*;
+
+    #[test]
+    fn locked_grapt_auxiliary_environment_strips_every_ssh_agent_spelling() {
+        let mut env = vec![
+            (OsString::from("SSH_AUTH_SOCK"), OsString::from("/sock-1")),
+            (OsString::from("ssh_auth_sock"), OsString::from("/sock-2")),
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+        ];
+        strip_ssh_agent(&mut env, true);
+        assert_eq!(
+            env,
+            vec![(OsString::from("PATH"), OsString::from("/usr/bin"))]
+        );
     }
 }
