@@ -5,7 +5,7 @@
 //!   and sets `reasoning-effort` via `session/set_config_option`
 //! - fails closed on absent, ambiguous, malformed, non-select, extra-mode, reverted, or rejected
 //!   options and on runtime drift of either `permission` or `execution-environment`
-//! - skips enforcement under named bypass (`NeverAsk`) and honors configured `amp` precedence
+//! - enforces `execution-environment = "local"` even under `full`/named bypass (`NeverAsk`) and honors configured `amp` precedence
 #![cfg(feature = "listener")]
 
 #[path = "support/acp_fake_io.rs"]
@@ -847,5 +847,104 @@ async fn amp_bypass_profile_and_configured_precedence() -> Check {
         }
     }))?;
     assert_eq!(open2.await??, "S-prec-ok");
+    Ok(())
+}
+
+#[tokio::test]
+async fn amp_rejects_negotiating_mode_update_and_conflicting_required_mode() -> Check {
+    // 1. Streamed current_mode_update("orb") during negotiation must fail closed even if a clean
+    //    configOptions response follows immediately.
+    let (_g1, cwd1) = temp_workspace("neg-orb")?;
+    let (io1, s1) = init_amp_with(default_policy(), "amp-acp", json!([]), true).await?;
+    let open1 = spawn_amp_open(&s1, &cwd1);
+    let req1 = io1.write(1).await?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "S-neg",
+            "update": {"sessionUpdate": "current_mode_update", "currentModeId": "orb"}
+        }
+    }))?;
+    io1.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req1["id"],
+        "result": {
+            "sessionId": "S-neg",
+            "configOptions": amp_config_options("local", "default", "default", "auto")
+        }
+    }))?;
+    let err1 = open1
+        .await?
+        .err()
+        .ok_or("expected negotiating current_mode_update refusal")?;
+    assert!(
+        err1.body.message().contains("conflicting mode") && err1.body.message().contains("orb"),
+        "expected negotiating orb conflict error, got: {}",
+        err1.body.message()
+    );
+
+    // 2. Under AmpLocalOnly (NeverAsk), a configured required_mode="orb" acknowledged without
+    //    configOptions on an adapter advertising only execution-environment="local" must fail closed
+    //    with AmpLocalOnly recovery guidance (not suggesting bypass).
+    let (_g2, cwd2) = temp_workspace("req-orb")?;
+    let (io2, s2) = init_amp_with(PermissionPolicy::NeverAsk, "amp-acp", json!([]), true).await?;
+    let open2 = tokio::spawn({
+        let s2 = Arc::clone(&s2);
+        let cwd2 = cwd2.clone();
+        async move {
+            s2.open_with_request(
+                OpenRequest {
+                    cwd: &cwd2,
+                    mcp_servers: Vec::new(),
+                    previous: None,
+                    required_mode: "orb",
+                    unadvertised_http_mcp: false,
+                    auth_method: OpenAuth::None,
+                },
+                cx()?,
+            )
+            .await
+        }
+    });
+    let req2 = io2.write(1).await?;
+    io2.emit(json!({
+        "jsonrpc": "2.0",
+        "id": req2["id"],
+        "result": {
+            "sessionId": "S-req-orb",
+            "modes": {
+                "currentModeId": "local",
+                "availableModes": [
+                    {"id": "local", "name": "Local"},
+                    {"id": "orb", "name": "Orb"}
+                ]
+            },
+            "configOptions": [{
+                "type": "select",
+                "id": "execution-environment",
+                "category": "mode",
+                "currentValue": "local",
+                "options": [
+                    {"value": "local", "name": "Local"},
+                    {"value": "orb", "name": "Orb"}
+                ]
+            }]
+        }
+    }))?;
+    let set_mode = io2.write(2).await?;
+    assert_eq!(set_mode["method"], "session/set_mode");
+    assert_eq!(set_mode["params"]["modeId"], "orb");
+    io2.emit(json!({"jsonrpc": "2.0", "id": set_mode["id"], "result": {}}))?;
+    let err2 = open2
+        .await?
+        .err()
+        .ok_or("expected required_mode=orb refusal under AmpLocalOnly")?;
+    assert!(
+        err2.body.message().contains("orb")
+            && !err2.body.message().contains("named bypass profile"),
+        "expected AmpLocalOnly required_mode refusal without bypass suggestion, got: {}",
+        err2.body.message()
+    );
     Ok(())
 }

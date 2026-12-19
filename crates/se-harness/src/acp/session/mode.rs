@@ -212,7 +212,20 @@ fn observe_mirror_value(state: &mut State, mirror: ModeMirror, value: Option<&st
 }
 
 pub(super) fn update_mode(state: &mut State, update: &Value) -> Result<()> {
-    observe_mode(state, update.get("currentModeId").and_then(Value::as_str))
+    let mode = update.get("currentModeId").and_then(Value::as_str);
+    if let (
+        ManualPermissionsPolicy::Negotiating(
+            kind @ (ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly),
+        ),
+        Some(m),
+    ) = (state.manual_permissions, mode)
+        && crate::acp::config_options::is_amp_conflicting_mode(kind, m)
+    {
+        return Err(mode_err(format!(
+            "Amp emitted conflicting mode {m:?} during negotiation. {MODE_LAUNCH_RECOVERY}"
+        )));
+    }
+    observe_mode(state, mode)
 }
 
 pub(super) fn finish_mode_switch(

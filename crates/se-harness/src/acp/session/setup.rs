@@ -420,10 +420,19 @@ impl Session {
                 drop(state);
                 return Err(self.fail_and_return(err));
             }
+            if matches!(
+                kind,
+                ManualApprovalKind::AmpLocalDefault | ManualApprovalKind::AmpLocalOnly
+            ) && let Err(err) = co::reject_amp_conflicting_mode(kind, required_mode, None)
+            {
+                drop(state);
+                return Err(self.fail_and_return(err));
+            }
             let slot = state.manual_approval.clone();
             match co::plan_manual_approval_open(kind, &mut state.manual_permissions, &slot) {
                 Ok(switches) => {
                     if switches.is_empty()
+                        && kind != ManualApprovalKind::CopilotAllowAll
                         && let Err(err) = check_manual_approval_mode(kind, &state, required_mode)
                     {
                         drop(state);
