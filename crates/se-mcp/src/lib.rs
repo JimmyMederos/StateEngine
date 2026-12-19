@@ -310,7 +310,8 @@ fn initialize(
     // cause (the file itself, or the configuration or project read), never dropped.
     let project = project.unwrap_or_else(|error| {
         Some(format!(
-            "This project's instructions could not be loaded: {error}. Tell the Owner."
+            "This project's instructions could not be loaded: {}. Tell the Owner.",
+            se_types::terminal::line(&error.to_string())
         ))
     });
     let prompt = crate::prompt::seat_operating_prompt_with_identity(atlas_enabled, identity);

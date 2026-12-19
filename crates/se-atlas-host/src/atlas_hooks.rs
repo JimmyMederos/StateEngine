@@ -74,6 +74,11 @@ fn encode(text: &str) -> Option<String> {
     }
     String::from_utf8(output).ok()
 }
+/// Repository names and paths reach the model as prose: escape controls,
+/// BiDi and invisible characters so they cannot hide or reorder context.
+fn shown(value: &str) -> std::borrow::Cow<'_, str> {
+    se_types::terminal::line(value)
+}
 fn add(text: &mut String, line: String) {
     let next = format!("{text}\n{line}");
     if encode(&next).is_some() {
@@ -91,13 +96,15 @@ fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<O
     };
     let mut text = format!(
         "Atlas indexed context (sample): definition {} {}:{}",
-        found.name, found.path, found.line
+        shown(&found.name),
+        shown(&found.path),
+        found.line
     );
     if counted {
         linked(&mut text, found.mentions);
     }
     for caller in found.callers {
-        add(&mut text, format!("caller {caller}"));
+        add(&mut text, format!("caller {}", shown(&caller)));
     }
     Ok(encode(&text))
 }
@@ -117,12 +124,12 @@ fn outline(
     let Some(found) = engine.hook_outline(&relative, hook)? else {
         return Ok(None);
     };
-    let mut text = format!("Atlas outline (sample): {}", found.path);
+    let mut text = format!("Atlas outline (sample): {}", shown(&found.path));
     if counted {
         linked(&mut text, found.mentions);
     }
     for (name, line) in found.symbols {
-        add(&mut text, format!("{name}:{line}"));
+        add(&mut text, format!("{}:{line}", shown(&name)));
     }
     Ok(encode(&text))
 }

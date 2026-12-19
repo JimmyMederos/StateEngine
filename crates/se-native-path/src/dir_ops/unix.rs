@@ -223,8 +223,14 @@ impl DirHandle {
                 }
                 break Ok(());
             }
-            // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string.
-            let cstr = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            // `dirent` records are variable length: the kernel may hand back a
+            // record shorter than the declared `d_name` array, so no reference
+            // to the struct or the array is formed; only a raw field address.
+            // SAFETY: `entry` is non-null and live until the next readdir on
+            // `dirp`; `addr_of!` projects the field without materializing a
+            // reference, and readdir guarantees `d_name` is NUL-terminated
+            // within the record.
+            let cstr = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) };
             let bytes = cstr.to_bytes();
             if bytes == b"." || bytes == b".." {
                 continue;

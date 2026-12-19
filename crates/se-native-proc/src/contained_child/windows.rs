@@ -13,7 +13,6 @@ use windows_sys::Win32::{
         CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
         SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
-    Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     },
@@ -137,44 +136,55 @@ impl KillerState {
     }
 }
 
-fn create_inheritable_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        bInheritHandle: 1,
-    };
+/// Both ends are born non-inheritable. Another thread's spawn that inherits
+/// every inheritable handle (for example `std::process::Command`) must never
+/// capture a write end, or the parent's reader would wait on that unrelated
+/// child for EOF. Only the child-side ends become inheritable, and only for
+/// the `CreateProcessW` window (see `allow_inheritance`).
+fn create_private_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let mut read_raw = ptr::null_mut();
     let mut write_raw = ptr::null_mut();
-    // SAFETY: `CreatePipe` writes two valid handles on success.
-    if unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, 0) } == 0 {
+    // SAFETY: `CreatePipe` writes two valid handles on success; null security
+    // attributes create both ends non-inheritable from birth.
+    if unsafe { CreatePipe(&mut read_raw, &mut write_raw, ptr::null(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: Both raw handles were just created and uniquely owned.
     let read = unsafe { OwnedHandle::from_raw_handle(read_raw) };
     // SAFETY: Both raw handles were just created and uniquely owned.
     let write = unsafe { OwnedHandle::from_raw_handle(write_raw) };
-    // Parent's read end must NOT be inherited by the child.
-    // SAFETY: `read` is a live pipe handle.
-    if unsafe { SetHandleInformation(read.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
     Ok((read, write))
 }
 
-fn open_nul_inheritable() -> io::Result<OwnedHandle> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        bInheritHandle: 1,
-    };
+/// Marks one child-side handle inheritable immediately before creation. The
+/// caller closes it right after `CreateProcessW`, success or failure, so the
+/// inheritable window spans only the native creation call.
+fn allow_inheritance(handle: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: `handle` is a live, uniquely owned handle-table entry; only its
+    // inheritance flag changes, not its rights or lifetime.
+    if unsafe {
+        SetHandleInformation(
+            handle.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_private_nul() -> io::Result<OwnedHandle> {
     let nul: Vec<u16> = "NUL\0".encode_utf16().collect();
-    // SAFETY: `nul` is NUL-terminated and `sa` is valid for this call.
+    // SAFETY: `nul` is NUL-terminated; null security attributes create a
+    // non-inheritable handle (see `create_private_pipe`).
     let raw = unsafe {
         CreateFileW(
             nul.as_ptr(),
             windows_sys::Win32::Foundation::GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &sa,
+            ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             ptr::null_mut(),
@@ -257,9 +267,9 @@ impl Inner {
     pub(super) fn spawn(spec: ContainedChildSpec) -> io::Result<(Self, File, File)> {
         refuse_batch_script(&spec.command)?;
         let job = Arc::new(JobGuard::create_kill_on_close()?);
-        let stdin_nul = open_nul_inheritable()?;
-        let (stdout_read, stdout_write) = create_inheritable_pipe()?;
-        let (stderr_read, stderr_write) = create_inheritable_pipe()?;
+        let stdin_nul = open_private_nul()?;
+        let (stdout_read, stdout_write) = create_private_pipe()?;
+        let (stderr_read, stderr_write) = create_private_pipe()?;
 
         let cmdline = build_win_cmdline(&spec.command, &spec.args);
         let env_block = environment_block(&build_sanitized_env(&spec.env));
@@ -335,6 +345,11 @@ impl Inner {
                 Ok(())
             }
         };
+        // HANDLE_LIST requires inheritable entries. Flip only the child-side
+        // ends, as late as possible; they are closed right after creation.
+        for child_side in [&stdin_nul, &stdout_write, &stderr_write] {
+            allow_inheritance(child_side)?;
+        }
         let creation = match create(flags | CREATE_BREAKAWAY_FROM_JOB, &mut pi) {
             Err(cause) if cause.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
                 create(flags, &mut pi)

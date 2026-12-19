@@ -71,7 +71,13 @@ pub fn write_native(
         ));
     }
     if let Some(failure) = &result.failure {
-        writeln!(diagnostic, "capture failed: {failure}")?;
+        // The provider shows hook stderr in its terminal; a failure can name
+        // repository paths or far-origin text.
+        writeln!(
+            diagnostic,
+            "capture failed: {}",
+            se_types::terminal::line(&failure.to_string())
+        )?;
     } else if matches!(
         result.captured,
         se_types::Read::Unreadable { .. } | se_types::Read::Unknown { .. }

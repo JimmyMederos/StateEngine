@@ -218,8 +218,22 @@ pub fn commit(path: &Path, planned: Planned) -> Result<bool> {
 /// Separate witnessed outcomes for one provider's settings edit and registration revocation.
 #[cfg_attr(not(feature = "listener"), allow(dead_code))]
 pub(crate) struct UninstallSteps {
-    pub settings_edited: Option<PathBuf>,
+    /// `None` without an adoption registration: nothing was journaled or read.
+    pub settings: Option<SettingsRead>,
     pub registration_revoked: Option<PathBuf>,
+}
+/// The journaled provider settings one uninstall read, and what it found
+/// there. An unreadable file is an `UninstallFailure`, never one of these.
+pub(crate) struct SettingsRead {
+    pub path: PathBuf,
+    pub hooks: JournaledHooks,
+}
+/// Absent and removed stay distinct facts.
+pub(crate) enum JournaledHooks {
+    /// No journaled entry remained; nothing was written.
+    AlreadyAbsent,
+    /// Journaled entries were removed and the exact new bytes were read back.
+    Removed,
 }
 /// Failure during one provider's uninstall, preserving any achieved settings
 /// edit and naming the exact path where the refusal occurred.
@@ -234,7 +248,17 @@ pub fn uninstall(home: &Path) -> Result<Vec<PathBuf>> {
 }
 pub fn uninstall_for(home: &Path, kind: Kind) -> Result<Vec<PathBuf>> {
     match uninstall_steps(home, kind) {
-        Ok(steps) => Ok(steps.settings_edited.into_iter().collect()),
+        Ok(steps) => Ok(match steps.settings {
+            Some(SettingsRead {
+                path,
+                hooks: JournaledHooks::Removed,
+            }) => vec![path],
+            Some(SettingsRead {
+                hooks: JournaledHooks::AlreadyAbsent,
+                ..
+            })
+            | None => Vec::new(),
+        }),
         Err(failure) => Err(failure.error),
     }
 }
@@ -303,7 +327,7 @@ pub(crate) fn uninstall_steps(
     })?
     else {
         return Ok(UninstallSteps {
-            settings_edited: None,
+            settings: None,
             registration_revoked: None,
         });
     };
@@ -321,8 +345,7 @@ pub(crate) fn uninstall_steps(
         error,
     })?;
     let (changed, edits) = remove_registered_entries(&mut document, &registration);
-    let mut settings_edited = None;
-    if changed {
+    let hooks = if changed {
         let write_result = (|| -> Result<()> {
             if let Some(pin) = &pin {
                 writable(&path, pin)?;
@@ -345,11 +368,17 @@ pub(crate) fn uninstall_steps(
                 error,
             });
         }
-        settings_edited = Some(path);
-    }
+        JournaledHooks::Removed
+    } else {
+        JournaledHooks::AlreadyAbsent
+    };
     // Revocation is independent of edited hooks: an edited command can remain
     // in the provider, but without this registration it is an inert success.
     if let Err(error) = super::remove_for(home, kind) {
+        let settings_edited = match hooks {
+            JournaledHooks::Removed => Some(path),
+            JournaledHooks::AlreadyAbsent => None,
+        };
         return Err(UninstallFailure {
             settings_edited,
             failed_path: journal,
@@ -357,7 +386,7 @@ pub(crate) fn uninstall_steps(
         });
     }
     Ok(UninstallSteps {
-        settings_edited,
+        settings: Some(SettingsRead { path, hooks }),
         registration_revoked: Some(journal),
     })
 }

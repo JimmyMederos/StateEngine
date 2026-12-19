@@ -49,15 +49,21 @@ impl Cursor {
                     Err(error)
                 };
             }
-            // SAFETY: the OS supplies a NUL-terminated d_name in this live row.
-            let row = unsafe { &*entry };
-            // SAFETY: the kernel's d_name is NUL-terminated in this live row.
-            let native_name = unsafe { CStr::from_ptr(row.d_name.as_ptr()) };
+            // `dirent` records are variable length: the record may end before
+            // the declared `d_name` array does, so neither `&dirent` nor
+            // `&d_name` is ever formed; fields are reached by raw address.
+            // SAFETY: `entry` is non-null and live until the next readdir on
+            // this exclusively owned stream; `addr_of!` forms no reference, and
+            // readdir guarantees a NUL-terminated `d_name` inside the record.
+            let native_name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) };
+            // SAFETY: `d_type` precedes `d_name` at a fixed offset inside the
+            // same live record; read by value through its raw field address.
+            let d_type = unsafe { std::ptr::addr_of!((*entry).d_type).read() };
             let name = native_name.to_bytes();
             if name == b"." || name == b".." {
                 continue;
             }
-            let kind = match row.d_type {
+            let kind = match d_type {
                 libc::DT_REG => NativeSourceKind::File,
                 libc::DT_DIR => NativeSourceKind::Directory,
                 libc::DT_LNK => NativeSourceKind::Link,

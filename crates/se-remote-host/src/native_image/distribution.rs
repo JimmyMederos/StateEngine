@@ -48,7 +48,7 @@ pub(crate) async fn describe(destination: &str, distribution: &Path) -> Result<I
         }
     }
     let first_tail = probe.stderr_tail;
-    let (unix, platform) = (probe.success, probe.stdout);
+    let (unix, platform) = (probe.success, std::mem::take(&mut *probe.stdout));
     let platform = String::from_utf8(platform)
         .map_err(|_| unavailable("SSH platform response is not UTF-8"))?;
     let uname = platform.trim();
