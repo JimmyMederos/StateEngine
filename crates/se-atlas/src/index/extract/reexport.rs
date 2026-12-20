@@ -421,7 +421,13 @@ fn is_grouping_paren(before_open: &str) -> bool {
     let Some((word, after_dot)) = trailing_word(trimmed) else {
         return true;
     };
-    !after_dot && is_expr_prefix_keyword(word)
+    if after_dot {
+        return false;
+    }
+    if is_expr_prefix_keyword(word) {
+        return true;
+    }
+    word == "of" && is_for_of_header(&trimmed[..trimmed.len() - word.len()])
 }
 
 fn is_expr_prefix_keyword(word: &str) -> bool {
@@ -493,21 +499,56 @@ fn is_control_header_close(trimmed: &str) -> bool {
     false
 }
 
+fn is_for_of_header(before_of: &str) -> bool {
+    let mut depth = 0usize;
+    let mut open_at = None;
+    for (i, b) in before_of.bytes().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                open_at = Some(i);
+                break;
+            }
+            b';' | b'{' | b'}' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    let Some(open) = open_at else {
+        return false;
+    };
+    let head = before_of[..open].trim_end();
+    match trailing_word(head) {
+        Some(("for", false)) => true,
+        Some(("await", false)) => {
+            let before_await = head[..head.len() - "await".len()].trim_end();
+            matches!(trailing_word(before_await), Some(("for", false)))
+        }
+        _ => false,
+    }
+}
+
 fn is_ts_type_args(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
-    let mut depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut open_at = None;
     let mut i = bytes.len();
     while i > 0 {
         i -= 1;
         match bytes[i] {
+            b')' => paren_depth += 1,
+            b'(' if paren_depth > 0 => paren_depth -= 1,
+            b'(' => return false,
+            _ if paren_depth > 0 => {}
             b'>' if i > 0 && bytes[i - 1] == b'=' => {
                 i -= 1;
             }
-            b'>' => depth += 1,
+            b'>' => angle_depth += 1,
+            b'<' if i > 0 && bytes[i - 1] == b'<' => return false,
             b'<' => {
-                depth -= 1;
-                if depth == 0 {
+                angle_depth -= 1;
+                if angle_depth == 0 {
                     open_at = Some(i);
                     break;
                 }

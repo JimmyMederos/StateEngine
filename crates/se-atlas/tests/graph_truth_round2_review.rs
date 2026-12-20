@@ -579,6 +579,14 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/of_generic_wrap_dynamic.ts",
         "declare function of<T>(x: T): { default(): number };\nexport async function run() { return of<unknown>(await import('../barrel/index')).default(); }\n",
     ),
+    (
+        "src/app/shift_expr_dynamic.ts",
+        "export async function run(mask: number, bits: number) { return mask << bits >> (await import('../barrel/index')).default(); }\n",
+    ),
+    (
+        "src/app/for_of_dynamic.ts",
+        "export async function run() { for (const x of (await import('../barrel/index')).default()) { void x; } }\n",
+    ),
 ];
 
 const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
@@ -594,6 +602,8 @@ const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
     "src/app/multiline_dynamic_default.ts",
     "src/app/if_guard_dynamic.ts",
     "src/app/dynamic_default_value_ref.ts",
+    "src/app/shift_expr_dynamic.ts",
+    "src/app/for_of_dynamic.ts",
     "src/app/dollar_alias.ts",
 ];
 
