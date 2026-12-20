@@ -295,7 +295,7 @@ fn scan_candidate(
                     None => (name.as_str(), MemberFilter::Any),
                     Some(rest) => match rest.split_once('.') {
                         Some((recv, member)) => (member, MemberFilter::Receiver(recv)),
-                        None => (rest, MemberFilter::AnyDot),
+                        None => (rest, MemberFilter::Receiver("")),
                     },
                 };
                 let exact = ctx.is_symbol || scan.bytes().any(|b| b.is_ascii_uppercase());

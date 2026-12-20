@@ -25,9 +25,8 @@ pub(crate) enum TargetProfile {
 pub(crate) enum MemberFilter<'a> {
     /// Ordinary identifier match (member or standalone).
     Any,
-    /// Dot-member access on any receiver (e.g. dynamic `(await import(...)).default`).
-    AnyDot,
-    /// Dot-member access specifically on `receiver` (e.g. `mod.default`).
+    /// Dot-member access specifically on `receiver` (`""` for anonymous expressions
+    /// such as `(await import(...)).default`).
     Receiver(&'a str),
 }
 
@@ -132,18 +131,10 @@ fn symbol_line(
     for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
         let dot_receiver = dot_receiver_before(before, prev_dot_receiver, prev_end_ident);
-        match member_filter {
-            MemberFilter::Any => {}
-            MemberFilter::AnyDot => {
-                if dot_receiver.is_none() {
-                    continue;
-                }
-            }
-            MemberFilter::Receiver(want) => {
-                if dot_receiver != Some(want) {
-                    continue;
-                }
-            }
+        if let MemberFilter::Receiver(want) = member_filter
+            && dot_receiver != Some(want)
+        {
+            continue;
         }
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {

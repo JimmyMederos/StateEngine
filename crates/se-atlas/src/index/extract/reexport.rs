@@ -266,6 +266,62 @@ pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
     spec
 }
 
+/// Parse the local module binding (if un-chained) for a dynamic `import()` / `require()` call.
+pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usize) -> ReexportSpec {
+    let mut spec = ReexportSpec {
+        dynamic_import: true,
+        ..ReexportSpec::default()
+    };
+    let mut before = masked[..call_at].trim_end();
+    let mut stripped_parens = 0usize;
+    loop {
+        if let Some(rest) = before.strip_suffix('(') {
+            stripped_parens += 1;
+            before = rest.trim_end();
+        } else if let Some(rest) = before.strip_suffix("await").filter(|r| {
+            r.as_bytes()
+                .last()
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$'))
+        }) {
+            before = rest.trim_end();
+        } else {
+            break;
+        }
+    }
+    let Some(lhs) = before
+        .strip_suffix('=')
+        .filter(|p| !p.ends_with(['=', '!', '<', '>']))
+    else {
+        return spec;
+    };
+    let Some(close_call) = masked[quote..].find(')') else {
+        return spec;
+    };
+    let mut after = masked[quote + close_call + 1..].trim_start();
+    for _ in 0..stripped_parens {
+        let Some(rest) = after.strip_prefix(')') else {
+            return spec;
+        };
+        after = rest.trim_start();
+    }
+    if after.starts_with(['.', '?', '(', '[']) {
+        return spec;
+    }
+    let lhs = lhs.trim_end();
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let id_start = lhs
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_id(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let ident = &lhs[id_start..];
+    if !ident.is_empty() && ident != "default" {
+        spec.import_defaults.push(ident.to_owned());
+        spec.import_namespaces.push(ident.to_owned());
+    }
+    spec
+}
+
 fn parse_js_specifier(raw: &str) -> Option<(String, String)> {
     let mut item = raw.trim();
     if item.is_empty() {

@@ -201,21 +201,26 @@ impl<'a> WalkBounds<'a> {
     }
 }
 
-/// Files holding the lowercase token of `name`, cached by lowercase spelling.
+/// Files holding `name` in `vocab` (exact case for synthetic `.`-prefixed
+/// member tokens, lowercase for ordinary identifier tokens).
 pub(crate) fn cached_postings<'c>(
     snapshot: &ReadSnapshot<'_>,
     cache: &'c mut HashMap<String, HashSet<i64>>,
     name: &str,
 ) -> Result<&'c HashSet<i64>> {
-    let lower = name.to_lowercase();
-    if !cache.contains_key(&lower) {
+    let key = if name.starts_with('.') {
+        name.to_owned()
+    } else {
+        name.to_lowercase()
+    };
+    if !cache.contains_key(&key) {
         let mut files = HashSet::new();
-        if let Some(token) = snapshot.token_id(&lower)? {
+        if let Some(token) = snapshot.token_id(&key)? {
             files.extend(snapshot.read_postings(token)?.into_iter().map(|(f, _)| f));
         }
-        cache.insert(lower.clone(), files);
+        cache.insert(key.clone(), files);
     }
-    Ok(&cache[&lower])
+    Ok(&cache[&key])
 }
 
 /// Stopping metadata for bounded re-export walks.
@@ -323,7 +328,7 @@ impl ExportedBinding {
                 );
                 if is_dynamic || spec.dynamic_import {
                     out.push(SymbolMatch::direct(name.clone()));
-                    out.push(SymbolMatch::direct(".default"));
+                    out.push(SymbolMatch::direct("..default"));
                 }
                 out
             }

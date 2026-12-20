@@ -525,7 +525,11 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
     ),
     (
         "src/app/mixed_dynamic.ts",
-        "import '../barrel/index';\nexport async function run() { return (await import('../barrel/index')).default(); }\n",
+        "import '../barrel/index';\nimport * as b from '../other/mod';\nexport async function run() {\n  const x = (await import('../barrel/index')).default();\n  return x + b.default();\n}\n",
+    ),
+    (
+        "src/app/case_distinct_ns.ts",
+        "import * as a from '../barrel/index';\nimport * as A from '../other/mod';\nexport const c = A.default();\n",
     ),
     (
         "src/app/dollar_alias.ts",
@@ -586,6 +590,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         "src/app/unrelated_default_import.ts",
         "src/app/ns_unrelated.ts",
         "src/app/unrelated_ns_default.ts",
+        "src/app/case_distinct_ns.ts",
     ] {
         assert!(
             !impact.callers.items.iter().any(|c| c.path == excluded),
@@ -608,6 +613,23 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
             && !mixed.lines.iter().any(|l| l.text.contains("b.default()")),
         "refs must report only a.default(), not unrelated b.default(): {:?}",
         mixed.lines
+    );
+    let dyn_group = found_refs
+        .groups
+        .iter()
+        .find(|g| g.path == "src/app/mixed_dynamic.ts")
+        .ok_or("missing mixed_dynamic.ts ref group")?;
+    assert!(
+        dyn_group
+            .lines
+            .iter()
+            .any(|l| l.text.contains(").default()"))
+            && !dyn_group
+                .lines
+                .iter()
+                .any(|l| l.text.contains("b.default()")),
+        "dynamic import refs must report only ).default(), not unrelated b.default(): {:?}",
+        dyn_group.lines
     );
     Ok(())
 }

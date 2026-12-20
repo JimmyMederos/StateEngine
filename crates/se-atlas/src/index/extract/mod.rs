@@ -339,7 +339,6 @@ fn record_default_member_tokens(masked: &str, tokens: &mut HashMap<String, u32>)
         let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) else {
             continue;
         };
-        *tokens.entry(".default".to_owned()).or_insert(0) += 1;
         let prefix = after_dot.trim_end();
         let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
         let at = prefix
@@ -348,10 +347,10 @@ fn record_default_member_tokens(masked: &str, tokens: &mut HashMap<String, u32>)
             .find(|(_, c)| !is_id(*c))
             .map_or(0, |(i, c)| i + c.len_utf8());
         let recv = &prefix[at..];
-        if !recv.is_empty() && recv.len() + 9 <= tokens::MAX_TOKEN_BYTES {
-            *tokens
-                .entry(format!(".{}.default", recv.to_lowercase()))
-                .or_insert(0) += 1;
+        if recv.is_empty() {
+            *tokens.entry("..default".to_owned()).or_insert(0) += 1;
+        } else if recv.len() + 9 <= tokens::MAX_TOKEN_BYTES {
+            *tokens.entry(format!(".{recv}.default")).or_insert(0) += 1;
         }
     }
 }
