@@ -515,6 +515,22 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/ns_unrelated.ts",
         "import { ns } from '../ns_barrel/index';\nns.other();\nexport default 42;\n",
     ),
+    (
+        "src/app/unrelated_ns_default.ts",
+        "import * as a from '../barrel/index';\nimport * as b from '../other/mod';\nexport const u2 = b.default();\n",
+    ),
+    (
+        "src/app/mixed_ns_receivers.ts",
+        "import * as a from '../barrel/index';\nimport * as b from '../other/mod';\nexport const ok = a.default();\nexport const skip = b.default();\n",
+    ),
+    (
+        "src/app/mixed_dynamic.ts",
+        "import '../barrel/index';\nexport async function run() { return (await import('../barrel/index')).default(); }\n",
+    ),
+    (
+        "src/app/dollar_alias.ts",
+        "import { default as $draw } from '../barrel/index';\nexport const d2 = $draw();\n",
+    ),
 ];
 
 #[test]
@@ -532,6 +548,9 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         "src/app/explicit_import.ts",
         "src/app/multiline_import.ts",
         "src/app/ns_used.ts",
+        "src/app/mixed_ns_receivers.ts",
+        "src/app/mixed_dynamic.ts",
+        "src/app/dollar_alias.ts",
     ];
     for consumer in expected_consumers {
         assert!(
@@ -566,6 +585,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         "src/app/unrelated.ts",
         "src/app/unrelated_default_import.ts",
         "src/app/ns_unrelated.ts",
+        "src/app/unrelated_ns_default.ts",
     ] {
         assert!(
             !impact.callers.items.iter().any(|c| c.path == excluded),
@@ -578,6 +598,17 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
             found_refs.groups
         );
     }
+    let mixed = found_refs
+        .groups
+        .iter()
+        .find(|g| g.path == "src/app/mixed_ns_receivers.ts")
+        .ok_or("missing mixed_ns_receivers.ts ref group")?;
+    assert!(
+        mixed.lines.iter().any(|l| l.text.contains("a.default()"))
+            && !mixed.lines.iter().any(|l| l.text.contains("b.default()")),
+        "refs must report only a.default(), not unrelated b.default(): {:?}",
+        mixed.lines
+    );
     Ok(())
 }
 

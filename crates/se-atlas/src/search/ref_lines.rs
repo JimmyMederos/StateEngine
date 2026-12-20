@@ -21,9 +21,19 @@ pub(crate) enum TargetProfile {
     Value,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemberFilter<'a> {
+    /// Ordinary identifier match (member or standalone).
+    Any,
+    /// Dot-member access on any receiver (e.g. dynamic `(await import(...)).default`).
+    AnyDot,
+    /// Dot-member access specifically on `receiver` (e.g. `mod.default`).
+    Receiver(&'a str),
+}
+
 pub(crate) struct RefScanSpec<'a> {
-    /// Active `(name, case_exact, member_only)` spellings scanned in one pass.
-    pub names: &'a [(&'a str, bool, bool)],
+    /// Active `(name, case_exact, member_filter)` spellings scanned in one pass.
+    pub names: &'a [(&'a str, bool, MemberFilter<'a>)],
     pub profile: TargetProfile,
     pub declarations: &'a HashSet<(i64, u32)>,
     pub expected_qualifiers: &'a HashSet<String>,
@@ -39,7 +49,8 @@ pub(crate) fn scan_ref_file(
     mut emit: impl FnMut(u32, String, K),
 ) -> FileRead {
     let mut imp_block = None;
-    let mut prev_ended_dot = false;
+    let mut prev_dot_receiver: Option<String> = None;
+    let mut prev_end_ident: Option<String> = None;
     let mut locals: Vec<Vec<i32>> = vec![Vec::new(); spec.names.len()];
     let mut depth = 0i32;
     let is_file = spec.profile == TargetProfile::File;
@@ -66,11 +77,16 @@ pub(crate) fn scan_ref_file(
             }
         } else {
             let mut best = None;
-            for (&(name, case_exact, member_only), stack) in spec.names.iter().zip(&mut locals) {
+            for (&(name, case_exact, member_filter), stack) in spec.names.iter().zip(&mut locals) {
                 if let Some(k) = symbol_line(
                     code,
                     name,
-                    (case_exact, member_only, prev_ended_dot),
+                    (
+                        case_exact,
+                        member_filter,
+                        prev_dot_receiver.as_deref(),
+                        prev_end_ident.as_deref(),
+                    ),
                     (grammar, name_only, imp, depth, indent),
                     spec,
                     stack,
@@ -90,10 +106,7 @@ pub(crate) fn scan_ref_file(
                 }
             }
         }
-        let trimmed_code = code.trim_end();
-        if !trimmed_code.is_empty() {
-            prev_ended_dot = trimmed_code.ends_with('.') && !trimmed_code.ends_with("..");
-        }
+        update_line_tail(code.trim_end(), &mut prev_dot_receiver, &mut prev_end_ident);
         let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
             return false;
         };
@@ -105,7 +118,12 @@ pub(crate) fn scan_ref_file(
 fn symbol_line(
     code: &str,
     name: &str,
-    (case_exact, member_only, prev_ended_dot): (bool, bool, bool),
+    (case_exact, member_filter, prev_dot_receiver, prev_end_ident): (
+        bool,
+        MemberFilter<'_>,
+        Option<&str>,
+        Option<&str>,
+    ),
     (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
     spec: &RefScanSpec<'_>,
     locals: &mut Vec<i32>,
@@ -113,10 +131,19 @@ fn symbol_line(
     let (mut best, mut bound) = (None, None);
     for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
-        let dot_member = (before.ends_with('.') && !before.ends_with(".."))
-            || (before.is_empty() && prev_ended_dot);
-        if member_only && !dot_member {
-            continue;
+        let dot_receiver = dot_receiver_before(before, prev_dot_receiver, prev_end_ident);
+        match member_filter {
+            MemberFilter::Any => {}
+            MemberFilter::AnyDot => {
+                if dot_receiver.is_none() {
+                    continue;
+                }
+            }
+            MemberFilter::Receiver(want) => {
+                if dot_receiver != Some(want) {
+                    continue;
+                }
+            }
         }
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {
@@ -142,7 +169,10 @@ fn symbol_line(
             continue;
         }
         let sh = !locals.is_empty() || bound.is_some();
-        let use_before = if member_only && before.is_empty() && prev_ended_dot {
+        let use_before = if !matches!(member_filter, MemberFilter::Any)
+            && before.is_empty()
+            && prev_dot_receiver.is_some()
+        {
             "."
         } else {
             before
@@ -290,4 +320,50 @@ fn prev_ident(text: &str) -> &str {
         .find(|(_, c)| !id(*c))
         .map_or(0, |(i, c)| i + c.len_utf8());
     &text[at..]
+}
+
+fn update_line_tail(
+    trimmed: &str,
+    prev_dot_receiver: &mut Option<String>,
+    prev_end_ident: &mut Option<String>,
+) {
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(after_dot) = trimmed.strip_suffix('.').filter(|p| !p.ends_with('.')) {
+        let prefix = after_dot.trim_end();
+        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
+        let recv = if prefix.is_empty() {
+            prev_end_ident.as_deref().unwrap_or("")
+        } else {
+            prev_ident(prefix)
+        };
+        *prev_dot_receiver = Some(recv.to_owned());
+        *prev_end_ident = None;
+    } else {
+        *prev_dot_receiver = None;
+        let prefix = trimmed.strip_suffix('?').unwrap_or(trimmed).trim_end();
+        let ident = prev_ident(prefix);
+        *prev_end_ident = (!ident.is_empty()).then(|| ident.to_owned());
+    }
+}
+
+fn dot_receiver_before<'a>(
+    before: &'a str,
+    prev_dot: Option<&'a str>,
+    prev_end_ident: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) {
+        let prefix = after_dot.trim_end();
+        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
+        Some(if prefix.is_empty() {
+            prev_end_ident.unwrap_or("")
+        } else {
+            prev_ident(prefix)
+        })
+    } else if before.is_empty() {
+        prev_dot
+    } else {
+        None
+    }
 }

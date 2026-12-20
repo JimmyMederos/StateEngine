@@ -332,13 +332,28 @@ struct FullText {
     imports: Vec<ImportSpec>,
 }
 
-fn has_default_member_access(masked: &str) -> bool {
-    find_words(masked, "default", true)
-        .into_iter()
-        .any(|(start, _)| {
-            let before = masked[..start].trim_end();
-            before.ends_with('.') && !before.ends_with("..")
-        })
+fn record_default_member_tokens(masked: &str, tokens: &mut HashMap<String, u32>) {
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    for (start, _) in find_words(masked, "default", true) {
+        let before = masked[..start].trim_end();
+        let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) else {
+            continue;
+        };
+        *tokens.entry(".default".to_owned()).or_insert(0) += 1;
+        let prefix = after_dot.trim_end();
+        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
+        let at = prefix
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !is_id(*c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let recv = &prefix[at..];
+        if !recv.is_empty() && recv.len() + 9 <= tokens::MAX_TOKEN_BYTES {
+            *tokens
+                .entry(format!(".{}.default", recv.to_lowercase()))
+                .or_insert(0) += 1;
+        }
+    }
 }
 
 fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
@@ -353,10 +368,8 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
         tokens_truncated = true;
     }
     let masked = lex::mask_for(grammar, text);
-    if matches!(grammar, Grammar::JavaScript | Grammar::TypeScript)
-        && has_default_member_access(&masked)
-    {
-        *tokens.entry(".default".to_owned()).or_insert(0) += 1;
+    if matches!(grammar, Grammar::JavaScript | Grammar::TypeScript) {
+        record_default_member_tokens(&masked, &mut tokens);
     }
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
     outline::assign_keys(path, &mut symbols);

@@ -309,12 +309,6 @@ impl ExportedBinding {
                 name,
                 is_default: true,
             } => {
-                if is_dynamic {
-                    return vec![
-                        SymbolMatch::direct(name.clone()),
-                        SymbolMatch::direct(".default"),
-                    ];
-                }
                 let spec =
                     crate::index::extract::reexport::ReexportSpec::decode(is_reexport, raw_names);
                 let mut out: Vec<SymbolMatch> = spec
@@ -325,12 +319,20 @@ impl ExportedBinding {
                 out.extend(
                     spec.import_namespaces
                         .into_iter()
-                        .map(|ns| SymbolMatch::namespaced(ns, ".default")),
+                        .map(|ns| SymbolMatch::direct(format!(".{ns}.default"))),
                 );
+                if is_dynamic || spec.dynamic_import {
+                    out.push(SymbolMatch::direct(name.clone()));
+                    out.push(SymbolMatch::direct(".default"));
+                }
                 out
             }
             Self::Namespaced { namespace, member } => {
-                vec![SymbolMatch::namespaced(namespace.clone(), member.clone())]
+                if member == ".default" {
+                    vec![SymbolMatch::direct(format!(".{namespace}.default"))]
+                } else {
+                    vec![SymbolMatch::namespaced(namespace.clone(), member.clone())]
+                }
             }
         }
     }
@@ -650,9 +652,14 @@ fn forwarded_bindings(
                 }
             }
             for ns in &spec.namespaces {
+                let next_member = if member == ".default" {
+                    format!(".{namespace}.default")
+                } else {
+                    member.clone()
+                };
                 out.push(ExportedBinding::Namespaced {
                     namespace: ns.clone(),
-                    member: member.clone(),
+                    member: next_member,
                 });
             }
         }

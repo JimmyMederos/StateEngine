@@ -19,6 +19,8 @@ pub struct ReexportSpec {
     pub import_defaults: Vec<String>,
     /// Local namespace identifiers bound via `import * as ns from './m'`.
     pub import_namespaces: Vec<String>,
+    /// Whether this edge also includes a dynamic `import()` / `require()` call.
+    pub dynamic_import: bool,
 }
 
 impl ReexportSpec {
@@ -35,7 +37,10 @@ impl ReexportSpec {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.has_reexport() && self.import_defaults.is_empty() && self.import_namespaces.is_empty()
+        !self.has_reexport()
+            && self.import_defaults.is_empty()
+            && self.import_namespaces.is_empty()
+            && !self.dynamic_import
     }
 
     /// Union `other` into `self` without collapsing explicit aliases or
@@ -46,6 +51,7 @@ impl ReexportSpec {
         merge_sorted(&mut self.namespaces, other.namespaces);
         merge_sorted(&mut self.import_defaults, other.import_defaults);
         merge_sorted(&mut self.import_namespaces, other.import_namespaces);
+        self.dynamic_import |= other.dynamic_import;
     }
 
     /// Canonical encoding for `imp.reexport_names`:
@@ -85,6 +91,9 @@ impl ReexportSpec {
         for ns in sorted_unique(&self.import_namespaces) {
             lines.push(format!("<*={ns}"));
         }
+        if self.dynamic_import {
+            lines.push("<dynamic".to_owned());
+        }
         Some(lines.join("\n"))
     }
 
@@ -107,6 +116,8 @@ impl ReexportSpec {
                 if !ns.is_empty() {
                     spec.import_namespaces.push(ns.to_owned());
                 }
+            } else if line == "<dynamic" {
+                spec.dynamic_import = true;
             } else if !is_reexport {
                 continue;
             } else if line == "*" {

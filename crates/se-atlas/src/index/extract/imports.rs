@@ -275,7 +275,14 @@ fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
             if open.starts_with(['\'', '"', '`'])
                 && let Some(spelling) = literal_at(text, masked, quote)
             {
-                out.push_plain(spelling.to_owned(), ImportKind::Dynamic, false);
+                out.push(
+                    spelling.to_owned(),
+                    ImportKind::Dynamic,
+                    ReexportSpec {
+                        dynamic_import: true,
+                        ..ReexportSpec::default()
+                    },
+                );
             }
         }
     }

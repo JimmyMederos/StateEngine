@@ -149,7 +149,7 @@ fn bump(counts: &mut HashMap<String, u32>, token: String, max_unique: usize) -> 
 fn word_width(text: &str, i: usize) -> Option<usize> {
     let b = text.as_bytes()[i];
     if b.is_ascii() {
-        return (b.is_ascii_alphanumeric() || b == b'_').then_some(1);
+        return (b.is_ascii_alphanumeric() || b == b'_' || b == b'$').then_some(1);
     }
     let c = text[i..].chars().next()?;
     c.is_alphanumeric().then(|| c.len_utf8())

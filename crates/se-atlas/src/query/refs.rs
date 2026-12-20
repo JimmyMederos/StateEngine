@@ -27,7 +27,7 @@ use crate::index::{
 };
 use crate::search::{
     Budget, DEFAULT_DEADLINE, FileRead,
-    ref_lines::{RefScanSpec, TargetProfile, scan_ref_file},
+    ref_lines::{MemberFilter, RefScanSpec, TargetProfile, scan_ref_file},
 };
 use se_types::code::ReferenceKind;
 use std::{
@@ -283,19 +283,23 @@ fn scan_candidate(
     candidate: &Candidate,
     first: usize,
 ) -> (FileRead, Vec<RefLine>) {
-    let names: Vec<(&str, bool, bool)> = if candidate.match_names.is_empty() {
+    let names: Vec<(&str, bool, MemberFilter<'_>)> = if candidate.match_names.is_empty() {
         let exact = ctx.is_symbol || ctx.default_name.bytes().any(|b| b.is_ascii_uppercase());
-        vec![(ctx.default_name, exact, false)]
+        vec![(ctx.default_name, exact, MemberFilter::Any)]
     } else {
         candidate
             .match_names
             .iter()
             .map(|name| {
-                let (scan, member_only) = name
-                    .strip_prefix('.')
-                    .map_or((name.as_str(), false), |n| (n, true));
+                let (scan, member_filter) = match name.strip_prefix('.') {
+                    None => (name.as_str(), MemberFilter::Any),
+                    Some(rest) => match rest.split_once('.') {
+                        Some((recv, member)) => (member, MemberFilter::Receiver(recv)),
+                        None => (rest, MemberFilter::AnyDot),
+                    },
+                };
                 let exact = ctx.is_symbol || scan.bytes().any(|b| b.is_ascii_uppercase());
-                (scan, exact, member_only)
+                (scan, exact, member_filter)
             })
             .collect()
     };
