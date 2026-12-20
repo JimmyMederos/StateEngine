@@ -484,8 +484,28 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
                 "import * as mod from '../barrel/index';\nexport const w = mod.default();\n",
             ),
             (
+                "src/app/multiline.ts",
+                "import * as mod from '../barrel/index';\nexport const ml = mod.\n  default();\n",
+            ),
+            (
+                "src/app/explicit_import.ts",
+                "import { default as draw } from '../barrel/index';\nexport const d = draw();\n",
+            ),
+            (
                 "src/app/unrelated.ts",
                 "import { other } from '../barrel/index';\nexport default other;\n",
+            ),
+            (
+                "src/ns_barrel/index.ts",
+                "export * as ns from '../def/m';\n",
+            ),
+            (
+                "src/app/ns_used.ts",
+                "import { ns } from '../ns_barrel/index';\nexport const u = ns.default();\n",
+            ),
+            (
+                "src/app/ns_unrelated.ts",
+                "import { ns } from '../ns_barrel/index';\nns.other();\nexport default 42;\n",
             ),
         ],
     )?;
@@ -494,7 +514,14 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
         return Err("expected found impact".into());
     };
-    for consumer in ["src/app/named.ts", "src/app/ns.ts"] {
+    let expected_consumers = [
+        "src/app/named.ts",
+        "src/app/ns.ts",
+        "src/app/multiline.ts",
+        "src/app/explicit_import.ts",
+        "src/app/ns_used.ts",
+    ];
+    for consumer in expected_consumers {
         assert!(
             impact
                 .callers
@@ -513,7 +540,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
     else {
         return Err("expected found refs".into());
     };
-    for consumer in ["src/app/named.ts", "src/app/ns.ts"] {
+    for consumer in expected_consumers {
         assert!(
             found_refs
                 .groups
@@ -523,23 +550,18 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
             found_refs.groups
         );
     }
-    assert!(
-        !impact
-            .callers
-            .items
-            .iter()
-            .any(|c| c.path == "src/app/unrelated.ts"),
-        "export default other must not match paint: {:?}",
-        impact.callers.items
-    );
-    assert!(
-        !found_refs
-            .groups
-            .iter()
-            .any(|g| g.path == "src/app/unrelated.ts"),
-        "export default other must not appear in paint refs: {:?}",
-        found_refs.groups
-    );
+    for excluded in ["src/app/unrelated.ts", "src/app/ns_unrelated.ts"] {
+        assert!(
+            !impact.callers.items.iter().any(|c| c.path == excluded),
+            "{excluded} must not match paint in strict impact: {:?}",
+            impact.callers.items
+        );
+        assert!(
+            !found_refs.groups.iter().any(|g| g.path == excluded),
+            "{excluded} must not appear in paint refs: {:?}",
+            found_refs.groups
+        );
+    }
     Ok(())
 }
 

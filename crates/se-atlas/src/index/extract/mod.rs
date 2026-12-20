@@ -332,12 +332,51 @@ struct FullText {
     imports: Vec<ImportSpec>,
 }
 
+fn is_import_default_specifier(before: &str, after: &str) -> bool {
+    let as_after = after
+        .strip_prefix("as")
+        .and_then(|r| r.as_bytes().first())
+        .is_some_and(u8::is_ascii_whitespace);
+    if !as_after {
+        return false;
+    }
+    let before = before
+        .strip_suffix("type")
+        .filter(|lead| {
+            lead.as_bytes()
+                .last()
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b','))
+        })
+        .map_or(before, str::trim_end);
+    before.ends_with('{') || before.ends_with(',')
+}
+
+fn in_import_brace(masked: &str, pos: usize) -> bool {
+    let Some(open) = masked[..pos].rfind('{') else {
+        return false;
+    };
+    if masked[open..pos].contains(['}', ';']) {
+        return false;
+    }
+    let prefix = masked[..open].trim_end();
+    let head = prefix
+        .rfind([';', '\n'])
+        .map_or(prefix, |i| prefix[i + 1..].trim_start());
+    head.starts_with("import")
+        && head
+            .as_bytes()
+            .get(6)
+            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'*'))
+}
+
 fn has_default_member_access(masked: &str) -> bool {
     find_words(masked, "default", true)
         .into_iter()
-        .any(|(start, _)| {
+        .any(|(start, end)| {
             let before = masked[..start].trim_end();
-            before.ends_with('.') && !before.ends_with("..")
+            let after = masked[end..].trim_start();
+            (before.ends_with('.') && !before.ends_with(".."))
+                || (is_import_default_specifier(before, after) && in_import_brace(masked, start))
         })
 }
 

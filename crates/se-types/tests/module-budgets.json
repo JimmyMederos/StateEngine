@@ -30,7 +30,7 @@
     "se-windows-ipc-client": 1568,
     "se-native-path": 1708,
     "se-config": 2178,
-    "se-atlas": 17526,
+    "se-atlas": 17603,
     "se-local-socket": 828
   },
   "directories": {
@@ -50,8 +50,8 @@
     "crates/se/src/runtime": 4083,
     "crates/se/src/remote_cli": 3335,
     "crates/se-host/src/runtime/capture": 4001,
-    "crates/se-atlas/src/index": 8674,
-    "crates/se-atlas/src/index/extract": 5028,
+    "crates/se-atlas/src/index": 8711,
+    "crates/se-atlas/src/index/extract": 5065,
     "crates/se-native-ipc/src/native_ipc": 3836,
     "crates/se-harness/src/harness/codex_rpc": 4069,
     "crates/se-native-proc/src/platform/windows": 3204,
@@ -65,7 +65,7 @@
     "crates/se-harness/src/harness/grapt_process": 2485,
     "crates/se-core/src/ops/continuity": 2542,
     "crates/se-atlas-host/src/service": 6215,
-    "crates/se-atlas/src/search": 3157,
+    "crates/se-atlas/src/search": 3197,
     "crates/se-atlas/src/query": 3519,
     "crates/se-atlas-host/src/service/wire": 2482,
     "crates/se-atlas-host/src/records": 1016,

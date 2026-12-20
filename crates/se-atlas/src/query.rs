@@ -592,7 +592,7 @@ fn forwarded_bindings(
                 out.push(ExportedBinding::Namespaced {
                     namespace: ns.clone(),
                     member: if *is_default {
-                        "default".to_owned()
+                        ".default".to_owned()
                     } else {
                         name.clone()
                     },

@@ -39,6 +39,7 @@ pub(crate) fn scan_ref_file(
     mut emit: impl FnMut(u32, String, K),
 ) -> FileRead {
     let mut imp_block = None;
+    let mut prev_ended_dot = false;
     let mut locals: Vec<Vec<i32>> = vec![Vec::new(); spec.names.len()];
     let mut depth = 0i32;
     let is_file = spec.profile == TargetProfile::File;
@@ -69,7 +70,7 @@ pub(crate) fn scan_ref_file(
                 if let Some(k) = symbol_line(
                     code,
                     name,
-                    (case_exact, member_only),
+                    (case_exact, member_only, prev_ended_dot),
                     (grammar, name_only, imp, depth, indent),
                     spec,
                     stack,
@@ -89,6 +90,10 @@ pub(crate) fn scan_ref_file(
                 }
             }
         }
+        let trimmed_code = code.trim_end();
+        if !trimmed_code.is_empty() {
+            prev_ended_dot = trimmed_code.ends_with('.') && !trimmed_code.ends_with("..");
+        }
         let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
             return false;
         };
@@ -97,10 +102,29 @@ pub(crate) fn scan_ref_file(
     })
 }
 
+fn is_import_default_alias(before: &str, after: &str) -> bool {
+    let as_after = after
+        .strip_prefix("as")
+        .and_then(|r| r.as_bytes().first())
+        .is_some_and(u8::is_ascii_whitespace);
+    if !as_after {
+        return false;
+    }
+    let before = before
+        .strip_suffix("type")
+        .filter(|lead| {
+            lead.as_bytes()
+                .last()
+                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b','))
+        })
+        .map_or(before, str::trim_end);
+    before.is_empty() || before.ends_with('{') || before.ends_with(',')
+}
+
 fn symbol_line(
     code: &str,
     name: &str,
-    (case_exact, member_only): (bool, bool),
+    (case_exact, member_only, prev_ended_dot): (bool, bool, bool),
     (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
     spec: &RefScanSpec<'_>,
     locals: &mut Vec<i32>,
@@ -108,8 +132,13 @@ fn symbol_line(
     let (mut best, mut bound) = (None, None);
     for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
-        if member_only && (!before.ends_with('.') || before.ends_with("..")) {
-            continue;
+        let dot_member = (before.ends_with('.') && !before.ends_with(".."))
+            || (before.is_empty() && prev_ended_dot);
+        if member_only {
+            let import_default = imp == Some(K::Import) && is_import_default_alias(before, after);
+            if !dot_member && !import_default {
+                continue;
+            }
         }
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {
@@ -135,7 +164,19 @@ fn symbol_line(
             continue;
         }
         let sh = !locals.is_empty() || bound.is_some();
-        if let Some(k) = classify_use(name, before, after, prev, (grammar, name_only, sh), spec) {
+        let use_before = if member_only && before.is_empty() && prev_ended_dot {
+            "."
+        } else {
+            before
+        };
+        if let Some(k) = classify_use(
+            name,
+            use_before,
+            after,
+            prev,
+            (grammar, name_only, sh),
+            spec,
+        ) {
             best = pick(best, k);
         }
     }
