@@ -15,8 +15,9 @@
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
 use super::{
-    Answer, SymbolRef, Target, TargetOf, dir_of, importers, name_postings, page_limit,
-    target::{resolve_in, symbol_scope},
+    Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of, importers, matched_scan_names,
+    name_postings, page_limit, symbol_importers,
+    target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
 };
 use crate::index::{
     Result,
@@ -29,7 +30,10 @@ use crate::search::{
     ref_lines::{RefScanSpec, TargetProfile, scan_ref_file},
 };
 use se_types::code::ReferenceKind;
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    time::Duration,
+};
 
 pub const DEFAULT_LIMIT: usize = 50;
 pub const MAX_LIMIT: usize = 500;
@@ -76,10 +80,17 @@ impl RefsRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnclosingSymbol {
+    pub key: Vec<u8>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefLine {
     pub line: u32,
     pub text: String,
     pub kind: ReferenceKind,
+    pub enclosing: Option<EnclosingSymbol>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +130,8 @@ pub struct Refs {
     /// Reference lines of the `next_cursor` file this page already listed.
     pub next_lines: usize,
     pub deadline_reached: bool,
+    /// A re-export traversal hit the hop or barrel cap before exhausting every importer.
+    pub traversal_truncated: bool,
 }
 
 impl Refs {
@@ -141,14 +154,16 @@ struct Candidate {
     file: i64,
     path: String,
     accuracy: RefAccuracy,
+    match_names: Vec<String>,
 }
 
 impl Candidate {
-    fn new(file: i64, path: String, accuracy: RefAccuracy) -> Self {
+    fn new(file: i64, path: String, accuracy: RefAccuracy, match_names: Vec<String>) -> Self {
         Self {
             file,
             path,
             accuracy,
+            match_names,
         }
     }
 }
@@ -159,15 +174,24 @@ pub fn refs(
     root: &IndexSourceRoot,
     request: &RefsRequest,
 ) -> Result<Answer<Refs>> {
+    refs_with_hook(reader, root, request, || {})
+}
+
+fn refs_with_hook(
+    reader: &Reader,
+    root: &IndexSourceRoot,
+    request: &RefsRequest,
+    after_candidates: impl FnOnce(),
+) -> Result<Answer<Refs>> {
     let budget = Budget::start(request.deadline);
     let snapshot = reader.snapshot()?;
     let target = match Answer::unresolved(resolve_in(&snapshot, &request.target)?) {
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
-    let (name, candidates) = candidates(&snapshot, &target)?;
+    let (name, candidates, walk_stop) = candidates(&snapshot, &target, &budget)?;
     let (profile, expected_qualifiers) = scan_profile(&snapshot, &target)?;
-    drop(snapshot);
+    after_candidates();
     let mut out = Refs {
         imported_candidates: candidates
             .iter()
@@ -176,6 +200,8 @@ pub fn refs(
         candidates: candidates.len(),
         definitions: target.symbols().to_vec(),
         definitions_capped: target.capped(),
+        deadline_reached: walk_stop.deadline_reached,
+        traversal_truncated: walk_stop.truncated,
         ..Refs::default()
     };
     let declarations: HashSet<(i64, u32)> = out
@@ -183,10 +209,10 @@ pub fn refs(
         .iter()
         .map(|symbol| (symbol.file.id, symbol.line))
         .collect();
-    let case_exact = name.bytes().any(|b| b.is_ascii_uppercase());
-    let spec = RefScanSpec {
-        name: &name,
-        case_exact,
+    let ctx = ScanContext {
+        root,
+        default_name: &name,
+        is_symbol: !target.symbols().is_empty(),
         profile,
         declarations: &declarations,
         expected_qualifiers: &expected_qualifiers,
@@ -194,6 +220,7 @@ pub fn refs(
     };
     let limit = page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let (mut kept, mut files, mut bytes) = (0usize, 0usize, 0u64);
+    let mut group_files: Vec<i64> = Vec::new();
     let start = request.cursor.unwrap_or(0).min(candidates.len());
     for (at, candidate) in candidates.iter().enumerate().skip(start) {
         if kept >= limit || files >= MAX_SCAN_FILES || bytes >= MAX_SCAN_BYTES {
@@ -208,20 +235,7 @@ pub fn refs(
             break;
         }
         let first = if at == start { request.cursor_lines } else { 0 };
-        let (mut matched, mut lines) = (0usize, Vec::new());
-        let read = scan_ref_file(
-            root,
-            &candidate.path,
-            candidate.file,
-            candidate.accuracy == RefAccuracy::NameOnly,
-            &spec,
-            |line, text, kind| {
-                matched += 1;
-                if matched > first {
-                    lines.push(RefLine { line, text, kind });
-                }
-            },
-        );
+        let (read, mut lines) = scan_candidate(&ctx, candidate, first);
         files += 1;
         tally(&read, &mut out, &mut bytes);
         if lines.is_empty() {
@@ -237,6 +251,7 @@ pub fn refs(
             out.next_lines = first + room;
         }
         kept += lines.len();
+        group_files.push(candidate.file);
         out.groups.push(RefGroup {
             at,
             path: candidate.path.clone(),
@@ -248,8 +263,91 @@ pub fn refs(
             break;
         }
     }
+    attach_enclosing(&snapshot, &group_files, &mut out.groups)?;
     out.name = name;
     Ok(Answer::Found(out))
+}
+
+struct ScanContext<'a> {
+    root: &'a IndexSourceRoot,
+    default_name: &'a str,
+    is_symbol: bool,
+    profile: TargetProfile,
+    declarations: &'a HashSet<(i64, u32)>,
+    expected_qualifiers: &'a HashSet<String>,
+    kinds: &'a [ReferenceKind],
+}
+
+fn scan_candidate(
+    ctx: &ScanContext<'_>,
+    candidate: &Candidate,
+    first: usize,
+) -> (FileRead, Vec<RefLine>) {
+    let names: Vec<(&str, bool)> = if candidate.match_names.is_empty() {
+        let exact = ctx.is_symbol || ctx.default_name.bytes().any(|b| b.is_ascii_uppercase());
+        vec![(ctx.default_name, exact)]
+    } else {
+        candidate
+            .match_names
+            .iter()
+            .map(|name| {
+                let exact = ctx.is_symbol || name.bytes().any(|b| b.is_ascii_uppercase());
+                (name.as_str(), exact)
+            })
+            .collect()
+    };
+    let spec = RefScanSpec {
+        names: &names,
+        profile: ctx.profile,
+        declarations: ctx.declarations,
+        expected_qualifiers: ctx.expected_qualifiers,
+        kinds: ctx.kinds,
+    };
+    let (mut matched, mut lines) = (0usize, Vec::new());
+    let read = scan_ref_file(
+        ctx.root,
+        &candidate.path,
+        candidate.file,
+        candidate.accuracy == RefAccuracy::NameOnly,
+        &spec,
+        |line, text, kind| {
+            matched += 1;
+            if matched > first {
+                lines.push(RefLine {
+                    line,
+                    text,
+                    kind,
+                    enclosing: None,
+                });
+            }
+        },
+    );
+    (read, lines)
+}
+
+fn attach_enclosing(
+    snapshot: &ReadSnapshot<'_>,
+    group_files: &[i64],
+    groups: &mut [RefGroup],
+) -> Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    for (&file_id, group) in group_files.iter().zip(groups) {
+        let symbols = file_symbols(snapshot, file_id)?;
+        if symbols.is_empty() {
+            continue;
+        }
+        for line in &mut group.lines {
+            if let Some(encl) = tightest_enclosing(&symbols, line.line) {
+                line.enclosing = Some(EnclosingSymbol {
+                    key: encl.key.clone(),
+                    name: encl.name.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn scan_profile(
@@ -294,25 +392,58 @@ fn tally(read: &FileRead, out: &mut Refs, bytes: &mut u64) {
     }
 }
 
-/// The name to match and every candidate file, phase 1 first.
-fn candidates(snapshot: &ReadSnapshot<'_>, target: &TargetOf) -> Result<(String, Vec<Candidate>)> {
+/// The name to match, every candidate file (phase 1 first), and traversal bounds status.
+fn candidates(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    budget: &Budget,
+) -> Result<(String, Vec<Candidate>, WalkStop)> {
     let defining = target.files();
     let mut imported: Vec<i64> = Vec::new();
+    let mut walk_stop = WalkStop::default();
     let name = match target.symbols().first() {
         // A file target: its importers, matched on the name they import it by.
         None => {
-            imported.extend(importers(snapshot, defining[0].id)?);
+            let (imps, stop) = importers(snapshot, defining[0].id, Some(budget))?;
+            walk_stop.merge(stop);
+            imported.extend(imps);
             import_name(&defining[0].path)
         }
         Some(symbol) => {
             let postings = name_postings(snapshot, target)?;
-            imported.extend(defining.iter().map(|file| file.id));
+            let mut postings_cache: HashMap<String, HashSet<i64>> =
+                HashMap::from([(symbol.name.to_lowercase(), postings.clone())]);
+            let mut imported_names: HashMap<i64, BTreeSet<String>> = HashMap::new();
             for file in &defining {
-                imported.extend(
-                    importers(snapshot, file.id)?
-                        .into_iter()
-                        .filter(|importer| postings.contains(importer)),
-                );
+                imported.push(file.id);
+                imported_names
+                    .entry(file.id)
+                    .or_default()
+                    .insert(symbol.name.clone());
+            }
+            for file in &defining {
+                if budget.expired() {
+                    walk_stop.deadline_reached = true;
+                    break;
+                }
+                let (sym_imps, stop) =
+                    symbol_importers(snapshot, file.id, &symbol.name, Some(budget))?;
+                walk_stop.merge(stop);
+                for (importer, matches) in sym_imps {
+                    if budget.expired() {
+                        walk_stop.deadline_reached = true;
+                        break;
+                    }
+                    let matched =
+                        matched_scan_names(snapshot, &mut postings_cache, importer, &matches)?;
+                    if !matched.is_empty() {
+                        imported.push(importer);
+                        imported_names.entry(importer).or_default().extend(matched);
+                    }
+                }
+                if walk_stop.deadline_reached {
+                    break;
+                }
             }
             let mut seen = HashSet::new();
             imported.retain(|file| seen.insert(*file));
@@ -321,31 +452,42 @@ fn candidates(snapshot: &ReadSnapshot<'_>, target: &TargetOf) -> Result<(String,
             let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();
             let mut out = paths(snapshot, imported)?
                 .into_iter()
-                .map(|(path, file)| Candidate::new(file, path, RefAccuracy::ImportedFile))
+                .map(|(path, file)| {
+                    let names = imported_names
+                        .remove(&file)
+                        .map(|s| s.into_iter().collect())
+                        .unwrap_or_else(|| vec![symbol.name.clone()]);
+                    Candidate::new(file, path, RefAccuracy::ImportedFile, names)
+                })
                 .collect::<Vec<_>>();
             let (siblings, others): (Vec<_>, Vec<_>) = rest
                 .into_iter()
                 .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
-            out.extend(
-                siblings
-                    .into_iter()
-                    .map(|(path, file)| Candidate::new(file, path, RefAccuracy::ImportedFile)),
-            );
+            out.extend(siblings.into_iter().map(|(path, file)| {
+                Candidate::new(
+                    file,
+                    path,
+                    RefAccuracy::ImportedFile,
+                    vec![symbol.name.clone()],
+                )
+            }));
             let code_target = defining.iter().all(|file| is_module_source(&file.path));
             out.extend(
                 others
                     .into_iter()
                     .filter(|(path, _)| !code_target || !is_prose_or_data(path))
-                    .map(|(path, file)| Candidate::new(file, path, RefAccuracy::NameOnly)),
+                    .map(|(path, file)| {
+                        Candidate::new(file, path, RefAccuracy::NameOnly, vec![symbol.name.clone()])
+                    }),
             );
-            return Ok((symbol.name.clone(), out));
+            return Ok((symbol.name.clone(), out, walk_stop));
         }
     };
     let out = paths(snapshot, imported)?
         .into_iter()
-        .map(|(path, file)| Candidate::new(file, path, RefAccuracy::ImportedFile))
+        .map(|(path, file)| Candidate::new(file, path, RefAccuracy::ImportedFile, Vec::new()))
         .collect();
-    Ok((name, out))
+    Ok((name, out, walk_stop))
 }
 
 /// `(path, id)` of each file, in the order given.
@@ -434,6 +576,51 @@ mod tests {
         );
         assert_eq!(found.files_read, MAX_SCAN_FILES);
         assert_eq!(found.next_cursor, Some(MAX_SCAN_FILES));
+        Ok(())
+    }
+
+    #[test]
+    fn enclosing_symbols_read_from_the_same_snapshot_as_candidates() -> TestResult {
+        let mut repo = Repo::build(&[
+            ("src/def.rs", "pub fn target() {}\n"),
+            (
+                "src/caller.rs",
+                "use crate::def::target;\nfn original_enclosing() {\n    target();\n}\n",
+            ),
+        ])?;
+        let reader = repo.reader()?;
+        let scan_root = IndexSourceRoot::open(repo.root.physical_root())?;
+        let request = RefsRequest::new(Target::Symbol("target".into()));
+        let mut edit_error: Option<String> = None;
+        let Answer::Found(found) = refs_with_hook(&reader, &scan_root, &request, || {
+            if let Err(err) = repo.edit(
+                "src/caller.rs",
+                "use crate::def::target;\nfn mutated_generation_enclosing() {\n    target();\n}\n",
+            ) {
+                edit_error = Some(err.to_string());
+            }
+        })?
+        else {
+            return Err("target must resolve".into());
+        };
+        if let Some(err) = edit_error {
+            return Err(err.into());
+        }
+        let caller = found
+            .groups
+            .iter()
+            .find(|g| g.path == "src/caller.rs")
+            .ok_or("src/caller.rs missing")?;
+        let call = caller
+            .lines
+            .iter()
+            .find(|l| l.line == 3)
+            .ok_or("call line 3 missing")?;
+        assert_eq!(
+            call.enclosing.as_ref().map(|e| e.name.as_str()),
+            Some("original_enclosing"),
+            "enclosing symbol must come from the same snapshot as candidate lookup"
+        );
         Ok(())
     }
 }

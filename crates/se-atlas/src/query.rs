@@ -12,8 +12,10 @@
 #![forbid(unsafe_code)]
 
 pub mod changes;
+mod covering;
 pub mod hooks;
 pub mod impact;
+mod intra;
 pub mod map;
 pub mod outline;
 pub mod refs;
@@ -25,7 +27,11 @@ use crate::index::{
     Result,
     store::{ReadSnapshot, Reader},
 };
-use std::{collections::HashSet, time::Instant};
+use crate::search::Budget;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    time::Instant,
+};
 
 /// A query's answer about its target. `Refused` (the private-file policy)
 /// and `NotFound` (nothing indexed answers to the name) are distinct facts,
@@ -166,13 +172,363 @@ pub(crate) fn name_postings(
         .collect())
 }
 
-/// Files whose resolved imports name `target`, through `imp_target`.
-pub(crate) fn importers(snapshot: &ReadSnapshot<'_>, target: i64) -> Result<Vec<i64>> {
-    let mut select = snapshot
+/// Maximum re-export barrel hops followed from a defining file to its callers.
+const MAX_REEXPORT_HOPS: usize = 8;
+/// Maximum re-export barrels visited for one target file.
+const MAX_REEXPORT_FILES: usize = 256;
+
+/// Files holding the lowercase token of `name`, cached by lowercase spelling.
+pub(crate) fn cached_postings<'c>(
+    snapshot: &ReadSnapshot<'_>,
+    cache: &'c mut HashMap<String, HashSet<i64>>,
+    name: &str,
+) -> Result<&'c HashSet<i64>> {
+    let lower = name.to_lowercase();
+    if !cache.contains_key(&lower) {
+        let mut files = HashSet::new();
+        if let Some(token) = snapshot.token_id(&lower)? {
+            files.extend(snapshot.read_postings(token)?.into_iter().map(|(f, _)| f));
+        }
+        cache.insert(lower.clone(), files);
+    }
+    Ok(&cache[&lower])
+}
+
+/// Stopping metadata for bounded re-export walks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WalkStop {
+    pub truncated: bool,
+    pub deadline_reached: bool,
+}
+
+impl WalkStop {
+    pub fn merge(&mut self, other: Self) {
+        self.truncated |= other.truncated;
+        self.deadline_reached |= other.deadline_reached;
+    }
+}
+
+/// How an importer file can reference a target symbol reached directly or
+/// through re-export barrels.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct SymbolMatch {
+    /// Identifier spelling to look up and scan in the importer file.
+    pub scan: String,
+    /// Namespace identifier (e.g. `ns` from `export * as ns`) that must also
+    /// appear in the importer file when accessed through a namespace barrel.
+    pub required_namespace: Option<String>,
+}
+
+impl SymbolMatch {
+    pub fn direct(name: impl Into<String>) -> Self {
+        Self {
+            scan: name.into(),
+            required_namespace: None,
+        }
+    }
+
+    pub fn namespaced(namespace: impl Into<String>, member: impl Into<String>) -> Self {
+        Self {
+            scan: member.into(),
+            required_namespace: Some(namespace.into()),
+        }
+    }
+}
+
+/// Return the matching scan names from `matches` that `file` actually holds in
+/// its token postings (requiring both namespace and member tokens for
+/// namespace-bound re-exports).
+pub(crate) fn matched_scan_names(
+    snapshot: &ReadSnapshot<'_>,
+    cache: &mut HashMap<String, HashSet<i64>>,
+    file: i64,
+    matches: &BTreeSet<SymbolMatch>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for m in matches {
+        if let Some(ns) = &m.required_namespace
+            && !cached_postings(snapshot, cache, ns)?.contains(&file)
+        {
+            continue;
+        }
+        if cached_postings(snapshot, cache, &m.scan)?.contains(&file) {
+            out.push(m.scan.clone());
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ExportedBinding {
+    /// Exported directly under `name` (or as `"default"` when `is_default`).
+    Direct { name: String, is_default: bool },
+    /// Accessible as `namespace.member` via a namespace re-export (`export * as ns`).
+    Namespaced { namespace: String, member: String },
+}
+
+impl ExportedBinding {
+    fn as_match(&self) -> SymbolMatch {
+        match self {
+            Self::Direct { name, .. } => SymbolMatch::direct(name.clone()),
+            Self::Namespaced { namespace, member } => {
+                SymbolMatch::namespaced(namespace.clone(), member.clone())
+            }
+        }
+    }
+}
+
+/// Files whose resolved imports reach `target` directly or across bounded
+/// re-export barrels (`imp.reexport != 0` with `ImportKind::Import`), with
+/// cycle protection and deadline checks.
+pub(crate) fn importers(
+    snapshot: &ReadSnapshot<'_>,
+    target: i64,
+    budget: Option<&Budget>,
+) -> Result<(Vec<i64>, WalkStop)> {
+    use crate::index::extract::ImportKind;
+    let import_kind = ImportKind::Import as i64;
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT file, MAX(CASE WHEN reexport != 0 AND kind = ?2 THEN 1 ELSE 0 END)
+         FROM imp WHERE target_file=?1 GROUP BY file ORDER BY file",
+    )?;
+    let mut all = BTreeSet::new();
+    let mut visited_barrels = HashSet::from([target]);
+    let mut frontier = vec![target];
+    let mut stop = WalkStop::default();
+    'hops: for hop in 0..=MAX_REEXPORT_HOPS {
+        if budget.is_some_and(Budget::expired) {
+            stop.deadline_reached = true;
+            break;
+        }
+        let mut next = Vec::new();
+        for current in frontier {
+            if budget.is_some_and(Budget::expired) {
+                stop.deadline_reached = true;
+                break 'hops;
+            }
+            let rows = select.query_map(rusqlite::params![current, import_kind], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for row in rows {
+                if budget.is_some_and(Budget::expired) {
+                    stop.deadline_reached = true;
+                    break 'hops;
+                }
+                let (file, is_reexport) = row?;
+                if file != target {
+                    all.insert(file);
+                }
+                if is_reexport && !visited_barrels.contains(&file) {
+                    if visited_barrels.len() >= MAX_REEXPORT_FILES || hop == MAX_REEXPORT_HOPS {
+                        stop.truncated = true;
+                    } else if visited_barrels.insert(file) {
+                        next.push(file);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok((all.into_iter().collect(), stop))
+}
+
+/// Files that import `target` for `symbol`, traversing wildcard re-exports,
+/// explicit `(source, alias)` bindings, default-export bindings, and namespace
+/// bindings (`export * as ns`) across bounded hops with deadline checks.
+pub(crate) fn symbol_importers(
+    snapshot: &ReadSnapshot<'_>,
+    target: i64,
+    symbol: &str,
+    budget: Option<&Budget>,
+) -> Result<(BTreeMap<i64, BTreeSet<SymbolMatch>>, WalkStop)> {
+    use crate::index::extract::ImportKind;
+    let import_kind = ImportKind::Import as i64;
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT file, spelling, kind, reexport, reexport_names
+         FROM imp WHERE target_file=?1 ORDER BY file",
+    )?;
+    let mut path_of = snapshot
         .connection()
-        .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1 ORDER BY file")?;
-    let rows = select.query_map([target], |row| row.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+        .prepare_cached("SELECT path FROM files WHERE id=?1")?;
+    let initial = initial_bindings(snapshot, target, symbol)?;
+    let mut all: BTreeMap<i64, BTreeSet<SymbolMatch>> = BTreeMap::new();
+    let mut visited_states: HashSet<(i64, ExportedBinding)> = initial
+        .iter()
+        .cloned()
+        .map(|binding| (target, binding))
+        .collect();
+    let mut visited_barrels: HashSet<i64> = HashSet::from([target]);
+    let mut frontier: Vec<(i64, ExportedBinding)> =
+        initial.into_iter().map(|b| (target, b)).collect();
+    let mut stop = WalkStop::default();
+    'hops: for hop in 0..=MAX_REEXPORT_HOPS {
+        if budget.is_some_and(Budget::expired) {
+            stop.deadline_reached = true;
+            break;
+        }
+        let mut next = Vec::new();
+        for (current, state) in frontier {
+            if budget.is_some_and(Budget::expired) {
+                stop.deadline_reached = true;
+                break 'hops;
+            }
+            let current_path: String = path_of.query_row([current], |row| row.get(0))?;
+            let rows = select.query_map([current], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            for row in rows {
+                if budget.is_some_and(Budget::expired) {
+                    stop.deadline_reached = true;
+                    break 'hops;
+                }
+                let (file, spelling, kind, is_reexport, raw_names) = row?;
+                if file != target {
+                    all.entry(file).or_default().insert(state.as_match());
+                }
+                if !is_reexport || kind != import_kind {
+                    continue;
+                }
+                for next_state in forwarded_bindings(
+                    &current_path,
+                    &spelling,
+                    is_reexport,
+                    raw_names.as_deref(),
+                    &state,
+                ) {
+                    if visited_states.contains(&(file, next_state.clone())) {
+                        continue;
+                    }
+                    if (!visited_barrels.contains(&file)
+                        && visited_barrels.len() >= MAX_REEXPORT_FILES)
+                        || hop == MAX_REEXPORT_HOPS
+                    {
+                        stop.truncated = true;
+                        continue;
+                    }
+                    visited_barrels.insert(file);
+                    visited_states.insert((file, next_state.clone()));
+                    next.push((file, next_state));
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok((all, stop))
+}
+
+fn initial_bindings(
+    snapshot: &ReadSnapshot<'_>,
+    target: i64,
+    symbol: &str,
+) -> Result<Vec<ExportedBinding>> {
+    let (named, default): (i64, i64) = snapshot.connection().query_row(
+        "SELECT COALESCE(MAX(s.exported & 1), 0), COALESCE(MAX(s.exported & 2), 0)
+         FROM sym s JOIN vocab v ON v.id = s.name
+         WHERE s.file = ?1 AND v.tok = ?2",
+        rusqlite::params![target, symbol.to_lowercase()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut out = Vec::new();
+    if named != 0 || default == 0 {
+        out.push(ExportedBinding::Direct {
+            name: symbol.to_owned(),
+            is_default: symbol == "default",
+        });
+    }
+    if default != 0 {
+        let binding = ExportedBinding::Direct {
+            name: symbol.to_owned(),
+            is_default: true,
+        };
+        if !out.contains(&binding) {
+            out.push(binding);
+        }
+    }
+    Ok(out)
+}
+
+fn forwarded_bindings(
+    current_path: &str,
+    spelling: &str,
+    is_reexport: bool,
+    raw_names: Option<&str>,
+    state: &ExportedBinding,
+) -> Vec<ExportedBinding> {
+    let spec = crate::index::extract::reexport::ReexportSpec::decode(is_reexport, raw_names);
+    if spec.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let rust_module = crate::index::extract::reexport::is_rust_module_reexport(
+        current_path,
+        spelling,
+        &spec.bindings,
+    );
+    match state {
+        ExportedBinding::Direct { name, is_default } => {
+            if (spec.wildcard || rust_module) && !*is_default {
+                out.push(ExportedBinding::Direct {
+                    name: name.clone(),
+                    is_default: false,
+                });
+            }
+            for (src, alias) in &spec.bindings {
+                if (!*is_default && src == name) || (*is_default && src == "default") {
+                    out.push(ExportedBinding::Direct {
+                        name: alias.clone(),
+                        is_default: alias == "default",
+                    });
+                }
+            }
+            for ns in &spec.namespaces {
+                out.push(ExportedBinding::Namespaced {
+                    namespace: ns.clone(),
+                    member: if *is_default {
+                        "default".to_owned()
+                    } else {
+                        name.clone()
+                    },
+                });
+            }
+        }
+        ExportedBinding::Namespaced { namespace, member } => {
+            if spec.wildcard || rust_module {
+                out.push(ExportedBinding::Namespaced {
+                    namespace: namespace.clone(),
+                    member: member.clone(),
+                });
+            }
+            for (src, alias) in &spec.bindings {
+                if src == namespace {
+                    out.push(ExportedBinding::Namespaced {
+                        namespace: alias.clone(),
+                        member: member.clone(),
+                    });
+                }
+            }
+            for ns in &spec.namespaces {
+                out.push(ExportedBinding::Namespaced {
+                    namespace: ns.clone(),
+                    member: member.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The directory part of a root-relative path, empty at the root.
@@ -221,7 +577,7 @@ pub(crate) mod fixture {
             let db = dir.join("atlas.db");
             let (mut store, _) = Store::open(&db, &StoreIdentity::default())?;
             store.cold_build(&root, &BuildOptions::default())?;
-            let resolver = Resolver::new(files.iter().map(|(path, _)| *path));
+            let resolver = Resolver::from_root(&root, files.iter().map(|(path, _)| *path));
             Ok(Self {
                 dir,
                 root,

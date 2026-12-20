@@ -47,6 +47,14 @@ pub struct Counts {
     pub unlisted_directories: u64,
     /// Indexed files whose symbols could not be extracted.
     pub extract_failed: u64,
+    /// Non-minified source files whose tokens, symbols, or imports hit a cap.
+    pub truncated_files: u64,
+    /// Ignore files exceeding 64 KiB whose governed subtrees were skipped.
+    pub oversized_ignore_files: u64,
+    /// Resolved cross-file import reference rows in the index.
+    pub resolved_references: u64,
+    /// Unresolved (name-only) import spelling rows in the index.
+    pub name_only_references: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +96,8 @@ impl Progress {
             && dirty.is_empty()
             && self.counts.failed == 0
             && self.counts.extract_failed == 0
+            && self.counts.truncated_files == 0
+            && self.counts.oversized_ignore_files == 0
             && self.unlinked.is_none()
             && matches!(self.watch, Watch::Armed { .. })
     }
@@ -130,6 +140,20 @@ impl Progress {
                         self.counts.extract_failed
                     )),
                 },
+                Watch::Armed { .. } if self.counts.oversized_ignore_files > 0 => {
+                    IndexState::Partial {
+                        error: partial(&format!(
+                            "{} ignore files exceeded 64 KiB; their subtrees were skipped while unaffected files remain searchable",
+                            self.counts.oversized_ignore_files
+                        )),
+                    }
+                }
+                Watch::Armed { .. } if self.counts.truncated_files > 0 => IndexState::Partial {
+                    error: partial(&format!(
+                        "{} files hit an extraction cap and were partially indexed",
+                        self.counts.truncated_files
+                    )),
+                },
                 Watch::Armed { .. } => IndexState::Partial {
                     error: partial(&format!(
                         "discovery stopped early; {} directories could not be listed",
@@ -166,16 +190,19 @@ impl Progress {
         if self.counts.extract_failed > 0 {
             reasons.push(CoverageReason::ParseErrors);
         }
+        if self.counts.oversized_ignore_files > 0 || self.counts.truncated_files > 0 {
+            reasons.push(CoverageReason::SourceBytesLimit);
+        }
         Coverage {
             discovered_files: self.counts.discovered,
             indexed_files: self.counts.indexed,
-            partial_files: self.counts.extract_failed,
+            partial_files: self.counts.extract_failed + self.counts.truncated_files,
             deferred_files: 0,
             failed_files: self.counts.failed,
             discovery_complete: self.discovery_complete,
             stale_files: dirty.len() as u64 + u64::from(dirty.overflowed()),
-            resolved_references: 0,
-            name_only_references: 0,
+            resolved_references: self.counts.resolved_references,
+            name_only_references: self.counts.name_only_references,
             watched_directories: watched,
             unwatched_directories: u64::from(!armed),
             watch_discovery_complete: armed,

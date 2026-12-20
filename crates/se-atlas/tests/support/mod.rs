@@ -117,7 +117,7 @@ impl TestRepo {
         let db = state.join("atlas.db");
         let (mut store, _) = Store::open(&db, &StoreIdentity::default())?;
         store.cold_build(&root, &BuildOptions::default())?;
-        let resolver = Resolver::new(files.iter().map(|(path, _)| *path));
+        let resolver = Resolver::from_root(&root, files.iter().map(|(path, _)| *path));
         Ok(Self {
             repo,
             state,

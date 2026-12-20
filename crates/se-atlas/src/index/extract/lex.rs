@@ -136,6 +136,12 @@ fn mask_with(text: &str, spec: &LexSpec, mask_strings: bool) -> String {
             i = end;
             continue;
         }
+        if spec.has(TEMPLATE) && bytes[i] == b'`' {
+            let end = mask_template(bytes, &mut out, i, spec, mask_strings);
+            previous = b'"';
+            i = end;
+            continue;
+        }
         if let Some((inner, end)) = string_span(bytes, i, spec, previous) {
             if mask_strings {
                 blank(&mut out, inner.0, inner.1);
@@ -231,10 +237,6 @@ fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<S
         let end = (close + 3).min(bytes.len());
         return Some(((i, end), end));
     }
-    if spec.has(TEMPLATE) && b == b'`' {
-        let close = template_close(bytes, i + 1, 0).unwrap_or(bytes.len());
-        return Some(((i + 1, close), (close + 1).min(bytes.len())));
-    }
     if spec.has(BACKTICK) && b == b'`' {
         let close = find_from(bytes, i + 1, b"`").unwrap_or(bytes.len());
         return Some(((i + 1, close), (close + 1).min(bytes.len())));
@@ -242,7 +244,7 @@ fn string_span(bytes: &[u8], i: usize, spec: &LexSpec, previous: u8) -> Option<S
     if spec.quotes.contains(&b) {
         return Some(quoted(bytes, i, b, spec.has(MULTILINE)));
     }
-    if spec.has(REGEX) && b == b'/' && regex_may_start(previous) {
+    if spec.has(REGEX) && b == b'/' && regex_may_start(bytes, i, previous) {
         return regex(bytes, i);
     }
     None
@@ -261,14 +263,39 @@ fn quoted(bytes: &[u8], i: usize, quote: u8, multiline: bool) -> Span {
     ((i + 1, bytes.len()), bytes.len())
 }
 
+/// Scan a JS/TS template literal starting at the opening backtick `i`.
+/// When `mask_strings` is true, blanks the entire template interior so
+/// `${...}` braces cannot confuse the outline block scanner; when false,
+/// still blanks comments inside `${...}` interpolations.
+fn mask_template(
+    bytes: &[u8],
+    out: &mut [u8],
+    i: usize,
+    spec: &LexSpec,
+    mask_strings: bool,
+) -> usize {
+    let close = template_close(bytes, out, i + 1, 0, spec, !mask_strings).unwrap_or(bytes.len());
+    if mask_strings {
+        blank(out, i + 1, close);
+    }
+    (close + 1).min(bytes.len())
+}
+
 /// Offset of the backtick closing a template whose body starts at `j`.
-fn template_close(bytes: &[u8], mut j: usize, depth: usize) -> Option<usize> {
+fn template_close(
+    bytes: &[u8],
+    out: &mut [u8],
+    mut j: usize,
+    depth: usize,
+    spec: &LexSpec,
+    mask_interp_comments: bool,
+) -> Option<usize> {
     while j < bytes.len() {
         match bytes[j] {
             b'\\' => j += 2,
             b'`' => return Some(j),
             b'$' if bytes.get(j + 1) == Some(&b'{') => {
-                j = interpolation_end(bytes, j + 2, depth)?;
+                j = interpolation_end(bytes, out, j + 2, depth, spec, mask_interp_comments)?;
             }
             _ => j += 1,
         }
@@ -277,23 +304,59 @@ fn template_close(bytes: &[u8], mut j: usize, depth: usize) -> Option<usize> {
 }
 
 /// Offset just past the `}` that closes an interpolation starting at `j`.
-fn interpolation_end(bytes: &[u8], mut j: usize, depth: usize) -> Option<usize> {
+/// Skips comments, regex literals, quoted strings, and nested templates so
+/// `}` or backticks inside them never desynchronize the enclosing template.
+fn interpolation_end(
+    bytes: &[u8],
+    out: &mut [u8],
+    mut j: usize,
+    depth: usize,
+    spec: &LexSpec,
+    mask_interp_comments: bool,
+) -> Option<usize> {
     if depth >= MAX_TEMPLATE_DEPTH {
         return None;
     }
     let mut braces = 0usize;
+    let mut previous = b'{';
     while j < bytes.len() {
+        if let Some(end) = comment_end(bytes, j, spec) {
+            if mask_interp_comments {
+                blank(out, j, end);
+            }
+            j = end;
+            continue;
+        }
         match bytes[j] {
-            b'{' => braces += 1,
+            b'{' => {
+                braces += 1;
+                previous = b'{';
+            }
             b'}' if braces == 0 => return Some(j + 1),
-            b'}' => braces -= 1,
+            b'}' => {
+                braces -= 1;
+                previous = b'}';
+            }
             b'`' => {
-                j = template_close(bytes, j + 1, depth + 1)? + 1;
+                j = template_close(bytes, out, j + 1, depth + 1, spec, mask_interp_comments)? + 1;
+                previous = b'"';
                 continue;
             }
             quote @ (b'"' | b'\'') => {
                 j = quoted(bytes, j, quote, false).1;
+                previous = b'"';
                 continue;
+            }
+            b'/' if spec.has(REGEX) && regex_may_start(bytes, j, previous) => {
+                if let Some((_, end)) = regex(bytes, j) {
+                    j = end;
+                    previous = b'"';
+                    continue;
+                }
+                previous = b'/';
+            }
+            b if !b.is_ascii_whitespace() => {
+                previous = b;
             }
             _ => {}
         }
@@ -372,8 +435,34 @@ fn rust_char(bytes: &[u8], i: usize) -> Option<Span> {
     (bytes.get(i + 1 + width) == Some(&b'\'')).then_some(((i + 1, i + 1 + width), i + 2 + width))
 }
 
-fn regex_may_start(previous: u8) -> bool {
-    b"(,=:[!&|?{};+-*%<>~^\n".contains(&previous)
+fn regex_may_start(bytes: &[u8], i: usize, previous: u8) -> bool {
+    if b"(,=:[!&|?{};+-*%<>~^\n".contains(&previous) {
+        return true;
+    }
+    let end = bytes[..i]
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(0, |p| p + 1);
+    let start = bytes[..end]
+        .iter()
+        .rposition(|b| !is_ident(*b))
+        .map_or(0, |p| p + 1);
+    matches!(
+        &bytes[start..end],
+        b"return"
+            | b"case"
+            | b"throw"
+            | b"in"
+            | b"of"
+            | b"typeof"
+            | b"void"
+            | b"yield"
+            | b"await"
+            | b"delete"
+            | b"new"
+            | b"else"
+            | b"do"
+    )
 }
 
 fn regex(bytes: &[u8], i: usize) -> Option<Span> {

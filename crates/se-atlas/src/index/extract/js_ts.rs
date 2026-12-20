@@ -26,17 +26,21 @@ const NOT_MEMBERS: &[&str] = &[
 pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
     let text = strip_decorators(header);
     let exported = keyword(text, "export").is_some() && scope.top_level;
+    let mut default_export = false;
     let mut rest = text;
     loop {
         let (word, after) = split_word(rest);
         if !MODIFIERS.contains(&word) {
             break;
         }
+        if exported && word == "default" {
+            default_export = true;
+        }
         rest = after;
     }
     let (word, after) = split_word(rest);
     let named = |kind| Decl::new(ident(after.trim_start()), kind, exported);
-    match word {
+    let mut decl = match word {
         "function" | "function*" => {
             let name = ident(after.trim_start().trim_start_matches('*').trim_start());
             Decl::new(or_default(name), SymbolKind::Function, exported)
@@ -57,6 +61,58 @@ pub(crate) fn classify(header: &str, _raw: &str, scope: Scope) -> Option<Decl> {
         "const" | "let" | "var" => binding(word, after, scope, exported),
         _ if scope.in_type() => member(rest),
         _ => None,
+    }?;
+    if default_export {
+        decl.default_export = true;
+        decl.named_export = false;
+    }
+    Some(decl)
+}
+
+/// Mark top-level declarations exported via standalone `export default <ident>;`.
+pub(crate) fn mark_default_exports(masked: &str, symbols: &mut [super::outline::Symbol]) {
+    let mut depth = 0i32;
+    for line in masked.lines() {
+        let at_top = depth == 0;
+        for b in line.bytes() {
+            match b {
+                b'{' => depth += 1,
+                b'}' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+        if !at_top {
+            continue;
+        }
+        let Some(after_export) = keyword(line.trim_start(), "export") else {
+            continue;
+        };
+        let Some(after_default) = keyword(after_export.trim_start(), "default") else {
+            continue;
+        };
+        let tail = after_default.trim_start();
+        let name = ident(tail);
+        if name.is_empty()
+            || matches!(
+                name,
+                "function" | "async" | "class" | "interface" | "abstract"
+            )
+        {
+            continue;
+        }
+        let after_name = tail[name.len()..].trim_start();
+        if after_name.is_empty()
+            || after_name.starts_with(';')
+            || keyword(after_name, "as").is_some()
+            || keyword(after_name, "satisfies").is_some()
+        {
+            for sym in symbols.iter_mut() {
+                if sym.parent.is_none() && sym.name == name {
+                    sym.exported = true;
+                    sym.default_export = true;
+                }
+            }
+        }
     }
 }
 

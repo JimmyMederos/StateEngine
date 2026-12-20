@@ -22,8 +22,8 @@ pub(crate) enum TargetProfile {
 }
 
 pub(crate) struct RefScanSpec<'a> {
-    pub name: &'a str,
-    pub case_exact: bool,
+    /// Active `(name, case_exact)` spellings scanned in one pass over the file.
+    pub names: &'a [(&'a str, bool)],
     pub profile: TargetProfile,
     pub declarations: &'a HashSet<(i64, u32)>,
     pub expected_qualifiers: &'a HashSet<String>,
@@ -38,36 +38,54 @@ pub(crate) fn scan_ref_file(
     spec: &RefScanSpec<'_>,
     mut emit: impl FnMut(u32, String, K),
 ) -> FileRead {
-    let (mut imp_block, mut locals, mut depth) = (None, Vec::new(), 0i32);
+    let mut imp_block = None;
+    let mut locals: Vec<Vec<i32>> = vec![Vec::new(); spec.names.len()];
+    let mut depth = 0i32;
     let is_file = spec.profile == TargetProfile::File;
     read_masked_lines(root, path, is_file, |grammar, line, raw, code, comments| {
         let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
         if grammar == Grammar::Python && !code.trim().is_empty() {
-            locals.retain(|&d| d <= indent);
+            for stack in &mut locals {
+                stack.retain(|&d| d <= indent);
+            }
         }
         let imp = import_state(code, &mut imp_block);
         let kind = if spec.declarations.contains(&(file_id, line)) {
             None
         } else if is_file {
-            let has = |s: &str| !find_words(s, spec.name, spec.case_exact).is_empty();
+            let has = |s: &str| {
+                spec.names
+                    .iter()
+                    .any(|&(name, case_exact)| !find_words(s, name, case_exact).is_empty())
+            };
             if has(code) {
                 Some(imp.unwrap_or(K::ValueUse))
             } else {
                 imp.filter(|_| comments.is_some_and(has))
             }
         } else {
-            symbol_line(
-                code,
-                (grammar, name_only, imp, depth, indent),
-                spec,
-                &mut locals,
-            )
+            let mut best = None;
+            for (&(name, case_exact), stack) in spec.names.iter().zip(&mut locals) {
+                if let Some(k) = symbol_line(
+                    code,
+                    name,
+                    case_exact,
+                    (grammar, name_only, imp, depth, indent),
+                    spec,
+                    stack,
+                ) {
+                    best = pick(best, k);
+                }
+            }
+            best
         };
         if grammar != Grammar::Python {
             for b in code.bytes() {
                 depth = (depth + i32::from(b == b'{') - i32::from(b == b'}')).max(0);
                 if b == b'}' || (b == b';' && depth == 0) {
-                    locals.retain(|&d| d <= depth && b != b';');
+                    for stack in &mut locals {
+                        stack.retain(|&d| d <= depth && b != b';');
+                    }
                 }
             }
         }
@@ -81,12 +99,14 @@ pub(crate) fn scan_ref_file(
 
 fn symbol_line(
     code: &str,
+    name: &str,
+    case_exact: bool,
     (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
     spec: &RefScanSpec<'_>,
     locals: &mut Vec<i32>,
 ) -> Option<K> {
     let (mut best, mut bound) = (None, None);
-    for (start, end) in find_words(code, spec.name, spec.case_exact) {
+    for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {
@@ -112,7 +132,7 @@ fn symbol_line(
             continue;
         }
         let sh = !locals.is_empty() || bound.is_some();
-        if let Some(k) = classify_use(before, after, prev, (grammar, name_only, sh), spec) {
+        if let Some(k) = classify_use(name, before, after, prev, (grammar, name_only, sh), spec) {
             best = pick(best, k);
         }
     }
@@ -160,6 +180,7 @@ fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
 }
 
 fn classify_use(
+    name: &str,
     before: &str,
     after: &str,
     prev: &str,
@@ -196,9 +217,13 @@ fn classify_use(
         TargetProfile::Callable(_) => {
             (!(after.starts_with('.') || shadowed || name_only)).then_some(K::ValueUse)
         }
-        TargetProfile::Type if !spec.case_exact && after.starts_with('.') => None,
+        TargetProfile::Type
+            if !name.bytes().any(|b| b.is_ascii_uppercase()) && after.starts_with('.') =>
+        {
+            None
+        }
         TargetProfile::Type => {
-            let ty = spec.case_exact
+            let ty = name.bytes().any(|b| b.is_ascii_uppercase())
                 || before.ends_with([':', '<'])
                 || before.ends_with("->")
                 || kw(TYPE_KW, prev)

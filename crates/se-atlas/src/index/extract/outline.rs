@@ -120,6 +120,10 @@ pub struct Symbol {
     /// Index of the enclosing symbol in the same file's list.
     pub parent: Option<usize>,
     pub exported: bool,
+    /// True when this declaration is exported as a JS/TS default export.
+    pub default_export: bool,
+    /// True when exported as a named export (distinct from default-only).
+    pub(crate) named_export: bool,
     /// The declaration header, whitespace-collapsed, at most 120 bytes.
     pub sig: String,
     pub sig_hash: i64,
@@ -133,6 +137,8 @@ pub(crate) struct Decl {
     pub name: String,
     pub kind: SymbolKind,
     pub exported: bool,
+    pub default_export: bool,
+    pub named_export: bool,
     /// Owning type named outside the block, such as a Go method receiver.
     pub owner: Option<String>,
 }
@@ -143,6 +149,8 @@ impl Decl {
             name: name.to_owned(),
             kind,
             exported,
+            default_export: false,
+            named_export: exported,
             owner: None,
         })
     }
@@ -204,6 +212,9 @@ pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol
         }
         (None, Grammar::Python) => python::outline(text, masked, &mut builder),
         (None, _) => markup::outline(grammar, text, masked, &mut builder),
+    }
+    if matches!(grammar, Grammar::TypeScript | Grammar::JavaScript) {
+        js_ts::mark_default_exports(masked, &mut builder.symbols);
     }
     builder.link_owners();
     (builder.symbols, builder.truncated)
@@ -280,6 +291,8 @@ impl<'t> Builder<'t> {
             end_line: line,
             parent,
             exported: decl.exported,
+            default_export: decl.default_export,
+            named_export: decl.named_export,
             sig: super::char_prefix(display_signature(&collapsed), 120).to_owned(),
             sig_hash: hash64(collapsed.as_bytes()),
             body_hash: 0,
@@ -564,7 +577,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     }
 
     fn classify_header(&mut self, range: (usize, usize), statement: bool) -> Option<usize> {
-        if range.0 >= range.1 {
+        if range.0 >= range.1 || range.1 - range.0 > MAX_HEADER_BYTES {
             return None;
         }
         let masked = self.masked.get(range.0..range.1).unwrap_or("");

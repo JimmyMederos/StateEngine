@@ -34,7 +34,15 @@ fn scoped(c: Command) -> Command {
         value("language")
             .action(ArgAction::Append)
             .help("Keep only files in this language; repeat for several")
-            .value_parser(["javascript", "jsx", "typescript", "tsx", "rust", "python"]),
+            .value_parser([
+                "javascript",
+                "jsx",
+                "typescript",
+                "tsx",
+                "rust",
+                "python",
+                "go",
+            ]),
     )
 }
 const TARGET: &str = "A symbol name, path or path:line; --file or --symbol-id reads it as that";
@@ -226,6 +234,7 @@ fn scope(m: &ArgMatches) -> Result<(Vec<RelativePath>, Vec<Language>)> {
             "tsx" => Ok(Language::Tsx),
             "rust" => Ok(Language::Rust),
             "python" => Ok(Language::Python),
+            "go" => Ok(Language::Go),
             _ => Err(SeError::invalid("language", "a supported source language")),
         })
         .collect::<Result<Vec<_>>>()?;

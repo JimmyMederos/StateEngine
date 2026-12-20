@@ -4,9 +4,9 @@
 //! the name's postings), covering tests (`covers_target`), the latest index
 //! changes, and how many records the viewer may see mention the target.
 use super::{
-    Answer, Section, SymbolRef, Target, TargetOf,
+    Answer, Section, SymbolRef, Target, TargetOf, WalkStop,
     impact::{CoveringTest, RecentChange, cover_how, keys, recent_changes},
-    importers, name_postings,
+    importers, matched_scan_names, name_postings, symbol_importers,
     target::{FileRef, resolve_in},
 };
 use crate::index::{Result, store::Reader};
@@ -65,16 +65,41 @@ pub fn hooks(
         Err(answer) => return Ok(answer),
     };
     let conn = snapshot.connection();
-    let postings = name_postings(&snapshot, &target)?;
-    let symbol = !target.symbols().is_empty();
+    let mut postings_cache: HashMap<String, HashSet<i64>> = HashMap::new();
+    if let Some(sym) = target.symbols().first() {
+        postings_cache.insert(sym.name.to_lowercase(), name_postings(&snapshot, &target)?);
+    }
     let mut path_of = conn.prepare_cached("SELECT path FROM files WHERE id=?1")?;
     let mut importer_ids = Vec::new();
+    let mut walk_stop = WalkStop::default();
     // A defining file is never listed as an importer of another one.
     let mut seen: HashSet<i64> = target.files().iter().map(|file| file.id).collect();
-    for file in target.files() {
-        for importer in importers(&snapshot, file.id)? {
-            if (!symbol || postings.contains(&importer)) && seen.insert(importer) {
-                importer_ids.push(importer);
+    match target.symbols().first() {
+        None => {
+            for file in target.files() {
+                let (imps, stop) = importers(&snapshot, file.id, None)?;
+                walk_stop.merge(stop);
+                for importer in imps {
+                    if seen.insert(importer) {
+                        importer_ids.push(importer);
+                    }
+                }
+            }
+        }
+        Some(sym) => {
+            for file in target.files() {
+                let (sym_imps, stop) = symbol_importers(&snapshot, file.id, &sym.name, None)?;
+                walk_stop.merge(stop);
+                for (importer, matches) in sym_imps {
+                    if seen.contains(&importer) {
+                        continue;
+                    }
+                    let matched =
+                        matched_scan_names(&snapshot, &mut postings_cache, importer, &matches)?;
+                    if !matched.is_empty() && seen.insert(importer) {
+                        importer_ids.push(importer);
+                    }
+                }
             }
         }
     }
@@ -112,7 +137,7 @@ pub fn hooks(
         importers: Section {
             items: listed,
             more,
-            more_is_floor: false,
+            more_is_floor: walk_stop.truncated || walk_stop.deadline_reached,
         },
         tests: Section::capped(tests, MAX_LISTED),
         changes: recent_changes(&snapshot, &target)?,

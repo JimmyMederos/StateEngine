@@ -13,8 +13,8 @@ pub(crate) struct FileRecord {
     pub mtime_ns: i64,
     pub ident: [u8; 32],
     pub extracted: Extracted,
-    /// Target file id per entry of `extracted.imports`.
-    pub targets: Vec<Option<i64>>,
+    /// Target file ids per entry of `extracted.imports` (empty when unresolved).
+    pub targets: Vec<Vec<i64>>,
 }
 
 impl FileRecord {
@@ -24,7 +24,7 @@ impl FileRecord {
             size: source.size,
             mtime_ns: source.mtime_ns,
             ident: source.ident,
-            targets: vec![None; extracted.imports.len()],
+            targets: vec![Vec::new(); extracted.imports.len()],
             extracted,
         }
     }
@@ -98,6 +98,11 @@ pub(crate) const INSERT_SYMBOL: &str = "INSERT INTO sym(key, file, parent, name,
     end_line, accuracy, exported, sig, sig_hash, body_hash)
     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)";
 
+/// Bitmask stored in `sym.exported`: bit 0 = named export, bit 1 = default export.
+pub(crate) fn export_code(symbol: &Symbol) -> i64 {
+    i64::from(symbol.named_export) | (i64::from(symbol.default_export) << 1)
+}
+
 pub(crate) fn insert_symbol(
     insert: &mut rusqlite::Statement<'_>,
     symbol: &Symbol,
@@ -115,7 +120,7 @@ pub(crate) fn insert_symbol(
         symbol.line,
         symbol.end_line,
         accuracy,
-        symbol.exported,
+        export_code(symbol),
         symbol.sig,
         symbol.sig_hash,
         symbol.body_hash,
@@ -128,17 +133,32 @@ pub(crate) fn replace_imports(tx: &Transaction<'_>, file: i64, record: &FileReco
     tx.prepare_cached("DELETE FROM imp WHERE file=?1")?
         .execute([file])?;
     let mut insert = tx.prepare_cached(
-        "INSERT OR REPLACE INTO imp(file, spelling, target_file, kind, reexport)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT OR IGNORE INTO imp(file, spelling, target_file, kind, reexport, reexport_names)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
-    for (spec, target) in record.extracted.imports.iter().zip(&record.targets) {
-        insert.execute(params![
-            file,
-            spec.spelling,
-            target,
-            spec.kind as i64,
-            spec.reexport
-        ])?;
+    for (spec, targets) in record.extracted.imports.iter().zip(&record.targets) {
+        let names = spec.reexport_spec.encode();
+        if targets.is_empty() {
+            insert.execute(params![
+                file,
+                spec.spelling,
+                None::<i64>,
+                spec.kind as i64,
+                spec.reexport,
+                names
+            ])?;
+        } else {
+            for target in targets {
+                insert.execute(params![
+                    file,
+                    spec.spelling,
+                    Some(*target),
+                    spec.kind as i64,
+                    spec.reexport,
+                    names
+                ])?;
+            }
+        }
     }
     Ok(())
 }
@@ -207,7 +227,7 @@ pub(crate) fn clear_index(tx: &Transaction<'_>) -> Result<()> {
         "DELETE FROM covers; DELETE FROM imp; DELETE FROM sym; DELETE FROM short;
          DELETE FROM gram_delta; DELETE FROM gram; DELETE FROM file_tok; DELETE FROM post_delta;
          DELETE FROM vocab_post; DELETE FROM vocab; DELETE FROM files;
-         UPDATE meta SET discovery_complete=0 WHERE singleton=1;",
+         UPDATE meta SET discovery_complete=0, manifest_digest=NULL WHERE singleton=1;",
     )?;
     set_state(tx, &serde_json::json!({ "cold_posted_through": 0 }))
 }

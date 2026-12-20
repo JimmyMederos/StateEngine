@@ -1,0 +1,463 @@
+//! Regression tests for Atlas v2 Round 2 graph truth findings:
+//! - Lossless wildcard + explicit alias re-exports (JS/TS and Rust)
+//! - Namespace re-exports (`export * as ns from './m'`)
+//! - Named default declarations (`export default function` / `export default class`)
+//!   through `export { default as Y } from './m'`
+//! - 9-hop re-export chain truncation propagation into `refs` and `hooks`
+//! - Single-pass multi-alias scanning in `refs`
+//! - Import cap (>512), >4 KiB Rust statement, and >1 MiB non-minified source truncation flags
+mod support;
+
+use se_atlas::index::extract::{extract, flags};
+use se_atlas::query::{
+    Answer, Target,
+    hooks::hooks,
+    impact::{CallerVia, ImpactRequest, impact_with_source},
+    refs::{RefAccuracy, RefsRequest, refs},
+};
+use support::{TestRepo, TestResult};
+
+#[test]
+fn js_wildcard_plus_named_alias_retains_both_and_scans_file_once() -> TestResult {
+    let repo = TestRepo::build(
+        "js-wildcard-plus-alias",
+        &[
+            (
+                "src/m.ts",
+                "export function alphaThing() { return 1; }\nexport function betaThing() { return 2; }\n",
+            ),
+            (
+                "src/barrel.ts",
+                "export * from './m';\nexport { alphaThing as renamedAlpha } from './m';\n",
+            ),
+            (
+                "src/alias_caller.ts",
+                "import { renamedAlpha } from './barrel';\nexport const a = renamedAlpha();\n",
+            ),
+            (
+                "src/wildcard_caller.ts",
+                "import { betaThing } from './barrel';\nexport const b = betaThing();\n",
+            ),
+            (
+                "src/both_caller.ts",
+                "import { alphaThing, renamedAlpha } from './barrel';\nexport const c = alphaThing() + renamedAlpha();\n",
+            ),
+        ],
+    )?;
+    let reader = repo.reader()?;
+
+    // alphaThing must traverse both wildcard (`alphaThing`) and explicit alias (`renamedAlpha`).
+    let Answer::Found(alpha_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("alphaThing".into())),
+    )?
+    else {
+        return Err("alphaThing refs must resolve".into());
+    };
+    let alias_group = alpha_refs
+        .groups
+        .iter()
+        .find(|g| g.path == "src/alias_caller.ts")
+        .ok_or("alias_caller.ts missing when barrel has wildcard + explicit alias")?;
+    assert_eq!(alias_group.accuracy, RefAccuracy::ImportedFile);
+    assert!(
+        alias_group
+            .lines
+            .iter()
+            .any(|l| l.text.contains("renamedAlpha()"))
+    );
+
+    // both_caller.ts uses both `alphaThing` and `renamedAlpha`: scanned in a single pass.
+    let both_group = alpha_refs
+        .groups
+        .iter()
+        .find(|g| g.path == "src/both_caller.ts")
+        .ok_or("both_caller.ts missing from alphaThing refs")?;
+    assert_eq!(both_group.accuracy, RefAccuracy::ImportedFile);
+    assert_eq!(
+        both_group.lines.len(),
+        2,
+        "import + call lines: {both_group:?}"
+    );
+    // Every candidate file is read at most once (single-pass multi-alias scan).
+    assert_eq!(alpha_refs.files_read, alpha_refs.candidates);
+
+    // betaThing must still traverse via the wildcard.
+    let Answer::Found(beta_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("betaThing".into())),
+    )?
+    else {
+        return Err("betaThing refs must resolve".into());
+    };
+    assert!(
+        beta_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "src/wildcard_caller.ts" && g.accuracy == RefAccuracy::ImportedFile),
+        "wildcard_caller.ts must resolve through wildcard alongside explicit alias: {:?}",
+        beta_refs.groups
+    );
+
+    let Answer::Found(alpha_imp) = impact_with_source(
+        &reader,
+        Some(&repo.root),
+        &ImpactRequest::new(Target::Auto("alphaThing".into())),
+    )?
+    else {
+        return Err("alphaThing impact must resolve".into());
+    };
+    assert!(
+        alpha_imp
+            .callers
+            .items
+            .iter()
+            .any(|c| c.path == "src/alias_caller.ts" && c.via == CallerVia::Imports),
+        "alias_caller.ts must appear in impact: {:?}",
+        alpha_imp.callers.items
+    );
+    Ok(())
+}
+
+#[test]
+fn rust_wildcard_plus_named_alias_retains_both() -> TestResult {
+    let repo = TestRepo::build(
+        "rust-wildcard-plus-alias",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub mod m;\npub mod barrel;\npub mod user_alias;\npub mod user_glob;\n",
+            ),
+            ("src/m.rs", "pub struct AlphaType;\npub struct BetaType;\n"),
+            (
+                "src/barrel.rs",
+                "pub use crate::m::*;\npub use crate::m::AlphaType as AliasedAlpha;\n",
+            ),
+            (
+                "src/user_alias.rs",
+                "use crate::barrel::AliasedAlpha;\npub fn make() -> AliasedAlpha { AliasedAlpha }\n",
+            ),
+            (
+                "src/user_glob.rs",
+                "use crate::barrel::BetaType;\npub fn make() -> BetaType { BetaType }\n",
+            ),
+        ],
+    )?;
+    let reader = repo.reader()?;
+
+    let Answer::Found(alpha_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("AlphaType".into())),
+    )?
+    else {
+        return Err("AlphaType refs must resolve".into());
+    };
+    assert!(
+        alpha_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "src/user_alias.rs" && g.accuracy == RefAccuracy::ImportedFile),
+        "Rust pub use m::* + pub use m::AlphaType as AliasedAlpha must preserve AliasedAlpha: {:?}",
+        alpha_refs.groups
+    );
+
+    let Answer::Found(beta_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("BetaType".into())),
+    )?
+    else {
+        return Err("BetaType refs must resolve".into());
+    };
+    assert!(
+        beta_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "src/user_glob.rs" && g.accuracy == RefAccuracy::ImportedFile),
+        "Rust wildcard sibling BetaType must still resolve: {:?}",
+        beta_refs.groups
+    );
+    Ok(())
+}
+
+const NS_REEXPORT_FIXTURE: &[(&str, &str)] = &[
+    (
+        "src/m.ts",
+        "export function secretOp() { return 42; }\nexport function otherOp() { return 0; }\n",
+    ),
+    ("src/barrel.ts", "export * as ns from './m';\n"),
+    (
+        "src/rebarrel_wrong.ts",
+        "export { secretOp } from './barrel';\n",
+    ),
+    (
+        "src/rebarrel_right.ts",
+        "export { ns as api } from './barrel';\n",
+    ),
+    (
+        "app/wrong_direct.ts",
+        "import { secretOp } from '../src/barrel';\nexport const x = secretOp();\n",
+    ),
+    (
+        "app/wrong_chain.ts",
+        "import { secretOp } from '../src/rebarrel_wrong';\nexport const y = secretOp();\n",
+    ),
+    (
+        "app/right_ns.ts",
+        "import { ns } from '../src/barrel';\nexport const ok = ns.secretOp();\n",
+    ),
+    (
+        "app/right_chain.ts",
+        "import { api } from '../src/rebarrel_right';\nexport const ok2 = api.secretOp();\n",
+    ),
+    (
+        "app/unrelated_ns.ts",
+        "import { ns } from '../src/barrel';\nexport const other = ns.otherOp();\n",
+    ),
+];
+
+#[test]
+fn js_namespace_reexport_binds_only_namespace_not_unrestricted_wildcard() -> TestResult {
+    let repo = TestRepo::build("js-namespace-reexport", NS_REEXPORT_FIXTURE)?;
+    let reader = repo.reader()?;
+
+    let Answer::Found(found_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("secretOp".into())),
+    )?
+    else {
+        return Err("secretOp refs must resolve".into());
+    };
+    let accuracy_of = |path: &str| {
+        found_refs
+            .groups
+            .iter()
+            .find(|g| g.path == path)
+            .map(|g| g.accuracy)
+    };
+    assert_eq!(
+        accuracy_of("app/right_ns.ts"),
+        Some(RefAccuracy::ImportedFile)
+    );
+    assert_eq!(
+        accuracy_of("app/right_chain.ts"),
+        Some(RefAccuracy::ImportedFile)
+    );
+    assert_ne!(
+        accuracy_of("app/wrong_direct.ts"),
+        Some(RefAccuracy::ImportedFile),
+        "export * as ns must not promote bare `import {{ secretOp }} from './barrel'` to ImportedFile"
+    );
+    assert_ne!(
+        accuracy_of("app/wrong_chain.ts"),
+        Some(RefAccuracy::ImportedFile),
+        "export * as ns must not forward through `export {{ secretOp }} from './barrel'`"
+    );
+    assert_eq!(accuracy_of("app/unrelated_ns.ts"), None);
+
+    let Answer::Found(imp) = impact_with_source(
+        &reader,
+        Some(&repo.root),
+        &ImpactRequest::new(Target::Auto("secretOp".into())),
+    )?
+    else {
+        return Err("secretOp impact must resolve".into());
+    };
+    let imported_callers: Vec<&str> = imp
+        .callers
+        .items
+        .iter()
+        .filter(|c| c.via == CallerVia::Imports)
+        .map(|c| c.path.as_str())
+        .collect();
+    assert!(
+        imported_callers.contains(&"app/right_ns.ts"),
+        "{imported_callers:?}"
+    );
+    assert!(
+        imported_callers.contains(&"app/right_chain.ts"),
+        "{imported_callers:?}"
+    );
+    assert!(
+        !imported_callers.contains(&"app/wrong_direct.ts"),
+        "{imported_callers:?}"
+    );
+    assert!(
+        !imported_callers.contains(&"app/wrong_chain.ts"),
+        "{imported_callers:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn js_named_default_declarations_traverse_default_as_alias_reexports() -> TestResult {
+    let repo = TestRepo::build(
+        "js-named-default-reexport",
+        &[
+            (
+                "src/fn_mod.ts",
+                "export default function defaultFn() { return 1; }\n",
+            ),
+            (
+                "src/cls_mod.ts",
+                "export default class DefaultWidget { run() { return 2; } }\n",
+            ),
+            (
+                "src/barrel.ts",
+                "export { default as RenamedFn } from './fn_mod';\nexport { default as RenamedWidget } from './cls_mod';\n",
+            ),
+            ("src/wildcard_barrel.ts", "export * from './fn_mod';\n"),
+            (
+                "app/caller.ts",
+                "import { RenamedFn, RenamedWidget } from '../src/barrel';\nexport const x = RenamedFn() + new RenamedWidget().run();\n",
+            ),
+            (
+                "app/wildcard_caller.ts",
+                "import { defaultFn } from '../src/wildcard_barrel';\nexport const w = defaultFn();\n",
+            ),
+        ],
+    )?;
+    let reader = repo.reader()?;
+
+    let Answer::Found(fn_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("defaultFn".into())),
+    )?
+    else {
+        return Err("defaultFn refs must resolve".into());
+    };
+    assert!(
+        fn_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "app/caller.ts" && g.accuracy == RefAccuracy::ImportedFile),
+        "export default function defaultFn must traverse export {{ default as RenamedFn }}: {:?}",
+        fn_refs.groups
+    );
+    assert!(
+        !fn_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "app/wildcard_caller.ts" && g.accuracy == RefAccuracy::ImportedFile),
+        "export * must not forward default-only exports: {:?}",
+        fn_refs.groups
+    );
+
+    let Answer::Found(cls_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("DefaultWidget".into())),
+    )?
+    else {
+        return Err("DefaultWidget refs must resolve".into());
+    };
+    assert!(
+        cls_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "app/caller.ts" && g.accuracy == RefAccuracy::ImportedFile),
+        "export default class DefaultWidget must traverse export {{ default as RenamedWidget }}: {:?}",
+        cls_refs.groups
+    );
+    Ok(())
+}
+
+#[test]
+fn nine_hop_reexport_chain_surfaces_truncation_in_refs_and_hooks() -> TestResult {
+    let mut files: Vec<(String, String)> = vec![(
+        "src/leaf.ts".to_owned(),
+        "export function deepTarget() { return 1; }\n".to_owned(),
+    )];
+    let mut prev = "./leaf".to_owned();
+    for hop in 1..=9 {
+        let path = format!("src/b{hop}.ts");
+        files.push((path, format!("export * from '{prev}';\n")));
+        prev = format!("./b{hop}");
+    }
+    files.push((
+        "src/consumer.ts".to_owned(),
+        "import { deepTarget } from './b9';\nexport const v = deepTarget();\n".to_owned(),
+    ));
+    let refs_slice: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let repo = TestRepo::build("nine-hop-truncation", &refs_slice)?;
+    let reader = repo.reader()?;
+
+    let Answer::Found(found_refs) = refs(
+        &reader,
+        &repo.root,
+        &RefsRequest::new(Target::Auto("deepTarget".into())),
+    )?
+    else {
+        return Err("deepTarget refs must resolve".into());
+    };
+    assert!(
+        found_refs.traversal_truncated,
+        "9-hop re-export chain must report traversal_truncated in refs"
+    );
+
+    let Answer::Found(found_hooks) = hooks(&reader, &Target::Auto("deepTarget".into()), None)?
+    else {
+        return Err("deepTarget hooks must resolve".into());
+    };
+    assert!(
+        found_hooks.importers.more_is_floor,
+        "9-hop re-export chain must mark hooks.importers.more_is_floor"
+    );
+    Ok(())
+}
+
+#[test]
+fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified() {
+    // 1. >512 distinct imports marks TRUNCATED without MINIFIED.
+    let many_distinct: String = (0..520)
+        .map(|i| format!("import {{ x{i} }} from './m{i}';\n"))
+        .collect();
+    let ex_many = extract("src/many.ts", many_distinct.as_bytes(), false);
+    assert_eq!(ex_many.imports.len(), 512);
+    assert_ne!(ex_many.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_many.flags & flags::MINIFIED, 0);
+
+    // 600 duplicate imports of one module merge cleanly without false truncation.
+    let many_dupes: String = (0..600)
+        .map(|i| format!("export {{ f{i} as a{i} }} from './shared';\n"))
+        .collect();
+    let ex_dupes = extract("src/dupes.ts", many_dupes.as_bytes(), false);
+    assert_eq!(ex_dupes.imports.len(), 1);
+    assert_eq!(ex_dupes.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_dupes.imports[0].reexport_spec.bindings.len(), 600);
+
+    // 2. >4 KiB Rust use statement marks TRUNCATED without MINIFIED.
+    let mut long_rust = String::from("use crate::big::{\n");
+    for i in 0..300 {
+        long_rust.push_str(&format!("    item_number_{i:04},\n"));
+    }
+    long_rust.push_str("};\n");
+    assert!(long_rust.len() > 4096);
+    let ex_rust = extract("src/long_use.rs", long_rust.as_bytes(), false);
+    assert_ne!(ex_rust.flags & flags::TRUNCATED, 0);
+    assert_eq!(ex_rust.flags & flags::MINIFIED, 0);
+
+    // 3. Ordinary multi-line prefix_only (>1 MiB) source marks TRUNCATED, NOT MINIFIED.
+    let ordinary_prefix: String = (0..1000)
+        .map(|i| format!("export const line_{i:04} = {i};\n"))
+        .collect();
+    let ex_prefix = extract("src/large.ts", ordinary_prefix.as_bytes(), true);
+    assert_ne!(ex_prefix.flags & flags::TRUNCATED, 0);
+    assert_eq!(
+        ex_prefix.flags & flags::MINIFIED,
+        0,
+        "ordinary multi-line >1 MiB file must not be misclassified as MINIFIED"
+    );
+}

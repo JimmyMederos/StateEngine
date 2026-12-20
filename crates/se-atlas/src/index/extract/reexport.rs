@@ -1,0 +1,409 @@
+//! Re-export binding parsing, merging, and canonical SQLite encoding.
+//!
+//! Represents wildcard re-exports (`pub use m::*;`, `export * from './m'`),
+//! explicit `(source, exported)` bindings (`pub use m::{A, X as Y};`,
+//! `export { A, X as Y, default as Z } from './m'`), and namespace bindings
+//! (`export * as ns from './m'`) without lossy collapse when combined on one
+//! import spelling.
+
+/// Structured re-export metadata for one `(file, spelling)` import edge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReexportSpec {
+    /// Wildcard re-export (`export * from './m'`, `pub use m::*;`).
+    pub wildcard: bool,
+    /// Explicit `(source, exported)` symbol bindings.
+    pub bindings: Vec<(String, String)>,
+    /// Namespace bindings (`export * as ns from './m'`), binding the module under `ns`.
+    pub namespaces: Vec<String>,
+}
+
+impl ReexportSpec {
+    pub fn wildcard() -> Self {
+        Self {
+            wildcard: true,
+            bindings: Vec::new(),
+            namespaces: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.wildcard && self.bindings.is_empty() && self.namespaces.is_empty()
+    }
+
+    /// Union `other` into `self` without collapsing explicit aliases or
+    /// namespace bindings into a wildcard.
+    pub fn merge(&mut self, other: Self) {
+        self.wildcard |= other.wildcard;
+        if !other.bindings.is_empty() {
+            self.bindings.extend(other.bindings);
+            self.bindings.sort_unstable();
+            self.bindings.dedup();
+        }
+        if !other.namespaces.is_empty() {
+            self.namespaces.extend(other.namespaces);
+            self.namespaces.sort_unstable();
+            self.namespaces.dedup();
+        }
+    }
+
+    /// Canonical encoding for `imp.reexport_names`:
+    /// - `*` for wildcard
+    /// - `*=<ns>` for each namespace binding
+    /// - `<src>` or `<src>=<alias>` for each explicit binding
+    pub fn encode(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::new();
+        if self.wildcard {
+            lines.push("*".to_owned());
+        }
+        let mut namespaces: Vec<&str> = self.namespaces.iter().map(String::as_str).collect();
+        namespaces.sort_unstable();
+        namespaces.dedup();
+        for ns in namespaces {
+            lines.push(format!("*={ns}"));
+        }
+        let mut bindings: Vec<(&str, &str)> = self
+            .bindings
+            .iter()
+            .map(|(src, alias)| (src.as_str(), alias.as_str()))
+            .collect();
+        bindings.sort_unstable();
+        bindings.dedup();
+        for (src, alias) in bindings {
+            if src == alias {
+                lines.push(src.to_owned());
+            } else {
+                lines.push(format!("{src}={alias}"));
+            }
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Decode `(imp.reexport, imp.reexport_names)` into a structured spec.
+    pub fn decode(is_reexport: bool, raw: Option<&str>) -> Self {
+        if !is_reexport {
+            return Self::default();
+        }
+        let Some(raw) = raw else {
+            return Self::wildcard();
+        };
+        let mut spec = Self::default();
+        for line in raw.split('\n').filter(|line| !line.is_empty()) {
+            if line == "*" {
+                spec.wildcard = true;
+            } else if let Some(ns) = line.strip_prefix("*=") {
+                if !ns.is_empty() {
+                    spec.namespaces.push(ns.to_owned());
+                }
+            } else if let Some((src, alias)) = line.split_once('=') {
+                if !src.is_empty() && !alias.is_empty() {
+                    spec.bindings.push((src.to_owned(), alias.to_owned()));
+                }
+            } else {
+                spec.bindings.push((line.to_owned(), line.to_owned()));
+            }
+        }
+        spec.bindings.sort_unstable();
+        spec.bindings.dedup();
+        spec.namespaces.sort_unstable();
+        spec.namespaces.dedup();
+        spec
+    }
+}
+
+/// Merge encoded SQLite `reexport_names` values for rows sharing `(file, spelling)`.
+pub(crate) fn merge_encoded(
+    dst_reexport: &mut bool,
+    dst_raw: &mut Option<String>,
+    src_reexport: bool,
+    src_raw: Option<String>,
+) {
+    let mut dst = ReexportSpec::decode(*dst_reexport, dst_raw.as_deref());
+    let src = ReexportSpec::decode(src_reexport, src_raw.as_deref());
+    dst.merge(src);
+    *dst_reexport = !dst.is_empty();
+    *dst_raw = dst.encode();
+}
+
+/// Parse the clause between JS/TS `export` and the opening quote of `from '...'`.
+pub(crate) fn parse_js_clause(clause: &str) -> ReexportSpec {
+    let Some(from_at) = last_from_keyword(clause) else {
+        return ReexportSpec::default();
+    };
+    let mut body = clause[..from_at].trim();
+    if let Some(rest) = strip_leading_type(body) {
+        body = rest;
+    }
+    if let Some(after_star) = body.strip_prefix('*') {
+        let rest = after_star.trim();
+        if rest.is_empty() {
+            return ReexportSpec::wildcard();
+        }
+        if let Some(ns) = strip_leading_as(rest).filter(|ns| is_js_ident(ns)) {
+            return ReexportSpec {
+                wildcard: false,
+                bindings: Vec::new(),
+                namespaces: vec![ns.to_owned()],
+            };
+        }
+        return ReexportSpec::default();
+    }
+    if let (Some(open), Some(close)) = (body.find('{'), body.rfind('}'))
+        && open < close
+    {
+        let mut bindings = Vec::new();
+        for item in body[open + 1..close].split(',') {
+            let Some(pair) = parse_js_specifier(item) else {
+                continue;
+            };
+            bindings.push(pair);
+        }
+        bindings.sort_unstable();
+        bindings.dedup();
+        return ReexportSpec {
+            wildcard: false,
+            bindings,
+            namespaces: Vec::new(),
+        };
+    }
+    if is_js_ident(body) {
+        return ReexportSpec {
+            wildcard: false,
+            bindings: vec![("default".to_owned(), body.to_owned())],
+            namespaces: Vec::new(),
+        };
+    }
+    ReexportSpec::default()
+}
+
+fn parse_js_specifier(raw: &str) -> Option<(String, String)> {
+    let mut item = raw.trim();
+    if item.is_empty() {
+        return None;
+    }
+    if let Some(rest) = strip_leading_type(item)
+        && !starts_with_word(rest, "as")
+    {
+        item = rest;
+    }
+    let (src, alias) = match split_as_keyword(item) {
+        Some((left, right)) => (left.trim(), right.trim()),
+        None => (item, item),
+    };
+    if is_js_ident(src) && is_js_ident(alias) {
+        Some((src.to_owned(), alias.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn strip_leading_type(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("type")?;
+    let next = rest.as_bytes().first().copied()?;
+    (next.is_ascii_whitespace() || next == b'{').then(|| rest.trim_start())
+}
+
+fn strip_leading_as(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("as")?;
+    let next = rest.as_bytes().first().copied()?;
+    next.is_ascii_whitespace().then(|| rest.trim())
+}
+
+fn starts_with_word(text: &str, word: &str) -> bool {
+    text.strip_prefix(word)
+        .is_some_and(|rest| !rest.as_bytes().first().copied().is_some_and(is_ident_byte))
+}
+
+fn last_from_keyword(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    text.rmatch_indices("from").map(|(at, _)| at).find(|&at| {
+        let before = at.checked_sub(1).map(|p| bytes[p]);
+        let after = bytes.get(at + 4).copied();
+        !before.is_some_and(is_ident_byte) && !after.is_some_and(is_ident_byte)
+    })
+}
+
+fn split_as_keyword(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    for (at, _) in text.match_indices("as") {
+        let before = at.checked_sub(1).and_then(|p| bytes.get(p));
+        let after = bytes.get(at + 2);
+        if before.is_some_and(u8::is_ascii_whitespace) && after.is_some_and(u8::is_ascii_whitespace)
+        {
+            return Some((&text[..at], &text[at + 2..]));
+        }
+    }
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(is_ident_byte)
+}
+
+/// Parse one Rust `pub use` expanded leaf into a [`ReexportSpec`].
+/// `is_self` is true for `pub use m::{self};` (module re-export).
+pub(crate) fn rust_leaf_reexport(
+    leaf_path: &str,
+    alias: Option<&str>,
+    is_self: bool,
+) -> ReexportSpec {
+    if alias == Some("_") {
+        return ReexportSpec::default();
+    }
+    if is_self {
+        return match alias {
+            Some(ns) => ReexportSpec {
+                wildcard: false,
+                bindings: Vec::new(),
+                namespaces: vec![ns.to_owned()],
+            },
+            None => ReexportSpec::wildcard(),
+        };
+    }
+    let Some((_, item)) = leaf_path.rsplit_once("::") else {
+        return ReexportSpec::wildcard();
+    };
+    if item == "*" || item == "self" {
+        return ReexportSpec::wildcard();
+    }
+    let exported = alias.unwrap_or(item);
+    ReexportSpec {
+        wildcard: false,
+        bindings: vec![(item.to_owned(), exported.to_owned())],
+        namespaces: Vec::new(),
+    }
+}
+
+/// Whether a Rust `pub use a::b;` row targeting `target_path` re-exports the
+/// module `target_path` itself (rather than a symbol inside it).
+pub(crate) fn is_rust_module_reexport(
+    target_path: &str,
+    spelling: &str,
+    bindings: &[(String, String)],
+) -> bool {
+    let Some(stem) = rust_module_stem(target_path) else {
+        return false;
+    };
+    let suffix = format!("::{stem}");
+    let doubled = format!("::{stem}::{stem}");
+    spelling.ends_with(&suffix)
+        && !spelling.ends_with(&doubled)
+        && bindings.iter().any(|(src, _)| src == stem)
+}
+
+fn rust_module_stem(path: &str) -> Option<&str> {
+    let stem = path.strip_suffix(".rs")?;
+    let leaf = stem.rsplit('/').next().unwrap_or(stem);
+    if leaf == "mod" {
+        stem.strip_suffix("/mod")
+            .and_then(|dir| dir.rsplit('/').next())
+    } else if matches!(leaf, "lib" | "main") {
+        None
+    } else {
+        Some(leaf)
+    }
+}
+
+const MAX_TREE_LEAVES: usize = 64;
+const MAX_TREE_DEPTH: usize = 32;
+
+pub(crate) struct RustLeaf {
+    pub path: String,
+    pub alias: Option<String>,
+    pub is_self: bool,
+}
+
+/// Collapse whitespace, keeping a space only between two word characters so
+/// `x as y` survives and `a :: { b }` becomes `a::{b}`.
+pub(crate) fn normalize_rust_tree(tree: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(tree.len());
+    let mut pending_space = false;
+    for c in tree.chars() {
+        if c.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && out.chars().last().is_some_and(word) && word(c) {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(c);
+    }
+    out
+}
+
+pub(crate) fn expand_rust_tree(
+    prefix: &str,
+    tree: &str,
+    depth: usize,
+    out: &mut Vec<RustLeaf>,
+    truncated: &mut bool,
+) {
+    if out.len() >= MAX_TREE_LEAVES || depth >= MAX_TREE_DEPTH {
+        *truncated = true;
+        return;
+    }
+    let join = |head: &str| match (prefix.is_empty(), head.is_empty()) {
+        (true, _) => head.to_owned(),
+        (_, true) => prefix.to_owned(),
+        _ => format!("{prefix}::{head}"),
+    };
+    match tree.find('{') {
+        Some(open) if tree.ends_with('}') => {
+            let base = join(tree[..open].trim_end_matches("::"));
+            for part in split_top_level(&tree[open + 1..tree.len() - 1]) {
+                let (item, alias) = split_rust_alias(part);
+                match item {
+                    "" => {}
+                    "self" => out.push(RustLeaf {
+                        path: base.clone(),
+                        alias: alias.map(str::to_owned),
+                        is_self: true,
+                    }),
+                    _ => expand_rust_tree(&base, part, depth + 1, out, truncated),
+                }
+            }
+        }
+        _ => {
+            let (leaf, alias) = split_rust_alias(tree);
+            out.push(RustLeaf {
+                path: join(leaf),
+                alias: alias.map(str::to_owned),
+                is_self: false,
+            });
+        }
+    }
+}
+
+fn split_rust_alias(item: &str) -> (&str, Option<&str>) {
+    match item.split_once(" as ") {
+        Some((path, alias)) => (path.trim(), Some(alias.trim()).filter(|a| !a.is_empty())),
+        None => (item.trim(), None),
+    }
+}
+
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (i, b) in text.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                parts.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
+}

@@ -11,9 +11,11 @@ mod go;
 pub mod imports;
 mod js_ts;
 pub(crate) mod lex;
+mod manifests;
 mod markup;
 mod outline;
 mod python;
+pub(crate) mod reexport;
 mod rust;
 pub mod tokens;
 
@@ -35,9 +37,11 @@ pub mod flags {
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
-pub const EXTRACTOR_VERSION: i64 = 5;
+pub const EXTRACTOR_VERSION: i64 = 7;
 const BINARY_SNIFF: usize = 8 * 1024;
 const MAX_LINE: usize = 4 * 1024;
+const MAX_TOKENIZE_BYTES: usize = 1 << 20;
+const MAX_UNIQUE_TOKENS: usize = 65_536;
 const MINIFIED_AVERAGE_LINE: usize = 300;
 const MINIFIED_MIN_BYTES: usize = 8 * 1024;
 const MINIFIED_PREFIX: usize = 64 * 1024;
@@ -212,6 +216,9 @@ pub struct ImportSpec {
     pub spelling: String,
     pub kind: ImportKind,
     pub reexport: bool,
+    /// Structured wildcard, selective `(source, exported)`, and namespace
+    /// re-export bindings for this spelling.
+    pub reexport_spec: reexport::ReexportSpec,
 }
 
 /// How an import was written; stored as `imp.kind`.
@@ -291,7 +298,7 @@ fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
     }
     let body = bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes);
     let text = String::from_utf8_lossy(body);
-    if prefix_only || minified(&text) {
+    if minified(&text) {
         tokens::tokenize(char_prefix(&text, MINIFIED_PREFIX), &mut counts);
         return shell(grammar, bytes, flags::TRUNCATED | flags::MINIFIED, counts);
     }
@@ -299,6 +306,10 @@ fn extract_guarded(path: &str, bytes: &[u8], prefix_only: bool) -> Extracted {
         // Generated dependency pins: searchable, but an outline is noise.
         tokens::tokenize(&text, &mut counts);
         return shell(grammar, bytes, flags::GENERATED, counts);
+    }
+    if prefix_only {
+        tokens::tokenize(char_prefix(&text, MINIFIED_PREFIX), &mut counts);
+        return shell(grammar, bytes, flags::TRUNCATED, counts);
     }
     match std::panic::catch_unwind(|| extract_text(path, &text, grammar)) {
         Ok(full) => {
@@ -323,7 +334,15 @@ struct FullText {
 
 fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
     let mut tokens = HashMap::new();
-    tokens::tokenize(text, &mut tokens);
+    let mut tokens_truncated = text.len() > MAX_TOKENIZE_BYTES;
+    let body = if tokens_truncated {
+        char_prefix(text, MAX_TOKENIZE_BYTES)
+    } else {
+        text
+    };
+    if tokens::tokenize_bounded(body, &mut tokens, MAX_UNIQUE_TOKENS) {
+        tokens_truncated = true;
+    }
     let masked = lex::mask_for(grammar, text);
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
     outline::assign_keys(path, &mut symbols);
@@ -334,7 +353,7 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
         }
     }
     let mut flags = covers::test_flags(path, &masked);
-    if truncated || imports_truncated {
+    if truncated || imports_truncated || tokens_truncated {
         flags |= self::flags::TRUNCATED;
     }
     if generated(path, text) {
@@ -349,14 +368,29 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
 }
 
 fn minified(text: &str) -> bool {
-    let mut lines = 0usize;
+    let mut non_empty = 0usize;
+    let mut long_lines = 0usize;
+    let mut normal_lines = 0usize;
     let mut longest = 0usize;
     for line in text.split('\n') {
-        lines += 1;
-        longest = longest.max(line.len());
+        let len = line.len();
+        longest = longest.max(len);
+        if line.trim().is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if len > MINIFIED_AVERAGE_LINE {
+            long_lines += 1;
+        }
+        if len <= MAX_LINE {
+            normal_lines += 1;
+        }
     }
-    longest > MAX_LINE
-        || (text.len() >= MINIFIED_MIN_BYTES && text.len() / lines.max(1) > MINIFIED_AVERAGE_LINE)
+    if non_empty == 0 {
+        return false;
+    }
+    (non_empty == 1 && longest > MAX_LINE)
+        || (text.len() >= MINIFIED_MIN_BYTES && (normal_lines == 0 || long_lines * 2 > non_empty))
 }
 
 const LOCK_FILES: &str = "Cargo.lock package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml bun.lock poetry.lock Pipfile.lock uv.lock Gemfile.lock composer.lock go.sum flake.lock";

@@ -5,6 +5,7 @@ CREATE TABLE meta (
  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
  project TEXT NOT NULL, root TEXT NOT NULL, physical_root TEXT NOT NULL,
  epoch INTEGER NOT NULL, extractor_version INTEGER NOT NULL, ignore_digest BLOB,
+ manifest_digest BLOB,
  generation INTEGER NOT NULL DEFAULT 0, discovery_complete INTEGER NOT NULL DEFAULT 0,
  state_json TEXT NOT NULL DEFAULT '{}'
 );
@@ -42,9 +43,53 @@ CREATE INDEX sym_name ON sym(name, file);
 
 CREATE TABLE imp (
  file INT NOT NULL, spelling TEXT NOT NULL, target_file INT, kind INT,
- reexport INT NOT NULL DEFAULT 0, PRIMARY KEY(file, spelling)
-) WITHOUT ROWID;
+ reexport INT NOT NULL DEFAULT 0,
+ reexport_names TEXT
+);
+CREATE INDEX imp_file ON imp(file, spelling);
+CREATE UNIQUE INDEX imp_edge ON imp(file, spelling, target_file) WHERE target_file IS NOT NULL;
+CREATE UNIQUE INDEX imp_unresolved ON imp(file, spelling) WHERE target_file IS NULL;
 CREATE INDEX imp_target ON imp(target_file, file) WHERE target_file IS NOT NULL;
+CREATE TRIGGER imp_no_unresolved_when_resolved_ins
+BEFORE INSERT ON imp
+WHEN NEW.target_file IS NULL
+BEGIN
+ SELECT RAISE(ABORT, 'imp unresolved row cannot coexist with resolved edge')
+ WHERE EXISTS (
+  SELECT 1 FROM imp
+  WHERE file = NEW.file AND spelling = NEW.spelling AND target_file IS NOT NULL
+ );
+END;
+CREATE TRIGGER imp_no_resolved_when_unresolved_ins
+BEFORE INSERT ON imp
+WHEN NEW.target_file IS NOT NULL
+BEGIN
+ SELECT RAISE(ABORT, 'imp resolved edge cannot coexist with unresolved row')
+ WHERE EXISTS (
+  SELECT 1 FROM imp
+  WHERE file = NEW.file AND spelling = NEW.spelling AND target_file IS NULL
+ );
+END;
+CREATE TRIGGER imp_no_unresolved_when_resolved_upd
+BEFORE UPDATE OF file, spelling, target_file ON imp
+WHEN NEW.target_file IS NULL
+BEGIN
+ SELECT RAISE(ABORT, 'imp unresolved row cannot coexist with resolved edge')
+ WHERE EXISTS (
+  SELECT 1 FROM imp
+  WHERE file = NEW.file AND spelling = NEW.spelling AND target_file IS NOT NULL AND rowid != OLD.rowid
+ );
+END;
+CREATE TRIGGER imp_no_resolved_when_unresolved_upd
+BEFORE UPDATE OF file, spelling, target_file ON imp
+WHEN NEW.target_file IS NOT NULL
+BEGIN
+ SELECT RAISE(ABORT, 'imp resolved edge cannot coexist with unresolved row')
+ WHERE EXISTS (
+  SELECT 1 FROM imp
+  WHERE file = NEW.file AND spelling = NEW.spelling AND target_file IS NULL AND rowid != OLD.rowid
+ );
+END;
 
 CREATE TABLE covers (
  test_file INT NOT NULL, target_file INT NOT NULL, how INT NOT NULL,
