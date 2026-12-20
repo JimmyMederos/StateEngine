@@ -11,7 +11,13 @@ use se_store::{Actor, Admission, Snapshot};
 use se_types::{ProjectId, Read};
 use se_types::{SeError, code::*};
 
+#[cfg(feature = "listener")]
+mod diff;
+#[cfg(feature = "listener")]
+mod inspect;
+
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
+pub use se_atlas::render::Surface;
 pub use se_mcp::compact;
 
 /// The admitted viewer; remote grants never read Atlas.
@@ -106,42 +112,73 @@ pub fn owner_read<R: Snapshot>(
         ));
     }
     if !readable(&summary) {
-        return Ok(unavailable(request, summary));
+        return within_budget(request.options(), unavailable(request, summary));
     }
     let engine = owner.engine(project, root)?;
     let feed_current = owner.records.is_root_current(project, &summary, ticket)?;
     let viewer = principal(admission)?;
     let records = CheckedRecords::new(read, admission, project.clone())?;
-    let mut output = execute_v5(&engine, request, &records, &viewer)?;
+    let mut output = execute(&engine, request, &records, &viewer)?;
     if !feed_current {
         note(&mut output, CoverageReason::RecordFeedLag);
+    }
+    within_budget(request.options(), output)
+}
+
+/// A JSON answer, envelope included, never exceeds the caller's byte budget;
+/// each family fits itself, and the whole answer is checked once more here,
+/// in the presented, terminal-escaped form the CLI prints. Compact text is
+/// checked where it is rendered.
+#[cfg(feature = "listener")]
+fn within_budget(
+    options: &se_core::ops::AtlasOptions,
+    output: se_core::ops::AnyOutput,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    if options.format != AtlasFormat::Json {
+        return Ok(output);
+    }
+    let bytes = crate::service::wire::size(&se_mcp::presented(&output));
+    if bytes > options.byte_budget as usize {
+        return Err(crate::service::wire::records::over_budget(
+            bytes,
+            options.byte_budget,
+        ));
     }
     Ok(output)
 }
 
+/// Answer one admitted Atlas read from `engine` for `viewer`.
 #[cfg(feature = "listener")]
-fn execute_v5(
+pub fn execute(
     engine: &crate::service::Root,
     request: &se_core::ops::AtlasRead,
     records: &dyn crate::service::RecordCheck,
     viewer: &AtlasPrincipal,
 ) -> AtlasResult<se_core::ops::AnyOutput> {
     use se_core::ops::{
-        AtlasChangesOutput, AtlasFindOutput, AtlasImpactOutput, AtlasOutlineOutput, AtlasRead,
-        AtlasRefsOutput,
+        AtlasChangesOutput, AtlasFindOutput, AtlasImpactOutput, AtlasMapOutput, AtlasOutlineOutput,
+        AtlasRead, AtlasRefsOutput, ImpactPlan,
     };
     Ok(match request {
         AtlasRead::Find(input) => AtlasFindOutput {
             answer: engine.find(&input.query()?, records)?,
         }
         .into(),
-        AtlasRead::Inspect(input) => inspect(engine, input, records, viewer)?.into(),
+        AtlasRead::Inspect(input) => inspect::inspect(engine, input, records, viewer)?.into(),
         AtlasRead::Refs(input) => AtlasRefsOutput {
             answer: engine.refs(&input.query()?)?,
         }
         .into(),
-        AtlasRead::Impact(input) => AtlasImpactOutput {
-            answer: engine.impact(&input.query()?, records)?,
+        AtlasRead::Impact(input) => match input.plan()? {
+            ImpactPlan::Target(query) => AtlasImpactOutput {
+                answer: engine.impact(&query, records)?,
+                diff: None,
+            },
+            ImpactPlan::Diff(diff) => {
+                let compact = input.options.format == AtlasFormat::Compact;
+                let max = compact.then(|| input.options.byte_budget.saturating_sub(256) as usize);
+                diff::impact(engine, &diff, records, max)?
+            }
         }
         .into(),
         AtlasRead::Changes(input) => AtlasChangesOutput {
@@ -152,106 +189,39 @@ fn execute_v5(
             answer: engine.outline(&input.query()?, records)?,
         }
         .into(),
-    })
-}
-
-/// The four sections for one target. Outline and recent edits read the one
-/// file that defines it; without exactly one, they say why instead.
-#[cfg(feature = "listener")]
-fn inspect(
-    engine: &crate::service::Root,
-    input: &se_core::ops::AtlasInspect,
-    records: &dyn crate::service::RecordCheck,
-    viewer: &AtlasPrincipal,
-) -> AtlasResult<se_core::ops::AtlasInspectOutput> {
-    use se_atlas::render::{self, INSPECT_HEADING};
-    let queries = input.query()?;
-    let [outline_limit, refs_limit, impact_limit, changes_limit] = queries.limits();
-    // A compact section that overflows its share is asked again for a
-    // smaller page, so the answer keeps its cursor instead of losing a section.
-    let shares = input.compact_shares();
-    let room =
-        |section: usize| shares.map(|shares| shares[section].saturating_sub(INSPECT_HEADING));
-    let refs = fitted(
-        refs_limit,
-        |limit| engine.refs(&queries.refs(limit)),
-        |answer| room(1).is_none_or(|room| render::refs(answer, room).is_ok()),
-    )?;
-    // One impact answer, trimmed to fit: its page is cut by bytes, not limit.
-    let mut impact = engine.impact(&queries.impact(impact_limit), records)?;
-    if let Some(room) = room(2) {
-        render::fit_impact(&mut impact, room);
-    }
-    let (files, capped) = engine.defining_files(&input.target)?;
-    // A capped definition set may hide other defining files, so even one
-    // listed file is not the one file that defines the target.
-    let (outline, changes) = if let ([path], false) = (files.as_slice(), capped) {
-        let path = RelativePath::new(path.clone())?;
-        (
-            fitted(
-                outline_limit,
-                |limit| engine.outline(&queries.outline(path.clone(), limit), records),
-                |answer| room(0).is_none_or(|room| render::outline(answer, room).is_ok()),
-            )?,
-            fitted(
-                changes_limit,
-                |limit| engine.changes(&queries.changes(path.clone(), limit), viewer),
-                |answer| room(3).is_none_or(|room| render::changes(answer, room).is_ok()),
-            )?,
-        )
-    } else {
-        let what = if files.is_empty() {
-            "no indexed file defines this target; the refs section says why".to_owned()
-        } else {
-            let shown: Vec<_> = files.iter().take(5).map(String::as_str).collect();
-            let more = if files.len() > shown.len() {
-                ", ..."
-            } else {
-                ""
-            };
-            if capped {
-                format!(
-                    "this name has more definitions than the index lists; they include {} ({}{more}), so more files may define it; inspect one exact path",
-                    if files.len() == 1 {
-                        "1 file".to_owned()
-                    } else {
-                        format!("{} files", files.len())
-                    },
-                    shown.join(", "),
-                )
-            } else {
-                format!(
-                    "{} files define this name ({}{more}); inspect one of those paths",
-                    files.len(),
-                    shown.join(", "),
-                )
-            }
-        };
-        use crate::service::wire::unknown;
-        (unknown(&refs.index, &what), unknown(&refs.index, &what))
-    };
-    Ok(se_core::ops::AtlasInspectOutput {
-        outline,
-        refs,
-        impact,
-        changes,
-    })
-}
-
-/// Query with `limit`, halving it while the answer does not fit.
-#[cfg(feature = "listener")]
-fn fitted<T>(
-    mut limit: u16,
-    query: impl Fn(u16) -> AtlasResult<T>,
-    fits: impl Fn(&T) -> bool,
-) -> AtlasResult<T> {
-    loop {
-        let answer = query(limit)?;
-        if limit <= 1 || fits(&answer) {
-            return Ok(answer);
+        AtlasRead::Map(input) => AtlasMapOutput {
+            answer: repo_map(engine, input.options.byte_budget)?,
         }
-        limit /= 2;
+        .into(),
+    })
+}
+
+/// How long a map read may take before it answers that it ran out of time.
+#[cfg(feature = "listener")]
+const MAP_READ: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The repository digest, its last hubs then areas left out until it fits
+/// `budget` bytes with its envelope.
+#[cfg(feature = "listener")]
+fn repo_map(engine: &crate::service::Root, budget: u32) -> AtlasResult<Answer<Read<RepoMap>>> {
+    use crate::service::wire::{answer, size};
+    let index = engine.summary()?;
+    let Some(map) = engine.repo_map(std::time::Instant::now() + MAP_READ)? else {
+        let what = "the map read passed its 2-second deadline; retry shortly";
+        return Ok(answer(&index, Read::Unknown { what: what.into() }));
+    };
+    let mut found = answer(&index, Read::Present { value: map });
+    let max = budget.saturating_sub(192) as usize;
+    while size(&found) > max {
+        let Read::Present { value } = &mut found.data else {
+            break;
+        };
+        if value.hubs.pop().is_none() && value.areas.pop().is_none() {
+            break;
+        }
+        value.complete = false;
     }
+    Ok(found)
 }
 
 /// Record a coverage gap that leaves the code index's own state alone.
@@ -260,17 +230,12 @@ fn note(output: &mut se_core::ops::AnyOutput, reason: CoverageReason) {
     use se_core::ops::AnyOutput;
     match output {
         AnyOutput::AtlasFind(v) => v.value.answer.index.note(reason),
-        AnyOutput::AtlasInspect(v) => {
-            let v = &mut v.value;
-            v.outline.index.note(reason);
-            v.refs.index.note(reason);
-            v.impact.index.note(reason);
-            v.changes.index.note(reason);
-        }
+        AnyOutput::AtlasInspect(v) => v.value.indexes_mut().for_each(|index| index.note(reason)),
         AnyOutput::AtlasRefs(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasImpact(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasChanges(v) => v.value.answer.index.note(reason),
         AnyOutput::AtlasOutline(v) => v.value.answer.index.note(reason),
+        AnyOutput::AtlasMap(v) => v.value.answer.index.note(reason),
         _ => (),
     }
 }
@@ -342,19 +307,24 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
             answer: answer(index),
         }
         .into(),
-        AtlasRead::Inspect(_) => se_core::ops::AtlasInspectOutput {
-            outline: answer(index.clone()),
-            refs: answer(index.clone()),
-            impact: answer(index.clone()),
-            changes: answer(index),
+        AtlasRead::Inspect(input) => {
+            let wanted = |section| input.section.is_none_or(|only| only == section);
+            se_core::ops::AtlasInspectOutput {
+                focus: None,
+                outline: wanted(InspectSection::Outline).then(|| answer(index.clone())),
+                refs: wanted(InspectSection::Refs).then(|| answer(index.clone())),
+                impact: wanted(InspectSection::Impact).then(|| answer(index.clone())),
+                changes: wanted(InspectSection::Changes).then(|| answer(index)),
+            }
+            .into()
         }
-        .into(),
         AtlasRead::Refs(_) => AtlasRefsOutput {
             answer: answer(index),
         }
         .into(),
         AtlasRead::Impact(_) => AtlasImpactOutput {
             answer: answer(index),
+            diff: None,
         }
         .into(),
         AtlasRead::Changes(_) => AtlasChangesOutput {
@@ -362,6 +332,10 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         }
         .into(),
         AtlasRead::Outline(_) => AtlasOutlineOutput {
+            answer: answer(index),
+        }
+        .into(),
+        AtlasRead::Map(_) => AtlasMapOutput {
             answer: answer(index),
         }
         .into(),
@@ -401,6 +375,39 @@ mod refusal_tests {
         ] {
             assert!(what.contains(step), "refusal lacks `{step}`: {what}");
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "listener")]
+    #[test]
+    fn unavailable_json_answer_respects_byte_budget() -> se_types::Result<()> {
+        let index = IndexSummary {
+            project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
+            root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
+            memory: None,
+            epoch: None,
+            generation: None,
+            state: IndexState::Unreadable {
+                error: SeError::invalid("index", &"corrupt index metadata".repeat(20)).into_body(),
+            },
+            coverage: Coverage::default(),
+        };
+        let mut opts = se_core::ops::AtlasOptions {
+            root: None,
+            cursor: None,
+            limit: None,
+            byte_budget: 1024,
+            format: AtlasFormat::Json,
+            explain: false,
+            require_complete: false,
+        };
+        let request = se_core::ops::AtlasRead::Map(se_core::ops::AtlasMap {
+            options: opts.clone(),
+        });
+        let reply = unavailable(&request, index);
+        assert!(within_budget(&opts, reply.clone()).is_err());
+        opts.byte_budget = 8192;
+        assert!(within_budget(&opts, reply).is_ok());
         Ok(())
     }
 }

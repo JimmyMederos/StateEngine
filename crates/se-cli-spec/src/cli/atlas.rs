@@ -1,25 +1,28 @@
 //! Human CLI selectors become the same bounded inputs used by MCP.
 use super::*;
 use se_types::code::*;
-fn common(c: Command) -> Command {
+fn root(c: Command) -> Command {
     c.arg(value("root").help("Registered worktree ID when the project has several"))
-        .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect rejects --cursor)"))
-        .arg(value("limit").help(
-            "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
-        ))
         .arg(
             value("budget")
                 .default_value("16384")
                 .help("Most bytes in the answer, 1024..262144 (inspect requires 8192..262144)"),
         )
-        .arg(toggle("explain").help(
-            "For find, show each hit's signal (definition, source, test, docs) and match evidence, and the rank order",
-        ))
         .arg(
             toggle("require_complete")
                 .long("require-complete")
                 .help("Exit 2 when the answer is incomplete or stale, even with hits"),
         )
+}
+fn common(c: Command) -> Command {
+    root(c)
+        .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect takes it only with --section refs or changes)"))
+        .arg(value("limit").help(
+            "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
+        ))
+        .arg(toggle("explain").help(
+            "For find, show each hit's signal (definition, source, test, docs) and match evidence, and the rank order",
+        ))
 }
 fn scoped(c: Command) -> Command {
     c.arg(
@@ -92,6 +95,10 @@ fn targeted(c: Command) -> Command {
         )
 }
 pub(super) fn command(name: &str, c: Command) -> Command {
+    if name == "atlas.map" {
+        return root(c)
+            .about("Summarize the repository: its largest areas and most-imported files");
+    }
     let c = common(c);
     match name {
         "atlas.find" => scoped(c)
@@ -115,6 +122,16 @@ pub(super) fn command(name: &str, c: Command) -> Command {
             .arg(
                 positional("target", 1, true)
                     .help("A path, path:line or symbol name, tried in that order"),
+            )
+            .arg(
+                value("section")
+                    .value_parser(["outline", "refs", "impact", "changes"])
+                    .help("Answer one section alone; with --cursor, continue refs or changes"),
+            )
+            .arg(
+                toggle("no_body")
+                    .long("no-body")
+                    .help("Leave out the definition's first lines"),
             ),
         "atlas.refs" => targeted(c)
             .about("Find references to a symbol or --file path; spelling candidates are labelled")
@@ -127,7 +144,15 @@ pub(super) fn command(name: &str, c: Command) -> Command {
             )
             .arg(toggle("resolved_only").long("resolved-only").help("Leave out name-only candidates that did not resolve")),
         "atlas.impact" => targeted(c)
-            .about("Show bounded dependents, possible tests and linked records")
+            .about("Show bounded dependents, possible tests and linked records of a target or your diff")
+            .arg(
+                Arg::new("diff")
+                    .long("diff")
+                    .num_args(0..=1)
+                    .default_missing_value("HEAD")
+                    .value_name("BASE")
+                    .help("Instead of a target, every file changed since BASE (default HEAD), untracked included"),
+            )
             .arg(value("depth").default_value("2").help("Dependency hops to follow, 1..3"))
             .arg(toggle("include_name_only").long("include-name-only").help("Also follow name-only references that did not resolve")),
         "atlas.changes" => scoped(c)
@@ -152,16 +177,12 @@ fn parse<T: serde::de::DeserializeOwned>(name: &str, value: &str) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(value.into()))
         .map_err(|_| SeError::invalid(name, "a value listed in this command's help"))
 }
-fn options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
+/// The options every Atlas command shares; `map` has no paging or ranking.
+fn base_options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
     Ok(AtlasOptions {
         root: text(m, "root").map(|s| s.parse()).transpose()?,
-        cursor: text(m, "cursor").map(AtlasCursor::new).transpose()?,
-        limit: text(m, "limit")
-            .map(|s| {
-                s.parse()
-                    .map_err(|_| SeError::invalid("limit", "a positive page size"))
-            })
-            .transpose()?,
+        cursor: None,
+        limit: None,
         byte_budget: required(m, "budget")?
             .parse()
             .map_err(|_| SeError::invalid("budget", "1024..262144"))?,
@@ -170,8 +191,21 @@ fn options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
         } else {
             AtlasFormat::Compact
         },
-        explain: flag(m, "explain"),
+        explain: false,
         require_complete: flag(m, "require_complete"),
+    })
+}
+fn options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
+    Ok(AtlasOptions {
+        cursor: text(m, "cursor").map(AtlasCursor::new).transpose()?,
+        limit: text(m, "limit")
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| SeError::invalid("limit", "a positive page size"))
+            })
+            .transpose()?,
+        explain: flag(m, "explain"),
+        ..base_options(m, json)?
     })
 }
 fn scope(m: &ArgMatches) -> Result<(Vec<RelativePath>, Vec<Language>)> {
@@ -273,6 +307,13 @@ fn target(m: &ArgMatches) -> Result<AtlasTarget> {
     }))
 }
 pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
+    if name == "atlas.map" {
+        let op = AnyOp::AtlasMap(AtlasMap {
+            options: base_options(m, json)?,
+        });
+        op.validate()?;
+        return Ok(op);
+    }
     let options = options(m, json)?;
     let op = match name {
         "atlas.find" => {
@@ -291,6 +332,10 @@ pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
         }
         "atlas.inspect" => AnyOp::AtlasInspect(AtlasInspect {
             target: AtlasTarget::Auto(QueryText::new(required(m, "target")?)?),
+            section: text(m, "section")
+                .map(|s| parse("section", &s))
+                .transpose()?,
+            include_body: !flag(m, "no_body"),
             options,
         }),
         "atlas.refs" => AnyOp::AtlasRefs(AtlasRefs {
@@ -312,7 +357,19 @@ pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
             options,
         }),
         "atlas.impact" => AnyOp::AtlasImpact(AtlasImpact {
-            target: target(m)?,
+            // A diff stands in for the target; naming both is refused with
+            // the choice spelled out, rather than one silently winning.
+            target: match text(m, "diff") {
+                Some(_)
+                    if ["target", "path", "line"]
+                        .iter()
+                        .all(|id| text(m, id).is_none()) =>
+                {
+                    None
+                }
+                _ => Some(target(m)?),
+            },
+            diff: text(m, "diff"),
             depth: required(m, "depth")?
                 .parse()
                 .map_err(|_| SeError::invalid("depth", "1..3"))?,

@@ -1691,6 +1691,7 @@ dependencies = [
  "se-core",
  "se-mcp",
  "se-proc",
+ "se-repository",
  "se-store",
  "se-types",
  "serde",

@@ -123,6 +123,7 @@ impl EmbeddedHost {
                     &output,
                     presentation.byte_budget.saturating_sub(192) as usize,
                     presentation.explain,
+                    crate::atlas_queries::Surface::Tool,
                 )?
                 .ok_or_else(|| invalid("the registered Atlas compact renderer"))?,
             )

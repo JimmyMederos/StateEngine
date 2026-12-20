@@ -75,9 +75,13 @@ pub fn output_with_home_hint(
     let atlas_code = atlas.and_then(|options| value.atlas_exit(options.require_complete));
     if !json
         && let Some(options) = atlas
-        && let Some(text) =
-            se_host::atlas_queries::compact(value, options.byte_budget as usize, options.explain)
-                .map_err(io::Error::other)?
+        && let Some(text) = se_host::atlas_queries::compact(
+            value,
+            options.byte_budget as usize,
+            options.explain,
+            se_host::atlas_queries::Surface::Cli,
+        )
+        .map_err(io::Error::other)?
     {
         let code = atlas_code.unwrap_or_else(|| value.exit_code());
         if !quiet || code != 0 {
@@ -131,8 +135,13 @@ fn render_output(
         || value.exit_code() != 0
         || matches!(value.human_kind(), HumanKind::Help | HumanKind::Guide)
     {
-        if let Some(text) =
-            se_host::atlas_queries::compact(value, 4096, false).map_err(io::Error::other)?
+        if let Some(text) = se_host::atlas_queries::compact(
+            value,
+            4096,
+            false,
+            se_host::atlas_queries::Surface::Cli,
+        )
+        .map_err(io::Error::other)?
         {
             write!(TerminalWriter(out), "{text}")?;
             out.flush()?;

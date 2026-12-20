@@ -259,9 +259,10 @@ a conditional update into an unconditional overwrite.
         name: "atlas",
         title: "Inspect code before editing",
         summary: "Use optional code navigation: one pre-edit inspect call and focused find.",
-        body: r#"Atlas is optional code navigation. Agents get two tools: stateengine_atlas_inspect
-and stateengine_atlas_find. se atlas inspect and se atlas find are the same calls from a
-shell; se atlas outline, refs, impact and changes page one section further.
+        body: r#"Atlas is optional code navigation. Agents get three tools: stateengine_atlas_inspect,
+stateengine_atlas_find and stateengine_atlas_map. se atlas inspect, find and map are the
+same calls from a shell; se atlas outline, refs, impact and changes page one section
+further, and se atlas impact --diff shows what your uncommitted changes reach.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
 The native controller runs on Linux, Windows and macOS. Other compositions can report it
@@ -269,10 +270,11 @@ unavailable. Optional code indexing is separate from saved conversations and mai
 
 Before editing, inspect takes one target as a plain string: a path, path:line or
 symbol name, tried in that order, such as "src/auth.rs" or "authenticate". It returns
-the defining file's declarations, callers and other references, dependents within two
-hops with possible covering tests and linked records, and edits Atlas observed to that
-file in the last seven days. Each section keeps its own coverage and continuation, and
-says why when the target has no single defining file. Use se schema atlas.inspect for
+a symbol's signature and first lines (or the definitions to choose from), the defining
+file's declarations, callers and other references, dependents within two hops with
+possible covering tests and linked records, and edits Atlas observed to that file in the
+last seven days. Each section keeps its own coverage and continuation, and says why when
+the target has no single defining file; section plus its more: cursor continues one. Use se schema atlas.inspect for
 its complete grammar. root selects a registered worktree when a project has several;
 copy its ID from results. File paths are relative to that registered root.
 

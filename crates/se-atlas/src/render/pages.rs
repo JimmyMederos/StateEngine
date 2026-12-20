@@ -32,7 +32,7 @@ fn coverage(value: &FileCoverage) -> String {
         }
     }
 }
-fn available<T>(value: &Read<T>) -> std::result::Result<&T, String> {
+pub(super) fn available<T>(value: &Read<T>) -> std::result::Result<&T, String> {
     match value {
         Read::Present { value } => Ok(value),
         Read::Absent { checked } => Err(format!("absent: {}\n", escape(checked))),
@@ -170,10 +170,33 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize) -> AtlasResult<String> 
 /// never by a result limit, so asking again with a smaller limit would only
 /// return the same page.
 pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
-    while impact(answer, max).is_err() {
-        let Read::Present { value } = &mut answer.data else {
-            return;
-        };
+    let Read::Present { value } = &answer.data else {
+        return;
+    };
+    if impact(answer, max).is_ok() {
+        return;
+    }
+    let trimmed = |count: usize| {
+        let mut answer = answer.clone();
+        if let Read::Present { value } = &mut answer.data {
+            drop_impact_rows(value, count);
+        }
+        answer
+    };
+    let count = fewest_dropped(impact_rows(value), |count| {
+        impact(&trimmed(count), max).is_ok()
+    });
+    *answer = trimmed(count);
+}
+/// The rows an impact fitter may drop: tests, dependents and records.
+pub fn impact_rows(value: &Impact) -> usize {
+    value.tests.len() + value.dependents.len() + value.records.len()
+}
+/// Drop the last `count` rows the way every impact fitter does: tests while
+/// they outnumber dependents, then dependents, then records. Each dropped
+/// row counts as omitted, and a trimmed answer is incomplete.
+pub fn drop_impact_rows(value: &mut Impact, count: usize) {
+    for _ in 0..count {
         let dropped = if value.tests.len() > value.dependents.len() {
             value.tests.pop().is_some()
         } else {
@@ -185,6 +208,21 @@ pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
         value.omitted_frontier += 1;
         value.complete = false;
     }
+}
+/// The fewest of `total` entries to drop for `fits` to hold, found by
+/// bisection, so a fitter measures its answer a logarithmic number of times;
+/// dropping more never makes an answer larger. `total` when none fits.
+pub fn fewest_dropped(total: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, total);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
 }
 
 pub fn changes(answer: &Answer<Read<Page<CodeChange>>>, max: usize) -> AtlasResult<String> {
@@ -269,46 +307,4 @@ pub fn outline(answer: &Answer<Read<Outline>>, max: usize) -> AtlasResult<String
         value.next.as_ref(),
         max,
     )
-}
-/// Bytes each inspect section reserves for its heading.
-pub const INSPECT_HEADING: usize = 48;
-/// Inspect's sections in order, each rendered inside its byte share with its
-/// own coverage footer and continuation, so a gap in one never hides in
-/// another. A section that still overflows its share says so in its place.
-pub fn inspect(
-    outline_answer: &Answer<Read<Outline>>,
-    refs_answer: &Answer<Read<Page<ReferenceHit>>>,
-    impact_answer: &Answer<Read<Impact>>,
-    changes_answer: &Answer<Read<Page<CodeChange>>>,
-    shares: [usize; 4],
-) -> AtlasResult<String> {
-    let room = |share: usize| share.saturating_sub(INSPECT_HEADING);
-    let fitted = |rendered: AtlasResult<String>, share: usize, command: &str| match rendered {
-        Err(error)
-            if matches!(
-                error.body.detail(),
-                se_types::Detail::AtlasResourceBudget(_)
-            ) =>
-        {
-            Ok(format!(
-                "[over this section's {share}-byte share; page it with se atlas {command}, or raise byte_budget]\n"
-            ))
-        }
-        other => other,
-    };
-    Ok(format!(
-        "# outline\n{}# callers and references\n{}# dependents, tests and linked records\n{}# recent edits, last 7 days\n{}",
-        fitted(
-            outline(outline_answer, room(shares[0])),
-            shares[0],
-            "outline"
-        )?,
-        fitted(refs(refs_answer, room(shares[1])), shares[1], "refs")?,
-        fitted(impact(impact_answer, room(shares[2])), shares[2], "impact")?,
-        fitted(
-            changes(changes_answer, room(shares[3])),
-            shares[3],
-            "changes"
-        )?,
-    ))
 }

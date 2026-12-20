@@ -37,7 +37,13 @@ pub(super) async fn call(
                     crate::presentation::compact_ids(&mut presented);
                     Ok(presented.to_string())
                 } else {
-                    crate::compact(&output, limit.saturating_sub(256), explain).and_then(|text| {
+                    crate::compact(
+                        &output,
+                        limit.saturating_sub(256),
+                        explain,
+                        se_atlas::render::Surface::Tool,
+                    )
+                    .and_then(|text| {
                         text.ok_or_else(|| {
                             SeError::invalid("Atlas compact output", "the requested Atlas family")
                         })

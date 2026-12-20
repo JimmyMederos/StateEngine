@@ -152,28 +152,12 @@ impl Root {
             .is_some())
     }
 
-    /// The files that define `target`, in index order: one for a file or a
-    /// symbol declared once, several for a name declared in many places,
-    /// none for a refused or unknown target. `true` when the name has more
-    /// definitions than the index lists, so more files may define it.
-    pub fn defining_files(&self, target: &AtlasTarget) -> Result<(Vec<String>, bool)> {
+    /// What `target` names in the index now: one file, the definitions of a
+    /// name (`capped` when the index lists only the first), or nothing.
+    pub fn resolve(&self, target: &AtlasTarget) -> Result<Resolved> {
         let target = nav::target(target)?;
         self.shared.with_reader(|reader| {
-            Ok(
-                match se_atlas::query::resolve(reader, &target).map_err(|e| index_error(&e))? {
-                    Resolved::File(file) => (vec![file.path], false),
-                    Resolved::Symbols { symbols, capped } => {
-                        let mut paths: Vec<String> = Vec::new();
-                        for symbol in symbols {
-                            if !paths.contains(&symbol.file.path) {
-                                paths.push(symbol.file.path);
-                            }
-                        }
-                        (paths, capped)
-                    }
-                    Resolved::Refused { .. } | Resolved::NotFound { .. } => (Vec::new(), false),
-                },
-            )
+            se_atlas::query::resolve(reader, &target).map_err(|e| index_error(&e))
         })
     }
 

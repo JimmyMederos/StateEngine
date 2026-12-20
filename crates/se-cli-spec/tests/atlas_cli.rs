@@ -47,3 +47,106 @@ fn every_atlas_option_has_help_and_paging_and_explain_say_what_they_do()
     );
     Ok(())
 }
+
+fn decode(args: &[&str]) -> Result<AnyOp, Box<dyn std::error::Error>> {
+    let matches = se_cli_spec::cli_command().try_get_matches_from(args)?;
+    Ok(se_cli_spec::from_matches(&matches)?)
+}
+
+#[test]
+fn impact_reads_a_diff_and_refuses_one_beside_a_target() -> Result<(), Box<dyn std::error::Error>> {
+    let AnyOp::AtlasImpact(bare) = decode(&["se", "atlas", "impact", "--diff"])? else {
+        panic!("not an impact")
+    };
+    assert_eq!((bare.target, bare.diff.as_deref()), (None, Some("HEAD")));
+    let AnyOp::AtlasImpact(based) = decode(&["se", "atlas", "impact", "--diff", "main"])? else {
+        panic!("not an impact")
+    };
+    assert_eq!(based.diff.as_deref(), Some("main"));
+    let refused = decode(&["se", "atlas", "impact", "alpha", "--diff"])
+        .err()
+        .ok_or("a target beside --diff was accepted")?;
+    assert!(refused.to_string().contains("not both"), "{refused}");
+    assert!(decode(&["se", "atlas", "impact"]).is_err());
+    // Only an omitted base means HEAD; an empty one is refused, not guessed.
+    let empty = decode(&["se", "atlas", "impact", "--diff", ""])
+        .err()
+        .ok_or("an empty diff base was accepted")?;
+    assert!(empty.to_string().contains("non-empty"), "{empty}");
+    Ok(())
+}
+
+#[test]
+fn unpaged_answers_refuse_a_cursor() -> Result<(), Box<dyn std::error::Error>> {
+    for args in [
+        &["se", "atlas", "outline", "src/lib.rs", "--cursor", "r1_20-"][..],
+        &["se", "atlas", "impact", "alpha", "--cursor", "r1_20-"],
+        &[
+            "se",
+            "atlas",
+            "inspect",
+            "alpha",
+            "--section",
+            "outline",
+            "--cursor",
+            "r1_20-",
+        ],
+        &[
+            "se",
+            "atlas",
+            "inspect",
+            "alpha",
+            "--section",
+            "impact",
+            "--cursor",
+            "r1_20-",
+        ],
+    ] {
+        let refused = decode(args)
+            .err()
+            .ok_or_else(|| format!("{args:?} accepted a cursor it would ignore"))?;
+        assert!(refused.to_string().contains("refs"), "{refused}");
+    }
+    for section in ["refs", "changes"] {
+        decode(&[
+            "se",
+            "atlas",
+            "inspect",
+            "alpha",
+            "--section",
+            section,
+            "--cursor",
+            "r1_20-",
+        ])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inspect_pages_one_section_and_map_takes_no_paging() -> Result<(), Box<dyn std::error::Error>> {
+    let AnyOp::AtlasInspect(input) = decode(&[
+        "se",
+        "atlas",
+        "inspect",
+        "alpha",
+        "--section",
+        "refs",
+        "--cursor",
+        "r1_20-",
+        "--no-body",
+    ])?
+    else {
+        panic!("not an inspect")
+    };
+    assert!(input.section.is_some() && !input.include_body);
+    assert!(decode(&["se", "atlas", "inspect", "alpha", "--cursor", "r1_20-"]).is_err());
+    assert!(matches!(
+        decode(&["se", "atlas", "map"])?,
+        AnyOp::AtlasMap(_)
+    ));
+    assert!(decode(&["se", "atlas", "map", "--limit", "3"]).is_err());
+    let matches =
+        se_cli_spec::cli_command().try_get_matches_from(["se", "atlas", "map", "--help"])?;
+    assert_eq!(se_cli_spec::selected_meta(&matches)?.name, "meta.help");
+    Ok(())
+}

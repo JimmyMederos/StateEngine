@@ -130,6 +130,7 @@ pub enum HumanKind {
     Impact,
     CodeChanges,
     Outline,
+    RepoMap,
     Mcp,
     HeaderMap,
 }

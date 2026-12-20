@@ -145,15 +145,20 @@ printed by `se status` (or the file selected by `SE_CONFIG`), set `enabled = tru
 `[atlas]`, then run `se down` and `se up` with the same `--home` you normally use.
 `se config set` changes saved agent settings only.
 
-Agents get two Atlas tools. `stateengine_atlas_inspect` takes one target before an
-edit and returns, in one call, the defining file's declarations, callers and other
-references, dependents within two hops with possible covering tests and linked
-records, and edits Atlas observed to that file in the last seven days. Each section
-keeps its own coverage and continuation. `stateengine_atlas_find` locates code, text,
-recent edits and messages by query. From a shell, `se atlas inspect TARGET` and
-`se atlas find QUERY` are the same calls; `se atlas outline`, `refs`, `impact` and
-`changes` page one section further. They start the host if it is not running, and
-`se status` reports preparation and partial coverage. `se atlas changes` takes
+Agents get three Atlas tools. `stateengine_atlas_inspect` takes one target before an
+edit and returns, in one call, the definition with its signature and first lines,
+the defining file's declarations, callers and other references, dependents within
+two hops with possible covering tests and linked records, and edits Atlas observed to
+that file in the last seven days. Each section keeps its own coverage; refs and
+recent edits continue with a cursor. `stateengine_atlas_find` locates code, text,
+recent edits and messages by query. `stateengine_atlas_map` returns a short digest of
+the repository: its largest areas and the files most others import. From a shell,
+`se atlas inspect TARGET`, `se atlas find QUERY` and `se atlas map` are the same
+calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
+`se atlas outline` and `se atlas impact` answer in one page, and
+`se atlas impact --diff [BASE]` combines the dependents of every file the working
+tree changed against BASE (default `HEAD`). They start the host if it is not
+running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
 `--since` with a duration (`10m`), an ISO UTC time, a commit SHA, a cursor or Unix
 milliseconds.
 Answers are compact pointers: a line range and byte count show how much source a target

@@ -160,11 +160,14 @@ fn read_changes(
             .transpose()?,
     };
     let started = std::time::Instant::now();
+    // A path-scoped read lists edits to its paths; a whole-index rebuild
+    // edited none of them, so it is left out there.
+    let scoped = !query.scope.paths.is_empty();
     let found = se_atlas::query::changes::scoped_changes(
         reader,
         &request,
         se_atlas::query::changes::MAX_LIMIT,
-        |e| e.path.as_deref().is_none_or(|p| admits(&query.scope, p)),
+        |e| e.path.as_deref().is_none_or(|p| admits(&query.scope, p)) && !(scoped && rebuild(e)),
         || started.elapsed() >= query.budget.work,
     )
     .map_err(|e| index_error(&e))?;
@@ -254,20 +257,28 @@ fn change(entry: &ChangeEntry, at: Generation) -> Result<Option<CodeChange>> {
     }))))
 }
 
+/// A summarised change that records an index rebuild, not an edit.
+fn rebuild(entry: &ChangeEntry) -> bool {
+    matches!(entry.kind, Some(V5Change::Bulk) | None)
+        && entry.bulk_json.as_deref().is_some_and(|text| {
+            serde_json::from_str::<serde_json::Value>(text)
+                .is_ok_and(|detail| detail.get("reason") == Some(&"cold_build".into()))
+        })
+}
+
 fn bulk(entry: &ChangeEntry, id: ChangeId) -> Result<Option<BulkChange>> {
     let Some(text) = entry.bulk_json.as_deref() else {
         return Ok(None);
     };
     let detail: serde_json::Value = serde_json::from_str(text)
         .map_err(|_| SeError::invalid("Atlas change", "a stored bulk summary"))?;
-    let rebuild = detail.get("reason").and_then(serde_json::Value::as_str) == Some("cold_build");
     let files = detail
         .get("files")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(1);
     Ok(Some(BulkChange {
         id,
-        reason: if rebuild {
+        reason: if rebuild(entry) {
             BulkReason::WatchReconcile
         } else {
             BulkReason::FilesystemBurst

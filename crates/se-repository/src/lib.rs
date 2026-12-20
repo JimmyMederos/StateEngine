@@ -53,27 +53,34 @@ impl From<String> for ScanError {
     }
 }
 
-static SCANS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+type Reservations = OnceLock<Mutex<HashSet<PathBuf>>>;
+/// Status scans in flight, by working tree.
+static SCANS: Reservations = OnceLock::new();
+/// Diff reads in flight, by registered root, apart from status scans.
+static DIFFS: Reservations = OnceLock::new();
 
-struct Flight(PathBuf);
+struct Flight(&'static Reservations, PathBuf);
 impl Flight {
     fn reserve(key: PathBuf) -> Result<Self, String> {
-        let mut scans = SCANS
+        Self::hold(&SCANS, key, "a previous working-tree scan is still running")
+    }
+    fn hold(set: &'static Reservations, key: PathBuf, busy: &str) -> Result<Self, String> {
+        let mut held = set
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| "repository scan reservations are unreadable".to_owned())?;
-        if !scans.insert(key.clone()) {
-            return Err("a previous working-tree scan is still running".to_owned());
+        if !held.insert(key.clone()) {
+            return Err(busy.to_owned());
         }
-        Ok(Self(key))
+        Ok(Self(set, key))
     }
 }
 impl Drop for Flight {
     fn drop(&mut self) {
-        if let Some(scans) = SCANS.get()
-            && let Ok(mut scans) = scans.lock()
+        if let Some(held) = self.0.get()
+            && let Ok(mut held) = held.lock()
         {
-            scans.remove(&self.0);
+            held.remove(&self.1);
         }
     }
 }
@@ -93,6 +100,39 @@ pub fn observe(root: &Path, deadline: Instant) -> Read {
             }
         }
         Err(ScanError::Unreadable(reason)) => Read::Unreadable(reason.into()),
+    }
+}
+
+/// Paths a working tree changed against a revision, relative to its root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChangedPaths {
+    /// Staged, unstaged and untracked paths, UTF-8 only, at most the cap.
+    pub paths: Vec<String>,
+    /// More changed paths exist than were listed, or some were not UTF-8.
+    pub more: bool,
+}
+
+/// What `root`'s working tree changed against `base` (a branch, tag, commit
+/// or ancestor spelling), read by the library under the same configuration
+/// guard as status; Git itself never runs. `None` once `deadline` passes.
+/// One read per root runs at a time: the deadline ends the wait, not the
+/// read, so a call made while an earlier read still runs is refused.
+pub fn changed_paths(
+    root: &Path,
+    base: &str,
+    max: usize,
+    deadline: Instant,
+) -> Result<Option<ChangedPaths>, String> {
+    let busy = "a previous working-tree diff of this root is still running; retry when it ends";
+    let flight = Flight::hold(&DIFFS, root.to_owned(), busy)?;
+    let (root, base) = (root.to_owned(), base.to_owned());
+    match scan(deadline, move || {
+        let _flight = flight;
+        backend::changed_paths(&root, &base, max).map_err(ScanError::Fallback)
+    }) {
+        Ok(found) => Ok(found),
+        Err(ScanError::Fallback(reason)) => Err(reason),
+        Err(ScanError::Unreadable(reason)) => Err(reason.into()),
     }
 }
 
@@ -131,5 +171,69 @@ fn scan<T: Send + 'static>(
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err("working-tree scan ended without a result".to_owned().into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A diff read past its deadline keeps its root reserved until the read
+    /// itself ends, so repeated calls cannot pile up worker threads.
+    #[test]
+    fn a_timed_out_diff_holds_its_root_until_the_read_ends() -> Result<(), String> {
+        let root = std::env::temp_dir().join("se-repository-diff-flight");
+        let held = Flight::hold(&DIFFS, root.clone(), "busy")?;
+        let (release, wait) = mpsc::channel::<()>();
+        let waited = scan(Instant::now() + Duration::from_millis(50), move || {
+            let _held = held;
+            let _ = wait.recv_timeout(Duration::from_secs(30));
+            Ok(())
+        });
+        assert!(matches!(waited, Ok(None)), "the wait must time out");
+        let again = changed_paths(&root, "HEAD", 8, Instant::now() + Duration::from_secs(5));
+        assert!(
+            again
+                .as_ref()
+                .is_err_and(|reason| reason.contains("still running")),
+            "an overlapping diff must be refused: {again:?}"
+        );
+        release.send(()).map_err(|error| error.to_string())?;
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Flight::hold(&DIFFS, root.clone(), "busy") {
+                Ok(_) => return Ok(()),
+                Err(_) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                Err(reason) => return Err(format!("the reservation was never released: {reason}")),
+            }
+        }
+    }
+
+    /// On Unix a backslash is part of a file's name: rewriting it to a slash
+    /// would name a different path.
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_backslash_stays_in_the_changed_name() -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let root = std::env::temp_dir().join(format!(
+            "se-repository-backslash-{}-{}",
+            std::process::id(),
+            nanos.as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let found = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let repository = git2::Repository::init(&root)?;
+            let tree = repository.find_tree(repository.index()?.write_tree()?)?;
+            let who = git2::Signature::now("Test", "test@example.invalid")?;
+            repository.commit(Some("HEAD"), &who, &who, "empty", &tree, &[])?;
+            std::fs::write(root.join("a\\b.rs"), "fn main() {}\n")?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            Ok(changed_paths(&root, "HEAD", 8, deadline)?)
+        })();
+        std::fs::remove_dir_all(&root)?;
+        let found = found?.ok_or("the diff read passed its deadline")?;
+        assert_eq!(found.paths, vec!["a\\b.rs".to_owned()]);
+        Ok(())
     }
 }

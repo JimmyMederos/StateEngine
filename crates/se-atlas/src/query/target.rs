@@ -63,6 +63,11 @@ pub struct SymbolRef {
     pub kind: Option<SymbolKind>,
     pub line: u32,
     pub end_line: u32,
+    /// The declared signature, as indexed.
+    pub sig: Option<String>,
+    /// The indexed content hash of the file revision this symbol's lines and
+    /// signature describe, read in the same snapshot as they were.
+    pub revision: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,9 +163,10 @@ fn auto(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Resolved> {
     Ok(Resolved::NotFound { suggestions })
 }
 
-/// Slash-separated, without a leading `./` or trailing slash.
+/// Slash-separated, without a leading `./` or trailing slash. Whitespace is
+/// kept: a file path names one file exactly, and ` a.rs` is not `a.rs`.
 pub(crate) fn normalize(path: &str) -> String {
-    let path = path.trim().replace('\\', "/");
+    let path = path.replace('\\', "/");
     let mut path = path.as_str();
     while let Some(rest) = path.strip_prefix("./") {
         path = rest;
@@ -201,7 +207,7 @@ pub(crate) fn file_by_path(snapshot: &ReadSnapshot<'_>, path: &str) -> Result<Op
 
 /// `s.*` then the file columns, joined with the symbol's vocab name.
 const SYMBOL_SELECT: &str = "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
-    f.id, f.path, f.key, f.lang, f.flags
+    f.id, f.path, f.key, f.lang, f.flags, f.hash
     FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file";
 
 fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
@@ -217,6 +223,8 @@ fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
         line: row.get::<_, Option<u32>>(5)?.unwrap_or(0),
         end_line: row.get::<_, Option<u32>>(6)?.unwrap_or(0),
         file: file_row(row, 7)?,
+        sig,
+        revision: row.get(12)?,
     })
 }
 
@@ -256,10 +264,10 @@ pub(crate) fn symbols_named(
     let (mut exact_both, mut exact_name, mut any, mut scanned) =
         (Vec::new(), Vec::new(), Vec::new(), 0usize);
     let sql = if qualifiers.is_empty() {
-        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line, f.id, f.path, f.key, f.lang, f.flags, s.parent FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file WHERE s.name=?1 ORDER BY f.path, s.line, s.id LIMIT ?2".to_owned()
+        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line, f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file WHERE s.name=?1 ORDER BY f.path, s.line, s.id LIMIT ?2".to_owned()
     } else {
         "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
-            f.id, f.path, f.key, f.lang, f.flags, s.parent
+            f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent
             FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
             LEFT JOIN sym p ON p.id = s.parent LEFT JOIN vocab vp ON vp.id = p.name
             WHERE s.name=?1 AND (
@@ -284,7 +292,7 @@ pub(crate) fn symbols_named(
         select.query(params![token, last.to_lowercase(), needle, scan])?
     };
     while let Some(row) = rows.next()? {
-        let (symbol, parent) = (symbol_row(row)?, row.get::<_, Option<i64>>(12)?);
+        let (symbol, parent) = (symbol_row(row)?, row.get::<_, Option<i64>>(13)?);
         scanned += 1;
         if scanned > MAX_SCANNED_DEFINITIONS
             || exact_both.len() > MAX_DEFINITIONS

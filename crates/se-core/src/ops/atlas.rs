@@ -137,7 +137,13 @@ impl AtlasRefs {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasImpact {
-    pub target: AtlasTarget,
+    /// A symbol, file or position; omitted when `diff` names the changes.
+    #[serde(default)]
+    pub target: Option<AtlasTarget>,
+    /// Combine the impact of every path the working tree changed against
+    /// this revision (staged, unstaged and untracked), e.g. HEAD or main.
+    #[serde(default)]
+    pub diff: Option<String>,
     #[serde(default = "depth")]
     pub depth: u8,
     #[serde(default)]
@@ -145,20 +151,94 @@ pub struct AtlasImpact {
     #[serde(flatten)]
     pub options: AtlasOptions,
 }
+/// Changed paths one diff impact reads at most.
+pub const IMPACT_DIFF_PATHS: usize = 32;
+/// What one impact call reads: one target, or every path a diff changed.
+pub enum ImpactPlan {
+    Target(ImpactQuery),
+    Diff(DiffImpact),
+}
+/// The per-path query of a diff impact, all under the call's one budget.
+pub struct DiffImpact {
+    pub base: String,
+    depth: u8,
+    include_name_only: bool,
+    pub budget: QueryBudget,
+}
+impl DiffImpact {
+    pub fn query(&self, path: RelativePath) -> ImpactQuery {
+        ImpactQuery {
+            target: AtlasTarget::File(path),
+            depth: self.depth,
+            include_name_only: self.include_name_only,
+            next: None,
+            budget: self.budget,
+        }
+    }
+}
 impl AtlasImpact {
-    pub fn query(&self) -> Result<ImpactQuery> {
+    pub fn plan(&self) -> Result<ImpactPlan> {
         if !(1..=3).contains(&self.depth) {
             return Err(SeError::invalid("impact depth", "1..3"));
         }
-        target(&self.target)?;
-        Ok(ImpactQuery {
-            target: self.target.clone(),
-            depth: self.depth,
-            include_name_only: self.include_name_only,
-            next: self.options.cursor.clone(),
-            budget: self.options.budget(ATLAS_LIST_PAGE)?,
-        })
+        let budget = self.options.budget(ATLAS_LIST_PAGE)?;
+        match (&self.target, &self.diff) {
+            (Some(target), None) => {
+                self::target(target)?;
+                unpaged("impact", &self.options)?;
+                Ok(ImpactPlan::Target(ImpactQuery {
+                    target: target.clone(),
+                    depth: self.depth,
+                    include_name_only: self.include_name_only,
+                    next: None,
+                    budget,
+                }))
+            }
+            (None, Some(base)) if self.options.cursor.is_none() => {
+                Ok(ImpactPlan::Diff(DiffImpact {
+                    base: diff_base(base)?,
+                    depth: self.depth,
+                    include_name_only: self.include_name_only,
+                    budget,
+                }))
+            }
+            (None, Some(_)) => Err(SeError::invalid(
+                "Atlas impact --diff with a cursor",
+                "one diff answer without a cursor; narrow it with --depth 1 or raise --budget",
+            )),
+            (Some(_), Some(_)) => Err(SeError::invalid(
+                "Atlas impact target together with --diff",
+                "either a target (se atlas impact NAME) or --diff [BASE] for the changed files, not both",
+            )),
+            (None, None) => Err(SeError::invalid(
+                "Atlas impact target",
+                "a symbol name, --file path, --path FILE --line N, or --diff [BASE]",
+            )),
+        }
     }
+}
+impl Validate for AtlasImpact {
+    fn validate(&self) -> Result<()> {
+        self.plan().map(|_| ())
+    }
+}
+/// A revision spelling: a branch, tag, commit or `HEAD~2`-style ancestor.
+/// No ranges, paths, options or reflog selectors. Only an omitted base means
+/// HEAD; an empty one is refused rather than guessed.
+fn diff_base(base: &str) -> Result<String> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "._/~^-".contains(c);
+    if base.is_empty()
+        || base.len() > 200
+        || base.starts_with(['-', '/'])
+        || base.contains("..")
+        || !base.chars().all(allowed)
+    {
+        return Err(SeError::invalid(
+            "Atlas impact --diff base",
+            "a non-empty branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths; omit the value for HEAD",
+        ));
+    }
+    Ok(base.to_owned())
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -190,9 +270,10 @@ pub struct AtlasOutline {
 }
 impl AtlasOutline {
     pub fn query(&self) -> Result<OutlineQuery> {
+        unpaged("outline", &self.options)?;
         Ok(OutlineQuery {
             path: self.path.clone(),
-            next: self.options.cursor.clone(),
+            next: None,
             budget: self.options.budget(ATLAS_OUTLINE_PAGE)?,
         })
     }
@@ -207,13 +288,7 @@ macro_rules! validate_by_query {
         }
     )+};
 }
-validate_by_query!(
-    AtlasFind,
-    AtlasRefs,
-    AtlasImpact,
-    AtlasChanges,
-    AtlasOutline
-);
+validate_by_query!(AtlasFind, AtlasRefs, AtlasChanges, AtlasOutline);
 fn scope(paths: &[RelativePath], languages: &[Language]) -> Result<SearchScope> {
     if paths.len() > 32 || languages.len() > 32 {
         return Err(SeError::invalid(
@@ -226,19 +301,35 @@ fn scope(paths: &[RelativePath], languages: &[Language]) -> Result<SearchScope> 
         languages: languages.to_vec(),
     })
 }
+/// Outline and impact answer one bounded page and never hand out a cursor,
+/// so a cursor given to them is refused rather than silently ignored.
+fn unpaged(family: &str, options: &AtlasOptions) -> Result<()> {
+    match options.cursor {
+        None => Ok(()),
+        Some(_) => Err(SeError::invalid(
+            &format!("Atlas {family} cursor"),
+            &format!(
+                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise --limit or --budget instead)"
+            ),
+        )),
+    }
+}
 fn target(target: &AtlasTarget) -> Result<()> {
     if let AtlasTarget::Symbol(selector) = target {
         se_types::code::Validate.selector(selector.clone())?;
     }
     Ok(())
 }
-// Inspect: one pre-edit call over the outline, refs, impact and changes
-// answers for one target, each keeping its own coverage and cursor.
+// Inspect: one pre-edit call over the target's definition and the outline,
+// refs, impact and changes answers for it, each keeping its own coverage and
+// cursor. `section` answers one of them alone, so its cursor continues it.
 /// How far back inspect lists observed edits to the target's file.
 pub const INSPECT_RECENT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Smallest whole budget: every section keeps at least the per-family minimum.
 pub const INSPECT_MIN_BYTES: u32 = 8192;
-/// Shares of the byte budget, in sixteenths, and default page sizes.
+/// Most bytes the definition block takes from a whole answer.
+const DEFINITION_MAX: usize = 4096;
+/// Shares of the sections' byte budget, in sixteenths, and default page sizes.
 const OUTLINE: (u32, u16) = (4, 60);
 const REFS: (u32, u16) = (4, 20);
 const IMPACT: (u32, u16) = (5, 20);
@@ -248,6 +339,12 @@ const CHANGES: (u32, u16) = (3, 10);
 #[serde(deny_unknown_fields)]
 pub struct AtlasInspect {
     pub target: AtlasTarget,
+    /// Answer only this section, e.g. to continue it from its `more:` cursor.
+    #[serde(default)]
+    pub section: Option<InspectSection>,
+    /// Show the first lines of the one definition a symbol target names.
+    #[serde(default = "yes")]
+    pub include_body: bool,
     #[serde(flatten)]
     pub options: AtlasOptions,
 }
@@ -257,6 +354,8 @@ pub struct AtlasInspect {
 /// changes need the target's defining file, which only the index can name.
 pub struct InspectQueries {
     target: AtlasTarget,
+    /// The one section asked for and its cursor; `None` answers all four.
+    only: Option<(InspectSection, Option<AtlasCursor>)>,
     /// Outline, refs, impact and changes, in output order.
     budgets: [QueryBudget; 4],
 }
@@ -266,17 +365,31 @@ impl InspectQueries {
     pub fn limits(&self) -> [u16; 4] {
         self.budgets.map(|budget| budget.max_results)
     }
-    fn budget(&self, section: usize, limit: u16) -> QueryBudget {
+    /// Whether this answer carries `section`.
+    pub fn answers(&self, section: InspectSection) -> bool {
+        self.only.as_ref().is_none_or(|(only, _)| *only == section)
+    }
+    /// The one section asked for, if any.
+    pub fn only(&self) -> Option<InspectSection> {
+        self.only.as_ref().map(|(section, _)| *section)
+    }
+    fn budget(&self, section: InspectSection, limit: u16) -> QueryBudget {
         QueryBudget {
             max_results: limit,
-            ..self.budgets[section]
+            ..self.budgets[section as usize]
+        }
+    }
+    fn next(&self, section: InspectSection) -> Option<AtlasCursor> {
+        match &self.only {
+            Some((only, next)) if *only == section => next.clone(),
+            _ => None,
         }
     }
     pub fn outline(&self, path: RelativePath, limit: u16) -> OutlineQuery {
         OutlineQuery {
             path,
-            next: None,
-            budget: self.budget(0, limit),
+            next: self.next(InspectSection::Outline),
+            budget: self.budget(InspectSection::Outline, limit),
         }
     }
     pub fn refs(&self, limit: u16) -> RefsQuery {
@@ -284,8 +397,8 @@ impl InspectQueries {
             target: self.target.clone(),
             kinds: Vec::new(),
             include_name_only: true,
-            next: None,
-            budget: self.budget(1, limit),
+            next: self.next(InspectSection::Refs),
+            budget: self.budget(InspectSection::Refs, limit),
         }
     }
     pub fn impact(&self, limit: u16) -> ImpactQuery {
@@ -293,8 +406,8 @@ impl InspectQueries {
             target: self.target.clone(),
             depth: 2,
             include_name_only: false,
-            next: None,
-            budget: self.budget(2, limit),
+            next: self.next(InspectSection::Impact),
+            budget: self.budget(InspectSection::Impact, limit),
         }
     }
     pub fn changes(&self, path: RelativePath, limit: u16) -> ChangesQuery {
@@ -304,33 +417,57 @@ impl InspectQueries {
                 paths: vec![path],
                 languages: Vec::new(),
             },
-            next: None,
-            budget: self.budget(3, limit),
+            next: self.next(InspectSection::Changes),
+            budget: self.budget(InspectSection::Changes, limit),
         }
     }
 }
 
 impl AtlasInspect {
     pub fn query(&self) -> Result<InspectQueries> {
-        if self.options.cursor.is_some() {
-            return Err(SeError::invalid(
-                "Atlas inspect cursor",
-                "no cursor; continue one section with se atlas outline, refs, impact or changes --cursor",
-            ));
+        match (&self.options.cursor, self.section) {
+            (None, _) | (Some(_), Some(InspectSection::Refs | InspectSection::Changes)) => {}
+            (Some(_), None) => {
+                return Err(SeError::invalid(
+                    "Atlas inspect cursor",
+                    "a pageable section with its cursor: refs or changes, as the more: line names it",
+                ));
+            }
+            (Some(_), Some(section @ (InspectSection::Outline | InspectSection::Impact))) => {
+                return Err(SeError::invalid(
+                    "Atlas inspect cursor",
+                    &format!(
+                        "no cursor for the {} section, which answers one page; only refs and changes continue from a cursor",
+                        section.name()
+                    ),
+                ));
+            }
         }
-        if self.options.byte_budget < INSPECT_MIN_BYTES {
+        if !(INSPECT_MIN_BYTES..=ATLAS_MAX_BYTES).contains(&self.options.byte_budget) {
             return Err(SeError::invalid(
                 "Atlas inspect byte_budget",
-                "8192..262144 UTF-8 bytes, shared by its four sections",
+                "8192..262144 UTF-8 bytes, shared by its definition and four sections",
             ));
         }
         if let AtlasTarget::Symbol(selector) = &self.target {
             se_types::code::Validate.selector(selector.clone())?;
         }
         let compact = self.options.format == AtlasFormat::Compact;
+        // A whole answer keeps room for the definition; one section has it all.
+        let sections = match self.section {
+            Some(_) => self.options.byte_budget,
+            None => {
+                let budget = self.options.byte_budget as usize;
+                (budget - Self::definition_room(budget)) as u32
+            }
+        };
         let section = |(share, limit): (u32, u16), max: (u16, u16)| -> Result<QueryBudget> {
             let mut budget = AtlasOptions {
-                byte_budget: self.options.byte_budget / 16 * share,
+                byte_budget: if self.section.is_some() {
+                    sections
+                } else {
+                    sections / 16 * share
+                },
                 limit: Some(self.options.limit.unwrap_or(limit).min(max.1)),
                 ..self.options.clone()
             }
@@ -344,6 +481,9 @@ impl AtlasInspect {
         };
         Ok(InspectQueries {
             target: self.target.clone(),
+            only: self
+                .section
+                .map(|section| (section, self.options.cursor.clone())),
             budgets: [
                 section(OUTLINE, ATLAS_OUTLINE_PAGE)?,
                 section(REFS, ATLAS_LIST_PAGE)?,
@@ -352,15 +492,19 @@ impl AtlasInspect {
             ],
         })
     }
+    /// The bytes a whole answer's definition block may take from `max`.
+    pub fn definition_room(max: usize) -> usize {
+        (max / 4).min(DEFINITION_MAX)
+    }
     /// The byte share each section renders into, in output order.
     pub fn shares(max: usize) -> [usize; 4] {
         [OUTLINE.0, REFS.0, IMPACT.0, CHANGES.0].map(|share| max / 16 * share as usize)
     }
-    /// The shares a compact answer is fitted to: the smallest text budget any
-    /// surface renders it into. `None` for JSON, which the query budget bounds.
-    pub fn compact_shares(&self) -> Option<[usize; 4]> {
+    /// The smallest text budget any surface renders a compact answer into,
+    /// or `None` for JSON, which the query budget bounds.
+    pub fn compact_max(&self) -> Option<usize> {
         (self.options.format == AtlasFormat::Compact)
-            .then(|| Self::shares(self.options.byte_budget.saturating_sub(256) as usize))
+            .then(|| self.options.byte_budget.saturating_sub(256) as usize)
     }
 }
 
@@ -370,19 +514,75 @@ impl Validate for AtlasInspect {
     }
 }
 
-/// Each section is the matching single-family answer. Outline and changes
-/// are `Unknown`, with the reason, when the target has no single defining file.
+/// Each section is the matching single-family answer, absent only when the
+/// call asked for another `section`. Outline and changes are `Unknown`,
+/// with the reason, when the target has no single defining file.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AtlasInspectOutput {
+    /// The one definition a symbol target names, with its signature and
+    /// first lines, or the definitions to choose between.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<InspectFocus>,
     /// Declarations and linked records of the defining file.
-    pub outline: Answer<Read<Outline>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Answer<Read<Outline>>>,
     /// Callers and other references, including labelled name-only candidates.
-    pub refs: Answer<Read<Page<ReferenceHit>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Answer<Read<Page<ReferenceHit>>>>,
     /// Dependents up to two hops, possible covering tests and linked records.
-    pub impact: Answer<Read<Impact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<Answer<Read<Impact>>>,
     /// Edits Atlas observed to the defining file in the last seven days, with
     /// the captured agent when one is known.
-    pub changes: Answer<Read<Page<CodeChange>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Answer<Read<Page<CodeChange>>>>,
+}
+
+impl AtlasInspectOutput {
+    /// How many sections this answer carries.
+    pub fn sections(&self) -> usize {
+        let present = [
+            self.outline.is_some(),
+            self.refs.is_some(),
+            self.impact.is_some(),
+            self.changes.is_some(),
+        ];
+        present.into_iter().filter(|present| *present).count()
+    }
+    /// Every section's coverage summary, for notes that apply to all of them.
+    pub fn indexes_mut(&mut self) -> impl Iterator<Item = &mut IndexSummary> {
+        let outline = self.outline.as_mut().map(|a| &mut a.index);
+        let refs = self.refs.as_mut().map(|a| &mut a.index);
+        let impact = self.impact.as_mut().map(|a| &mut a.index);
+        let changes = self.changes.as_mut().map(|a| &mut a.index);
+        [outline, refs, impact, changes].into_iter().flatten()
+    }
+}
+
+/// A repository digest: its largest areas and most-imported files.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AtlasMap {
+    #[serde(flatten)]
+    pub options: AtlasOptions,
+}
+
+impl Validate for AtlasMap {
+    fn validate(&self) -> Result<()> {
+        if self.options.cursor.is_some() || self.options.limit.is_some() {
+            return Err(SeError::invalid(
+                "Atlas map paging",
+                "no cursor or limit; the map is one bounded digest",
+            ));
+        }
+        self.options.budget(ATLAS_LIST_PAGE).map(|_| ())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AtlasMapOutput {
+    #[serde(flatten)]
+    pub answer: Answer<Read<RepoMap>>,
 }
 #[derive(Clone, Debug)]
 pub enum AtlasRead {
@@ -392,6 +592,7 @@ pub enum AtlasRead {
     Impact(AtlasImpact),
     Changes(AtlasChanges),
     Outline(AtlasOutline),
+    Map(AtlasMap),
 }
 impl AtlasRead {
     pub fn options(&self) -> &AtlasOptions {
@@ -402,6 +603,7 @@ impl AtlasRead {
             Self::Impact(v) => &v.options,
             Self::Changes(v) => &v.options,
             Self::Outline(v) => &v.options,
+            Self::Map(v) => &v.options,
         }
     }
 }
@@ -419,6 +621,9 @@ pub struct AtlasRefsOutput {
 pub struct AtlasImpactOutput {
     #[serde(flatten)]
     pub answer: Answer<Read<Impact>>,
+    /// The changed paths a `diff` impact combines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffScope>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AtlasChangesOutput {
@@ -440,6 +645,7 @@ impl super::AnyOp {
             Self::AtlasImpact(v) => Some(&v.options),
             Self::AtlasChanges(v) => Some(&v.options),
             Self::AtlasOutline(v) => Some(&v.options),
+            Self::AtlasMap(v) => Some(&v.options),
             _ => None,
         }
     }
@@ -461,37 +667,57 @@ impl super::AnyOutput {
             Self::AtlasChanges(v) => exit(&v.value.answer, require_complete, page_facts),
             Self::AtlasImpact(v) => exit(&v.value.answer, require_complete, impact_facts),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
-            // Refs and impact always apply; outline and changes count only
-            // when the target has one defining file to read them from.
-            Self::AtlasInspect(v) => {
-                let v = &v.value;
-                let mut codes = vec![
-                    exit(&v.refs, require_complete, page_facts),
-                    exit(&v.impact, require_complete, impact_facts),
-                ];
-                if matches!(v.outline.data, Read::Present { .. }) {
-                    codes.push(exit(&v.outline, require_complete, outline_facts));
-                }
-                if matches!(v.changes.data, Read::Present { .. }) {
-                    codes.push(exit(&v.changes, require_complete, page_facts));
-                }
-                let worst = codes.iter().copied().max().unwrap_or(0);
-                if require_complete || !codes.contains(&0) {
-                    worst
-                } else {
-                    0
-                }
-            }
+            Self::AtlasMap(v) => exit(&v.value.answer, require_complete, |map| {
+                (
+                    map.areas.len() + map.hubs.len(),
+                    !map.complete || !map.current,
+                )
+            }),
+            Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
             _ => return None,
         })
     }
 }
+/// Refs and impact always apply; outline and changes count only when the
+/// target has one defining file to read them from, or are the one section
+/// asked for.
+fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
+    let only = v.sections() == 1;
+    let mut codes = Vec::new();
+    codes.extend(v.refs.as_ref().map(|a| exit(a, required, page_facts)));
+    codes.extend(v.impact.as_ref().map(|a| exit(a, required, impact_facts)));
+    if let Some(a) = v
+        .outline
+        .as_ref()
+        .filter(|a| only || matches!(a.data, Read::Present { .. }))
+    {
+        codes.push(exit(a, required, outline_facts));
+    }
+    if let Some(a) = v
+        .changes
+        .as_ref()
+        .filter(|a| only || matches!(a.data, Read::Present { .. }))
+    {
+        codes.push(exit(a, required, page_facts));
+    }
+    let worst = codes.iter().copied().max().unwrap_or(0);
+    if required || !codes.contains(&0) {
+        worst
+    } else {
+        0
+    }
+}
+/// One page with no cursor: rows trimmed to the byte budget, or changed paths
+/// a diff left unread (past its cap or deadline, or unreadable), are a gap.
 fn impact_facts(impact: &Impact) -> (usize, bool) {
     let hits = impact.dependents.len() + impact.tests.len() + impact.records.len();
-    (hits, !impact.frontier_count_complete)
+    (hits, !impact.complete || !impact.frontier_count_complete)
 }
 fn outline_facts(outline: &Outline) -> (usize, bool) {
-    (outline.symbols.len() + outline.records.len(), false)
+    (
+        outline.symbols.len() + outline.records.len(),
+        !outline.complete,
+    )
 }
 /// Hits, and whether the page misses results its sources hold (unreadable or
 /// incomplete), as opposed to one a page or byte limit cut short.

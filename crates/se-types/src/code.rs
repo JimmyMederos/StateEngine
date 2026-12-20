@@ -476,6 +476,8 @@ pub struct Outline {
 
 mod query;
 pub use query::*;
+mod inspect;
+pub use inspect::*;
 mod orientation;
 pub use orientation::*;
 mod records;
