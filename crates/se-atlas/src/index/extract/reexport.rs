@@ -415,11 +415,7 @@ fn is_grouping_paren(before_open: &str) -> bool {
     if matches!(last, ']' | '\'' | '"' | '`' | '.') {
         return false;
     }
-    if last == '>'
-        && !trimmed.ends_with("=>")
-        && !trimmed.ends_with(">>")
-        && is_ts_type_args(trimmed)
-    {
+    if last == '>' && !trimmed.ends_with("=>") && is_ts_type_args(trimmed) {
         return false;
     }
     let Some((word, after_dot)) = trailing_word(trimmed) else {
@@ -441,7 +437,6 @@ fn is_expr_prefix_keyword(word: &str) -> bool {
             | "case"
             | "in"
             | "instanceof"
-            | "of"
             | "else"
             | "do"
             | "new"

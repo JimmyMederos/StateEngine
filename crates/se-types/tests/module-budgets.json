@@ -30,7 +30,7 @@
     "se-windows-ipc-client": 1568,
     "se-native-path": 1708,
     "se-config": 2178,
-    "se-atlas": 18083,
+    "se-atlas": 18078,
     "se-local-socket": 828
   },
   "directories": {
@@ -50,8 +50,8 @@
     "crates/se/src/runtime": 4083,
     "crates/se/src/remote_cli": 3335,
     "crates/se-host/src/runtime/capture": 4001,
-    "crates/se-atlas/src/index": 9044,
-    "crates/se-atlas/src/index/extract": 5398,
+    "crates/se-atlas/src/index": 9039,
+    "crates/se-atlas/src/index/extract": 5393,
     "crates/se-native-ipc/src/native_ipc": 3836,
     "crates/se-harness/src/harness/codex_rpc": 4069,
     "crates/se-native-proc/src/platform/windows": 3204,

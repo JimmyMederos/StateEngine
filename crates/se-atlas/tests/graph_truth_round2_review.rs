@@ -571,6 +571,14 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/optional_generic_wrap_dynamic.ts",
         "declare const wrap: undefined | (<T>(x: T) => { default(): number });\nexport async function run() { return wrap?.<unknown>(await import('../barrel/index')).default(); }\n",
     ),
+    (
+        "src/app/nested_generic_wrap_dynamic.ts",
+        "declare const wrap: undefined | (<T>(x: unknown) => { default(): number });\nexport async function run() { return wrap?.<Record<string, unknown>>(await import('../barrel/index')).default(); }\n",
+    ),
+    (
+        "src/app/of_generic_wrap_dynamic.ts",
+        "declare function of<T>(x: T): { default(): number };\nexport async function run() { return of<unknown>(await import('../barrel/index')).default(); }\n",
+    ),
 ];
 
 const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
@@ -600,6 +608,8 @@ const EXCLUDED_DEFAULT_CONSUMERS: &[&str] = &[
     "src/app/wrap_dynamic_default.ts",
     "src/app/optional_wrap_dynamic.ts",
     "src/app/optional_generic_wrap_dynamic.ts",
+    "src/app/nested_generic_wrap_dynamic.ts",
+    "src/app/of_generic_wrap_dynamic.ts",
 ];
 
 #[test]
