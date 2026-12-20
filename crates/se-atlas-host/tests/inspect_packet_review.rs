@@ -794,3 +794,60 @@ fn a_diff_impact_trimmed_to_its_budget_fails_require_complete() -> TestResult {
     assert_eq!(output.atlas_exit(false), Some(0));
     live.stop(STOP_TIMEOUT)
 }
+
+#[test]
+fn impact_default_with_many_name_only_matches_stays_complete() -> TestResult {
+    let mut files = vec![(
+        "src/lib.rs".to_owned(),
+        "pub fn solo_needle() {}\n".to_owned(),
+    )];
+    for n in 0..31 {
+        files.push((
+            format!("extra/n{n:02}.rs"),
+            format!("pub fn other_{n}() {{ let _ = \"solo_needle\"; }}\n"),
+        ));
+    }
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    let mut live = committed("impact-name-only-cap", &refs)?;
+    let output = run(
+        &live,
+        AtlasRead::Impact(impact_of(Some("solo_needle"), None)?),
+    )?;
+    let AnyOutput::AtlasImpact(out) = &output else {
+        return Err("not an impact answer".into());
+    };
+    let Read::Present { value } = &out.value.answer.data else {
+        return Err(format!("no impact: {:?}", out.value.answer.data).into());
+    };
+    assert!(value.dependents.is_empty(), "{value:?}");
+    assert_eq!(value.omitted_frontier, 0, "{value:?}");
+    assert!(value.complete, "{value:?}");
+    assert_eq!(output.atlas_exit(false), Some(0));
+    assert_eq!(output.atlas_exit(true), Some(0));
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn inspect_outline_limit_fails_require_complete() -> TestResult {
+    let mut live = start("outline-require-complete")?;
+    let mut input = inspect_input("src/lib.rs", AtlasFormat::Json)?;
+    input.section = Some(InspectSection::Outline);
+    input.options.limit = Some(1);
+    let output = run(&live, AtlasRead::Inspect(input))?;
+    let AnyOutput::AtlasInspect(out) = &output else {
+        return Err("not an inspect answer".into());
+    };
+    let Some(outline_answer) = &out.value.outline else {
+        return Err("missing outline section".into());
+    };
+    let Read::Present { value } = &outline_answer.data else {
+        return Err(format!("no outline: {:?}", outline_answer.data).into());
+    };
+    assert!(!value.complete, "{value:?}");
+    assert_eq!(output.atlas_exit(false), Some(0));
+    assert_eq!(output.atlas_exit(true), Some(2));
+    live.stop(STOP_TIMEOUT)
+}

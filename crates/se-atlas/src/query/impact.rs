@@ -40,6 +40,7 @@ pub struct ImpactRequest {
     /// Reverse import levels, 1 to [`MAX_DEPTH`]; zero means the default.
     pub depth: u32,
     pub deadline: Duration,
+    pub include_name_only: bool,
 }
 
 impl ImpactRequest {
@@ -48,6 +49,7 @@ impl ImpactRequest {
             target,
             depth: DEFAULT_DEPTH,
             deadline: DEFAULT_DEADLINE,
+            include_name_only: true,
         }
     }
 }
@@ -124,10 +126,6 @@ pub fn impact(reader: &Reader, request: &ImpactRequest) -> Result<Answer<Impact>
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
-    let depth = match request.depth {
-        0 => DEFAULT_DEPTH,
-        n => n.min(MAX_DEPTH),
-    };
     let files: Vec<FileRef> = target.files().into_iter().cloned().collect();
     let mut out = Impact {
         symbols: target.symbols().to_vec(),
@@ -156,7 +154,7 @@ pub fn impact(reader: &Reader, request: &ImpactRequest) -> Result<Answer<Impact>
     }
     if on_time(&mut out) {
         callers(
-            &snapshot, &target, &postings, &test_ids, depth, &budget, &mut out,
+            &snapshot, &target, &postings, &test_ids, request, &budget, &mut out,
         )?;
     } else {
         out.callers.more_is_floor = true;
@@ -232,10 +230,14 @@ fn callers(
     target: &TargetOf,
     postings: &HashSet<i64>,
     tests: &HashSet<i64>,
-    depth: u32,
+    request: &ImpactRequest,
     budget: &Budget,
     out: &mut Impact,
 ) -> Result<()> {
+    let depth = match request.depth {
+        0 => DEFAULT_DEPTH,
+        n => n.min(MAX_DEPTH),
+    };
     let symbol = !target.symbols().is_empty();
     let mut seen: HashSet<i64> = out.files.iter().map(|file| file.id).collect();
     let mut frontier: Vec<i64> = out.files.iter().map(|file| file.id).collect();
@@ -269,7 +271,7 @@ fn callers(
     }
     // Past the deadline the walk left importers unvisited; they must not
     // be mistaken for files that only hold the name.
-    if symbol && !out.deadline_reached {
+    if symbol && request.include_name_only && !out.deadline_reached {
         let mut name_only: Vec<i64> = postings
             .iter()
             .copied()

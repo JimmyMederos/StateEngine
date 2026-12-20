@@ -714,7 +714,10 @@ fn impact_facts(impact: &Impact) -> (usize, bool) {
     (hits, !impact.complete || !impact.frontier_count_complete)
 }
 fn outline_facts(outline: &Outline) -> (usize, bool) {
-    (outline.symbols.len() + outline.records.len(), false)
+    (
+        outline.symbols.len() + outline.records.len(),
+        !outline.complete,
+    )
 }
 /// Hits, and whether the page misses results its sources hold (unreadable or
 /// incomplete), as opposed to one a page or byte limit cut short.

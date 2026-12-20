@@ -58,36 +58,13 @@ pub(super) fn impact(
         .iter()
         .filter_map(|path| RelativePath::new(path.clone()).ok())
         .collect();
-    let mut merged = Combined::new(&listed);
-    // Changed paths left unread: past the cap, not listed, or not a path
-    // Atlas can name. Their dependents are unknown.
-    let more =
+    let initial_more =
         changed.more || listed.len() < changed.paths.len() || listed.len() > IMPACT_DIFF_PATHS;
-    if more {
-        merged.gap();
-    }
-    let paths: Vec<RelativePath> = listed.into_iter().take(IMPACT_DIFF_PATHS).collect();
-    let mut coverage = Coverage::new(index);
-    let started = Instant::now();
-    for path in &paths {
-        if started.elapsed() >= IMPACT_WORK {
-            merged.gap();
-            coverage.index.note(CoverageReason::TimeLimit);
-            break;
-        }
-        let read = engine.impact(&diff.query(path.clone()), records)?;
-        coverage.add(&read);
-        match read.data {
-            Read::Present { value } => merged.add(value),
-            // A path the index does not hold has no dependents to report.
-            Read::Absent { .. } => {}
-            // Deleted, private, not yet indexed or unreadable: its
-            // dependents are unknown, so the combined answer is incomplete.
-            Read::Unknown { .. } | Read::Unreadable { .. } => merged.gap(),
-        }
-    }
+    let (merged, paths, more) = collect_impact(listed, initial_more, index, IMPACT_WORK, |path| {
+        engine.impact(&diff.query(path.clone()), records)
+    })?;
     let mut found = AtlasImpactOutput {
-        answer: coverage.answer(merged.impact),
+        answer: merged,
         diff: Some(DiffScope {
             base: diff.base.clone(),
             paths,
@@ -248,4 +225,89 @@ fn trim(found: &mut AtlasImpactOutput, max: usize) {
     };
     let count = render::fewest_dropped(rows + paths, |count| size(&trimmed(count)) <= max);
     *found = trimmed(count);
+}
+
+fn collect_impact(
+    listed: Vec<RelativePath>,
+    mut more: bool,
+    index: IndexSummary,
+    work_limit: Duration,
+    mut read_path: impl FnMut(&RelativePath) -> AtlasResult<Answer<Read<Impact>>>,
+) -> AtlasResult<(Answer<Read<Impact>>, Vec<RelativePath>, bool)> {
+    let mut merged = Combined::new(&listed);
+    if more {
+        merged.gap();
+    }
+    let selected: Vec<RelativePath> = listed.into_iter().take(IMPACT_DIFF_PATHS).collect();
+    let mut paths = Vec::with_capacity(selected.len());
+    let mut coverage = Coverage::new(index);
+    let started = Instant::now();
+    for path in selected {
+        if started.elapsed() >= work_limit {
+            more = true;
+            merged.gap();
+            coverage.index.note(CoverageReason::TimeLimit);
+            break;
+        }
+        let read = read_path(&path)?;
+        paths.push(path);
+        coverage.add(&read);
+        match read.data {
+            Read::Present { value } => merged.add(value),
+            Read::Absent { .. } => {}
+            Read::Unknown { .. } | Read::Unreadable { .. } => merged.gap(),
+        }
+    }
+    Ok((coverage.answer(merged.impact), paths, more))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_lists_only_attempted_paths_and_sets_more() -> se_types::Result<()> {
+        let index = IndexSummary {
+            project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
+            root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
+            memory: None,
+            epoch: None,
+            generation: None,
+            state: IndexState::Current,
+            coverage: se_types::code::Coverage::default(),
+        };
+        let a = RelativePath::new("src/a.rs")?;
+        let b = RelativePath::new("src/b.rs")?;
+        let mut calls = 0usize;
+        let (ans, paths, more) = collect_impact(
+            vec![a.clone(), b],
+            false,
+            index.clone(),
+            Duration::from_millis(10),
+            |_| {
+                calls += 1;
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(answer(
+                    &index,
+                    Read::Absent {
+                        checked: "missing".into(),
+                    },
+                ))
+            },
+        )?;
+        assert_eq!(calls, 1);
+        assert_eq!(paths, vec![a]);
+        assert!(more);
+        assert!(
+            ans.index
+                .coverage
+                .reasons
+                .contains(&CoverageReason::TimeLimit)
+        );
+        let Read::Present { value } = ans.data else {
+            return Err(se_types::SeError::invalid("test impact", "Present"));
+        };
+        assert!(!value.complete);
+        Ok(())
+    }
 }

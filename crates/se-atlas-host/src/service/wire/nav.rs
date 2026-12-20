@@ -253,6 +253,7 @@ pub(crate) fn impact(
         target: target(&query.target)?,
         depth: u32::from(query.depth),
         deadline: query.budget.work,
+        include_name_only: query.include_name_only,
     };
     let found = shared.with_reader(|reader| {
         se_atlas::query::impact::impact(reader, &request).map_err(|e| index_error(&e))

@@ -112,7 +112,7 @@ pub fn owner_read<R: Snapshot>(
         ));
     }
     if !readable(&summary) {
-        return Ok(unavailable(request, summary));
+        return within_budget(request.options(), unavailable(request, summary));
     }
     let engine = owner.engine(project, root)?;
     let feed_current = owner.records.is_root_current(project, &summary, ticket)?;
@@ -375,6 +375,39 @@ mod refusal_tests {
         ] {
             assert!(what.contains(step), "refusal lacks `{step}`: {what}");
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "listener")]
+    #[test]
+    fn unavailable_json_answer_respects_byte_budget() -> se_types::Result<()> {
+        let index = IndexSummary {
+            project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
+            root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
+            memory: None,
+            epoch: None,
+            generation: None,
+            state: IndexState::Unreadable {
+                error: SeError::invalid("index", &"corrupt index metadata".repeat(20)).into_body(),
+            },
+            coverage: Coverage::default(),
+        };
+        let mut opts = se_core::ops::AtlasOptions {
+            root: None,
+            cursor: None,
+            limit: None,
+            byte_budget: 1024,
+            format: AtlasFormat::Json,
+            explain: false,
+            require_complete: false,
+        };
+        let request = se_core::ops::AtlasRead::Map(se_core::ops::AtlasMap {
+            options: opts.clone(),
+        });
+        let reply = unavailable(&request, index);
+        assert!(within_budget(&opts, reply.clone()).is_err());
+        opts.byte_budget = 8192;
+        assert!(within_budget(&opts, reply).is_ok());
         Ok(())
     }
 }
