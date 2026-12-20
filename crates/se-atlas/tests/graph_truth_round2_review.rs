@@ -567,6 +567,10 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/dynamic_default_value_ref.ts",
         "export async function run() { const paintFn = (await import('../barrel/index')).default; return paintFn; }\n",
     ),
+    (
+        "src/app/optional_generic_wrap_dynamic.ts",
+        "declare const wrap: undefined | (<T>(x: T) => { default(): number });\nexport async function run() { return wrap?.<unknown>(await import('../barrel/index')).default(); }\n",
+    ),
 ];
 
 const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
@@ -595,6 +599,7 @@ const EXCLUDED_DEFAULT_CONSUMERS: &[&str] = &[
     "src/app/dynamic_other_default.ts",
     "src/app/wrap_dynamic_default.ts",
     "src/app/optional_wrap_dynamic.ts",
+    "src/app/optional_generic_wrap_dynamic.ts",
 ];
 
 #[test]

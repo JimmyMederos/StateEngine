@@ -425,24 +425,27 @@ fn is_grouping_paren(before_open: &str) -> bool {
     let Some((word, after_dot)) = trailing_word(trimmed) else {
         return true;
     };
-    !after_dot
-        && matches!(
-            word,
-            "return"
-                | "await"
-                | "yield"
-                | "typeof"
-                | "void"
-                | "delete"
-                | "throw"
-                | "case"
-                | "in"
-                | "instanceof"
-                | "of"
-                | "else"
-                | "do"
-                | "new"
-        )
+    !after_dot && is_expr_prefix_keyword(word)
+}
+
+fn is_expr_prefix_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "await"
+            | "yield"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "throw"
+            | "case"
+            | "in"
+            | "instanceof"
+            | "of"
+            | "else"
+            | "do"
+            | "new"
+    )
 }
 
 fn trailing_word(trimmed: &str) -> Option<(&str, bool)> {
@@ -496,10 +499,16 @@ fn is_control_header_close(trimmed: &str) -> bool {
 }
 
 fn is_ts_type_args(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
     let mut depth = 0usize;
     let mut open_at = None;
-    for (i, b) in trimmed.bytes().enumerate().rev() {
-        match b {
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b'>' if i > 0 && bytes[i - 1] == b'=' => {
+                i -= 1;
+            }
             b'>' => depth += 1,
             b'<' => {
                 depth -= 1;
@@ -508,14 +517,27 @@ fn is_ts_type_args(trimmed: &str) -> bool {
                     break;
                 }
             }
-            b';' | b'=' | b'&' | b'|' => return false,
+            b';' | b'=' => return false,
+            b'&' if i > 0 && bytes[i - 1] == b'&' => return false,
+            b'|' if i > 0 && bytes[i - 1] == b'|' => return false,
             _ => {}
         }
     }
     let Some(open) = open_at else {
         return false;
     };
-    trailing_word(trimmed[..open].trim_end()).is_some()
+    let before_open = trimmed[..open].trim_end();
+    let callee = before_open
+        .strip_suffix('.')
+        .and_then(|r| r.trim_end().strip_suffix('?'))
+        .map_or(before_open, str::trim_end);
+    if callee.ends_with([')', ']']) {
+        return true;
+    }
+    matches!(
+        trailing_word(callee),
+        Some((word, after_dot)) if after_dot || !is_expr_prefix_keyword(word)
+    )
 }
 
 fn dot_default_offset(masked: &str, pos: usize) -> Option<usize> {
