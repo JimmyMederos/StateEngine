@@ -51,10 +51,14 @@ pub(super) fn heads_up(found: &HookEdit, counted: bool, now: Option<i64>) -> Opt
             clauses.push(plural(found.message_mentions, "linked message"));
         }
     }
-    if found.importer_total != 0 {
+    if found.importer_total != 0 || found.importer_total_is_floor {
         // Covering tests are named on their own, so examples skip them.
         let examples = found.importers.iter().filter(|p| !found.tests.contains(p));
-        let count = plural(found.importer_total, "importer");
+        let count = if found.importer_total_is_floor {
+            format!("{}+ importers", found.importer_total)
+        } else {
+            plural(found.importer_total, "importer")
+        };
         clauses.push(match listed(examples.map(|p| name(p))) {
             Some((examples, _)) => format!("{count} (e.g. {examples})"),
             None => count,

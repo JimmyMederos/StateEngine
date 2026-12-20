@@ -17,12 +17,12 @@ use crate::index::{
         covers::{self, CoverFile, CoverGraph},
         display_name, file_key,
         imports::Resolver,
-        parents_first,
+        parents_first, reexport,
     },
     policy,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Symbol changes of one update, by stable key.
 #[derive(Clone, Debug, Default)]
@@ -73,6 +73,7 @@ struct Existing {
     parent: Option<i64>,
     line: i64,
     end_line: i64,
+    exported: i64,
     sig_hash: i64,
     body_hash: i64,
 }
@@ -88,6 +89,9 @@ impl Store {
         match root.read_guarded_file(path)? {
             GuardedRead::Source(source) => {
                 resolver.insert(path);
+                if resolver.observe_manifest(path, &source.bytes) {
+                    self.relink.removed = true;
+                }
                 self.update_file(resolver, path, &source)
                     .map(PathOutcome::Indexed)
             }
@@ -189,14 +193,39 @@ impl Store {
         tx.execute("DELETE FROM imp WHERE file=?1", [file])?;
         // Its importers lose an edge, and the tests that used it as a
         // helper lose theirs; `relink` recomputes both.
-        let importers = tx
-            .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1")?
-            .query_map([file], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<i64>>>()?;
-        tx.execute(
-            "UPDATE imp SET target_file=NULL WHERE target_file=?1",
-            [file],
+        let affected: Vec<(i64, String, i64, bool, Option<String>)> = tx
+            .prepare_cached(
+                "SELECT DISTINCT file, spelling, kind, reexport, reexport_names FROM imp WHERE target_file=?1",
+            )?
+            .query_map([file], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let importers: Vec<i64> = affected.iter().map(|(f, _, _, _, _)| *f).collect();
+        tx.execute("DELETE FROM imp WHERE target_file=?1", [file])?;
+        let mut has_remaining =
+            tx.prepare_cached("SELECT 1 FROM imp WHERE file=?1 AND spelling=?2 LIMIT 1")?;
+        let mut insert_null = tx.prepare_cached(
+            "INSERT INTO imp(file, spelling, target_file, kind, reexport, reexport_names)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
         )?;
+        for (imp_file, spelling, kind, reexport, reexport_names) in affected {
+            if has_remaining
+                .query_row(params![imp_file, spelling], |_| Ok(()))
+                .optional()?
+                .is_none()
+            {
+                insert_null.execute(params![imp_file, spelling, kind, reexport, reexport_names])?;
+            }
+        }
+        drop(has_remaining);
+        drop(insert_null);
         tx.execute("DELETE FROM covers WHERE test_file=?1", [file])?;
         tx.execute("DELETE FROM covers WHERE target_file=?1", [file])?;
         tx.execute("DELETE FROM files WHERE id=?1", [file])?;
@@ -230,14 +259,21 @@ fn resolve_targets(
     tx: &Transaction<'_>,
     resolver: &Resolver,
     record: &FileRecord,
-) -> Result<Vec<Option<i64>>> {
+) -> Result<Vec<Vec<i64>>> {
     record
         .extracted
         .imports
         .iter()
-        .map(|spec| match resolver.resolve(&record.path, spec) {
-            Some(target) => file_id(tx, &target),
-            None => Ok(None),
+        .map(|spec| {
+            let mut ids = Vec::new();
+            for target in resolver.resolve_all(&record.path, spec) {
+                if let Some(id) = file_id(tx, &target)? {
+                    ids.push(id);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(ids)
         })
         .collect()
 }
@@ -301,7 +337,7 @@ fn diff_tokens(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<(
 fn existing_symbols(tx: &Transaction<'_>, file: i64) -> Result<HashMap<Vec<u8>, Existing>> {
     let mut select = tx.prepare_cached(
         "SELECT s.key, s.id, s.parent, s.line, s.end_line, s.sig_hash, s.body_hash, v.tok, s.kind,
-           s.sig FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1",
+           s.sig, s.exported FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1",
     )?;
     let rows = select.query_map([file], |row| {
         Ok((
@@ -311,6 +347,7 @@ fn existing_symbols(tx: &Transaction<'_>, file: i64) -> Result<HashMap<Vec<u8>, 
                 parent: row.get(2)?,
                 line: row.get(3)?,
                 end_line: row.get(4)?,
+                exported: row.get::<_, Option<i64>>(10)?.unwrap_or(0),
                 sig_hash: row.get(5)?,
                 body_hash: row.get(6)?,
                 name: display_name(
@@ -387,9 +424,11 @@ fn diff_symbols(
             diff.body_changed.push(symbol.key);
             changed.push(change(symbol, ChangeKind::BodyChanged));
         }
+        let exported = write::export_code(symbol);
         let moved = old.parent != parent
             || old.line != i64::from(symbol.line)
-            || old.end_line != i64::from(symbol.end_line);
+            || old.end_line != i64::from(symbol.end_line)
+            || old.exported != exported;
         if moved || old.sig_hash != symbol.sig_hash || old.body_hash != symbol.body_hash {
             update.execute(params![
                 old.id,
@@ -397,7 +436,7 @@ fn diff_symbols(
                 symbol.line,
                 symbol.end_line,
                 accuracy,
-                symbol.exported,
+                exported,
                 symbol.sig,
                 symbol.sig_hash,
                 symbol.body_hash
@@ -418,38 +457,53 @@ fn diff_symbols(
 
 /// Write only the import rows that changed; whether any did.
 fn sync_imports(tx: &Transaction<'_>, file: i64, record: &FileRecord) -> Result<bool> {
-    let mut select =
-        tx.prepare_cached("SELECT spelling, target_file, kind, reexport FROM imp WHERE file=?1")?;
-    let mut existing = select
-        .query_map([file], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                (
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, bool>(3)?,
-                ),
-            ))
-        })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-    let mut upsert = tx.prepare_cached(
-        "INSERT OR REPLACE INTO imp(file, spelling, target_file, kind, reexport)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+    let mut select = tx.prepare_cached(
+        "SELECT spelling, target_file, kind, reexport, reexport_names FROM imp WHERE file=?1",
     )?;
-    let mut changed = false;
-    for (spec, target) in record.extracted.imports.iter().zip(&record.targets) {
-        let row = (*target, spec.kind as i64, spec.reexport);
-        if existing.remove(&spec.spelling) != Some(row) {
-            upsert.execute(params![file, spec.spelling, row.0, row.1, row.2])?;
-            changed = true;
+    type Row = (BTreeSet<i64>, i64, bool, Option<String>);
+    let mut existing: HashMap<String, Row> = HashMap::new();
+    for row in select.query_map([file], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, bool>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })? {
+        let (spelling, target, kind, re, names) = row?;
+        let entry = existing
+            .entry(spelling)
+            .or_insert_with(|| (BTreeSet::new(), kind, false, None));
+        if let Some(id) = target {
+            entry.0.insert(id);
         }
+        entry.1 = kind;
+        reexport::merge_encoded(&mut entry.2, &mut entry.3, re, names);
     }
-    let mut delete = tx.prepare_cached("DELETE FROM imp WHERE file=?1 AND spelling=?2")?;
-    for spelling in existing.into_keys() {
-        delete.execute(params![file, spelling])?;
-        changed = true;
+    drop(select);
+    let mut desired: HashMap<&str, Row> = HashMap::new();
+    for (spec, targets) in record.extracted.imports.iter().zip(&record.targets) {
+        let names = spec.reexport_spec.encode();
+        desired.insert(
+            spec.spelling.as_str(),
+            (
+                targets.iter().copied().collect(),
+                spec.kind as i64,
+                spec.reexport,
+                names,
+            ),
+        );
     }
-    Ok(changed)
+    let same = existing.len() == desired.len()
+        && desired
+            .iter()
+            .all(|(spelling, want)| existing.get(*spelling) == Some(want));
+    if same {
+        return Ok(false);
+    }
+    write::replace_imports(tx, file, record)?;
+    Ok(true)
 }
 
 /// Recompute the edges of this file acting as a test, writing only changes.

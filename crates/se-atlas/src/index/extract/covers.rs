@@ -15,6 +15,7 @@ pub enum CoverHow {
     Import = 1,
     Inline = 2,
     Name = 3,
+    SamePackage = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

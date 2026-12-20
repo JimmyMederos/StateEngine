@@ -14,6 +14,16 @@ pub const MAX_SHORT_TOKEN: usize = 2;
 
 /// Add every token of `text` with its count to `counts`.
 pub fn tokenize(text: &str, counts: &mut HashMap<String, u32>) {
+    let _ = tokenize_bounded(text, counts, usize::MAX);
+}
+
+/// Add tokens of `text` to `counts`, stopping and returning `true` if adding
+/// a new distinct token would exceed `max_unique`.
+pub(crate) fn tokenize_bounded(
+    text: &str,
+    counts: &mut HashMap<String, u32>,
+    max_unique: usize,
+) -> bool {
     let mut i = 0;
     while i < text.len() {
         let Some(width) = word_width(text, i) else {
@@ -21,9 +31,12 @@ pub fn tokenize(text: &str, counts: &mut HashMap<String, u32>) {
             continue;
         };
         let end = token_end(text, i + width);
-        add_token(&text[i..end], counts);
+        if add_token(&text[i..end], counts, max_unique) {
+            return true;
+        }
         i = end;
     }
+    false
 }
 
 /// Sorted `(token, tf)` pairs.
@@ -91,7 +104,7 @@ pub fn boundary(previous: char, current: char, next: Option<char>) -> bool {
 /// Count a token and its identifier parts. A whole token over the byte cap
 /// is not stored, but its parts that fit still are, so a long joined name
 /// stays findable by its pieces.
-fn add_token(raw: &str, counts: &mut HashMap<String, u32>) {
+fn add_token(raw: &str, counts: &mut HashMap<String, u32>, max_unique: usize) -> bool {
     let whole = (raw.len() <= MAX_TOKEN_BYTES).then(|| raw.to_lowercase());
     // A long hex run is a hash or id: its digit/letter splits are noise.
     let hex = raw.len() >= 16 && raw.bytes().all(|b| b.is_ascii_hexdigit());
@@ -100,32 +113,43 @@ fn add_token(raw: &str, counts: &mut HashMap<String, u32>) {
             continue;
         }
         let part = part.to_lowercase();
-        if whole.as_ref() != Some(&part) {
-            bump(counts, part);
+        if whole.as_ref() != Some(&part) && bump(counts, part, max_unique) {
+            return true;
         }
     }
     // A path segment (`bar_baz` in `foo::bar_baz`, `QueryReader` in
     // `crate::QueryReader::new`) is a name in its own right; a segment that
     // is a single part was already counted above.
     for segment in raw.split("::").filter(|_| raw.contains("::")) {
-        if segment.len() <= MAX_TOKEN_BYTES && split_parts(segment).len() > 1 {
-            bump(counts, segment.to_lowercase());
+        if segment.len() <= MAX_TOKEN_BYTES
+            && split_parts(segment).len() > 1
+            && bump(counts, segment.to_lowercase(), max_unique)
+        {
+            return true;
         }
     }
     if let Some(whole) = whole {
-        bump(counts, whole);
+        return bump(counts, whole, max_unique);
     }
+    false
 }
 
-fn bump(counts: &mut HashMap<String, u32>, token: String) {
-    let tf = counts.entry(token).or_insert(0);
-    *tf = tf.saturating_add(1);
+fn bump(counts: &mut HashMap<String, u32>, token: String, max_unique: usize) -> bool {
+    if let Some(tf) = counts.get_mut(&token) {
+        *tf = tf.saturating_add(1);
+        return false;
+    }
+    if counts.len() >= max_unique {
+        return true;
+    }
+    counts.insert(token, 1);
+    false
 }
 
 fn word_width(text: &str, i: usize) -> Option<usize> {
     let b = text.as_bytes()[i];
     if b.is_ascii() {
-        return (b.is_ascii_alphanumeric() || b == b'_').then_some(1);
+        return (b.is_ascii_alphanumeric() || b == b'_' || b == b'$').then_some(1);
     }
     let c = text[i..].chars().next()?;
     c.is_alphanumeric().then(|| c.len_utf8())

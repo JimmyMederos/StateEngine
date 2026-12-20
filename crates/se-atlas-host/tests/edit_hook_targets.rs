@@ -531,4 +531,42 @@ mod consumer_heads_up {
         h.root.stop(STOP_TIMEOUT)?;
         Ok(())
     }
+
+    #[test]
+    fn owner_augment_displays_floor_plus_on_truncated_nine_hop_reexport_chain() -> TestResult {
+        let h = Harness::start()?;
+        let src = h.spec.source.join("src");
+        std::fs::write(
+            src.join("leaf.ts"),
+            "export function leaf() { return 1; }\n",
+        )?;
+        for i in 1..=9 {
+            let prev = if i == 1 {
+                "./leaf".to_owned()
+            } else {
+                format!("./b{}", i - 1)
+            };
+            std::fs::write(
+                src.join(format!("b{i}.ts")),
+                format!("export {{ leaf }} from '{prev}';\n"),
+            )?;
+        }
+        std::fs::write(
+            src.join("consumer9.ts"),
+            "import { leaf } from './b9';\nexport const consumer_nine_marker = leaf();\n",
+        )?;
+        let owner_scope = se_core::admission::read_scope(&h.f.owner_project());
+        let heads_up = wait_until(SETTLE_TIMEOUT, "truncated 9-hop edit heads-up", || {
+            let Some(line) = h.augment(owner_scope.clone(), "src/leaf.ts")? else {
+                return Ok(None);
+            };
+            Ok(line.contains("+ importers").then_some(line))
+        })?;
+        assert!(
+            heads_up.contains("+ importers"),
+            "expected floor count (+ importers) on truncated 9-hop chain, got: {heads_up}"
+        );
+        h.root.stop(STOP_TIMEOUT)?;
+        Ok(())
+    }
 }

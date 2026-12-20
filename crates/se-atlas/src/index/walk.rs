@@ -55,6 +55,9 @@ pub struct Discovery {
     /// Ignore files that could not be read through custody (a link, a
     /// device, no permission); their rules were not applied.
     pub unreadable_ignore_files: u32,
+    /// Ignore files exceeding 64 KiB; their governed subtrees fail closed with
+    /// partial coverage while unaffected subtrees continue.
+    pub oversized_ignore_files: u32,
     /// Directories that disappeared or were replaced between listing and
     /// entering them, or while they were listed.
     pub vanished_dirs: u32,
@@ -73,6 +76,14 @@ struct Frame<'a> {
     cursor: NativeRootDirectory<'a>,
     pending: std::vec::IntoIter<NativeSourceEntry>,
     rules: Vec<Gitignore>,
+}
+
+enum FrameOpen<'a> {
+    Opened(Box<Frame<'a>>),
+    Vanished,
+    /// Directory holds an oversized (>64 KiB) ignore file; fail closed for its
+    /// subtree so ignored files below it are never exposed.
+    OversizedIgnore,
 }
 
 /// Walk the registered root depth-first without following any link.
@@ -106,9 +117,16 @@ fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> R
     let physical = root.physical_root();
     let global = build_rules(physical, options.global_patterns.iter().map(String::as_str))?;
     out.invalid_ignore_lines += global.1;
-    let Some(top) = open_frame(root, String::new(), out)? else {
-        let gone = io::Error::new(io::ErrorKind::NotFound, "the source root is gone");
-        return Err(gone.into());
+    let top = match open_frame(root, String::new(), out)? {
+        FrameOpen::Opened(frame) => *frame,
+        FrameOpen::Vanished => {
+            let gone = io::Error::new(io::ErrorKind::NotFound, "the source root is gone");
+            return Err(gone.into());
+        }
+        FrameOpen::OversizedIgnore => {
+            out.complete = false;
+            return Ok(());
+        }
     };
     let mut stack = vec![top];
     let mut directories = 1u32;
@@ -164,8 +182,11 @@ fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> R
             return Ok(());
         }
         match open_frame(root, path, out) {
-            Ok(Some(frame)) => stack.push(frame),
-            Ok(None) => {
+            Ok(FrameOpen::Opened(frame)) => stack.push(*frame),
+            Ok(FrameOpen::OversizedIgnore) => {
+                skipped = true;
+            }
+            Ok(FrameOpen::Vanished) => {
                 out.vanished_dirs += 1;
                 skipped = true;
             }
@@ -176,7 +197,7 @@ fn walk(root: &IndexSourceRoot, options: &WalkOptions, out: &mut Discovery) -> R
             Err(error) => return Err(error),
         }
     }
-    out.complete = !skipped;
+    out.complete = !skipped && out.oversized_ignore_files == 0;
     Ok(())
 }
 
@@ -255,20 +276,23 @@ fn ignored(
     ignored
 }
 
-/// `None` when the directory vanished before it could be opened.
+/// Open one directory and load its ignore files. Fails closed if any ignore
+/// file in this directory exceeds `MAX_IGNORE_BYTES`, keeping the directory in
+/// `out.directories` so the watcher still observes repairs to the rule file.
 fn open_frame<'a>(
     root: &'a IndexSourceRoot,
     path: String,
     out: &mut Discovery,
-) -> Result<Option<Frame<'a>>> {
+) -> Result<FrameOpen<'a>> {
     let Some(cursor) = root.native().open_directory(&path)? else {
-        return Ok(None);
+        return Ok(FrameOpen::Vanished);
     };
     if !path.is_empty() {
         out.directories.push(path.clone());
     }
     let base = root.physical_root().join(&path);
     let mut rules = Vec::new();
+    let mut oversized = false;
     for name in IGNORE_FILES {
         let relative = if path.is_empty() {
             name.to_owned()
@@ -291,19 +315,25 @@ fn open_frame<'a>(
             }
         };
         if file.prefix_only || file.bytes.len() > MAX_IGNORE_BYTES {
-            return Err(IndexError::IgnoreRule(format!("{relative} exceeds 64 KiB")));
+            out.oversized_ignore_files += 1;
+            out.unreadable_ignore_files += 1;
+            oversized = true;
+            continue;
         }
         let text = String::from_utf8_lossy(&file.bytes);
         let (built, invalid) = build_rules(&base, text.lines())?;
         out.invalid_ignore_lines += invalid;
         rules.push(built);
     }
-    Ok(Some(Frame {
+    if oversized {
+        return Ok(FrameOpen::OversizedIgnore);
+    }
+    Ok(FrameOpen::Opened(Box::new(Frame {
         path,
         cursor,
         pending: Vec::new().into_iter(),
         rules,
-    }))
+    })))
 }
 
 fn build_rules<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> Result<(Gitignore, u32)> {

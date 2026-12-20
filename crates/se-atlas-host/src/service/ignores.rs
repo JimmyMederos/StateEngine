@@ -20,10 +20,17 @@ pub(crate) fn is_rule_file(path: &str) -> bool {
     RULE_FILES.contains(&leaf)
 }
 
+enum DirRules {
+    Rules(Vec<Gitignore>),
+    /// An ignore file in this directory exceeded `MAX_RULE_BYTES`; fail closed
+    /// for every path inside its subtree.
+    Oversized,
+}
+
 #[derive(Default)]
 pub(crate) struct Ignores {
     global: Option<Gitignore>,
-    rules: HashMap<String, Vec<Gitignore>>,
+    rules: HashMap<String, DirRules>,
 }
 
 impl Ignores {
@@ -66,24 +73,36 @@ impl Ignores {
     }
 
     fn matches(&self, physical: &Path, chain: &[String], entry: &str, directory: bool) -> bool {
+        if chain
+            .iter()
+            .any(|dir| matches!(self.rules.get(dir), Some(DirRules::Oversized)))
+        {
+            return true;
+        }
         let absolute = physical.join(entry);
         let mut ignored = self
             .global
             .as_ref()
             .is_some_and(|global| global.matched(&absolute, directory).is_ignore());
-        for rules in chain.iter().filter_map(|dir| self.rules.get(dir)).flatten() {
-            let matched = rules.matched(&absolute, directory);
-            if matched.is_ignore() {
-                ignored = true;
-            } else if matched.is_whitelist() {
-                ignored = false;
+        for dir in chain {
+            let Some(DirRules::Rules(list)) = self.rules.get(dir) else {
+                continue;
+            };
+            for rules in list {
+                let matched = rules.matched(&absolute, directory);
+                if matched.is_ignore() {
+                    ignored = true;
+                } else if matched.is_whitelist() {
+                    ignored = false;
+                }
             }
         }
         ignored
     }
 
-    /// Read one directory's rule files. A file that cannot be read applies
-    /// no rules, as discovery counts and skips it.
+    /// Read one directory's rule files. An oversized rule file marks the
+    /// directory fail-closed so nothing in its subtree is indexed; an
+    /// unreadable or absent rule file applies no rules, matching discovery.
     fn load(&mut self, source: &IndexSourceRoot, directory: &str) {
         if self.rules.contains_key(directory) {
             return;
@@ -103,12 +122,14 @@ impl Ignores {
                 continue;
             };
             if file.prefix_only || file.bytes.len() > MAX_RULE_BYTES {
-                continue;
+                self.rules.insert(directory.to_owned(), DirRules::Oversized);
+                return;
             }
             let text = String::from_utf8_lossy(&file.bytes);
             rules.extend(build(&base, text.lines()));
         }
-        self.rules.insert(directory.to_owned(), rules);
+        self.rules
+            .insert(directory.to_owned(), DirRules::Rules(rules));
     }
 }
 
@@ -119,4 +140,50 @@ fn build<'l>(base: &Path, lines: impl Iterator<Item = &'l str>) -> Option<Gitign
         let _ = builder.add_line(None, line);
     }
     builder.build().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn oversized_ignore_file_fails_closed_for_governed_subtree()
+    -> Result<(), Box<dyn std::error::Error>> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "se-atlas-ignores-oversized-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/private"))?;
+        std::fs::create_dir_all(dir.join("other"))?;
+        std::fs::write(
+            dir.join("sub/.gitignore"),
+            format!("private/local.ts\n{}\n", "#".repeat(70_000)),
+        )?;
+        std::fs::write(
+            dir.join("sub/private/local.ts"),
+            "export const secret = 1;\n",
+        )?;
+        std::fs::write(dir.join("sub/plain.ts"), "export const sibling = 2;\n")?;
+        std::fs::write(dir.join("other/public.ts"), "export const visible = 3;\n")?;
+
+        let source = IndexSourceRoot::open(&dir)?;
+        let mut ignores = Ignores::default();
+        assert!(ignores.ignored(&source, "sub/private/local.ts"));
+        assert!(ignores.ignored(&source, "sub/plain.ts"));
+        assert!(ignores.ignored_directory(&source, "sub/private"));
+        assert!(!ignores.ignored_directory(&source, "sub"));
+        assert!(!ignores.ignored(&source, "other/public.ts"));
+
+        // Clearing cache after repairing the rule restores normal rule evaluation.
+        std::fs::write(dir.join("sub/.gitignore"), "private/local.ts\n")?;
+        ignores.clear();
+        assert!(ignores.ignored(&source, "sub/private/local.ts"));
+        assert!(!ignores.ignored(&source, "sub/plain.ts"));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

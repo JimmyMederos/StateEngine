@@ -10,10 +10,12 @@ use super::{
 };
 use crate::index::{
     IndexError, Result,
-    extract::{ImportKind, ImportSpec, covers::name_candidates, flags, imports::Resolver},
+    extract::{
+        ImportKind, ImportSpec, covers::name_candidates, flags, imports::Resolver, reexport,
+    },
 };
-use rusqlite::{Connection, Transaction, params};
-use std::collections::BTreeSet;
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Link work noted by updates since the last [`Store::relink`].
 #[derive(Debug, Default)]
@@ -41,11 +43,28 @@ impl Store {
     /// stays noted, so the next call retries it. It commits in its own
     /// transaction after the batch's writes and does not bump `generation`.
     pub fn relink(&mut self, resolver: &Resolver) -> Result<()> {
-        if self.relink.is_empty() {
+        let current_digest = resolver.manifest_digest();
+        let persisted: Option<Vec<u8>> = self
+            .connection()
+            .query_row(
+                "SELECT manifest_digest FROM meta WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let manifests_changed = persisted.as_deref() != Some(current_digest.as_slice());
+        if self.relink.is_empty() && !manifests_changed {
             return Ok(());
         }
         let work = std::mem::take(&mut self.relink);
-        let settled = settle(self.connection_mut(), resolver, &work);
+        let settled = settle(
+            self.connection_mut(),
+            resolver,
+            &work,
+            manifests_changed,
+            &current_digest,
+        );
         if settled.is_err() {
             self.relink = work;
         }
@@ -53,10 +72,16 @@ impl Store {
     }
 }
 
-fn settle(conn: &mut Connection, resolver: &Resolver, work: &Relink) -> Result<()> {
+fn settle(
+    conn: &mut Connection,
+    resolver: &Resolver,
+    work: &Relink,
+    manifests_changed: bool,
+    manifest_digest: &[u8; 32],
+) -> Result<()> {
     let tx = conn.transaction()?;
     let mut changed = work.changed.clone();
-    if !work.created.is_empty() || work.removed {
+    if !work.created.is_empty() || work.removed || manifests_changed {
         changed.extend(reresolve(&tx, resolver)?);
     }
     let test_flag = i64::from(flags::TEST);
@@ -89,6 +114,12 @@ fn settle(conn: &mut Connection, resolver: &Resolver, work: &Relink) -> Result<(
     for test in tests {
         refresh_covers(&tx, test)?;
     }
+    if manifests_changed {
+        tx.execute(
+            "UPDATE meta SET manifest_digest=?1 WHERE singleton=1",
+            [&manifest_digest[..]],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -97,32 +128,76 @@ fn settle(conn: &mut Connection, resolver: &Resolver, work: &Relink) -> Result<(
 /// files whose targets moved.
 fn reresolve(tx: &Transaction<'_>, resolver: &Resolver) -> Result<BTreeSet<i64>> {
     let mut select = tx.prepare_cached(
-        "SELECT i.file, f.path, i.spelling, i.kind, i.reexport, i.target_file
+        "SELECT i.file, f.path, i.spelling, i.kind, i.reexport, i.reexport_names, i.target_file
          FROM imp i JOIN files f ON f.id = i.file",
     )?;
-    let rows = select
-        .query_map([], |row| {
-            let import = (row.get(2)?, row.get(3)?, row.get(4)?);
-            Ok((row.get(0)?, row.get(1)?, import, row.get(5)?))
-        })?
-        .collect::<rusqlite::Result<Vec<(i64, String, (String, i64, bool), Option<i64>)>>>()?;
-    let mut update =
-        tx.prepare_cached("UPDATE imp SET target_file=?3 WHERE file=?1 AND spelling=?2")?;
+    type Group = (String, i64, bool, Option<String>, BTreeSet<i64>);
+    let mut grouped: BTreeMap<(i64, String), Group> = BTreeMap::new();
+    for row in select.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<i64>>(6)?,
+        ))
+    })? {
+        let (file, path, spelling, kind, re, names, target) = row?;
+        let entry = grouped
+            .entry((file, spelling))
+            .or_insert_with(|| (path, kind, false, None, BTreeSet::new()));
+        if let Some(id) = target {
+            entry.4.insert(id);
+        }
+        reexport::merge_encoded(&mut entry.2, &mut entry.3, re, names);
+    }
+    drop(select);
+    let mut delete = tx.prepare_cached("DELETE FROM imp WHERE file=?1 AND spelling=?2")?;
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO imp(file, spelling, target_file, kind, reexport, reexport_names)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
     let mut moved = BTreeSet::new();
-    for (file, path, (spelling, kind, reexport), before) in rows {
-        let kind = ImportKind::from_code(kind)
+    for ((file, spelling), (path, kind_code, re, reexport_names, before)) in grouped {
+        let kind = ImportKind::from_code(kind_code)
             .ok_or(IndexError::Corrupt("imp.kind is not an import kind"))?;
         let spec = ImportSpec {
             spelling,
             kind,
-            reexport,
+            reexport: re,
+            reexport_spec: reexport::ReexportSpec::decode(re, reexport_names.as_deref()),
         };
-        let after = match resolver.resolve(&path, &spec) {
-            Some(target) => file_id(tx, &target)?,
-            None => None,
-        };
+        let mut after = BTreeSet::new();
+        for target in resolver.resolve_all(&path, &spec) {
+            if let Some(id) = file_id(tx, &target)? {
+                after.insert(id);
+            }
+        }
         if after != before {
-            update.execute(params![file, spec.spelling, after])?;
+            delete.execute(params![file, spec.spelling])?;
+            if after.is_empty() {
+                insert.execute(params![
+                    file,
+                    spec.spelling,
+                    None::<i64>,
+                    kind_code,
+                    re,
+                    reexport_names
+                ])?;
+            } else {
+                for target in after {
+                    insert.execute(params![
+                        file,
+                        spec.spelling,
+                        Some(target),
+                        kind_code,
+                        re,
+                        reexport_names
+                    ])?;
+                }
+            }
             moved.insert(file);
         }
     }

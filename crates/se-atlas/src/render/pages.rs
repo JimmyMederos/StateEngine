@@ -80,13 +80,19 @@ pub fn refs(answer: &Answer<Read<Page<ReferenceHit>>>, max: usize) -> AtlasResul
     };
     for hit in value.items() {
         let line = match hit {
-            ReferenceHit::Code(site) => format!(
-                "{} {:?} {} · {:?}",
-                pointer(&site.site),
-                site.kind,
-                escape(&site.spelling),
-                site.accuracy
-            ),
+            ReferenceHit::Code(site) => {
+                let mut text = format!(
+                    "{} {:?} {}",
+                    pointer(&site.site),
+                    site.kind,
+                    escape(&site.spelling),
+                );
+                if let Some(enclosing) = &site.enclosing_name {
+                    text.push_str(&format!(" · in {}", escape(enclosing)));
+                }
+                text.push_str(&format!(" · {:?}", site.accuracy));
+                text
+            }
             ReferenceHit::Record(hit) => record(hit),
         };
         output.push_str(&line);

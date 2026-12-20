@@ -228,6 +228,56 @@ fn symbol_row(row: &Row<'_>) -> rusqlite::Result<SymbolRef> {
     })
 }
 
+/// Lightweight symbol span loaded per file for enclosing-symbol lookups.
+#[derive(Clone, Debug)]
+pub(crate) struct FileSymbol {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub key: Vec<u8>,
+    pub name: String,
+    pub line: u32,
+    pub end_line: u32,
+}
+
+/// Load every symbol with a known span in `file_id`.
+pub(crate) fn file_symbols(snapshot: &ReadSnapshot<'_>, file_id: i64) -> Result<Vec<FileSymbol>> {
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT s.id, s.parent, s.key, v.tok, s.sig, s.line, s.end_line
+         FROM sym s JOIN vocab v ON v.id = s.name
+         WHERE s.file=?1 AND s.line IS NOT NULL AND s.end_line IS NOT NULL",
+    )?;
+    let rows = select.query_map([file_id], |row| {
+        let lower: String = row.get(3)?;
+        let sig: Option<String> = row.get(4)?;
+        Ok(FileSymbol {
+            id: row.get(0)?,
+            parent: row.get(1)?,
+            key: row.get(2)?,
+            name: display_name(sig.as_deref(), &lower),
+            line: row.get(5)?,
+            end_line: row.get(6)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The tightest symbol in `symbols` whose `[line, end_line]` spans `site_line`:
+/// shortest span, then child over parent, then highest id.
+pub(crate) fn tightest_enclosing(symbols: &[FileSymbol], site_line: u32) -> Option<&FileSymbol> {
+    let spanning: Vec<&FileSymbol> = symbols
+        .iter()
+        .filter(|sym| sym.line <= site_line && site_line <= sym.end_line)
+        .collect();
+    spanning.iter().copied().min_by_key(|sym| {
+        let has_child = spanning.iter().any(|child| child.parent == Some(sym.id));
+        (
+            sym.end_line.saturating_sub(sym.line),
+            has_child,
+            std::cmp::Reverse(sym.id),
+        )
+    })
+}
+
 /// The innermost symbol spanning `line` in `file`: the shortest span, and
 /// of equal spans the one with no child spanning the line.
 fn enclosing(snapshot: &ReadSnapshot<'_>, file: &FileRef, line: u32) -> Result<Option<SymbolRef>> {

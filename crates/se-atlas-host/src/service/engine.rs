@@ -17,13 +17,13 @@ use batch::ReconcileFailure;
 use se_atlas::index::{
     IndexError,
     custody::IndexSourceRoot,
-    extract::{flags, imports::Resolver},
+    extract::imports::Resolver,
     store::{BuildOptions, CompactPolicy, PathOutcome, Store, StoreIdentity},
     walk::{self, WalkOptions},
 };
 use se_types::code::CacheEpoch;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError},
@@ -112,8 +112,8 @@ struct Engine<'a> {
     source: Arc<IndexSourceRoot>,
     resolver: Resolver,
     ignores: Ignores,
-    /// Files that could not be read, by name; retried every [`RETRY_FAILED`].
-    failed: BTreeSet<String>,
+    /// Files whose last write or eviction failed, retried every [`RETRY_FAILED`].
+    failed: BTreeMap<String, FailedOp>,
     /// Files a build could not read, before a reconcile names them.
     unnamed_failed: u64,
     watcher: Option<Watcher>,
@@ -134,11 +134,18 @@ struct Engine<'a> {
     counted: Counted,
 }
 
+/// Whether a failed path must be re-indexed or evicted on retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailedOp {
+    Index,
+    Forget,
+}
+
 /// A listing and per-path discovery changes awaiting [`Engine::refresh`].
 #[derive(Default)]
 struct Counted {
-    /// `(complete, files, unlisted directories)` of the latest listing.
-    listing: Option<(bool, u64, u64)>,
+    /// `(complete, files, unlisted directories, oversized ignore files)` of the latest listing.
+    listing: Option<(bool, u64, u64, u64)>,
     /// Files single-path writes found (+) or lost (-) since that listing.
     delta: i64,
 }
@@ -167,7 +174,7 @@ impl<'a> Engine<'a> {
             source,
             resolver: Resolver::new(std::iter::empty::<&str>()),
             ignores: Ignores::default(),
-            failed: BTreeSet::new(),
+            failed: BTreeMap::new(),
             unnamed_failed: 0,
             watcher: None,
             head: None,
@@ -363,6 +370,7 @@ impl<'a> Engine<'a> {
             report.discovery_complete,
             report.discovered,
             u64::from(report.unreadable_dirs) + u64::from(report.refused_dirs),
+            u64::from(report.oversized_ignore_files),
         );
         self.last_write = Instant::now();
         self.refresh();
@@ -375,7 +383,10 @@ impl<'a> Engine<'a> {
         let paths: Vec<String> = select
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Resolver::new(paths.iter().map(String::as_str)))
+        Ok(Resolver::from_root(
+            &self.source,
+            paths.iter().map(String::as_str),
+        ))
     }
 
     /// Index one path, retrying once a file that changed while it was read.
@@ -401,7 +412,7 @@ impl<'a> Engine<'a> {
             let msg = "the project folder was moved, replaced or removed".into();
             set_phase(self.shared, Phase::Failed(msg));
         }
-        self.failed.insert(path.to_owned());
+        self.failed.insert(path.to_owned(), FailedOp::Index);
     }
 
     /// Drop one path's rows; it is no longer discovered.
@@ -410,7 +421,7 @@ impl<'a> Engine<'a> {
         self.resolver.remove(path);
         match self.store.remove_file(path) {
             Err(_) => {
-                self.failed.insert(path.to_owned());
+                self.failed.insert(path.to_owned(), FailedOp::Forget);
             }
             Ok(removed) => {
                 self.failed.remove(path);
@@ -510,9 +521,15 @@ impl<'a> Engine<'a> {
 
     /// Hold a listing for the next [`Self::refresh`]; it replaces any
     /// per-path count changes made before it.
-    fn record_discovery(&mut self, complete: bool, discovered: usize, unlisted: u64) {
+    fn record_discovery(
+        &mut self,
+        complete: bool,
+        discovered: usize,
+        unlisted: u64,
+        oversized_ignores: u64,
+    ) {
         self.counted = Counted {
-            listing: Some((complete, discovered as u64, unlisted)),
+            listing: Some((complete, discovered as u64, unlisted, oversized_ignores)),
             delta: 0,
         };
     }
@@ -537,25 +554,17 @@ impl<'a> Engine<'a> {
                 Some(error.to_string())
             }
         };
-        let conn = self.store.connection();
-        let count = |sql: &str, params: &[i64]| -> Option<u64> {
-            let params = rusqlite::params_from_iter(params);
-            conn.query_row(sql, params, |row| row.get::<_, i64>(0))
-                .ok()
-                .and_then(|n| u64::try_from(n).ok())
-        };
-        let indexed = count("SELECT count(*) FROM files", &[]);
-        let generation = count("SELECT generation FROM meta WHERE singleton=1", &[]);
-        let failed = [i64::from(flags::EXTRACT_FAILED)];
-        let extract_failed = count("SELECT count(*) FROM files WHERE flags & ?1 != 0", &failed);
+        let snapshot = batch::read_store_counts(self.store.connection());
         let counted = std::mem::take(&mut self.counted);
+        let mut count_error = None;
         if let Ok(mut progress) = self.shared.progress() {
             // Discovery and the index count change under one lock, so a
             // reader sees both before or both after this batch.
-            if let Some((complete, files, unlisted)) = counted.listing {
+            if let Some((complete, files, unlisted, oversized_ignores)) = counted.listing {
                 progress.discovery_complete = complete;
                 progress.counts.discovered = files;
                 progress.counts.unlisted_directories = unlisted;
+                progress.counts.oversized_ignore_files = oversized_ignores;
             }
             progress.counts.discovered = progress
                 .counts
@@ -563,15 +572,20 @@ impl<'a> Engine<'a> {
                 .saturating_add_signed(counted.delta);
             progress.batch_running = false;
             progress.counts.failed = self.failed.len() as u64 + self.unnamed_failed;
-            if let Some(indexed) = indexed {
-                progress.counts.indexed = indexed;
+            match snapshot {
+                Ok(counts) => {
+                    counts.apply(&mut progress);
+                    progress.unlinked = unlinked;
+                }
+                Err(error) => {
+                    progress.unlinked = unlinked.or_else(|| Some(error.to_string()));
+                    count_error = Some(error);
+                }
             }
-            // Unreadable counts are not zero: keep the last known value.
-            if let Some(extract_failed) = extract_failed {
-                progress.counts.extract_failed = extract_failed;
-            }
-            progress.generation = generation;
-            progress.unlinked = unlinked;
+        }
+        if let Some(error) = count_error {
+            let revision = self.shared.dirty().map_or(0, |dirty| dirty.revision());
+            self.pause_reconcile(revision, error);
         }
     }
 
@@ -673,11 +687,13 @@ mod tests {
 
     #[test]
     fn reconcile_retries_back_off_then_wait_for_new_dirty_work() -> TestResult {
-        let (shared, scratch) = fresh_root("reconcile-retry")?;
-        let source = scratch.0.join("source");
+        let (shared, _scratch) = fresh_root("reconcile-retry")?;
         let mut engine = Engine::open(&shared)?;
-        let rule = source.join(".atlasignore");
-        std::fs::write(&rule, vec![b'#'; 65_537])?;
+        engine.rebuild = false;
+        engine
+            .store
+            .connection()
+            .execute("ALTER TABLE files RENAME TO files_parked", [])?;
         shared.dirty()?.lose();
         engine.flush();
         assert!(matches!(shared.progress()?.phase, Phase::Failed(_)));
@@ -699,12 +715,14 @@ mod tests {
         engine.flush();
         assert_eq!(engine.last_reconcile, walked);
         assert!(shared.dirty()?.overflowed());
-        // Stop the watch first: its async event for the rewrite below would race the manual mark.
         if let Some(watcher) = engine.watcher.take() {
             watcher.stop();
         }
-        std::fs::write(&rule, "# ordinary ignore rule\n")?;
-        shared.dirty()?.mark(".atlasignore", Change::Modified);
+        engine
+            .store
+            .connection()
+            .execute("ALTER TABLE files_parked RENAME TO files", [])?;
+        shared.dirty()?.mark("recovered.rs", Change::Modified);
         engine.flush();
         assert_eq!(shared.progress()?.phase, Phase::Ready);
         assert!(engine.reconcile_failure.is_none());

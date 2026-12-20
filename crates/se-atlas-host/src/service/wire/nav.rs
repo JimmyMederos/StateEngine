@@ -142,16 +142,12 @@ pub(crate) fn refs(
     };
     let pending = !dirty.paths.is_empty() || dirty.overflowed;
     let partial = refs.deadline_reached
+        || refs.traversal_truncated
         || refs.files_read_failed > 0
         || refs.files_partly_read > 0
         || pending;
     let mut index = index.clone();
-    if refs.deadline_reached {
-        index.note(CoverageReason::TimeLimit);
-    }
-    if pending {
-        index.note(CoverageReason::StaleSnapshot);
-    }
+    note_refs_coverage(&mut index, &refs, pending);
     let facts = |next, deadline, bytes| PageFacts {
         index: &index,
         budget: query.budget,
@@ -177,7 +173,12 @@ pub(crate) fn refs(
                 site: pointer(&group.path, Some((line.line, line.line)), None, fresh)?,
                 kind: line.kind,
                 spelling: line.text.clone(),
-                enclosing: None,
+                enclosing: line
+                    .enclosing
+                    .as_ref()
+                    .and_then(|e| super::hash(Some(e.key.clone())))
+                    .map(SymbolId),
+                enclosing_name: line.enclosing.as_ref().map(|e| e.name.clone()),
                 resolved_target: resolved,
                 accuracy,
             });
@@ -255,8 +256,14 @@ pub(crate) fn impact(
         deadline: query.budget.work,
         include_name_only: query.include_name_only,
     };
+    let source = shared.source();
     let found = shared.with_reader(|reader| {
-        se_atlas::query::impact::impact(reader, &request).map_err(|e| index_error(&e))
+        se_atlas::query::impact::impact_with_source(
+            reader,
+            source.map(std::sync::Arc::as_ref),
+            &request,
+        )
+        .map_err(|e| index_error(&e))
     })?;
     let found = match unresolved(index, found, &query.target)? {
         Ok(found) => found,
@@ -296,6 +303,10 @@ pub(crate) fn impact(
     }
     let mut tests = Vec::new();
     for test in &found.tests.items {
+        let name_only = matches!(test.how, None | Some(CoverHow::Name));
+        if name_only && !query.include_name_only {
+            continue;
+        }
         let Some(fresh) = freshness(dirty, &test.path) else {
             dropped += 1;
             continue;
@@ -303,7 +314,10 @@ pub(crate) fn impact(
         // A defining file's own inline tests are zero hops from it.
         let hops = match test.how {
             Some(CoverHow::Inline) => Vec::new(),
-            _ => hop(&test.path, fresh, Accuracy::ImportedFile)?,
+            None | Some(CoverHow::Name) => hop(&test.path, fresh, Accuracy::NameOnly)?,
+            Some(CoverHow::Import | CoverHow::SamePackage) => {
+                hop(&test.path, fresh, Accuracy::ImportedFile)?
+            }
         };
         tests.push(dependent(site(&test.path, fresh)?, hops));
     }
@@ -319,6 +333,7 @@ pub(crate) fn impact(
     let floor = found.callers.more_is_floor
         || found.tests.more_is_floor
         || found.deadline_reached
+        || found.incomplete.any()
         || linked.limited
         || pending;
     let mut value = Impact {
@@ -331,12 +346,7 @@ pub(crate) fn impact(
         complete: false,
     };
     let mut index = index.clone();
-    if found.deadline_reached {
-        index.note(CoverageReason::TimeLimit);
-    }
-    if pending || dropped > 0 {
-        index.note(CoverageReason::StaleSnapshot);
-    }
+    note_impact_coverage(&mut index, &found, pending, dropped);
     fit_impact(&index, &mut value, query.budget.max_bytes as usize);
     value.complete =
         value.omitted_frontier == 0 && value.frontier_count_complete && !found.definitions_capped;
@@ -365,4 +375,45 @@ fn fit_impact(index: &IndexSummary, value: &mut Impact, max_bytes: usize) {
         fits(&trimmed)
     });
     drop_impact_rows(value, count);
+}
+
+fn note_impact_coverage(
+    index: &mut IndexSummary,
+    found: &se_atlas::query::impact::Impact,
+    pending: bool,
+    dropped: u64,
+) {
+    if found.deadline_reached {
+        index.note(CoverageReason::TimeLimit);
+    }
+    if found.incomplete.unreadable_source {
+        index.note(CoverageReason::ReadFailure);
+    }
+    if found.incomplete.partial_source {
+        index.note(CoverageReason::SourceBytesLimit);
+    }
+    if found.incomplete.limit_reached {
+        index.note(CoverageReason::ResultLimit);
+    }
+    if pending || dropped > 0 {
+        index.note(CoverageReason::StaleSnapshot);
+    }
+}
+
+fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Refs, pending: bool) {
+    if refs.deadline_reached {
+        index.note(CoverageReason::TimeLimit);
+    }
+    if refs.traversal_truncated {
+        index.note(CoverageReason::ResultLimit);
+    }
+    if refs.files_read_failed > 0 {
+        index.note(CoverageReason::ReadFailure);
+    }
+    if refs.files_partly_read > 0 {
+        index.note(CoverageReason::SourceBytesLimit);
+    }
+    if pending {
+        index.note(CoverageReason::StaleSnapshot);
+    }
 }

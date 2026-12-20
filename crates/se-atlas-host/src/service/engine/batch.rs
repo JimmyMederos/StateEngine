@@ -1,11 +1,14 @@
 //! Applying dirty paths, reconciling lost changes, and scheduling recovery.
-use super::{DEBOUNCE, Engine, IDLE_TICK, UNWATCHED_RECONCILE, set_phase, settle_phase};
+use super::{DEBOUNCE, Engine, FailedOp, IDLE_TICK, UNWATCHED_RECONCILE, set_phase, settle_phase};
 use crate::service::{
     dirty::{Change, DirtyPath},
     ignores, reconcile,
     settle::Phase,
 };
-use se_atlas::index::{IndexError, extract::imports::Resolver};
+use se_atlas::index::{
+    IndexError,
+    extract::{flags, imports::Resolver},
+};
 use std::time::{Duration, Instant};
 
 /// After these retries, a failed reconcile waits for new dirty work or the unwatched cadence.
@@ -32,11 +35,14 @@ impl Engine<'_> {
         if delta.changed.len() + delta.gone.len() > 2_000.max(discovery.files.len() / 2) {
             return self.cold(Some(discovery));
         }
-        self.resolver = Resolver::new(discovery.files.iter().map(String::as_str));
+        self.resolver =
+            Resolver::from_root(&self.source, discovery.files.iter().map(String::as_str));
         self.unnamed_failed = 0;
+        self.failed.retain(|path, op| {
+            *op == FailedOp::Index && discovery.files.binary_search(path).is_ok()
+        });
         self.failed
-            .retain(|path| discovery.files.binary_search(path).is_ok());
-        self.failed.extend(delta.failed);
+            .extend(delta.failed.into_iter().map(|path| (path, FailedOp::Index)));
         for path in delta.gone.iter().take_while(|_| !self.shared.stopping()) {
             self.forget(path);
         }
@@ -50,6 +56,7 @@ impl Engine<'_> {
             discovery.complete,
             discovery.files.len(),
             u64::from(discovery.unreadable_dirs) + u64::from(discovery.refused_dirs),
+            u64::from(discovery.oversized_ignore_files),
         );
         Ok(())
     }
@@ -81,12 +88,25 @@ impl Engine<'_> {
             self.flush();
             return;
         }
-        let failed: Vec<String> = self.failed.iter().cloned().collect();
-        for path in &failed {
+        if !self.failed.is_empty() {
+            self.ignores.clear();
+        }
+        let failed: Vec<(String, FailedOp)> = self
+            .failed
+            .iter()
+            .map(|(path, &op)| (path.clone(), op))
+            .collect();
+        for (path, op) in &failed {
             if self.shared.stopping() {
                 return;
             }
-            self.index(path);
+            if self.ignores.ignored(&self.source, path) {
+                self.forget(path);
+            } else {
+                match op {
+                    FailedOp::Forget | FailedOp::Index => self.index(path),
+                }
+            }
         }
         self.refresh();
     }
@@ -203,7 +223,15 @@ impl Engine<'_> {
     pub(super) fn commit(&mut self, path: &DirtyPath) {
         if path.change == Change::Removed {
             match reconcile::under(&self.store, &path.path) {
-                Ok(children) => children.iter().for_each(|child| self.index(child)),
+                Ok(children) => {
+                    for child in &children {
+                        if self.ignores.ignored(&self.source, child) {
+                            self.forget(child);
+                        } else {
+                            self.index(child);
+                        }
+                    }
+                }
                 // Unknown children: the next pass reconciles the tree.
                 Err(_) => self.lose(),
             }
@@ -213,5 +241,239 @@ impl Engine<'_> {
             return;
         }
         self.index(&path.path);
+    }
+}
+
+pub(super) struct StoreCounts {
+    indexed: u64,
+    generation: u64,
+    extract_failed: u64,
+    truncated_files: u64,
+    resolved_refs: u64,
+    name_only_refs: u64,
+}
+
+impl StoreCounts {
+    pub(super) fn apply(self, progress: &mut crate::service::settle::Progress) {
+        progress.counts.indexed = self.indexed;
+        progress.counts.extract_failed = self.extract_failed;
+        progress.counts.truncated_files = self.truncated_files;
+        progress.counts.resolved_references = self.resolved_refs;
+        progress.counts.name_only_references = self.name_only_refs;
+        progress.generation = Some(self.generation);
+    }
+}
+
+pub(super) fn read_store_counts(
+    conn: &rusqlite::Connection,
+) -> se_atlas::index::Result<StoreCounts> {
+    let count = |sql: &str, params: &[i64]| -> se_atlas::index::Result<u64> {
+        let params = rusqlite::params_from_iter(params);
+        let value = conn.query_row(sql, params, |row| row.get::<_, i64>(0))?;
+        u64::try_from(value).map_err(|_| IndexError::Corrupt("negative store count"))
+    };
+    Ok(StoreCounts {
+        indexed: count("SELECT count(*) FROM files", &[])?,
+        generation: count("SELECT generation FROM meta WHERE singleton=1", &[])?,
+        extract_failed: count(
+            "SELECT count(*) FROM files WHERE flags & ?1 != 0",
+            &[i64::from(flags::EXTRACT_FAILED)],
+        )?,
+        truncated_files: count(
+            "SELECT count(*) FROM files WHERE flags & ?1 != 0 AND flags & ?2 = 0",
+            &[i64::from(flags::TRUNCATED), i64::from(flags::MINIFIED)],
+        )?,
+        resolved_refs: count(
+            "SELECT count(*) FROM imp WHERE target_file IS NOT NULL",
+            &[],
+        )?,
+        name_only_refs: count("SELECT count(*) FROM imp WHERE target_file IS NULL", &[])?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::{
+        dirty::DirtySet,
+        root::{RootSpec, Shared},
+        settle::Watch,
+    };
+    use se_atlas::index::store::{PathOutcome, Store};
+    use se_types::{
+        ProjectId,
+        code::{IndexState, RootId},
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fresh_root(label: &str) -> Result<(Arc<Shared>, Scratch), Box<dyn std::error::Error>> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "se-atlas-batch-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path)?;
+        #[cfg(unix)]
+        let path = std::fs::canonicalize(&path)?;
+        let scratch = Scratch(path);
+        std::fs::create_dir(scratch.0.join("source"))?;
+        let (shared, _mailbox) = Shared::new(RootSpec {
+            project: ProjectId::from_parts(1_700_000_000_000, [3; 10])?,
+            root: RootId::from_parts(1_700_000_000_000, [4; 10])?,
+            source: scratch.0.join("source"),
+            directory: scratch.0.join("index"),
+        });
+        Ok((shared, scratch))
+    }
+
+    fn file_count(store: &Store, path: &str) -> rusqlite::Result<i64> {
+        store.connection().query_row(
+            "SELECT count(*) FROM files WHERE path = ?1",
+            [path],
+            |row| row.get(0),
+        )
+    }
+
+    #[test]
+    fn failed_eviction_retry_removes_oversized_subtree_file_never_reindexes() -> TestResult {
+        let (shared, scratch) = fresh_root("failed-eviction-retry")?;
+        let source = scratch.0.join("source");
+        std::fs::create_dir_all(source.join("sub"))?;
+        std::fs::write(
+            source.join("sub/secret.ts"),
+            "export const secret = 1;
+",
+        )?;
+        let mut engine = Engine::open(&shared)?;
+
+        let outcome =
+            engine
+                .store
+                .index_path(&engine.source, &mut engine.resolver, "sub/secret.ts")?;
+        assert!(matches!(outcome, PathOutcome::Indexed(_)));
+        assert_eq!(file_count(&engine.store, "sub/secret.ts")?, 1);
+
+        // Make sub/.gitignore oversized so sub/ fails closed, then simulate a transient SQLite error on eviction.
+        std::fs::write(
+            source.join("sub/.gitignore"),
+            format!(
+                "secret.ts
+{}
+",
+                "#".repeat(70_000)
+            ),
+        )?;
+        engine
+            .store
+            .connection()
+            .execute("ALTER TABLE files RENAME TO files_parked", [])?;
+        engine.forget("sub/secret.ts");
+        assert_eq!(engine.failed.get("sub/secret.ts"), Some(&FailedOp::Forget));
+
+        // Restore SQLite and run retry: the file must be evicted, never re-indexed.
+        engine
+            .store
+            .connection()
+            .execute("ALTER TABLE files_parked RENAME TO files", [])?;
+        engine.retry();
+        assert_eq!(file_count(&engine.store, "sub/secret.ts")?, 0);
+        assert!(engine.failed.is_empty());
+
+        // Even a previously failed index attempt must evict if ignore rules now exclude it.
+        let outcome =
+            engine
+                .store
+                .index_path(&engine.source, &mut engine.resolver, "sub/secret.ts")?;
+        assert!(matches!(outcome, PathOutcome::Indexed(_)));
+        engine
+            .failed
+            .insert("sub/secret.ts".to_owned(), FailedOp::Index);
+        engine.retry();
+        assert_eq!(file_count(&engine.store, "sub/secret.ts")?, 0);
+        assert!(engine.failed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repaired_ignore_rule_clears_stale_forget_retry_without_deleting_file() -> TestResult {
+        let (shared, scratch) = fresh_root("repaired-forget")?;
+        let source = scratch.0.join("source");
+        std::fs::create_dir_all(source.join("sub"))?;
+        std::fs::write(source.join("sub/keep.ts"), "export const kept = 1;\n")?;
+        let mut engine = Engine::open(&shared)?;
+        engine.cold(None)?;
+        assert_eq!(file_count(&engine.store, "sub/keep.ts")?, 1);
+
+        // Simulate failed eviction while sub/.gitignore was oversized, then repair before reconcile & retry.
+        std::fs::write(source.join("sub/.gitignore"), "# valid\n")?;
+        engine
+            .failed
+            .insert("sub/keep.ts".to_owned(), FailedOp::Forget);
+        engine.reconcile(true)?;
+        assert!(!engine.failed.contains_key("sub/keep.ts"));
+        engine.retry();
+        assert_eq!(file_count(&engine.store, "sub/keep.ts")?, 1);
+
+        // Also test direct retry() after repair without an intervening reconcile.
+        engine
+            .failed
+            .insert("sub/keep.ts".to_owned(), FailedOp::Forget);
+        engine.retry();
+        assert!(!engine.failed.contains_key("sub/keep.ts"));
+        assert_eq!(file_count(&engine.store, "sub/keep.ts")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn store_count_query_failure_marks_engine_failed_never_current() -> TestResult {
+        let (shared, scratch) = fresh_root("count-failure")?;
+        let source = scratch.0.join("source");
+        std::fs::write(
+            source.join("a.rs"),
+            "pub fn a() {}
+",
+        )?;
+        let mut engine = Engine::open(&shared)?;
+        engine
+            .store
+            .index_path(&engine.source, &mut engine.resolver, "a.rs")?;
+        engine.record_discovery(true, 1, 0, 0);
+        engine.refresh();
+        {
+            let mut progress = shared.progress()?;
+            progress.phase = Phase::Ready;
+            progress.watch = Watch::Armed { directories: 1 };
+        }
+        assert_eq!(
+            shared.progress()?.state(&DirtySet::default()),
+            IndexState::Current
+        );
+
+        // Break the SQLite files table so read_store_counts fails.
+        engine
+            .store
+            .connection()
+            .execute("ALTER TABLE files RENAME TO files_parked", [])?;
+        assert!(read_store_counts(engine.store.connection()).is_err());
+        engine.refresh();
+        let state = shared.progress()?.state(&DirtySet::default());
+        assert!(
+            matches!(state, IndexState::Unreadable { .. }),
+            "count failure must mark index unhealthy, not Current: {state:?}"
+        );
+        assert!(engine.reconcile_failure.is_some());
+        Ok(())
     }
 }

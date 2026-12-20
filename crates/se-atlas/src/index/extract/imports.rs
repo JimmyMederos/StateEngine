@@ -1,22 +1,74 @@
 //! Import discovery and in-repository resolution. Spellings come from masked
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
-use super::{Grammar, ImportKind, ImportSpec};
+use super::{
+    Grammar, ImportKind, ImportSpec, js_ts,
+    manifests::{self, CargoCrate},
+    reexport::{self, ReexportSpec},
+};
+use crate::index::custody::{GuardedRead, IndexSourceRoot};
 use std::collections::{HashMap, HashSet};
 
 const MAX_IMPORTS: usize = 512;
 const MAX_STATEMENT: usize = 4096;
-const MAX_TREE_LEAVES: usize = 64;
+
+struct ImportCollector {
+    items: Vec<ImportSpec>,
+    by_spelling: HashMap<String, usize>,
+    truncated: bool,
+}
+
+impl ImportCollector {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            by_spelling: HashMap::new(),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, spelling: String, kind: ImportKind, reexport_spec: ReexportSpec) {
+        if spelling.is_empty() {
+            return;
+        }
+        if let Some(&at) = self.by_spelling.get(&spelling) {
+            let dst = &mut self.items[at];
+            dst.reexport_spec.merge(reexport_spec);
+            dst.reexport = dst.reexport_spec.has_reexport();
+            return;
+        }
+        if self.items.len() >= MAX_IMPORTS {
+            self.truncated = true;
+            return;
+        }
+        let reexport = reexport_spec.has_reexport();
+        self.by_spelling.insert(spelling.clone(), self.items.len());
+        self.items.push(ImportSpec {
+            spelling,
+            kind,
+            reexport,
+            reexport_spec,
+        });
+    }
+
+    fn push_plain(&mut self, spelling: String, kind: ImportKind, wildcard_reexport: bool) {
+        let spec = if wildcard_reexport {
+            ReexportSpec::wildcard()
+        } else {
+            ReexportSpec::default()
+        };
+        self.push(spelling, kind, spec);
+    }
+}
 
 pub(crate) fn extract_imports(
     grammar: Grammar,
     text: &str,
     masked: &str,
 ) -> (Vec<ImportSpec>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
+    let mut out = ImportCollector::new();
     match grammar {
-        Grammar::Rust => rust_imports(masked, &mut out, &mut truncated),
+        Grammar::Rust => rust_imports(masked, &mut out),
         Grammar::TypeScript | Grammar::JavaScript => js_imports(text, masked, &mut out),
         Grammar::Python => python_imports(masked, &mut out),
         Grammar::Go => go_imports(text, masked, &mut out),
@@ -26,31 +78,7 @@ pub(crate) fn extract_imports(
         Grammar::Zig => zig_imports(text, masked, &mut out),
         _ => {}
     }
-    // One row per spelling: a re-export anywhere keeps the merged row a
-    // re-export.
-    let mut first: HashMap<String, usize> = HashMap::new();
-    let mut merged: Vec<ImportSpec> = Vec::with_capacity(out.len());
-    for spec in out {
-        match first.get(&spec.spelling) {
-            Some(&at) => merged[at].reexport |= spec.reexport,
-            None => {
-                first.insert(spec.spelling.clone(), merged.len());
-                merged.push(spec);
-            }
-        }
-    }
-    merged.truncate(MAX_IMPORTS);
-    (merged, truncated)
-}
-
-fn push(out: &mut Vec<ImportSpec>, spelling: String, kind: ImportKind, reexport: bool) {
-    if !spelling.is_empty() && out.len() < MAX_IMPORTS {
-        out.push(ImportSpec {
-            spelling,
-            kind,
-            reexport,
-        });
-    }
+    (out.items, out.truncated)
 }
 
 /// Offsets of `word` in `text` with identifier boundaries on both sides.
@@ -66,24 +94,39 @@ fn word_sites<'t>(text: &'t str, word: &'t str) -> impl Iterator<Item = usize> +
         })
 }
 
-fn rust_imports(masked: &str, out: &mut Vec<ImportSpec>, truncated: &mut bool) {
+fn rust_imports(masked: &str, out: &mut ImportCollector) {
+    let mut use_spans: Vec<(usize, usize)> = Vec::new();
     for at in word_sites(masked, "use") {
         let Some(reexport) = rust_item_prefix(&masked[..at]) else {
             continue;
         };
         let rest = &masked[at + 3..];
-        let Some(end) = rest.find(';').filter(|end| *end <= MAX_STATEMENT) else {
+        let Some(end) = rest.find(';') else {
+            if rest.len() > MAX_STATEMENT {
+                out.truncated = true;
+            }
             continue;
         };
+        if end > MAX_STATEMENT {
+            out.truncated = true;
+            continue;
+        }
+        use_spans.push((at, at + 3 + end + 1));
         let mut leaves = Vec::new();
-        expand_tree("", &normalize_tree(&rest[..end]), 0, &mut leaves, truncated);
+        reexport::expand_rust_tree(
+            "",
+            &reexport::normalize_rust_tree(&rest[..end]),
+            0,
+            &mut leaves,
+            &mut out.truncated,
+        );
         for leaf in leaves {
-            push(
-                out,
-                module_path(&leaf).to_owned(),
-                ImportKind::Import,
-                reexport,
-            );
+            let spec = if reexport {
+                reexport::rust_leaf_reexport(&leaf.path, leaf.alias.as_deref(), leaf.is_self)
+            } else {
+                ReexportSpec::default()
+            };
+            out.push(module_path(&leaf.path).to_owned(), ImportKind::Import, spec);
         }
     }
     for at in word_sites(masked, "mod") {
@@ -93,8 +136,11 @@ fn rust_imports(masked: &str, out: &mut Vec<ImportSpec>, truncated: &mut bool) {
         let rest = masked[at + 3..].trim_start();
         let name = super::outline::ident(rest);
         if !name.is_empty() && rest[name.len()..].trim_start().starts_with(';') {
-            push(out, format!("mod {name}"), ImportKind::Module, reexport);
+            out.push_plain(format!("mod {name}"), ImportKind::Module, reexport);
         }
+    }
+    for path in super::rust::inline_paths(masked, &use_spans) {
+        out.push_plain(path, ImportKind::Import, false);
     }
 }
 
@@ -122,81 +168,6 @@ fn rust_item_prefix(before: &str) -> Option<bool> {
     public.then_some(true)
 }
 
-/// Collapse whitespace, keeping a space only between two word characters so
-/// `x as y` survives and `a :: { b }` becomes `a::{b}`.
-fn normalize_tree(tree: &str) -> String {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut out = String::with_capacity(tree.len());
-    let mut pending_space = false;
-    for c in tree.chars() {
-        if c.is_whitespace() {
-            pending_space = true;
-            continue;
-        }
-        if pending_space && out.chars().last().is_some_and(word) && word(c) {
-            out.push(' ');
-        }
-        pending_space = false;
-        out.push(c);
-    }
-    out
-}
-
-const MAX_TREE_DEPTH: usize = 32;
-
-fn expand_tree(
-    prefix: &str,
-    tree: &str,
-    depth: usize,
-    out: &mut Vec<String>,
-    truncated: &mut bool,
-) {
-    if out.len() >= MAX_TREE_LEAVES || depth >= MAX_TREE_DEPTH {
-        *truncated = true;
-        return;
-    }
-    let join = |head: &str| match (prefix.is_empty(), head.is_empty()) {
-        (true, _) => head.to_owned(),
-        (_, true) => prefix.to_owned(),
-        _ => format!("{prefix}::{head}"),
-    };
-    match tree.find('{') {
-        Some(open) if tree.ends_with('}') => {
-            let base = join(tree[..open].trim_end_matches("::"));
-            for part in split_top_level(&tree[open + 1..tree.len() - 1]) {
-                match part {
-                    "" => {}
-                    "self" => out.push(base.clone()),
-                    part => expand_tree(&base, part, depth + 1, out, truncated),
-                }
-            }
-        }
-        _ => {
-            let leaf = tree.split(" as ").next().unwrap_or(tree);
-            out.push(join(leaf));
-        }
-    }
-}
-
-fn split_top_level(text: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, b) in text.bytes().enumerate() {
-        match b {
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
-            b',' if depth == 0 => {
-                parts.push(text[start..i].trim());
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(text[start..].trim());
-    parts
-}
-
 /// The literal whose opening quote sits at `open` in masked text.
 fn literal_at<'t>(text: &'t str, masked: &str, open: usize) -> Option<&'t str> {
     let quote = *masked.as_bytes().get(open)?;
@@ -204,26 +175,44 @@ fn literal_at<'t>(text: &'t str, masked: &str, open: usize) -> Option<&'t str> {
     text.get(open + 1..close)
 }
 
+enum QuoteScan {
+    Found(usize),
+    None,
+    Truncated,
+}
+
 /// The first quote at bracket depth zero after `start`, before a statement end.
-fn module_quote(masked: &str, start: usize, need_from: bool) -> Option<usize> {
+fn module_quote(masked: &str, start: usize, need_from: bool) -> QuoteScan {
     let mut depth = 0i32;
     let mut saw_from = !need_from;
-    let rest = masked.get(start..)?;
+    let Some(rest) = masked.get(start..) else {
+        return QuoteScan::None;
+    };
     for (i, b) in rest.bytes().enumerate().take(MAX_STATEMENT) {
         match b {
             b'{' | b'(' | b'[' => depth += 1,
             b'}' | b')' | b']' => depth -= 1,
-            b'\'' | b'"' | b'`' if depth == 0 => return saw_from.then_some(start + i),
+            b'\'' | b'"' | b'`' if depth == 0 => {
+                return if saw_from {
+                    QuoteScan::Found(start + i)
+                } else {
+                    QuoteScan::None
+                };
+            }
             b';' | b'\n' if depth == 0 && i > 0 => {
                 if !rest[..i].trim_end().ends_with(['{', ',']) {
-                    return None;
+                    return QuoteScan::None;
                 }
             }
             b'f' if depth == 0 && from_keyword(rest, i) => saw_from = true,
             _ => {}
         }
     }
-    None
+    if rest.len() > MAX_STATEMENT {
+        QuoteScan::Truncated
+    } else {
+        QuoteScan::None
+    }
 }
 
 /// `from` as a whole word at `i`, not inside `fromCache` or `isfrom`.
@@ -238,42 +227,56 @@ fn from_keyword(rest: &str, i: usize) -> bool {
         && !bytes.get(i + 4).is_some_and(ident)
 }
 
-fn js_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
-    for (word, reexport) in [("import", false), ("export", true)] {
+fn is_js_reexport_start(after: &str) -> bool {
+    let rest = match after.strip_prefix("type") {
+        Some(tail) => tail.trim_start(),
+        None => after,
+    };
+    rest.starts_with('*') || rest.starts_with('{')
+}
+
+fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
+    for (word, is_export) in [("import", false), ("export", true)] {
         for at in word_sites(masked, word) {
             let after = masked[at + word.len()..].trim_start();
-            if after.starts_with('(') {
+            if is_export {
+                if !is_js_reexport_start(after) {
+                    continue;
+                }
+            } else if after.starts_with('(') || after.starts_with('.') {
                 continue;
             }
-            let quote = module_quote(masked, at + word.len(), reexport);
-            if let Some(spelling) = quote.and_then(|q| literal_at(text, masked, q)) {
-                push(out, spelling.to_owned(), ImportKind::Import, reexport);
-            }
-        }
-    }
-    for call in ["require", "import"] {
-        for at in word_sites(masked, call) {
-            let rest = &masked[at + call.len()..];
-            let Some(open) = rest.strip_prefix('(').map(str::trim_start) else {
+            let quote = match module_quote(masked, at + word.len(), is_export) {
+                QuoteScan::Found(quote) => quote,
+                QuoteScan::None => continue,
+                QuoteScan::Truncated => {
+                    out.truncated = true;
+                    continue;
+                }
+            };
+            let Some(spelling) = literal_at(text, masked, quote) else {
                 continue;
             };
-            let quote = at + call.len() + (rest.len() - open.len());
-            if open.starts_with(['\'', '"', '`'])
-                && let Some(spelling) = literal_at(text, masked, quote)
-            {
-                push(out, spelling.to_owned(), ImportKind::Dynamic, false);
-            }
+            let spec = if is_export {
+                reexport::parse_js_clause(&masked[at + word.len()..quote])
+            } else {
+                reexport::parse_js_import_clause(&masked[at + word.len()..quote])
+            };
+            out.push(spelling.to_owned(), ImportKind::Import, spec);
         }
+    }
+    for call in js_ts::js_dynamic_calls(text, masked) {
+        out.push(call.spelling.to_owned(), ImportKind::Dynamic, call.spec);
     }
 }
 
-fn python_imports(masked: &str, out: &mut Vec<ImportSpec>) {
+fn python_imports(masked: &str, out: &mut ImportCollector) {
     for line in logical_lines(masked) {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("import ") {
             for module in rest.split(',') {
                 let module = module.split(" as ").next().unwrap_or("").trim();
-                push(out, module.to_owned(), ImportKind::Import, false);
+                out.push_plain(module.to_owned(), ImportKind::Import, false);
             }
         } else if let Some(rest) = line.strip_prefix("from ") {
             let Some((module, names)) = rest.split_once(" import ") else {
@@ -287,11 +290,11 @@ fn python_imports(masked: &str, out: &mut Vec<ImportSpec>) {
                 for name in names.trim_matches(['(', ')', ' ']).split(',') {
                     let name = name.split(" as ").next().unwrap_or("").trim();
                     if !name.is_empty() && name != "*" {
-                        push(out, format!("{module}{name}"), ImportKind::Import, false);
+                        out.push_plain(format!("{module}{name}"), ImportKind::Import, false);
                     }
                 }
             } else {
-                push(out, module.to_owned(), ImportKind::Import, false);
+                out.push_plain(module.to_owned(), ImportKind::Import, false);
             }
         }
     }
@@ -320,7 +323,7 @@ fn logical_lines(masked: &str) -> Vec<String> {
     out
 }
 
-fn go_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
+fn go_imports(text: &str, masked: &str, out: &mut ImportCollector) {
     for at in word_sites(masked, "import") {
         let rest = masked[at + 6..].trim_start();
         let start = masked.len() - rest.len();
@@ -334,7 +337,7 @@ fn go_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
             let Some(spelling) = literal_at(text, masked, open) else {
                 break;
             };
-            push(out, spelling.to_owned(), ImportKind::Import, false);
+            out.push_plain(spelling.to_owned(), ImportKind::Import, false);
             i = open + spelling.len() + 2;
             if i >= end {
                 break;
@@ -343,7 +346,7 @@ fn go_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
     }
 }
 
-fn include_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
+fn include_imports(text: &str, masked: &str, out: &mut ImportCollector) {
     let mut offset = 0;
     for line in masked.split_inclusive('\n') {
         let start = offset;
@@ -362,12 +365,12 @@ fn include_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
             target.strip_prefix('<').and_then(|t| t.split('>').next())
         };
         if let Some(spelling) = spelling {
-            push(out, spelling.to_owned(), ImportKind::Import, false);
+            out.push_plain(spelling.to_owned(), ImportKind::Import, false);
         }
     }
 }
 
-fn keyword_lines(masked: &str, keyword: &str, out: &mut Vec<ImportSpec>) {
+fn keyword_lines(masked: &str, keyword: &str, out: &mut ImportCollector) {
     for line in masked.lines() {
         let Some(rest) = line.trim_start().strip_prefix(keyword) else {
             continue;
@@ -379,18 +382,18 @@ fn keyword_lines(masked: &str, keyword: &str, out: &mut Vec<ImportSpec>) {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '*'));
         if simple && !path.contains("..") {
-            push(out, path.to_owned(), ImportKind::Import, false);
+            out.push_plain(path.to_owned(), ImportKind::Import, false);
         }
     }
 }
 
-fn zig_imports(text: &str, masked: &str, out: &mut Vec<ImportSpec>) {
+fn zig_imports(text: &str, masked: &str, out: &mut ImportCollector) {
     for (at, _) in masked.match_indices("@import(") {
         let open = at + 8;
         if masked.as_bytes().get(open) == Some(&b'"')
             && let Some(spelling) = literal_at(text, masked, open)
         {
-            push(out, spelling.to_owned(), ImportKind::Import, false);
+            out.push_plain(spelling.to_owned(), ImportKind::Import, false);
         }
     }
 }
@@ -401,6 +404,8 @@ pub struct Resolver {
     files: HashSet<String>,
     dirs: HashMap<String, Vec<String>>,
     crates: HashMap<String, String>,
+    manifest_crates: HashMap<String, CargoCrate>,
+    go_modules: HashMap<String, (String, String)>,
     classes: HashMap<String, String>,
 }
 
@@ -411,6 +416,75 @@ impl Resolver {
             resolver.insert(path);
         }
         resolver
+    }
+
+    /// Build a resolver from indexed paths and load `go.mod` / `Cargo.toml`
+    /// manifests safely through source custody.
+    pub fn from_root<'a>(root: &IndexSourceRoot, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut resolver = Self::new(paths);
+        let manifests: Vec<String> = resolver
+            .files
+            .iter()
+            .filter(|path| manifests::is_manifest(path))
+            .cloned()
+            .collect();
+        for path in manifests {
+            if let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&path) {
+                resolver.observe_manifest(&path, &file.bytes);
+            }
+        }
+        resolver
+    }
+
+    pub fn is_manifest(path: &str) -> bool {
+        manifests::is_manifest(path)
+    }
+
+    /// Canonical digest of all Cargo and Go manifest mappings in this resolver.
+    pub fn manifest_digest(&self) -> [u8; 32] {
+        manifests::digest(&self.manifest_crates, &self.go_modules)
+    }
+
+    /// Parse a `go.mod` or `Cargo.toml` file when its bytes are indexed; returns
+    /// true when the resolved workspace mapping changed.
+    pub fn observe_manifest(&mut self, path: &str, bytes: &[u8]) -> bool {
+        let leaf = path.rsplit('/').next().unwrap_or(path);
+        match leaf {
+            "go.mod" => {
+                let next =
+                    manifests::parse_go_mod(bytes).map(|module| (module, dir_of(path).to_owned()));
+                let prev = self.go_modules.get(path).cloned();
+                if prev == next {
+                    return false;
+                }
+                match next {
+                    Some(entry) => {
+                        self.go_modules.insert(path.to_owned(), entry);
+                    }
+                    None => {
+                        self.go_modules.remove(path);
+                    }
+                }
+                true
+            }
+            "Cargo.toml" => {
+                let next = manifests::parse_cargo_toml(path, bytes);
+                let prev = self.manifest_crates.get(path).cloned();
+                if prev == next {
+                    return false;
+                }
+                match next {
+                    Some(entry) => {
+                        self.manifest_crates.insert(path.to_owned(), entry);
+                    }
+                    None => {
+                        self.manifest_crates.remove(path);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn insert(&mut self, path: &str) {
@@ -452,6 +526,8 @@ impl Resolver {
                 entries.retain(|entry| entry != path);
             }
             self.crates.retain(|_, dir| format!("{dir}lib.rs") != path);
+            self.manifest_crates.remove(path);
+            self.go_modules.remove(path);
             self.classes.retain(|_, file| file != path);
         }
     }
@@ -460,9 +536,22 @@ impl Resolver {
         self.files.contains(path)
     }
 
-    /// The indexed file an import names, when it is inside the repository.
+    /// The first indexed file an import names, when it is inside the repository.
     pub fn resolve(&self, from: &str, spec: &ImportSpec) -> Option<String> {
-        self.resolve_any(from, spec).filter(|target| target != from)
+        self.resolve_all(from, spec).into_iter().next()
+    }
+
+    /// All indexed files an import names inside the repository (e.g. every
+    /// non-test `.go` file in a Go package directory).
+    pub fn resolve_all(&self, from: &str, spec: &ImportSpec) -> Vec<String> {
+        let spelling = spec.spelling.as_str();
+        if Grammar::detect(from) == Grammar::Go {
+            return self.go_all(from, spelling);
+        }
+        self.resolve_any(from, spec)
+            .filter(|target| target != from)
+            .into_iter()
+            .collect()
     }
 
     fn resolve_any(&self, from: &str, spec: &ImportSpec) -> Option<String> {
@@ -471,7 +560,7 @@ impl Resolver {
             Grammar::Rust => self.rust(from, spelling, spec.kind),
             Grammar::TypeScript | Grammar::JavaScript => self.js(from, spelling),
             Grammar::Python => self.python(from, spelling),
-            Grammar::Go => self.go(spelling),
+            Grammar::Go => self.go_all(from, spelling).into_iter().next(),
             Grammar::C | Grammar::Cpp => self.include(from, spelling),
             Grammar::Java | Grammar::Kotlin => {
                 let class = spelling.trim_end_matches(".*").replace('.', "/");
@@ -490,6 +579,17 @@ impl Resolver {
             .find(|path| self.files.contains(path))
     }
 
+    fn crate_lookup(&self, name: &str) -> Option<(String, Option<String>)> {
+        if let Some(found) = self
+            .manifest_crates
+            .values()
+            .find(|entry| entry.ident == name && self.files.contains(&entry.lib_path))
+        {
+            return Some((found.src_dir.clone(), Some(found.lib_path.clone())));
+        }
+        self.crates.get(name).map(|dir| (dir.clone(), None))
+    }
+
     fn rust(&self, from: &str, spelling: &str, kind: ImportKind) -> Option<String> {
         if kind == ImportKind::Module {
             let name = spelling.strip_prefix("mod ")?;
@@ -500,18 +600,18 @@ impl Resolver {
             .split("::")
             .filter(|s| !s.is_empty() && *s != "*")
             .collect();
-        let (base, rest, explicit) = match *segments.first()? {
-            "crate" => (crate_root(from)?, &segments[1..], true),
-            "self" => (module_dir(from), &segments[1..], true),
+        let (base, lib_file, rest, explicit) = match *segments.first()? {
+            "crate" => (crate_root(from)?, None, &segments[1..], true),
+            "self" => (module_dir(from), None, &segments[1..], true),
             "super" => {
                 let supers = segments.iter().take_while(|s| **s == "super").count();
                 let dir = (0..supers).fold(module_dir(from), |d, _| parent_dir(&d));
-                (dir, &segments[supers..], true)
+                (dir, None, &segments[supers..], true)
             }
-            name => match self.crates.get(name) {
-                Some(dir) => (dir.clone(), &segments[1..], true),
+            name => match self.crate_lookup(name) {
+                Some((dir, lib)) => (dir, lib, &segments[1..], true),
                 // A bare path may name a child of the current module.
-                None => (module_dir(from), &segments[..], false),
+                None => (module_dir(from), None, &segments[..], false),
             },
         };
         for n in (1..=rest.len()).rev() {
@@ -524,12 +624,12 @@ impl Resolver {
             return None;
         }
         let parent = base.trim_end_matches('/');
-        self.first([
+        self.first(lib_file.into_iter().chain([
             format!("{base}lib.rs"),
             format!("{base}main.rs"),
             format!("{base}mod.rs"),
             format!("{parent}.rs"),
-        ])
+        ]))
     }
 
     fn js(&self, from: &str, spelling: &str) -> Option<String> {
@@ -575,18 +675,56 @@ impl Resolver {
         })
     }
 
-    fn go(&self, spelling: &str) -> Option<String> {
+    fn go_package_files(&self, from: &str, dir: &str) -> Vec<String> {
+        self.dirs
+            .get(dir)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|f| {
+                        f.ends_with(".go") && !f.ends_with("_test.go") && f.as_str() != from
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn go_all(&self, from: &str, spelling: &str) -> Vec<String> {
+        let mut best: Option<(usize, String)> = None;
+        for (module, mod_dir) in self.go_modules.values() {
+            let target_dir = if spelling == module {
+                Some(mod_dir.clone())
+            } else {
+                spelling
+                    .strip_prefix(module.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .map(|sub| format!("{mod_dir}{sub}/"))
+            };
+            if let Some(dir) = target_dir
+                && best.as_ref().is_none_or(|(len, _)| module.len() > *len)
+            {
+                best = Some((module.len(), dir));
+            }
+        }
+        if let Some((_, dir)) = best {
+            let files = self.go_package_files(from, &dir);
+            if !files.is_empty() {
+                return files;
+            }
+        }
         let mut suffix = spelling;
         loop {
-            if !suffix.is_empty()
-                && let Some(entries) = self.dirs.get(&format!("{suffix}/"))
-            {
-                return entries
-                    .iter()
-                    .find(|f| f.ends_with(".go") && !f.ends_with("_test.go"))
-                    .cloned();
+            if !suffix.is_empty() {
+                let files = self.go_package_files(from, &format!("{suffix}/"));
+                if !files.is_empty() {
+                    return files;
+                }
             }
-            suffix = suffix.split_once('/')?.1;
+            let Some((_, next)) = suffix.split_once('/') else {
+                return Vec::new();
+            };
+            suffix = next;
         }
     }
 

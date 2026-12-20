@@ -130,7 +130,7 @@ fn rows(conn: &rusqlite::Connection, file: i64) -> Result<Vec<OutlineEntry>> {
                 Some(code) if code == Accuracy::Syntactic as i64 => Accuracy::Syntactic,
                 _ => Accuracy::Heuristic,
             },
-            exported: row.get::<_, Option<bool>>(7)?.unwrap_or(false),
+            exported: row.get::<_, Option<i64>>(7)?.is_some_and(|v| v != 0),
             sig,
             depth: 0,
         })

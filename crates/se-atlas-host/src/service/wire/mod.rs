@@ -97,6 +97,7 @@ pub(crate) fn language(tag: &str, path: &str) -> Option<Language> {
     match tag {
         "rust" => Some(Language::Rust),
         "python" => Some(Language::Python),
+        "go" => Some(Language::Go),
         "javascript" if jsx => Some(Language::Jsx),
         "javascript" => Some(Language::JavaScript),
         "typescript" if tsx => Some(Language::Tsx),
@@ -113,6 +114,7 @@ pub(crate) fn language_tags(languages: &[Language]) -> Vec<LanguageTag> {
             Language::TypeScript | Language::Tsx => "typescript",
             Language::Rust => "rust",
             Language::Python => "python",
+            Language::Go => "go",
         };
         if let Some(tag) = LanguageTag::new(name)
             && !tags.contains(&tag)
