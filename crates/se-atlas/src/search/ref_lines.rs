@@ -25,9 +25,10 @@ pub(crate) enum TargetProfile {
 pub(crate) enum MemberFilter<'a> {
     /// Ordinary identifier match (member or standalone).
     Any,
-    /// Dot-member access specifically on `receiver` (`""` for anonymous expressions
-    /// such as `(await import(...)).default`).
+    /// Dot-member access specifically on `receiver` (e.g. `mod.default`).
     Receiver(&'a str),
+    /// Direct `.default` access chained on dynamic `import(<spelling>)` / `require(<spelling>)`.
+    DynamicSpelling(&'a str),
 }
 
 pub(crate) struct RefScanSpec<'a> {
@@ -48,8 +49,7 @@ pub(crate) fn scan_ref_file(
     mut emit: impl FnMut(u32, String, K),
 ) -> FileRead {
     let mut imp_block = None;
-    let mut prev_dot_receiver: Option<String> = None;
-    let mut prev_end_ident: Option<String> = None;
+    let mut line_tail = LineTail::default();
     let mut locals: Vec<Vec<i32>> = vec![Vec::new(); spec.names.len()];
     let mut depth = 0i32;
     let is_file = spec.profile == TargetProfile::File;
@@ -78,14 +78,10 @@ pub(crate) fn scan_ref_file(
             let mut best = None;
             for (&(name, case_exact, member_filter), stack) in spec.names.iter().zip(&mut locals) {
                 if let Some(k) = symbol_line(
+                    raw,
                     code,
                     name,
-                    (
-                        case_exact,
-                        member_filter,
-                        prev_dot_receiver.as_deref(),
-                        prev_end_ident.as_deref(),
-                    ),
+                    (case_exact, member_filter, &line_tail),
                     (grammar, name_only, imp, depth, indent),
                     spec,
                     stack,
@@ -105,7 +101,7 @@ pub(crate) fn scan_ref_file(
                 }
             }
         }
-        update_line_tail(code.trim_end(), &mut prev_dot_receiver, &mut prev_end_ident);
+        line_tail.update(raw, code);
         let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
             return false;
         };
@@ -115,14 +111,10 @@ pub(crate) fn scan_ref_file(
 }
 
 fn symbol_line(
+    raw: &str,
     code: &str,
     name: &str,
-    (case_exact, member_filter, prev_dot_receiver, prev_end_ident): (
-        bool,
-        MemberFilter<'_>,
-        Option<&str>,
-        Option<&str>,
-    ),
+    (case_exact, member_filter, line_tail): (bool, MemberFilter<'_>, &LineTail),
     (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
     spec: &RefScanSpec<'_>,
     locals: &mut Vec<i32>,
@@ -130,11 +122,19 @@ fn symbol_line(
     let (mut best, mut bound) = (None, None);
     for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
-        let dot_receiver = dot_receiver_before(before, prev_dot_receiver, prev_end_ident);
-        if let MemberFilter::Receiver(want) = member_filter
-            && dot_receiver != Some(want)
-        {
-            continue;
+        let raw_before = raw.get(..before.len()).unwrap_or("");
+        match member_filter {
+            MemberFilter::Any => {}
+            MemberFilter::Receiver(want) => {
+                if dot_receiver_before(before, line_tail) != Some(want) {
+                    continue;
+                }
+            }
+            MemberFilter::DynamicSpelling(want) => {
+                if dot_dynamic_spelling_before(raw_before, before, line_tail) != Some(want) {
+                    continue;
+                }
+            }
         }
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {
@@ -162,7 +162,7 @@ fn symbol_line(
         let sh = !locals.is_empty() || bound.is_some();
         let use_before = if !matches!(member_filter, MemberFilter::Any)
             && before.is_empty()
-            && prev_dot_receiver.is_some()
+            && (line_tail.dot_receiver.is_some() || line_tail.dot_dynamic_spelling.is_some())
         {
             "."
         } else {
@@ -313,48 +313,111 @@ fn prev_ident(text: &str) -> &str {
     &text[at..]
 }
 
-fn update_line_tail(
-    trimmed: &str,
-    prev_dot_receiver: &mut Option<String>,
-    prev_end_ident: &mut Option<String>,
-) {
-    if trimmed.is_empty() {
-        return;
-    }
-    if let Some(after_dot) = trimmed.strip_suffix('.').filter(|p| !p.ends_with('.')) {
-        let prefix = after_dot.trim_end();
-        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
-        let recv = if prefix.is_empty() {
-            prev_end_ident.as_deref().unwrap_or("")
+#[derive(Default)]
+struct LineTail {
+    dot_receiver: Option<String>,
+    end_ident: Option<String>,
+    dot_dynamic_spelling: Option<String>,
+    end_dynamic_spelling: Option<String>,
+}
+
+impl LineTail {
+    fn update(&mut self, raw: &str, code: &str) {
+        let trimmed = code.trim_end();
+        if trimmed.is_empty() {
+            return;
+        }
+        let raw_trimmed = raw.get(..trimmed.len()).unwrap_or("");
+        if let Some(after_dot) = trimmed.strip_suffix('.').filter(|p| !p.ends_with('.')) {
+            let prefix = after_dot.trim_end();
+            let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
+            let recv = if prefix.is_empty() {
+                self.end_ident.as_deref().unwrap_or("")
+            } else {
+                prev_ident(prefix)
+            };
+            let dyn_sp = if prefix.is_empty() {
+                self.end_dynamic_spelling.clone()
+            } else {
+                dynamic_call_spelling(raw_trimmed.get(..prefix.len()).unwrap_or(""), prefix)
+                    .map(str::to_owned)
+            };
+            self.dot_receiver = Some(recv.to_owned());
+            self.dot_dynamic_spelling = dyn_sp;
+            self.end_ident = None;
+            self.end_dynamic_spelling = None;
         } else {
-            prev_ident(prefix)
-        };
-        *prev_dot_receiver = Some(recv.to_owned());
-        *prev_end_ident = None;
-    } else {
-        *prev_dot_receiver = None;
-        let prefix = trimmed.strip_suffix('?').unwrap_or(trimmed).trim_end();
-        let ident = prev_ident(prefix);
-        *prev_end_ident = (!ident.is_empty()).then(|| ident.to_owned());
+            self.dot_receiver = None;
+            self.dot_dynamic_spelling = None;
+            let prefix = trimmed.strip_suffix('?').unwrap_or(trimmed).trim_end();
+            let ident = prev_ident(prefix);
+            self.end_ident = (!ident.is_empty()).then(|| ident.to_owned());
+            self.end_dynamic_spelling =
+                dynamic_call_spelling(raw_trimmed.get(..prefix.len()).unwrap_or(""), prefix)
+                    .map(str::to_owned);
+        }
     }
 }
 
-fn dot_receiver_before<'a>(
-    before: &'a str,
-    prev_dot: Option<&'a str>,
-    prev_end_ident: Option<&'a str>,
-) -> Option<&'a str> {
+fn dot_receiver_before<'a>(before: &'a str, tail: &'a LineTail) -> Option<&'a str> {
     if let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) {
         let prefix = after_dot.trim_end();
         let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
         Some(if prefix.is_empty() {
-            prev_end_ident.unwrap_or("")
+            tail.end_ident.as_deref().unwrap_or("")
         } else {
             prev_ident(prefix)
         })
     } else if before.is_empty() {
-        prev_dot
+        tail.dot_receiver.as_deref()
     } else {
         None
     }
+}
+
+fn dot_dynamic_spelling_before<'a>(
+    raw_before: &'a str,
+    before: &'a str,
+    tail: &'a LineTail,
+) -> Option<&'a str> {
+    if let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) {
+        let prefix = after_dot.trim_end();
+        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
+        if prefix.is_empty() {
+            tail.end_dynamic_spelling.as_deref()
+        } else {
+            dynamic_call_spelling(raw_before.get(..prefix.len()).unwrap_or(""), prefix)
+        }
+    } else if before.is_empty() {
+        tail.dot_dynamic_spelling.as_deref()
+    } else {
+        None
+    }
+}
+
+/// Extract the module spelling when `prefix` (masked) ends with a dynamic
+/// `import('<spelling>')` or `require('<spelling>')` call (optionally wrapped in parens).
+fn dynamic_call_spelling<'a>(raw_prefix: &'a str, masked_prefix: &str) -> Option<&'a str> {
+    let mut rest = masked_prefix.trim_end();
+    let mut closed = 0usize;
+    while let Some(r) = rest.strip_suffix(')') {
+        closed += 1;
+        rest = r.trim_end();
+    }
+    if closed == 0 {
+        return None;
+    }
+    let quote = rest.as_bytes().last().copied()?;
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return None;
+    }
+    let close = rest.len() - 1;
+    let open = rest[..close].rfind(quote as char)?;
+    let before_quote = rest[..open].trim_end();
+    let before_paren = before_quote.strip_suffix('(')?.trim_end();
+    let call_kw = prev_ident(before_paren);
+    if !matches!(call_kw, "import" | "require") {
+        return None;
+    }
+    raw_prefix.get(open + 1..close)
 }

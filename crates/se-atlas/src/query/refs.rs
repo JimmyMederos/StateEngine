@@ -291,12 +291,15 @@ fn scan_candidate(
             .match_names
             .iter()
             .map(|name| {
-                let (scan, member_filter) = match name.strip_prefix('.') {
-                    None => (name.as_str(), MemberFilter::Any),
-                    Some(rest) => match rest.split_once('.') {
+                let (scan, member_filter) = if let Some(spelling) = name.strip_prefix(".=") {
+                    ("default", MemberFilter::DynamicSpelling(spelling))
+                } else if let Some(rest) = name.strip_prefix('.') {
+                    match rest.split_once('.') {
                         Some((recv, member)) => (member, MemberFilter::Receiver(recv)),
-                        None => (rest, MemberFilter::Receiver("")),
-                    },
+                        None => (rest, MemberFilter::Any),
+                    }
+                } else {
+                    (name.as_str(), MemberFilter::Any)
                 };
                 let exact = ctx.is_symbol || scan.bytes().any(|b| b.is_ascii_uppercase());
                 (scan, exact, member_filter)

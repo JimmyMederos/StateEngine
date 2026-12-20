@@ -347,9 +347,7 @@ fn record_default_member_tokens(masked: &str, tokens: &mut HashMap<String, u32>)
             .find(|(_, c)| !is_id(*c))
             .map_or(0, |(i, c)| i + c.len_utf8());
         let recv = &prefix[at..];
-        if recv.is_empty() {
-            *tokens.entry("..default".to_owned()).or_insert(0) += 1;
-        } else if recv.len() + 9 <= tokens::MAX_TOKEN_BYTES {
+        if !recv.is_empty() && recv.len() + 9 <= tokens::MAX_TOKEN_BYTES {
             *tokens.entry(format!(".{recv}.default")).or_insert(0) += 1;
         }
     }
@@ -373,6 +371,11 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
     outline::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);
+    for imp in &imports {
+        if imp.reexport_spec.dynamic_default {
+            *tokens.entry(format!(".={}", imp.spelling)).or_insert(0) += 1;
+        }
+    }
     for symbol in &symbols {
         if !symbol.name.is_empty() {
             *tokens.entry(symbol.name.to_lowercase()).or_insert(0) += 1;

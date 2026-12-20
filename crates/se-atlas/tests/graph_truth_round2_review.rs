@@ -525,7 +525,19 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
     ),
     (
         "src/app/mixed_dynamic.ts",
-        "import '../barrel/index';\nimport * as b from '../other/mod';\nexport async function run() {\n  const x = (await import('../barrel/index')).default();\n  return x + b.default();\n}\n",
+        "import '../barrel/index';\nimport * as b from '../other/mod';\nexport async function run() {\n  const x = (await import('../barrel/index')).default();\n  const y = (await import('../other/mod')).default();\n  return x + y + b.default();\n}\n",
+    ),
+    (
+        "src/app/dynamic_ns_used.ts",
+        "export async function run() { const m = await import('../barrel/index'); return m.default(); }\n",
+    ),
+    (
+        "src/app/dynamic_ns_other.ts",
+        "export async function run() { const m = await import('../barrel/index'); return m.other(); }\n",
+    ),
+    (
+        "src/app/dynamic_other_default.ts",
+        "export async function run() { await import('../barrel/index'); return (await import('../other/mod')).default(); }\n",
     ),
     (
         "src/app/case_distinct_ns.ts",
@@ -554,6 +566,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         "src/app/ns_used.ts",
         "src/app/mixed_ns_receivers.ts",
         "src/app/mixed_dynamic.ts",
+        "src/app/dynamic_ns_used.ts",
         "src/app/dollar_alias.ts",
     ];
     for consumer in expected_consumers {
@@ -591,6 +604,8 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         "src/app/ns_unrelated.ts",
         "src/app/unrelated_ns_default.ts",
         "src/app/case_distinct_ns.ts",
+        "src/app/dynamic_ns_other.ts",
+        "src/app/dynamic_other_default.ts",
     ] {
         assert!(
             !impact.callers.items.iter().any(|c| c.path == excluded),
@@ -623,12 +638,16 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         dyn_group
             .lines
             .iter()
-            .any(|l| l.text.contains(").default()"))
+            .any(|l| l.text.contains("../barrel/index')).default()"))
+            && !dyn_group
+                .lines
+                .iter()
+                .any(|l| l.text.contains("../other/mod"))
             && !dyn_group
                 .lines
                 .iter()
                 .any(|l| l.text.contains("b.default()")),
-        "dynamic import refs must report only ).default(), not unrelated b.default(): {:?}",
+        "dynamic import refs must report only target spelling's ).default(): {:?}",
         dyn_group.lines
     );
     Ok(())

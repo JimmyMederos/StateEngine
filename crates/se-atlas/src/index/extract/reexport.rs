@@ -19,8 +19,8 @@ pub struct ReexportSpec {
     pub import_defaults: Vec<String>,
     /// Local namespace identifiers bound via `import * as ns from './m'`.
     pub import_namespaces: Vec<String>,
-    /// Whether this edge also includes a dynamic `import()` / `require()` call.
-    pub dynamic_import: bool,
+    /// Whether this edge directly chains `.default` / `?.default` on `import()` / `require()`.
+    pub dynamic_default: bool,
 }
 
 impl ReexportSpec {
@@ -40,7 +40,7 @@ impl ReexportSpec {
         !self.has_reexport()
             && self.import_defaults.is_empty()
             && self.import_namespaces.is_empty()
-            && !self.dynamic_import
+            && !self.dynamic_default
     }
 
     /// Union `other` into `self` without collapsing explicit aliases or
@@ -51,7 +51,7 @@ impl ReexportSpec {
         merge_sorted(&mut self.namespaces, other.namespaces);
         merge_sorted(&mut self.import_defaults, other.import_defaults);
         merge_sorted(&mut self.import_namespaces, other.import_namespaces);
-        self.dynamic_import |= other.dynamic_import;
+        self.dynamic_default |= other.dynamic_default;
     }
 
     /// Canonical encoding for `imp.reexport_names`:
@@ -91,8 +91,8 @@ impl ReexportSpec {
         for ns in sorted_unique(&self.import_namespaces) {
             lines.push(format!("<*={ns}"));
         }
-        if self.dynamic_import {
-            lines.push("<dynamic".to_owned());
+        if self.dynamic_default {
+            lines.push("<dynamic_default".to_owned());
         }
         Some(lines.join("\n"))
     }
@@ -116,8 +116,8 @@ impl ReexportSpec {
                 if !ns.is_empty() {
                     spec.import_namespaces.push(ns.to_owned());
                 }
-            } else if line == "<dynamic" {
-                spec.dynamic_import = true;
+            } else if line == "<dynamic_default" {
+                spec.dynamic_default = true;
             } else if !is_reexport {
                 continue;
             } else if line == "*" {
@@ -266,11 +266,13 @@ pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
     spec
 }
 
-/// Parse the local module binding (if un-chained) for a dynamic `import()` / `require()` call.
+/// Parse dynamic `import()` / `require()` bindings:
+/// - direct `.default` / `?.default` chains set `dynamic_default = true` on this edge,
+/// - un-chained `lhs = (await) import(...)` / `require(...)` records `lhs` in `import_namespaces`.
 pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usize) -> ReexportSpec {
-    let mut spec = ReexportSpec {
-        dynamic_import: true,
-        ..ReexportSpec::default()
+    let mut spec = ReexportSpec::default();
+    let Some(close_call) = masked[quote..].find(')') else {
+        return spec;
     };
     let mut before = masked[..call_at].trim_end();
     let mut stripped_parens = 0usize;
@@ -288,25 +290,28 @@ pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usiz
             break;
         }
     }
+    let mut after = masked[quote + close_call + 1..].trim_start();
+    let mut closed = 0usize;
+    while closed < stripped_parens && !after.starts_with(['.', '?']) {
+        let Some(rest) = after.strip_prefix(')') else {
+            break;
+        };
+        closed += 1;
+        after = rest.trim_start();
+    }
+    if starts_with_dot_default(after) {
+        spec.dynamic_default = true;
+        return spec;
+    }
+    if closed != stripped_parens || after.starts_with(['.', '?', '(', '[']) {
+        return spec;
+    }
     let Some(lhs) = before
         .strip_suffix('=')
         .filter(|p| !p.ends_with(['=', '!', '<', '>']))
     else {
         return spec;
     };
-    let Some(close_call) = masked[quote..].find(')') else {
-        return spec;
-    };
-    let mut after = masked[quote + close_call + 1..].trim_start();
-    for _ in 0..stripped_parens {
-        let Some(rest) = after.strip_prefix(')') else {
-            return spec;
-        };
-        after = rest.trim_start();
-    }
-    if after.starts_with(['.', '?', '(', '[']) {
-        return spec;
-    }
     let lhs = lhs.trim_end();
     let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let id_start = lhs
@@ -316,10 +321,23 @@ pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usiz
         .map_or(0, |(i, c)| i + c.len_utf8());
     let ident = &lhs[id_start..];
     if !ident.is_empty() && ident != "default" {
-        spec.import_defaults.push(ident.to_owned());
         spec.import_namespaces.push(ident.to_owned());
     }
     spec
+}
+
+fn starts_with_dot_default(after: &str) -> bool {
+    let rest = after.strip_prefix('?').map_or(after, str::trim_start);
+    let Some(rest) = rest.strip_prefix('.').filter(|r| !r.starts_with('.')) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(tail) = rest.strip_prefix("default") else {
+        return false;
+    };
+    tail.as_bytes()
+        .first()
+        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$'))
 }
 
 fn parse_js_specifier(raw: &str) -> Option<(String, String)> {

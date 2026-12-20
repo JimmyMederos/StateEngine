@@ -301,8 +301,8 @@ impl ExportedBinding {
     /// Matches a consumer file may hold for this binding along an edge carrying `raw_names`.
     fn consumer_matches(
         &self,
+        spelling: &str,
         is_reexport: bool,
-        is_dynamic: bool,
         raw_names: Option<&str>,
     ) -> Vec<SymbolMatch> {
         match self {
@@ -311,8 +311,7 @@ impl ExportedBinding {
                 is_default: false,
             } => vec![SymbolMatch::direct(name.clone())],
             Self::Direct {
-                name,
-                is_default: true,
+                is_default: true, ..
             } => {
                 let spec =
                     crate::index::extract::reexport::ReexportSpec::decode(is_reexport, raw_names);
@@ -326,9 +325,8 @@ impl ExportedBinding {
                         .into_iter()
                         .map(|ns| SymbolMatch::direct(format!(".{ns}.default"))),
                 );
-                if is_dynamic || spec.dynamic_import {
-                    out.push(SymbolMatch::direct(name.clone()));
-                    out.push(SymbolMatch::direct("..default"));
+                if spec.dynamic_default {
+                    out.push(SymbolMatch::direct(format!(".={spelling}")));
                 }
                 out
             }
@@ -421,7 +419,6 @@ pub(crate) fn symbol_importers(
     let budget = bounds.budget;
     use crate::index::extract::ImportKind;
     let import_kind = ImportKind::Import as i64;
-    let dynamic_kind = ImportKind::Dynamic as i64;
     let mut select = snapshot.connection().prepare_cached(
         "SELECT file, spelling, kind, reexport, reexport_names
          FROM imp WHERE target_file=?1 ORDER BY file",
@@ -474,11 +471,7 @@ pub(crate) fn symbol_importers(
                         &mut all,
                         &mut total_matches,
                         file,
-                        state.consumer_matches(
-                            is_reexport,
-                            kind == dynamic_kind,
-                            raw_names.as_deref(),
-                        ),
+                        state.consumer_matches(&spelling, is_reexport, raw_names.as_deref()),
                         bounds.max_files,
                     )
                 {
