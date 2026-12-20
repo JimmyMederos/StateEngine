@@ -257,15 +257,6 @@ impl SymbolMatch {
             required_namespace: Some(namespace.into()),
         }
     }
-
-    /// Member-only access to `.default` (e.g. `mod.default()`), never matching
-    /// bare `default` keywords such as `export default other`.
-    pub fn default_member() -> Self {
-        Self {
-            scan: ".default".to_owned(),
-            required_namespace: None,
-        }
-    }
 }
 
 /// Return the matching scan names from `matches` that `file` actually holds in
@@ -297,19 +288,49 @@ pub(crate) fn matched_scan_names(
 enum ExportedBinding {
     /// Exported directly under `name` (or as `"default"` when `is_default`).
     Direct { name: String, is_default: bool },
-    /// Accessed as `.default` on a namespace import of a barrel re-exporting default.
-    DefaultMember,
     /// Accessible as `namespace.member` via a namespace re-export (`export * as ns`).
     Namespaced { namespace: String, member: String },
 }
 
 impl ExportedBinding {
-    fn as_match(&self) -> SymbolMatch {
+    /// Matches a consumer file may hold for this binding along an edge carrying `raw_names`.
+    fn consumer_matches(
+        &self,
+        is_reexport: bool,
+        is_dynamic: bool,
+        raw_names: Option<&str>,
+    ) -> Vec<SymbolMatch> {
         match self {
-            Self::Direct { name, .. } => SymbolMatch::direct(name.clone()),
-            Self::DefaultMember => SymbolMatch::default_member(),
+            Self::Direct {
+                name,
+                is_default: false,
+            } => vec![SymbolMatch::direct(name.clone())],
+            Self::Direct {
+                name,
+                is_default: true,
+            } => {
+                if is_dynamic {
+                    return vec![
+                        SymbolMatch::direct(name.clone()),
+                        SymbolMatch::direct(".default"),
+                    ];
+                }
+                let spec =
+                    crate::index::extract::reexport::ReexportSpec::decode(is_reexport, raw_names);
+                let mut out: Vec<SymbolMatch> = spec
+                    .import_defaults
+                    .into_iter()
+                    .map(SymbolMatch::direct)
+                    .collect();
+                out.extend(
+                    spec.import_namespaces
+                        .into_iter()
+                        .map(|ns| SymbolMatch::namespaced(ns, ".default")),
+                );
+                out
+            }
             Self::Namespaced { namespace, member } => {
-                SymbolMatch::namespaced(namespace.clone(), member.clone())
+                vec![SymbolMatch::namespaced(namespace.clone(), member.clone())]
             }
         }
     }
@@ -393,6 +414,7 @@ pub(crate) fn symbol_importers(
     let budget = bounds.budget;
     use crate::index::extract::ImportKind;
     let import_kind = ImportKind::Import as i64;
+    let dynamic_kind = ImportKind::Dynamic as i64;
     let mut select = snapshot.connection().prepare_cached(
         "SELECT file, spelling, kind, reexport, reexport_names
          FROM imp WHERE target_file=?1 ORDER BY file",
@@ -441,11 +463,15 @@ pub(crate) fn symbol_importers(
                 let (file, spelling, kind, is_reexport, raw_names) = row?;
                 if file != target
                     && !bounds.exclude.is_some_and(|ex| ex.contains(&file))
-                    && !record_symbol_match(
+                    && !record_symbol_matches(
                         &mut all,
                         &mut total_matches,
                         file,
-                        state.as_match(),
+                        state.consumer_matches(
+                            is_reexport,
+                            kind == dynamic_kind,
+                            raw_names.as_deref(),
+                        ),
                         bounds.max_files,
                     )
                 {
@@ -485,6 +511,18 @@ pub(crate) fn symbol_importers(
         frontier = next;
     }
     Ok((all, stop))
+}
+
+fn record_symbol_matches(
+    all: &mut BTreeMap<i64, BTreeSet<SymbolMatch>>,
+    total_matches: &mut usize,
+    file: i64,
+    matches: Vec<SymbolMatch>,
+    max_files: usize,
+) -> bool {
+    matches
+        .into_iter()
+        .all(|sym_match| record_symbol_match(all, total_matches, file, sym_match, max_files))
 }
 
 fn record_symbol_match(
@@ -553,7 +591,7 @@ fn forwarded_bindings(
     state: &ExportedBinding,
 ) -> Vec<ExportedBinding> {
     let spec = crate::index::extract::reexport::ReexportSpec::decode(is_reexport, raw_names);
-    if spec.is_empty() {
+    if !spec.has_reexport() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -577,9 +615,6 @@ fn forwarded_bindings(
                             name: name.clone(),
                             is_default: true,
                         });
-                        if name != "default" {
-                            out.push(ExportedBinding::DefaultMember);
-                        }
                     } else {
                         out.push(ExportedBinding::Direct {
                             name: alias.clone(),
@@ -599,7 +634,6 @@ fn forwarded_bindings(
                 });
             }
         }
-        ExportedBinding::DefaultMember => {}
         ExportedBinding::Namespaced { namespace, member } => {
             if spec.wildcard || rust_module {
                 out.push(ExportedBinding::Namespaced {

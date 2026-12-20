@@ -6,7 +6,7 @@
 //! (`export * as ns from './m'`) without lossy collapse when combined on one
 //! import spelling.
 
-/// Structured re-export metadata for one `(file, spelling)` import edge.
+/// Structured re-export and consumer default-import metadata for one `(file, spelling)` edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReexportSpec {
     /// Wildcard re-export (`export * from './m'`, `pub use m::*;`).
@@ -15,41 +15,45 @@ pub struct ReexportSpec {
     pub bindings: Vec<(String, String)>,
     /// Namespace bindings (`export * as ns from './m'`), binding the module under `ns`.
     pub namespaces: Vec<String>,
+    /// Local identifiers bound to this module's `default` export via `import`.
+    pub import_defaults: Vec<String>,
+    /// Local namespace identifiers bound via `import * as ns from './m'`.
+    pub import_namespaces: Vec<String>,
 }
 
 impl ReexportSpec {
     pub fn wildcard() -> Self {
         Self {
             wildcard: true,
-            bindings: Vec::new(),
-            namespaces: Vec::new(),
+            ..Self::default()
         }
     }
 
+    /// Whether this edge carries any re-export forwarding semantics.
+    pub fn has_reexport(&self) -> bool {
+        self.wildcard || !self.bindings.is_empty() || !self.namespaces.is_empty()
+    }
+
     pub fn is_empty(&self) -> bool {
-        !self.wildcard && self.bindings.is_empty() && self.namespaces.is_empty()
+        !self.has_reexport() && self.import_defaults.is_empty() && self.import_namespaces.is_empty()
     }
 
     /// Union `other` into `self` without collapsing explicit aliases or
     /// namespace bindings into a wildcard.
     pub fn merge(&mut self, other: Self) {
         self.wildcard |= other.wildcard;
-        if !other.bindings.is_empty() {
-            self.bindings.extend(other.bindings);
-            self.bindings.sort_unstable();
-            self.bindings.dedup();
-        }
-        if !other.namespaces.is_empty() {
-            self.namespaces.extend(other.namespaces);
-            self.namespaces.sort_unstable();
-            self.namespaces.dedup();
-        }
+        merge_sorted(&mut self.bindings, other.bindings);
+        merge_sorted(&mut self.namespaces, other.namespaces);
+        merge_sorted(&mut self.import_defaults, other.import_defaults);
+        merge_sorted(&mut self.import_namespaces, other.import_namespaces);
     }
 
     /// Canonical encoding for `imp.reexport_names`:
     /// - `*` for wildcard
-    /// - `*=<ns>` for each namespace binding
-    /// - `<src>` or `<src>=<alias>` for each explicit binding
+    /// - `*=<ns>` for each re-exported namespace binding
+    /// - `<src>` or `<src>=<alias>` for each explicit re-export binding
+    /// - `<default=<local>` for each consumer default import binding
+    /// - `<*=<ns>` for each consumer namespace import binding
     pub fn encode(&self) -> Option<String> {
         if self.is_empty() {
             return None;
@@ -58,10 +62,7 @@ impl ReexportSpec {
         if self.wildcard {
             lines.push("*".to_owned());
         }
-        let mut namespaces: Vec<&str> = self.namespaces.iter().map(String::as_str).collect();
-        namespaces.sort_unstable();
-        namespaces.dedup();
-        for ns in namespaces {
+        for ns in sorted_unique(&self.namespaces) {
             lines.push(format!("*={ns}"));
         }
         let mut bindings: Vec<(&str, &str)> = self
@@ -78,20 +79,37 @@ impl ReexportSpec {
                 lines.push(format!("{src}={alias}"));
             }
         }
+        for local in sorted_unique(&self.import_defaults) {
+            lines.push(format!("<default={local}"));
+        }
+        for ns in sorted_unique(&self.import_namespaces) {
+            lines.push(format!("<*={ns}"));
+        }
         Some(lines.join("\n"))
     }
 
     /// Decode `(imp.reexport, imp.reexport_names)` into a structured spec.
     pub fn decode(is_reexport: bool, raw: Option<&str>) -> Self {
-        if !is_reexport {
-            return Self::default();
-        }
         let Some(raw) = raw else {
-            return Self::wildcard();
+            return if is_reexport {
+                Self::wildcard()
+            } else {
+                Self::default()
+            };
         };
         let mut spec = Self::default();
         for line in raw.split('\n').filter(|line| !line.is_empty()) {
-            if line == "*" {
+            if let Some(local) = line.strip_prefix("<default=") {
+                if !local.is_empty() {
+                    spec.import_defaults.push(local.to_owned());
+                }
+            } else if let Some(ns) = line.strip_prefix("<*=") {
+                if !ns.is_empty() {
+                    spec.import_namespaces.push(ns.to_owned());
+                }
+            } else if !is_reexport {
+                continue;
+            } else if line == "*" {
                 spec.wildcard = true;
             } else if let Some(ns) = line.strip_prefix("*=") {
                 if !ns.is_empty() {
@@ -109,8 +127,27 @@ impl ReexportSpec {
         spec.bindings.dedup();
         spec.namespaces.sort_unstable();
         spec.namespaces.dedup();
+        spec.import_defaults.sort_unstable();
+        spec.import_defaults.dedup();
+        spec.import_namespaces.sort_unstable();
+        spec.import_namespaces.dedup();
         spec
     }
+}
+
+fn merge_sorted<T: Ord>(dst: &mut Vec<T>, src: Vec<T>) {
+    if !src.is_empty() {
+        dst.extend(src);
+        dst.sort_unstable();
+        dst.dedup();
+    }
+}
+
+fn sorted_unique(items: &[String]) -> Vec<&str> {
+    let mut out: Vec<&str> = items.iter().map(String::as_str).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Merge encoded SQLite `reexport_names` values for rows sharing `(file, spelling)`.
@@ -123,7 +160,7 @@ pub(crate) fn merge_encoded(
     let mut dst = ReexportSpec::decode(*dst_reexport, dst_raw.as_deref());
     let src = ReexportSpec::decode(src_reexport, src_raw.as_deref());
     dst.merge(src);
-    *dst_reexport = !dst.is_empty();
+    *dst_reexport = dst.has_reexport();
     *dst_raw = dst.encode();
 }
 
@@ -143,9 +180,8 @@ pub(crate) fn parse_js_clause(clause: &str) -> ReexportSpec {
         }
         if let Some(ns) = strip_leading_as(rest).filter(|ns| is_js_ident(ns)) {
             return ReexportSpec {
-                wildcard: false,
-                bindings: Vec::new(),
                 namespaces: vec![ns.to_owned()],
+                ..ReexportSpec::default()
             };
         }
         return ReexportSpec::default();
@@ -163,19 +199,60 @@ pub(crate) fn parse_js_clause(clause: &str) -> ReexportSpec {
         bindings.sort_unstable();
         bindings.dedup();
         return ReexportSpec {
-            wildcard: false,
             bindings,
-            namespaces: Vec::new(),
+            ..ReexportSpec::default()
         };
     }
     if is_js_ident(body) {
         return ReexportSpec {
-            wildcard: false,
             bindings: vec![("default".to_owned(), body.to_owned())],
-            namespaces: Vec::new(),
+            ..ReexportSpec::default()
         };
     }
     ReexportSpec::default()
+}
+
+/// Parse the clause between JS/TS `import` and the opening quote of `from '...'`
+/// to retain default-import and namespace-import local bindings on this import edge.
+pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
+    let Some(from_at) = last_from_keyword(clause) else {
+        return ReexportSpec::default();
+    };
+    let mut body = clause[..from_at].trim();
+    if let Some(rest) = strip_leading_type(body) {
+        body = rest;
+    }
+    let mut spec = ReexportSpec::default();
+    let mut rest = body;
+    if !rest.starts_with('{') && !rest.starts_with('*') {
+        let (head, tail) = rest.split_once(',').unwrap_or((rest, ""));
+        let head = head.trim();
+        if is_js_ident(head) && head != "default" {
+            spec.import_defaults.push(head.to_owned());
+        }
+        rest = tail.trim();
+    }
+    if let Some(after_star) = rest.strip_prefix('*') {
+        if let Some(ns) = strip_leading_as(after_star.trim()).filter(|ns| is_js_ident(ns)) {
+            spec.import_namespaces.push(ns.to_owned());
+        }
+    } else if let (Some(open), Some(close)) = (rest.find('{'), rest.rfind('}'))
+        && open < close
+    {
+        for item in rest[open + 1..close].split(',') {
+            if let Some((src, alias)) = parse_js_specifier(item)
+                && src == "default"
+                && alias != "default"
+            {
+                spec.import_defaults.push(alias);
+            }
+        }
+    }
+    spec.import_defaults.sort_unstable();
+    spec.import_defaults.dedup();
+    spec.import_namespaces.sort_unstable();
+    spec.import_namespaces.dedup();
+    spec
 }
 
 fn parse_js_specifier(raw: &str) -> Option<(String, String)> {
@@ -259,9 +336,8 @@ pub(crate) fn rust_leaf_reexport(
     if is_self {
         return match alias {
             Some(ns) => ReexportSpec {
-                wildcard: false,
-                bindings: Vec::new(),
                 namespaces: vec![ns.to_owned()],
+                ..ReexportSpec::default()
             },
             None => ReexportSpec::wildcard(),
         };
@@ -274,9 +350,8 @@ pub(crate) fn rust_leaf_reexport(
     }
     let exported = alias.unwrap_or(item);
     ReexportSpec {
-        wildcard: false,
         bindings: vec![(item.to_owned(), exported.to_owned())],
-        namespaces: Vec::new(),
+        ..ReexportSpec::default()
     }
 }
 

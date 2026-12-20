@@ -462,53 +462,64 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
     );
 }
 
+const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
+    (
+        "src/def/m.ts",
+        "export default function paint() { return 1; }\n",
+    ),
+    (
+        "src/barrel/index.ts",
+        "export { default } from '../def/m';\n",
+    ),
+    (
+        "src/app/named.ts",
+        "import paint from '../barrel/index';\nexport const v = paint();\n",
+    ),
+    (
+        "src/app/ns.ts",
+        "import * as mod from '../barrel/index';\nexport const w = mod.default();\n",
+    ),
+    (
+        "src/app/multiline.ts",
+        "import * as mod from '../barrel/index';\nexport const ml = mod.\n  default();\n",
+    ),
+    (
+        "src/app/explicit_import.ts",
+        "import { default as draw } from '../barrel/index';\nexport const d = draw();\n",
+    ),
+    (
+        "src/app/multiline_import.ts",
+        "import { default\n  as draw } from '../barrel/index';\nexport const md = draw();\n",
+    ),
+    (
+        "src/app/unrelated.ts",
+        "import { other } from '../barrel/index';\nexport default other;\n",
+    ),
+    (
+        "src/other/mod.ts",
+        "export default function unrelatedFn() { return 9; }\n",
+    ),
+    (
+        "src/app/unrelated_default_import.ts",
+        "import { other } from '../barrel/index';\nimport { default as draw } from '../other/mod';\nexport const z = draw();\n",
+    ),
+    (
+        "src/ns_barrel/index.ts",
+        "export * as ns from '../def/m';\n",
+    ),
+    (
+        "src/app/ns_used.ts",
+        "import { ns } from '../ns_barrel/index';\nexport const u = ns.default();\n",
+    ),
+    (
+        "src/app/ns_unrelated.ts",
+        "import { ns } from '../ns_barrel/index';\nns.other();\nexport default 42;\n",
+    ),
+];
+
 #[test]
 fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs() -> TestResult {
-    let repo = TestRepo::build(
-        "js-default-reexport-dirs",
-        &[
-            (
-                "src/def/m.ts",
-                "export default function paint() { return 1; }\n",
-            ),
-            (
-                "src/barrel/index.ts",
-                "export { default } from '../def/m';\n",
-            ),
-            (
-                "src/app/named.ts",
-                "import paint from '../barrel/index';\nexport const v = paint();\n",
-            ),
-            (
-                "src/app/ns.ts",
-                "import * as mod from '../barrel/index';\nexport const w = mod.default();\n",
-            ),
-            (
-                "src/app/multiline.ts",
-                "import * as mod from '../barrel/index';\nexport const ml = mod.\n  default();\n",
-            ),
-            (
-                "src/app/explicit_import.ts",
-                "import { default as draw } from '../barrel/index';\nexport const d = draw();\n",
-            ),
-            (
-                "src/app/unrelated.ts",
-                "import { other } from '../barrel/index';\nexport default other;\n",
-            ),
-            (
-                "src/ns_barrel/index.ts",
-                "export * as ns from '../def/m';\n",
-            ),
-            (
-                "src/app/ns_used.ts",
-                "import { ns } from '../ns_barrel/index';\nexport const u = ns.default();\n",
-            ),
-            (
-                "src/app/ns_unrelated.ts",
-                "import { ns } from '../ns_barrel/index';\nns.other();\nexport default 42;\n",
-            ),
-        ],
-    )?;
+    let repo = TestRepo::build("js-default-reexport-dirs", DEFAULT_REEXPORT_FILES)?;
     let mut req = ImpactRequest::new(Target::Symbol("paint".into()));
     req.include_name_only = false;
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
@@ -519,6 +530,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
         "src/app/ns.ts",
         "src/app/multiline.ts",
         "src/app/explicit_import.ts",
+        "src/app/multiline_import.ts",
         "src/app/ns_used.ts",
     ];
     for consumer in expected_consumers {
@@ -550,7 +562,11 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
             found_refs.groups
         );
     }
-    for excluded in ["src/app/unrelated.ts", "src/app/ns_unrelated.ts"] {
+    for excluded in [
+        "src/app/unrelated.ts",
+        "src/app/unrelated_default_import.ts",
+        "src/app/ns_unrelated.ts",
+    ] {
         assert!(
             !impact.callers.items.iter().any(|c| c.path == excluded),
             "{excluded} must not match paint in strict impact: {:?}",

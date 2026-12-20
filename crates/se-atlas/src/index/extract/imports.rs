@@ -34,14 +34,14 @@ impl ImportCollector {
         if let Some(&at) = self.by_spelling.get(&spelling) {
             let dst = &mut self.items[at];
             dst.reexport_spec.merge(reexport_spec);
-            dst.reexport = !dst.reexport_spec.is_empty();
+            dst.reexport = dst.reexport_spec.has_reexport();
             return;
         }
         if self.items.len() >= MAX_IMPORTS {
             self.truncated = true;
             return;
         }
-        let reexport = !reexport_spec.is_empty();
+        let reexport = reexport_spec.has_reexport();
         self.by_spelling.insert(spelling.clone(), self.items.len());
         self.items.push(ImportSpec {
             spelling,
@@ -260,7 +260,7 @@ fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
             let spec = if is_export {
                 reexport::parse_js_clause(&masked[at + word.len()..quote])
             } else {
-                ReexportSpec::default()
+                reexport::parse_js_import_clause(&masked[at + word.len()..quote])
             };
             out.push(spelling.to_owned(), ImportKind::Import, spec);
         }

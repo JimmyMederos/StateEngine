@@ -102,25 +102,6 @@ pub(crate) fn scan_ref_file(
     })
 }
 
-fn is_import_default_alias(before: &str, after: &str) -> bool {
-    let as_after = after
-        .strip_prefix("as")
-        .and_then(|r| r.as_bytes().first())
-        .is_some_and(u8::is_ascii_whitespace);
-    if !as_after {
-        return false;
-    }
-    let before = before
-        .strip_suffix("type")
-        .filter(|lead| {
-            lead.as_bytes()
-                .last()
-                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b','))
-        })
-        .map_or(before, str::trim_end);
-    before.is_empty() || before.ends_with('{') || before.ends_with(',')
-}
-
 fn symbol_line(
     code: &str,
     name: &str,
@@ -134,11 +115,8 @@ fn symbol_line(
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
         let dot_member = (before.ends_with('.') && !before.ends_with(".."))
             || (before.is_empty() && prev_ended_dot);
-        if member_only {
-            let import_default = imp == Some(K::Import) && is_import_default_alias(before, after);
-            if !dot_member && !import_default {
-                continue;
-            }
+        if member_only && !dot_member {
+            continue;
         }
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {
