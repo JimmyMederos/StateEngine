@@ -206,12 +206,13 @@ fn symbol_line(
         } else {
             before
         };
+        let verified_member = !matches!(member_filter, MemberFilter::Any);
         if let Some(k) = classify_use(
             name,
             use_before,
             after,
             prev,
-            (grammar, name_only, sh),
+            (grammar, name_only, sh, verified_member),
             spec,
         ) {
             best = pick(best, k);
@@ -265,7 +266,7 @@ fn classify_use(
     before: &str,
     after: &str,
     prev: &str,
-    (grammar, name_only, shadowed): (Grammar, bool, bool),
+    (grammar, name_only, shadowed, verified_member): (Grammar, bool, bool, bool),
     spec: &RefScanSpec<'_>,
 ) -> Option<K> {
     let call = after.starts_with('(') || after.starts_with("::<") || after.starts_with("!(");
@@ -284,10 +285,9 @@ fn classify_use(
         return match (call, spec.profile) {
             (true, TargetProfile::Callable(true)) if grammar == Grammar::Rust => None,
             (true, _) => Some(K::Call),
-            (false, TargetProfile::Callable(_)) => spec
-                .expected_qualifiers
-                .contains(&norm_segment(recv))
-                .then_some(K::ValueUse),
+            (false, TargetProfile::Callable(_)) => (verified_member
+                || spec.expected_qualifiers.contains(&norm_segment(recv)))
+            .then_some(K::ValueUse),
             _ => Some(K::ValueUse),
         };
     }

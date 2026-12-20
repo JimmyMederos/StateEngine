@@ -555,6 +555,18 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/dollar_alias.ts",
         "import { default as $draw } from '../barrel/index';\nexport const d2 = $draw();\n",
     ),
+    (
+        "src/app/optional_wrap_dynamic.ts",
+        "declare const wrap: undefined | ((x: unknown) => { default(): number });\nexport async function run() { return wrap?.(await import('../barrel/index')).default(); }\n",
+    ),
+    (
+        "src/app/if_guard_dynamic.ts",
+        "export async function run(ok: boolean) { if (ok) (await import('../barrel/index')).default(); }\n",
+    ),
+    (
+        "src/app/dynamic_default_value_ref.ts",
+        "export async function run() { const paintFn = (await import('../barrel/index')).default; return paintFn; }\n",
+    ),
 ];
 
 const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
@@ -568,6 +580,8 @@ const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
     "src/app/mixed_dynamic.ts",
     "src/app/dynamic_ns_used.ts",
     "src/app/multiline_dynamic_default.ts",
+    "src/app/if_guard_dynamic.ts",
+    "src/app/dynamic_default_value_ref.ts",
     "src/app/dollar_alias.ts",
 ];
 
@@ -580,6 +594,7 @@ const EXCLUDED_DEFAULT_CONSUMERS: &[&str] = &[
     "src/app/dynamic_ns_other.ts",
     "src/app/dynamic_other_default.ts",
     "src/app/wrap_dynamic_default.ts",
+    "src/app/optional_wrap_dynamic.ts",
 ];
 
 #[test]

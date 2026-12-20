@@ -409,20 +409,22 @@ fn is_grouping_paren(before_open: &str) -> bool {
     let Some(last) = trimmed.chars().next_back() else {
         return true;
     };
-    if matches!(last, ')' | ']' | '\'' | '"' | '`') {
+    if last == ')' {
+        return is_control_header_close(trimmed);
+    }
+    if matches!(last, ']' | '\'' | '"' | '`' | '.') {
         return false;
     }
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    if !is_id(last) {
-        return true;
+    if last == '>'
+        && !trimmed.ends_with("=>")
+        && !trimmed.ends_with(">>")
+        && is_ts_type_args(trimmed)
+    {
+        return false;
     }
-    let at = trimmed
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !is_id(*c))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    let word = &trimmed[at..];
-    let after_dot = trimmed[..at].trim_end().ends_with('.');
+    let Some((word, after_dot)) = trailing_word(trimmed) else {
+        return true;
+    };
     !after_dot
         && matches!(
             word,
@@ -441,6 +443,79 @@ fn is_grouping_paren(before_open: &str) -> bool {
                 | "do"
                 | "new"
         )
+}
+
+fn trailing_word(trimmed: &str) -> Option<(&str, bool)> {
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    if !trimmed.chars().next_back().is_some_and(is_id) {
+        return None;
+    }
+    let at = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_id(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let after_dot = trimmed[..at].trim_end().ends_with('.');
+    Some((&trimmed[at..], after_dot))
+}
+
+fn is_control_header_close(trimmed: &str) -> bool {
+    let mut depth = 0usize;
+    let mut open_at = None;
+    for (i, b) in trimmed.bytes().enumerate().rev() {
+        match b {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_at = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open_at else {
+        return false;
+    };
+    let head = trimmed[..open].trim_end();
+    let Some((word, after_dot)) = trailing_word(head) else {
+        return false;
+    };
+    if after_dot {
+        return false;
+    }
+    if matches!(word, "if" | "while" | "for" | "with") {
+        return true;
+    }
+    if word == "await" {
+        let before_await = head[..head.len() - word.len()].trim_end();
+        return matches!(trailing_word(before_await), Some(("for", false)));
+    }
+    false
+}
+
+fn is_ts_type_args(trimmed: &str) -> bool {
+    let mut depth = 0usize;
+    let mut open_at = None;
+    for (i, b) in trimmed.bytes().enumerate().rev() {
+        match b {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    open_at = Some(i);
+                    break;
+                }
+            }
+            b';' | b'=' | b'&' | b'|' => return false,
+            _ => {}
+        }
+    }
+    let Some(open) = open_at else {
+        return false;
+    };
+    trailing_word(trimmed[..open].trim_end()).is_some()
 }
 
 fn dot_default_offset(masked: &str, pos: usize) -> Option<usize> {
