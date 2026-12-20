@@ -463,18 +463,25 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
 }
 
 #[test]
-fn js_default_reexport_preserves_declared_name_for_default_import_caller() -> TestResult {
+fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs() -> TestResult {
     let repo = TestRepo::build(
-        "js-default-reexport-name",
+        "js-default-reexport-dirs",
         &[
             (
-                "src/m.ts",
+                "src/def/m.ts",
                 "export default function paint() { return 1; }\n",
             ),
-            ("src/barrel.ts", "export { default } from './m';\n"),
             (
-                "src/consumer.ts",
-                "import paint from './barrel';\nexport const v = paint();\n",
+                "src/barrel/index.ts",
+                "export { default } from '../def/m';\n",
+            ),
+            (
+                "src/app/named.ts",
+                "import paint from '../barrel/index';\nexport const v = paint();\n",
+            ),
+            (
+                "src/app/ns.ts",
+                "import * as mod from '../barrel/index';\nexport const w = mod.default();\n",
             ),
         ],
     )?;
@@ -483,15 +490,17 @@ fn js_default_reexport_preserves_declared_name_for_default_import_caller() -> Te
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
         return Err("expected found impact".into());
     };
-    assert!(
-        impact
-            .callers
-            .items
-            .iter()
-            .any(|c| c.path == "src/consumer.ts" && c.via == CallerVia::Imports),
-        "strict impact missed default re-export caller: {:?}",
-        impact.callers.items
-    );
+    for consumer in ["src/app/named.ts", "src/app/ns.ts"] {
+        assert!(
+            impact
+                .callers
+                .items
+                .iter()
+                .any(|c| c.path == consumer && c.via == CallerVia::Imports),
+            "strict impact missed {consumer}: {:?}",
+            impact.callers.items
+        );
+    }
     let Answer::Found(found_refs) = refs(
         &repo.reader()?,
         &repo.root,
@@ -500,19 +509,21 @@ fn js_default_reexport_preserves_declared_name_for_default_import_caller() -> Te
     else {
         return Err("expected found refs".into());
     };
-    assert!(
-        found_refs
-            .groups
-            .iter()
-            .any(|g| { g.path == "src/consumer.ts" && g.accuracy == RefAccuracy::ImportedFile }),
-        "refs missed default re-export caller: {:?}",
-        found_refs.groups
-    );
+    for consumer in ["src/app/named.ts", "src/app/ns.ts"] {
+        assert!(
+            found_refs
+                .groups
+                .iter()
+                .any(|g| g.path == consumer && g.accuracy == RefAccuracy::ImportedFile),
+            "refs missed {consumer}: {:?}",
+            found_refs.groups
+        );
+    }
     Ok(())
 }
 
 #[test]
-fn large_exported_js_function_does_not_mark_file_truncated() {
+fn large_exported_js_function_not_truncated_and_adjacent_type_brace_reexport_kept() -> TestResult {
     let mut body = String::from("export function bigExport() {\n");
     for i in 0..200 {
         body.push_str(&format!(
@@ -528,4 +539,12 @@ fn large_exported_js_function_does_not_mark_file_truncated() {
         "ordinary >4 KiB exported function must not set TRUNCATED: {}",
         ex.flags
     );
+    let ex_adj = extract("src/adj.ts", b"export type{Foo} from './m';\n", false);
+    assert_eq!(ex_adj.imports.len(), 1, "{:?}", ex_adj.imports);
+    assert_eq!(ex_adj.imports[0].spelling, "./m");
+    assert_eq!(
+        ex_adj.imports[0].reexport_spec.bindings,
+        vec![("Foo".to_owned(), "Foo".to_owned())]
+    );
+    Ok(())
 }

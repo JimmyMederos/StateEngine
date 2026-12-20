@@ -180,6 +180,8 @@ const MAX_REEXPORT_FILES: usize = 256;
 const MAX_REEXPORT_STATES: usize = 2_048;
 /// Default cap on distinct importer files materialized by one traversal.
 pub(crate) const MAX_IMPORTER_FILES: usize = 10_000;
+/// Cap on aggregate `(file, SymbolMatch)` entries materialized by `symbol_importers`.
+const MAX_SYMBOL_MATCHES: usize = 20_000;
 
 /// Producer-side limits for reverse-import traversals.
 #[derive(Clone, Copy)]
@@ -388,6 +390,7 @@ pub(crate) fn symbol_importers(
         .prepare_cached("SELECT path FROM files WHERE id=?1")?;
     let initial = initial_bindings(snapshot, target, symbol)?;
     let mut all: BTreeMap<i64, BTreeSet<SymbolMatch>> = BTreeMap::new();
+    let mut total_matches = 0usize;
     let mut visited_states: HashSet<(i64, ExportedBinding)> = initial
         .iter()
         .cloned()
@@ -424,12 +427,18 @@ pub(crate) fn symbol_importers(
                     break 'hops;
                 }
                 let (file, spelling, kind, is_reexport, raw_names) = row?;
-                if file != target && !bounds.exclude.is_some_and(|ex| ex.contains(&file)) {
-                    if !all.contains_key(&file) && all.len() >= bounds.max_files {
-                        stop.truncated = true;
-                        break 'hops;
-                    }
-                    all.entry(file).or_default().insert(state.as_match());
+                if file != target
+                    && !bounds.exclude.is_some_and(|ex| ex.contains(&file))
+                    && !record_symbol_match(
+                        &mut all,
+                        &mut total_matches,
+                        file,
+                        state.as_match(),
+                        bounds.max_files,
+                    )
+                {
+                    stop.truncated = true;
+                    break 'hops;
                 }
                 if !is_reexport || kind != import_kind {
                     continue;
@@ -464,6 +473,33 @@ pub(crate) fn symbol_importers(
         frontier = next;
     }
     Ok((all, stop))
+}
+
+fn record_symbol_match(
+    all: &mut BTreeMap<i64, BTreeSet<SymbolMatch>>,
+    total_matches: &mut usize,
+    file: i64,
+    sym_match: SymbolMatch,
+    max_files: usize,
+) -> bool {
+    let at_file_cap = all.len() >= max_files;
+    let entry = match all.entry(file) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            if at_file_cap || *total_matches >= MAX_SYMBOL_MATCHES {
+                return false;
+            }
+            slot.insert(BTreeSet::new())
+        }
+        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+    };
+    if !entry.contains(&sym_match) {
+        if *total_matches >= MAX_SYMBOL_MATCHES {
+            return false;
+        }
+        entry.insert(sym_match);
+        *total_matches += 1;
+    }
+    true
 }
 
 fn initial_bindings(
@@ -524,14 +560,23 @@ fn forwarded_bindings(
             }
             for (src, alias) in &spec.bindings {
                 if (!*is_default && src == name) || (*is_default && src == "default") {
-                    out.push(ExportedBinding::Direct {
-                        name: if alias == "default" {
-                            name.clone()
-                        } else {
-                            alias.clone()
-                        },
-                        is_default: alias == "default",
-                    });
+                    if alias == "default" {
+                        out.push(ExportedBinding::Direct {
+                            name: name.clone(),
+                            is_default: true,
+                        });
+                        if name != "default" {
+                            out.push(ExportedBinding::Direct {
+                                name: "default".to_owned(),
+                                is_default: true,
+                            });
+                        }
+                    } else {
+                        out.push(ExportedBinding::Direct {
+                            name: alias.clone(),
+                            is_default: false,
+                        });
+                    }
                 }
             }
             for ns in &spec.namespaces {

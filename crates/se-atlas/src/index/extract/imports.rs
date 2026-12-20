@@ -228,16 +228,9 @@ fn from_keyword(rest: &str, i: usize) -> bool {
 }
 
 fn is_js_reexport_start(after: &str) -> bool {
-    let rest = if let Some(tail) = after.strip_prefix("type") {
-        let Some(first) = tail.as_bytes().first() else {
-            return false;
-        };
-        if !first.is_ascii_whitespace() {
-            return false;
-        }
-        tail.trim_start()
-    } else {
-        after
+    let rest = match after.strip_prefix("type") {
+        Some(tail) => tail.trim_start(),
+        None => after,
     };
     rest.starts_with('*') || rest.starts_with('{')
 }
