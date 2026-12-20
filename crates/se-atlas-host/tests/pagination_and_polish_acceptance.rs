@@ -10,12 +10,16 @@ use se_atlas::index::{
     store::{BuildOptions, Reader, Store, StoreIdentity},
 };
 use se_atlas::query::{Answer as Found, Target, refs::RefsRequest};
+use se_atlas::{
+    render::{self, HITS_PER_FILE},
+    search::Signal,
+};
 use se_types::{
     Cursor, Detail, Page, Read, SeError, StopReason,
     code::{
         Accuracy, AtlasCursor, AtlasTarget, AtlasText as _, ChangeBaseline, CodeChange,
-        CoverageReason, ImpactQuery, IndexState, OutlineQuery, QueryBudget, ReferenceHit,
-        RefsQuery, RelativePath, SearchScope,
+        CoverageReason, FindQuery, HitTarget, ImpactQuery, IndexState, OutlineQuery, QueryBudget,
+        ReferenceHit, RefsQuery, RelativePath, SearchKind, SearchResults, SearchScope,
     },
 };
 use std::collections::BTreeSet;
@@ -643,6 +647,354 @@ fn impact_imported_file_accuracy_and_deadline_stop_reason() -> TestResult {
             .reasons
             .contains(&CoverageReason::TimeLimit)
     );
+
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A code hit's path, first line and signal.
+type Place = (String, u32, Signal);
+
+/// Each code hit's place, in page order.
+fn signal_places(results: &SearchResults) -> Vec<Place> {
+    results
+        .page
+        .items()
+        .iter()
+        .filter_map(|hit| match &hit.target {
+            HitTarget::Code(code) => Some((
+                code.pointer.path.as_str().to_owned(),
+                code.pointer.span.map_or(0, |span| span.start.line),
+                Signal::of(code.pointer.path.as_str(), code.kind.is_some()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A definition, production callers, a file of six hits, a line of hostile
+/// text, a test, a docs example and a Markdown guide, all naming one word.
+fn start_signal_root() -> Result<LiveRoot, Box<dyn std::error::Error>> {
+    let noisy: String = std::iter::once("pub fn noisy() {\n".to_owned())
+        .chain((1..=6).map(|n| format!("    let v{n} = frobnicate();\n")))
+        .chain(std::iter::once("}\n".to_owned()))
+        .collect();
+    let live = LiveRoot::start(
+        "find-signal",
+        &[
+            ("guide.md", "Call frobnicate to get seven.\n"),
+            ("docs/example.rs", "fn main() {\n    frobnicate();\n}\n"),
+            (
+                "tests/widget_test.rs",
+                "#[test]\nfn calls_frobnicate() {\n    assert_eq!(frobnicate(), 7);\n}\n",
+            ),
+            ("src/noisy.rs", &noisy),
+            (
+                "src/hostile.rs",
+                "pub fn hostile() {\n    frobnicate(); \"\u{1b}[31m\u{202e}\u{200b}\u{e9}\"\n}\n",
+            ),
+            (
+                "src/user.rs",
+                "pub fn caller() -> u32 {\n    frobnicate()\n}\n",
+            ),
+            ("src/widget.rs", "pub fn frobnicate() -> u32 {\n    7\n}\n"),
+        ],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    Ok(live)
+}
+
+fn signal_query(max_results: u16, next: Option<AtlasCursor>) -> se_types::Result<FindQuery> {
+    let budget = QueryBudget {
+        max_results,
+        max_bytes: 65_536,
+        work: Duration::from_millis(250),
+    }
+    .checked()?;
+    find_query(SearchKind::All, "frobnicate", budget, next)
+}
+
+/// Follow each printed `more: --cursor` two hits at a time to the last page.
+fn walk_signal_pages(
+    live: &LiveRoot,
+    most: usize,
+) -> Result<Vec<Place>, Box<dyn std::error::Error>> {
+    let (mut paged, mut cursor) = (Vec::new(), None);
+    for _ in 0..most {
+        let answer = live
+            .root()?
+            .find(&signal_query(2, cursor.take())?, &DenyAllRecords)?;
+        let text = render::search(&answer, 65_536, false)?;
+        let page = present(answer.data)?;
+        paged.extend(signal_places(&page));
+        let Some(next) = page.page.next().map(cursor_to_atlas).transpose()? else {
+            assert!(!text.contains("more:"), "{text}");
+            return Ok(paged);
+        };
+        let footer = format!("\nmore: --cursor {}\n", next.as_str());
+        assert!(text.contains(&footer), "{text}");
+        cursor = Some(next);
+    }
+    Err(format!("paging did not end within {most} pages: {paged:?}").into())
+}
+
+/// Each path once as a header, at most [`HITS_PER_FILE`] entries, the rest
+/// counted, and untrusted text escaped.
+fn assert_grouped(rendered: &str) -> TestResult {
+    let lines: Vec<&str> = rendered.lines().collect();
+    assert_eq!(lines.first(), Some(&"src/widget.rs"), "{rendered}");
+    let entry = lines.get(1).copied().unwrap_or_default();
+    assert!(entry.starts_with("  L1"), "{rendered}");
+    let noisy = |line: &str| line == "src/noisy.rs";
+    assert_eq!(
+        lines.iter().filter(|line| noisy(line)).count(),
+        1,
+        "{rendered}"
+    );
+    assert!(!rendered.contains("src/noisy.rs:"), "{rendered}");
+    let header = lines.iter().position(|line| noisy(line));
+    let header = header.ok_or_else(|| format!("no noisy header: {rendered}"))?;
+    let group: Vec<&str> = lines
+        .iter()
+        .skip(header + 1)
+        .take_while(|line| line.starts_with("  "))
+        .copied()
+        .collect();
+    assert_eq!(group.len(), HITS_PER_FILE + 1, "{rendered}");
+    assert_eq!(
+        group.last(),
+        Some(&"  (+3 more in this file; narrow with --in src/noisy.rs)"),
+        "{rendered}"
+    );
+    for raw in ['\u{1b}', '\u{202e}', '\u{200b}'] {
+        assert!(
+            !rendered.contains(raw),
+            "{raw:?} reached the terminal: {rendered}"
+        );
+    }
+    let escaped = "\\u{1b}[31m\\u{202e}\\u{200b}\u{e9}";
+    assert!(rendered.contains(escaped), "{rendered}");
+    Ok(())
+}
+
+#[test]
+fn find_ranks_by_signal_pages_in_that_order_and_renders_grouped() -> TestResult {
+    let mut live = start_signal_root()?;
+    // One page holds every hit: the definition first, then each signal in turn.
+    let answer = live
+        .root()?
+        .find(&signal_query(50, None)?, &DenyAllRecords)?;
+    let rendered = render::search(&answer, 65_536, false)?;
+    let explained = render::search(&answer, 65_536, true)?;
+    let whole = signal_places(&present(answer.data)?);
+    let definition = ("src/widget.rs".to_owned(), 1, Signal::Definition);
+    assert_eq!(whole.first(), Some(&definition), "{whole:?}");
+    let ordered = whole.windows(2).all(|pair| pair[0].2 <= pair[1].2);
+    assert!(ordered, "{whole:?}");
+    for signal in [Signal::Source, Signal::Test, Signal::Docs] {
+        let present = whole.iter().any(|place| place.2 == signal);
+        assert!(present, "{signal:?}: {whole:?}");
+    }
+    let unique: BTreeSet<_> = whole.iter().map(|place| (&place.0, place.1)).collect();
+    assert_eq!(unique.len(), whole.len(), "{whole:?}");
+    let noisy_hits = whole.iter().filter(|place| place.0 == "src/noisy.rs");
+    assert_eq!(noisy_hits.count(), 6, "{whole:?}");
+    assert!(!rendered.contains("more:"), "{rendered}");
+
+    // Two hits a page, following each printed cursor, replays the same order.
+    let paged = walk_signal_pages(&live, whole.len())?;
+    assert_eq!(paged, whole, "pages must replay the one-page order exactly");
+
+    assert_grouped(&rendered)?;
+    let signal = explained.contains(" · signal definition · evidence 100");
+    assert!(signal, "{explained}");
+    let order = explained
+        .contains("order: live edits (by signal), then indexed (terms matched, typo-free, signal:");
+    assert!(order, "{explained}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> TestResult {
+    let mut live = start_signal_root()?;
+    // Legacy v5 unversioned cursor and mismatched version cursor must be refused.
+    for stale in ["f1", "fv5_1-"] {
+        let bad = signal_query(2, Some(AtlasCursor::new(stale)?))?;
+        let Err(err) = live.root()?.find(&bad, &DenyAllRecords) else {
+            return Err(format!("stale or unversioned cursor {stale} must fail").into());
+        };
+        assert!(
+            err.to_string().contains("without it"),
+            "stale cursor {stale} should instruct restart: {err}"
+        );
+    }
+
+    // Following `--in src/noisy.rs` reveals all 6 hits in both compact and --full modes.
+    for full in [false, true] {
+        let mut narrowed = signal_query(50, None)?;
+        narrowed.full = full;
+        narrowed.scope.paths = vec![se_types::code::RelativePath::new("src/noisy.rs")?];
+        let answer = live.root()?.find(&narrowed, &DenyAllRecords)?;
+        let rendered = render::search(&answer, 65_536, false)?;
+        let entries = rendered
+            .lines()
+            .filter(|line| line.starts_with("  L"))
+            .count();
+        assert_eq!(entries, 6, "full={full}: {rendered}");
+        assert!(
+            !rendered.contains("more in this file"),
+            "full={full}: {rendered}"
+        );
+    }
+
+    // Empty explain must not print rank_version: 0.
+    let empty_q = find_query(
+        SearchKind::All,
+        "zzzz_no_such_symbol_anywhere",
+        budget(10, 16_384)?,
+        None,
+    )?;
+    let empty_ans = live.root()?.find(&empty_q, &DenyAllRecords)?;
+    let empty_explain = render::search(&empty_ans, 16_384, true)?;
+    assert!(
+        empty_explain.contains("rank_version: none (0 hits)"),
+        "{empty_explain}"
+    );
+    assert!(
+        !empty_explain.contains("rank_version: 0"),
+        "{empty_explain}"
+    );
+
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn escaped_full_body_and_previews_respect_12kib_ceiling() -> TestResult {
+    let hostile = format!(
+        "pub fn zwsp_target() {{ /* {} */ }}\n",
+        "\u{200b}".repeat(1600)
+    );
+    let del_lines: String = (0..10)
+        .map(|i| {
+            format!(
+                "pub fn del_target_{i}() {{ /* {} */ }}\n",
+                "\u{007f}".repeat(300)
+            )
+        })
+        .collect();
+    let mut live = LiveRoot::start(
+        "full-escape-ceiling",
+        &[
+            ("src/hostile.rs", &hostile),
+            ("src/del.rs", &del_lines),
+            ("src/a.rs", "pub fn quartz_aa1() {}\n"),
+        ],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    for term in ["zwsp_target", "del_target"] {
+        let mut q = find_query(SearchKind::All, term, budget(10, 16_384)?, None)?;
+        q.full = true;
+        let ans = live.root()?.find(&q, &DenyAllRecords)?;
+        let rendered = render::search(&ans, 16_384, false)?;
+        assert!(rendered.len() <= 12 * 1024, "{term} len={}", rendered.len());
+        let res = present(ans.data)?;
+        assert!(
+            usize::from(res.bodies_omitted) <= res.page.items().len(),
+            "{term}: omitted {} exceeds accepted hits {}",
+            res.bodies_omitted,
+            res.page.items().len()
+        );
+    }
+
+    // Synthetic checks: render::search refuses --full > 12 KiB both with an escaped body
+    // and when every body is omitted (value.full == true) with escaped previews > 12 KiB.
+    let mut small_full = find_query(SearchKind::All, "quartz_aa1", budget(10, 16_384)?, None)?;
+    small_full.full = true;
+    let small_ans = live.root()?.find(&small_full, &DenyAllRecords)?;
+    if let se_types::Read::Present { value } = &small_ans.data {
+        let mut items = value.page.items().to_vec();
+        let body = items
+            .first_mut()
+            .and_then(|hit| hit.body.as_mut())
+            .ok_or("expected full body on small hit")?;
+        body.text = "\u{200b}".repeat(1600);
+        let mut synthetic_value = value.clone();
+        synthetic_value.page = se_types::Page::new(items, value.page.window().clone(), None)?;
+        let mut synthetic = small_ans.clone();
+        synthetic.data = se_types::Read::Present {
+            value: synthetic_value,
+        };
+        assert!(render::search(&synthetic, 16_384, false).is_err());
+
+        let mut preview_items = value.page.items().to_vec();
+        if let Some(hit) = preview_items.first_mut() {
+            hit.body = None;
+            if let se_types::code::HitTarget::Code(ref mut code) = hit.target {
+                code.name = "\u{007f}".repeat(2500);
+            }
+        }
+        let mut full_no_body = value.clone();
+        full_no_body.full = true;
+        full_no_body.bodies_omitted = 1;
+        full_no_body.page = se_types::Page::new(preview_items, value.page.window().clone(), None)?;
+        let mut synthetic_preview = small_ans.clone();
+        synthetic_preview.data = se_types::Read::Present {
+            value: full_no_body,
+        };
+        assert!(render::search(&synthetic_preview, 16_384, false).is_err());
+    }
+
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn near_miss_spelling_suggestions_paginate_and_explain_honestly() -> TestResult {
+    let mut live = LiveRoot::start(
+        "near-miss-guesses",
+        &[
+            ("src/a.rs", "pub fn quartz_aa1() {}\n"),
+            ("src/b.rs", "pub fn quartz_bb1() {}\n"),
+            ("src/c.rs", "pub fn quartz_cc1() {}\n"),
+        ],
+    )?;
+    let _ = wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    // Distance 3 > band 2 (len 9) triggers near-miss spelling suggestions (not fuzzy matches).
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    for _ in 0..5 {
+        let q = find_query(
+            SearchKind::All,
+            "quartz_zz9",
+            budget(1, 16_384)?,
+            cursor.take(),
+        )?;
+        let ans = live.root()?.find(&q, &DenyAllRecords)?;
+        let explained = render::search(&ans, 16_384, true)?;
+        assert!(
+            explained.contains("order: near-match spelling suggestions (did you mean)"),
+            "{explained}"
+        );
+        let res = present(ans.data)?;
+        assert_eq!(
+            res.fallback_from,
+            Some(se_types::code::SearchMode::Exact),
+            "expected near-miss suggestion fallback"
+        );
+        for hit in res.page.items() {
+            if let se_types::code::HitTarget::Code(code) = &hit.target {
+                seen.push(code.name.clone());
+            }
+        }
+        let Some(next) = res.page.next().map(cursor_to_atlas).transpose()? else {
+            break;
+        };
+        cursor = Some(next);
+    }
+    let unique: BTreeSet<_> = seen.iter().collect();
+    assert!(seen.len() >= 2, "expected multiple guesses: {seen:?}");
+    assert_eq!(unique.len(), seen.len(), "guesses repeated: {seen:?}");
+    assert!(cursor.is_none(), "guess pagination did not terminate");
 
     live.stop(STOP_TIMEOUT)
 }

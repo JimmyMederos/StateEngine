@@ -916,3 +916,35 @@ fn replaced_leaves_and_symlinks_leak_nothing_on_unix() -> TestResult {
     assert_no_leak(&outcome, "after re-index");
     Ok(())
 }
+
+#[test]
+fn signal_puts_definitions_then_source_then_tests_then_docs() {
+    use se_atlas::search::Signal;
+    for (path, definition, expected) in [
+        ("src/lib.rs", true, Signal::Definition),
+        ("src/lib.rs", false, Signal::Source),
+        ("src/contest.rs", false, Signal::Source),
+        ("spec/widget.rb", true, Signal::Test),
+        ("lib/widget_spec.rb", true, Signal::Test),
+        ("python/conftest.py", true, Signal::Test),
+        ("java/WidgetTest.java", true, Signal::Test),
+        ("tests/fixtures/spec_case.rb", true, Signal::Docs),
+        ("src/latest_version.rs", true, Signal::Definition),
+        ("tests/api.rs", true, Signal::Test),
+        ("pkg/store_test.go", false, Signal::Test),
+        ("web/app.test.ts", false, Signal::Test),
+        ("web/app.spec.js", false, Signal::Test),
+        ("web/__tests__/app.js", false, Signal::Test),
+        ("py/test_app.py", false, Signal::Test),
+        ("src/walk/tests.rs", false, Signal::Test),
+        ("docs/guide.rs", true, Signal::Docs),
+        ("README.md", false, Signal::Docs),
+        ("NOTES.TXT", false, Signal::Docs),
+        ("tests/fixtures/input.rs", false, Signal::Docs),
+        ("Docs\\api.rs", false, Signal::Docs),
+    ] {
+        assert_eq!(Signal::of(path, definition), expected, "{path}");
+    }
+    assert!(Signal::Definition < Signal::Source);
+    assert!(Signal::Source < Signal::Test && Signal::Test < Signal::Docs);
+}

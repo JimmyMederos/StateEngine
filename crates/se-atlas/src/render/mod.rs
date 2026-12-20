@@ -2,27 +2,21 @@
 mod pages;
 mod pointer;
 use crate::errors::{AtlasResult, capacity};
+use crate::search::Signal;
 pub use pages::{INSPECT_HEADING, changes, fit_impact, impact, inspect, outline, refs};
-use pointer::{location, pointer};
-use se_types::{Read, code::*};
+use pointer::{extent, location, pointer};
+use se_types::{Read, code::*, terminal};
+/// Hits shown under one file; the rest of that file's hits on the page are
+/// counted, so one noisy file cannot fill the screen.
+pub const HITS_PER_FILE: usize = 3;
+/// One line of untrusted text: controls, BiDi and invisible characters escaped.
 pub fn escape(text: &str) -> String {
-    escape_with(text, false)
+    terminal::line(text).into_owned()
 }
-/// `--full` source keeps its lines and tabs (CRLF read as LF); ANSI escape and
-/// every other C0/C1 control are still shown escaped, never sent to a terminal.
+/// `--full` source keeps its lines and tabs (CRLF read as LF); every other
+/// control, BiDi and invisible character is still shown escaped.
 pub fn escape_body(text: &str) -> String {
-    escape_with(&text.replace("\r\n", "\n"), true)
-}
-fn escape_with(text: &str, lines: bool) -> String {
-    let mut output = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' | '\t' if lines => output.push(c),
-            c if c.is_control() => output.extend(c.escape_default()),
-            c => output.push(c),
-        }
-    }
-    output
+    terminal::text(&text.replace("\r\n", "\n")).into_owned()
 }
 pub fn search(
     answer: &Answer<Read<SearchResults>>,
@@ -46,28 +40,9 @@ pub fn search(
                 )),
                 None => (),
             }
-            let mut bodies = 0;
-            for hit in value.page.items() {
-                output.push_str(&hit_line(hit));
-                output.push('\n');
-                if let Some(body) = &hit.body {
-                    bodies += body.text.len();
-                    if bodies > 12 * 1024 {
-                        return Err(capacity(
-                            "Atlas full-body response",
-                            bodies as u64,
-                            12 * 1024,
-                        ));
-                    }
-                    output.push_str(&escape_body(&body.text));
-                    output.push('\n');
-                    if !body.complete {
-                        output.push_str("[body incomplete]\n");
-                    }
-                }
-            }
+            grouped(value.page.items(), explain, &mut output)?;
             if let Some(next) = value.page.next() {
-                output.push_str(&format!("more: {}\n", next.as_str()));
+                output.push_str(&more(next.as_str()));
             }
             if !value.page.window().complete() && !value.page.items().is_empty() {
                 output.push_str("[partial; inspect coverage or narrow the query]\n");
@@ -82,11 +57,7 @@ pub fn search(
                 output.push_str(&format!("[text: {} files scanned; skipped {} binary, {} non-UTF-8, {} oversized, {} changed, {} unavailable; {} matches omitted]\n",stats.scanned_files,stats.binary_files,stats.non_utf8_files,stats.oversized_files,stats.changed_files,stats.unavailable_files,stats.omitted_matches));
             }
             if explain {
-                output.push_str(&format!(
-                    "rank_version: {}; truncated candidates: {:?}\n",
-                    value.page.items().first().map_or(0, |h| h.rank_version),
-                    value.truncated_candidates
-                ));
+                output.push_str(&explain_summary(value));
             }
         }
         Read::Absent { checked } => output.push_str(&format!("absent: {}\n", escape(checked))),
@@ -98,33 +69,170 @@ pub fn search(
         )),
     }
     output.push_str(&footer(&answer.index));
-    if output.len() > max_bytes {
+    let full = matches!(
+        &answer.data,
+        Read::Present { value }
+            if value.full || value.page.items().iter().any(|h| h.body.is_some())
+    );
+    let limit = if full {
+        max_bytes.min(12 * 1024)
+    } else {
+        max_bytes
+    };
+    if output.len() > limit {
         return Err(capacity(
-            "Atlas compact response bytes",
+            if full {
+                "Atlas full-body response"
+            } else {
+                "Atlas compact response bytes"
+            },
             output.len() as u64,
-            max_bytes as u64,
+            limit as u64,
         ));
     }
     Ok(output)
 }
+
+fn explain_summary(value: &SearchResults) -> String {
+    let items = value.page.items();
+    let Some(first) = items.first() else {
+        return format!(
+            "rank_version: none (0 hits); truncated candidates: {:?}\n",
+            value.truncated_candidates
+        );
+    };
+    let has_code = items
+        .iter()
+        .any(|hit| matches!(hit.target, HitTarget::Code(_)));
+    let has_records = items
+        .iter()
+        .any(|hit| !matches!(hit.target, HitTarget::Code(_)));
+    let order = if value.fallback_from.is_some()
+        && matches!(value.mode, SearchMode::Broad | SearchMode::Related)
+    {
+        "near-match spelling suggestions (did you mean)"
+    } else {
+        match (has_code, has_records) {
+            (true, false) => {
+                "live edits (by signal), then indexed (terms matched, typo-free, signal: definition > source > test > docs, score, path, line)"
+            }
+            (false, true) => "newest first (occurred_unix_ms desc)",
+            _ => {
+                "live edits, indexed code (terms matched, typo-free, signal: definition > source > test > docs, score, path, line), records (newest first)"
+            }
+        }
+    };
+    format!(
+        "rank_version: {}; order: {order}; truncated candidates: {:?}\n",
+        first.rank_version, value.truncated_candidates
+    )
+}
+
+/// The continuation line: the flag and token to repeat the same command with.
+fn more(cursor: &str) -> String {
+    format!("more: --cursor {}\n", escape(cursor))
+}
+/// Code hits under one header per file, in the order each file first ranks,
+/// at most [`HITS_PER_FILE`] each; records and commits keep their own lines.
+fn grouped(hits: &[SearchHit], explain: bool, output: &mut String) -> AtlasResult<()> {
+    let mut groups: Vec<(Option<&str>, Vec<&SearchHit>)> = Vec::new();
+    for hit in hits {
+        let path = match &hit.target {
+            HitTarget::Code(code) => Some(code.pointer.path.as_str()),
+            HitTarget::Record(_) | HitTarget::Commit(_) => None,
+        };
+        match groups
+            .iter_mut()
+            .find(|(known, _)| path.is_some() && *known == path)
+        {
+            Some((_, members)) => members.push(hit),
+            None => groups.push((path, vec![hit])),
+        }
+    }
+    let single_file = groups.iter().filter(|(path, _)| path.is_some()).count() == 1;
+    let per_file = if single_file {
+        usize::MAX
+    } else {
+        HITS_PER_FILE
+    };
+    let mut bodies = 0;
+    for (path, members) in &groups {
+        if let Some(path) = path {
+            output.push_str(&format!("{}\n", escape(path)));
+        }
+        for hit in members.iter().take(per_file) {
+            let indent = if path.is_some() { "  " } else { "" };
+            let line = format!("{} · {}", target(hit, path.is_none()), reason(hit));
+            output.push_str(&format!("{indent}{line}{}\n", explained(hit, explain)));
+            if let Some(body) = &hit.body {
+                let escaped = escape_body(&body.text);
+                bodies += escaped.len();
+                if bodies > 12 * 1024 {
+                    return Err(capacity(
+                        "Atlas full-body response",
+                        bodies as u64,
+                        12 * 1024,
+                    ));
+                }
+                output.push_str(&escaped);
+                output.push('\n');
+                if !body.complete {
+                    output.push_str("[body incomplete]\n");
+                }
+            }
+        }
+        let hidden = members.len().saturating_sub(per_file);
+        if let Some(path) = path
+            && hidden > 0
+        {
+            output.push_str(&format!(
+                "  (+{hidden} more in this file; narrow with --in {})\n",
+                escape(path)
+            ));
+        }
+    }
+    Ok(())
+}
+/// Why a hit ranked where it did, for `--explain`.
+fn explained(hit: &SearchHit, explain: bool) -> String {
+    if !explain {
+        return String::new();
+    }
+    let signal = match &hit.target {
+        HitTarget::Code(code) => Signal::of(code.pointer.path.as_str(), code.kind.is_some()),
+        HitTarget::Record(_) | HitTarget::Commit(_) => {
+            return format!(" · evidence {}", hit.reason.match_tier);
+        }
+    };
+    format!(
+        " · signal {} · evidence {}",
+        signal.label(),
+        hit.reason.match_tier
+    )
+}
 pub fn hit_line(hit: &SearchHit) -> String {
-    let target = match &hit.target {
+    format!("{} · {}", target(hit, true), reason(hit))
+}
+/// The hit's place and name; a grouped code hit leaves its path to the header.
+fn target(hit: &SearchHit, with_path: bool) -> String {
+    let place = |code: &CodeHit| match code.pointer.span {
+        _ if with_path => location(&code.pointer.path, code.pointer.span),
+        Some(span) => format!("L{}", extent(span)),
+        None => "file".to_owned(),
+    };
+    match &hit.target {
         HitTarget::Code(code) if code.kind.is_some() => format!(
             "{} {:?} {}",
-            location(&code.pointer.path, code.pointer.span),
+            place(code),
             code.kind.unwrap_or(SymbolKind::Function),
             escape(&code.name)
         ),
         HitTarget::Code(code)
             if code.method == FindMethod::MetadataFts && code.pointer.span.is_none() =>
         {
-            location(&code.pointer.path, code.pointer.span)
+            place(code)
         }
-        HitTarget::Code(code) => format!(
-            "{} {}",
-            location(&code.pointer.path, code.pointer.span),
-            escape(&code.name)
-        ),
+        HitTarget::Code(code) => format!("{} {}", place(code), escape(&code.name)),
         HitTarget::Record(record) => format!(
             "{:?} {} \"{}\"",
             record.pointer.kind,
@@ -137,7 +245,9 @@ pub fn hit_line(hit: &SearchHit) -> String {
             escape(&commit.subject),
             commit.author_unix_ms
         ),
-    };
+    }
+}
+fn reason(hit: &SearchHit) -> String {
     let mut reason = format!("{:?}", hit.reason.mode);
     if let HitTarget::Code(code) = &hit.target {
         if code.kind.is_some() {
@@ -171,7 +281,7 @@ pub fn hit_line(hit: &SearchHit) -> String {
             SnapshotFreshness::Unknown => reason.push_str(" · unverified revision"),
         }
     }
-    format!("{target} · {reason}")
+    reason
 }
 pub fn resume(code: &ResumeCode) -> AtlasResult<String> {
     let mut output = format!("code {:?}", code.state);

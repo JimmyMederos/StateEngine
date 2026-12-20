@@ -3,12 +3,18 @@ use super::*;
 use se_types::code::*;
 fn common(c: Command) -> Command {
     c.arg(value("root").help("Registered worktree ID when the project has several"))
-        .arg(value("cursor"))
+        .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect rejects --cursor)"))
         .arg(value("limit").help(
             "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
         ))
-        .arg(value("budget").default_value("16384"))
-        .arg(toggle("explain"))
+        .arg(
+            value("budget")
+                .default_value("16384")
+                .help("Most bytes in the answer, 1024..262144 (inspect requires 8192..262144)"),
+        )
+        .arg(toggle("explain").help(
+            "For find, show each hit's signal (definition, source, test, docs) and match evidence, and the rank order",
+        ))
         .arg(
             toggle("require_complete")
                 .long("require-complete")
@@ -21,19 +27,18 @@ fn scoped(c: Command) -> Command {
             .action(ArgAction::Append)
             .help("Registered relative path; repeat up to 32 times"),
     )
-    .arg(value("language").action(ArgAction::Append).value_parser([
-        "javascript",
-        "jsx",
-        "typescript",
-        "tsx",
-        "rust",
-        "python",
-    ]))
+    .arg(
+        value("language")
+            .action(ArgAction::Append)
+            .help("Keep only files in this language; repeat for several")
+            .value_parser(["javascript", "jsx", "typescript", "tsx", "rust", "python"]),
+    )
 }
+const TARGET: &str = "A symbol name, path or path:line; --file or --symbol-id reads it as that";
 fn targeted(c: Command) -> Command {
-    c.arg(positional("target", 1, false))
-        .arg(value("path"))
-        .arg(value("container"))
+    c.arg(positional("target", 1, false).help(TARGET))
+        .arg(value("path").help("File that defines the symbol, or holds the --line position"))
+        .arg(value("container").help("Enclosing type or module that narrows the symbol name"))
         .arg(
             value("kind")
                 .help("Symbol kind, e.g. Struct or Namespace")
@@ -58,9 +63,22 @@ fn targeted(c: Command) -> Command {
                 ])
                 .conflicts_with_all(["file", "symbol_id"]),
         )
-        .arg(value("line").requires("path"))
-        .arg(value("column").requires("line").default_value("0"))
-        .arg(toggle("file").conflicts_with_all(["symbol_id", "line"]))
+        .arg(
+            value("line")
+                .requires("path")
+                .help("1-based line: the definition's start with a name, else a position"),
+        )
+        .arg(
+            value("column")
+                .requires("line")
+                .default_value("0")
+                .help("Zero-based byte column of a position lookup"),
+        )
+        .arg(
+            toggle("file")
+                .conflicts_with_all(["symbol_id", "line"])
+                .help("Treat the target as a file path and answer for the whole file"),
+        )
         .arg(
             toggle("symbol")
                 .help("Treat the target as a symbol name, not a path")
@@ -69,6 +87,7 @@ fn targeted(c: Command) -> Command {
         .arg(
             toggle("symbol_id")
                 .long("symbol-id")
+                .help("Treat the target as a 64-hex symbol ID from an earlier answer")
                 .conflicts_with_all(["file", "line"]),
         )
 }
@@ -77,18 +96,19 @@ pub(super) fn command(name: &str, c: Command) -> Command {
     match name {
         "atlas.find" => scoped(c)
             .about("Find code, text and project records; try authenticate or 'packet budget'")
-            .arg(positional("query", 1, true))
-            .arg(value("kind").default_value("all").value_parser([
+            .arg(positional("query", 1, true).help("Words, identifiers or a \"quoted phrase\"; a pattern with --regex"))
+            .arg(value("kind").default_value("all").help("What to find: code (all, code, symbol, text, path) or project records").value_parser([
                 "all", "code", "symbol", "text", "path", "message", "working", "edit",
                 "commit", "turn",
             ]))
-            .arg(value("mode").value_parser(["exact", "literal", "phrase", "broad", "related"]))
+            .arg(value("mode").help("phrase quotes the whole query; literal is the only mode --regex takes; others match automatically").value_parser(["exact", "literal", "phrase", "broad", "related"]))
             .arg(
                 value("order")
                     .default_value("relevance")
+                    .help("Reserved: hits keep their ranked order whichever value is given")
                     .value_parser(["relevance", "recency"]),
             )
-            .arg(toggle("full"))
+            .arg(toggle("full").help("Show two lines either side of each code hit (whole answer at most 12 KiB)"))
             .arg(toggle("regex").help("Match a regular expression in live source (all/code/text; automatic or literal mode)")),
         "atlas.inspect" => c
             .about("Before editing, show a file or symbol's declarations, callers, dependents, possible tests, recent edits and linked records")
@@ -102,13 +122,14 @@ pub(super) fn command(name: &str, c: Command) -> Command {
                 value("ref_kind")
                     .long("ref-kind")
                     .action(ArgAction::Append)
-                    .value_parser(["call", "type-use", "import", "export", "value-use"]),
+                    .value_parser(["call", "type-use", "import", "export", "value-use"])
+                    .help("Keep only these reference kinds; repeat for several"),
             )
-            .arg(toggle("resolved_only").long("resolved-only")),
+            .arg(toggle("resolved_only").long("resolved-only").help("Leave out name-only candidates that did not resolve")),
         "atlas.impact" => targeted(c)
             .about("Show bounded dependents, possible tests and linked records")
-            .arg(value("depth").default_value("2"))
-            .arg(toggle("include_name_only").long("include-name-only")),
+            .arg(value("depth").default_value("2").help("Dependency hops to follow, 1..3"))
+            .arg(toggle("include_name_only").long("include-name-only").help("Also follow name-only references that did not resolve")),
         "atlas.changes" => scoped(c)
             .about("Read changes since a duration (10m), ISO UTC time, commit SHA, cursor or Unix ms")
             .arg(
@@ -123,7 +144,7 @@ pub(super) fn command(name: &str, c: Command) -> Command {
             ),
         "atlas.outline" => c
             .about("Show declarations and project records linked to this file")
-            .arg(positional("path", 1, true)),
+            .arg(positional("path", 1, true).help("Registered relative path of the file")),
         _ => c,
     }
 }
