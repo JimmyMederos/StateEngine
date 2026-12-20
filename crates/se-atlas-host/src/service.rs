@@ -24,6 +24,7 @@ mod watch;
 pub(crate) mod wire;
 
 pub use filter::{Reported, classify};
+pub(crate) use read::HookEdit;
 pub use read::{HookRead, RecordCheck, STARTING};
 pub use root::{FeedReceipt, Root, RootSpec};
 pub use wire::history::retrieval as resume_retrieval;

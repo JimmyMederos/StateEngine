@@ -405,6 +405,95 @@ fn assert_edit_hidden(f: &Fixture, host: &FeedHost, root: &Root) -> Check {
     Ok(())
 }
 
+struct TestReadPort(Arc<Root>);
+
+impl AtlasReadPort for TestReadPort {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    fn summary(
+        &self,
+        _project: &ProjectId,
+        _root: Option<&se_types::code::RootId>,
+    ) -> se_types::Result<se_types::code::IndexSummary> {
+        self.0.summary()
+    }
+    fn engine(
+        &self,
+        _project: &ProjectId,
+        _root: Option<&se_types::code::RootId>,
+    ) -> se_types::Result<Arc<Root>> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A real captured edit through the production feed must produce a recent-activity
+/// heads-up for the Owner, stay silent for the editing agent (no fake linked message),
+/// and stay hidden from an unauthorized sibling agent.
+fn assert_edit_heads_up(
+    f: &Fixture,
+    host: &FeedHost,
+    root: &Arc<Root>,
+    worktree: &Path,
+    fence_scope: &RecordFeedScope,
+) -> Check {
+    let owner = se_atlas_host::atlas_runtime::read_port::AtlasOwnerPort::default();
+    owner.install(Arc::new(TestReadPort(root.clone())))?;
+    let ticket = owner.records.ticket()?;
+    if let Some(t) = ticket {
+        owner.records.mark_current(fence_scope.clone(), t)?;
+    }
+    let augment = se_core::ops::AtlasAugment {
+        target: se_core::ops::AtlasHookTarget::Edit(NativePath::from_local(
+            worktree.join(SERVICE_FILE),
+        )?),
+        root: None,
+        deadline: Some(Instant::now() + Duration::from_secs(30)),
+    };
+    let run = |scope: ReadScope| -> Result<String, Box<dyn Error>> {
+        let mut snap = host.reader.snapshot(scope.clone())?;
+        let out = se_atlas_host::atlas_hooks::owner_augment(
+            &owner,
+            ticket,
+            &augment,
+            &mut snap,
+            &scope.admission,
+        )?;
+        snap.close()?;
+        Ok(out.stdout)
+    };
+    let owner_out = run(read_scope(&f.owner_project()))?;
+    let owner_json: serde_json::Value = serde_json::from_str(&owner_out)?;
+    let owner_ctx = owner_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .ok_or("owner edit heads-up must emit additionalContext")?;
+    if !owner_ctx.contains("Atlas heads-up for src/service.rs: recent activity by ") {
+        return Err(
+            format!("owner must see recent captured-edit activity, got: {owner_ctx:?}").into(),
+        );
+    }
+    if owner_ctx.contains("linked message") {
+        return Err(
+            format!("a captured edit must not count as a linked message: {owner_ctx:?}").into(),
+        );
+    }
+    let self_out = run(f.self_scope(&f.a))?;
+    if !self_out.is_empty() {
+        return Err(format!(
+            "editing agent must not get self-activity or fake message heads-up: {self_out:?}"
+        )
+        .into());
+    }
+    let other_out = run(f.self_scope(&f.b))?;
+    if !other_out.is_empty() {
+        return Err(format!(
+            "unauthorized sibling agent must not see restricted edit: {other_out:?}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// An adopted session's hook reads as the owner, who may read every record;
 /// another agent's hook must not learn that this one exists.
 fn assert_hook_mentions(f: &Fixture, root: &Root) -> Check {
@@ -590,6 +679,7 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
     assert_edit_hidden(&f, &feed_host, &root)?;
     assert_sql(&state_dir, &fact, &f.a)?;
     assert_hook_mentions(&f, &root)?;
+    assert_edit_heads_up(&f, &feed_host, &root, &worktree, &fence_scope)?;
     root.stop(support::STOP_TIMEOUT)?;
     Ok(())
 }

@@ -22,11 +22,17 @@ pub const HOOK_HOST_BUDGET: Duration = if cfg!(windows) {
 } else {
     Duration::from_millis(50)
 };
+/// Tools naming a symbol search, a file to read or a file about to change, for
+/// managed and fresh adopted installs (an adoption upgrade keeps its entry).
+pub const HOOK_MATCHER: &str = "^(Grep|Read|Bash|exec_command|read_file|mcp__filesystem__read_file|Edit|MultiEdit|Write|edit_file|write_file|mcp__filesystem__edit_file|mcp__filesystem__write_file)$";
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub enum AtlasHookTarget {
     Symbol(QueryText),
+    /// A file about to be read.
     File(NativePath),
+    /// A file about to be changed.
+    Edit(NativePath),
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +60,7 @@ impl Validate for AtlasAugment {
                     ));
                 }
             }
-            AtlasHookTarget::File(path) => {
+            AtlasHookTarget::File(path) | AtlasHookTarget::Edit(path) => {
                 if !path.to_local()?.is_absolute() {
                     return Err(SeError::invalid(
                         "Atlas hook file",

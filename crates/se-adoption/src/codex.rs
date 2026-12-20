@@ -129,7 +129,7 @@ pub fn hooks(executable: &Path, home: &Path, atlas: bool) -> Result<Vec<(String,
         }]})));
     }
     if atlas {
-        entries.push(("PreToolUse".into(), json!({"matcher":super::settings::ATLAS_MATCHER, "hooks":[{
+        entries.push(("PreToolUse".into(), json!({"matcher":se_core::ops::atlas_hook::HOOK_MATCHER, "hooks":[{
             "type":"command",
             "command":format!("{} --stateengine-private-atlas-hook {} codex", quoted(executable), quoted(home)),
             "commandWindows":format!("& {} '--stateengine-private-atlas-hook' {} 'codex'", windows_quoted(executable), windows_quoted(home)),

@@ -60,6 +60,15 @@ fn augment_v5<R: Snapshot>(
     match &input.target {
         AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted, &hook),
         AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted, &hook),
+        AtlasHookTarget::Edit(path) => {
+            let Some(relative) = relative(&engine, &path.to_local()?) else {
+                return Ok(None);
+            };
+            let Some(found) = engine.hook_edit(&relative, &hook)? else {
+                return Ok(None);
+            };
+            Ok(edit::heads_up(&found, counted, edit::now_ms()).and_then(|t| encode(&t)))
+        }
     }
 }
 
@@ -79,7 +88,11 @@ fn encode(text: &str) -> Option<String> {
 fn shown(value: &str) -> std::borrow::Cow<'_, str> {
     se_types::terminal::line(value)
 }
+/// Append one line unless it repeats a line already given or overflows.
 fn add(text: &mut String, line: String) {
+    if text.lines().any(|given| given == line) {
+        return;
+    }
     let next = format!("{text}\n{line}");
     if encode(&next).is_some() {
         *text = next;
@@ -108,19 +121,31 @@ fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<O
     }
     Ok(encode(&text))
 }
+/// The root-relative, `/`-separated spelling of a path inside the root.
+fn is_directory_spelling(path: &std::path::Path) -> bool {
+    path.to_str().is_none_or(|raw| {
+        matches!(
+            raw.rsplit(['/', std::path::MAIN_SEPARATOR]).next(),
+            Some("" | "." | "..")
+        )
+    })
+}
+fn relative(engine: &Root, path: &std::path::Path) -> Option<String> {
+    if is_directory_spelling(path) {
+        return None;
+    }
+    let relative = path.strip_prefix(&engine.spec().source).ok()?.to_str()?;
+    Some(relative.replace(std::path::MAIN_SEPARATOR, "/"))
+}
 fn outline(
     engine: &Root,
     path: &std::path::Path,
     counted: bool,
     hook: &HookRead,
 ) -> Result<Option<String>> {
-    let Ok(relative) = path.strip_prefix(&engine.spec().source) else {
+    let Some(relative) = relative(engine, path) else {
         return Ok(None);
     };
-    let Some(relative) = relative.to_str() else {
-        return Ok(None);
-    };
-    let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
     let Some(found) = engine.hook_outline(&relative, hook)? else {
         return Ok(None);
     };
@@ -134,9 +159,10 @@ fn outline(
     Ok(encode(&text))
 }
 
-/// Classify only simple search tools and explicit single-file reads. Shell text
-/// is never executed here, and ambiguous shell syntax is intentionally ignored:
-/// a search names its pattern among ordinary options, quotes and paths.
+/// Classify only simple search tools, explicit single-file reads and
+/// single-file edits. Shell text is never executed here, and ambiguous shell
+/// syntax is intentionally ignored: a search names its pattern among ordinary
+/// options, quotes and paths.
 pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
     if payload.get("hook_event_name")?.as_str()? != "PreToolUse" {
         return None;
@@ -153,16 +179,23 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         se_core::ops::inputs::Validate::validate(&request).ok()?;
         Some(request.target)
     };
-    let file = |value: &str| {
-        let value = std::path::PathBuf::from(value);
+    let payload_cwd = || {
+        let cwd = std::path::PathBuf::from(payload.get("cwd")?.as_str()?);
+        (cwd.is_absolute()
+            && !cwd
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)))
+        .then_some(cwd)
+    };
+    let resolve_in = |base: Option<&std::path::Path>, value: &std::path::Path| {
         let value = if value.is_absolute() {
-            value
+            value.to_path_buf()
         } else {
-            let cwd = std::path::PathBuf::from(payload.get("cwd")?.as_str()?);
-            if !cwd.is_absolute() {
-                return None;
-            }
-            cwd.join(value)
+            let base = match base {
+                Some(dir) => dir.to_path_buf(),
+                None => payload_cwd()?,
+            };
+            base.join(value)
         };
         if value
             .components()
@@ -170,33 +203,82 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         {
             return None;
         }
-        Some(AtlasHookTarget::File(
-            se_types::NativePath::from_local(value).ok()?,
-        ))
+        se_types::NativePath::from_local(value).ok()
+    };
+    let local = |value: &std::path::Path| resolve_in(None, value);
+    let named = || {
+        let path = std::path::Path::new(
+            input
+                .get("file_path")
+                .or_else(|| input.get("path"))?
+                .as_str()?,
+        );
+        (!is_directory_spelling(path)).then(|| local(path))?
     };
     match name {
         "Grep" if input.get("-i").and_then(serde_json::Value::as_bool) != Some(true) => {
             symbol(input.get("pattern")?.as_str()?)
         }
-        "Read" | "read_file" | "mcp__filesystem__read_file" => file(
-            input
-                .get("file_path")
-                .or_else(|| input.get("path"))?
-                .as_str()?,
-        ),
+        "Read" | "read_file" | "mcp__filesystem__read_file" => named().map(AtlasHookTarget::File),
+        "Edit"
+        | "MultiEdit"
+        | "Write"
+        | "edit_file"
+        | "write_file"
+        | "mcp__filesystem__edit_file"
+        | "mcp__filesystem__write_file" => named().map(AtlasHookTarget::Edit),
         "Bash" | "exec_command" => {
+            let tool_dir = shell_workdir(input, &resolve_in)?;
             let command = input
                 .get("command")
                 .or_else(|| input.get("cmd"))?
                 .as_str()?;
             match shell::command(command)? {
-                shell::Command::Search(pattern) => symbol(&pattern),
-                shell::Command::Read(path) => file(&path),
+                shell::Command::Search(pattern) => {
+                    if let Some(dir) = tool_dir.as_deref() {
+                        let cwd = payload_cwd()?;
+                        if dir.strip_prefix(&cwd).is_err() {
+                            return None;
+                        }
+                    }
+                    symbol(&pattern)
+                }
+                shell::Command::Read(path) => (!is_directory_spelling(&path))
+                    .then(|| resolve_in(tool_dir.as_deref(), &path))
+                    .flatten()
+                    .map(AtlasHookTarget::File),
             }
         }
         _ => None,
     }
 }
+
+fn shell_workdir(
+    input: &serde_json::Value,
+    resolve_in: &impl Fn(Option<&std::path::Path>, &std::path::Path) -> Option<se_types::NativePath>,
+) -> Option<Option<std::path::PathBuf>> {
+    let parse = |key: &str| -> Option<Option<std::path::PathBuf>> {
+        match input.get(key) {
+            None | Some(serde_json::Value::Null) => Some(None),
+            Some(value) => {
+                let raw = value.as_str()?;
+                if raw.is_empty() || raw.starts_with('~') {
+                    return None;
+                }
+                let local = resolve_in(None, std::path::Path::new(raw))?
+                    .to_local()
+                    .ok()?;
+                Some(Some(local))
+            }
+        }
+    };
+    match (parse("workdir")?, parse("cwd")?) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(dir), _) | (None, Some(dir)) => Some(Some(dir)),
+        (None, None) => Some(None),
+    }
+}
+
 /// Both providers accept the same nonblocking PreToolUse additionalContext.
 /// No permissionDecision, updatedInput or blocking exit is emitted.
 pub fn hook_configuration(
@@ -219,10 +301,11 @@ pub fn hook_configuration(
         quote(home)?
     );
     Some(
-        serde_json::json!({"PreToolUse":[{"matcher":"^(Grep|Read|Bash|exec_command|read_file|mcp__filesystem__read_file)$","hooks":[{"type":"command","command":command,"timeout":1}]}]}),
+        serde_json::json!({"PreToolUse":[{"matcher":se_core::ops::atlas_hook::HOOK_MATCHER,"hooks":[{"type":"command","command":command,"timeout":1}]}]}),
     )
 }
 
+mod edit;
 mod shell;
 #[cfg(test)]
 mod tests;

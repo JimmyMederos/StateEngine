@@ -11,9 +11,10 @@ use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::
 use se_types::{
     EventId, Page, Read, Result,
     code::{
-        Answer, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, FindQuery, Impact,
-        ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit, RecordPointer,
-        ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest, SearchResults,
+        Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, FindQuery,
+        Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
+        RecordPointer, ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest,
+        SearchResults,
     },
 };
 use std::time::Instant;
@@ -64,6 +65,23 @@ pub struct HookOutline {
     pub path: String,
     pub symbols: Vec<(String, u32)>,
     pub mentions: usize,
+}
+
+/// Index-only reach of one indexed file for a hook before it changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HookEdit {
+    pub(crate) path: String,
+    /// Files importing it as listed, then the total including unlisted ones.
+    pub(crate) importers: Vec<String>,
+    pub(crate) importer_total: usize,
+    /// Test files covering it as listed, then the total.
+    pub(crate) tests: Vec<String>,
+    pub(crate) test_total: usize,
+    /// Message records the viewer may read that mention it.
+    pub(crate) message_mentions: usize,
+    /// Authorized touches by anyone but the viewer, newest first: the
+    /// actor's name and when, in Unix milliseconds.
+    pub(crate) others: Vec<(String, i64)>,
 }
 
 impl Root {
@@ -209,6 +227,58 @@ impl Root {
                     line: found.definitions.iter().map(|s| s.line).min().unwrap_or(1),
                     callers: found.importers.items.clone(),
                     mentions: found.mentions,
+                }))
+            })
+            .map_err(|e| index_error(&e))
+        })
+    }
+
+    /// What an edit to an indexed file reaches, or `None` for an unknown,
+    /// replaced, or non-exact file.
+    pub(crate) fn hook_edit(&self, path: &str, hook: &HookRead) -> Result<Option<HookEdit>> {
+        let Some(source) = self.shared.source() else {
+            return Ok(None);
+        };
+        if reconcile::stat(source, path)
+            .map_err(|e| index_error(&e))?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let target = Target::File(path.to_owned());
+        self.shared.with_reader(|reader| {
+            se_atlas::query::within(reader, hook.deadline, |reader| {
+                let Found::Found(found) = hooks(reader, &target, Some(&hook.viewer))? else {
+                    return Ok(None);
+                };
+                let [file] = &found.files[..] else {
+                    return Ok(None);
+                };
+                if file.path != path {
+                    return Ok(None);
+                }
+                let mut others: Vec<(String, i64)> =
+                    found
+                        .activity
+                        .iter()
+                        .map(|item| (item.actor.as_str(), item.at_unix_ms))
+                        .chain(found.changes.items.iter().filter_map(|change| {
+                            Some((change.actor.as_deref()?, change.at_unix_ms))
+                        }))
+                        .filter_map(|(raw, at)| {
+                            let actor: AtlasActor = serde_json::from_str(raw).ok()?;
+                            (actor.principal != hook.viewer).then_some((actor.name, at))
+                        })
+                        .collect();
+                others.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                Ok(Some(HookEdit {
+                    path: file.path.clone(),
+                    importer_total: found.importers.items.len() + found.importers.more,
+                    importers: found.importers.items.clone(),
+                    test_total: found.tests.items.len() + found.tests.more,
+                    tests: found.tests.items.iter().map(|t| t.path.clone()).collect(),
+                    message_mentions: found.message_mentions,
+                    others,
                 }))
             })
             .map_err(|e| index_error(&e))

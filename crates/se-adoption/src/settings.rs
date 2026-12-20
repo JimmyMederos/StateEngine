@@ -71,21 +71,18 @@ pub fn hooks(executable: &Path, home: &Path, atlas: bool) -> Result<Vec<(String,
         }
         result.push((event.into(), json!({"hooks":[hook]})));
     }
-    // Indexed context before a search or file read. It runs in the foreground
+    // Indexed context before a search, file read or edit. It runs in the foreground
     // so the provider can add its output, finishes within its own deadline and
     // prints nothing when Atlas is unready or has no confident answer.
     if atlas {
         result.push((
         "PreToolUse".into(),
-        json!({"matcher":ATLAS_MATCHER, "hooks":[{"type":"command", "command":image,
+        json!({"matcher":se_core::ops::atlas_hook::HOOK_MATCHER, "hooks":[{"type":"command", "command":image,
             "args":["--stateengine-private-atlas-hook",home,"claude"], "onFailure":"continue", "timeout":1}]}),
         ));
     }
     Ok(result)
 }
-/// The tools whose input can name a symbol search or one file to read.
-pub(crate) const ATLAS_MATCHER: &str =
-    "^(Grep|Read|Bash|exec_command|read_file|mcp__filesystem__read_file)$";
 pub(super) fn read_document(path: &Path) -> Result<(Option<se_proc::OwnedFile>, Vec<u8>, Value)> {
     let Some(mut file) = se_proc::OwnedFile::open(path).map_err(access_error)? else {
         return Ok((None, vec![], json!({})));
