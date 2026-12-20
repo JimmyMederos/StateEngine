@@ -202,7 +202,7 @@ fn parse_js_specifier(raw: &str) -> Option<(String, String)> {
 fn strip_leading_type(text: &str) -> Option<&str> {
     let rest = text.strip_prefix("type")?;
     let next = rest.as_bytes().first().copied()?;
-    (next.is_ascii_whitespace() || next == b'{').then(|| rest.trim_start())
+    (next.is_ascii_whitespace() || next == b'{' || next == b'*').then(|| rest.trim_start())
 }
 
 fn strip_leading_as(text: &str) -> Option<&str> {

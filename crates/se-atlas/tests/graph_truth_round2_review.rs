@@ -483,6 +483,10 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
                 "src/app/ns.ts",
                 "import * as mod from '../barrel/index';\nexport const w = mod.default();\n",
             ),
+            (
+                "src/app/unrelated.ts",
+                "import { other } from '../barrel/index';\nexport default other;\n",
+            ),
         ],
     )?;
     let mut req = ImpactRequest::new(Target::Symbol("paint".into()));
@@ -519,6 +523,23 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
             found_refs.groups
         );
     }
+    assert!(
+        !impact
+            .callers
+            .items
+            .iter()
+            .any(|c| c.path == "src/app/unrelated.ts"),
+        "export default other must not match paint: {:?}",
+        impact.callers.items
+    );
+    assert!(
+        !found_refs
+            .groups
+            .iter()
+            .any(|g| g.path == "src/app/unrelated.ts"),
+        "export default other must not appear in paint refs: {:?}",
+        found_refs.groups
+    );
     Ok(())
 }
 
@@ -545,6 +566,13 @@ fn large_exported_js_function_not_truncated_and_adjacent_type_brace_reexport_kep
     assert_eq!(
         ex_adj.imports[0].reexport_spec.bindings,
         vec![("Foo".to_owned(), "Foo".to_owned())]
+    );
+    let ex_star = extract("src/adj_star.ts", b"export type* from './m';\n", false);
+    assert_eq!(ex_star.imports.len(), 1, "{:?}", ex_star.imports);
+    assert!(
+        ex_star.imports[0].reexport_spec.wildcard,
+        "{:?}",
+        ex_star.imports[0]
     );
     Ok(())
 }

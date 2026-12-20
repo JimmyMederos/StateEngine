@@ -283,16 +283,19 @@ fn scan_candidate(
     candidate: &Candidate,
     first: usize,
 ) -> (FileRead, Vec<RefLine>) {
-    let names: Vec<(&str, bool)> = if candidate.match_names.is_empty() {
+    let names: Vec<(&str, bool, bool)> = if candidate.match_names.is_empty() {
         let exact = ctx.is_symbol || ctx.default_name.bytes().any(|b| b.is_ascii_uppercase());
-        vec![(ctx.default_name, exact)]
+        vec![(ctx.default_name, exact, false)]
     } else {
         candidate
             .match_names
             .iter()
             .map(|name| {
-                let exact = ctx.is_symbol || name.bytes().any(|b| b.is_ascii_uppercase());
-                (name.as_str(), exact)
+                let (scan, member_only) = name
+                    .strip_prefix('.')
+                    .map_or((name.as_str(), false), |n| (n, true));
+                let exact = ctx.is_symbol || scan.bytes().any(|b| b.is_ascii_uppercase());
+                (scan, exact, member_only)
             })
             .collect()
     };

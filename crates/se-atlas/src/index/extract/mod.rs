@@ -332,6 +332,15 @@ struct FullText {
     imports: Vec<ImportSpec>,
 }
 
+fn has_default_member_access(masked: &str) -> bool {
+    find_words(masked, "default", true)
+        .into_iter()
+        .any(|(start, _)| {
+            let before = masked[..start].trim_end();
+            before.ends_with('.') && !before.ends_with("..")
+        })
+}
+
 fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
     let mut tokens = HashMap::new();
     let mut tokens_truncated = text.len() > MAX_TOKENIZE_BYTES;
@@ -344,6 +353,11 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
         tokens_truncated = true;
     }
     let masked = lex::mask_for(grammar, text);
+    if matches!(grammar, Grammar::JavaScript | Grammar::TypeScript)
+        && has_default_member_access(&masked)
+    {
+        *tokens.entry(".default".to_owned()).or_insert(0) += 1;
+    }
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
     outline::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);

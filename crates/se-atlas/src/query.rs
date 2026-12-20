@@ -257,6 +257,15 @@ impl SymbolMatch {
             required_namespace: Some(namespace.into()),
         }
     }
+
+    /// Member-only access to `.default` (e.g. `mod.default()`), never matching
+    /// bare `default` keywords such as `export default other`.
+    pub fn default_member() -> Self {
+        Self {
+            scan: ".default".to_owned(),
+            required_namespace: None,
+        }
+    }
 }
 
 /// Return the matching scan names from `matches` that `file` actually holds in
@@ -288,6 +297,8 @@ pub(crate) fn matched_scan_names(
 enum ExportedBinding {
     /// Exported directly under `name` (or as `"default"` when `is_default`).
     Direct { name: String, is_default: bool },
+    /// Accessed as `.default` on a namespace import of a barrel re-exporting default.
+    DefaultMember,
     /// Accessible as `namespace.member` via a namespace re-export (`export * as ns`).
     Namespaced { namespace: String, member: String },
 }
@@ -296,6 +307,7 @@ impl ExportedBinding {
     fn as_match(&self) -> SymbolMatch {
         match self {
             Self::Direct { name, .. } => SymbolMatch::direct(name.clone()),
+            Self::DefaultMember => SymbolMatch::default_member(),
             Self::Namespaced { namespace, member } => {
                 SymbolMatch::namespaced(namespace.clone(), member.clone())
             }
@@ -566,10 +578,7 @@ fn forwarded_bindings(
                             is_default: true,
                         });
                         if name != "default" {
-                            out.push(ExportedBinding::Direct {
-                                name: "default".to_owned(),
-                                is_default: true,
-                            });
+                            out.push(ExportedBinding::DefaultMember);
                         }
                     } else {
                         out.push(ExportedBinding::Direct {
@@ -590,6 +599,7 @@ fn forwarded_bindings(
                 });
             }
         }
+        ExportedBinding::DefaultMember => {}
         ExportedBinding::Namespaced { namespace, member } => {
             if spec.wildcard || rust_module {
                 out.push(ExportedBinding::Namespaced {

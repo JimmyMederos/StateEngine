@@ -22,8 +22,8 @@ pub(crate) enum TargetProfile {
 }
 
 pub(crate) struct RefScanSpec<'a> {
-    /// Active `(name, case_exact)` spellings scanned in one pass over the file.
-    pub names: &'a [(&'a str, bool)],
+    /// Active `(name, case_exact, member_only)` spellings scanned in one pass.
+    pub names: &'a [(&'a str, bool, bool)],
     pub profile: TargetProfile,
     pub declarations: &'a HashSet<(i64, u32)>,
     pub expected_qualifiers: &'a HashSet<String>,
@@ -56,7 +56,7 @@ pub(crate) fn scan_ref_file(
             let has = |s: &str| {
                 spec.names
                     .iter()
-                    .any(|&(name, case_exact)| !find_words(s, name, case_exact).is_empty())
+                    .any(|&(name, case_exact, _)| !find_words(s, name, case_exact).is_empty())
             };
             if has(code) {
                 Some(imp.unwrap_or(K::ValueUse))
@@ -65,11 +65,11 @@ pub(crate) fn scan_ref_file(
             }
         } else {
             let mut best = None;
-            for (&(name, case_exact), stack) in spec.names.iter().zip(&mut locals) {
+            for (&(name, case_exact, member_only), stack) in spec.names.iter().zip(&mut locals) {
                 if let Some(k) = symbol_line(
                     code,
                     name,
-                    case_exact,
+                    (case_exact, member_only),
                     (grammar, name_only, imp, depth, indent),
                     spec,
                     stack,
@@ -100,7 +100,7 @@ pub(crate) fn scan_ref_file(
 fn symbol_line(
     code: &str,
     name: &str,
-    case_exact: bool,
+    (case_exact, member_only): (bool, bool),
     (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
     spec: &RefScanSpec<'_>,
     locals: &mut Vec<i32>,
@@ -108,6 +108,9 @@ fn symbol_line(
     let (mut best, mut bound) = (None, None);
     for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
+        if member_only && (!before.ends_with('.') || before.ends_with("..")) {
+            continue;
+        }
         if let Some(kind) = imp {
             if !bad_qual(before, name_only, spec.expected_qualifiers) {
                 best = pick(best, kind);
