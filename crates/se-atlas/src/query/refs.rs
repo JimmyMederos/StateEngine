@@ -404,7 +404,11 @@ fn candidates(
     let name = match target.symbols().first() {
         // A file target: its importers, matched on the name they import it by.
         None => {
-            let (imps, stop) = importers(snapshot, defining[0].id, Some(budget))?;
+            let (imps, stop) = importers(
+                snapshot,
+                defining[0].id,
+                super::WalkBounds::new(Some(budget)),
+            )?;
             walk_stop.merge(stop);
             imported.extend(imps);
             import_name(&defining[0].path)
@@ -426,8 +430,12 @@ fn candidates(
                     walk_stop.deadline_reached = true;
                     break;
                 }
-                let (sym_imps, stop) =
-                    symbol_importers(snapshot, file.id, &symbol.name, Some(budget))?;
+                let (sym_imps, stop) = symbol_importers(
+                    snapshot,
+                    file.id,
+                    &symbol.name,
+                    super::WalkBounds::new(Some(budget)),
+                )?;
                 walk_stop.merge(stop);
                 for (importer, matches) in sym_imps {
                     if budget.expired() {

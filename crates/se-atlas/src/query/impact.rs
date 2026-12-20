@@ -11,7 +11,7 @@
 //! Past the soft deadline the sections gathered so far come back with
 //! `deadline_reached` set; impact never fails for running out of time.
 use super::{
-    Answer, Section, SymbolRef, Target, TargetOf, WalkStop,
+    Answer, Section, SymbolRef, Target, TargetOf, WalkBounds, WalkStop,
     covering::covering_tests,
     importers,
     intra::expand_intra_file,
@@ -351,7 +351,12 @@ impl<'a> CallerWalk<'a> {
                 out.deadline_reached = true;
                 return Ok(false);
             }
-            let (imps, stop) = symbol_importers(self.snapshot, file, name, Some(self.budget))?;
+            let bounds = WalkBounds {
+                budget: Some(self.budget),
+                max_files: MAX_WALK,
+                exclude: Some(&self.seen),
+            };
+            let (imps, stop) = symbol_importers(self.snapshot, file, name, bounds)?;
             self.note_stop(stop, out);
             for (importer, matches) in imps {
                 if self.budget.expired() {
@@ -384,7 +389,12 @@ impl<'a> CallerWalk<'a> {
         next: &mut Vec<i64>,
         out: &mut Impact,
     ) -> Result<bool> {
-        let (imps, stop) = importers(self.snapshot, file, Some(self.budget))?;
+        let bounds = WalkBounds {
+            budget: Some(self.budget),
+            max_files: MAX_WALK.saturating_sub(self.found.len() + next.len()),
+            exclude: Some(&self.seen),
+        };
+        let (imps, stop) = importers(self.snapshot, file, bounds)?;
         self.note_stop(stop, out);
         for importer in imps {
             if !self.try_push(importer, next, out) {

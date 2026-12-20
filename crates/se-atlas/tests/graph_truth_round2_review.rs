@@ -461,3 +461,71 @@ fn import_caps_long_rust_use_and_prefix_only_source_mark_truncated_not_minified(
         "ordinary multi-line >1 MiB file must not be misclassified as MINIFIED"
     );
 }
+
+#[test]
+fn js_default_reexport_preserves_declared_name_for_default_import_caller() -> TestResult {
+    let repo = TestRepo::build(
+        "js-default-reexport-name",
+        &[
+            (
+                "src/m.ts",
+                "export default function paint() { return 1; }\n",
+            ),
+            ("src/barrel.ts", "export { default } from './m';\n"),
+            (
+                "src/consumer.ts",
+                "import paint from './barrel';\nexport const v = paint();\n",
+            ),
+        ],
+    )?;
+    let mut req = ImpactRequest::new(Target::Symbol("paint".into()));
+    req.include_name_only = false;
+    let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
+        return Err("expected found impact".into());
+    };
+    assert!(
+        impact
+            .callers
+            .items
+            .iter()
+            .any(|c| c.path == "src/consumer.ts" && c.via == CallerVia::Imports),
+        "strict impact missed default re-export caller: {:?}",
+        impact.callers.items
+    );
+    let Answer::Found(found_refs) = refs(
+        &repo.reader()?,
+        &repo.root,
+        &RefsRequest::new(Target::Symbol("paint".into())),
+    )?
+    else {
+        return Err("expected found refs".into());
+    };
+    assert!(
+        found_refs
+            .groups
+            .iter()
+            .any(|g| { g.path == "src/consumer.ts" && g.accuracy == RefAccuracy::ImportedFile }),
+        "refs missed default re-export caller: {:?}",
+        found_refs.groups
+    );
+    Ok(())
+}
+
+#[test]
+fn large_exported_js_function_does_not_mark_file_truncated() {
+    let mut body = String::from("export function bigExport() {\n");
+    for i in 0..200 {
+        body.push_str(&format!(
+            "  const value_{i:03} = {i} + 1; // padding line\n"
+        ));
+    }
+    body.push_str("  return value_000;\n}\n");
+    assert!(body.len() > 4096);
+    let ex = extract("src/big.ts", body.as_bytes(), false);
+    assert_eq!(
+        ex.flags & flags::TRUNCATED,
+        0,
+        "ordinary >4 KiB exported function must not set TRUNCATED: {}",
+        ex.flags
+    );
+}

@@ -4,7 +4,7 @@
 //! the name's postings), covering tests (`covers_target`), the latest index
 //! changes, and how many records the viewer may see mention the target.
 use super::{
-    Answer, Section, SymbolRef, Target, TargetOf, WalkStop,
+    Answer, Section, SymbolRef, Target, TargetOf, WalkBounds, WalkStop,
     impact::{CoveringTest, RecentChange, cover_how, keys, recent_changes},
     importers, matched_scan_names, name_postings, symbol_importers,
     target::{FileRef, resolve_in},
@@ -77,7 +77,7 @@ pub fn hooks(
     match target.symbols().first() {
         None => {
             for file in target.files() {
-                let (imps, stop) = importers(&snapshot, file.id, None)?;
+                let (imps, stop) = importers(&snapshot, file.id, WalkBounds::new(None))?;
                 walk_stop.merge(stop);
                 for importer in imps {
                     if seen.insert(importer) {
@@ -88,7 +88,8 @@ pub fn hooks(
         }
         Some(sym) => {
             for file in target.files() {
-                let (sym_imps, stop) = symbol_importers(&snapshot, file.id, &sym.name, None)?;
+                let (sym_imps, stop) =
+                    symbol_importers(&snapshot, file.id, &sym.name, WalkBounds::new(None))?;
                 walk_stop.merge(stop);
                 for (importer, matches) in sym_imps {
                     if seen.contains(&importer) {

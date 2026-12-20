@@ -138,7 +138,11 @@ impl<'a> TestCollector<'a> {
             }
             let candidates: Vec<(i64, bool)> = match self.symbol_name {
                 None => {
-                    let (imps, stop) = importers(self.snapshot, file.id, Some(self.budget))?;
+                    let (imps, stop) = importers(
+                        self.snapshot,
+                        file.id,
+                        super::WalkBounds::new(Some(self.budget)),
+                    )?;
                     self.incomplete.limit_reached |= stop.truncated;
                     self.deadline_reached |= stop.deadline_reached;
                     imps.into_iter().map(|id| (id, true)).collect()
@@ -151,8 +155,12 @@ impl<'a> TestCollector<'a> {
                         if self.expired() {
                             break;
                         }
-                        let (imps, stop) =
-                            symbol_importers(self.snapshot, file.id, name, Some(self.budget))?;
+                        let (imps, stop) = symbol_importers(
+                            self.snapshot,
+                            file.id,
+                            name,
+                            super::WalkBounds::new(Some(self.budget)),
+                        )?;
                         self.incomplete.limit_reached |= stop.truncated;
                         self.deadline_reached |= stop.deadline_reached;
                         for (importer, matches) in imps {

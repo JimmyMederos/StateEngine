@@ -227,11 +227,30 @@ fn from_keyword(rest: &str, i: usize) -> bool {
         && !bytes.get(i + 4).is_some_and(ident)
 }
 
+fn is_js_reexport_start(after: &str) -> bool {
+    let rest = if let Some(tail) = after.strip_prefix("type") {
+        let Some(first) = tail.as_bytes().first() else {
+            return false;
+        };
+        if !first.is_ascii_whitespace() {
+            return false;
+        }
+        tail.trim_start()
+    } else {
+        after
+    };
+    rest.starts_with('*') || rest.starts_with('{')
+}
+
 fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
     for (word, is_export) in [("import", false), ("export", true)] {
         for at in word_sites(masked, word) {
             let after = masked[at + word.len()..].trim_start();
-            if after.starts_with('(') {
+            if is_export {
+                if !is_js_reexport_start(after) {
+                    continue;
+                }
+            } else if after.starts_with('(') || after.starts_with('.') {
                 continue;
             }
             let quote = match module_quote(masked, at + word.len(), is_export) {

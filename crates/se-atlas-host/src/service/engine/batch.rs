@@ -38,8 +38,9 @@ impl Engine<'_> {
         self.resolver =
             Resolver::from_root(&self.source, discovery.files.iter().map(String::as_str));
         self.unnamed_failed = 0;
-        self.failed
-            .retain(|path, _| discovery.files.binary_search(path).is_ok());
+        self.failed.retain(|path, op| {
+            *op == FailedOp::Index && discovery.files.binary_search(path).is_ok()
+        });
         self.failed
             .extend(delta.failed.into_iter().map(|path| (path, FailedOp::Index)));
         for path in delta.gone.iter().take_while(|_| !self.shared.stopping()) {
@@ -99,14 +100,11 @@ impl Engine<'_> {
             if self.shared.stopping() {
                 return;
             }
-            match op {
-                FailedOp::Forget => self.forget(path),
-                FailedOp::Index => {
-                    if self.ignores.ignored(&self.source, path) {
-                        self.forget(path);
-                    } else {
-                        self.index(path);
-                    }
+            if self.ignores.ignored(&self.source, path) {
+                self.forget(path);
+            } else {
+                match op {
+                    FailedOp::Forget | FailedOp::Index => self.index(path),
                 }
             }
         }
@@ -405,6 +403,36 @@ mod tests {
         engine.retry();
         assert_eq!(file_count(&engine.store, "sub/secret.ts")?, 0);
         assert!(engine.failed.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn repaired_ignore_rule_clears_stale_forget_retry_without_deleting_file() -> TestResult {
+        let (shared, scratch) = fresh_root("repaired-forget")?;
+        let source = scratch.0.join("source");
+        std::fs::create_dir_all(source.join("sub"))?;
+        std::fs::write(source.join("sub/keep.ts"), "export const kept = 1;\n")?;
+        let mut engine = Engine::open(&shared)?;
+        engine.cold(None)?;
+        assert_eq!(file_count(&engine.store, "sub/keep.ts")?, 1);
+
+        // Simulate failed eviction while sub/.gitignore was oversized, then repair before reconcile & retry.
+        std::fs::write(source.join("sub/.gitignore"), "# valid\n")?;
+        engine
+            .failed
+            .insert("sub/keep.ts".to_owned(), FailedOp::Forget);
+        engine.reconcile(true)?;
+        assert!(!engine.failed.contains_key("sub/keep.ts"));
+        engine.retry();
+        assert_eq!(file_count(&engine.store, "sub/keep.ts")?, 1);
+
+        // Also test direct retry() after repair without an intervening reconcile.
+        engine
+            .failed
+            .insert("sub/keep.ts".to_owned(), FailedOp::Forget);
+        engine.retry();
+        assert!(!engine.failed.contains_key("sub/keep.ts"));
+        assert_eq!(file_count(&engine.store, "sub/keep.ts")?, 1);
         Ok(())
     }
 

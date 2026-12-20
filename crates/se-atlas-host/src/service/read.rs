@@ -74,6 +74,7 @@ pub(crate) struct HookEdit {
     /// Files importing it as listed, then the total including unlisted ones.
     pub(crate) importers: Vec<String>,
     pub(crate) importer_total: usize,
+    pub(crate) importer_total_is_floor: bool,
     /// Test files covering it as listed, then the total.
     pub(crate) tests: Vec<String>,
     pub(crate) test_total: usize,
@@ -258,6 +259,7 @@ impl Root {
                 Ok(Some(HookEdit {
                     path: file.path.clone(),
                     importer_total: found.importers.items.len() + found.importers.more,
+                    importer_total_is_floor: found.importers.more_is_floor,
                     importers: found.importers.items.clone(),
                     test_total: found.tests.items.len() + found.tests.more,
                     tests: found.tests.items.iter().map(|t| t.path.clone()).collect(),

@@ -176,6 +176,28 @@ pub(crate) fn name_postings(
 const MAX_REEXPORT_HOPS: usize = 8;
 /// Maximum re-export barrels visited for one target file.
 const MAX_REEXPORT_FILES: usize = 256;
+/// Maximum `(barrel, binding)` states visited while following re-export aliases.
+const MAX_REEXPORT_STATES: usize = 2_048;
+/// Default cap on distinct importer files materialized by one traversal.
+pub(crate) const MAX_IMPORTER_FILES: usize = 10_000;
+
+/// Producer-side limits for reverse-import traversals.
+#[derive(Clone, Copy)]
+pub(crate) struct WalkBounds<'a> {
+    pub(crate) budget: Option<&'a Budget>,
+    pub(crate) max_files: usize,
+    pub(crate) exclude: Option<&'a HashSet<i64>>,
+}
+
+impl<'a> WalkBounds<'a> {
+    pub(crate) fn new(budget: Option<&'a Budget>) -> Self {
+        Self {
+            budget,
+            max_files: MAX_IMPORTER_FILES,
+            exclude: None,
+        }
+    }
+}
 
 /// Files holding the lowercase token of `name`, cached by lowercase spelling.
 pub(crate) fn cached_postings<'c>(
@@ -285,8 +307,9 @@ impl ExportedBinding {
 pub(crate) fn importers(
     snapshot: &ReadSnapshot<'_>,
     target: i64,
-    budget: Option<&Budget>,
+    bounds: WalkBounds<'_>,
 ) -> Result<(Vec<i64>, WalkStop)> {
+    let budget = bounds.budget;
     use crate::index::extract::ImportKind;
     let import_kind = ImportKind::Import as i64;
     let mut select = snapshot.connection().prepare_cached(
@@ -317,7 +340,14 @@ pub(crate) fn importers(
                     break 'hops;
                 }
                 let (file, is_reexport) = row?;
-                if file != target {
+                if file != target
+                    && !bounds.exclude.is_some_and(|ex| ex.contains(&file))
+                    && !all.contains(&file)
+                {
+                    if all.len() >= bounds.max_files {
+                        stop.truncated = true;
+                        break 'hops;
+                    }
                     all.insert(file);
                 }
                 if is_reexport && !visited_barrels.contains(&file) {
@@ -344,8 +374,9 @@ pub(crate) fn symbol_importers(
     snapshot: &ReadSnapshot<'_>,
     target: i64,
     symbol: &str,
-    budget: Option<&Budget>,
+    bounds: WalkBounds<'_>,
 ) -> Result<(BTreeMap<i64, BTreeSet<SymbolMatch>>, WalkStop)> {
+    let budget = bounds.budget;
     use crate::index::extract::ImportKind;
     let import_kind = ImportKind::Import as i64;
     let mut select = snapshot.connection().prepare_cached(
@@ -393,7 +424,11 @@ pub(crate) fn symbol_importers(
                     break 'hops;
                 }
                 let (file, spelling, kind, is_reexport, raw_names) = row?;
-                if file != target {
+                if file != target && !bounds.exclude.is_some_and(|ex| ex.contains(&file)) {
+                    if !all.contains_key(&file) && all.len() >= bounds.max_files {
+                        stop.truncated = true;
+                        break 'hops;
+                    }
                     all.entry(file).or_default().insert(state.as_match());
                 }
                 if !is_reexport || kind != import_kind {
@@ -411,6 +446,7 @@ pub(crate) fn symbol_importers(
                     }
                     if (!visited_barrels.contains(&file)
                         && visited_barrels.len() >= MAX_REEXPORT_FILES)
+                        || visited_states.len() >= MAX_REEXPORT_STATES
                         || hop == MAX_REEXPORT_HOPS
                     {
                         stop.truncated = true;
@@ -489,7 +525,11 @@ fn forwarded_bindings(
             for (src, alias) in &spec.bindings {
                 if (!*is_default && src == name) || (*is_default && src == "default") {
                     out.push(ExportedBinding::Direct {
-                        name: alias.clone(),
+                        name: if alias == "default" {
+                            name.clone()
+                        } else {
+                            alias.clone()
+                        },
                         is_default: alias == "default",
                     });
                 }
