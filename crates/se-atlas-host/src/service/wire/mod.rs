@@ -123,9 +123,25 @@ pub(crate) fn language_tags(languages: &[Language]) -> Vec<LanguageTag> {
     tags
 }
 
-/// Serialized bytes of a value, the measure every byte budget uses.
+/// Bytes of a value's JSON as a terminal prints it, BiDi and invisible
+/// characters escaped: the measure every byte budget uses, so an answer
+/// fitted here never grows past its budget on the way to the screen.
 pub(crate) fn size(value: &impl serde::Serialize) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    struct Counted(usize);
+    impl std::io::Write for Counted {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counted = Counted(0);
+    match se_types::terminal::write_json(&mut counted, value) {
+        Ok(()) => counted.0,
+        Err(_) => usize::MAX,
+    }
 }
 
 /// Opaque page cursors: a tag letter and a payload in the cursor alphabet.

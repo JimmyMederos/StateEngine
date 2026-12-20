@@ -353,21 +353,15 @@ fn dependent(pointer: CodePointer, file_hops: Vec<FileImpactHop>) -> Dependent {
 
 /// Drop the last listed rows until the answer fits, counting each.
 fn fit_impact(index: &IndexSummary, value: &mut Impact, max_bytes: usize) {
-    while size(&answer(
-        index,
-        Read::Present {
-            value: value.clone(),
-        },
-    )) > max_bytes
-    {
-        let dropped = if value.tests.len() > value.dependents.len() {
-            value.tests.pop().is_some()
-        } else {
-            value.dependents.pop().is_some() || value.records.pop().is_some()
-        };
-        if !dropped {
-            return;
-        }
-        value.omitted_frontier += 1;
+    use se_atlas::render::{drop_impact_rows, fewest_dropped, impact_rows};
+    let fits = |value: &Impact| size(&answer(index, Read::Present { value })) <= max_bytes;
+    if fits(value) {
+        return;
     }
+    let count = fewest_dropped(impact_rows(value), |count| {
+        let mut trimmed = value.clone();
+        drop_impact_rows(&mut trimmed, count);
+        fits(&trimmed)
+    });
+    drop_impact_rows(value, count);
 }

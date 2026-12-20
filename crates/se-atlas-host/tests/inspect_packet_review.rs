@@ -13,7 +13,7 @@ use se_types::{
     Read,
     code::{
         AtlasCursor, AtlasFormat, AtlasPrincipal, AtlasTarget, AtlasText as _, BulkReason,
-        CodeChange, InspectFocus, InspectSection, QueryText,
+        CodeChange, DiffScope, Impact, InspectFocus, InspectSection, QueryText,
     },
 };
 use std::{fmt::Write as _, process::Command};
@@ -388,28 +388,74 @@ fn impact_of(target: Option<&str>, diff: Option<&str>) -> Outcome<AtlasImpact> {
     })
 }
 
-#[test]
-fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> TestResult {
-    let repo = TempDir::new("impact-diff-repo")?;
-    let state = TempDir::new("impact-diff-state")?;
-    repo.write(
-        "src/lib.rs",
-        "pub mod user;\npub mod other;\npub fn shared() -> u32 { 1 }\n",
-    )?;
-    repo.write(
-        "src/user.rs",
-        "use crate::shared;\npub fn user() -> u32 { shared() }\n",
-    )?;
-    repo.write("src/other.rs", "pub fn untouched() -> u32 { 2 }\n")?;
-    repo.write(
-        "tests/covers.rs",
-        "use example::shared;\n#[test]\nfn shared_is_one() { assert_eq!(shared(), 1); }\n",
-    )?;
+/// `files` committed as the diff base, then indexed.
+fn committed(label: &str, files: &[(&str, &str)]) -> Outcome<LiveRoot> {
+    let repo = TempDir::new(&format!("{label}-repo"))?;
+    let state = TempDir::new(&format!("{label}-state"))?;
+    for (path, text) in files {
+        repo.write(path, text)?;
+    }
     git(repo.path(), &["init", "-q"])?;
     git(repo.path(), &["add", "."])?;
     git(repo.path(), &["commit", "-q", "-m", "base"])?;
-    let mut live = LiveRoot::start_in(repo, state)?;
+    let live = LiveRoot::start_in(repo, state)?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    Ok(live)
+}
+
+/// A library and `count` modules that each import it, committed and indexed;
+/// returns the library's text and the module names.
+fn importers(label: &str, count: usize) -> Outcome<(LiveRoot, String, Vec<String>)> {
+    let modules: Vec<String> = (0..count)
+        .map(|n| format!("a_rather_long_module_name_number_{n:02}"))
+        .collect();
+    let mut lib = String::new();
+    for module in &modules {
+        let _ = writeln!(lib, "pub mod {module};");
+    }
+    lib.push_str("pub fn shared() -> u32 { 1 }\n");
+    let paths: Vec<String> = modules.iter().map(|m| format!("src/{m}.rs")).collect();
+    let mut files = vec![("src/lib.rs", lib.as_str())];
+    for path in &paths {
+        files.push((
+            path.as_str(),
+            "use crate::shared;\npub fn user() -> u32 { shared() }\n",
+        ));
+    }
+    Ok((committed(label, &files)?, lib, modules))
+}
+
+fn impact_answer(output: &AnyOutput) -> Outcome<(&Impact, &DiffScope)> {
+    let AnyOutput::AtlasImpact(impact) = output else {
+        return Err("not an impact answer".into());
+    };
+    let scope = impact.value.diff.as_ref().ok_or("no diff scope")?;
+    match &impact.value.answer.data {
+        Read::Present { value } => Ok((value, scope)),
+        other => Err(format!("no impact: {other:?}").into()),
+    }
+}
+
+#[test]
+fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> TestResult {
+    let mut live = committed(
+        "impact-diff",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod user;\npub mod other;\npub fn shared() -> u32 { 1 }\n",
+            ),
+            (
+                "src/user.rs",
+                "use crate::shared;\npub fn user() -> u32 { shared() }\n",
+            ),
+            ("src/other.rs", "pub fn untouched() -> u32 { 2 }\n"),
+            (
+                "tests/covers.rs",
+                "use example::shared;\n#[test]\nfn shared_is_one() { assert_eq!(shared(), 1); }\n",
+            ),
+        ],
+    )?;
     live.repo.write(
         "src/lib.rs",
         "pub mod user;\npub mod other;\npub fn shared() -> u32 { 41 + 1 }\n",
@@ -461,28 +507,7 @@ fn json_bytes(output: &AnyOutput) -> Outcome<usize> {
 
 #[test]
 fn impact_of_a_diff_past_its_read_cap_is_incomplete_and_lists_no_changed_file() -> TestResult {
-    let repo = TempDir::new("impact-diff-cap-repo")?;
-    let state = TempDir::new("impact-diff-cap-state")?;
-    let modules: Vec<String> = (0..34)
-        .map(|n| format!("a_rather_long_module_name_number_{n:02}"))
-        .collect();
-    let mut lib = String::new();
-    for module in &modules {
-        let _ = writeln!(lib, "pub mod {module};");
-    }
-    lib.push_str("pub fn shared() -> u32 { 1 }\n");
-    repo.write("src/lib.rs", &lib)?;
-    for module in &modules {
-        repo.write(
-            &format!("src/{module}.rs"),
-            "use crate::shared;\npub fn user() -> u32 { shared() }\n",
-        )?;
-    }
-    git(repo.path(), &["init", "-q"])?;
-    git(repo.path(), &["add", "."])?;
-    git(repo.path(), &["commit", "-q", "-m", "base"])?;
-    let mut live = LiveRoot::start_in(repo, state)?;
-    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let (mut live, lib, modules) = importers("impact-diff-cap", 34)?;
     // Every module and the library change: 35 paths, past the 32 read. The
     // modules read last still import the library, so they would show up as
     // its dependents if only the read paths were kept out.
@@ -617,5 +642,148 @@ fn one_impl_at_its_path_line_is_the_definition() -> TestResult {
         return Err(format!("one impl became a list: {:?}", output.focus).into());
     };
     assert_eq!(definition.candidate.lines.0, 3, "{definition:?}");
+    live.stop(STOP_TIMEOUT)
+}
+
+/// A symbol name defined once, as the index resolves it now.
+fn defined(live: &LiveRoot, name: &str) -> Outcome<se_atlas::query::SymbolRef> {
+    let target = AtlasTarget::Auto(QueryText::new(name)?);
+    let se_atlas::query::Resolved::Symbols { symbols, .. } = live.root()?.resolve(&target)? else {
+        return Err(format!("{name} resolved to no definition").into());
+    };
+    let [one] = <[_; 1]>::try_from(symbols)
+        .map_err(|all: Vec<_>| format!("{name} has {} definitions", all.len()))?;
+    Ok(one)
+}
+
+/// The parameter type a line of `alpha` declares.
+fn alpha_type(line: &str) -> Option<&str> {
+    ["u8", "u16", "u32", "u64", "i32", "i64"]
+        .into_iter()
+        .find(|ty| line.contains(&format!("alpha(x: {ty})")))
+}
+
+#[test]
+fn a_signature_edited_on_its_own_line_shows_only_its_own_body() -> TestResult {
+    let mut live = start("inspect-same-line-sig")?;
+    let original = library();
+    let before = defined(&live, "alpha")?;
+    assert_eq!(
+        before.revision,
+        *blake3::hash(original.as_bytes()).as_bytes()
+    );
+    let edited = original.replacen("alpha(x: u32) -> u32", "alpha(x: u64) -> u64", 1);
+    live.repo.write("src/lib.rs", &edited)?;
+    let after = wait_until(SETTLE_TIMEOUT, "the new signature indexed", || {
+        let symbol = defined(&live, "alpha")?;
+        let indexed = symbol.sig.as_deref().and_then(alpha_type) == Some("u64");
+        Ok(indexed.then_some(symbol))
+    })?;
+    // The edit keeps the symbol's key and lines: only the revision read with
+    // the signature tells the two definitions apart.
+    assert_eq!(
+        (&after.key, after.line, after.end_line),
+        (&before.key, before.line, before.end_line)
+    );
+    assert_eq!(after.revision, *blake3::hash(edited.as_bytes()).as_bytes());
+    // Asked at once after each edit, a body is shown only under its own
+    // signature, never under the one an older or newer snapshot listed.
+    for ty in ["u8", "u16", "i32", "i64"] {
+        let text = original.replacen(
+            "alpha(x: u32) -> u32",
+            &format!("alpha(x: {ty}) -> {ty}"),
+            1,
+        );
+        live.repo.write("src/lib.rs", &text)?;
+        let output = inspect(&live, inspect_input("alpha", AtlasFormat::Json)?)?;
+        let Some(InspectFocus::Definition(definition)) = &output.focus else {
+            continue;
+        };
+        let (Some(sig), Some(body)) = (&definition.candidate.sig, &definition.body) else {
+            continue;
+        };
+        let first = body.text.lines().next().unwrap_or_default();
+        assert_eq!(alpha_type(sig), alpha_type(first), "{sig:?} over {first:?}");
+    }
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_changed_path_reads_its_own_file_not_one_that_differs_by_whitespace() -> TestResult {
+    let mut live = committed(
+        "impact-diff-exact",
+        &[
+            ("foo.py", "def shared():\n    return 1\n"),
+            ("user.py", "from foo import shared\n\nres = shared()\n"),
+            (" foo.py", "def spaced():\n    return 2\n"),
+        ],
+    )?;
+    // foo.py has a dependent, so reading the changed name trimmed would list it.
+    let control = live
+        .root()?
+        .impact(&impact_query("foo.py")?, &DenyAllRecords)?;
+    let control = present(control.data)?;
+    let reaches_user = |impact: &Impact| {
+        impact
+            .dependents
+            .iter()
+            .chain(&impact.tests)
+            .any(|dependent| dependent.pointer.path.as_str() == "user.py")
+    };
+    assert!(reaches_user(&control), "{control:?}");
+
+    live.repo
+        .write(" foo.py", "def spaced():\n    return 3\n")?;
+    let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
+    let (value, scope) = impact_answer(&output)?;
+    let changed: Vec<_> = scope.paths.iter().map(|path| path.as_str()).collect();
+    assert_eq!(changed, [" foo.py"], "{scope:?}");
+    assert!(!reaches_user(value), "the trimmed twin was read: {value:?}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn diff_json_fits_its_budget_as_the_terminal_prints_it() -> TestResult {
+    let mut live = committed(
+        "impact-diff-bidi",
+        &[("src/lib.rs", "pub fn shared() -> u32 { 1 }\n")],
+    )?;
+    // Printed JSON escapes each U+202E from 3 bytes to 6, so these names
+    // double in size on the way to the terminal.
+    let bidi = "\u{202e}".repeat(40);
+    for n in 0..24 {
+        live.repo.write(&format!("{bidi}{n:02}.txt"), "new\n")?;
+    }
+    let mut input = impact_of(None, Some("HEAD"))?;
+    input.options.byte_budget = 4096;
+    let output = run(&live, AtlasRead::Impact(input))?;
+    let mut printed = Vec::new();
+    se_types::terminal::write_json(&mut printed, &se_mcp::presented(&output))?;
+    assert!(printed.len() <= 4096, "{} bytes printed", printed.len());
+    let (_, scope) = impact_answer(&output)?;
+    assert!(scope.more && !scope.paths.is_empty(), "{scope:?}");
+    assert!(scope.paths.len() < 24, "{scope:?}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_diff_impact_trimmed_to_its_budget_fails_require_complete() -> TestResult {
+    let (mut live, lib, _) = importers("impact-diff-trim", 34)?;
+    live.repo
+        .write("src/lib.rs", &format!("{lib}// edited\n"))?;
+    let mut input = impact_of(None, Some("HEAD"))?;
+    input.options.byte_budget = 4096;
+    // Asked again until the edit is indexed, so only the byte budget cuts it.
+    let output = wait_until(SETTLE_TIMEOUT, "the edit indexed", || {
+        let output = run(&live, AtlasRead::Impact(input.clone()))?;
+        let counted = impact_answer(&output)?.0.frontier_count_complete;
+        Ok(counted.then_some(output))
+    })?;
+    let (value, _) = impact_answer(&output)?;
+    assert!(!value.complete && value.omitted_frontier > 0, "{value:?}");
+    assert!(!value.dependents.is_empty(), "{value:?}");
+    // One page with no cursor: the rows it left out are a gap.
+    assert_eq!(output.atlas_exit(true), Some(2));
+    assert_eq!(output.atlas_exit(false), Some(0));
     live.stop(STOP_TIMEOUT)
 }

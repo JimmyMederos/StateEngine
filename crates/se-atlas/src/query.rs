@@ -19,7 +19,7 @@ pub mod outline;
 pub mod refs;
 pub mod target;
 
-pub use target::{FileRef, Resolved, SymbolRef, Target, indexed_revision, resolve};
+pub use target::{FileRef, Resolved, SymbolRef, Target, resolve};
 
 use crate::index::{
     Result,

@@ -126,8 +126,9 @@ pub fn owner_read<R: Snapshot>(
 }
 
 /// A JSON answer, envelope included, never exceeds the caller's byte budget;
-/// each family fits itself, and the whole answer is checked once more here.
-/// Compact text is checked where it is rendered.
+/// each family fits itself, and the whole answer is checked once more here,
+/// in the presented, terminal-escaped form the CLI prints. Compact text is
+/// checked where it is rendered.
 #[cfg(feature = "listener")]
 fn within_budget(
     options: &se_core::ops::AtlasOptions,
@@ -136,7 +137,7 @@ fn within_budget(
     if options.format != AtlasFormat::Json {
         return Ok(output);
     }
-    let bytes = crate::service::wire::size(&output);
+    let bytes = crate::service::wire::size(&se_mcp::presented(&output));
     if bytes > options.byte_budget as usize {
         return Err(crate::service::wire::records::over_budget(
             bytes,

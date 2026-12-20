@@ -152,17 +152,6 @@ impl Root {
             .is_some())
     }
 
-    /// The indexed hash of the file revision `symbol`'s lines describe, or
-    /// `None` once the index no longer holds it there.
-    pub fn indexed_revision(
-        &self,
-        symbol: &se_atlas::query::SymbolRef,
-    ) -> Result<Option<[u8; 32]>> {
-        self.shared.with_reader(|reader| {
-            se_atlas::query::indexed_revision(reader, symbol).map_err(|e| index_error(&e))
-        })
-    }
-
     /// What `target` names in the index now: one file, the definitions of a
     /// name (`capped` when the index lists only the first), or nothing.
     pub fn resolve(&self, target: &AtlasTarget) -> Result<Resolved> {

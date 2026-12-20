@@ -9,7 +9,9 @@ pub use inspect::{
     INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, diff_scope, focus, inspect,
     map,
 };
-pub use pages::{changes, fit_impact, impact, outline, refs};
+pub use pages::{
+    changes, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows, outline, refs,
+};
 use pointer::{extent, location, pointer};
 use se_types::{Read, code::*, terminal};
 /// Hits shown under one file; the rest of that file's hits on the page are

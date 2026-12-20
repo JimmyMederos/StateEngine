@@ -170,10 +170,33 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize) -> AtlasResult<String> 
 /// never by a result limit, so asking again with a smaller limit would only
 /// return the same page.
 pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
-    while impact(answer, max).is_err() {
-        let Read::Present { value } = &mut answer.data else {
-            return;
-        };
+    let Read::Present { value } = &answer.data else {
+        return;
+    };
+    if impact(answer, max).is_ok() {
+        return;
+    }
+    let trimmed = |count: usize| {
+        let mut answer = answer.clone();
+        if let Read::Present { value } = &mut answer.data {
+            drop_impact_rows(value, count);
+        }
+        answer
+    };
+    let count = fewest_dropped(impact_rows(value), |count| {
+        impact(&trimmed(count), max).is_ok()
+    });
+    *answer = trimmed(count);
+}
+/// The rows an impact fitter may drop: tests, dependents and records.
+pub fn impact_rows(value: &Impact) -> usize {
+    value.tests.len() + value.dependents.len() + value.records.len()
+}
+/// Drop the last `count` rows the way every impact fitter does: tests while
+/// they outnumber dependents, then dependents, then records. Each dropped
+/// row counts as omitted, and a trimmed answer is incomplete.
+pub fn drop_impact_rows(value: &mut Impact, count: usize) {
+    for _ in 0..count {
         let dropped = if value.tests.len() > value.dependents.len() {
             value.tests.pop().is_some()
         } else {
@@ -185,6 +208,21 @@ pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
         value.omitted_frontier += 1;
         value.complete = false;
     }
+}
+/// The fewest of `total` entries to drop for `fits` to hold, found by
+/// bisection, so a fitter measures its answer a logarithmic number of times;
+/// dropping more never makes an answer larger. `total` when none fits.
+pub fn fewest_dropped(total: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, total);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    low
 }
 
 pub fn changes(answer: &Answer<Read<Page<CodeChange>>>, max: usize) -> AtlasResult<String> {

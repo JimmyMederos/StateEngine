@@ -707,11 +707,11 @@ fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
         0
     }
 }
-/// A diff impact that left changed paths unread (past its path cap or
-/// deadline, or unreadable) reports an unknown frontier count: a gap.
+/// One page with no cursor: rows trimmed to the byte budget, or changed paths
+/// a diff left unread (past its cap or deadline, or unreadable), are a gap.
 fn impact_facts(impact: &Impact) -> (usize, bool) {
     let hits = impact.dependents.len() + impact.tests.len() + impact.records.len();
-    (hits, !impact.frontier_count_complete)
+    (hits, !impact.complete || !impact.frontier_count_complete)
 }
 fn outline_facts(outline: &Outline) -> (usize, bool) {
     (outline.symbols.len() + outline.records.len(), false)

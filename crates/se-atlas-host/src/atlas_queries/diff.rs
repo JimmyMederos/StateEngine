@@ -5,7 +5,7 @@ use crate::service::{
     RecordCheck, Root,
     wire::{answer, size},
 };
-use se_atlas::errors::AtlasResult;
+use se_atlas::{errors::AtlasResult, render};
 use se_core::ops::{AtlasImpactOutput, DiffImpact, IMPACT_DIFF_PATHS};
 use se_types::{Read, code::*};
 use std::{
@@ -96,9 +96,9 @@ pub(super) fn impact(
     };
     match compact_max {
         Some(max) => {
-            let scope = found.diff.as_ref().map(se_atlas::render::diff_scope);
+            let scope = found.diff.as_ref().map(render::diff_scope);
             let room = max.saturating_sub(scope.map_or(0, |scope| scope.len()));
-            se_atlas::render::fit_impact(&mut found.answer, room);
+            render::fit_impact(&mut found.answer, room);
         }
         None => trim(&mut found, diff.budget.max_bytes as usize),
     }
@@ -221,29 +221,31 @@ impl Combined {
 }
 
 /// Drop the last tests, dependents, then records, and last the listed
-/// paths, until the whole JSON answer fits `max` bytes. Each dropped entry
-/// counts as omitted; a dropped path leaves `more` set.
+/// paths, until the whole JSON answer fits `max` bytes. Each dropped row
+/// counts as omitted; a dropped path leaves `more` set. The fewest dropped
+/// entries are found by bisection, so the answer is measured a logarithmic
+/// number of times however many paths and rows it holds.
 fn trim(found: &mut AtlasImpactOutput, max: usize) {
-    while size(found) > max {
-        let Read::Present { value } = &mut found.answer.data else {
-            return;
-        };
-        value.complete = false;
-        let dropped = if value.tests.len() > value.dependents.len() {
-            value.tests.pop().is_some()
-        } else {
-            value.dependents.pop().is_some() || value.records.pop().is_some()
-        };
-        if dropped {
-            value.omitted_frontier += 1;
-            continue;
-        }
-        let Some(scope) = found.diff.as_mut() else {
-            return;
-        };
-        if scope.paths.pop().is_none() {
-            return;
-        }
-        scope.more = true;
+    let Read::Present { value } = &found.answer.data else {
+        return;
+    };
+    if size(found) <= max {
+        return;
     }
+    let rows = render::impact_rows(value);
+    let paths = found.diff.as_ref().map_or(0, |scope| scope.paths.len());
+    let trimmed = |count: usize| {
+        let mut found = found.clone();
+        if let Read::Present { value } = &mut found.answer.data {
+            render::drop_impact_rows(value, count.min(rows));
+            value.complete = false;
+        }
+        if let Some(scope) = found.diff.as_mut().filter(|_| count > rows) {
+            scope.paths.truncate(paths - (count - rows));
+            scope.more = true;
+        }
+        found
+    };
+    let count = render::fewest_dropped(rows + paths, |count| size(&trimmed(count)) <= max);
+    *found = trimmed(count);
 }

@@ -154,7 +154,7 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
     if let (Some(symbol), false) = (primary(symbols), *capped) {
         let candidate = candidate(symbol)?;
         let source = match (input.include_body, engine.shared.source()) {
-            (true, Some(source)) => live(engine, source, symbol),
+            (true, Some(source)) => live(source, symbol),
             _ => None,
         };
         let mut lines = BODY_LINES;
@@ -223,22 +223,23 @@ fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
 }
 
 /// The defining file read live through custody, only while it is the very
-/// revision the index took the definition's lines from: an edit not yet
-/// indexed would put other lines under the definition's line numbers.
+/// revision the index took the definition's lines and signature from, as
+/// the candidate's own snapshot recorded it: an edit not yet indexed would
+/// put other lines under the definition's line numbers, and a newer index
+/// could pair the old signature with a new body.
 struct Live {
     text: String,
     revision: [u8; 32],
     prefix_only: bool,
 }
 
-fn live(engine: &Root, source: &IndexSourceRoot, symbol: &SymbolRef) -> Option<Live> {
+fn live(source: &IndexSourceRoot, symbol: &SymbolRef) -> Option<Live> {
     let Ok(GuardedRead::Source(file)) = source.read_guarded_file(&symbol.file.path) else {
         return None;
     };
-    let revision = engine.indexed_revision(symbol).ok().flatten()?;
-    (*blake3::hash(&file.bytes).as_bytes() == revision).then(|| Live {
+    (*blake3::hash(&file.bytes).as_bytes() == symbol.revision).then(|| Live {
         text: String::from_utf8_lossy(&file.bytes).into_owned(),
-        revision,
+        revision: symbol.revision,
         prefix_only: file.prefix_only,
     })
 }
