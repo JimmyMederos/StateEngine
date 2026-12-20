@@ -267,6 +267,22 @@ pub(crate) fn read_masked_lines(
     keep_strings: bool,
     mut on_line: impl FnMut(Grammar, u32, &str, &str, Option<&str>) -> bool,
 ) -> FileRead {
+    read_masked_lines_with(
+        root,
+        path,
+        keep_strings,
+        |_, _, _| (),
+        |_, _, grammar, line, raw, code, comments| on_line(grammar, line, raw, code, comments),
+    )
+}
+
+pub(crate) fn read_masked_lines_with<T>(
+    root: &IndexSourceRoot,
+    path: &str,
+    keep_strings: bool,
+    setup: impl FnOnce(Grammar, &str, &str) -> T,
+    mut on_line: impl FnMut(&T, usize, Grammar, u32, &str, &str, Option<&str>) -> bool,
+) -> FileRead {
     let mut file = match root.open_guarded_file(path) {
         Ok(GuardedOpen::File(f)) => f,
         Ok(GuardedOpen::Absent) => return FileRead::Absent,
@@ -289,8 +305,10 @@ pub(crate) fn read_masked_lines(
     let raw = lossy.strip_prefix('\u{feff}').unwrap_or(&lossy);
     let (grammar, mut kept) = (Grammar::detect(path), 0usize);
     let masked = lex::mask_for(grammar, raw);
+    let ctx = setup(grammar, raw, &masked);
     let comments = keep_strings.then(|| lex::mask_comments_for(grammar, raw));
     let mut c_iter = comments.as_deref().map(|s| s.split('\n'));
+    let mut line_start = 0usize;
     for (idx, (r, c)) in raw.split('\n').zip(masked.split('\n')).enumerate() {
         let cm = c_iter
             .as_mut()
@@ -298,6 +316,8 @@ pub(crate) fn read_masked_lines(
             .map(|s| s.trim_end_matches('\r'));
         let n = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         if on_line(
+            &ctx,
+            line_start,
             grammar,
             n,
             r.trim_end_matches('\r'),
@@ -310,6 +330,7 @@ pub(crate) fn read_masked_lines(
                 break;
             }
         }
+        line_start += c.len() + 1;
     }
     FileRead::Done { bytes, partial }
 }

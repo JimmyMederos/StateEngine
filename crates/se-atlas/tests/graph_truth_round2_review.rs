@@ -540,6 +540,14 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "export async function run() { await import('../barrel/index'); return (await import('../other/mod')).default(); }\n",
     ),
     (
+        "src/app/wrap_dynamic_default.ts",
+        "declare function wrap(x: unknown): { default(): number };\nexport async function run() { return wrap(await import('../barrel/index')).default(); }\n",
+    ),
+    (
+        "src/app/multiline_dynamic_default.ts",
+        "export async function run() {\n  return (await import(\n    '../barrel/index'\n  )).default();\n}\n",
+    ),
+    (
         "src/app/case_distinct_ns.ts",
         "import * as a from '../barrel/index';\nimport * as A from '../other/mod';\nexport const c = A.default();\n",
     ),
@@ -547,6 +555,31 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/dollar_alias.ts",
         "import { default as $draw } from '../barrel/index';\nexport const d2 = $draw();\n",
     ),
+];
+
+const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
+    "src/app/named.ts",
+    "src/app/ns.ts",
+    "src/app/multiline.ts",
+    "src/app/explicit_import.ts",
+    "src/app/multiline_import.ts",
+    "src/app/ns_used.ts",
+    "src/app/mixed_ns_receivers.ts",
+    "src/app/mixed_dynamic.ts",
+    "src/app/dynamic_ns_used.ts",
+    "src/app/multiline_dynamic_default.ts",
+    "src/app/dollar_alias.ts",
+];
+
+const EXCLUDED_DEFAULT_CONSUMERS: &[&str] = &[
+    "src/app/unrelated.ts",
+    "src/app/unrelated_default_import.ts",
+    "src/app/ns_unrelated.ts",
+    "src/app/unrelated_ns_default.ts",
+    "src/app/case_distinct_ns.ts",
+    "src/app/dynamic_ns_other.ts",
+    "src/app/dynamic_other_default.ts",
+    "src/app/wrap_dynamic_default.ts",
 ];
 
 #[test]
@@ -557,19 +590,8 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
     let Answer::Found(impact) = impact_with_source(&repo.reader()?, Some(&repo.root), &req)? else {
         return Err("expected found impact".into());
     };
-    let expected_consumers = [
-        "src/app/named.ts",
-        "src/app/ns.ts",
-        "src/app/multiline.ts",
-        "src/app/explicit_import.ts",
-        "src/app/multiline_import.ts",
-        "src/app/ns_used.ts",
-        "src/app/mixed_ns_receivers.ts",
-        "src/app/mixed_dynamic.ts",
-        "src/app/dynamic_ns_used.ts",
-        "src/app/dollar_alias.ts",
-    ];
-    for consumer in expected_consumers {
+
+    for &consumer in EXPECTED_DEFAULT_CONSUMERS {
         assert!(
             impact
                 .callers
@@ -588,7 +610,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
     else {
         return Err("expected found refs".into());
     };
-    for consumer in expected_consumers {
+    for &consumer in EXPECTED_DEFAULT_CONSUMERS {
         assert!(
             found_refs
                 .groups
@@ -598,15 +620,7 @@ fn js_default_reexport_preserves_declared_name_and_namespace_default_across_dirs
             found_refs.groups
         );
     }
-    for excluded in [
-        "src/app/unrelated.ts",
-        "src/app/unrelated_default_import.ts",
-        "src/app/ns_unrelated.ts",
-        "src/app/unrelated_ns_default.ts",
-        "src/app/case_distinct_ns.ts",
-        "src/app/dynamic_ns_other.ts",
-        "src/app/dynamic_other_default.ts",
-    ] {
+    for &excluded in EXCLUDED_DEFAULT_CONSUMERS {
         assert!(
             !impact.callers.items.iter().any(|c| c.path == excluded),
             "{excluded} must not match paint in strict impact: {:?}",

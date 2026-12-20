@@ -266,19 +266,72 @@ pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
     spec
 }
 
-/// Parse dynamic `import()` / `require()` bindings:
-/// - direct `.default` / `?.default` chains set `dynamic_default = true` on this edge,
-/// - un-chained `lhs = (await) import(...)` / `require(...)` records `lhs` in `import_namespaces`.
-pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usize) -> ReexportSpec {
+/// One dynamic `import('<spelling>')` or `require('<spelling>')` call site.
+pub(crate) struct DynamicCall<'t> {
+    pub spelling: &'t str,
+    pub spec: ReexportSpec,
+    /// Byte offset of `default` in `masked` when this call directly chains `.default` / `?.default`.
+    pub default_offset: Option<usize>,
+}
+
+/// Shared recognizer for JS/TS dynamic `import()` / `require()` calls used by both
+/// extraction and reference scanning so both agree on grouping parens and multiline calls.
+pub(crate) fn js_dynamic_calls<'t>(raw: &'t str, masked: &str) -> Vec<DynamicCall<'t>> {
+    let mut out = Vec::new();
+    let bytes = masked.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    for call in ["require", "import"] {
+        for (at, _) in masked.match_indices(call) {
+            let prev_b = at.checked_sub(1).map(|p| bytes[p]);
+            let next_b = bytes.get(at + call.len()).copied();
+            if prev_b.is_some_and(ident) || next_b.is_some_and(ident) {
+                continue;
+            }
+            let rest = &masked[at + call.len()..];
+            let Some(open_ws) = rest.strip_prefix('(').map(str::trim_start) else {
+                continue;
+            };
+            let quote = at + call.len() + (rest.len() - open_ws.len());
+            let Some(&q) = bytes
+                .get(quote)
+                .filter(|b| matches!(b, b'\'' | b'"' | b'`'))
+            else {
+                continue;
+            };
+            let Some(rel_close) = masked[quote + 1..].find(q as char) else {
+                continue;
+            };
+            let close_quote = quote + 1 + rel_close;
+            let Some(spelling) = raw.get(quote + 1..close_quote) else {
+                continue;
+            };
+            let (spec, default_offset) = parse_js_dynamic_binding(masked, at, close_quote + 1);
+            out.push(DynamicCall {
+                spelling,
+                spec,
+                default_offset,
+            });
+        }
+    }
+    out
+}
+
+fn parse_js_dynamic_binding(
+    masked: &str,
+    call_at: usize,
+    after_quote: usize,
+) -> (ReexportSpec, Option<usize>) {
     let mut spec = ReexportSpec::default();
-    let Some(close_call) = masked[quote..].find(')') else {
-        return spec;
+    let Some(close_call) = matching_close_paren(masked, after_quote) else {
+        return (spec, None);
     };
     let mut before = masked[..call_at].trim_end();
-    let mut stripped_parens = 0usize;
+    let mut grouping_parens = 0usize;
     loop {
-        if let Some(rest) = before.strip_suffix('(') {
-            stripped_parens += 1;
+        if let Some(rest) = before.strip_suffix('(')
+            && is_grouping_paren(rest)
+        {
+            grouping_parens += 1;
             before = rest.trim_end();
         } else if let Some(rest) = before.strip_suffix("await").filter(|r| {
             r.as_bytes()
@@ -290,27 +343,27 @@ pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usiz
             break;
         }
     }
-    let mut after = masked[quote + close_call + 1..].trim_start();
+    let mut pos = skip_ascii_ws(masked, close_call + 1);
     let mut closed = 0usize;
-    while closed < stripped_parens && !after.starts_with(['.', '?']) {
-        let Some(rest) = after.strip_prefix(')') else {
+    while closed < grouping_parens && !masked[pos..].starts_with(['.', '?']) {
+        if !masked[pos..].starts_with(')') {
             break;
-        };
+        }
         closed += 1;
-        after = rest.trim_start();
+        pos = skip_ascii_ws(masked, pos + 1);
     }
-    if starts_with_dot_default(after) {
+    if let Some(offset) = dot_default_offset(masked, pos) {
         spec.dynamic_default = true;
-        return spec;
+        return (spec, Some(offset));
     }
-    if closed != stripped_parens || after.starts_with(['.', '?', '(', '[']) {
-        return spec;
+    if closed != grouping_parens || masked[pos..].starts_with(['.', '?', '(', '[']) {
+        return (spec, None);
     }
     let Some(lhs) = before
         .strip_suffix('=')
         .filter(|p| !p.ends_with(['=', '!', '<', '>']))
     else {
-        return spec;
+        return (spec, None);
     };
     let lhs = lhs.trim_end();
     let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
@@ -323,21 +376,92 @@ pub(crate) fn parse_js_dynamic_binding(masked: &str, call_at: usize, quote: usiz
     if !ident.is_empty() && ident != "default" {
         spec.import_namespaces.push(ident.to_owned());
     }
-    spec
+    (spec, None)
 }
 
-fn starts_with_dot_default(after: &str) -> bool {
-    let rest = after.strip_prefix('?').map_or(after, str::trim_start);
-    let Some(rest) = rest.strip_prefix('.').filter(|r| !r.starts_with('.')) else {
-        return false;
+fn matching_close_paren(masked: &str, start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    for (rel, b) in masked.as_bytes().get(start..)?.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn skip_ascii_ws(text: &str, mut pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn is_grouping_paren(before_open: &str) -> bool {
+    let trimmed = before_open.trim_end();
+    let Some(last) = trimmed.chars().next_back() else {
+        return true;
     };
-    let rest = rest.trim_start();
-    let Some(tail) = rest.strip_prefix("default") else {
+    if matches!(last, ')' | ']' | '\'' | '"' | '`') {
         return false;
-    };
-    tail.as_bytes()
-        .first()
-        .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$'))
+    }
+    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    if !is_id(last) {
+        return true;
+    }
+    let at = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_id(*c))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let word = &trimmed[at..];
+    let after_dot = trimmed[..at].trim_end().ends_with('.');
+    !after_dot
+        && matches!(
+            word,
+            "return"
+                | "await"
+                | "yield"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "throw"
+                | "case"
+                | "in"
+                | "instanceof"
+                | "of"
+                | "else"
+                | "do"
+                | "new"
+        )
+}
+
+fn dot_default_offset(masked: &str, pos: usize) -> Option<usize> {
+    let mut pos = skip_ascii_ws(masked, pos);
+    let bytes = masked.as_bytes();
+    if bytes.get(pos) == Some(&b'?') {
+        pos = skip_ascii_ws(masked, pos + 1);
+    }
+    if bytes.get(pos) != Some(&b'.') || bytes.get(pos + 1) == Some(&b'.') {
+        return None;
+    }
+    pos = skip_ascii_ws(masked, pos + 1);
+    if !masked[pos..].starts_with("default") {
+        return None;
+    }
+    let end = pos + "default".len();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    if bytes.get(end).copied().is_some_and(is_ident) {
+        return None;
+    }
+    Some(pos)
 }
 
 fn parse_js_specifier(raw: &str) -> Option<(String, String)> {

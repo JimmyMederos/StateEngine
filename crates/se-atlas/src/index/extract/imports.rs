@@ -265,20 +265,8 @@ fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
             out.push(spelling.to_owned(), ImportKind::Import, spec);
         }
     }
-    for call in ["require", "import"] {
-        for at in word_sites(masked, call) {
-            let rest = &masked[at + call.len()..];
-            let Some(open) = rest.strip_prefix('(').map(str::trim_start) else {
-                continue;
-            };
-            let quote = at + call.len() + (rest.len() - open.len());
-            if open.starts_with(['\'', '"', '`'])
-                && let Some(spelling) = literal_at(text, masked, quote)
-            {
-                let spec = reexport::parse_js_dynamic_binding(masked, at, quote);
-                out.push(spelling.to_owned(), ImportKind::Dynamic, spec);
-            }
-        }
+    for call in reexport::js_dynamic_calls(text, masked) {
+        out.push(call.spelling.to_owned(), ImportKind::Dynamic, call.spec);
     }
 }
 

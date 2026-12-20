@@ -1,11 +1,11 @@
 //! Lexical-aware reference line scanning and classification for `query::refs`.
-use super::confirm::{FileRead, hit_text, read_masked_lines};
+use super::confirm::{FileRead, hit_text, read_masked_lines_with};
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words},
+    extract::{Grammar, declared::norm_segment, find_words, reexport},
 };
 use se_types::code::ReferenceKind as K;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const DECL_KW: &str =
     "fn def function func struct enum trait class interface type mod namespace macro_rules";
@@ -53,68 +53,103 @@ pub(crate) fn scan_ref_file(
     let mut locals: Vec<Vec<i32>> = vec![Vec::new(); spec.names.len()];
     let mut depth = 0i32;
     let is_file = spec.profile == TargetProfile::File;
-    read_masked_lines(root, path, is_file, |grammar, line, raw, code, comments| {
-        let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
-        if grammar == Grammar::Python && !code.trim().is_empty() {
-            for stack in &mut locals {
-                stack.retain(|&d| d <= indent);
-            }
-        }
-        let imp = import_state(code, &mut imp_block);
-        let kind = if spec.declarations.contains(&(file_id, line)) {
-            None
-        } else if is_file {
-            let has = |s: &str| {
-                spec.names
-                    .iter()
-                    .any(|&(name, case_exact, _)| !find_words(s, name, case_exact).is_empty())
-            };
-            if has(code) {
-                Some(imp.unwrap_or(K::ValueUse))
-            } else {
-                imp.filter(|_| comments.is_some_and(has))
-            }
-        } else {
-            let mut best = None;
-            for (&(name, case_exact, member_filter), stack) in spec.names.iter().zip(&mut locals) {
-                if let Some(k) = symbol_line(
-                    raw,
-                    code,
-                    name,
-                    (case_exact, member_filter, &line_tail),
-                    (grammar, name_only, imp, depth, indent),
-                    spec,
-                    stack,
-                ) {
-                    best = pick(best, k);
-                }
-            }
-            best
-        };
-        if grammar != Grammar::Python {
-            for b in code.bytes() {
-                depth = (depth + i32::from(b == b'{') - i32::from(b == b'}')).max(0);
-                if b == b'}' || (b == b';' && depth == 0) {
-                    for stack in &mut locals {
-                        stack.retain(|&d| d <= depth && b != b';');
+    let need_dynamic = spec
+        .names
+        .iter()
+        .any(|(_, _, f)| matches!(f, MemberFilter::DynamicSpelling(_)));
+    read_masked_lines_with(
+        root,
+        path,
+        is_file,
+        |grammar, raw, masked| {
+            let mut sites: HashMap<String, HashSet<usize>> = HashMap::new();
+            if need_dynamic && matches!(grammar, Grammar::JavaScript | Grammar::TypeScript) {
+                for call in reexport::js_dynamic_calls(raw, masked) {
+                    if let Some(offset) = call.default_offset {
+                        sites
+                            .entry(call.spelling.to_owned())
+                            .or_default()
+                            .insert(offset);
                     }
                 }
             }
-        }
-        line_tail.update(raw, code);
-        let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
-            return false;
-        };
-        emit(line, hit_text(raw), k);
-        true
-    })
+            sites
+        },
+        |dynamic_sites, line_start, grammar, line, raw, code, comments| {
+            let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
+            if grammar == Grammar::Python && !code.trim().is_empty() {
+                for stack in &mut locals {
+                    stack.retain(|&d| d <= indent);
+                }
+            }
+            let imp = import_state(code, &mut imp_block);
+            let kind = if spec.declarations.contains(&(file_id, line)) {
+                None
+            } else if is_file {
+                let has = |s: &str| {
+                    spec.names
+                        .iter()
+                        .any(|&(name, case_exact, _)| !find_words(s, name, case_exact).is_empty())
+                };
+                if has(code) {
+                    Some(imp.unwrap_or(K::ValueUse))
+                } else {
+                    imp.filter(|_| comments.is_some_and(has))
+                }
+            } else {
+                let mut best = None;
+                for (&(name, case_exact, member_filter), stack) in
+                    spec.names.iter().zip(&mut locals)
+                {
+                    if let Some(k) = symbol_line(
+                        code,
+                        name,
+                        (
+                            case_exact,
+                            member_filter,
+                            &line_tail,
+                            dynamic_sites,
+                            line_start,
+                        ),
+                        (grammar, name_only, imp, depth, indent),
+                        spec,
+                        stack,
+                    ) {
+                        best = pick(best, k);
+                    }
+                }
+                best
+            };
+            if grammar != Grammar::Python {
+                for b in code.bytes() {
+                    depth = (depth + i32::from(b == b'{') - i32::from(b == b'}')).max(0);
+                    if b == b'}' || (b == b';' && depth == 0) {
+                        for stack in &mut locals {
+                            stack.retain(|&d| d <= depth && b != b';');
+                        }
+                    }
+                }
+            }
+            line_tail.update(code);
+            let Some(k) = kind.filter(|k| spec.kinds.is_empty() || spec.kinds.contains(k)) else {
+                return false;
+            };
+            emit(line, hit_text(raw), k);
+            true
+        },
+    )
 }
 
 fn symbol_line(
-    raw: &str,
     code: &str,
     name: &str,
-    (case_exact, member_filter, line_tail): (bool, MemberFilter<'_>, &LineTail),
+    (case_exact, member_filter, line_tail, dynamic_sites, line_start): (
+        bool,
+        MemberFilter<'_>,
+        &LineTail,
+        &HashMap<String, HashSet<usize>>,
+        usize,
+    ),
     (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
     spec: &RefScanSpec<'_>,
     locals: &mut Vec<i32>,
@@ -122,7 +157,6 @@ fn symbol_line(
     let (mut best, mut bound) = (None, None);
     for (start, end) in find_words(code, name, case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
-        let raw_before = raw.get(..before.len()).unwrap_or("");
         match member_filter {
             MemberFilter::Any => {}
             MemberFilter::Receiver(want) => {
@@ -131,7 +165,10 @@ fn symbol_line(
                 }
             }
             MemberFilter::DynamicSpelling(want) => {
-                if dot_dynamic_spelling_before(raw_before, before, line_tail) != Some(want) {
+                if !dynamic_sites
+                    .get(want)
+                    .is_some_and(|offs| offs.contains(&(line_start + start)))
+                {
                     continue;
                 }
             }
@@ -160,9 +197,10 @@ fn symbol_line(
             continue;
         }
         let sh = !locals.is_empty() || bound.is_some();
-        let use_before = if !matches!(member_filter, MemberFilter::Any)
-            && before.is_empty()
-            && (line_tail.dot_receiver.is_some() || line_tail.dot_dynamic_spelling.is_some())
+        let use_before = if before.is_empty()
+            && (matches!(member_filter, MemberFilter::DynamicSpelling(_))
+                || (matches!(member_filter, MemberFilter::Receiver(_))
+                    && line_tail.dot_receiver.is_some()))
         {
             "."
         } else {
@@ -317,17 +355,14 @@ fn prev_ident(text: &str) -> &str {
 struct LineTail {
     dot_receiver: Option<String>,
     end_ident: Option<String>,
-    dot_dynamic_spelling: Option<String>,
-    end_dynamic_spelling: Option<String>,
 }
 
 impl LineTail {
-    fn update(&mut self, raw: &str, code: &str) {
+    fn update(&mut self, code: &str) {
         let trimmed = code.trim_end();
         if trimmed.is_empty() {
             return;
         }
-        let raw_trimmed = raw.get(..trimmed.len()).unwrap_or("");
         if let Some(after_dot) = trimmed.strip_suffix('.').filter(|p| !p.ends_with('.')) {
             let prefix = after_dot.trim_end();
             let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
@@ -336,25 +371,13 @@ impl LineTail {
             } else {
                 prev_ident(prefix)
             };
-            let dyn_sp = if prefix.is_empty() {
-                self.end_dynamic_spelling.clone()
-            } else {
-                dynamic_call_spelling(raw_trimmed.get(..prefix.len()).unwrap_or(""), prefix)
-                    .map(str::to_owned)
-            };
             self.dot_receiver = Some(recv.to_owned());
-            self.dot_dynamic_spelling = dyn_sp;
             self.end_ident = None;
-            self.end_dynamic_spelling = None;
         } else {
             self.dot_receiver = None;
-            self.dot_dynamic_spelling = None;
             let prefix = trimmed.strip_suffix('?').unwrap_or(trimmed).trim_end();
             let ident = prev_ident(prefix);
             self.end_ident = (!ident.is_empty()).then(|| ident.to_owned());
-            self.end_dynamic_spelling =
-                dynamic_call_spelling(raw_trimmed.get(..prefix.len()).unwrap_or(""), prefix)
-                    .map(str::to_owned);
         }
     }
 }
@@ -373,51 +396,4 @@ fn dot_receiver_before<'a>(before: &'a str, tail: &'a LineTail) -> Option<&'a st
     } else {
         None
     }
-}
-
-fn dot_dynamic_spelling_before<'a>(
-    raw_before: &'a str,
-    before: &'a str,
-    tail: &'a LineTail,
-) -> Option<&'a str> {
-    if let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) {
-        let prefix = after_dot.trim_end();
-        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
-        if prefix.is_empty() {
-            tail.end_dynamic_spelling.as_deref()
-        } else {
-            dynamic_call_spelling(raw_before.get(..prefix.len()).unwrap_or(""), prefix)
-        }
-    } else if before.is_empty() {
-        tail.dot_dynamic_spelling.as_deref()
-    } else {
-        None
-    }
-}
-
-/// Extract the module spelling when `prefix` (masked) ends with a dynamic
-/// `import('<spelling>')` or `require('<spelling>')` call (optionally wrapped in parens).
-fn dynamic_call_spelling<'a>(raw_prefix: &'a str, masked_prefix: &str) -> Option<&'a str> {
-    let mut rest = masked_prefix.trim_end();
-    let mut closed = 0usize;
-    while let Some(r) = rest.strip_suffix(')') {
-        closed += 1;
-        rest = r.trim_end();
-    }
-    if closed == 0 {
-        return None;
-    }
-    let quote = rest.as_bytes().last().copied()?;
-    if !matches!(quote, b'\'' | b'"' | b'`') {
-        return None;
-    }
-    let close = rest.len() - 1;
-    let open = rest[..close].rfind(quote as char)?;
-    let before_quote = rest[..open].trim_end();
-    let before_paren = before_quote.strip_suffix('(')?.trim_end();
-    let call_kw = prev_ident(before_paren);
-    if !matches!(call_kw, "import" | "require") {
-        return None;
-    }
-    raw_prefix.get(open + 1..close)
 }
