@@ -318,10 +318,17 @@ fn map_digests_the_repository_within_budget_and_sanitized() -> TestResult {
         .write("e\u{202e}vil/one.rs", "pub fn one() {}\n")?;
     live.repo
         .write("e\u{202e}vil/two.rs", "pub fn two() {}\n")?;
-    wait_find_path(live.root()?, "two", "e\u{202e}vil/two.rs")?;
-    let mut budgeted = options(AtlasFormat::Compact);
-    budgeted.byte_budget = 2048;
-    let output = run(&live, AtlasRead::Map(AtlasMap { options: budgeted }))?;
+    let output = wait_until(SETTLE_TIMEOUT, "map to index the new directory", || {
+        let mut budgeted = options(AtlasFormat::Compact);
+        budgeted.byte_budget = 2048;
+        let output = run(&live, AtlasRead::Map(AtlasMap { options: budgeted }))?;
+        let settled = matches!(
+            &output,
+            AnyOutput::AtlasMap(map)
+                if matches!(&map.value.answer.data, Read::Present { value } if value.current && value.files >= 7)
+        );
+        Ok(settled.then_some(output))
+    })?;
     let AnyOutput::AtlasMap(map) = &output else {
         return Err("not a map answer".into());
     };
