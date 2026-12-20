@@ -2,7 +2,7 @@
 use super::confirm::{FileRead, hit_text, read_masked_lines_with};
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words, reexport},
+    extract::{Grammar, declared::norm_segment, find_words, js_ts},
 };
 use se_types::code::ReferenceKind as K;
 use std::collections::{HashMap, HashSet};
@@ -64,7 +64,7 @@ pub(crate) fn scan_ref_file(
         |grammar, raw, masked| {
             let mut sites: HashMap<String, HashSet<usize>> = HashMap::new();
             if need_dynamic && matches!(grammar, Grammar::JavaScript | Grammar::TypeScript) {
-                for call in reexport::js_dynamic_calls(raw, masked) {
+                for call in js_ts::js_dynamic_calls(raw, masked) {
                     if let Some(offset) = call.default_offset {
                         sites
                             .entry(call.spelling.to_owned())

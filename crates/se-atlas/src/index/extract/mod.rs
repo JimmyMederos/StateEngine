@@ -9,7 +9,7 @@ pub mod covers;
 pub(crate) mod declared;
 mod go;
 pub mod imports;
-mod js_ts;
+pub(crate) mod js_ts;
 pub(crate) mod lex;
 mod manifests;
 mod markup;

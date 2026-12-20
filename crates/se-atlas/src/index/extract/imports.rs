@@ -2,7 +2,7 @@
 //! code (so commented-out imports never count) with literal module names read
 //! back from the source at the same offsets.
 use super::{
-    Grammar, ImportKind, ImportSpec,
+    Grammar, ImportKind, ImportSpec, js_ts,
     manifests::{self, CargoCrate},
     reexport::{self, ReexportSpec},
 };
@@ -265,7 +265,7 @@ fn js_imports(text: &str, masked: &str, out: &mut ImportCollector) {
             out.push(spelling.to_owned(), ImportKind::Import, spec);
         }
     }
-    for call in reexport::js_dynamic_calls(text, masked) {
+    for call in js_ts::js_dynamic_calls(text, masked) {
         out.push(call.spelling.to_owned(), ImportKind::Dynamic, call.spec);
     }
 }
