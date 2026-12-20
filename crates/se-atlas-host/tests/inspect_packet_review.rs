@@ -453,3 +453,169 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
     assert!(se_core::ops::Validate::validate(&bad).is_err());
     live.stop(STOP_TIMEOUT)
 }
+
+/// The JSON a caller receives, envelope included.
+fn json_bytes(output: &AnyOutput) -> Outcome<usize> {
+    Ok(serde_json::to_vec(output)?.len())
+}
+
+#[test]
+fn impact_of_a_diff_past_its_read_cap_is_incomplete_and_lists_no_changed_file() -> TestResult {
+    let repo = TempDir::new("impact-diff-cap-repo")?;
+    let state = TempDir::new("impact-diff-cap-state")?;
+    let modules: Vec<String> = (0..34)
+        .map(|n| format!("a_rather_long_module_name_number_{n:02}"))
+        .collect();
+    let mut lib = String::new();
+    for module in &modules {
+        let _ = writeln!(lib, "pub mod {module};");
+    }
+    lib.push_str("pub fn shared() -> u32 { 1 }\n");
+    repo.write("src/lib.rs", &lib)?;
+    for module in &modules {
+        repo.write(
+            &format!("src/{module}.rs"),
+            "use crate::shared;\npub fn user() -> u32 { shared() }\n",
+        )?;
+    }
+    git(repo.path(), &["init", "-q"])?;
+    git(repo.path(), &["add", "."])?;
+    git(repo.path(), &["commit", "-q", "-m", "base"])?;
+    let mut live = LiveRoot::start_in(repo, state)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    // Every module and the library change: 35 paths, past the 32 read. The
+    // modules read last still import the library, so they would show up as
+    // its dependents if only the read paths were kept out.
+    live.repo
+        .write("src/lib.rs", &format!("{lib}// edited\n"))?;
+    for module in &modules {
+        live.repo.write(
+            &format!("src/{module}.rs"),
+            "use crate::shared;\npub fn user() -> u32 { shared() + 0 }\n",
+        )?;
+    }
+    // src/lib.rs sorts after the modules, so it is past the read cap; the
+    // modules read import it, so it would come back as their dependent.
+    let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
+    let AnyOutput::AtlasImpact(impact) = &output else {
+        return Err("not an impact answer".into());
+    };
+    let scope = impact.value.diff.as_ref().ok_or("no diff scope")?;
+    assert!(scope.more && scope.paths.len() == 32, "{scope:?}");
+    let Read::Present { value } = &impact.value.answer.data else {
+        return Err(format!("no impact: {:?}", impact.value.answer.data).into());
+    };
+    assert!(
+        !value.complete && !value.frontier_count_complete,
+        "{value:?}"
+    );
+    let reached: Vec<_> = value
+        .dependents
+        .iter()
+        .chain(&value.tests)
+        .map(|dependent| dependent.pointer.path.as_str())
+        .collect();
+    assert!(
+        reached.is_empty(),
+        "a changed file was listed as a dependent: {reached:?}"
+    );
+    assert_eq!(output.atlas_exit(true), Some(2));
+
+    // A small budget holds the whole JSON answer, its path list included.
+    let mut input = impact_of(None, Some("HEAD"))?;
+    input.options.byte_budget = 2048;
+    let output = run(&live, AtlasRead::Impact(input))?;
+    assert!(json_bytes(&output)? <= 2048, "{output:?}");
+    let AnyOutput::AtlasImpact(impact) = &output else {
+        return Err("not an impact answer".into());
+    };
+    let scope = impact.value.diff.as_ref().ok_or("no diff scope")?;
+    assert!(scope.more && scope.paths.len() < 32, "{scope:?}");
+    let rendered = compact(&output, 2048 - 256, false, Surface::Cli)?.ok_or("no text")?;
+    assert!(rendered.len() <= 2048 - 256, "{rendered}");
+    assert!(rendered.contains("and more not listed"), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn inspect_json_fits_its_whole_budget_and_refuses_one_past_the_ceiling() -> TestResult {
+    let quoted = format!("    // {}\n", "\\\"".repeat(30));
+    let body = format!(
+        "pub fn quoted() -> u32 {{\n{}    1\n}}\n",
+        quoted.repeat(30)
+    );
+    let mut live = LiveRoot::start("inspect-escaped", &[("src/lib.rs", body.as_str())])?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let mut input = inspect_input("quoted", AtlasFormat::Json)?;
+    input.options.byte_budget = 8192;
+    let output = run(&live, AtlasRead::Inspect(input.clone()))?;
+    assert!(json_bytes(&output)? <= 8192, "{output:?}");
+    let AnyOutput::AtlasInspect(packet) = &output else {
+        return Err("not an inspect answer".into());
+    };
+    let focus = packet.value.focus.as_ref().ok_or("no definition")?;
+    assert!(serde_json::to_vec(focus)?.len() <= AtlasInspect::definition_room(8192));
+    let InspectFocus::Definition(definition) = focus else {
+        return Err(format!("not one definition: {focus:?}").into());
+    };
+    // Escaping doubles each line, so fewer lines than the raw room holds.
+    let shown = definition
+        .body
+        .as_ref()
+        .ok_or("the body was dropped whole")?;
+    assert!(
+        !shown.complete && shown.text.lines().count() < 30,
+        "{shown:?}"
+    );
+
+    input.options.byte_budget = 262_145;
+    assert!(input.query().is_err(), "a budget past 262144 was accepted");
+    input.options.byte_budget = 262_144;
+    assert!(input.query().is_ok());
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_definition_edited_since_indexing_never_shows_other_lines() -> TestResult {
+    let mut live = start("inspect-stale-body")?;
+    let original = library();
+    // Insert lines above the definition and ask at once, before the index
+    // catches up: the indexed line numbers then point at other live lines.
+    for inserted in 1..=5 {
+        let above = "// inserted above alpha\n".repeat(inserted * 3);
+        let edited = original.replacen("pub fn alpha", &format!("{above}pub fn alpha"), 1);
+        live.repo.write("src/lib.rs", &edited)?;
+        let output = inspect(&live, inspect_input("alpha", AtlasFormat::Json)?)?;
+        let Some(InspectFocus::Definition(definition)) = &output.focus else {
+            continue;
+        };
+        if let Some(body) = &definition.body {
+            assert!(
+                body.text.starts_with("pub fn alpha"),
+                "lines other than the definition were shown: {body:?}"
+            );
+            assert!(matches!(
+                body.origin,
+                se_types::code::BodyOrigin::LiveSource {
+                    matches_index: Some(true),
+                    ..
+                }
+            ));
+        }
+    }
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn one_impl_at_its_path_line_is_the_definition() -> TestResult {
+    let shape =
+        "pub struct Shape;\n\nimpl Shape {\n    pub fn area(&self) -> u32 {\n        1\n    }\n}\n";
+    let mut live = LiveRoot::start("inspect-impl", &[("src/shape.rs", shape)])?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let output = inspect(&live, inspect_input("src/shape.rs:3", AtlasFormat::Json)?)?;
+    let Some(InspectFocus::Definition(definition)) = &output.focus else {
+        return Err(format!("one impl became a list: {:?}", output.focus).into());
+    };
+    assert_eq!(definition.candidate.lines.0, 3, "{definition:?}");
+    live.stop(STOP_TIMEOUT)
+}

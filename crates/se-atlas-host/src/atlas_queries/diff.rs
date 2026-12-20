@@ -17,6 +17,10 @@ use std::{
 const DIFF_READ: Duration = Duration::from_secs(5);
 /// How long the per-path impact reads may take together.
 const IMPACT_WORK: Duration = Duration::from_secs(5);
+/// Changed paths listed by the diff read at most. Past the first
+/// [`IMPACT_DIFF_PATHS`] they are not read, but they stay out of the
+/// dependents: a changed file is in the diff, not downstream of it.
+const DIFF_LISTED: usize = 4096;
 
 pub(super) fn impact(
     engine: &Root,
@@ -28,7 +32,7 @@ pub(super) fn impact(
     let changed = se_repository::changed_paths(
         &engine.spec().source,
         &diff.base,
-        IMPACT_DIFF_PATHS,
+        DIFF_LISTED,
         Instant::now() + DIFF_READ,
     );
     let changed = match changed {
@@ -49,52 +53,103 @@ pub(super) fn impact(
             return Ok(output(answer(&index, data), None));
         }
     };
-    let paths: Vec<RelativePath> = changed
+    let listed: Vec<RelativePath> = changed
         .paths
         .iter()
         .filter_map(|path| RelativePath::new(path.clone()).ok())
         .collect();
-    let mut merged = Combined::new(&paths, changed.more || paths.len() < changed.paths.len());
+    let mut merged = Combined::new(&listed);
+    // Changed paths left unread: past the cap, not listed, or not a path
+    // Atlas can name. Their dependents are unknown.
+    let more =
+        changed.more || listed.len() < changed.paths.len() || listed.len() > IMPACT_DIFF_PATHS;
+    if more {
+        merged.gap();
+    }
+    let paths: Vec<RelativePath> = listed.into_iter().take(IMPACT_DIFF_PATHS).collect();
+    let mut coverage = Coverage::new(index);
     let started = Instant::now();
-    let mut index = index;
     for path in &paths {
         if started.elapsed() >= IMPACT_WORK {
-            merged.impact.complete = false;
+            merged.gap();
+            coverage.index.note(CoverageReason::TimeLimit);
             break;
         }
         let read = engine.impact(&diff.query(path.clone()), records)?;
-        index = read.index;
+        coverage.add(&read);
         match read.data {
             Read::Present { value } => merged.add(value),
-            // A changed file the index does not hold (deleted, ignored or not
-            // source) has no dependents to report.
-            Read::Absent { .. } | Read::Unknown { .. } => {}
-            Read::Unreadable { .. } => merged.impact.complete = false,
+            // A path the index does not hold has no dependents to report.
+            Read::Absent { .. } => {}
+            // Deleted, private, not yet indexed or unreadable: its
+            // dependents are unknown, so the combined answer is incomplete.
+            Read::Unknown { .. } | Read::Unreadable { .. } => merged.gap(),
         }
     }
-    let scope = DiffScope {
-        base: diff.base.clone(),
-        paths,
-        more: changed.more,
+    let mut found = AtlasImpactOutput {
+        answer: coverage.answer(merged.impact),
+        diff: Some(DiffScope {
+            base: diff.base.clone(),
+            paths,
+            more,
+        }),
     };
-    let mut found = answer(
-        &index,
-        Read::Present {
-            value: merged.impact,
-        },
-    );
     match compact_max {
         Some(max) => {
-            let room = max.saturating_sub(se_atlas::render::diff_scope(&scope).len());
-            se_atlas::render::fit_impact(&mut found, room);
+            let scope = found.diff.as_ref().map(se_atlas::render::diff_scope);
+            let room = max.saturating_sub(scope.map_or(0, |scope| scope.len()));
+            se_atlas::render::fit_impact(&mut found.answer, room);
         }
         None => trim(&mut found, diff.budget.max_bytes as usize),
     }
-    Ok(output(found, Some(scope)))
+    Ok(found)
 }
 
 fn output(answer: Answer<Read<Impact>>, diff: Option<DiffScope>) -> AtlasImpactOutput {
     AtlasImpactOutput { answer, diff }
+}
+
+/// The coverage of every per-path read, merged to the least complete: one
+/// stale, partial or advancing read makes the whole answer so.
+struct Coverage {
+    index: IndexSummary,
+    advanced: bool,
+    retired: bool,
+}
+
+impl Coverage {
+    fn new(index: IndexSummary) -> Self {
+        Self {
+            index,
+            advanced: false,
+            retired: false,
+        }
+    }
+
+    fn add(&mut self, read: &Answer<Read<Impact>>) {
+        let (into, from) = (&mut self.index, &read.index);
+        self.advanced |= read.snapshot_advanced || into.generation != from.generation;
+        self.retired |= read.epoch_retired;
+        if matches!(into.state, IndexState::Current) {
+            into.state = from.state.clone();
+        }
+        let (into, from) = (&mut into.coverage, &from.coverage);
+        into.discovery_complete &= from.discovery_complete;
+        into.partial_files = into.partial_files.max(from.partial_files);
+        into.stale_files = into.stale_files.max(from.stale_files);
+        into.failed_files = into.failed_files.max(from.failed_files);
+        into.deferred_files = into.deferred_files.max(from.deferred_files);
+        for reason in &from.reasons {
+            self.index.note(*reason);
+        }
+    }
+
+    fn answer(self, impact: Impact) -> Answer<Read<Impact>> {
+        let mut found = answer(&self.index, Read::Present { value: impact });
+        found.snapshot_advanced = self.advanced;
+        found.epoch_retired = self.retired;
+        found
+    }
 }
 
 /// Dependents and tests of every changed file, each listed once. A
@@ -108,7 +163,8 @@ struct Combined {
 }
 
 impl Combined {
-    fn new(paths: &[RelativePath], more: bool) -> Self {
+    /// `changed` is every listed changed path, read or not.
+    fn new(changed: &[RelativePath]) -> Self {
         Self {
             impact: Impact {
                 dependents: Vec::new(),
@@ -117,12 +173,21 @@ impl Combined {
                 omitted_frontier: 0,
                 frontier_count_complete: true,
                 next: None,
-                complete: !more,
+                complete: true,
             },
-            changed: paths.iter().map(|path| path.as_str().to_owned()).collect(),
+            changed: changed
+                .iter()
+                .map(|path| path.as_str().to_owned())
+                .collect(),
             seen: BTreeSet::new(),
             records: BTreeSet::new(),
         }
+    }
+
+    /// Some changed path's dependents are unknown, so the omitted count is too.
+    fn gap(&mut self) {
+        self.impact.complete = false;
+        self.impact.frontier_count_complete = false;
     }
 
     fn add(&mut self, value: Impact) {
@@ -155,22 +220,30 @@ impl Combined {
     }
 }
 
-/// Drop the last tests, dependents, then records until the JSON answer fits
-/// `max` bytes, counting each dropped entry as omitted.
-fn trim(found: &mut Answer<Read<Impact>>, max: usize) {
+/// Drop the last tests, dependents, then records, and last the listed
+/// paths, until the whole JSON answer fits `max` bytes. Each dropped entry
+/// counts as omitted; a dropped path leaves `more` set.
+fn trim(found: &mut AtlasImpactOutput, max: usize) {
     while size(found) > max {
-        let Read::Present { value } = &mut found.data else {
+        let Read::Present { value } = &mut found.answer.data else {
             return;
         };
+        value.complete = false;
         let dropped = if value.tests.len() > value.dependents.len() {
             value.tests.pop().is_some()
         } else {
             value.dependents.pop().is_some() || value.records.pop().is_some()
         };
-        if !dropped {
+        if dropped {
+            value.omitted_frontier += 1;
+            continue;
+        }
+        let Some(scope) = found.diff.as_mut() else {
+            return;
+        };
+        if scope.paths.pop().is_none() {
             return;
         }
-        value.omitted_frontier += 1;
-        value.complete = false;
+        scope.more = true;
     }
 }

@@ -185,11 +185,12 @@ impl AtlasImpact {
         match (&self.target, &self.diff) {
             (Some(target), None) => {
                 self::target(target)?;
+                unpaged("impact", &self.options)?;
                 Ok(ImpactPlan::Target(ImpactQuery {
                     target: target.clone(),
                     depth: self.depth,
                     include_name_only: self.include_name_only,
-                    next: self.options.cursor.clone(),
+                    next: None,
                     budget,
                 }))
             }
@@ -222,18 +223,19 @@ impl Validate for AtlasImpact {
     }
 }
 /// A revision spelling: a branch, tag, commit or `HEAD~2`-style ancestor.
-/// No ranges, paths, options or reflog selectors.
+/// No ranges, paths, options or reflog selectors. Only an omitted base means
+/// HEAD; an empty one is refused rather than guessed.
 fn diff_base(base: &str) -> Result<String> {
-    let base = if base.is_empty() { "HEAD" } else { base };
     let allowed = |c: char| c.is_ascii_alphanumeric() || "._/~^-".contains(c);
-    if base.len() > 200
+    if base.is_empty()
+        || base.len() > 200
         || base.starts_with(['-', '/'])
         || base.contains("..")
         || !base.chars().all(allowed)
     {
         return Err(SeError::invalid(
             "Atlas impact --diff base",
-            "a branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths",
+            "a non-empty branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths; omit the value for HEAD",
         ));
     }
     Ok(base.to_owned())
@@ -268,9 +270,10 @@ pub struct AtlasOutline {
 }
 impl AtlasOutline {
     pub fn query(&self) -> Result<OutlineQuery> {
+        unpaged("outline", &self.options)?;
         Ok(OutlineQuery {
             path: self.path.clone(),
-            next: self.options.cursor.clone(),
+            next: None,
             budget: self.options.budget(ATLAS_OUTLINE_PAGE)?,
         })
     }
@@ -297,6 +300,19 @@ fn scope(paths: &[RelativePath], languages: &[Language]) -> Result<SearchScope> 
         paths: paths.to_vec(),
         languages: languages.to_vec(),
     })
+}
+/// Outline and impact answer one bounded page and never hand out a cursor,
+/// so a cursor given to them is refused rather than silently ignored.
+fn unpaged(family: &str, options: &AtlasOptions) -> Result<()> {
+    match options.cursor {
+        None => Ok(()),
+        Some(_) => Err(SeError::invalid(
+            &format!("Atlas {family} cursor"),
+            &format!(
+                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise --limit or --budget instead)"
+            ),
+        )),
+    }
 }
 fn target(target: &AtlasTarget) -> Result<()> {
     if let AtlasTarget::Symbol(selector) = target {
@@ -409,13 +425,25 @@ impl InspectQueries {
 
 impl AtlasInspect {
     pub fn query(&self) -> Result<InspectQueries> {
-        if self.options.cursor.is_some() && self.section.is_none() {
-            return Err(SeError::invalid(
-                "Atlas inspect cursor",
-                "a section with its cursor: outline, refs, impact or changes, as the more: line names it",
-            ));
+        match (&self.options.cursor, self.section) {
+            (None, _) | (Some(_), Some(InspectSection::Refs | InspectSection::Changes)) => {}
+            (Some(_), None) => {
+                return Err(SeError::invalid(
+                    "Atlas inspect cursor",
+                    "a pageable section with its cursor: refs or changes, as the more: line names it",
+                ));
+            }
+            (Some(_), Some(section @ (InspectSection::Outline | InspectSection::Impact))) => {
+                return Err(SeError::invalid(
+                    "Atlas inspect cursor",
+                    &format!(
+                        "no cursor for the {} section, which answers one page; only refs and changes continue from a cursor",
+                        section.name()
+                    ),
+                ));
+            }
         }
-        if self.options.byte_budget < INSPECT_MIN_BYTES {
+        if !(INSPECT_MIN_BYTES..=ATLAS_MAX_BYTES).contains(&self.options.byte_budget) {
             return Err(SeError::invalid(
                 "Atlas inspect byte_budget",
                 "8192..262144 UTF-8 bytes, shared by its definition and four sections",
@@ -679,6 +707,8 @@ fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
         0
     }
 }
+/// A diff impact that left changed paths unread (past its path cap or
+/// deadline, or unreadable) reports an unknown frontier count: a gap.
 fn impact_facts(impact: &Impact) -> (usize, bool) {
     let hits = impact.dependents.len() + impact.tests.len() + impact.records.len();
     (hits, !impact.frontier_count_complete)

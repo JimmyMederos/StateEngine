@@ -4,7 +4,7 @@
 //! the candidates instead. A `section` call answers that section alone.
 use crate::service::{
     RecordCheck, Root,
-    wire::{file_id, kind, span, unknown},
+    wire::{file_id, kind, size, span, unknown},
 };
 use se_atlas::{
     errors::AtlasResult,
@@ -147,31 +147,58 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
     let Resolved::Symbols { symbols, capped } = resolved else {
         return None;
     };
+    let room = AtlasInspect::definition_room(input.options.byte_budget as usize);
+    // JSON counts every escaped byte against the room; compact text is fitted
+    // where it is rendered.
+    let json = input.options.format == AtlasFormat::Json;
     if let (Some(symbol), false) = (primary(symbols), *capped) {
-        let room = AtlasInspect::definition_room(input.options.byte_budget as usize);
         let candidate = candidate(symbol)?;
-        let body = match (input.include_body, engine.shared.source()) {
-            (true, Some(source)) => body(source, &candidate, room),
+        let source = match (input.include_body, engine.shared.source()) {
+            (true, Some(source)) => live(engine, source, symbol),
             _ => None,
         };
-        return Some(InspectFocus::Definition(Box::new(InspectDefinition {
-            candidate,
-            body,
-        })));
+        let mut lines = BODY_LINES;
+        loop {
+            let body = source
+                .as_ref()
+                .and_then(|source| body(source, &candidate, room, lines));
+            let focus = InspectFocus::Definition(Box::new(InspectDefinition {
+                candidate: candidate.clone(),
+                body,
+            }));
+            // Fewer lines until the JSON fits; without its body it must.
+            if !json || lines == 0 || size(&focus) <= room {
+                return Some(focus);
+            }
+            lines /= 2;
+        }
     }
-    Some(InspectFocus::Candidates {
-        items: symbols
-            .iter()
-            .take(CANDIDATES)
-            .filter_map(candidate)
-            .collect(),
-        capped: *capped || symbols.len() > CANDIDATES,
-    })
+    let mut items: Vec<_> = symbols
+        .iter()
+        .take(CANDIDATES)
+        .filter_map(candidate)
+        .collect();
+    let mut capped = *capped || symbols.len() > CANDIDATES;
+    loop {
+        let focus = InspectFocus::Candidates {
+            items: items.clone(),
+            capped,
+        };
+        // The last candidates go until the JSON fits.
+        if !json || items.is_empty() || size(&focus) <= room {
+            return Some(focus);
+        }
+        items.pop();
+        capped = true;
+    }
 }
 
 /// The one definition among `symbols`: the only one, or a type whose other
 /// entries are its own impl blocks in the same file.
 fn primary(symbols: &[SymbolRef]) -> Option<&SymbolRef> {
+    if let [one] = symbols {
+        return Some(one);
+    }
     let first = symbols.first()?;
     if symbols.iter().any(|s| s.file.id != first.file.id) {
         return None;
@@ -195,15 +222,33 @@ fn candidate(symbol: &SymbolRef) -> Option<InspectCandidate> {
     })
 }
 
-/// The definition's first lines, read live through custody: at most
-/// [`BODY_LINES`] lines and `room` bytes, cut on a character boundary.
-fn body(source: &IndexSourceRoot, at: &InspectCandidate, room: usize) -> Option<HitBody> {
-    let Ok(GuardedRead::Source(file)) = source.read_guarded_file(at.path.as_str()) else {
+/// The defining file read live through custody, only while it is the very
+/// revision the index took the definition's lines from: an edit not yet
+/// indexed would put other lines under the definition's line numbers.
+struct Live {
+    text: String,
+    revision: [u8; 32],
+    prefix_only: bool,
+}
+
+fn live(engine: &Root, source: &IndexSourceRoot, symbol: &SymbolRef) -> Option<Live> {
+    let Ok(GuardedRead::Source(file)) = source.read_guarded_file(&symbol.file.path) else {
         return None;
     };
-    let text = String::from_utf8_lossy(&file.bytes);
+    let revision = engine.indexed_revision(symbol).ok().flatten()?;
+    (*blake3::hash(&file.bytes).as_bytes() == revision).then(|| Live {
+        text: String::from_utf8_lossy(&file.bytes).into_owned(),
+        revision,
+        prefix_only: file.prefix_only,
+    })
+}
+
+/// The definition's first lines: at most `lines` lines and `room` bytes,
+/// cut on a character boundary.
+fn body(file: &Live, at: &InspectCandidate, room: usize, lines: u32) -> Option<HitBody> {
+    let text = &file.text;
     let (first, last) = at.lines;
-    let wanted = (last - first + 1).min(BODY_LINES);
+    let wanted = (last - first + 1).min(lines);
     let mut excerpt = String::new();
     let (mut shown, mut cut) = (0, false);
     for line in text.lines().skip(first as usize - 1).take(wanted as usize) {
@@ -233,8 +278,8 @@ fn body(source: &IndexSourceRoot, at: &InspectCandidate, room: usize) -> Option<
         path: at.path.clone(),
         span: span(first, end),
         range_hash: ContentHash(*blake3::hash(excerpt.as_bytes()).as_bytes()),
-        content_hash: None,
-        matches_index: None,
+        content_hash: Some(ContentHash(file.revision)),
+        matches_index: Some(true),
     };
     let complete = !file.prefix_only && end == last && !cut;
     HitBody::new(origin, excerpt, complete).ok()

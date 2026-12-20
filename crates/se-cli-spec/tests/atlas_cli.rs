@@ -68,6 +68,57 @@ fn impact_reads_a_diff_and_refuses_one_beside_a_target() -> Result<(), Box<dyn s
         .ok_or("a target beside --diff was accepted")?;
     assert!(refused.to_string().contains("not both"), "{refused}");
     assert!(decode(&["se", "atlas", "impact"]).is_err());
+    // Only an omitted base means HEAD; an empty one is refused, not guessed.
+    let empty = decode(&["se", "atlas", "impact", "--diff", ""])
+        .err()
+        .ok_or("an empty diff base was accepted")?;
+    assert!(empty.to_string().contains("non-empty"), "{empty}");
+    Ok(())
+}
+
+#[test]
+fn unpaged_answers_refuse_a_cursor() -> Result<(), Box<dyn std::error::Error>> {
+    for args in [
+        &["se", "atlas", "outline", "src/lib.rs", "--cursor", "r1_20-"][..],
+        &["se", "atlas", "impact", "alpha", "--cursor", "r1_20-"],
+        &[
+            "se",
+            "atlas",
+            "inspect",
+            "alpha",
+            "--section",
+            "outline",
+            "--cursor",
+            "r1_20-",
+        ],
+        &[
+            "se",
+            "atlas",
+            "inspect",
+            "alpha",
+            "--section",
+            "impact",
+            "--cursor",
+            "r1_20-",
+        ],
+    ] {
+        let refused = decode(args)
+            .err()
+            .ok_or_else(|| format!("{args:?} accepted a cursor it would ignore"))?;
+        assert!(refused.to_string().contains("refs"), "{refused}");
+    }
+    for section in ["refs", "changes"] {
+        decode(&[
+            "se",
+            "atlas",
+            "inspect",
+            "alpha",
+            "--section",
+            section,
+            "--cursor",
+            "r1_20-",
+        ])?;
+    }
     Ok(())
 }
 

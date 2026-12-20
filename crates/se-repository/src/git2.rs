@@ -425,6 +425,7 @@ pub(super) fn changed_paths(
         paths: Vec::new(),
         more: false,
     };
+    let mut seen = std::collections::HashSet::new();
     for delta in diff.deltas() {
         let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
             continue;
@@ -440,8 +441,13 @@ pub(super) fn changed_paths(
             found.more = true;
             break;
         }
+        // A backslash is a separator only on Windows; elsewhere it is part
+        // of the file's name.
+        #[cfg(windows)]
         let text = text.replace('\\', "/");
-        if !found.paths.contains(&text) {
+        #[cfg(not(windows))]
+        let text = text.to_owned();
+        if seen.insert(text.clone()) {
             found.paths.push(text);
         }
     }

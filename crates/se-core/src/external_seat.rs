@@ -33,6 +33,7 @@ const WITHOUT_SESSION: &[&str] = &[
     "atlas.impact",
     "atlas.changes",
     "atlas.outline",
+    "atlas.map",
     "project.status",
     "captain.show",
     "assignment.list",
@@ -210,4 +211,27 @@ fn budget(after: Option<se_types::Cursor>) -> Result<ReadBudget> {
         },
         deadline: Duration::from_secs(1),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every Atlas read a seat may run needs no live session, so a new read
+    /// cannot be left out of the seat's sessionless list.
+    #[test]
+    fn every_atlas_read_runs_without_a_session() {
+        let reads = crate::ops::CATALOGUE.iter().filter(|meta| {
+            meta.name.starts_with("atlas.") && super::check_operation(meta.name).is_ok()
+        });
+        let mut seen = 0;
+        for meta in reads {
+            seen += 1;
+            assert!(
+                super::admits_without_session(meta.name),
+                "{} is an Atlas read missing from WITHOUT_SESSION",
+                meta.name
+            );
+        }
+        assert!(super::admits_without_session("atlas.map"));
+        assert!(seen >= 7, "only {seen} Atlas reads were checked");
+    }
 }

@@ -160,6 +160,25 @@ fn auto(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Resolved> {
     Ok(Resolved::NotFound { suggestions })
 }
 
+/// The indexed content hash of `symbol`'s file while the current snapshot
+/// still holds that symbol at the same lines: the file revision those line
+/// numbers describe. `None` once the file was reindexed with it elsewhere.
+pub fn indexed_revision(reader: &Reader, symbol: &SymbolRef) -> Result<Option<[u8; 32]>> {
+    let snapshot = reader.snapshot()?;
+    let hash: Option<Vec<u8>> = snapshot
+        .connection()
+        .prepare_cached(
+            "SELECT f.hash FROM sym s JOIN files f ON f.id = s.file
+             WHERE s.key=?1 AND f.path=?2 AND s.line=?3 AND s.end_line=?4 LIMIT 1",
+        )?
+        .query_row(
+            params![symbol.key, symbol.file.path, symbol.line, symbol.end_line],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(hash.and_then(|hash| <[u8; 32]>::try_from(hash.as_slice()).ok()))
+}
+
 /// Slash-separated, without a leading `./` or trailing slash.
 pub(crate) fn normalize(path: &str) -> String {
     let path = path.trim().replace('\\', "/");

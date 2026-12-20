@@ -64,8 +64,9 @@ pub struct InspectCandidate {
 pub struct DiffScope {
     /// The revision the working tree was compared with.
     pub base: String,
-    /// Changed paths whose impact the answer combines.
+    /// Changed paths whose impact the answer combines, as many as fit.
     pub paths: Vec<RelativePath>,
-    /// More changed paths exist than were read.
+    /// More changed paths exist than are listed; past the read cap their
+    /// impact is missing and the answer is incomplete.
     pub more: bool,
 }

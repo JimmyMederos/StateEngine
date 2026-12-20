@@ -122,6 +122,27 @@ pub fn owner_read<R: Snapshot>(
     if !feed_current {
         note(&mut output, CoverageReason::RecordFeedLag);
     }
+    within_budget(request.options(), output)
+}
+
+/// A JSON answer, envelope included, never exceeds the caller's byte budget;
+/// each family fits itself, and the whole answer is checked once more here.
+/// Compact text is checked where it is rendered.
+#[cfg(feature = "listener")]
+fn within_budget(
+    options: &se_core::ops::AtlasOptions,
+    output: se_core::ops::AnyOutput,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    if options.format != AtlasFormat::Json {
+        return Ok(output);
+    }
+    let bytes = crate::service::wire::size(&output);
+    if bytes > options.byte_budget as usize {
+        return Err(crate::service::wire::records::over_budget(
+            bytes,
+            options.byte_budget,
+        ));
+    }
     Ok(output)
 }
 

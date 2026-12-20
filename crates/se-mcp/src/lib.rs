@@ -636,6 +636,16 @@ pub fn compact(
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
         _ => return Ok(None),
     };
+    // Every renderer keeps its own bound; the whole text is checked once more.
+    if text.len() > max_bytes {
+        return Err(se_types::SeError::new(
+            se_types::Detail::AtlasResourceBudget(se_types::details::AtlasResourceBudget {
+                resource: "Atlas compact answer bytes".into(),
+                requested: text.len() as u64,
+                available: max_bytes as u64,
+            }),
+        ));
+    }
     Ok(Some(text))
 }
 
