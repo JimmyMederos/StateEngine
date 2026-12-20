@@ -470,17 +470,23 @@ fn is_control_header_close(trimmed: &str) -> bool {
 }
 
 fn is_for_of_header(before_of: &str) -> bool {
-    let mut depth = 0usize;
+    let (mut paren_depth, mut brace_depth, mut bracket_depth) = (0usize, 0usize, 0usize);
     let mut open_at = None;
     for (i, b) in before_of.bytes().enumerate().rev() {
         match b {
-            b')' => depth += 1,
-            b'(' if depth > 0 => depth -= 1,
-            b'(' => {
+            b')' => paren_depth += 1,
+            b'(' if paren_depth > 0 => paren_depth -= 1,
+            b'(' if brace_depth == 0 && bracket_depth == 0 => {
                 open_at = Some(i);
                 break;
             }
-            b';' | b'{' | b'}' if depth == 0 => return false,
+            b'}' => brace_depth += 1,
+            b'{' if brace_depth > 0 => brace_depth -= 1,
+            b']' => bracket_depth += 1,
+            b'[' if bracket_depth > 0 => bracket_depth -= 1,
+            b';' | b'{' | b'[' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                return false;
+            }
             _ => {}
         }
     }

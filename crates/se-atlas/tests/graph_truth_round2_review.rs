@@ -595,6 +595,10 @@ const DEFAULT_REEXPORT_FILES: &[(&str, &str)] = &[
         "src/app/generic_fn_type_wrap_dynamic.ts",
         "declare function wrap<F>(x: unknown): { default(): number };\nexport async function run() { return wrap<<T>(x: T) => T>(await import('../barrel/index')).default(); }\n",
     ),
+    (
+        "src/app/for_of_destructure_dynamic.ts",
+        "export async function run() { for (const {x} of (await import('../barrel/index')).default()) { void x; } }\n",
+    ),
 ];
 
 const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
@@ -612,6 +616,7 @@ const EXPECTED_DEFAULT_CONSUMERS: &[&str] = &[
     "src/app/dynamic_default_value_ref.ts",
     "src/app/shift_expr_dynamic.ts",
     "src/app/for_of_dynamic.ts",
+    "src/app/for_of_destructure_dynamic.ts",
     "src/app/dollar_alias.ts",
 ];
 
