@@ -65,9 +65,10 @@ Only witnessed membership counts here. A Windows Job object that can no longer b
 or a shared provider helper that serves several agents, does not tie the caller to one
 agent, so such a caller is treated as outside. If the caller's ancestry or the recorded
 agent records cannot be read, the session call is refused. A process that left its agent's
-tree as described below also looks like one of yours. While an agent's launch is still in
-progress, before StateEngine has recorded its process, processes in its tree are not yet
-recorded either, so they too look like yours until the launch commits. A refused caller
+tree as described below also looks like one of yours. While a launch is still in
+progress, before StateEngine has recorded its process root, processes in its tree are not yet
+recorded either, so on Linux and macOS they look like yours until the launch commits (on
+Windows, an in-flight pending Job scope is refused outright until the launch settles). A refused caller
 never counts toward finishing another agent's launch. The loopback HTTP MCP endpoint takes
 its own bearer secret from the agent's MCP configuration and has no caller process to check.
 

@@ -270,9 +270,11 @@ impl AdmissionContext {
                 ));
             }
             None => match connection {
-                // Its handshake already ran the managed-session peer check.
+                // Recheck on every operation so a connection admitted during
+                // the launch window cannot continue once conflicting membership
+                // is recorded.
                 PresentedAuthority::Session(secret) => (
-                    self.session(phase, secret)?,
+                    self.managed_session(phase, peer, secret)?,
                     HumanTerminal::Refused {
                         reason: "session authority cannot become an owner terminal".into(),
                     },

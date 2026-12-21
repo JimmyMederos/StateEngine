@@ -13,9 +13,9 @@ use se_types::Result;
 mod auxiliary;
 mod session;
 pub use auxiliary::{auxiliary_custody_held, codex_recovery_required};
-#[cfg(feature = "runtime")]
-pub(crate) use session::verify_session_peer;
 pub use session::verify_session_process;
+#[cfg(feature = "runtime")]
+pub(crate) use session::{verify_session_peer, verify_session_trees};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerInventoryMode {

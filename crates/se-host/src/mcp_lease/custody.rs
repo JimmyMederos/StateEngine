@@ -1,6 +1,9 @@
 //! Renewal requires the original secret and native custody of its active session.
 use super::*;
-use crate::{decode_owner_inventory, runtime::start::owner_budget};
+use crate::{
+    OwnerInventoryMode, decode_owner_inventory_with_mode, owner_inventory::verify_session_trees,
+    runtime::start::owner_budget,
+};
 use se_store::RuntimeLease;
 
 impl AdmissionContext {
@@ -58,54 +61,67 @@ impl AdmissionContext {
             let inventory = phase
                 .owner_guard(lease.files(), owner_budget()?)
                 .map_err(|error| store_error(&error))?;
-            let records = decode_owner_inventory(&inventory)?;
+            let decoded = decode_owner_inventory_with_mode(&inventory, OwnerInventoryMode::Strict)?;
             let start = crate::host_process::proc_start(peer.native().started());
             let observation = se_proc::observe_owner(
                 se_proc::OwnerTarget::Process {
                     pid: se_proc::ProcessId(peer.native().pid()),
                     start: &start,
                 },
-                &records,
+                &decoded.records,
             )
             .map_err(|error| {
                 se_core::scope::unreadable("session process custody", &error.to_string())
             })?;
-            let valid = observation.agent_trees().iter().any(|matched| {
-                // Only a positive, witnessed relation grants custody. A
-                // vanished persistent job is unproved membership: it excludes
-                // the process from owner authority but never vouches for it.
-                match matched.basis {
-                    se_proc::AgentTreeBasis::ExactRoot
-                    | se_proc::AgentTreeBasis::Ancestor
-                    | se_proc::AgentTreeBasis::WindowsJob => {}
-                    se_proc::AgentTreeBasis::ProcessGroup
-                    | se_proc::AgentTreeBasis::Session
-                    | se_proc::AgentTreeBasis::Cgroup
-                    | se_proc::AgentTreeBasis::TrackedMember
-                    | se_proc::AgentTreeBasis::VanishedPersistentJob => return false,
-                }
-                records.get(matched.record_index).is_some_and(|record| {
-                    inventory.processes.iter().any(|saved| {
-                        saved.project == credential.project
-                            && saved.identity.record == record.lifecycle
-                            && saved.identity.principal == Actor::Agent(credential.agent.clone())
-                            && saved.identity.session.as_ref() == Some(&credential.session)
-                            && matches!(
-                                saved.state,
-                                se_store::ProcessState::Running
-                                    | se_store::ProcessState::LeaderExited
-                            )
-                    })
-                })
-            });
-            if !valid {
-                return Err(SeError::invalid(
-                    "session renewal",
-                    "the live native process tree of the same launched session; use se launch to start it",
-                ));
-            }
+            verify_renewal_trees(observation.agent_trees(), &decoded, &inventory, &credential)?;
             Ok(credential)
         })();
         crate::runtime::executor::close_read(result, phase.close())
     }
+}
+
+fn verify_renewal_trees(
+    trees: &[se_proc::AgentTreeMatch],
+    decoded: &crate::DecodedOwnerInventory,
+    inventory: &se_store::OwnerGuardInventory,
+    credential: &se_store::CredentialRecord,
+) -> Result<()> {
+    verify_session_trees(trees, &decoded.agents, &credential.agent)?;
+    let valid = trees.iter().any(|matched| {
+        // Only a positive, witnessed relation grants custody. A vanished
+        // persistent job is unproved membership: it excludes the process from
+        // owner authority but never vouches for it.
+        match matched.basis {
+            se_proc::AgentTreeBasis::ExactRoot
+            | se_proc::AgentTreeBasis::Ancestor
+            | se_proc::AgentTreeBasis::WindowsJob => {}
+            se_proc::AgentTreeBasis::ProcessGroup
+            | se_proc::AgentTreeBasis::Session
+            | se_proc::AgentTreeBasis::Cgroup
+            | se_proc::AgentTreeBasis::TrackedMember
+            | se_proc::AgentTreeBasis::VanishedPersistentJob => return false,
+        }
+        decoded
+            .records
+            .get(matched.record_index)
+            .is_some_and(|record| {
+                inventory.processes.iter().any(|saved| {
+                    saved.project == credential.project
+                        && saved.identity.record == record.lifecycle
+                        && saved.identity.principal == Actor::Agent(credential.agent.clone())
+                        && saved.identity.session.as_ref() == Some(&credential.session)
+                        && matches!(
+                            saved.state,
+                            se_store::ProcessState::Running | se_store::ProcessState::LeaderExited
+                        )
+                })
+            })
+    });
+    if !valid {
+        return Err(SeError::invalid(
+            "session renewal",
+            "the live native process tree of the same launched session; use se launch to start it",
+        ));
+    }
+    Ok(())
 }

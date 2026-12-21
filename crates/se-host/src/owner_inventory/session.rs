@@ -18,7 +18,7 @@ pub fn verify_session_process(
     let decoded = decode_owner_inventory_with_mode(inventory, OwnerInventoryMode::ReadOnly)?;
     let observed = se_proc::observe_owner(target, &decoded.records)
         .map_err(|e| se_core::scope::unreadable("session caller ancestry", &e.to_string()))?;
-    session_tree(observed.agent_trees(), &decoded.agents, agent)
+    verify_session_trees(observed.agent_trees(), &decoded.agents, agent)
 }
 
 /// [`verify_session_process`] for the native IPC peer the host admits.
@@ -43,20 +43,23 @@ pub(crate) fn verify_session_peer(
 /// any other agent's tree is refused even when it also sits in the
 /// credential's own; every match is read, and one naming no custody record
 /// refuses as unreadable.
-fn session_tree(
+pub(crate) fn verify_session_trees(
     trees: &[se_proc::AgentTreeMatch],
     agents: &[Option<se_types::AgentId>],
     agent: &se_types::AgentId,
 ) -> Result<()> {
     let mut other = None;
     for found in trees {
+        let Some(slot) = agents.get(found.record_index) else {
+            return Err(unreadable("an agent-tree match names no custody record"));
+        };
         if found.basis == se_proc::AgentTreeBasis::VanishedPersistentJob {
             continue;
         }
-        match agents.get(found.record_index) {
-            Some(Some(holder)) if holder != agent => other = other.or(Some(holder)),
-            Some(_) => {}
-            None => return Err(unreadable("an agent-tree match names no custody record")),
+        if let Some(holder) = slot
+            && holder != agent
+        {
+            other = other.or(Some(holder));
         }
     }
     let Some(holder) = other else {
@@ -88,7 +91,7 @@ mod tests {
             record_index,
             basis,
         };
-        let check = |trees: &[AgentTreeMatch]| super::session_tree(trees, &agents, &own);
+        let check = |trees: &[AgentTreeMatch]| super::verify_session_trees(trees, &agents, &own);
         assert!(check(&[]).is_ok());
         assert!(check(&[at(0, B::Ancestor)]).is_ok());
         assert!(check(&[at(2, B::Cgroup)]).is_ok());
@@ -105,6 +108,7 @@ mod tests {
         let refused = check(&[at(1, B::WindowsJob)]).err().map(|e| e.to_string());
         assert!(refused.is_some_and(|text| text.contains(other.as_str())));
         assert!(check(&[at(3, B::Ancestor)]).is_err());
+        assert!(check(&[at(3, B::VanishedPersistentJob)]).is_err());
         assert!(check(&[at(0, B::Ancestor), at(3, B::Ancestor)]).is_err());
         Ok(())
     }
