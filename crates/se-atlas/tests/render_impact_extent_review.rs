@@ -77,7 +77,11 @@ fn page(
         next: None,
         complete: true,
     };
-    Ok(render::impact(&answer(value)?, 65_536)?)
+    Ok(render::impact(
+        &answer(value)?,
+        65_536,
+        render::Surface::Cli,
+    )?)
 }
 
 #[test]
@@ -166,9 +170,9 @@ fn fit_impact_trims_one_answer_until_it_renders() -> Check {
         complete: true,
     })?;
     let room = 2_000;
-    assert!(render::impact(&fitted, room).is_err());
+    assert!(render::impact(&fitted, room, render::Surface::Cli).is_err());
     render::fit_impact(&mut fitted, room);
-    render::impact(&fitted, room)?;
+    render::impact(&fitted, room, render::Surface::Cli)?;
     let Read::Present { value } = &fitted.data else {
         return Err("a trimmed answer stays present".into());
     };

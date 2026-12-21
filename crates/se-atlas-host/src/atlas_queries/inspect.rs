@@ -24,6 +24,9 @@ const CANDIDATES: usize = 12;
 const BODY_LINES: u32 = 40;
 /// Longest signature carried, in bytes.
 const SIG_BYTES: usize = 512;
+/// Sections are fitted with the CLI's hints, the longer spelling, so a
+/// fitted section renders on either surface.
+const CLI: render::Surface = render::Surface::Cli;
 
 pub(super) fn inspect(
     engine: &Root,
@@ -57,7 +60,7 @@ pub(super) fn inspect(
             fitted(
                 refs_limit,
                 |limit| engine.refs(&queries.refs(limit)),
-                |answer| room(1).is_none_or(|room| render::refs(answer, room).is_ok()),
+                |answer| room(1).is_none_or(|room| render::refs(answer, room, CLI).is_ok()),
             )
         })
         .transpose()?;
@@ -79,14 +82,14 @@ pub(super) fn inspect(
                 fitted(
                     outline_limit,
                     |limit| engine.outline(&queries.outline(path.clone(), limit), records),
-                    |answer| room(0).is_none_or(|room| render::outline(answer, room).is_ok()),
+                    |answer| room(0).is_none_or(|room| render::outline(answer, room, CLI).is_ok()),
                 )
             });
             let changes = queries.answers(InspectSection::Changes).then(|| {
                 fitted(
                     changes_limit,
                     |limit| engine.changes(&queries.changes(path.clone(), limit), viewer),
-                    |answer| room(3).is_none_or(|room| render::changes(answer, room).is_ok()),
+                    |answer| room(3).is_none_or(|room| render::changes(answer, room, CLI).is_ok()),
                 )
             });
             (outline.transpose()?, changes.transpose()?)

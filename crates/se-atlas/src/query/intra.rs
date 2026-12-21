@@ -8,9 +8,17 @@ use super::{
     impact::ImpactIncomplete,
     target::{file_symbols, tightest_enclosing},
 };
-use crate::index::{Result, custody::IndexSourceRoot, extract::find_words, store::ReadSnapshot};
+use crate::index::{
+    Result,
+    custody::IndexSourceRoot,
+    extract::find_words,
+    store::{ReadSnapshot, Reader},
+};
 use crate::search::{Budget, FileRead, confirm::read_masked_lines};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 /// Defining files scanned for intra-file caller chains.
 const MAX_INTRA_FILES: usize = 16;
@@ -207,4 +215,60 @@ fn walk_file_callers(
         state.extra_names_by_file.insert(file_id, sorted);
     }
     Ok(())
+}
+
+/// Most same-file callers [`same_file_callers`] names.
+pub const SAME_FILE_CALLERS: usize = 5;
+
+/// Declarations in a symbol's own file whose code names it, one hop.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SameFileCallers {
+    /// Enclosing declarations, in file order, at most [`SAME_FILE_CALLERS`].
+    pub names: Vec<String>,
+    /// False when the file was not read whole, was unreadable, or more
+    /// callers exist than are named.
+    pub complete: bool,
+}
+
+/// The declarations in `symbol`'s defining file that name it outside its
+/// own span, for an edit-time hint. Reads that one file through custody
+/// with comments and strings masked; never past `deadline`.
+pub fn same_file_callers(
+    reader: &Reader,
+    root: &IndexSourceRoot,
+    symbol: &SymbolRef,
+    deadline: Instant,
+) -> Result<SameFileCallers> {
+    if Instant::now() >= deadline {
+        return Ok(SameFileCallers::default());
+    }
+    let symbols = file_symbols(&reader.snapshot()?, symbol.file.id)?;
+    let (mut names, mut seen, mut more) = (Vec::new(), HashSet::new(), false);
+    let read = read_masked_lines(root, &symbol.file.path, false, |_, line, _, code, _| {
+        let own = (symbol.line..=symbol.end_line).contains(&line);
+        if own || find_words(code, &symbol.name, true).is_empty() {
+            return false;
+        }
+        if let Some(caller) = tightest_enclosing(&symbols, line)
+            && caller.id != symbol.id
+            && seen.insert(caller.id)
+        {
+            if names.len() < SAME_FILE_CALLERS {
+                names.push(caller.name.clone());
+            } else {
+                more = true;
+            }
+        }
+        false
+    });
+    let whole = match read {
+        FileRead::Done { partial, .. } => !partial,
+        FileRead::Absent | FileRead::Refused | FileRead::Failed => {
+            return Ok(SameFileCallers::default());
+        }
+    };
+    Ok(SameFileCallers {
+        names,
+        complete: whole && !more && Instant::now() < deadline,
+    })
 }

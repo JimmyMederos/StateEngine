@@ -3,9 +3,9 @@
 //! orientation map.
 //!
 //! Every answer reads the store inside one [`Reader::snapshot`], so all of
-//! its sections come from the same committed state. Only [`refs`] reads
-//! source files, and only through [`IndexSourceRoot`] custody; [`hooks`]
-//! never touches the disk at all.
+//! its sections come from the same committed state. Only [`refs`], impact's
+//! same-file walk and [`same_file_callers`] read source files, and only
+//! through [`IndexSourceRoot`] custody; [`hooks`] never touches the disk.
 //!
 //! [`Reader::snapshot`]: crate::index::store::Reader::snapshot
 //! [`IndexSourceRoot`]: crate::index::custody::IndexSourceRoot
@@ -24,6 +24,7 @@ mod reexports;
 pub mod refs;
 pub mod target;
 
+pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{
     WalkBounds, WalkStop, importers, importers_with_chains, match_qualifiers, matched_scan_names,
     matched_symbol_entries, symbol_importers, symbol_importers_with_chains,

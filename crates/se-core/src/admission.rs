@@ -36,18 +36,23 @@ pub fn allows_live_pending_custody(meta: &OpMeta) -> bool {
     meta.human_only == crate::registry::HumanPolicy::Never
 }
 
+/// Whether an unbound guest (no session or seat) may run this operation: a
+/// read that needs no identity, an Atlas read, or one of the project reads a
+/// guest is shown. MCP discovery advertises a guest exactly these.
+pub fn guest_callable(meta: &OpMeta) -> bool {
+    meta.effect == Effect::Read
+        && (meta.anonymous
+            || (meta.feature == Feature::Atlas && meta.auth == Auth::Either)
+            || matches!(
+                meta.name,
+                "project.status" | "captain.show" | "history.event_read"
+            ))
+}
+
 /// Check principal, session and scope binding. Kernel::plan separately applies
 /// the operation's presence policy to the verified HumanTerminal observation.
 pub fn authorize(meta: &OpMeta, admission: &Admission) -> Result<()> {
-    if matches!(admission.actor, Actor::Guest)
-        && !(meta.effect == Effect::Read
-            && (meta.anonymous
-                || (meta.feature == Feature::Atlas && meta.auth == Auth::Either)
-                || matches!(
-                    meta.name,
-                    "project.status" | "captain.show" | "history.event_read"
-                )))
-    {
+    if matches!(admission.actor, Actor::Guest) && !guest_callable(meta) {
         return Err(SeError::new(Detail::SessionRequired(
             details::SessionRequired {
                 op: meta.name.into(),

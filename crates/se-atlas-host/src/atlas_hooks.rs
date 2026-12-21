@@ -1,5 +1,7 @@
-//! Best-effort, index-only context on the provider's critical path. No text
-//! search, source body or HitBody API is used; permission decisions are untouched.
+//! Best-effort context on the provider's critical path, from the index plus,
+//! for a symbol, its one defining file read through custody to name the
+//! same-file callers. No text search, source body or HitBody API is used;
+//! permission decisions are untouched.
 use crate::service::{HookRead, Root};
 use crate::{
     atlas_queries::{principal, readable, request_project},
@@ -116,6 +118,12 @@ fn symbol(engine: &Root, name: &str, counted: bool, hook: &HookRead) -> Result<O
     if counted {
         linked(&mut text, found.mentions);
     }
+    for caller in &found.local_callers {
+        add(&mut text, format!("same-file caller {}", shown(caller)));
+    }
+    if !found.local_complete && !found.local_callers.is_empty() {
+        add(&mut text, "same-file callers: more not listed".into());
+    }
     for caller in found.callers {
         add(&mut text, format!("caller {}", shown(&caller)));
     }
@@ -217,7 +225,7 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
     };
     match name {
         "Grep" if input.get("-i").and_then(serde_json::Value::as_bool) != Some(true) => {
-            symbol(input.get("pattern")?.as_str()?)
+            symbol(&identifier(input.get("pattern")?.as_str()?, true)?)
         }
         "Read" | "read_file" | "mcp__filesystem__read_file" => named().map(AtlasHookTarget::File),
         "Edit"
@@ -234,14 +242,14 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
                 .or_else(|| input.get("cmd"))?
                 .as_str()?;
             match shell::command(command)? {
-                shell::Command::Search(pattern) => {
+                shell::Command::Search { pattern, extended } => {
                     if let Some(dir) = tool_dir.as_deref() {
                         let cwd = payload_cwd()?;
                         if dir.strip_prefix(&cwd).is_err() {
                             return None;
                         }
                     }
-                    symbol(&pattern)
+                    symbol(&identifier(&pattern, extended)?)
                 }
                 shell::Command::Read(path) => (!is_directory_spelling(&path))
                     .then(|| resolve_in(tool_dir.as_deref(), &path))
@@ -251,6 +259,29 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
         }
         _ => None,
     }
+}
+
+/// The identifier a search pattern looks for: the pattern itself, or in an
+/// extended regular expression the first alternative of `a|b` that is a
+/// plain identifier, with `^`, `$`, `\b` anchors and one group trimmed.
+fn identifier(pattern: &str, extended: bool) -> Option<String> {
+    let plain = |text: &str| {
+        let first = text.chars().next()?;
+        ((first.is_ascii_alphabetic() || first == '_')
+            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then(|| text.to_owned())
+    };
+    if !extended || !pattern.contains('|') {
+        return Some(pattern.to_owned());
+    }
+    let pattern = pattern.strip_prefix('(').unwrap_or(pattern);
+    let pattern = pattern.strip_suffix(')').unwrap_or(pattern);
+    pattern.split('|').find_map(|alternative| {
+        let mut text = alternative.trim_start_matches('^').trim_end_matches('$');
+        text = text.strip_prefix("\\b").unwrap_or(text);
+        text = text.strip_suffix("\\b").unwrap_or(text);
+        plain(text)
+    })
 }
 
 fn shell_workdir(

@@ -44,20 +44,27 @@ pub(super) fn available<T>(value: &Read<T>) -> std::result::Result<&T, String> {
         )),
     }
 }
+/// Where a page's continuation goes and how many bytes it may take.
+#[derive(Clone, Copy)]
+struct Fit {
+    max: usize,
+    surface: Surface,
+}
 fn finish(
     mut output: String,
     index: &IndexSummary,
     complete: bool,
     next: Option<&AtlasCursor>,
-    max: usize,
+    fit: Fit,
 ) -> AtlasResult<String> {
+    let Fit { max, surface } = fit;
     if output.is_empty() {
         output.push_str(none(complete));
     } else if !complete {
         output.push_str("[partial; inspect coverage or narrow the query]\n");
     }
     if let Some(next) = next {
-        output.push_str(&more(next.as_str()));
+        output.push_str(&more(next.as_str(), surface));
     }
     output.push_str(&footer(index));
     if output.len() > max {
@@ -69,13 +76,18 @@ fn finish(
     }
     Ok(output)
 }
-pub fn refs(answer: &Answer<Read<Page<ReferenceHit>>>, max: usize) -> AtlasResult<String> {
+pub fn refs(
+    answer: &Answer<Read<Page<ReferenceHit>>>,
+    max: usize,
+    surface: Surface,
+) -> AtlasResult<String> {
+    let fit = Fit { max, surface };
     let mut output = String::new();
     let value = match available(&answer.data) {
         Ok(value) => value,
         Err(text) => {
             output.push_str(&text);
-            return finish(output, &answer.index, true, None, max);
+            return finish(output, &answer.index, true, None, fit);
         }
     };
     for hit in value.items() {
@@ -108,16 +120,17 @@ pub fn refs(answer: &Answer<Read<Page<ReferenceHit>>>, max: usize) -> AtlasResul
             .map(AtlasCursor::new)
             .transpose()?
             .as_ref(),
-        max,
+        fit,
     )
 }
-pub fn impact(answer: &Answer<Read<Impact>>, max: usize) -> AtlasResult<String> {
+pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> AtlasResult<String> {
+    let fit = Fit { max, surface };
     let mut output = String::new();
     let value = match available(&answer.data) {
         Ok(value) => value,
         Err(text) => {
             output.push_str(&text);
-            return finish(output, &answer.index, true, None, max);
+            return finish(output, &answer.index, true, None, fit);
         }
     };
     for (is_test, items) in [(false, &value.dependents), (true, &value.tests)] {
@@ -168,23 +181,39 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize) -> AtlasResult<String> 
             value.omitted_frontier
         ));
     }
+    // A complete walk that reached no test says so: checked and empty is a
+    // fact, distinct from a walk cut short, which stays marked partial.
+    if value.tests.is_empty() && covered(answer, value) {
+        output.push_str("tests: none reach this target\n");
+    }
     finish(
         output,
         &answer.index,
         value.complete,
         value.next.as_ref(),
-        max,
+        fit,
     )
+}
+/// Whether an impact answer walked everything it could reach.
+fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {
+    value.complete
+        && value.frontier_count_complete
+        && value.omitted_frontier == 0
+        && value.next.is_none()
+        && matches!(answer.index.state, IndexState::Current)
+        && answer.index.coverage.reasons.is_empty()
 }
 /// Trim an impact answer until [`impact`] renders it in `max` bytes, the way
 /// the service fits one to its byte budget. An impact page is cut by bytes,
 /// never by a result limit, so asking again with a smaller limit would only
 /// return the same page.
+/// Fitted for the CLI, whose hints are the longer spelling, so it fits
+/// either surface.
 pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
     let Read::Present { value } = &answer.data else {
         return;
     };
-    if impact(answer, max).is_ok() {
+    if impact(answer, max, Surface::Cli).is_ok() {
         return;
     }
     let trimmed = |count: usize| {
@@ -195,7 +224,7 @@ pub fn fit_impact(answer: &mut Answer<Read<Impact>>, max: usize) {
         answer
     };
     let count = fewest_dropped(impact_rows(value), |count| {
-        impact(&trimmed(count), max).is_ok()
+        impact(&trimmed(count), max, Surface::Cli).is_ok()
     });
     *answer = trimmed(count);
 }
@@ -236,13 +265,18 @@ pub fn fewest_dropped(total: usize, fits: impl Fn(usize) -> bool) -> usize {
     low
 }
 
-pub fn changes(answer: &Answer<Read<Page<CodeChange>>>, max: usize) -> AtlasResult<String> {
+pub fn changes(
+    answer: &Answer<Read<Page<CodeChange>>>,
+    max: usize,
+    surface: Surface,
+) -> AtlasResult<String> {
+    let fit = Fit { max, surface };
     let mut output = String::new();
     let value = match available(&answer.data) {
         Ok(value) => value,
         Err(text) => {
             output.push_str(&text);
-            return finish(output, &answer.index, true, None, max);
+            return finish(output, &answer.index, true, None, fit);
         }
     };
     for change in value.items() {
@@ -282,16 +316,21 @@ pub fn changes(answer: &Answer<Read<Page<CodeChange>>>, max: usize) -> AtlasResu
             .map(AtlasCursor::new)
             .transpose()?
             .as_ref(),
-        max,
+        fit,
     )
 }
-pub fn outline(answer: &Answer<Read<Outline>>, max: usize) -> AtlasResult<String> {
+pub fn outline(
+    answer: &Answer<Read<Outline>>,
+    max: usize,
+    surface: Surface,
+) -> AtlasResult<String> {
+    let fit = Fit { max, surface };
     let mut output = String::new();
     let value = match available(&answer.data) {
         Ok(value) => value,
         Err(text) => {
             output.push_str(&text);
-            return finish(output, &answer.index, true, None, max);
+            return finish(output, &answer.index, true, None, fit);
         }
     };
     output.push_str(&format!(
@@ -316,6 +355,6 @@ pub fn outline(answer: &Answer<Read<Outline>>, max: usize) -> AtlasResult<String
         &answer.index,
         value.complete,
         value.next.as_ref(),
-        max,
+        fit,
     )
 }

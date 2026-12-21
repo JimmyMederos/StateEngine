@@ -96,7 +96,7 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
         AtlasTarget::Auto(QueryText::new("crates/se-render/src/terminal.rs:2")?),
         Vec::new(),
     ))?;
-    let rendered_refs = render::refs(&ans_line, 8192)?;
+    let rendered_refs = render::refs(&ans_line, 8192, render::Surface::Cli)?;
     assert!(!rendered_refs.contains("// Comment"), "{rendered_refs}");
     assert!(
         rendered_refs.contains("Call terminal::text(text) · in draw · ImportedFile"),
@@ -116,7 +116,7 @@ fn wire_refs_and_find_enforce_comment_exclusion_qualified_resolution_and_honest_
     // 4. Wire `find` for `terminal::text` reports ExactName Function symbol and renders `· symbol`.
     let fq = find_query(SearchKind::All, "terminal::text", budget(20, 16_384)?, None)?;
     let find_ans = live.root()?.find(&fq, &DenyAllRecords)?;
-    let rendered_find = render::search(&find_ans, 8192, false)?;
+    let rendered_find = render::search(&find_ans, 8192, false, render::Surface::Cli)?;
     let Read::Present { value: results } = find_ans.data else {
         return Err("find must return Present".into());
     };

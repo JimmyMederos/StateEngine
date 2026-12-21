@@ -30,6 +30,7 @@ pub fn search(
     answer: &Answer<Read<SearchResults>>,
     max_bytes: usize,
     explain: bool,
+    surface: Surface,
 ) -> AtlasResult<String> {
     let mut output = String::new();
     match &answer.data {
@@ -48,9 +49,9 @@ pub fn search(
                 )),
                 None => (),
             }
-            grouped(value.page.items(), explain, &mut output)?;
+            grouped(value.page.items(), explain, surface, &mut output)?;
             if let Some(next) = value.page.next() {
-                output.push_str(&more(next.as_str()));
+                output.push_str(&more(next.as_str(), surface));
             }
             if !value.page.window().complete() && !value.page.items().is_empty() {
                 output.push_str("[partial; inspect coverage or narrow the query]\n");
@@ -62,7 +63,7 @@ pub fn search(
                 ));
             }
             if let Some(stats) = &value.text {
-                output.push_str(&format!("[text: {} files scanned; skipped {} binary, {} non-UTF-8, {} oversized, {} changed, {} unavailable; {} matches omitted]\n",stats.scanned_files,stats.binary_files,stats.non_utf8_files,stats.oversized_files,stats.changed_files,stats.unavailable_files,stats.omitted_matches));
+                output.push_str(&text_stats(stats));
             }
             if explain {
                 output.push_str(&explain_summary(value));
@@ -136,13 +137,49 @@ fn explain_summary(value: &SearchResults) -> String {
     )
 }
 
-/// The continuation line: the flag and token to repeat the same command with.
-fn more(cursor: &str) -> String {
-    format!("more: --cursor {}\n", escape(cursor))
+/// The text scan's tally: files scanned, then only the skips and omissions
+/// that happened, so a clean scan is one short fact.
+fn text_stats(stats: &TextSearchStats) -> String {
+    let skipped: Vec<String> = [
+        (stats.binary_files, "binary"),
+        (stats.non_utf8_files, "non-UTF-8"),
+        (stats.oversized_files, "oversized"),
+        (stats.changed_files, "changed"),
+        (stats.unavailable_files, "unavailable"),
+        (stats.time_limited_files, "cut by the time limit"),
+        (stats.line_limited_files, "cut by the line limit"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}"))
+    .collect();
+    let mut line = format!("[text: {} files scanned", stats.scanned_files);
+    if !skipped.is_empty() {
+        line.push_str(&format!("; skipped {}", skipped.join(", ")));
+    }
+    if stats.omitted_matches > 0 {
+        line.push_str(&format!("; {} matches omitted", stats.omitted_matches));
+    }
+    line.push_str("]\n");
+    line
+}
+
+/// The continuation line: the token to repeat the same request with, named
+/// as the reader's surface spells it.
+fn more(cursor: &str, surface: Surface) -> String {
+    match surface {
+        Surface::Cli => format!("more: --cursor {}\n", escape(cursor)),
+        Surface::Tool => format!("more: cursor {}\n", escape(cursor)),
+    }
 }
 /// Code hits under one header per file, in the order each file first ranks,
 /// at most [`HITS_PER_FILE`] each; records and commits keep their own lines.
-fn grouped(hits: &[SearchHit], explain: bool, output: &mut String) -> AtlasResult<()> {
+fn grouped(
+    hits: &[SearchHit],
+    explain: bool,
+    surface: Surface,
+    output: &mut String,
+) -> AtlasResult<()> {
     let mut groups: Vec<(Option<&str>, Vec<&SearchHit>)> = Vec::new();
     for hit in hits {
         let path = match &hit.target {
@@ -193,9 +230,12 @@ fn grouped(hits: &[SearchHit], explain: bool, output: &mut String) -> AtlasResul
         if let Some(path) = path
             && hidden > 0
         {
+            let narrow = match surface {
+                Surface::Cli => format!("--in {}", escape(path)),
+                Surface::Tool => format!("paths [\"{}\"]", escape(path)),
+            };
             output.push_str(&format!(
-                "  (+{hidden} more in this file; narrow with --in {})\n",
-                escape(path)
+                "  (+{hidden} more in this file; narrow with {narrow})\n"
             ));
         }
     }

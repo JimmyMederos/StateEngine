@@ -141,8 +141,10 @@ pub struct AtlasImpact {
     #[serde(default)]
     pub target: Option<AtlasTarget>,
     /// Combine the impact of every path the working tree changed against
-    /// this revision (staged, unstaged and untracked), e.g. HEAD or main.
-    #[serde(default)]
+    /// this revision (staged, unstaged and untracked), e.g. HEAD or main;
+    /// `true` means HEAD and `false` is the same as leaving it out.
+    #[serde(default, deserialize_with = "diff_flag")]
+    #[schemars(schema_with = "diff_schema")]
     pub diff: Option<String>,
     #[serde(default = "depth")]
     pub depth: u8,
@@ -150,6 +152,31 @@ pub struct AtlasImpact {
     pub include_name_only: bool,
     #[serde(flatten)]
     pub options: AtlasOptions,
+}
+/// How a caller names a diff base: `true` for HEAD, or a revision.
+fn diff_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "description": "true (or a base revision such as main) for the working tree's changes; false or absent for a target",
+        "anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "null"}],
+        "default": null
+    })
+}
+/// `diff` as a revision, `true` (HEAD) or `false` (no diff), so an agent can
+/// ask for its working-tree impact without spelling a base.
+fn diff_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Spelling {
+        Flag(bool),
+        Base(String),
+    }
+    Ok(match Option::<Spelling>::deserialize(deserializer)? {
+        None | Some(Spelling::Flag(false)) => None,
+        Some(Spelling::Flag(true)) => Some("HEAD".to_owned()),
+        Some(Spelling::Base(base)) => Some(base),
+    })
 }
 /// Changed paths one diff impact reads at most.
 pub const IMPACT_DIFF_PATHS: usize = 32;
