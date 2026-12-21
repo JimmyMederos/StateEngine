@@ -457,12 +457,34 @@ fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
         }),
         "history.event_read" => AnyOp::EventRead(EventRead {
             event_id: required(m, "event")?,
-            offset: None,
-            max_bytes: None,
+            offset: text(m, "offset")
+                .map(|offset| {
+                    offset
+                        .parse()
+                        .map_err(|_| SeError::invalid("offset", "a UTF-8 byte offset"))
+                })
+                .transpose()?,
+            max_bytes: Some(event_text_bytes(text(m, "max_bytes"))?),
         }),
         _ => return Ok(None),
     };
     Ok(Some(op))
+}
+/// The text slice one CLI event read requests: at most half the CLI's 256 KiB
+/// IPC reply, so the event's envelope always fits beside it. A larger request
+/// is clamped and the read reports where its text continues.
+fn event_text_bytes(requested: Option<String>) -> Result<u32> {
+    const CLI_EVENT_TEXT_BYTES: u32 = 128 * 1024;
+    let Some(requested) = requested else {
+        return Ok(CLI_EVENT_TEXT_BYTES);
+    };
+    match requested.parse::<u32>() {
+        Ok(bytes) if bytes > 0 => Ok(bytes.min(CLI_EVENT_TEXT_BYTES)),
+        _ => Err(SeError::invalid(
+            "max-bytes",
+            "a positive byte budget (at most 131072 is used)",
+        )),
+    }
 }
 fn decode_message(
     name: &str,

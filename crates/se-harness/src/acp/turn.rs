@@ -107,6 +107,10 @@ pub(crate) struct Turn {
     statuses: BTreeMap<String, String>,
     permission_tools: BTreeSet<String>,
     refused_tools: BTreeSet<String>,
+    /// Tool calls opened as `kind == "edit"`: their later updates may omit the
+    /// kind and still carry edit bodies. A subset of `statuses`, so bounded
+    /// by the same turn byte count.
+    edit_tools: BTreeSet<String>,
     bytes: usize,
     echo: String,
     last_message: Option<(String, Option<String>)>,
@@ -133,6 +137,7 @@ impl Turn {
             statuses: BTreeMap::new(),
             permission_tools: BTreeSet::new(),
             refused_tools: BTreeSet::new(),
+            edit_tools: BTreeSet::new(),
             bytes,
             echo: String::new(),
             last_message: None,
@@ -331,6 +336,10 @@ impl Turn {
             self.permission_tools.remove(id);
             self.statuses
                 .insert(id.into(), status.unwrap_or("pending").into());
+            if is_edit_tool(update) {
+                self.count(id.len())?;
+                self.edit_tools.insert(id.into());
+            }
         } else {
             if !self.statuses.contains_key(id) && !self.permission_tools.remove(id) {
                 return Err(failure("ACP tool", "update has no original tool call"));
@@ -351,7 +360,13 @@ impl Turn {
         }) {
             return Err(failure("ACP tool", "unknown tool state"));
         }
-        let update = bounded_tool_capture(update);
+        // An update without its own kind keeps the kind its call opened with;
+        // an explicit kind on the update still decides.
+        let is_edit = match update.get("kind") {
+            None => self.edit_tools.contains(id),
+            Some(_) => is_edit_tool(update),
+        };
+        let update = bounded_tool_capture(update, is_edit);
         let bytes = serde_json::to_vec(&update)
             .map_err(|_| failure("ACP tool", "encoding failed"))?
             .len();
@@ -511,8 +526,7 @@ pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
 /// Transcript capture view: keeps all permission-relevant evidence identical
 /// to `bounded_permission_tool`, and also omits oversized strings in
 /// `rawOutput` (execution output, never read by permission policy).
-fn bounded_tool_capture(update: &Value) -> Value {
-    let is_edit = is_edit_tool(update);
+fn bounded_tool_capture(update: &Value, is_edit: bool) -> Value {
     map_object(update, |key, value| match key {
         "rawInput" if is_edit => bounded_edit_raw_input(value),
         "content" if is_edit => bounded_diff_content(value),

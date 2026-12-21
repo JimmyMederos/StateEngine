@@ -40,6 +40,29 @@ handshake (see [IPC.md](IPC.md)). They run only when every check below passes:
   (`CLAUDECODE`, `CODEX_THREAD_ID`, `CODEX_CI`). Other harnesses may set no marker, so a
   marker is a hint, not a check you can rely on.
 
+## Session handles across agents
+
+`SE_SESSION` holds a session handle, not a secret: the credential itself stays in owner-only
+files under the StateEngine home, and the handle only selects it. Any process running as
+your OS user can therefore present any agent's handle. The host checks where its local IPC
+caller runs, and `se` checks itself the same way before it reads the store directly, with the
+same tree rules as above:
+
+- **Inside a different agent's tree: refused.** A process witnessed inside one agent's
+  tree that presents another agent's session is refused with an error naming both agents.
+- **Inside that agent's own tree: allowed.** This is the normal case: the agent's shell
+  commands, hooks and MCP server.
+- **Outside every agent tree: allowed.** Your own shell, an IDE extension or an external
+  bridge shares your OS user's trust, so it may act as an agent you name, for example while
+  debugging.
+
+Only witnessed membership counts here. A Windows Job object that can no longer be observed,
+or a shared provider helper that serves several agents, does not tie the caller to one
+agent, so such a caller is treated as outside. If the caller's ancestry or the recorded
+agent records cannot be read, the session call is refused. A process that left its agent's
+tree as described below also looks like one of yours. The loopback HTTP MCP endpoint takes
+its own bearer secret from the agent's MCP configuration and has no caller process to check.
+
 ## What it cannot guarantee
 
 These checks stop mistakes and drift: an agent running an Owner command by accident, a

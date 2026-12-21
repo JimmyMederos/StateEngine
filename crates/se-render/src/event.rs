@@ -3,10 +3,15 @@ use se_types::{Read, terminal};
 use std::io::{self, Write};
 #[path = "event/tool.rs"]
 mod tool;
-pub(super) fn output(value: &EventOutput, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn output(
+    value: &EventOutput,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     match value {
         EventOutput::Present(value) | EventOutput::Other(Read::Present { value }) => {
             present(value, false, out)?;
+            continuation(value, home, out)?;
             writeln!(out, "Use --json for full event details.")
         }
         EventOutput::Other(Read::Absent { checked }) => {
@@ -170,6 +175,42 @@ fn erased(payload: &serde_json::Value, path: &str) -> bool {
         payload.pointer(&format!("{parent}/erased")) == Some(&serde_json::Value::Bool(true))
     })
 }
+/// A sliced event read names the bytes it showed and the exact command that
+/// reads the rest of its text.
+fn continuation(
+    value: &HistoryEvent,
+    home: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let Some(slice) = ["/body", "/prose"]
+        .into_iter()
+        .filter_map(|path| value.payload.pointer(path))
+        .find(|slice| slice.get("complete") == Some(&serde_json::Value::Bool(false)))
+    else {
+        return Ok(());
+    };
+    let number = |key| slice.get(key).and_then(serde_json::Value::as_u64);
+    let (Some(offset), Some(total)) = (number("offset"), number("bytes")) else {
+        return Ok(());
+    };
+    let next = number("next_offset");
+    writeln!(
+        out,
+        "  Text shown: bytes {offset}..{} of {total}.",
+        next.unwrap_or(total)
+    )?;
+    let Some(next) = next else {
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "  Read the rest with: {} --project {} history --event {} --offset {next}",
+        super::se_prefix(home),
+        value.project.id,
+        value.event_id
+    )
+}
+
 fn fact(label: &str, text: &str, out: &mut impl Write) -> io::Result<()> {
     let mut lines = text.split('\n');
     writeln!(out, "  {label}: {}", lines.next().unwrap_or_default())?;

@@ -6,6 +6,9 @@
 //! - with a live host, the owner's change goes through the host and takes
 //!   effect, while a managed agent (with or without `SE_SESSION`) is refused;
 //! - no MCP tool changes configuration.
+//!
+//! Delegation settings change only at the owner's own terminal, so the
+//! owner's `config set delegation.*` calls here run on a pseudo-terminal.
 #![cfg(target_os = "linux")]
 #[path = "../../test-support/provider_home.rs"]
 mod provider_home;
@@ -65,7 +68,14 @@ impl Fixture {
         let mut paths = vec![self.bin.clone()];
         paths.extend(std::env::split_paths(&current));
         cmd.env("PATH", std::env::join_paths(paths)?);
-        let out = cmd.output()?;
+        let delegation_set = args
+            .windows(2)
+            .any(|pair| pair[0] == "set" && pair[1].starts_with("delegation."));
+        let out = if session.is_none() && delegation_set {
+            on_terminal(&cmd)?
+        } else {
+            cmd.output()?
+        };
         Ok((
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -106,6 +116,47 @@ impl Drop for Fixture {
         let _ = self.run(&["down"], None);
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Run `command` with stdin and stdout on a fresh pseudo-terminal and stderr
+/// on a pipe, as an owner typing it at their own terminal would.
+fn on_terminal(command: &Command) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let argv = std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|value| value.to_str().ok_or("UTF-8 fixture argv"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut driver = Command::new("python3");
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => driver.env(key, value),
+            None => driver.env_remove(key),
+        };
+    }
+    if let Some(directory) = command.get_current_dir() {
+        driver.current_dir(directory);
+    }
+    Ok(driver
+        .arg("-c")
+        .arg(
+            r#"
+import json,os,pty,select,subprocess,sys,time
+args=json.loads(sys.argv[1]);master,slave=pty.openpty()
+child=subprocess.Popen(args,stdin=slave,stdout=slave,stderr=subprocess.PIPE)
+os.close(slave);out,err=bytearray(),bytearray()
+streams={master:out,child.stderr.fileno():err};deadline=time.monotonic()+60
+while streams and time.monotonic()<deadline:
+    for fd in select.select(list(streams),[],[],1)[0]:
+        try:part=os.read(fd,65536)
+        except OSError:part=b''
+        if part:streams[fd].extend(part)
+        else:del streams[fd]
+if streams:child.kill();raise RuntimeError('terminal fixture exceeded its deadline')
+sys.stdout.buffer.write(bytes(out).replace(b'\r\n',b'\n'));sys.stderr.buffer.write(err)
+sys.exit(child.wait(timeout=10))
+"#,
+        )
+        .arg(serde_json::to_string(&argv)?)
+        .output()?)
 }
 
 fn on_disk(fixture: &Fixture) -> Result<ConfigFile, Box<dyn std::error::Error>> {

@@ -39,7 +39,7 @@ pub(super) enum Pending {
     Refuse,
     ValidateOnly,
 }
-const RELAUNCH: &str = "relaunch the agent with `se launch AGENT`";
+pub(crate) const RELAUNCH: &str = "relaunch the agent with `se launch AGENT`";
 /// Purpose of the pin capability (`sec1.`) CLI, hooks and IPC present.
 pub(crate) const SESSION_CAPABILITY: &str = "session";
 #[derive(Clone)]
@@ -175,7 +175,10 @@ impl AdmissionContext {
                         self.owner_handshake(&mut phase, pending, OwnerInventoryMode::ReadOnly)
                     }
                     PresentedAuthority::Session(secret) => {
-                        self.session(&phase, secret)?;
+                        let admitted = self.session(&phase, secret)?;
+                        // A connection keeps its native peer, so this one
+                        // check covers every call it carries.
+                        self.session_peer(&mut phase, pending.peer(), &admitted.actor)?;
                         Ok(ConnectionGrant::empty())
                     }
                     PresentedAuthority::ExternalSession(secret) => {
@@ -248,12 +251,16 @@ impl AdmissionContext {
                     reason: "a leased connection cannot become an owner terminal".into(),
                 },
             ),
-            Some(PresentedAuthority::Session(secret)) => (
-                self.session(phase, secret)?,
-                HumanTerminal::Refused {
-                    reason: "session authority cannot become an owner terminal".into(),
-                },
-            ),
+            Some(PresentedAuthority::Session(secret)) => {
+                let admitted = self.session(phase, secret)?;
+                self.session_peer(phase, peer, &admitted.actor)?;
+                (
+                    admitted,
+                    HumanTerminal::Refused {
+                        reason: "session authority cannot become an owner terminal".into(),
+                    },
+                )
+            }
             Some(_) => {
                 return Err(SeError::invalid(
                     "per-call authority",
@@ -480,63 +487,12 @@ impl AdmissionContext {
         })();
         super::executor::close_read(result, phase.close())
     }
-    /// Re-presenting a protected launch proof uses the normal current-session
-    /// verifier, including expiry, revocation and unproved-stop fences.
-    pub(crate) fn verify_session_capability(
-        &self,
-        secret: &se_types::Secret,
-        expected: &crate::SessionIdentity,
-    ) -> Result<()> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let admitted = match (|| -> Result<Admission> {
-            self.check_generation(&phase)?;
-            let admitted = self.session(&phase, secret)?;
-            if admitted.scope != Scope::Project(expected.project.clone())
-                || admitted.actor != Actor::Agent(expected.agent.clone())
-                || admitted.session.as_ref() != Some(&expected.session)
-            {
-                return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                    se_types::details::CapabilityInvalid {
-                        subject: "presented".into(),
-                        reason: "credential belongs to another launched session".into(),
-                        next_step: "Present the original proof for this agent's current session."
-                            .into(),
-                    },
-                )));
-            }
-            Ok(admitted)
-        })() {
-            Ok(admitted) => admitted,
-            Err(error) => return super::executor::close_read(Err(error), phase.close()),
-        };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&admitted))
-            .map_err(|error| store_error(&error))?;
-        let result = (|| {
-            let current = se_core::scope::require_present(
-                read.session(expected.session.clone())
-                    .map_err(|error| store_error(&error))?,
-                "session capability owner",
-                "Reconcile the original launched session.",
-            )?;
-            if !matches!(
-                current.current.body,
-                se_store::EventBody::SessionActivated { .. }
-            ) {
-                return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                    se_types::details::CapabilityInvalid {
-                        subject: "presented".into(),
-                        reason: "launched session is no longer active".into(),
-                        next_step: RELAUNCH.into(),
-                    },
-                )));
-            }
-            Ok(())
-        })();
-        super::executor::close_read(result, read.close())
-    }
 
-    fn session(&self, phase: &se_store::ReadPhase, secret: &se_types::Secret) -> Result<Admission> {
+    pub(crate) fn session(
+        &self,
+        phase: &se_store::ReadPhase,
+        secret: &se_types::Secret,
+    ) -> Result<Admission> {
         self.credential(phase, secret, SESSION_CAPABILITY)
     }
     /// One active credential of exactly `purpose`. The pin capability and the

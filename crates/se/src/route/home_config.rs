@@ -199,7 +199,8 @@ pub(super) fn set_delegation(cx: &Bootstrap, input: DelegationSet) -> Result<Any
     }
     input.validate()?;
     let path = home_bound_config_path(cx)?;
-    let observed_owner = authorize(cx, None, "config.set")?;
+    // Who agents may start is changed only at the owner's own terminal.
+    let observed_owner = authorize_human(cx, None, "config.set")?;
     let Some(lease) = try_exclusive_home(cx)? else {
         return forward_live(
             cx,
@@ -209,7 +210,7 @@ pub(super) fn set_delegation(cx: &Bootstrap, input: DelegationSet) -> Result<Any
             "se config set",
         );
     };
-    authorize(cx, Some(&lease.files), "config.set")?;
+    authorize_human(cx, Some(&lease.files), "config.set")?;
     let mut pin = se_proc::OwnedFile::open(&path)
         .map_err(|e| scope::unreadable("delegation configuration", &e.to_string()))?;
     let (observed, prior) = load_observed_config(&mut pin)?;
@@ -234,6 +235,25 @@ pub(super) fn authorize(
     files: Option<&Files>,
     operation: &str,
 ) -> Result<owner::FileOwner> {
+    owner_check(cx, files, operation, false)
+}
+
+/// [`authorize`] plus human presence: an interactive terminal that no agent
+/// started, with no provider marker.
+fn authorize_human(
+    cx: &Bootstrap,
+    files: Option<&Files>,
+    operation: &str,
+) -> Result<owner::FileOwner> {
+    owner_check(cx, files, operation, true)
+}
+
+fn owner_check(
+    cx: &Bootstrap,
+    files: Option<&Files>,
+    operation: &str,
+    human_only: bool,
+) -> Result<owner::FileOwner> {
     let before = setup::inspect(&cx.home, receipt::timestamp(execute::now_us()?)?)?;
     let observed = match &before {
         setup::Setup::Absent(_) => owner::without_store(&cx.home)?,
@@ -249,7 +269,12 @@ pub(super) fn authorize(
             owner::from_inventory(&owner::inventory(reader, files)?)?
         }
     };
-    observed.authorize(operation, observed.os_owner(), cx.session.is_some(), false)?;
+    observed.authorize(
+        operation,
+        observed.os_owner(),
+        cx.session.is_some(),
+        human_only,
+    )?;
     Ok(observed)
 }
 

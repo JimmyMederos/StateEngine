@@ -40,16 +40,45 @@ pub fn list(
     );
     page_rows(rows, input, &origin)
 }
-/// `se config get delegation.KEY`: the row `se config list` shows for it.
+/// `se config get delegation.KEY`: the row `se config list` shows for a
+/// setting `se config set` changes, or the effective value of a `[delegation]`
+/// bound that only a config.toml edit changes.
 pub fn get_delegation(
     configuration: &ConfigFile,
     origin: Option<&str>,
     input: ConfigGet,
 ) -> Result<super::ConfigValueOutput> {
     input.validate()?;
-    let setting = DelegationSetting::from_key(&input.key)?;
     let origin = requested_origin(input.origin, origin)?;
+    if let Some(value) = delegation_bound(configuration, &input.key) {
+        return Ok(super::ConfigValueOutput {
+            key: input.key,
+            value: se_types::Read::Present { value },
+            origin,
+        });
+    }
+    let setting = DelegationSetting::from_key(&input.key).map_err(|_| {
+        SeError::new(se_types::Detail::UsageInvalidValue(
+            se_types::details::UsageInvalidValue {
+                argument: "delegation setting".into(),
+                got: input.key.chars().flat_map(char::escape_debug).collect(),
+                expected: format!("{}, {DELEGATION_BOUNDS}", DelegationSetting::KEYS_LISTED),
+            },
+        ))
+    })?;
     Ok(delegation_row(configuration, &origin, setting))
+}
+/// The `[delegation]` bounds `se config get` reads beside the settable keys.
+const DELEGATION_BOUNDS: &str = "delegation.max_active_per_parent, delegation.ttl_seconds, delegation.max_depth or delegation.allow_captain_owner_profiles";
+fn delegation_bound(configuration: &ConfigFile, key: &str) -> Option<serde_json::Value> {
+    let delegation = &configuration.delegation;
+    Some(match key {
+        "delegation.max_active_per_parent" => delegation.max_active_per_parent().into(),
+        "delegation.ttl_seconds" => delegation.ttl_seconds().into(),
+        "delegation.max_depth" => delegation.max_depth().into(),
+        "delegation.allow_captain_owner_profiles" => delegation.allow_captain_owner_profiles.into(),
+        _ => return None,
+    })
 }
 fn requested_origin(requested: bool, origin: Option<&str>) -> Result<Option<String>> {
     match (requested, origin) {

@@ -441,11 +441,19 @@ fn input_command_message(name: &str, c: Command) -> Command {
 }
 fn input_command_history(name: &str, c: Command) -> Command {
     match name {
-        "history.event_read" => c.arg(
-            value("event")
-                .conflicts_with_all(["agent", "session", "kind", "position", "limit", "cursor"])
-                .help("One committed event ID from se history"),
-        ),
+        "history.event_read" => c
+            .arg(
+                value("event")
+                    .conflicts_with_all(["agent", "session", "kind", "position", "limit", "cursor"])
+                    .help("One committed event ID from se history"),
+            )
+            .arg(value("offset").requires("event").help("UTF-8 byte offset into the event text; a partial read prints the offset to continue from"))
+            .arg(
+                value("max_bytes")
+                    .long("max-bytes")
+                    .requires("event")
+                    .help("Largest event text slice to return, in JSON-encoded bytes (1..131072, the default)"),
+            ),
         "history.list" => c
             .arg(value("agent").help("Saved agent name or ID to filter on"))
             .arg(value("session").help("Session ID to filter on"))
@@ -497,7 +505,7 @@ fn input_command_store(name: &str, c: Command) -> Command {
 fn input_command_config(name: &str, c: Command) -> Command {
     match name {
         "config.get" => c
-            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, delegation.remote_allow or delegation.max_preset"))
+            .arg(positional("setting_key", 1, true).help("Saved agent setting: agent.<AGENT>.model, .profile, .can-create, .model_provider, .base_url, .wire_api, .reasoning_effort or .context_window; or delegation.allow, .remote_allow, .max_preset, .max_active_per_parent, .ttl_seconds, .max_depth or .allow_captain_owner_profiles"))
             .arg(toggle("origin").help("Report where the value comes from")),
         "config.list" => c
             .arg(toggle("origin").help("Report where the settings come from"))

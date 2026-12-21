@@ -9,6 +9,7 @@ use se_types::{Result, SeError};
 use sha2::{Digest, Sha256 as Hasher};
 use std::sync::Arc;
 mod custody;
+mod session;
 use std::time::{Duration, Instant};
 
 pub(crate) struct LeaseGrant {

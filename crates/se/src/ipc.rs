@@ -347,8 +347,11 @@ impl SessionForwarder {
         options: &ClientOptions,
         cold: bool,
     ) -> Result<Self> {
-        let limit =
-            NonZeroU32::new(DEFAULT_REPLY_BYTES).ok_or_else(|| invalid("nonzero reply budget"))?;
+        // The forwarder carries replies for one MCP stdio frame, so it takes
+        // the whole frame budget its consumer reports as `response_limit`.
+        let frame = u32::try_from(se_host::client::wire::MAX_FRAME_BYTES)
+            .map_err(|_| invalid("a 32-bit reply budget"))?;
+        let limit = NonZeroU32::new(frame).ok_or_else(|| invalid("nonzero reply budget"))?;
         let connection = if cold {
             BlockingIpcClient::connect_cold_authenticated(endpoint, credential, limit, options)?
         } else {

@@ -274,7 +274,7 @@ fn render_control_and_session(
         (HumanKind::SearchPage, AnyOutput::HistorySearch(v)) => {
             event::search_page_at(&v.value, home, out)
         }
-        (HumanKind::Event, AnyOutput::EventRead(v)) => event::output(&v.value, out),
+        (HumanKind::Event, AnyOutput::EventRead(v)) => event::output(&v.value, home, out),
         (HumanKind::MessageReceipt, AnyOutput::MessageSend(v)) => write::message(&v.value, out),
         (HumanKind::MessagePage, AnyOutput::MessageList(v)) => read::messages(&v.value, out),
         (HumanKind::MessageWait, AnyOutput::MessageWait(v)) => writeln!(

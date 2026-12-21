@@ -198,12 +198,11 @@ pub fn witness_exit(
                 {
                     return Ok(());
                 }
-                if live.identity.image != expected.executable.to_local()? {
-                    return Err(scope::unreadable(
-                        "remove host exit",
-                        "the same process changed its executable; exit is not proven",
-                    ));
-                }
+                // The same boot, PID and start time are still this host
+                // instance, whatever its image path reads now: an upgrade
+                // replaces the file under a running host. This loop only
+                // waits, so it keeps waiting instead of refusing; attach and
+                // connect still verify the image before trusting a host.
             }
         }
         std::thread::sleep(bound.remaining()?.min(std::time::Duration::from_millis(25)));

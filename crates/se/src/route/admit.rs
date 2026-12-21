@@ -119,6 +119,20 @@ fn seat_read<T>(
     read(phase, seat, project)
 }
 
+/// A direct read runs in this process, so it is refused inside another
+/// agent's tree exactly as the host refuses that agent's IPC peer.
+fn session_process(phase: &mut ReadPhase, files: &Files, admission: &Admission) -> Result<()> {
+    let agent = match &admission.actor {
+        Actor::Agent(agent) => agent,
+        Actor::Chief(chief) => &chief.agent,
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest => return Ok(()),
+    };
+    let inventory = phase
+        .owner_guard(files, owner::budget()?)
+        .map_err(|error| store_error(&error))?;
+    se_host::verify_session_process(&inventory, se_proc::OwnerTarget::Current, agent)
+}
+
 /// A session credential's own admission and record: present, session-purpose,
 /// unexpired and in one of `states`, under the protected runtime generation.
 /// It never falls back to Owner authority.
@@ -175,8 +189,10 @@ pub fn observe_with_mode(
 ) -> Result<Caller> {
     if let Some(secret) = &cx.session {
         let states = [CredentialState::Active];
+        let admission = session_admission(phase, secret, "session credential", &states)?.0;
+        session_process(phase, files, &admission)?;
         return Ok(Caller {
-            admission: session_admission(phase, secret, "session credential", &states)?.0,
+            admission,
             terminal: HumanTerminal::Refused {
                 reason: "session authority cannot become an owner terminal".into(),
             },
