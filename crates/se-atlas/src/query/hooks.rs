@@ -121,6 +121,7 @@ pub fn hooks(
                 path: row.get(0)?,
                 how: cover_how(row.get(1)?),
                 via_helper: row.get(2)?,
+                chain: Vec::new(),
             })
         })?;
         for row in rows {

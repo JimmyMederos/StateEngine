@@ -264,9 +264,9 @@ fn quoted(bytes: &[u8], i: usize, quote: u8, multiline: bool) -> Span {
 }
 
 /// Scan a JS/TS template literal starting at the opening backtick `i`.
-/// When `mask_strings` is true, blanks the entire template interior so
-/// `${...}` braces cannot confuse the outline block scanner; when false,
-/// still blanks comments inside `${...}` interpolations.
+/// When `mask_strings` is true, blanks static text chunks and the `${` / `}`
+/// delimiters while preserving code inside `${...}` interpolations (recursively
+/// masking comments, strings, regexes, and nested templates inside them).
 fn mask_template(
     bytes: &[u8],
     out: &mut [u8],
@@ -274,11 +274,15 @@ fn mask_template(
     spec: &LexSpec,
     mask_strings: bool,
 ) -> usize {
-    let close = template_close(bytes, out, i + 1, 0, spec, !mask_strings).unwrap_or(bytes.len());
-    if mask_strings {
-        blank(out, i + 1, close);
+    match template_close(bytes, out, i + 1, 0, spec, mask_strings) {
+        Some(close) => (close + 1).min(bytes.len()),
+        None => {
+            if mask_strings {
+                blank(out, i + 1, bytes.len());
+            }
+            bytes.len()
+        }
     }
-    (close + 1).min(bytes.len())
 }
 
 /// Offset of the backtick closing a template whose body starts at `j`.
@@ -288,14 +292,28 @@ fn template_close(
     mut j: usize,
     depth: usize,
     spec: &LexSpec,
-    mask_interp_comments: bool,
+    mask_strings: bool,
 ) -> Option<usize> {
+    let mut chunk_start = j;
     while j < bytes.len() {
         match bytes[j] {
             b'\\' => j += 2,
-            b'`' => return Some(j),
+            b'`' => {
+                if mask_strings {
+                    blank(out, chunk_start, j);
+                }
+                return Some(j);
+            }
             b'$' if bytes.get(j + 1) == Some(&b'{') => {
-                j = interpolation_end(bytes, out, j + 2, depth, spec, mask_interp_comments)?;
+                if mask_strings {
+                    blank(out, chunk_start, j + 2);
+                }
+                let end = interpolation_end(bytes, out, j + 2, depth, spec, mask_strings)?;
+                if mask_strings {
+                    blank(out, end - 1, end);
+                }
+                j = end;
+                chunk_start = j;
             }
             _ => j += 1,
         }
@@ -304,15 +322,16 @@ fn template_close(
 }
 
 /// Offset just past the `}` that closes an interpolation starting at `j`.
-/// Skips comments, regex literals, quoted strings, and nested templates so
-/// `}` or backticks inside them never desynchronize the enclosing template.
+/// Masks comments (always) and strings/regexes/nested-template text (when
+/// `mask_strings` is true) so `}` or backticks inside them never desynchronize
+/// the enclosing template while real code inside `${...}` remains visible.
 fn interpolation_end(
     bytes: &[u8],
     out: &mut [u8],
     mut j: usize,
     depth: usize,
     spec: &LexSpec,
-    mask_interp_comments: bool,
+    mask_strings: bool,
 ) -> Option<usize> {
     if depth >= MAX_TEMPLATE_DEPTH {
         return None;
@@ -321,9 +340,7 @@ fn interpolation_end(
     let mut previous = b'{';
     while j < bytes.len() {
         if let Some(end) = comment_end(bytes, j, spec) {
-            if mask_interp_comments {
-                blank(out, j, end);
-            }
+            blank(out, j, end);
             j = end;
             continue;
         }
@@ -338,17 +355,24 @@ fn interpolation_end(
                 previous = b'}';
             }
             b'`' => {
-                j = template_close(bytes, out, j + 1, depth + 1, spec, mask_interp_comments)? + 1;
+                j = template_close(bytes, out, j + 1, depth + 1, spec, mask_strings)? + 1;
                 previous = b'"';
                 continue;
             }
             quote @ (b'"' | b'\'') => {
-                j = quoted(bytes, j, quote, false).1;
+                let (inner, end) = quoted(bytes, j, quote, false);
+                if mask_strings {
+                    blank(out, inner.0, inner.1);
+                }
+                j = end;
                 previous = b'"';
                 continue;
             }
             b'/' if spec.has(REGEX) && regex_may_start(bytes, j, previous) => {
-                if let Some((_, end)) = regex(bytes, j) {
+                if let Some((inner, end)) = regex(bytes, j) {
+                    if mask_strings {
+                        blank(out, inner.0, inner.1);
+                    }
                     j = end;
                     previous = b'"';
                     continue;

@@ -15,8 +15,8 @@
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
 use super::{
-    Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of, importers, matched_scan_names,
-    name_postings, page_limit, symbol_importers,
+    Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of, importers, match_qualifiers,
+    matched_symbol_entries, name_postings, page_limit, symbol_importers_with_chains,
     target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
 };
 use crate::index::{
@@ -155,15 +155,23 @@ struct Candidate {
     path: String,
     accuracy: RefAccuracy,
     match_names: Vec<String>,
+    extra_qualifiers: HashSet<String>,
 }
 
 impl Candidate {
-    fn new(file: i64, path: String, accuracy: RefAccuracy, match_names: Vec<String>) -> Self {
+    fn new(
+        file: i64,
+        path: String,
+        accuracy: RefAccuracy,
+        match_names: Vec<String>,
+        extra_qualifiers: HashSet<String>,
+    ) -> Self {
         Self {
             file,
             path,
             accuracy,
             match_names,
+            extra_qualifiers,
         }
     }
 }
@@ -189,7 +197,8 @@ fn refs_with_hook(
         Ok(target) => target,
         Err(answer) => return Ok(answer),
     };
-    let (name, candidates, walk_stop) = candidates(&snapshot, &target, &budget)?;
+    let cand = candidates(&snapshot, &target, &budget)?;
+    let (name, candidates, walk_stop) = (cand.name, cand.candidates, cand.walk_stop);
     let (profile, expected_qualifiers) = scan_profile(&snapshot, &target)?;
     after_candidates();
     let mut out = Refs {
@@ -278,39 +287,61 @@ struct ScanContext<'a> {
     kinds: &'a [ReferenceKind],
 }
 
+pub(crate) fn decode_scan_names<'a>(
+    match_names: &'a [String],
+    default_name: &'a str,
+    is_symbol: bool,
+) -> Vec<(&'a str, bool, MemberFilter<'a>)> {
+    if match_names.is_empty() {
+        let exact = is_symbol || default_name.bytes().any(|b| b.is_ascii_uppercase());
+        return vec![(default_name, exact, MemberFilter::Any)];
+    }
+    match_names
+        .iter()
+        .map(|name| {
+            let (scan, member_filter) = if let Some(spelling) = name.strip_prefix(".=") {
+                ("default", MemberFilter::DynamicSpelling(spelling))
+            } else if let Some(rest) = name.strip_prefix(':') {
+                match rest.split_once(':') {
+                    Some((ns, member)) => (member, MemberFilter::Namespace(ns)),
+                    None => (rest, MemberFilter::Any),
+                }
+            } else if let Some(rest) = name.strip_prefix('.') {
+                match rest.split_once('.') {
+                    Some((recv, member)) => (member, MemberFilter::Receiver(recv)),
+                    None => (rest, MemberFilter::Any),
+                }
+            } else {
+                (name.as_str(), MemberFilter::Any)
+            };
+            let exact = is_symbol || scan.bytes().any(|b| b.is_ascii_uppercase());
+            (scan, exact, member_filter)
+        })
+        .collect()
+}
+
 fn scan_candidate(
     ctx: &ScanContext<'_>,
     candidate: &Candidate,
     first: usize,
 ) -> (FileRead, Vec<RefLine>) {
-    let names: Vec<(&str, bool, MemberFilter<'_>)> = if candidate.match_names.is_empty() {
-        let exact = ctx.is_symbol || ctx.default_name.bytes().any(|b| b.is_ascii_uppercase());
-        vec![(ctx.default_name, exact, MemberFilter::Any)]
+    let names = decode_scan_names(&candidate.match_names, ctx.default_name, ctx.is_symbol);
+    let merged_quals;
+    let expected_qualifiers = if candidate.extra_qualifiers.is_empty() {
+        ctx.expected_qualifiers
     } else {
-        candidate
-            .match_names
-            .iter()
-            .map(|name| {
-                let (scan, member_filter) = if let Some(spelling) = name.strip_prefix(".=") {
-                    ("default", MemberFilter::DynamicSpelling(spelling))
-                } else if let Some(rest) = name.strip_prefix('.') {
-                    match rest.split_once('.') {
-                        Some((recv, member)) => (member, MemberFilter::Receiver(recv)),
-                        None => (rest, MemberFilter::Any),
-                    }
-                } else {
-                    (name.as_str(), MemberFilter::Any)
-                };
-                let exact = ctx.is_symbol || scan.bytes().any(|b| b.is_ascii_uppercase());
-                (scan, exact, member_filter)
-            })
-            .collect()
+        merged_quals = ctx
+            .expected_qualifiers
+            .union(&candidate.extra_qualifiers)
+            .cloned()
+            .collect();
+        &merged_quals
     };
     let spec = RefScanSpec {
         names: &names,
         profile: ctx.profile,
         declarations: ctx.declarations,
-        expected_qualifiers: ctx.expected_qualifiers,
+        expected_qualifiers,
         kinds: ctx.kinds,
     };
     let (mut matched, mut lines) = (0usize, Vec::new());
@@ -360,7 +391,7 @@ fn attach_enclosing(
     Ok(())
 }
 
-fn scan_profile(
+pub(crate) fn scan_profile(
     snapshot: &ReadSnapshot<'_>,
     target: &TargetOf,
 ) -> Result<(TargetProfile, HashSet<String>)> {
@@ -402,110 +433,152 @@ fn tally(read: &FileRead, out: &mut Refs, bytes: &mut u64) {
     }
 }
 
+struct CandidateSet {
+    name: String,
+    candidates: Vec<Candidate>,
+    walk_stop: WalkStop,
+}
+
 /// The name to match, every candidate file (phase 1 first), and traversal bounds status.
 fn candidates(
     snapshot: &ReadSnapshot<'_>,
     target: &TargetOf,
     budget: &Budget,
-) -> Result<(String, Vec<Candidate>, WalkStop)> {
+) -> Result<CandidateSet> {
     let defining = target.files();
+    if let Some(symbol) = target.symbols().first() {
+        return symbol_candidates(snapshot, target, symbol, &defining, budget);
+    }
+    let (imps, walk_stop) = importers(
+        snapshot,
+        defining[0].id,
+        super::WalkBounds::new(Some(budget)),
+    )?;
+    let out = paths(snapshot, imps)?
+        .into_iter()
+        .map(|(path, file)| {
+            Candidate::new(
+                file,
+                path,
+                RefAccuracy::ImportedFile,
+                Vec::new(),
+                HashSet::new(),
+            )
+        })
+        .collect();
+    Ok(CandidateSet {
+        name: import_name(&defining[0].path),
+        candidates: out,
+        walk_stop,
+    })
+}
+
+fn symbol_candidates(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    symbol: &SymbolRef,
+    defining: &[&super::FileRef],
+    budget: &Budget,
+) -> Result<CandidateSet> {
+    let postings = name_postings(snapshot, target)?;
+    let mut postings_cache: HashMap<String, HashSet<i64>> =
+        HashMap::from([(symbol.name.to_lowercase(), postings.clone())]);
     let mut imported: Vec<i64> = Vec::new();
+    let mut rejected_importers: HashSet<i64> = HashSet::new();
+    let mut imported_names: HashMap<i64, BTreeSet<String>> = HashMap::new();
+    let mut imported_quals: HashMap<i64, HashSet<String>> = HashMap::new();
     let mut walk_stop = WalkStop::default();
-    let name = match target.symbols().first() {
-        // A file target: its importers, matched on the name they import it by.
-        None => {
-            let (imps, stop) = importers(
-                snapshot,
-                defining[0].id,
-                super::WalkBounds::new(Some(budget)),
-            )?;
-            walk_stop.merge(stop);
-            imported.extend(imps);
-            import_name(&defining[0].path)
+    for file in defining {
+        imported.push(file.id);
+        imported_names
+            .entry(file.id)
+            .or_default()
+            .insert(symbol.name.clone());
+    }
+    for file in defining {
+        if budget.expired() {
+            walk_stop.deadline_reached = true;
+            break;
         }
-        Some(symbol) => {
-            let postings = name_postings(snapshot, target)?;
-            let mut postings_cache: HashMap<String, HashSet<i64>> =
-                HashMap::from([(symbol.name.to_lowercase(), postings.clone())]);
-            let mut imported_names: HashMap<i64, BTreeSet<String>> = HashMap::new();
-            for file in &defining {
-                imported.push(file.id);
-                imported_names
-                    .entry(file.id)
-                    .or_default()
-                    .insert(symbol.name.clone());
+        let (sym_imps, stop) = symbol_importers_with_chains(
+            snapshot,
+            file.id,
+            &symbol.name,
+            super::WalkBounds::new(Some(budget)),
+        )?;
+        walk_stop.merge(stop);
+        for (importer, match_chains) in sym_imps {
+            if budget.expired() {
+                walk_stop.deadline_reached = true;
+                break;
             }
-            for file in &defining {
-                if budget.expired() {
-                    walk_stop.deadline_reached = true;
-                    break;
+            let entries =
+                matched_symbol_entries(snapshot, &mut postings_cache, importer, &match_chains)?;
+            if !entries.is_empty() {
+                imported.push(importer);
+                let name_slot = imported_names.entry(importer).or_default();
+                let qual_slot = imported_quals.entry(importer).or_default();
+                for (sym_match, chain) in entries {
+                    name_slot.insert(sym_match.encoded_scan());
+                    qual_slot.extend(match_qualifiers(snapshot, [sym_match], chain)?);
                 }
-                let (sym_imps, stop) = symbol_importers(
-                    snapshot,
-                    file.id,
-                    &symbol.name,
-                    super::WalkBounds::new(Some(budget)),
-                )?;
-                walk_stop.merge(stop);
-                for (importer, matches) in sym_imps {
-                    if budget.expired() {
-                        walk_stop.deadline_reached = true;
-                        break;
-                    }
-                    let matched =
-                        matched_scan_names(snapshot, &mut postings_cache, importer, &matches)?;
-                    if !matched.is_empty() {
-                        imported.push(importer);
-                        imported_names.entry(importer).or_default().extend(matched);
-                    }
-                }
-                if walk_stop.deadline_reached {
-                    break;
-                }
+            } else {
+                rejected_importers.insert(importer);
             }
-            let mut seen = HashSet::new();
-            imported.retain(|file| seen.insert(*file));
-            let mut rest = paths(snapshot, postings.into_iter().filter(|f| !seen.contains(f)))?;
-            rest.sort_unstable();
-            let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();
-            let mut out = paths(snapshot, imported)?
-                .into_iter()
-                .map(|(path, file)| {
-                    let names = imported_names
-                        .remove(&file)
-                        .map(|s| s.into_iter().collect())
-                        .unwrap_or_else(|| vec![symbol.name.clone()]);
-                    Candidate::new(file, path, RefAccuracy::ImportedFile, names)
-                })
-                .collect::<Vec<_>>();
-            let (siblings, others): (Vec<_>, Vec<_>) = rest
-                .into_iter()
-                .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
-            out.extend(siblings.into_iter().map(|(path, file)| {
+        }
+        if walk_stop.deadline_reached {
+            break;
+        }
+    }
+    let mut seen = HashSet::new();
+    imported.retain(|file| seen.insert(*file));
+    seen.extend(rejected_importers);
+    let mut rest = paths(snapshot, postings.into_iter().filter(|f| !seen.contains(f)))?;
+    rest.sort_unstable();
+    let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();
+    let mut out: Vec<Candidate> = paths(snapshot, imported)?
+        .into_iter()
+        .map(|(path, file)| {
+            let names = imported_names
+                .remove(&file)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_else(|| vec![symbol.name.clone()]);
+            let quals = imported_quals.remove(&file).unwrap_or_default();
+            Candidate::new(file, path, RefAccuracy::ImportedFile, names, quals)
+        })
+        .collect();
+    let (siblings, others): (Vec<_>, Vec<_>) = rest
+        .into_iter()
+        .partition(|(path, _)| dirs.contains(dir_of(path)) && is_module_source(path));
+    out.extend(siblings.into_iter().map(|(path, file)| {
+        Candidate::new(
+            file,
+            path,
+            RefAccuracy::ImportedFile,
+            vec![symbol.name.clone()],
+            HashSet::new(),
+        )
+    }));
+    let code_target = defining.iter().all(|file| is_module_source(&file.path));
+    out.extend(
+        others
+            .into_iter()
+            .filter(|(path, _)| !code_target || !is_prose_or_data(path))
+            .map(|(path, file)| {
                 Candidate::new(
                     file,
                     path,
-                    RefAccuracy::ImportedFile,
+                    RefAccuracy::NameOnly,
                     vec![symbol.name.clone()],
+                    HashSet::new(),
                 )
-            }));
-            let code_target = defining.iter().all(|file| is_module_source(&file.path));
-            out.extend(
-                others
-                    .into_iter()
-                    .filter(|(path, _)| !code_target || !is_prose_or_data(path))
-                    .map(|(path, file)| {
-                        Candidate::new(file, path, RefAccuracy::NameOnly, vec![symbol.name.clone()])
-                    }),
-            );
-            return Ok((symbol.name.clone(), out, walk_stop));
-        }
-    };
-    let out = paths(snapshot, imported)?
-        .into_iter()
-        .map(|(path, file)| Candidate::new(file, path, RefAccuracy::ImportedFile, Vec::new()))
-        .collect();
-    Ok((name, out, walk_stop))
+            }),
+    );
+    Ok(CandidateSet {
+        name: symbol.name.clone(),
+        candidates: out,
+        walk_stop,
+    })
 }
 
 /// `(path, id)` of each file, in the order given.

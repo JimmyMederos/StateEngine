@@ -115,6 +115,39 @@ impl ReadSnapshot<'_> {
     pub fn gram_tokens(&self, gram: u32) -> Result<Vec<i64>> {
         gram_tokens(&self.tx, i64::from(gram))
     }
+
+    /// Return the first token in `file` within `[prefix, upper_bound)`, if any.
+    pub(crate) fn file_token_with_prefix(
+        &self,
+        file: i64,
+        prefix: &str,
+        upper_bound: &str,
+    ) -> Result<Option<String>> {
+        let Some(blob) = self
+            .tx
+            .prepare_cached("SELECT toks FROM file_tok WHERE file=?1")?
+            .query_row([file], |row| row.get::<_, Vec<u8>>(0))
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let pairs = varint::decode_pairs(&blob)?;
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let mut select = self
+            .tx
+            .prepare_cached("SELECT id, tok FROM vocab WHERE tok >= ?1 AND tok < ?2")?;
+        for row in select.query_map(rusqlite::params![prefix, upper_bound], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (tok_id, tok) = row?;
+            if pairs.binary_search_by_key(&tok_id, |(id, _)| *id).is_ok() {
+                return Ok(Some(tok));
+            }
+        }
+        Ok(None)
+    }
 }
 
 pub fn token_id(conn: &Connection, token: &str) -> Result<Option<i64>> {

@@ -55,7 +55,7 @@ impl ImportCollector {
         let spec = if wildcard_reexport {
             ReexportSpec::wildcard()
         } else {
-            ReexportSpec::default()
+            ReexportSpec::open_import()
         };
         self.push(spelling, kind, spec);
     }
@@ -124,7 +124,7 @@ fn rust_imports(masked: &str, out: &mut ImportCollector) {
             let spec = if reexport {
                 reexport::rust_leaf_reexport(&leaf.path, leaf.alias.as_deref(), leaf.is_self)
             } else {
-                ReexportSpec::default()
+                reexport::rust_leaf_import(&leaf.path, leaf.alias.as_deref(), leaf.is_self)
             };
             out.push(module_path(&leaf.path).to_owned(), ImportKind::Import, spec);
         }
@@ -324,25 +324,25 @@ fn logical_lines(masked: &str) -> Vec<String> {
 }
 
 fn go_imports(text: &str, masked: &str, out: &mut ImportCollector) {
-    for at in word_sites(masked, "import") {
-        let rest = masked[at + 6..].trim_start();
-        let start = masked.len() - rest.len();
-        let end = if rest.starts_with('(') {
-            rest.find(')').map_or(masked.len(), |close| start + close)
-        } else {
-            rest.find('\n').map_or(masked.len(), |close| start + close)
-        };
-        let mut i = start;
-        while let Some(open) = masked[i..end].find(['"', '`']).map(|at| at + i) {
-            let Some(spelling) = literal_at(text, masked, open) else {
-                break;
-            };
-            out.push_plain(spelling.to_owned(), ImportKind::Import, false);
-            i = open + spelling.len() + 2;
-            if i >= end {
-                break;
+    for (prefix, spelling) in super::go::parse_go_import_entries(text, masked) {
+        let spec = if prefix == "." {
+            ReexportSpec::open_import()
+        } else if prefix == "_" {
+            ReexportSpec::default()
+        } else if prefix.is_empty() {
+            ReexportSpec {
+                import_pkg_default: reexport::PkgDefaultImport::Present,
+                ..ReexportSpec::default()
             }
-        }
+        } else if super::go::is_go_ident(prefix) {
+            ReexportSpec {
+                import_namespaces: vec![prefix.to_owned()],
+                ..ReexportSpec::default()
+            }
+        } else {
+            ReexportSpec::default()
+        };
+        out.push(spelling.to_owned(), ImportKind::Import, spec);
     }
 }
 
@@ -692,7 +692,11 @@ impl Resolver {
 
     fn go_all(&self, from: &str, spelling: &str) -> Vec<String> {
         let mut best: Option<(usize, String)> = None;
+        let mut has_governing_mod = false;
         for (module, mod_dir) in self.go_modules.values() {
+            if mod_dir.is_empty() || from.starts_with(mod_dir.as_str()) {
+                has_governing_mod = true;
+            }
             let target_dir = if spelling == module {
                 Some(mod_dir.clone())
             } else {
@@ -708,10 +712,10 @@ impl Resolver {
             }
         }
         if let Some((_, dir)) = best {
-            let files = self.go_package_files(from, &dir);
-            if !files.is_empty() {
-                return files;
-            }
+            return self.go_package_files(from, &dir);
+        }
+        if has_governing_mod || !spelling.split('/').next().is_some_and(|s| s.contains('.')) {
+            return Vec::new();
         }
         let mut suffix = spelling;
         loop {

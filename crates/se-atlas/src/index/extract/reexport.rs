@@ -6,6 +6,20 @@
 //! (`export * as ns from './m'`) without lossy collapse when combined on one
 //! import spelling.
 
+/// Whether an edge carries an unaliased Go package import (`import "pkg/path"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PkgDefaultImport {
+    #[default]
+    Absent,
+    Present,
+}
+
+impl PkgDefaultImport {
+    pub const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
 /// Structured re-export and consumer default-import metadata for one `(file, spelling)` edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReexportSpec {
@@ -19,8 +33,14 @@ pub struct ReexportSpec {
     pub import_defaults: Vec<String>,
     /// Local namespace identifiers bound via `import * as ns from './m'`.
     pub import_namespaces: Vec<String>,
+    /// Local named-import aliases (`import { src as local }`, `use m::src as local;`).
+    pub import_aliases: Vec<(String, String)>,
+    /// Unrestricted consumer import (`use m::*;`, `require('./m')`, Go/Python/C).
+    pub import_wildcard: bool,
     /// Whether this edge directly chains `.default` / `?.default` on `import()` / `require()`.
     pub dynamic_default: bool,
+    /// Unaliased Go package import (`import "pkg/path"`), qualified by the target package name.
+    pub import_pkg_default: PkgDefaultImport,
 }
 
 impl ReexportSpec {
@@ -31,38 +51,53 @@ impl ReexportSpec {
         }
     }
 
+    pub fn open_import() -> Self {
+        Self {
+            import_wildcard: true,
+            ..Self::default()
+        }
+    }
+
     /// Whether this edge carries any re-export forwarding semantics.
     pub fn has_reexport(&self) -> bool {
         self.wildcard || !self.bindings.is_empty() || !self.namespaces.is_empty()
     }
 
-    pub fn is_empty(&self) -> bool {
-        !self.has_reexport()
-            && self.import_defaults.is_empty()
-            && self.import_namespaces.is_empty()
-            && !self.dynamic_default
+    fn has_explicit_consumer_bindings(&self) -> bool {
+        !self.import_defaults.is_empty()
+            || !self.import_namespaces.is_empty()
+            || self
+                .import_aliases
+                .iter()
+                .any(|(src, local)| !src.is_empty() && !local.is_empty())
+            || self.dynamic_default
+            || self.import_pkg_default.is_present()
     }
 
     /// Union `other` into `self` without collapsing explicit aliases or
     /// namespace bindings into a wildcard.
     pub fn merge(&mut self, other: Self) {
         self.wildcard |= other.wildcard;
+        self.import_wildcard |= other.import_wildcard;
         merge_sorted(&mut self.bindings, other.bindings);
         merge_sorted(&mut self.namespaces, other.namespaces);
         merge_sorted(&mut self.import_defaults, other.import_defaults);
         merge_sorted(&mut self.import_namespaces, other.import_namespaces);
+        merge_sorted(&mut self.import_aliases, other.import_aliases);
         self.dynamic_default |= other.dynamic_default;
+        if other.import_pkg_default.is_present() {
+            self.import_pkg_default = PkgDefaultImport::Present;
+        }
     }
 
-    /// Canonical encoding for `imp.reexport_names`:
-    /// - `*` for wildcard
-    /// - `*=<ns>` for each re-exported namespace binding
-    /// - `<src>` or `<src>=<alias>` for each explicit re-export binding
-    /// - `<default=<local>` for each consumer default import binding
-    /// - `<*=<ns>` for each consumer namespace import binding
+    /// Canonical encoding for `imp.reexport_names`.
     pub fn encode(&self) -> Option<String> {
-        if self.is_empty() {
-            return None;
+        if !self.has_reexport() && !self.has_explicit_consumer_bindings() {
+            return if self.import_wildcard {
+                None
+            } else {
+                Some("<none".to_owned())
+            };
         }
         let mut lines = Vec::new();
         if self.wildcard {
@@ -85,14 +120,31 @@ impl ReexportSpec {
                 lines.push(format!("{src}={alias}"));
             }
         }
+        if self.import_wildcard {
+            lines.push("<*".to_owned());
+        }
         for local in sorted_unique(&self.import_defaults) {
             lines.push(format!("<default={local}"));
         }
         for ns in sorted_unique(&self.import_namespaces) {
             lines.push(format!("<*={ns}"));
         }
+        let mut aliases: Vec<(&str, &str)> = self
+            .import_aliases
+            .iter()
+            .filter(|(src, local)| !src.is_empty() && !local.is_empty())
+            .map(|(src, local)| (src.as_str(), local.as_str()))
+            .collect();
+        aliases.sort_unstable();
+        aliases.dedup();
+        for (src, local) in aliases {
+            lines.push(format!("<{src}={local}"));
+        }
         if self.dynamic_default {
             lines.push("<dynamic_default".to_owned());
+        }
+        if self.import_pkg_default.is_present() {
+            lines.push("<pkg".to_owned());
         }
         Some(lines.join("\n"))
     }
@@ -103,12 +155,16 @@ impl ReexportSpec {
             return if is_reexport {
                 Self::wildcard()
             } else {
-                Self::default()
+                Self::open_import()
             };
         };
         let mut spec = Self::default();
         for line in raw.split('\n').filter(|line| !line.is_empty()) {
-            if let Some(local) = line.strip_prefix("<default=") {
+            if line == "<none" {
+                continue;
+            } else if line == "<*" {
+                spec.import_wildcard = true;
+            } else if let Some(local) = line.strip_prefix("<default=") {
                 if !local.is_empty() {
                     spec.import_defaults.push(local.to_owned());
                 }
@@ -118,6 +174,15 @@ impl ReexportSpec {
                 }
             } else if line == "<dynamic_default" {
                 spec.dynamic_default = true;
+            } else if line == "<pkg" {
+                spec.import_pkg_default = PkgDefaultImport::Present;
+            } else if let Some(rest) = line.strip_prefix('<') {
+                if let Some((src, local)) = rest.split_once('=')
+                    && !src.is_empty()
+                    && !local.is_empty()
+                {
+                    spec.import_aliases.push((src.to_owned(), local.to_owned()));
+                }
             } else if !is_reexport {
                 continue;
             } else if line == "*" {
@@ -142,6 +207,8 @@ impl ReexportSpec {
         spec.import_defaults.dedup();
         spec.import_namespaces.sort_unstable();
         spec.import_namespaces.dedup();
+        spec.import_aliases.sort_unstable();
+        spec.import_aliases.dedup();
         spec
     }
 }
@@ -251,11 +318,14 @@ pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
         && open < close
     {
         for item in rest[open + 1..close].split(',') {
-            if let Some((src, alias)) = parse_js_specifier(item)
-                && src == "default"
-                && alias != "default"
-            {
-                spec.import_defaults.push(alias);
+            if let Some((src, alias)) = parse_js_specifier(item) {
+                if src == "default" {
+                    if alias != "default" {
+                        spec.import_defaults.push(alias);
+                    }
+                } else {
+                    spec.import_aliases.push((src, alias));
+                }
             }
         }
     }
@@ -263,6 +333,8 @@ pub(crate) fn parse_js_import_clause(clause: &str) -> ReexportSpec {
     spec.import_defaults.dedup();
     spec.import_namespaces.sort_unstable();
     spec.import_namespaces.dedup();
+    spec.import_aliases.sort_unstable();
+    spec.import_aliases.dedup();
     spec
 }
 
@@ -366,6 +438,37 @@ pub(crate) fn rust_leaf_reexport(
     }
 }
 
+/// Parse one non-`pub` Rust `use` expanded leaf to retain local alias bindings.
+pub(crate) fn rust_leaf_import(
+    leaf_path: &str,
+    alias: Option<&str>,
+    is_self: bool,
+) -> ReexportSpec {
+    if alias == Some("_") {
+        return ReexportSpec::open_import();
+    }
+    if is_self {
+        return match alias.filter(|a| !a.is_empty()) {
+            Some(ns) => ReexportSpec {
+                import_namespaces: vec![ns.to_owned()],
+                ..ReexportSpec::default()
+            },
+            None => ReexportSpec::open_import(),
+        };
+    }
+    let Some((_, item)) = leaf_path.rsplit_once("::") else {
+        return ReexportSpec::open_import();
+    };
+    if matches!(item, "*" | "self") {
+        return ReexportSpec::open_import();
+    }
+    let local = alias.filter(|a| !a.is_empty()).unwrap_or(item);
+    ReexportSpec {
+        import_aliases: vec![(item.to_owned(), local.to_owned())],
+        ..ReexportSpec::default()
+    }
+}
+
 /// Whether a Rust `pub use a::b;` row targeting `target_path` re-exports the
 /// module `target_path` itself (rather than a symbol inside it).
 pub(crate) fn is_rust_module_reexport(
@@ -383,7 +486,7 @@ pub(crate) fn is_rust_module_reexport(
         && bindings.iter().any(|(src, _)| src == stem)
 }
 
-fn rust_module_stem(path: &str) -> Option<&str> {
+pub(crate) fn rust_module_stem(path: &str) -> Option<&str> {
     let stem = path.strip_suffix(".rs")?;
     let leaf = stem.rsplit('/').next().unwrap_or(stem);
     if leaf == "mod" {
@@ -396,7 +499,7 @@ fn rust_module_stem(path: &str) -> Option<&str> {
     }
 }
 
-const MAX_TREE_LEAVES: usize = 64;
+const MAX_TREE_LEAVES: usize = 512;
 const MAX_TREE_DEPTH: usize = 32;
 
 pub(crate) struct RustLeaf {
@@ -448,11 +551,17 @@ pub(crate) fn expand_rust_tree(
                 let (item, alias) = split_rust_alias(part);
                 match item {
                     "" => {}
-                    "self" => out.push(RustLeaf {
-                        path: base.clone(),
-                        alias: alias.map(str::to_owned),
-                        is_self: true,
-                    }),
+                    "self" => {
+                        if out.len() >= MAX_TREE_LEAVES {
+                            *truncated = true;
+                            return;
+                        }
+                        out.push(RustLeaf {
+                            path: base.clone(),
+                            alias: alias.map(str::to_owned),
+                            is_self: true,
+                        });
+                    }
                     _ => expand_rust_tree(&base, part, depth + 1, out, truncated),
                 }
             }
@@ -492,4 +601,70 @@ fn split_top_level(text: &str) -> Vec<&str> {
     }
     parts.push(text[start..].trim());
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_self_leaf_respects_max_tree_leaves_ceiling() {
+        let mut items: Vec<String> = (0..MAX_TREE_LEAVES)
+            .map(|i| format!("Item{i:03}"))
+            .collect();
+        items.push("self".to_owned());
+        let tree = format!("m::{{{}}}", items.join(","));
+        let mut out = Vec::new();
+        let mut truncated = false;
+        expand_rust_tree("", &tree, 0, &mut out, &mut truncated);
+        assert_eq!(out.len(), MAX_TREE_LEAVES);
+        assert!(truncated, "512 leaves + self must mark truncated");
+        assert!(
+            out.iter().all(|leaf| !leaf.is_self),
+            "513th self leaf must not exceed MAX_TREE_LEAVES"
+        );
+    }
+
+    #[test]
+    fn import_alias_encoding_preserves_selective_bindings_and_open_imports() {
+        let open = ReexportSpec::open_import();
+        assert_eq!(open.encode(), None);
+        assert!(ReexportSpec::decode(false, None).import_wildcard);
+
+        let plain = parse_js_import_clause(" { x } from ");
+        let Some(plain_enc) = plain.encode() else {
+            panic!("selective named import must encode");
+        };
+        let plain_dec = ReexportSpec::decode(false, Some(&plain_enc));
+        assert!(!plain_dec.import_wildcard);
+        assert_eq!(plain_dec.import_aliases, vec![("x".into(), "x".into())]);
+
+        let renamed_only = parse_js_import_clause(" { x as y } from ");
+        let Some(encoded) = renamed_only.encode() else {
+            panic!("renamed alias encodes");
+        };
+        let decoded = ReexportSpec::decode(false, Some(&encoded));
+        assert!(!decoded.import_wildcard);
+        assert_eq!(decoded.import_aliases, vec![("x".into(), "y".into())]);
+
+        let both = parse_js_import_clause(" { x, x as y } from ");
+        let Some(encoded_both) = both.encode() else {
+            panic!("both aliases encode");
+        };
+        let decoded_both = ReexportSpec::decode(false, Some(&encoded_both));
+        assert_eq!(
+            decoded_both.import_aliases,
+            vec![("x".into(), "x".into()), ("x".into(), "y".into())]
+        );
+
+        let go_pkg = ReexportSpec {
+            import_pkg_default: PkgDefaultImport::Present,
+            ..ReexportSpec::default()
+        };
+        let Some(go_enc) = go_pkg.encode() else {
+            panic!("Go default package import must encode");
+        };
+        let go_dec = ReexportSpec::decode(false, Some(&go_enc));
+        assert!(go_dec.import_pkg_default.is_present() && !go_dec.import_wildcard);
+    }
 }

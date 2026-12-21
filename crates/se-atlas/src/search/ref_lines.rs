@@ -1,11 +1,17 @@
 //! Lexical-aware reference line scanning and classification for `query::refs`.
-use super::confirm::{FileRead, hit_text, read_masked_lines_with};
+use super::{
+    confirm::{FileRead, hit_text, read_masked_lines_with},
+    ref_scope::{
+        FileContext, ImplTracker, LineTail, ParamScope, build_file_context, dot_receiver_before,
+        prev_ident, single_arrow_param,
+    },
+};
 use crate::index::{
     custody::IndexSourceRoot,
-    extract::{Grammar, declared::norm_segment, find_words, js_ts},
+    extract::{Grammar, declared::norm_segment, find_words},
 };
 use se_types::code::ReferenceKind as K;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const DECL_KW: &str =
     "fn def function func struct enum trait class interface type mod namespace macro_rules";
@@ -27,6 +33,9 @@ pub(crate) enum MemberFilter<'a> {
     Any,
     /// Dot-member access specifically on `receiver` (e.g. `mod.default`).
     Receiver(&'a str),
+    /// Module namespace access specifically qualified by `namespace`
+    /// (`ns.member` or `ns::member`), never matching bare `member`.
+    Namespace(&'a str),
     /// Direct `.default` access chained on dynamic `import(<spelling>)` / `require(<spelling>)`.
     DynamicSpelling(&'a str),
 }
@@ -40,6 +49,12 @@ pub(crate) struct RefScanSpec<'a> {
     pub kinds: &'a [K],
 }
 
+#[derive(Clone, Copy)]
+struct LocalEntry {
+    depth: i32,
+    until_line: Option<u32>,
+}
+
 pub(crate) fn scan_ref_file(
     root: &IndexSourceRoot,
     path: &str,
@@ -50,7 +65,8 @@ pub(crate) fn scan_ref_file(
 ) -> FileRead {
     let mut imp_block = None;
     let mut line_tail = LineTail::default();
-    let mut locals: Vec<Vec<i32>> = vec![Vec::new(); spec.names.len()];
+    let mut impl_tracker = ImplTracker::default();
+    let mut locals: Vec<Vec<LocalEntry>> = vec![Vec::new(); spec.names.len()];
     let mut depth = 0i32;
     let is_file = spec.profile == TargetProfile::File;
     let need_dynamic = spec
@@ -61,25 +77,18 @@ pub(crate) fn scan_ref_file(
         root,
         path,
         is_file,
-        |grammar, raw, masked| {
-            let mut sites: HashMap<String, HashSet<usize>> = HashMap::new();
-            if need_dynamic && matches!(grammar, Grammar::JavaScript | Grammar::TypeScript) {
-                for call in js_ts::js_dynamic_calls(raw, masked) {
-                    if let Some(offset) = call.default_offset {
-                        sites
-                            .entry(call.spelling.to_owned())
-                            .or_default()
-                            .insert(offset);
-                    }
-                }
-            }
-            sites
-        },
-        |dynamic_sites, line_start, grammar, line, raw, code, comments| {
+        |grammar, raw, masked| build_file_context(grammar, raw, masked, is_file, need_dynamic),
+        |ctx, line_start, grammar, line, raw, code, comments| {
             let indent = code.bytes().take_while(u8::is_ascii_whitespace).count() as i32;
-            if grammar == Grammar::Python && !code.trim().is_empty() {
-                for stack in &mut locals {
-                    stack.retain(|&d| d <= indent);
+            let in_py_header = grammar == Grammar::Python
+                && ctx
+                    .py_param_ranges
+                    .iter()
+                    .any(|&(open, close)| line_start > open && line_start <= close);
+            for stack in &mut locals {
+                stack.retain(|e| e.until_line.is_none_or(|end| line <= end));
+                if grammar == Grammar::Python && !code.trim().is_empty() && !in_py_header {
+                    stack.retain(|e| e.depth <= indent);
                 }
             }
             let imp = import_state(code, &mut imp_block);
@@ -104,14 +113,20 @@ pub(crate) fn scan_ref_file(
                     if let Some(k) = symbol_line(
                         code,
                         name,
-                        (
+                        LineEnv {
                             case_exact,
                             member_filter,
-                            &line_tail,
-                            dynamic_sites,
+                            line_tail: &line_tail,
+                            impl_tracker: &impl_tracker,
+                            ctx,
                             line_start,
-                        ),
-                        (grammar, name_only, imp, depth, indent),
+                            line,
+                            grammar,
+                            name_only,
+                            imp,
+                            depth,
+                            indent,
+                        },
                         spec,
                         stack,
                     ) {
@@ -120,12 +135,15 @@ pub(crate) fn scan_ref_file(
                 }
                 best
             };
+            if grammar == Grammar::Rust {
+                impl_tracker.advance_line(code, depth);
+            }
             if grammar != Grammar::Python {
                 for b in code.bytes() {
                     depth = (depth + i32::from(b == b'{') - i32::from(b == b'}')).max(0);
                     if b == b'}' || (b == b';' && depth == 0) {
                         for stack in &mut locals {
-                            stack.retain(|&d| d <= depth && b != b';');
+                            stack.retain(|e| e.depth <= depth && b != b';');
                         }
                     }
                 }
@@ -140,81 +158,172 @@ pub(crate) fn scan_ref_file(
     )
 }
 
+struct LineEnv<'a> {
+    case_exact: bool,
+    member_filter: MemberFilter<'a>,
+    line_tail: &'a LineTail,
+    impl_tracker: &'a ImplTracker,
+    ctx: &'a FileContext,
+    line_start: usize,
+    line: u32,
+    grammar: Grammar,
+    name_only: bool,
+    imp: Option<K>,
+    depth: i32,
+    indent: i32,
+}
+
+struct UseSite<'a> {
+    code: &'a str,
+    start: usize,
+    name: &'a str,
+    before: &'a str,
+    after: &'a str,
+    prev: &'a str,
+    shadowed: bool,
+    verified_member: bool,
+}
+
+fn matches_member_filter(env: &LineEnv<'_>, before: &str, start: usize) -> bool {
+    match env.member_filter {
+        MemberFilter::Any => true,
+        MemberFilter::Receiver(want) => dot_receiver_before(before, env.line_tail) == Some(want),
+        MemberFilter::Namespace(want) => {
+            dot_receiver_before(before, env.line_tail) == Some(want)
+                || before
+                    .strip_suffix("::")
+                    .is_some_and(|p| prev_ident(p.trim_end()) == want)
+        }
+        MemberFilter::DynamicSpelling(want) => env
+            .ctx
+            .dynamic_sites
+            .get(want)
+            .is_some_and(|offs| offs.contains(&(env.line_start + start))),
+    }
+}
+
+fn binding_entry(
+    code: &str,
+    before: &str,
+    env: &LineEnv<'_>,
+    param_hit: Option<(ParamScope, i32)>,
+) -> (Option<LocalEntry>, bool) {
+    match param_hit {
+        Some((ParamScope::UntilLine(end_line), _)) if end_line == env.line => (None, true),
+        Some((ParamScope::UntilLine(end_line), _)) => (
+            Some(LocalEntry {
+                depth: env.depth + 1,
+                until_line: Some(end_line),
+            }),
+            false,
+        ),
+        Some((ParamScope::Block, header_indent)) => (
+            Some(LocalEntry {
+                depth: if env.grammar == Grammar::Python {
+                    header_indent + 1
+                } else {
+                    env.depth + 1
+                },
+                until_line: None,
+            }),
+            false,
+        ),
+        None => {
+            let param = before.ends_with(['(', ',']) || (before.ends_with("mut") && env.depth == 0);
+            let target_depth = match env.grammar {
+                Grammar::Python => env.indent + i32::from(code.trim_start().starts_with("def ")),
+                _ if param => env.depth + 1,
+                _ => env.depth.max(1),
+            };
+            (
+                Some(LocalEntry {
+                    depth: target_depth,
+                    until_line: None,
+                }),
+                false,
+            )
+        }
+    }
+}
+
 fn symbol_line(
     code: &str,
     name: &str,
-    (case_exact, member_filter, line_tail, dynamic_sites, line_start): (
-        bool,
-        MemberFilter<'_>,
-        &LineTail,
-        &HashMap<String, HashSet<usize>>,
-        usize,
-    ),
-    (grammar, name_only, imp, depth, indent): (Grammar, bool, Option<K>, i32, i32),
+    env: LineEnv<'_>,
     spec: &RefScanSpec<'_>,
-    locals: &mut Vec<i32>,
+    locals: &mut Vec<LocalEntry>,
 ) -> Option<K> {
-    let (mut best, mut bound) = (None, None);
-    for (start, end) in find_words(code, name, case_exact) {
+    let (mut best, mut bound, mut line_shadowed) = (None, None, false);
+    for (start, end) in find_words(code, name, env.case_exact) {
         let (before, after) = (code[..start].trim_end(), code[end..].trim_start());
-        match member_filter {
-            MemberFilter::Any => {}
-            MemberFilter::Receiver(want) => {
-                if dot_receiver_before(before, line_tail) != Some(want) {
-                    continue;
-                }
-            }
-            MemberFilter::DynamicSpelling(want) => {
-                if !dynamic_sites
-                    .get(want)
-                    .is_some_and(|offs| offs.contains(&(line_start + start)))
-                {
-                    continue;
-                }
-            }
+        if !matches_member_filter(&env, before, start) {
+            continue;
         }
-        if let Some(kind) = imp {
-            if !bad_qual(before, name_only, spec.expected_qualifiers) {
+        if let Some(kind) = env.imp {
+            if !bad_qual(
+                code,
+                start,
+                before,
+                spec.expected_qualifiers,
+                env.grammar,
+                env.impl_tracker,
+                env.depth,
+            ) {
                 best = pick(best, kind);
             }
             continue;
         }
         let prev = prev_ident(before);
         if kw(DECL_KW, prev) {
+            if env.depth > 0 {
+                bound = Some(LocalEntry {
+                    depth: env.depth,
+                    until_line: None,
+                });
+            }
             continue;
         }
         let colon = after.starts_with(':')
             && !after.starts_with("::")
             && !before.ends_with(['?', '>', '<', '=', '+', '-', '*', '/', '&', '|'])
             && !kw(EXPR_KW, prev);
-        if colon || (kw(BIND_KW, prev) && after.starts_with(['=', ':', ';', ','])) {
-            let param = before.ends_with(['(', ',']) || (before.ends_with("mut") && depth == 0);
-            bound = Some(match grammar {
-                Grammar::Python => indent + i32::from(code.trim_start().starts_with("def ")),
-                _ if param => depth + 1,
-                _ => depth.max(1),
-            });
+        let param_hit = env
+            .ctx
+            .param_sites
+            .get(&(env.line_start + start))
+            .copied()
+            .or_else(|| single_arrow_param(code, start, before, after, env.grammar, env.line));
+        if colon
+            || param_hit.is_some()
+            || (kw(BIND_KW, prev) && after.starts_with(['=', ':', ';', ',']))
+        {
+            let (entry, same_line) = binding_entry(code, before, &env, param_hit);
+            bound = entry.or(bound);
+            line_shadowed |= same_line;
             continue;
         }
-        let sh = !locals.is_empty() || bound.is_some();
         let use_before = if before.is_empty()
-            && (matches!(member_filter, MemberFilter::DynamicSpelling(_))
-                || (matches!(member_filter, MemberFilter::Receiver(_))
-                    && line_tail.dot_receiver.is_some()))
+            && (matches!(env.member_filter, MemberFilter::DynamicSpelling(_))
+                || (matches!(
+                    env.member_filter,
+                    MemberFilter::Receiver(_) | MemberFilter::Namespace(_)
+                ) && env.line_tail.dot_receiver.is_some()))
         {
             "."
         } else {
             before
         };
-        let verified_member = !matches!(member_filter, MemberFilter::Any);
-        if let Some(k) = classify_use(
+        let site = UseSite {
+            code,
+            start,
             name,
-            use_before,
+            before: use_before,
             after,
             prev,
-            (grammar, name_only, sh, verified_member),
-            spec,
-        ) {
+            shadowed: !locals.is_empty() || bound.is_some() || line_shadowed,
+            verified_member: !matches!(env.member_filter, MemberFilter::Any),
+        };
+        if let Some(k) = classify_use(&site, &env, spec) {
             best = pick(best, k);
         }
     }
@@ -261,17 +370,20 @@ fn import_state(line: &str, block: &mut Option<(K, i32)>) -> Option<K> {
     started
 }
 
-fn classify_use(
-    name: &str,
-    before: &str,
-    after: &str,
-    prev: &str,
-    (grammar, name_only, shadowed, verified_member): (Grammar, bool, bool, bool),
-    spec: &RefScanSpec<'_>,
-) -> Option<K> {
-    let call = after.starts_with('(') || after.starts_with("::<") || after.starts_with("!(");
-    if before.ends_with("::") {
-        let ok = !bad_qual(before, name_only, spec.expected_qualifiers);
+fn classify_use(site: &UseSite<'_>, env: &LineEnv<'_>, spec: &RefScanSpec<'_>) -> Option<K> {
+    let call = site.after.starts_with('(')
+        || site.after.starts_with("::<")
+        || site.after.starts_with("!(");
+    if site.before.ends_with("::") {
+        let ok = !bad_qual(
+            site.code,
+            site.start,
+            site.before,
+            spec.expected_qualifiers,
+            env.grammar,
+            env.impl_tracker,
+            env.depth,
+        );
         return ok.then_some(if call {
             K::Call
         } else if spec.profile == TargetProfile::Type {
@@ -280,55 +392,69 @@ fn classify_use(
             K::ValueUse
         });
     }
-    if before.ends_with('.') && !before.ends_with("..") {
-        let recv = prev_ident(before.trim_end_matches('.').trim_end());
+    if site.before.ends_with('.') && !site.before.ends_with("..") {
+        let recv = prev_ident(site.before.trim_end_matches('.').trim_end());
         return match (call, spec.profile) {
-            (true, TargetProfile::Callable(true)) if grammar == Grammar::Rust => None,
+            (true, TargetProfile::Callable(true)) if env.grammar == Grammar::Rust => None,
             (true, _) => Some(K::Call),
-            (false, TargetProfile::Callable(_)) => (verified_member
+            (false, TargetProfile::Callable(_)) => (site.verified_member
                 || spec.expected_qualifiers.contains(&norm_segment(recv)))
             .then_some(K::ValueUse),
             _ => Some(K::ValueUse),
         };
     }
     if call {
-        return Some(K::Call);
+        return (!site.shadowed).then_some(K::Call);
     }
     match spec.profile {
         TargetProfile::Callable(_) => {
-            (!(after.starts_with('.') || shadowed || name_only)).then_some(K::ValueUse)
+            (!(site.after.starts_with('.') || site.shadowed || env.name_only))
+                .then_some(K::ValueUse)
         }
         TargetProfile::Type
-            if !name.bytes().any(|b| b.is_ascii_uppercase()) && after.starts_with('.') =>
+            if !site.name.bytes().any(|b| b.is_ascii_uppercase())
+                && site.after.starts_with('.') =>
         {
             None
         }
         TargetProfile::Type => {
-            let ty = name.bytes().any(|b| b.is_ascii_uppercase())
-                || before.ends_with([':', '<'])
-                || before.ends_with("->")
-                || kw(TYPE_KW, prev)
-                || after.starts_with("::")
-                || after.starts_with(['<', '{']);
+            let ty = site.name.bytes().any(|b| b.is_ascii_uppercase())
+                || site.before.ends_with([':', '<'])
+                || site.before.ends_with("->")
+                || kw(TYPE_KW, site.prev)
+                || site.after.starts_with("::")
+                || site.after.starts_with(['<', '{']);
             Some(if ty { K::TypeUse } else { K::ValueUse })
         }
         TargetProfile::Value | TargetProfile::File => {
-            (!(shadowed && name_only)).then_some(K::ValueUse)
+            (!(site.shadowed && env.name_only)).then_some(K::ValueUse)
         }
     }
 }
 
-fn bad_qual(before: &str, name_only: bool, expected: &HashSet<String>) -> bool {
-    let Some(p) = before
-        .strip_suffix("::")
-        .filter(|_| name_only && !expected.is_empty())
-    else {
+fn bad_qual(
+    code: &str,
+    start: usize,
+    before: &str,
+    expected: &HashSet<String>,
+    grammar: Grammar,
+    impl_tracker: &ImplTracker,
+    depth: i32,
+) -> bool {
+    let Some(p) = before.strip_suffix("::").filter(|_| !expected.is_empty()) else {
         return false;
     };
     let q = prev_ident(p.trim_end());
-    !q.is_empty()
-        && !matches!(q, "self" | "Self" | "super" | "crate")
-        && !expected.contains(&norm_segment(q))
+    if q.is_empty() || matches!(q, "self" | "super" | "crate") {
+        return false;
+    }
+    if q == "Self" {
+        if grammar == Grammar::Rust {
+            return !impl_tracker.self_matches_at(code, start, depth, expected);
+        }
+        return false;
+    }
+    !expected.contains(&norm_segment(q))
 }
 
 fn pick(cur: Option<K>, next: K) -> Option<K> {
@@ -339,61 +465,4 @@ fn pick(cur: Option<K>, next: K) -> Option<K> {
 
 fn kw(list: &str, w: &str) -> bool {
     !w.is_empty() && list.split(' ').any(|k| k == w)
-}
-
-fn prev_ident(text: &str) -> &str {
-    let id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let at = text
-        .char_indices()
-        .rev()
-        .find(|(_, c)| !id(*c))
-        .map_or(0, |(i, c)| i + c.len_utf8());
-    &text[at..]
-}
-
-#[derive(Default)]
-struct LineTail {
-    dot_receiver: Option<String>,
-    end_ident: Option<String>,
-}
-
-impl LineTail {
-    fn update(&mut self, code: &str) {
-        let trimmed = code.trim_end();
-        if trimmed.is_empty() {
-            return;
-        }
-        if let Some(after_dot) = trimmed.strip_suffix('.').filter(|p| !p.ends_with('.')) {
-            let prefix = after_dot.trim_end();
-            let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
-            let recv = if prefix.is_empty() {
-                self.end_ident.as_deref().unwrap_or("")
-            } else {
-                prev_ident(prefix)
-            };
-            self.dot_receiver = Some(recv.to_owned());
-            self.end_ident = None;
-        } else {
-            self.dot_receiver = None;
-            let prefix = trimmed.strip_suffix('?').unwrap_or(trimmed).trim_end();
-            let ident = prev_ident(prefix);
-            self.end_ident = (!ident.is_empty()).then(|| ident.to_owned());
-        }
-    }
-}
-
-fn dot_receiver_before<'a>(before: &'a str, tail: &'a LineTail) -> Option<&'a str> {
-    if let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) {
-        let prefix = after_dot.trim_end();
-        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
-        Some(if prefix.is_empty() {
-            tail.end_ident.as_deref().unwrap_or("")
-        } else {
-            prev_ident(prefix)
-        })
-    } else if before.is_empty() {
-        tail.dot_receiver.as_deref()
-    } else {
-        None
-    }
 }

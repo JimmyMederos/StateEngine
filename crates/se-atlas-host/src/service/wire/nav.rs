@@ -269,58 +269,8 @@ pub(crate) fn impact(
         Ok(found) => found,
         Err(answer) => return Ok(answer),
     };
-    let defining = found.files.first().map(|file| file.path.clone());
-    let site = |path: &str, fresh: SnapshotFreshness| pointer(path, None, None, fresh);
-    let hop =
-        |path: &str, fresh: SnapshotFreshness, accuracy: Accuracy| -> Result<Vec<FileImpactHop>> {
-            let Some(defining) = &defining else {
-                return Ok(Vec::new());
-            };
-            Ok(vec![FileImpactHop {
-                from: file_id(defining),
-                to: file_id(path),
-                site: site(path, fresh)?,
-                start_byte: 0,
-                end_byte: 0,
-                accuracy,
-            }])
-        };
-    let mut dropped = 0u64;
-    let mut dependents = Vec::new();
-    for caller in &found.callers.items {
-        let accuracy = match caller.via {
-            CallerVia::NameOnly if !query.include_name_only => continue,
-            CallerVia::NameOnly => Accuracy::NameOnly,
-            // File-level import edges, never a resolved import of the symbol.
-            CallerVia::Imports | CallerVia::Dependent => Accuracy::ImportedFile,
-        };
-        let Some(fresh) = freshness(dirty, &caller.path) else {
-            dropped += 1;
-            continue;
-        };
-        let hops = hop(&caller.path, fresh, accuracy)?;
-        dependents.push(dependent(site(&caller.path, fresh)?, hops));
-    }
-    let mut tests = Vec::new();
-    for test in &found.tests.items {
-        let name_only = matches!(test.how, None | Some(CoverHow::Name));
-        if name_only && !query.include_name_only {
-            continue;
-        }
-        let Some(fresh) = freshness(dirty, &test.path) else {
-            dropped += 1;
-            continue;
-        };
-        // A defining file's own inline tests are zero hops from it.
-        let hops = match test.how {
-            Some(CoverHow::Inline) => Vec::new(),
-            None | Some(CoverHow::Name) => hop(&test.path, fresh, Accuracy::NameOnly)?,
-            Some(CoverHow::Import | CoverHow::SamePackage) => {
-                hop(&test.path, fresh, Accuracy::ImportedFile)?
-            }
-        };
-        tests.push(dependent(site(&test.path, fresh)?, hops));
-    }
+    let (dependents, tests, dropped) =
+        collect_impact_nodes(&found, dirty, query.include_name_only)?;
     // Every visibility is a candidate; only core's check makes a hit.
     let mut targets: Vec<(&str, Vec<u8>)> = found
         .files
@@ -351,6 +301,103 @@ pub(crate) fn impact(
     value.complete =
         value.omitted_frontier == 0 && value.frontier_count_complete && !found.definitions_capped;
     checked(answer(&index, Read::Present { value }), query.budget)
+}
+
+fn collect_impact_nodes(
+    found: &se_atlas::query::impact::Impact,
+    dirty: &Dirty,
+    include_name_only: bool,
+) -> Result<(Vec<Dependent>, Vec<Dependent>, u64)> {
+    let defining = found.files.first().map(|file| file.path.as_str());
+    let mut dropped = 0u64;
+    let mut dependents = Vec::new();
+    for caller in &found.callers.items {
+        let accuracy = match caller.via {
+            CallerVia::NameOnly if !include_name_only => continue,
+            CallerVia::NameOnly => Accuracy::NameOnly,
+            CallerVia::Imports | CallerVia::Dependent => Accuracy::ImportedFile,
+        };
+        let Some(fresh) = freshness(dirty, &caller.path) else {
+            dropped += 1;
+            continue;
+        };
+        let hops = hops_for(
+            defining,
+            dirty,
+            &caller.path,
+            &caller.chain,
+            fresh,
+            accuracy,
+        )?;
+        dependents.push(dependent(pointer(&caller.path, None, None, fresh)?, hops));
+    }
+    let mut tests = Vec::new();
+    for test in &found.tests.items {
+        if matches!(test.how, None | Some(CoverHow::Name)) && !include_name_only {
+            continue;
+        }
+        let Some(fresh) = freshness(dirty, &test.path) else {
+            dropped += 1;
+            continue;
+        };
+        let hops = match test.how {
+            Some(CoverHow::Inline) => Vec::new(),
+            None | Some(CoverHow::Name) => hops_for(
+                defining,
+                dirty,
+                &test.path,
+                &test.chain,
+                fresh,
+                Accuracy::NameOnly,
+            )?,
+            Some(CoverHow::Import | CoverHow::SamePackage) => hops_for(
+                defining,
+                dirty,
+                &test.path,
+                &test.chain,
+                fresh,
+                Accuracy::ImportedFile,
+            )?,
+        };
+        tests.push(dependent(pointer(&test.path, None, None, fresh)?, hops));
+    }
+    Ok((dependents, tests, dropped))
+}
+
+fn hops_for(
+    defining: Option<&str>,
+    dirty: &Dirty,
+    path: &str,
+    chain: &[String],
+    fresh: SnapshotFreshness,
+    accuracy: Accuracy,
+) -> Result<Vec<FileImpactHop>> {
+    if chain.len() >= 2 {
+        let mut out = Vec::with_capacity(chain.len() - 1);
+        for pair in chain.windows(2) {
+            let to_fresh = freshness(dirty, &pair[1]).unwrap_or(SnapshotFreshness::Stale);
+            out.push(FileImpactHop {
+                from: file_id(&pair[0]),
+                to: file_id(&pair[1]),
+                site: pointer(&pair[1], None, None, to_fresh)?,
+                start_byte: 0,
+                end_byte: 0,
+                accuracy,
+            });
+        }
+        return Ok(out);
+    }
+    let Some(defining) = defining else {
+        return Ok(Vec::new());
+    };
+    Ok(vec![FileImpactHop {
+        from: file_id(defining),
+        to: file_id(path),
+        site: pointer(path, None, None, fresh)?,
+        start_byte: 0,
+        end_byte: 0,
+        accuracy,
+    }])
 }
 
 fn dependent(pointer: CodePointer, file_hops: Vec<FileImpactHop>) -> Dependent {
@@ -415,5 +462,42 @@ fn note_refs_coverage(index: &mut IndexSummary, refs: &se_atlas::query::refs::Re
     }
     if pending {
         index.note(CoverageReason::StaleSnapshot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::dirty::DirtyPath;
+
+    #[test]
+    fn removed_intermediate_hop_does_not_inherit_final_caller_freshness() -> Result<()> {
+        let dirty = Dirty {
+            paths: vec![DirtyPath {
+                path: "src/barrel.ts".to_owned(),
+                change: Change::Removed,
+                serial: 1,
+            }],
+            overflowed: false,
+        };
+        let chain = vec![
+            "src/greet.ts".to_owned(),
+            "src/barrel.ts".to_owned(),
+            "src/consumer.ts".to_owned(),
+        ];
+        let hops = hops_for(
+            Some("src/greet.ts"),
+            &dirty,
+            "src/consumer.ts",
+            &chain,
+            SnapshotFreshness::Current,
+            Accuracy::ImportedFile,
+        )?;
+        assert_eq!(hops.len(), 2);
+        assert_eq!(hops[0].site.path.as_str(), "src/barrel.ts");
+        assert_eq!(hops[0].site.freshness, SnapshotFreshness::Stale);
+        assert_eq!(hops[1].site.path.as_str(), "src/consumer.ts");
+        assert_eq!(hops[1].site.freshness, SnapshotFreshness::Current);
+        Ok(())
     }
 }
