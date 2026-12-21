@@ -182,8 +182,8 @@ impl AdmissionContext {
                         self.owner_handshake(&mut phase, pending, OwnerInventoryMode::ReadOnly)
                     }
                     PresentedAuthority::Session(secret) => {
-                        // A connection keeps its native peer, so this one
-                        // check covers every call it carries.
+                        // Reject cross-agent handshakes up front; each call
+                        // also rechecks through `managed_session`.
                         self.managed_session(&mut phase, pending.peer(), secret)?;
                         Ok(ConnectionGrant::empty())
                     }
