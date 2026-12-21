@@ -71,9 +71,14 @@ pub(super) fn command(text: &str) -> Option<Command> {
         "grep" => Some(Program::Grep),
         _ => None,
     };
-    let filter = |word: &Word| search.is_some_and(|program| program.filter_glob(word));
-    if primary.iter().any(|word| word.expanded && !filter(word)) {
-        return None;
+    // After `--` every word is a pattern or a path, however it is spelled.
+    let mut options_end = false;
+    for word in primary {
+        options_end |= word.text == "--";
+        let filter = !options_end && search.is_some_and(|program| program.filter_glob(word));
+        if word.expanded && !filter {
+            return None;
+        }
     }
     let path = match program.text.as_str() {
         "rg" => return pattern(arguments, Program::Ripgrep),

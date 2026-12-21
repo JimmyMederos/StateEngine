@@ -172,6 +172,17 @@ fn filter_globs_and_alternation_classify_while_expansion_still_refuses() {
     assert_eq!(symbol("rg --glob=*.rs alpha").as_deref(), Some("alpha"));
     assert_eq!(symbol("grep -E 'alpha|beta' src").as_deref(), Some("alpha"));
     assert_eq!(symbol("rg '(^alpha$|beta)'").as_deref(), Some("alpha"));
+    assert_eq!(symbol("rg 'alpha|beta'").as_deref(), Some("alpha"));
+    // A group around part of the pattern leaves only pieces of names.
+    for partial in [
+        "foo(bar|baz)",
+        "(foo|bar)baz",
+        "(foo)|(bar)",
+        "(foo|bar",
+        "foo|bar)",
+    ] {
+        assert_eq!(symbol(&format!("rg '{partial}'")), None, "{partial}");
+    }
     // Basic grep reads `|` literally, so `alpha|beta` names no identifier.
     assert_eq!(symbol("grep 'alpha|beta' src"), None);
     assert_eq!(symbol("grep -E -F 'alpha|beta'"), None);
@@ -183,5 +194,17 @@ fn filter_globs_and_alternation_classify_while_expansion_still_refuses() {
         "grep --regexp=* alpha",
     ] {
         assert_eq!(symbol(refused), None, "{refused}");
+    }
+}
+
+#[test]
+fn a_filter_glob_after_the_options_end_refuses() {
+    assert!(shell::command("grep --include=*.rs -- alpha src").is_some());
+    for refused in [
+        "grep -- --include=*.rs src",
+        "grep alpha -- --include=*.rs",
+        "rg -- --glob=*.rs",
+    ] {
+        assert!(shell::command(refused).is_none(), "{refused}");
     }
 }

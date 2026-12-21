@@ -335,6 +335,16 @@ pub(crate) fn read_masked_lines_with<T>(
     FileRead::Done { bytes, partial }
 }
 
+/// Source `bytes` of `path` with comments and strings masked, line for line,
+/// or `None` when they look binary.
+pub(crate) fn masked_code(path: &str, bytes: &[u8]) -> Option<String> {
+    if bytes[..bytes.len().min(8 * 1024)].contains(&0) {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
+    Some(lex::mask_for(Grammar::detect(path), &raw))
+}
+
 /// The trimmed text of a line as shown in a hit.
 pub fn hit_text(line: &str) -> String {
     char_prefix(line.trim(), TEXT_BYTES).to_owned()

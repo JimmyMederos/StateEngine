@@ -650,13 +650,10 @@ pub fn compact(
         }
         AnyOutput::AtlasInspect(value) => inspect(&value.value, max_bytes, surface)?,
         AnyOutput::AtlasRefs(value) => render::refs(&value.value.answer, max_bytes, surface)?,
-        AnyOutput::AtlasImpact(value) => {
-            let scope = value.value.diff.as_ref().map(render::diff_scope);
-            let scope = scope.unwrap_or_default();
-            let room = max_bytes.saturating_sub(scope.len());
-            let body = render::impact(&value.value.answer, room, surface)?;
-            scope + &body
-        }
+        AnyOutput::AtlasImpact(value) => match &value.value.diff {
+            Some(scope) => render::diff_impact(&value.value.answer, scope, max_bytes, surface)?,
+            None => render::impact(&value.value.answer, max_bytes, surface)?,
+        },
         AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,

@@ -10,11 +10,14 @@ use super::{
 };
 use crate::index::{
     Result,
-    custody::IndexSourceRoot,
+    custody::{GuardedRead, IndexSourceRoot},
     extract::find_words,
     store::{ReadSnapshot, Reader},
 };
-use crate::search::{Budget, FileRead, confirm::read_masked_lines};
+use crate::search::{
+    Budget, FileRead,
+    confirm::{masked_code, read_masked_lines},
+};
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
@@ -225,50 +228,78 @@ pub const SAME_FILE_CALLERS: usize = 5;
 pub struct SameFileCallers {
     /// Enclosing declarations, in file order, at most [`SAME_FILE_CALLERS`].
     pub names: Vec<String>,
-    /// False when the file was not read whole, was unreadable, or more
-    /// callers exist than are named.
+    /// False when the file was not read whole, was unreadable or edited since
+    /// it was indexed, or more callers exist than are named.
     pub complete: bool,
 }
 
-/// The declarations in `symbol`'s defining file that name it outside its
-/// own span, for an edit-time hint. Reads that one file through custody
-/// with comments and strings masked; never past `deadline`.
+/// The declarations that name a symbol in its own file, outside every one of
+/// its `definitions` there (a type and its impl blocks are one symbol), for
+/// an edit-time hint. Reads that one file through custody with comments and
+/// strings masked, only while it is the very revision the index took the
+/// definitions' lines from: lines moved by an edit not yet indexed would name
+/// the wrong declarations. Stops at `deadline` or once more callers exist
+/// than are named.
 pub fn same_file_callers(
     reader: &Reader,
     root: &IndexSourceRoot,
-    symbol: &SymbolRef,
+    definitions: &[SymbolRef],
     deadline: Instant,
 ) -> Result<SameFileCallers> {
-    if Instant::now() >= deadline {
+    let expired = || Instant::now() >= deadline;
+    let Some(symbol) = definitions.first().filter(|_| !expired()) else {
+        return Ok(SameFileCallers::default());
+    };
+    let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&symbol.file.path) else {
+        return Ok(SameFileCallers::default());
+    };
+    let live = *blake3::hash(&file.bytes).as_bytes();
+    let snapshot = reader.snapshot()?;
+    // The index may have moved on since `definitions` were read, so the
+    // spans below must be of the same revision too.
+    if live != symbol.revision || !holds_revision(&snapshot, symbol.file.id, &live)? {
         return Ok(SameFileCallers::default());
     }
-    let symbols = file_symbols(&reader.snapshot()?, symbol.file.id)?;
-    let (mut names, mut seen, mut more) = (Vec::new(), HashSet::new(), false);
-    let read = read_masked_lines(root, &symbol.file.path, false, |_, line, _, code, _| {
-        let own = (symbol.line..=symbol.end_line).contains(&line);
-        if own || find_words(code, &symbol.name, true).is_empty() {
-            return false;
+    let symbols = file_symbols(&snapshot, symbol.file.id)?;
+    let own: Vec<&SymbolRef> = definitions
+        .iter()
+        .filter(|definition| definition.file.id == symbol.file.id)
+        .collect();
+    let mut seen: HashSet<i64> = own.iter().map(|definition| definition.id).collect();
+    let Some(code) = masked_code(&symbol.file.path, &file.bytes) else {
+        return Ok(SameFileCallers::default());
+    };
+    let mut found = SameFileCallers {
+        names: Vec::new(),
+        complete: !file.prefix_only,
+    };
+    for (line, text) in (1u32..).zip(code.lines()) {
+        if line % 256 == 1 && expired() {
+            found.complete = false;
+            break;
+        }
+        if own.iter().any(|d| (d.line..=d.end_line).contains(&line))
+            || find_words(text, &symbol.name, true).is_empty()
+        {
+            continue;
         }
         if let Some(caller) = tightest_enclosing(&symbols, line)
-            && caller.id != symbol.id
             && seen.insert(caller.id)
         {
-            if names.len() < SAME_FILE_CALLERS {
-                names.push(caller.name.clone());
-            } else {
-                more = true;
+            if found.names.len() == SAME_FILE_CALLERS {
+                found.complete = false;
+                break;
             }
+            found.names.push(caller.name.clone());
         }
-        false
-    });
-    let whole = match read {
-        FileRead::Done { partial, .. } => !partial,
-        FileRead::Absent | FileRead::Refused | FileRead::Failed => {
-            return Ok(SameFileCallers::default());
-        }
-    };
-    Ok(SameFileCallers {
-        names,
-        complete: whole && !more && Instant::now() < deadline,
-    })
+    }
+    Ok(found)
+}
+
+/// Whether the index holds exactly this revision of a file.
+fn holds_revision(snapshot: &ReadSnapshot<'_>, file: i64, revision: &[u8; 32]) -> Result<bool> {
+    Ok(snapshot
+        .connection()
+        .prepare_cached("SELECT 1 FROM files WHERE id=?1 AND hash=?2")?
+        .exists(rusqlite::params![file, revision.as_slice()])?)
 }

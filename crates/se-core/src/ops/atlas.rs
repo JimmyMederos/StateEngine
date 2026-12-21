@@ -230,11 +230,11 @@ impl AtlasImpact {
                 }))
             }
             (None, Some(_)) => Err(SeError::invalid(
-                "Atlas impact --diff with a cursor",
+                "Atlas impact diff with a cursor",
                 "one diff answer without a cursor; narrow it with depth 1 or a larger byte budget",
             )),
             (Some(_), Some(_)) => Err(SeError::invalid(
-                "Atlas impact target together with --diff",
+                "Atlas impact target together with diff",
                 "either a target or a diff base for the changed files, not both",
             )),
             (None, None) => Err(SeError::invalid(
@@ -261,8 +261,8 @@ fn diff_base(base: &str) -> Result<String> {
         || !base.chars().all(allowed)
     {
         return Err(SeError::invalid(
-            "Atlas impact --diff base",
-            "a non-empty branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths; omit the value for HEAD",
+            "Atlas impact diff base",
+            "a non-empty branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths; pass HEAD for the current commit",
         ));
     }
     Ok(base.to_owned())

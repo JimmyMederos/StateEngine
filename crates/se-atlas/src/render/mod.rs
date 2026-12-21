@@ -7,10 +7,11 @@ use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
 pub use inspect::{
     INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, diff_scope, focus, inspect,
-    map,
+    keep_nearby, map,
 };
 pub use pages::{
-    changes, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows, outline, refs,
+    changes, diff_impact, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows,
+    outline, refs,
 };
 use pointer::{extent, location, pointer};
 use se_types::{Read, code::*, terminal};

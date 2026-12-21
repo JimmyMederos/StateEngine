@@ -34,7 +34,9 @@ pub trait RecordCheck {
     fn hit(&self, pointer: &RecordPointer, query: Option<&QueryText>) -> Result<Read<RecordHit>>;
 }
 
-/// Index-only context for an edit hook naming a symbol.
+/// Context for a hook naming a symbol: from the index alone, except the
+/// same-file callers, which come from one guarded read of the defining file
+/// while it is still the indexed revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookSymbol {
     pub name: String,
@@ -42,8 +44,8 @@ pub struct HookSymbol {
     pub line: u32,
     /// Files importing the defining file and holding the name.
     pub callers: Vec<String>,
-    /// Declarations in the defining file whose code names it, and whether
-    /// that list is every one of them.
+    /// Declarations in the defining file whose code names it, outside its own
+    /// definitions, and whether that list is every one of them.
     pub local_callers: Vec<String>,
     pub local_complete: bool,
     /// Records the viewer may read that mention the symbol or its file.
@@ -210,10 +212,17 @@ impl Root {
                     return Ok(None);
                 };
                 let local = match source {
-                    Some(source) => {
-                        se_atlas::query::same_file_callers(reader, source, symbol, hook.deadline)?
+                    // A capped list may leave out some of the symbol's own
+                    // impl blocks, which would then read as its callers.
+                    Some(source) if !found.definitions_capped => {
+                        se_atlas::query::same_file_callers(
+                            reader,
+                            source,
+                            &found.definitions,
+                            hook.deadline,
+                        )?
                     }
-                    None => se_atlas::query::SameFileCallers::default(),
+                    Some(_) | None => se_atlas::query::SameFileCallers::default(),
                 };
                 Ok(Some(HookSymbol {
                     name: symbol.name.clone(),

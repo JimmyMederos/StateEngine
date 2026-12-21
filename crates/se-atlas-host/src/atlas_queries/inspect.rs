@@ -16,7 +16,7 @@ use se_atlas::{
     render::{self, INSPECT_HEADING, INSPECT_SINGLE_RESERVE},
 };
 use se_core::ops::{AtlasInspect, AtlasInspectOutput};
-use se_types::code::*;
+use se_types::{Read, code::*};
 
 /// Definitions a disambiguation list names at most.
 const CANDIDATES: usize = 12;
@@ -27,6 +27,9 @@ const SIG_BYTES: usize = 512;
 /// Sections are fitted with the CLI's hints, the longer spelling, so a
 /// fitted section renders on either surface.
 const CLI: render::Surface = render::Surface::Cli;
+/// Declarations read to find a definition's neighbours: within
+/// [`ATLAS_MAX_BYTES`] of JSON, and past the page an outline section shows.
+const NEARBY_SCAN: u16 = 600;
 
 pub(super) fn inspect(
     engine: &Root,
@@ -79,6 +82,18 @@ pub(super) fn inspect(
         Ok(path) => {
             let path = RelativePath::new(path)?;
             let outline = queries.answers(InspectSection::Outline).then(|| {
+                // Compact text lists only a definition's neighbours, however
+                // far down the file it is, so the whole outline's size and
+                // page never decide which declarations those are.
+                if let (Some(InspectFocus::Definition(at)), Some(_)) = (&focus, max) {
+                    let mut query = queries.outline(path.clone(), NEARBY_SCAN);
+                    query.budget.max_bytes = ATLAS_MAX_BYTES;
+                    let mut answer = engine.outline(&query, records)?;
+                    if let Read::Present { value } = &mut answer.data {
+                        render::keep_nearby(value, at.candidate.lines, outline_limit.into());
+                    }
+                    return Ok(answer);
+                }
                 fitted(
                     outline_limit,
                     |limit| engine.outline(&queries.outline(path.clone(), limit), records),

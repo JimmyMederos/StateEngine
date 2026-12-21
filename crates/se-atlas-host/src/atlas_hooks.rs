@@ -36,8 +36,11 @@ pub fn owner_augment<R: Snapshot>(
     })
 }
 
-/// Index-only context for the target; never starts a build or reads source.
-/// Store reads are interrupted at `end`, and a cold build is never scanned.
+/// Context for the target from the index; never starts a build. The one source
+/// read is a symbol's defining file, through custody and only while it is the
+/// indexed revision, to name its same-file callers. Store reads are
+/// interrupted at `end`, that file's scan stops there too, and a cold build is
+/// never scanned.
 fn augment_v5<R: Snapshot>(
     owner: &AtlasOwnerPort,
     ticket: Option<RecordFeedTicket>,
@@ -263,7 +266,9 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
 
 /// The identifier a search pattern looks for: the pattern itself, or in an
 /// extended regular expression the first alternative of `a|b` that is a
-/// plain identifier, with `^`, `$`, `\b` anchors and one group trimmed.
+/// plain identifier, with `^`, `$`, `\b` anchors and one group around the
+/// whole pattern trimmed. A group around part of it makes each alternative
+/// only a piece of what is searched for, so any other parenthesis refuses.
 fn identifier(pattern: &str, extended: bool) -> Option<String> {
     let plain = |text: &str| {
         let first = text.chars().next()?;
@@ -274,8 +279,13 @@ fn identifier(pattern: &str, extended: bool) -> Option<String> {
     if !extended || !pattern.contains('|') {
         return Some(pattern.to_owned());
     }
-    let pattern = pattern.strip_prefix('(').unwrap_or(pattern);
-    let pattern = pattern.strip_suffix(')').unwrap_or(pattern);
+    let pattern = pattern
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .unwrap_or(pattern);
+    if pattern.contains(['(', ')']) {
+        return None;
+    }
     pattern.split('|').find_map(|alternative| {
         let mut text = alternative.trim_start_matches('^').trim_end_matches('$');
         text = text.strip_prefix("\\b").unwrap_or(text);

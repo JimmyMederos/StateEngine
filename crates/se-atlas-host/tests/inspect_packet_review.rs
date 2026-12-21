@@ -851,3 +851,34 @@ fn inspect_outline_limit_fails_require_complete() -> TestResult {
     assert_eq!(output.atlas_exit(true), Some(2));
     live.stop(STOP_TIMEOUT)
 }
+
+#[test]
+fn a_definition_deep_in_a_long_file_still_lists_its_neighbours() -> TestResult {
+    let mut deep = String::new();
+    for n in 0..150 {
+        let _ = writeln!(deep, "pub fn declared_{n:03}() -> u32 {{ {n} }}");
+    }
+    let mut live = LiveRoot::start("inspect-nearby-deep", &[("src/deep.rs", deep.as_str())])?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let input = inspect_input("declared_120", AtlasFormat::Compact)?;
+    let output = run(&live, AtlasRead::Inspect(input))?;
+    let AnyOutput::AtlasInspect(packet) = &output else {
+        return Err("not an inspect answer".into());
+    };
+    // The answer still carries no more than one outline page.
+    let outline = packet.value.outline.as_ref().ok_or("no outline")?;
+    assert!(
+        matches!(&outline.data, Read::Present { value } if value.symbols.len() <= 60 && !value.complete),
+        "{outline:?}"
+    );
+    let rendered = text(output, Surface::Tool)?;
+    let nearby = rendered
+        .split("# nearby declarations\n")
+        .nth(1)
+        .ok_or("no nearby declarations")?;
+    for near in [117, 118, 119, 121, 122, 123] {
+        assert!(nearby.contains(&format!("declared_{near}\n")), "{rendered}");
+    }
+    assert!(!nearby.contains("declared_000\n"), "{rendered}");
+    live.stop(STOP_TIMEOUT)
+}

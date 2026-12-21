@@ -9,7 +9,7 @@ fn record(value: &RecordHit) -> String {
         escape(&value.line)
     )
 }
-fn coverage(value: &FileCoverage) -> String {
+pub(super) fn coverage(value: &FileCoverage) -> String {
     match value {
         FileCoverage::Indexed => "indexed".into(),
         FileCoverage::Partial { reasons } => format!("partial: {reasons:?}"),
@@ -124,7 +124,22 @@ pub fn refs(
     )
 }
 pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> AtlasResult<String> {
-    let fit = Fit { max, surface };
+    impact_page(answer, Fit { max, surface }, true)
+}
+/// The combined impact of a diff: the changed paths, then what they reach.
+pub fn diff_impact(
+    answer: &Answer<Read<Impact>>,
+    scope: &DiffScope,
+    max: usize,
+    surface: Surface,
+) -> AtlasResult<String> {
+    let head = diff_scope(scope);
+    let max = max.saturating_sub(head.len());
+    let body = impact_page(answer, Fit { max, surface }, !scope.paths.is_empty())?;
+    Ok(head + &body)
+}
+/// `targeted` is false when a diff changed nothing, so no target was walked.
+fn impact_page(answer: &Answer<Read<Impact>>, fit: Fit, targeted: bool) -> AtlasResult<String> {
     let mut output = String::new();
     let value = match available(&answer.data) {
         Ok(value) => value,
@@ -183,7 +198,7 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> At
     }
     // A complete walk that reached no test says so: checked and empty is a
     // fact, distinct from a walk cut short, which stays marked partial.
-    if value.tests.is_empty() && covered(answer, value) {
+    if targeted && value.tests.is_empty() && covered(answer, value) {
         output.push_str("tests: none reach this target\n");
     }
     finish(
@@ -194,13 +209,16 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> At
         fit,
     )
 }
-/// Whether an impact answer walked everything it could reach.
+/// Whether an impact answer walked everything it could reach, in one
+/// snapshot of an index that holds every file.
 fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {
     value.complete
         && value.frontier_count_complete
         && value.omitted_frontier == 0
         && value.next.is_none()
-        && matches!(answer.index.state, IndexState::Current)
+        && !answer.snapshot_advanced
+        && !answer.epoch_retired
+        && answer.index.negative_complete()
         && answer.index.coverage.reasons.is_empty()
 }
 /// Trim an impact answer until [`impact`] renders it in `max` bytes, the way
