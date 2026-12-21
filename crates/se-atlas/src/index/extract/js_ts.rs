@@ -254,7 +254,11 @@ pub(crate) fn js_dynamic_calls<'t>(raw: &'t str, masked: &str) -> Vec<DynamicCal
         for (at, _) in masked.match_indices(call) {
             let prev_b = at.checked_sub(1).map(|p| bytes[p]);
             let next_b = bytes.get(at + call.len()).copied();
-            if prev_b.is_some_and(ident) || next_b.is_some_and(ident) {
+            if prev_b.is_some_and(|b| ident(b) || b == b'#') || next_b.is_some_and(ident) {
+                continue;
+            }
+            let before = masked[..at].trim_end();
+            if (before.ends_with('.') && !before.ends_with("..")) || before.ends_with('#') {
                 continue;
             }
             let rest = &masked[at + call.len()..];
@@ -293,6 +297,7 @@ fn parse_js_dynamic_binding(
 ) -> (ReexportSpec, Option<usize>) {
     let mut spec = ReexportSpec::default();
     let Some(close_call) = matching_close_paren(masked, after_quote) else {
+        spec.import_wildcard = true;
         return (spec, None);
     };
     let mut before = masked[..call_at].trim_end();
@@ -327,12 +332,14 @@ fn parse_js_dynamic_binding(
         return (spec, Some(offset));
     }
     if closed != grouping_parens || masked[pos..].starts_with(['.', '?', '(', '[']) {
+        spec.import_wildcard = true;
         return (spec, None);
     }
     let Some(lhs) = before
         .strip_suffix('=')
         .filter(|p| !p.ends_with(['=', '!', '<', '>']))
     else {
+        spec.import_wildcard = true;
         return (spec, None);
     };
     let lhs = lhs.trim_end();
@@ -345,13 +352,34 @@ fn parse_js_dynamic_binding(
     let ident = &lhs[id_start..];
     if !ident.is_empty() && ident != "default" {
         spec.import_namespaces.push(ident.to_owned());
+    } else {
+        spec.import_wildcard = true;
     }
     (spec, None)
 }
 
+const MAX_SCAN_WINDOW: usize = 4096;
+
+fn tail_window(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 fn matching_close_paren(masked: &str, start: usize) -> Option<usize> {
     let mut depth = 1usize;
-    for (rel, b) in masked.as_bytes().get(start..)?.iter().enumerate() {
+    for (rel, b) in masked
+        .as_bytes()
+        .get(start..)?
+        .iter()
+        .take(MAX_SCAN_WINDOW)
+        .enumerate()
+    {
         match b {
             b'(' => depth += 1,
             b')' => {
@@ -434,6 +462,7 @@ fn trailing_word(trimmed: &str) -> Option<(&str, bool)> {
 }
 
 fn is_control_header_close(trimmed: &str) -> bool {
+    let trimmed = tail_window(trimmed, MAX_SCAN_WINDOW);
     let mut depth = 0usize;
     let mut open_at = None;
     for (i, b) in trimmed.bytes().enumerate().rev() {
@@ -470,6 +499,7 @@ fn is_control_header_close(trimmed: &str) -> bool {
 }
 
 fn is_for_of_header(before_of: &str) -> bool {
+    let before_of = tail_window(before_of, MAX_SCAN_WINDOW);
     let (mut paren_depth, mut brace_depth, mut bracket_depth) = (0usize, 0usize, 0usize);
     let mut open_at = None;
     for (i, b) in before_of.bytes().enumerate().rev() {
@@ -578,6 +608,7 @@ fn consume_balanced(text: &str, open: u8, close: u8) -> Option<&str> {
 }
 
 fn is_ts_type_args(trimmed: &str) -> bool {
+    let trimmed = tail_window(trimmed, MAX_SCAN_WINDOW);
     let bytes = trimmed.as_bytes();
     let mut angle_depth = 0usize;
     let mut paren_depth = 0usize;
@@ -690,5 +721,25 @@ mod tests {
                 ("pick", SymbolKind::Function, 7, 7, false),
             ]
         );
+    }
+
+    #[test]
+    fn property_and_private_member_require_and_import_calls_are_ignored() {
+        let src = "obj.require('./fake');
+loader?.import('./fake2');
+class C {
+    #require(p: string) { return p; }
+    #import(p: string) { return p; }
+    run() { this.#require('./fake3'); this.#import('./fake4'); }
+}
+const real = require('./real');
+const dynMod = import('./dyn');
+";
+        let masked = lex::mask_for(Grammar::TypeScript, src);
+        let spellings: Vec<&str> = super::js_dynamic_calls(src, &masked)
+            .into_iter()
+            .map(|c| c.spelling)
+            .collect();
+        assert_eq!(spellings, ["./real", "./dyn"]);
     }
 }

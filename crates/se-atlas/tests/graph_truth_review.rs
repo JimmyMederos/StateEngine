@@ -225,12 +225,10 @@ fn ts_multi_hop_barrels_and_reexport_cycles_resolve_safely() -> TestResult {
         .ok_or("web/app/login.ts missing from verifyToken refs")?;
     assert_eq!(login.accuracy, RefAccuracy::ImportedFile);
 
-    let Answer::Found(ts_imp) = impact_with_source(
-        &reader,
-        Some(&repo.root),
-        &ImpactRequest::new(Target::Symbol("verifyToken".into())),
-    )?
-    else {
+    // auth.ts -> core/index.ts -> web/index.ts -> app/login.ts is a 3-edge chain.
+    let mut ts_req = ImpactRequest::new(Target::Symbol("verifyToken".into()));
+    ts_req.depth = 3;
+    let Answer::Found(ts_imp) = impact_with_source(&reader, Some(&repo.root), &ts_req)? else {
         return Err("verifyToken impact must resolve".into());
     };
     assert!(

@@ -395,6 +395,7 @@ fn footer(index: &IndexSummary) -> String {
             CoverageReason::StaleSnapshot => " · unverified snapshot",
             CoverageReason::ChangedDuringRead => " · source changed during the read",
             CoverageReason::ReadFailure => " · some files unreadable",
+            CoverageReason::SourceBytesLimit => " · extraction cap hit",
             CoverageReason::RetentionGap => " · retained since the oldest kept change",
             _ => continue,
         });

@@ -12,23 +12,31 @@
 //! `deadline_reached` set; impact never fails for running out of time.
 use super::{
     Answer, Section, SymbolRef, Target, TargetOf, WalkBounds, WalkStop,
-    covering::covering_tests,
-    importers,
+    covering::{CoveringQuery, covering_tests},
+    go_pkg::{SiblingQuery, same_package_siblings},
+    impact_history::{recent_changes_bounded, records},
     intra::expand_intra_file,
-    matched_scan_names, name_postings, symbol_importers,
+    match_qualifiers, matched_symbol_entries, name_postings,
+    reexports::{SymbolMatch, direct_importers_of},
+    refs::{decode_scan_names, scan_profile},
+    symbol_importers_with_chains,
     target::{FileRef, resolve_in},
 };
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::covers::CoverHow,
+    extract::{
+        covers::CoverHow,
+        declared::{file_module_segments, norm_segment},
+    },
     store::{ReadSnapshot, Reader},
 };
-use crate::search::{Budget, DEFAULT_DEADLINE};
-use rusqlite::params;
+use crate::search::{
+    Budget, DEFAULT_DEADLINE, FileRead,
+    ref_lines::{RefScanSpec, TargetProfile, scan_ref_file},
+};
 use std::{
-    cmp::Reverse,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     time::Duration,
 };
 
@@ -40,8 +48,6 @@ pub const DEFAULT_DEPTH: u32 = 2;
 pub const MAX_DEPTH: u32 = 8;
 /// Files the reverse import walk visits before it stops counting.
 const MAX_WALK: usize = 10_000;
-/// History rows read per defining file, newest first.
-const MAX_SCANNED_CHANGES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ImpactRequest {
@@ -78,6 +84,8 @@ pub struct Caller {
     pub path: String,
     pub depth: u32,
     pub via: CallerVia,
+    /// File path chain from the defining file to `path` (inclusive).
+    pub chain: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +94,8 @@ pub struct CoveringTest {
     pub how: Option<CoverHow>,
     /// Covered through a shared test helper's import.
     pub via_helper: bool,
+    /// File path chain from the defining file to `path` (empty for inline tests).
+    pub chain: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,8 +160,16 @@ impl ImpactIncomplete {
 pub(crate) struct Postings {
     pub direct: HashSet<i64>,
     pub chain: HashSet<i64>,
-    pub extra_names: Vec<String>,
-    pub expanded: bool,
+    pub extra_names_by_file: HashMap<i64, Vec<String>>,
+}
+
+impl Postings {
+    pub fn extra_names_for(&self, file_id: i64) -> impl Iterator<Item = &str> {
+        self.extra_names_by_file
+            .get(&file_id)
+            .into_iter()
+            .flat_map(|names| names.iter().map(String::as_str))
+    }
 }
 
 /// Gather the impact of editing the target from the index snapshot alone.
@@ -197,31 +215,35 @@ pub fn impact_with_source(
     let postings = Postings {
         direct,
         chain: expansion.chain,
-        extra_names: expansion.extra_names,
-        expanded: expansion.expanded,
+        extra_names_by_file: expansion.extra_names_by_file,
     };
     // Each section starts only while time remains.
     let on_time = |out: &mut Impact| {
         out.deadline_reached |= budget.expired();
         !out.deadline_reached
     };
-    let (raw_callers, level1_callers) = if on_time(&mut out) {
-        walk_callers(&snapshot, &target, &postings, request, &budget, &mut out)?
+    let walked = if on_time(&mut out) {
+        walk_callers(
+            &snapshot, root, &target, &postings, request, &budget, &mut out,
+        )?
     } else {
         out.callers.more_is_floor = true;
-        (Vec::new(), Vec::new())
+        WalkedCallers::default()
     };
+    let (raw_callers, verified_callers, caller_chains) =
+        (walked.found, walked.verified, walked.chains);
     let mut test_ids = HashSet::new();
     if on_time(&mut out) {
-        let covered = covering_tests(
-            &snapshot,
+        let covered = covering_tests(&CoveringQuery {
+            snapshot: &snapshot,
             root,
-            &target,
-            &out.files,
-            &level1_callers,
-            &postings,
-            &budget,
-        )?;
+            target: &target,
+            files: &out.files,
+            verified_callers: &verified_callers,
+            caller_chains: &caller_chains,
+            postings: &postings,
+            budget: &budget,
+        })?;
         out.deadline_reached |= covered.deadline_reached;
         out.incomplete.unreadable_source |= covered.incomplete.unreadable_source;
         out.incomplete.partial_source |= covered.incomplete.partial_source;
@@ -242,7 +264,7 @@ pub fn impact_with_source(
         out.tests.more_is_floor = true;
     }
     if !raw_callers.is_empty() {
-        finalize_callers(&snapshot, raw_callers, &test_ids, &mut out)?;
+        finalize_callers(&snapshot, raw_callers, &caller_chains, &test_ids, &mut out)?;
     }
     if on_time(&mut out) {
         records(&snapshot, &target, &budget, &mut out)?;
@@ -260,25 +282,25 @@ pub fn impact_with_source(
 
 type RawCaller = (u32, CallerVia, i64);
 
-/// The cover kind stored as `covers.how`.
-pub(crate) fn cover_how(code: i64) -> Option<CoverHow> {
-    [
-        CoverHow::Import,
-        CoverHow::Inline,
-        CoverHow::Name,
-        CoverHow::SamePackage,
-    ]
-    .into_iter()
-    .find(|how| *how as i64 == code)
-}
-
 struct CallerWalk<'a> {
     snapshot: &'a ReadSnapshot<'a>,
+    root: Option<&'a IndexSourceRoot>,
     postings: &'a Postings,
     budget: &'a Budget,
+    max_depth: u32,
+    max_walk: usize,
+    profile: TargetProfile,
+    base_qualifiers: HashSet<String>,
+    declarations: HashSet<(i64, u32)>,
     postings_cache: HashMap<String, HashSet<i64>>,
-    seen: HashSet<i64>,
+    path_cache: HashMap<i64, String>,
+    defining: HashSet<i64>,
+    best: HashMap<i64, (u32, CallerVia, Vec<i64>)>,
+    settled: HashSet<i64>,
+    rejected_direct: HashSet<i64>,
+    queue: BTreeSet<(u32, i64)>,
     found: Vec<RawCaller>,
+    verified: Vec<i64>,
     walk_capped: bool,
     reexport_truncated: bool,
 }
@@ -286,25 +308,47 @@ struct CallerWalk<'a> {
 impl<'a> CallerWalk<'a> {
     fn new(
         snapshot: &'a ReadSnapshot<'a>,
-        symbol_name: Option<&str>,
+        root: Option<&'a IndexSourceRoot>,
+        target: &TargetOf,
         postings: &'a Postings,
         budget: &'a Budget,
+        max_depth: u32,
         defining: &[FileRef],
-    ) -> Self {
+    ) -> Result<Self> {
+        let symbol_name = target.symbols().first().map(|s| s.name.as_str());
         let mut postings_cache = HashMap::new();
         if let Some(name) = symbol_name {
             postings_cache.insert(name.to_lowercase(), postings.direct.clone());
         }
-        Self {
+        let (profile, base_qualifiers) = scan_profile(snapshot, target)?;
+        let declarations = target
+            .symbols()
+            .iter()
+            .map(|sym| (sym.file.id, sym.line))
+            .collect();
+        let path_cache = defining.iter().map(|f| (f.id, f.path.clone())).collect();
+        Ok(Self {
             snapshot,
+            root,
             postings,
             budget,
+            max_depth,
+            max_walk: MAX_WALK,
+            profile,
+            base_qualifiers,
+            declarations,
             postings_cache,
-            seen: defining.iter().map(|file| file.id).collect(),
+            path_cache,
+            defining: defining.iter().map(|file| file.id).collect(),
+            best: HashMap::new(),
+            settled: HashSet::new(),
+            rejected_direct: HashSet::new(),
+            queue: BTreeSet::new(),
             found: Vec::new(),
+            verified: Vec::new(),
             walk_capped: false,
             reexport_truncated: false,
-        }
+        })
     }
 
     fn note_stop(&mut self, stop: WalkStop, out: &mut Impact) {
@@ -319,34 +363,130 @@ impl<'a> CallerWalk<'a> {
         }
     }
 
-    /// Push one importer into `next` without ever exceeding `MAX_WALK`.
-    /// Returns `false` once the walk cap is reached.
-    fn try_push(&mut self, importer: i64, next: &mut Vec<i64>, out: &mut Impact) -> bool {
-        if self.seen.contains(&importer) {
+    fn resolve_path(&mut self, id: i64) -> Result<String> {
+        if let Some(path) = self.path_cache.get(&id) {
+            return Ok(path.clone());
+        }
+        let path: String = self
+            .snapshot
+            .connection()
+            .prepare_cached("SELECT path FROM files WHERE id=?1")?
+            .query_row([id], |row| row.get(0))?;
+        Ok(self.path_cache.entry(id).or_insert(path).clone())
+    }
+
+    /// Record or improve the shortest known `[defining, ..., importer]` chain.
+    fn relax(
+        &mut self,
+        importer: i64,
+        hops: u32,
+        via: CallerVia,
+        chain: Vec<i64>,
+        out: &mut Impact,
+    ) -> bool {
+        if hops == 0
+            || hops > self.max_depth
+            || self.defining.contains(&importer)
+            || self.settled.contains(&importer)
+        {
             return true;
         }
-        if self.found.len() + next.len() >= MAX_WALK {
+        if !self.best.contains_key(&importer) && self.best.len() >= self.max_walk {
             self.walk_capped = true;
             out.incomplete.limit_reached = true;
             out.callers.more_is_floor = true;
             return false;
         }
-        if self.seen.insert(importer) {
-            next.push(importer);
+        let prev_hops = self.best.get(&importer).map(|(h, _, _)| *h);
+        let better = match self.best.get(&importer) {
+            None => true,
+            Some((old_hops, old_via, old_chain)) => {
+                hops < *old_hops
+                    || (hops == *old_hops
+                        && (via_rank(via) < via_rank(*old_via)
+                            || (via == *old_via && chain < *old_chain)))
+            }
+        };
+        if better {
+            if let Some(old_hops) = prev_hops {
+                self.queue.remove(&(old_hops, importer));
+            }
+            self.best.insert(importer, (hops, via, chain));
+            self.queue.insert((hops, importer));
         }
         true
     }
 
-    fn expand_symbol_file(
+    fn verify_symbol_importer(
         &mut self,
-        file: i64,
-        sym_name: &str,
-        next: &mut Vec<i64>,
+        check: &ImporterCheck<'_>,
         out: &mut Impact,
     ) -> Result<bool> {
-        for name in
-            std::iter::once(sym_name).chain(self.postings.extra_names.iter().map(String::as_str))
-        {
+        let Some(root) = self.root else {
+            return Ok(true);
+        };
+        let path = self.resolve_path(check.importer)?;
+        let extra = match_qualifiers(
+            self.snapshot,
+            check.matches.iter().copied(),
+            check.rel_chain,
+        )?;
+        let expected: HashSet<String> = if check.is_primary {
+            self.base_qualifiers.union(&extra).cloned().collect()
+        } else {
+            file_module_segments(check.def_path)
+                .into_iter()
+                .map(norm_segment)
+                .chain(extra)
+                .collect()
+        };
+        let names = decode_scan_names(check.matched, check.active_name, true);
+        let spec = RefScanSpec {
+            names: &names,
+            profile: if check.is_primary {
+                self.profile
+            } else {
+                TargetProfile::Callable(false)
+            },
+            declarations: &self.declarations,
+            expected_qualifiers: &expected,
+            kinds: &[],
+        };
+        let mut hit = false;
+        let read = scan_ref_file(root, &path, check.importer, false, &spec, |_, _, _| {
+            hit = true;
+        });
+        match read {
+            FileRead::Done { partial, .. } => {
+                if hit {
+                    Ok(true)
+                } else if partial {
+                    out.incomplete.partial_source = true;
+                    out.callers.more_is_floor = true;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            FileRead::Absent => Ok(false),
+            FileRead::Refused | FileRead::Failed => {
+                out.incomplete.unreadable_source = true;
+                out.callers.more_is_floor = true;
+                Ok(true)
+            }
+        }
+    }
+
+    fn expand_symbol_file(
+        &mut self,
+        def_id: i64,
+        def_path: &str,
+        sym_name: &str,
+        out: &mut Impact,
+    ) -> Result<bool> {
+        self.rejected_direct
+            .extend(direct_importers_of(self.snapshot, def_id)?);
+        for name in std::iter::once(sym_name).chain(self.postings.extra_names_for(def_id)) {
             if self.budget.expired() {
                 out.deadline_reached = true;
                 return Ok(false);
@@ -354,26 +494,72 @@ impl<'a> CallerWalk<'a> {
             let bounds = WalkBounds {
                 budget: Some(self.budget),
                 max_files: MAX_WALK,
-                exclude: Some(&self.seen),
+                exclude: Some(&self.defining),
+                max_hops: Some(self.max_depth as usize),
             };
-            let (imps, stop) = symbol_importers(self.snapshot, file, name, bounds)?;
+            let (imps, stop) = symbol_importers_with_chains(self.snapshot, def_id, name, bounds)?;
             self.note_stop(stop, out);
-            for (importer, matches) in imps {
+            let is_primary = name == sym_name;
+            for (importer, match_chains) in imps {
                 if self.budget.expired() {
                     out.deadline_reached = true;
                     return Ok(false);
                 }
-                if self.seen.contains(&importer) {
+                let within_depth = match_chains.values().any(|chain| {
+                    let hops = chain.len().saturating_sub(1) as u32;
+                    hops > 0 && hops <= self.max_depth
+                });
+                if !within_depth {
                     continue;
                 }
-                let matched = matched_scan_names(
+                let entries = matched_symbol_entries(
                     self.snapshot,
                     &mut self.postings_cache,
                     importer,
-                    &matches,
+                    &match_chains,
                 )?;
-                if !matched.is_empty() && !self.try_push(importer, next, out) {
-                    return Ok(false);
+                let mut by_chain: BTreeMap<&[i64], Vec<&SymbolMatch>> = BTreeMap::new();
+                for (sym_match, chain) in entries {
+                    let hops = chain.len().saturating_sub(1) as u32;
+                    if hops > 0 && hops <= self.max_depth {
+                        by_chain.entry(chain).or_default().push(sym_match);
+                    }
+                }
+                if by_chain.is_empty() {
+                    if is_primary {
+                        self.rejected_direct.insert(importer);
+                    }
+                    continue;
+                }
+                let mut ordered: Vec<(&[i64], Vec<&SymbolMatch>)> = by_chain.into_iter().collect();
+                ordered.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+                let mut verified = false;
+                for (rel_chain, chain_matches) in ordered {
+                    let mut matched: Vec<String> =
+                        chain_matches.iter().map(|m| m.encoded_scan()).collect();
+                    matched.sort_unstable();
+                    matched.dedup();
+                    let check = ImporterCheck {
+                        importer,
+                        def_path,
+                        active_name: name,
+                        is_primary,
+                        matched: &matched,
+                        matches: &chain_matches,
+                        rel_chain,
+                    };
+                    if self.verify_symbol_importer(&check, out)? {
+                        let hops = rel_chain.len().saturating_sub(1) as u32;
+                        if !self.relax(importer, hops, CallerVia::Imports, rel_chain.to_vec(), out)
+                        {
+                            return Ok(false);
+                        }
+                        verified = true;
+                        break;
+                    }
+                }
+                if !verified && is_primary {
+                    self.rejected_direct.insert(importer);
                 }
             }
             if out.deadline_reached {
@@ -383,21 +569,36 @@ impl<'a> CallerWalk<'a> {
         Ok(true)
     }
 
-    fn expand_plain_file(
+    fn expand_direct_importers(
         &mut self,
         file: i64,
-        next: &mut Vec<i64>,
+        base_chain: &[i64],
+        base_hops: u32,
+        via: CallerVia,
         out: &mut Impact,
     ) -> Result<bool> {
-        let bounds = WalkBounds {
-            budget: Some(self.budget),
-            max_files: MAX_WALK.saturating_sub(self.found.len() + next.len()),
-            exclude: Some(&self.seen),
-        };
-        let (imps, stop) = importers(self.snapshot, file, bounds)?;
-        self.note_stop(stop, out);
-        for importer in imps {
-            if !self.try_push(importer, next, out) {
+        let next_hops = base_hops + 1;
+        if next_hops > self.max_depth {
+            return Ok(true);
+        }
+        let snapshot = self.snapshot;
+        let mut select = snapshot
+            .connection()
+            .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1 ORDER BY file")?;
+        let rows = select.query_map([file], |row| row.get::<_, i64>(0))?;
+        for row in rows {
+            if self.budget.expired() {
+                out.deadline_reached = true;
+                return Ok(false);
+            }
+            let imp_id = row?;
+            if imp_id == file || self.defining.contains(&imp_id) || self.settled.contains(&imp_id) {
+                continue;
+            }
+            let mut chain = Vec::with_capacity(base_chain.len() + 1);
+            chain.extend_from_slice(base_chain);
+            chain.push(imp_id);
+            if !self.relax(imp_id, next_hops, via, chain, out) {
                 return Ok(false);
             }
         }
@@ -405,340 +606,225 @@ impl<'a> CallerWalk<'a> {
     }
 }
 
-/// Walk callers by reverse import level, then name-only holders of a symbol.
-/// Returns `(raw callers, level-1 import caller file ids)`.
+impl CallerWalk<'_> {
+    fn run_dijkstra(&mut self, out: &mut Impact) -> Result<()> {
+        while let Some((dist, file)) = self.queue.pop_first() {
+            if self.budget.expired() {
+                out.deadline_reached = true;
+                out.callers.more_is_floor = true;
+                break;
+            }
+            if self.settled.contains(&file) {
+                continue;
+            }
+            let Some((best_dist, via, chain)) = self.best.get(&file).cloned() else {
+                continue;
+            };
+            if best_dist != dist {
+                continue;
+            }
+            if self.settled.len() >= self.max_walk {
+                self.walk_capped = true;
+                out.incomplete.limit_reached = true;
+                out.callers.more_is_floor = true;
+                break;
+            }
+            self.settled.insert(file);
+            self.found.push((dist, via, file));
+            self.verified.push(file);
+            if dist < self.max_depth
+                && !self.walk_capped
+                && !self.expand_direct_importers(file, &chain, dist, CallerVia::Dependent, out)?
+            {
+                out.callers.more_is_floor = true;
+                if out.deadline_reached {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_chains(&mut self, include_name_only: bool, out: &Impact) -> HashMap<i64, Vec<i64>> {
+        let mut chains: HashMap<i64, Vec<i64>> = out
+            .files
+            .iter()
+            .map(|file| (file.id, vec![file.id]))
+            .collect();
+        for (&file, (_, _, chain)) in &self.best {
+            if self.settled.contains(&file) {
+                chains.insert(file, chain.clone());
+            }
+        }
+        if include_name_only
+            && !out.deadline_reached
+            && !self.walk_capped
+            && !self.reexport_truncated
+        {
+            let first_def = out.files.first().map(|f| f.id);
+            let mut name_only: Vec<i64> = self
+                .postings
+                .direct
+                .iter()
+                .copied()
+                .filter(|file| {
+                    !self.defining.contains(file)
+                        && !self.settled.contains(file)
+                        && !self.rejected_direct.contains(file)
+                })
+                .collect();
+            name_only.sort_unstable();
+            for file in name_only {
+                if let Some(def) = first_def {
+                    chains.entry(file).or_insert_with(|| vec![def, file]);
+                }
+                self.found.push((1, CallerVia::NameOnly, file));
+            }
+        }
+        chains
+    }
+}
+
+struct ImporterCheck<'a> {
+    importer: i64,
+    def_path: &'a str,
+    active_name: &'a str,
+    is_primary: bool,
+    matched: &'a [String],
+    matches: &'a [&'a SymbolMatch],
+    rel_chain: &'a [i64],
+}
+
+fn via_rank(via: CallerVia) -> u8 {
+    match via {
+        CallerVia::Imports => 0,
+        CallerVia::Dependent => 1,
+        CallerVia::NameOnly => 2,
+    }
+}
+
+#[derive(Default)]
+struct WalkedCallers {
+    found: Vec<RawCaller>,
+    verified: Vec<i64>,
+    chains: HashMap<i64, Vec<i64>>,
+}
+
+/// Walk callers by true shortest edge count (Dijkstra), strictly capped at `depth`,
+/// then name-only holders of a symbol.
 fn walk_callers(
     snapshot: &ReadSnapshot<'_>,
+    root: Option<&IndexSourceRoot>,
     target: &TargetOf,
     postings: &Postings,
     request: &ImpactRequest,
     budget: &Budget,
     out: &mut Impact,
-) -> Result<(Vec<RawCaller>, Vec<i64>)> {
-    let depth = match request.depth {
+) -> Result<WalkedCallers> {
+    let max_depth = match request.depth {
         0 => DEFAULT_DEPTH,
         n => n.min(MAX_DEPTH),
     };
     let symbol_name = target.symbols().first().map(|s| s.name.as_str());
-    let mut walk = CallerWalk::new(snapshot, symbol_name, postings, budget, &out.files);
-    let mut frontier: Vec<i64> = out.files.iter().map(|file| file.id).collect();
-    let mut level1 = Vec::new();
-    for level in 1..=depth {
-        let mut next = Vec::new();
-        for file in std::mem::take(&mut frontier) {
-            if budget.expired() {
-                out.deadline_reached = true;
-                break;
-            }
-            let keep_going = match symbol_name.filter(|_| level == 1) {
-                Some(sym_name) => walk.expand_symbol_file(file, sym_name, &mut next, out)?,
-                None => walk.expand_plain_file(file, &mut next, out)?,
-            };
-            if !keep_going {
-                break;
-            }
+    let mut walk = CallerWalk::new(
+        snapshot, root, target, postings, budget, max_depth, &out.files,
+    )?;
+    let defining_list: Vec<(i64, String)> = out
+        .files
+        .iter()
+        .map(|def| (def.id, def.path.clone()))
+        .collect();
+    for (def_id, def_path) in &defining_list {
+        if budget.expired() {
+            out.deadline_reached = true;
+            out.callers.more_is_floor = true;
+            break;
         }
-        let via = if level == 1 {
-            CallerVia::Imports
-        } else {
-            CallerVia::Dependent
+        let keep_going = match symbol_name {
+            Some(sym_name) => walk.expand_symbol_file(*def_id, def_path, sym_name, out)?,
+            None => {
+                walk.expand_direct_importers(*def_id, &[*def_id], 0, CallerVia::Imports, out)?
+            }
         };
-        next.sort_unstable();
-        if level == 1 {
-            level1.extend_from_slice(&next);
-        }
-        walk.found
-            .extend(next.iter().map(|file| (level, via, *file)));
-        if walk.walk_capped || walk.found.len() >= MAX_WALK {
-            walk.walk_capped = true;
-            out.incomplete.limit_reached = true;
+        if !keep_going {
             out.callers.more_is_floor = true;
             break;
         }
-        if out.deadline_reached {
-            out.callers.more_is_floor = true;
-            break;
+    }
+    if !out.deadline_reached {
+        let q = SiblingQuery {
+            snapshot,
+            root,
+            files: &out.files,
+            symbol_name,
+            postings,
+            seen: &walk.defining,
+            budget,
+        };
+        for (def_id, sib_id) in
+            same_package_siblings(&q, &mut out.incomplete, &mut out.deadline_reached)?
+        {
+            if !walk.relax(sib_id, 1, CallerVia::Imports, vec![def_id, sib_id], out) {
+                break;
+            }
         }
-        frontier = next;
     }
-    // Past the deadline or walk/re-export cap the walk left importers unvisited;
-    // they must not be mistaken for files that only hold the name.
-    if symbol_name.is_some()
-        && request.include_name_only
-        && !out.deadline_reached
-        && !walk.walk_capped
-        && !walk.reexport_truncated
-    {
-        let mut name_only: Vec<i64> = postings
-            .direct
-            .iter()
-            .copied()
-            .filter(|file| !walk.seen.contains(file))
-            .collect();
-        name_only.sort_unstable();
-        walk.found.extend(
-            name_only
-                .into_iter()
-                .map(|file| (1, CallerVia::NameOnly, file)),
-        );
-    }
-    Ok((walk.found, level1))
+    walk.run_dijkstra(out)?;
+    let chains = walk.finish_chains(symbol_name.is_some() && request.include_name_only, out);
+    Ok(WalkedCallers {
+        found: walk.found,
+        verified: walk.verified,
+        chains,
+    })
 }
 
 /// Remove covering tests from callers and resolve display paths up to [`MAX_CALLERS`].
 fn finalize_callers(
     snapshot: &ReadSnapshot<'_>,
     mut found: Vec<RawCaller>,
+    chains: &HashMap<i64, Vec<i64>>,
     tests: &HashSet<i64>,
     out: &mut Impact,
 ) -> Result<()> {
     found.retain(|(_, _, file)| !tests.contains(file));
+    found.sort_by_key(|(depth, via, file)| {
+        let group = u8::from(*via == CallerVia::NameOnly);
+        (group, *depth, *file)
+    });
     let more = found.len().saturating_sub(MAX_CALLERS);
+    let mut path_cache: HashMap<i64, String> = HashMap::new();
     let mut path_of = snapshot
         .connection()
         .prepare_cached("SELECT path FROM files WHERE id=?1")?;
+    let mut resolve = |id: i64| -> Result<String> {
+        if let Some(p) = path_cache.get(&id) {
+            return Ok(p.clone());
+        }
+        let p: String = path_of.query_row([id], |row| row.get(0))?;
+        path_cache.insert(id, p.clone());
+        Ok(p)
+    };
     let mut items = Vec::with_capacity(found.len().min(MAX_CALLERS));
     for (depth, via, file) in found.into_iter().take(MAX_CALLERS) {
-        let path = path_of.query_row([file], |row| row.get(0))?;
-        items.push(Caller { path, depth, via });
+        let path = resolve(file)?;
+        let chain = match chains.get(&file) {
+            Some(ids) => ids
+                .iter()
+                .map(|&id| resolve(id))
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        items.push(Caller {
+            path,
+            depth,
+            via,
+            chain,
+        });
     }
     out.callers.items = items;
     out.callers.more = more;
     Ok(())
 }
 
-/// The `(target_kind, target_key)` pairs history and records use.
-pub(crate) fn keys(target: &TargetOf) -> Vec<(&'static str, &[u8])> {
-    let mut keys: Vec<(&'static str, &[u8])> = target
-        .files()
-        .into_iter()
-        .map(|file| ("file", file.key.as_slice()))
-        .collect();
-    keys.extend(
-        target
-            .symbols()
-            .iter()
-            .map(|symbol| ("symbol", symbol.key.as_slice())),
-    );
-    keys
-}
-
-/// Project-visible records mentioning the target, newest first. Restricted
-/// records are only counted: their audience is checked by the record store.
-fn records(
-    snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
-    budget: &Budget,
-    out: &mut Impact,
-) -> Result<()> {
-    let mut select = snapshot.connection().prepare_cached(
-        "SELECT r.record_id, r.kind, r.title, r.occurred_unix_ms, m.accuracy, r.visibility
-         FROM mentions m JOIN records r ON r.id = m.source_id
-         WHERE m.target_kind=?1 AND m.target_key=?2 AND m.source_kind='record'",
-    )?;
-    let mut found = Vec::new();
-    let mut seen = HashSet::new();
-    for (kind, key) in keys(target) {
-        if budget.expired() {
-            out.deadline_reached = true;
-            out.records.more_is_floor = true;
-            break;
-        }
-        let rows = select.query_map(params![kind, key], |row| {
-            Ok((
-                row.get::<_, String>(5)?,
-                LinkedRecord {
-                    record_id: row.get(0)?,
-                    kind: row.get(1)?,
-                    title: row.get(2)?,
-                    occurred_unix_ms: row.get(3)?,
-                    accuracy: row.get(4)?,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (visibility, record) = row?;
-            if !seen.insert(record.record_id.clone()) {
-                continue;
-            }
-            if visibility == "project" {
-                found.push(record);
-            } else {
-                out.restricted_records += 1;
-            }
-        }
-    }
-    found.sort_by(|a, b| {
-        b.occurred_unix_ms
-            .cmp(&a.occurred_unix_ms)
-            .then_with(|| a.record_id.cmp(&b.record_id))
-    });
-    let floor = out.records.more_is_floor;
-    out.records = Section::capped(found, MAX_RECORDS);
-    out.records.more_is_floor |= floor;
-    Ok(())
-}
-
-/// Index changes to a defining file (file-level rows, and for a symbol its
-/// own rows) and project-visible touches of the target, newest first. Each
-/// source reads at most [`MAX_SCANNED_CHANGES`] rows; an indexed count
-/// covers the rest, and where their relevance is unknown `more` is a floor.
-/// Touches from restricted records are never read.
-pub(crate) fn recent_changes(
-    snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
-) -> Result<Section<RecentChange>> {
-    let mut ignored = false;
-    recent_changes_bounded(snapshot, target, None, &mut ignored)
-}
-
-fn recent_changes_bounded(
-    snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
-    budget: Option<&Budget>,
-    deadline_reached: &mut bool,
-) -> Result<Section<RecentChange>> {
-    let conn = snapshot.connection();
-    let wanted: HashSet<&[u8]> = target
-        .symbols()
-        .iter()
-        .map(|symbol| symbol.key.as_slice())
-        .collect();
-    let scan = MAX_SCANNED_CHANGES as i64;
-    let mut changes = conn.prepare_cached(
-        "SELECT c.generation, g.observed_unix_ms, c.kind, c.path, c.pointer_json, c.symbol_key,
-           c.ordinal
-         FROM changes c JOIN generations g ON g.generation = c.generation
-         WHERE c.file_key=?1 ORDER BY c.generation DESC, c.ordinal DESC LIMIT ?2",
-    )?;
-    let mut count_changes =
-        conn.prepare_cached("SELECT count(*) FROM changes WHERE file_key=?1")?;
-    let (mut found, mut unread, mut floor) = (Vec::new(), 0usize, false);
-    for file in target.files() {
-        if budget.is_some_and(Budget::expired) {
-            *deadline_reached = true;
-            floor = true;
-            break;
-        }
-        let rows = changes.query_map(params![file.key.as_slice(), scan], |row| {
-            let change = RecentChange {
-                generation: Some(row.get(0)?),
-                at_unix_ms: row.get(1)?,
-                kind: row.get(2)?,
-                path: row.get(3)?,
-                // The pointer's JSON until the page is cut; see below.
-                symbol: row.get::<_, Option<String>>(4)?,
-                actor: None,
-            };
-            Ok((
-                change,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })?;
-        let mut read = 0usize;
-        for row in rows {
-            let (change, symbol_key, ordinal) = row?;
-            read += 1;
-            let relevant =
-                symbol_key.is_none_or(|key| wanted.is_empty() || wanted.contains(key.as_slice()));
-            if relevant {
-                found.push((change, ordinal));
-            }
-        }
-        if read == MAX_SCANNED_CHANGES {
-            let rest =
-                count(&mut count_changes, params![file.key.as_slice()])?.saturating_sub(read);
-            // A file target wants every row; a symbol's rows are unknown.
-            if wanted.is_empty() {
-                unread += rest;
-            } else {
-                floor |= rest > 0;
-            }
-        }
-    }
-    let (touch_unread, touch_floor) =
-        collect_touches(conn, target, scan, budget, deadline_reached, &mut found)?;
-    unread += touch_unread;
-    floor |= touch_floor;
-    found.sort_by_key(|(change, ordinal)| {
-        (
-            Reverse(change.at_unix_ms),
-            Reverse(change.generation),
-            *ordinal,
-        )
-    });
-    let mut section = Section::capped(
-        found.into_iter().map(|(change, _)| change).collect(),
-        MAX_CHANGES,
-    );
-    section.more += unread;
-    section.more_is_floor = floor;
-    for change in &mut section.items {
-        change.symbol = change.symbol.as_deref().and_then(pointer_name);
-    }
-    Ok(section)
-}
-
-fn collect_touches(
-    conn: &rusqlite::Connection,
-    target: &TargetOf,
-    scan: i64,
-    budget: Option<&Budget>,
-    deadline_reached: &mut bool,
-    found: &mut Vec<(RecentChange, i64)>,
-) -> Result<(usize, bool)> {
-    let mut touches = conn.prepare_cached(
-        "SELECT at_unix_ms, touch_kind, actor FROM touches
-         WHERE target_kind=?1 AND target_key=?2 AND restricted_record IS NULL
-         ORDER BY at_unix_ms DESC LIMIT ?3",
-    )?;
-    let mut count_touches = conn.prepare_cached(
-        "SELECT count(*) FROM touches
-         WHERE target_kind=?1 AND target_key=?2 AND restricted_record IS NULL",
-    )?;
-    let (mut unread, mut floor) = (0usize, false);
-    for (kind, key) in keys(target) {
-        if budget.is_some_and(Budget::expired) {
-            *deadline_reached = true;
-            floor = true;
-            break;
-        }
-        let rows = touches.query_map(params![kind, key, scan], |row| {
-            let touch = RecentChange {
-                at_unix_ms: row.get(0)?,
-                kind: row.get(1)?,
-                actor: row.get(2)?,
-                path: None,
-                symbol: None,
-                generation: None,
-            };
-            Ok((touch, 0))
-        })?;
-        let before = found.len();
-        for row in rows {
-            found.push(row?);
-        }
-        if found.len() - before == MAX_SCANNED_CHANGES {
-            unread +=
-                count(&mut count_touches, params![kind, key])?.saturating_sub(MAX_SCANNED_CHANGES);
-        }
-    }
-    Ok((unread, floor))
-}
-
-fn count(
-    select: &mut rusqlite::CachedStatement<'_>,
-    params: impl rusqlite::Params,
-) -> Result<usize> {
-    let n: i64 = select.query_row(params, |row| row.get(0))?;
-    Ok(usize::try_from(n).unwrap_or(0))
-}
-
-fn pointer_name(json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()?
-        .get("name")?
-        .as_str()
-        .map(str::to_owned)
-}
+pub(crate) use super::covering::cover_how;
+pub(crate) use super::impact_history::{keys, recent_changes};

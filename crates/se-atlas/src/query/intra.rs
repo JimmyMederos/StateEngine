@@ -23,15 +23,14 @@ const MAX_INTRA_LINES: usize = 20_000;
 
 pub(crate) struct IntraExpansion {
     pub chain: HashSet<i64>,
-    pub extra_names: Vec<String>,
-    pub expanded: bool,
+    pub extra_names_by_file: HashMap<i64, Vec<String>>,
     pub incomplete: ImpactIncomplete,
     pub deadline_reached: bool,
 }
 
 struct WalkState<'a> {
     budget: &'a Budget,
-    extra_names: HashSet<String>,
+    extra_names_by_file: HashMap<i64, Vec<String>>,
     incomplete: ImpactIncomplete,
     deadline_reached: bool,
 }
@@ -45,8 +44,7 @@ pub(crate) fn expand_intra_file(
 ) -> Result<IntraExpansion> {
     let empty = |incomplete, deadline_reached| IntraExpansion {
         chain: direct.clone(),
-        extra_names: Vec::new(),
-        expanded: false,
+        extra_names_by_file: HashMap::new(),
         incomplete,
         deadline_reached,
     };
@@ -66,7 +64,7 @@ pub(crate) fn expand_intra_file(
     }
     let mut state = WalkState {
         budget,
-        extra_names: HashSet::new(),
+        extra_names_by_file: HashMap::new(),
         incomplete: ImpactIncomplete::default(),
         deadline_reached: false,
     };
@@ -83,13 +81,18 @@ pub(crate) fn expand_intra_file(
             break;
         }
     }
-    if state.extra_names.is_empty() {
+    if state.extra_names_by_file.is_empty() {
         return Ok(empty(state.incomplete, state.deadline_reached));
     }
     let mut chain = direct.clone();
-    let mut sorted_names: Vec<String> = state.extra_names.into_iter().collect();
-    sorted_names.sort_unstable();
-    for name in &sorted_names {
+    let mut all_names: Vec<&str> = state
+        .extra_names_by_file
+        .values()
+        .flat_map(|names| names.iter().map(String::as_str))
+        .collect();
+    all_names.sort_unstable();
+    all_names.dedup();
+    for name in all_names {
         if budget.expired() {
             state.deadline_reached = true;
             break;
@@ -100,8 +103,7 @@ pub(crate) fn expand_intra_file(
     }
     Ok(IntraExpansion {
         chain,
-        extra_names: sorted_names,
-        expanded: true,
+        extra_names_by_file: state.extra_names_by_file,
         incomplete: state.incomplete,
         deadline_reached: state.deadline_reached,
     })
@@ -149,6 +151,7 @@ fn walk_file_callers(
         return Ok(());
     }
     let mut visited: HashSet<i64> = seeds.iter().map(|s| s.id).collect();
+    let mut file_extras: HashSet<String> = HashSet::new();
     let mut frontier: Vec<(i64, u32, String)> = seeds
         .iter()
         .map(|s| (s.id, s.line, s.name.clone()))
@@ -189,7 +192,7 @@ fn walk_file_callers(
                     continue;
                 }
                 visited.insert(encl.id);
-                state.extra_names.insert(encl.name.clone());
+                file_extras.insert(encl.name.clone());
                 next.push((encl.id, encl.line, encl.name.clone()));
             }
         }
@@ -197,6 +200,11 @@ fn walk_file_callers(
             break;
         }
         frontier = next;
+    }
+    if !file_extras.is_empty() {
+        let mut sorted: Vec<String> = file_extras.into_iter().collect();
+        sorted.sort_unstable();
+        state.extra_names_by_file.insert(file_id, sorted);
     }
     Ok(())
 }

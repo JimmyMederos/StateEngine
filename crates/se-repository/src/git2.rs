@@ -399,13 +399,27 @@ pub(super) fn changed_paths(
     root: &Path,
     base: &str,
     max: usize,
-) -> Result<crate::ChangedPaths, String> {
-    let prepared = Prepared::open(root)?;
+) -> Result<crate::ChangedPaths, super::DiffError> {
+    let prepared = Prepared::open(root).map_err(|reason| {
+        if matches!(
+            open_repository(root).err().map(|e| e.code()),
+            Some(ErrorCode::NotFound)
+        ) {
+            super::DiffError::Fatal(reason)
+        } else {
+            super::DiffError::Fallback(reason)
+        }
+    })?;
     let repository = &prepared.repository;
     let tree = repository
         .revparse_single(base)
         .and_then(|object| object.peel_to_tree())
-        .map_err(|error| format!("cannot read revision {base:?}: {}", describe(error)))?;
+        .map_err(|error| {
+            super::DiffError::Fatal(format!(
+                "cannot read revision {base:?}: {}",
+                describe(error)
+            ))
+        })?;
     let mut options = DiffOptions::new();
     options
         .include_untracked(true)
@@ -414,13 +428,13 @@ pub(super) fn changed_paths(
         .ignore_submodules(true);
     let diff = repository
         .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))
-        .map_err(describe)?;
-    let root = root
-        .canonicalize()
-        .map_err(|error| format!("cannot identify the registered root: {error}"))?;
-    let below = root
-        .strip_prefix(&prepared.key)
-        .map_err(|_| "the registered root is outside its Git working tree".to_owned())?;
+        .map_err(|error| super::DiffError::Fallback(describe(error)))?;
+    let root = root.canonicalize().map_err(|error| {
+        super::DiffError::Fatal(format!("cannot identify the registered root: {error}"))
+    })?;
+    let below = root.strip_prefix(&prepared.key).map_err(|_| {
+        super::DiffError::Fatal("the registered root is outside its Git working tree".to_owned())
+    })?;
     let mut found = crate::ChangedPaths {
         paths: Vec::new(),
         more: false,

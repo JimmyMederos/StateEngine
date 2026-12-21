@@ -138,15 +138,20 @@ pub fn impact(answer: &Answer<Read<Impact>>, max: usize) -> AtlasResult<String> 
                 .file_hops
                 .iter()
                 .map(|h| (&h.site, h.start_byte, h.end_byte, h.accuracy));
+            let mut last_accuracy = None;
             for (site, start, end, accuracy) in hops.chain(files) {
                 // A site that only repeats the dependent's own pointer adds nothing.
-                if *site != dependent.pointer {
+                let repeats_self = *site == dependent.pointer;
+                if !repeats_self {
                     output.push_str(&format!(" → {}", pointer(site)));
                 }
                 if end > start {
                     output.push_str(&format!(" bytes {start}..{end}"));
                 }
-                output.push_str(&format!(" ({accuracy:?})"));
+                if !repeats_self || end > start || last_accuracy != Some(accuracy) {
+                    output.push_str(&format!(" ({accuracy:?})"));
+                    last_accuracy = Some(accuracy);
+                }
             }
             output.push('\n');
         }

@@ -3,6 +3,7 @@
 //! the reservation until it finishes, including after its receiver times out.
 #[path = "git2.rs"]
 mod backend;
+mod cli_diff;
 mod fast_scan;
 mod index_format;
 mod registered_root;
@@ -45,6 +46,11 @@ pub enum Read {
 enum ScanError {
     Fallback(String),
     Unreadable(&'static str),
+}
+
+enum DiffError {
+    Fallback(String),
+    Fatal(String),
 }
 
 impl From<String> for ScanError {
@@ -113,10 +119,17 @@ pub struct ChangedPaths {
 }
 
 /// What `root`'s working tree changed against `base` (a branch, tag, commit
-/// or ancestor spelling), read by the library under the same configuration
-/// guard as status; Git itself never runs. `None` once `deadline` passes.
-/// One read per root runs at a time: the deadline ends the wait, not the
-/// read, so a call made while an earlier read still runs is refused.
+/// or ancestor spelling), read by libgit2 first under the same configuration
+/// guard as status, falling back to a bounded non-interactive CLI Git diff
+/// when libgit2 cannot inspect the repository configuration or worktree.
+/// Returns `None` once `deadline` passes. One read per root runs at a time:
+/// the deadline ends the wait, not the read, so a call made while an earlier
+/// read still runs is refused.
+enum DiffOutcome {
+    Found(ChangedPaths),
+    CliFallback(String),
+}
+
 pub fn changed_paths(
     root: &Path,
     base: &str,
@@ -125,14 +138,27 @@ pub fn changed_paths(
 ) -> Result<Option<ChangedPaths>, String> {
     let busy = "a previous working-tree diff of this root is still running; retry when it ends";
     let flight = Flight::hold(&DIFFS, root.to_owned(), busy)?;
-    let (root, base) = (root.to_owned(), base.to_owned());
-    match scan(deadline, move || {
-        let _flight = flight;
-        backend::changed_paths(&root, &base, max).map_err(ScanError::Fallback)
+    let (worker_root, worker_base) = (root.to_owned(), base.to_owned());
+    let outcome = match scan(deadline, move || {
+        match backend::changed_paths(&worker_root, &worker_base, max) {
+            Ok(found) => Ok((flight, DiffOutcome::Found(found))),
+            Err(DiffError::Fatal(reason)) => Err(ScanError::Fallback(reason)),
+            Err(DiffError::Fallback(reason)) => {
+                backend::check_fallback_index(&worker_root)?;
+                Ok((flight, DiffOutcome::CliFallback(reason)))
+            }
+        }
     }) {
-        Ok(found) => Ok(found),
-        Err(ScanError::Fallback(reason)) => Err(reason),
-        Err(ScanError::Unreadable(reason)) => Err(reason.into()),
+        Ok(Some(outcome)) => outcome,
+        Ok(None) => return Ok(None),
+        Err(ScanError::Fallback(reason)) => return Err(reason),
+        Err(ScanError::Unreadable(reason)) => return Err(reason.into()),
+    };
+    let (_flight, outcome) = outcome;
+    match outcome {
+        DiffOutcome::Found(found) => Ok(Some(found)),
+        DiffOutcome::CliFallback(reason) => cli_diff::changed_paths(root, base, max, deadline)
+            .map_err(|cli_err| format!("{reason}; {cli_err}")),
     }
 }
 
@@ -165,9 +191,9 @@ fn scan<T: Send + 'static>(
         })
         .map_err(|error| format!("cannot start working-tree scan: {error}"))?;
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        Ok(Err(error @ ScanError::Unreadable(_))) => Err(error),
-        Ok(result) if Instant::now() < deadline => result.map(Some),
-        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Ok(Err(error)) => Err(error),
+        Ok(Ok(value)) if Instant::now() < deadline => Ok(Some(value)),
+        Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err("working-tree scan ended without a result".to_owned().into())
         }
@@ -235,5 +261,309 @@ mod tests {
         let found = found?.ok_or("the diff read passed its deadline")?;
         assert_eq!(found.paths, vec!["a\\b.rs".to_owned()]);
         Ok(())
+    }
+
+    #[test]
+    fn cli_diff_lists_modified_and_untracked_and_rejects_option_base()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let root = std::env::temp_dir().join(format!(
+            "se-repository-clidiff-{}-{}",
+            std::process::id(),
+            nanos.as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let res = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let repo = git2::Repository::init(&root)?;
+            std::fs::write(
+                root.join("tracked.rs"),
+                "pub fn a() {}
+",
+            )?;
+            let mut idx = repo.index()?;
+            idx.add_path(Path::new("tracked.rs"))?;
+            let tree = repo.find_tree(idx.write_tree()?)?;
+            let who = git2::Signature::now("Test", "test@example.invalid")?;
+            repo.commit(Some("HEAD"), &who, &who, "init", &tree, &[])?;
+            std::fs::write(
+                root.join("tracked.rs"),
+                "pub fn a() { 1; }
+",
+            )?;
+            std::fs::write(
+                root.join("untracked.rs"),
+                "pub fn b() {}
+",
+            )?;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            assert!(cli_diff::changed_paths(&root, "--exec=bad", 8, deadline).is_err());
+            Ok(cli_diff::changed_paths(&root, "HEAD", 8, deadline)?)
+        })();
+        std::fs::remove_dir_all(&root)?;
+        let found = res?.ok_or("cli diff timed out")?;
+        assert!(!found.more);
+        assert!(found.paths.contains(&"tracked.rs".to_owned()), "{found:?}");
+        assert!(
+            found.paths.contains(&"untracked.rs".to_owned()),
+            "{found:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_diff_staged_rename_emits_both_old_and_new_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+        let root = std::env::temp_dir().join(format!(
+            "se-repository-rename-{}-{}",
+            std::process::id(),
+            nanos.as_nanos()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let res = (|| -> Result<_, Box<dyn std::error::Error>> {
+            let repo = git2::Repository::init(&root)?;
+            std::fs::write(
+                root.join("old_name.rs"),
+                "pub fn stable() -> u32 { 42 }
+",
+            )?;
+            let mut idx = repo.index()?;
+            idx.add_path(Path::new("old_name.rs"))?;
+            idx.write()?;
+            let tree = repo.find_tree(idx.write_tree()?)?;
+            let who = git2::Signature::now("Test", "test@example.invalid")?;
+            repo.commit(Some("HEAD"), &who, &who, "init", &tree, &[])?;
+
+            std::fs::rename(root.join("old_name.rs"), root.join("new_name.rs"))?;
+            idx.remove_path(Path::new("old_name.rs"))?;
+            idx.add_path(Path::new("new_name.rs"))?;
+            idx.write()?;
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            Ok(cli_diff::changed_paths(&root, "HEAD", 8, deadline)?)
+        })();
+        std::fs::remove_dir_all(&root)?;
+        let found = res?.ok_or("cli diff timed out")?;
+        assert!(
+            found.paths.contains(&"old_name.rs".to_owned())
+                && found.paths.contains(&"new_name.rs".to_owned()),
+            "staged rename must emit both old and new paths with --no-renames: {found:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_diff_contained_timeout_kills_grandchild_holding_stdout()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = se_proc::ContainedChildSpec {
+            command: std::ffi::OsString::from("sh"),
+            args: vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from("sleep 30 & exit 0"),
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+        };
+        let started = Instant::now();
+        let res = cli_diff::run_contained(spec, started + Duration::from_millis(200))?;
+        assert!(
+            res.is_none(),
+            "pipe-holding grandchild must time out cleanly"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "grandchild cleanup must not hang past deadline"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    struct DetachedPipeGuard {
+        dir: std::path::PathBuf,
+        ctrl_fifo: std::path::PathBuf,
+        done_fifo: std::path::PathBuf,
+        ctrl_writer: Option<std::fs::File>,
+        done_rx: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+        done_thread: Option<std::thread::JoinHandle<()>>,
+        cleaned: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl DetachedPipeGuard {
+        fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let dir = std::env::temp_dir().join(format!(
+                "se-repository-setsid-{}-{}",
+                std::process::id(),
+                nanos.as_nanos()
+            ));
+            std::fs::create_dir(&dir)?;
+            let ctrl_fifo = dir.join("ctrl.fifo");
+            let done_fifo = dir.join("done.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&ctrl_fifo)
+                .arg(&done_fifo)
+                .status()?;
+            if !status.success() {
+                std::fs::remove_dir_all(&dir)?;
+                return Err(format!("mkfifo failed with status {status}").into());
+            }
+            let ctrl_writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&ctrl_fifo)?;
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let done_path = done_fifo.clone();
+            let done_thread = std::thread::Builder::new()
+                .name("se-repo-setsid-done".into())
+                .spawn(move || {
+                    let res = std::fs::read(&done_path);
+                    if done_tx.send(res).is_err() {
+                        // Receiver was already dropped during unwind.
+                    }
+                })?;
+            Ok(Self {
+                dir,
+                ctrl_fifo,
+                done_fifo,
+                ctrl_writer: Some(ctrl_writer),
+                done_rx: Some(done_rx),
+                done_thread: Some(done_thread),
+                cleaned: false,
+            })
+        }
+
+        fn close_and_verify(mut self) -> Result<(), Box<dyn std::error::Error>> {
+            drop(self.ctrl_writer.take());
+            let rx = self
+                .done_rx
+                .take()
+                .ok_or("detached control done receiver missing")?;
+            let bytes = rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|err| format!("detached grandchild did not exit on pipe EOF: {err}"))??;
+            let handle = self
+                .done_thread
+                .take()
+                .ok_or("detached control done thread missing")?;
+            handle
+                .join()
+                .map_err(|_| "detached control done thread panicked")?;
+            if bytes != b"ready" {
+                return Err(format!(
+                    "detached grandchild did not signal readiness before EOF: {bytes:?}"
+                )
+                .into());
+            }
+            std::fs::remove_file(&self.ctrl_fifo)?;
+            std::fs::remove_file(&self.done_fifo)?;
+            std::fs::remove_dir(&self.dir)?;
+            self.cleaned = true;
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for DetachedPipeGuard {
+        fn drop(&mut self) {
+            drop(self.ctrl_writer.take());
+            if !self.cleaned {
+                if let Some(rx) = self.done_rx.take()
+                    && rx.recv_timeout(Duration::from_secs(2)).is_err()
+                {
+                    if let Ok(unblocker) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&self.done_fifo)
+                    {
+                        drop(unblocker);
+                    }
+                    if rx.recv_timeout(Duration::from_secs(1)).is_err() {
+                        eprintln!("detached control done reader timed out during drop");
+                    }
+                }
+                if let Some(handle) = self.done_thread.take()
+                    && handle.join().is_err()
+                {
+                    eprintln!("detached control done thread panicked during drop");
+                }
+                for path in [&self.ctrl_fifo, &self.done_fifo] {
+                    if let Err(err) = std::fs::remove_file(path)
+                        && err.kind() != std::io::ErrorKind::NotFound
+                    {
+                        eprintln!("failed to remove {}: {err}", path.display());
+                    }
+                }
+                if let Err(err) = std::fs::remove_dir(&self.dir)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!("failed to remove {}: {err}", self.dir.display());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_diff_detached_setsid_grandchild_returns_error_promptly_without_hanging()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = DetachedPipeGuard::new()?;
+        let spec = se_proc::ContainedChildSpec {
+            command: std::ffi::OsString::from("sh"),
+            args: vec![
+                std::ffi::OsString::from("-c"),
+                std::ffi::OsString::from(
+                    r#"setsid sh -c 'exec 3>"$2"; printf ready >&3; exec cat "$1"' _ "$1" "$2" </dev/null & exit 0"#,
+                ),
+                std::ffi::OsString::from("_"),
+                guard.ctrl_fifo.as_os_str().to_os_string(),
+                guard.done_fifo.as_os_str().to_os_string(),
+            ],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+        };
+        let started = Instant::now();
+        let res = cli_diff::run_contained(spec, started + Duration::from_millis(200));
+        let elapsed = started.elapsed();
+        guard.close_and_verify()?;
+        let err = match res {
+            Err(err) => err,
+            Ok(other) => {
+                return Err(format!(
+                    "detached pipe-holding grandchild must surface cleanup error, got {other:?}"
+                )
+                .into());
+            }
+        };
+        assert!(
+            err.contains("cleanup grace"),
+            "error must report reader cleanup grace timeout: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "detached grandchild must not hang worker past deadline + grace (took {elapsed:?})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_preserves_error_returned_at_deadline_boundary() -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_millis(30);
+        let res: Result<Option<()>, ScanError> = scan(deadline, move || {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(wait.saturating_sub(Duration::from_millis(2)));
+            Err(ScanError::Fallback("cleanup error preserved".into()))
+        });
+        match res {
+            Err(ScanError::Fallback(msg)) => {
+                assert_eq!(msg, "cleanup error preserved");
+                Ok(())
+            }
+            Ok(other) => Err(format!("expected preserved error, got Ok({other:?})")),
+            Err(ScanError::Unreadable(msg)) => {
+                Err(format!("expected Fallback error, got Unreadable({msg})"))
+            }
+        }
     }
 }

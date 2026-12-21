@@ -263,12 +263,10 @@ fn js_namespace_reexport_binds_only_namespace_not_unrestricted_wildcard() -> Tes
     );
     assert_eq!(accuracy_of("app/unrelated_ns.ts"), None);
 
-    let Answer::Found(imp) = impact_with_source(
-        &reader,
-        Some(&repo.root),
-        &ImpactRequest::new(Target::Auto("secretOp".into())),
-    )?
-    else {
+    // m.ts -> barrel.ts -> rebarrel_right.ts -> app/right_chain.ts is a 3-edge chain.
+    let mut imp_req = ImpactRequest::new(Target::Auto("secretOp".into()));
+    imp_req.depth = 3;
+    let Answer::Found(imp) = impact_with_source(&reader, Some(&repo.root), &imp_req)? else {
         return Err("secretOp impact must resolve".into());
     };
     let imported_callers: Vec<&str> = imp

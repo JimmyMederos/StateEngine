@@ -1,6 +1,7 @@
 //! Impact of a working-tree diff: the paths Git records as changed against a
-//! base revision, read by the library without running Git, then the
-//! combined dependents and possible tests of every changed indexed file.
+//! base revision (read by libgit2 first, with a bounded non-interactive CLI Git
+//! fallback when needed), then the combined dependents and possible tests of
+//! every changed indexed file.
 use crate::service::{
     RecordCheck, Root,
     wire::{answer, size},
@@ -172,6 +173,9 @@ impl Combined {
         impact.complete &= value.complete;
         impact.frontier_count_complete &= value.frontier_count_complete;
         impact.omitted_frontier += value.omitted_frontier;
+        if self.changed.len() > 1 && impact.omitted_frontier > 0 {
+            impact.frontier_count_complete = false;
+        }
         for (is_test, dependent) in value
             .dependents
             .into_iter()
@@ -180,7 +184,11 @@ impl Combined {
         {
             let path = dependent.pointer.path.as_str();
             let line = dependent.pointer.span.map_or(0, |span| span.start.line);
-            if self.changed.contains(path) || !self.seen.insert((path.to_owned(), line)) {
+            let inline_test =
+                is_test && dependent.hops.is_empty() && dependent.file_hops.is_empty();
+            if (!inline_test && self.changed.contains(path))
+                || !self.seen.insert((path.to_owned(), line))
+            {
                 continue;
             }
             if is_test {
@@ -308,6 +316,96 @@ mod tests {
             return Err(se_types::SeError::invalid("test impact", "Present"));
         };
         assert!(!value.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_keeps_changed_files_inline_tests_and_exact_frontier_count() -> se_types::Result<()>
+    {
+        let a = RelativePath::new("src/socket.rs")?;
+        let caller = RelativePath::new("src/server.rs")?;
+        let ptr = |p: &RelativePath| CodePointer {
+            file: FileId([1; 16]),
+            path: p.clone(),
+            span: None,
+            content_hash: None,
+            freshness: SnapshotFreshness::Current,
+        };
+        let mut combined = Combined::new(std::slice::from_ref(&a));
+        combined.add(Impact {
+            dependents: vec![
+                Dependent {
+                    pointer: ptr(&a),
+                    symbol: None,
+                    hops: Vec::new(),
+                    file_hops: Vec::new(),
+                },
+                Dependent {
+                    pointer: ptr(&caller),
+                    symbol: None,
+                    hops: Vec::new(),
+                    file_hops: Vec::new(),
+                },
+            ],
+            tests: vec![Dependent {
+                pointer: ptr(&a),
+                symbol: None,
+                hops: Vec::new(),
+                file_hops: Vec::new(),
+            }],
+            records: Vec::new(),
+            omitted_frontier: 0,
+            frontier_count_complete: true,
+            next: None,
+            complete: true,
+        });
+        assert!(combined.impact.frontier_count_complete);
+        assert!(combined.impact.complete);
+        assert_eq!(combined.impact.dependents.len(), 1);
+        assert_eq!(combined.impact.dependents[0].pointer.path, caller);
+        assert_eq!(combined.impact.tests.len(), 1);
+        assert_eq!(combined.impact.tests[0].pointer.path, a);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_file_diff_with_omitted_callers_marks_frontier_count_incomplete() -> se_types::Result<()>
+    {
+        let a = RelativePath::new("src/a.rs")?;
+        let b = RelativePath::new("src/b.rs")?;
+        let make_dep = |idx: usize| -> se_types::Result<Dependent> {
+            Ok(Dependent {
+                pointer: CodePointer {
+                    file: FileId([idx as u8; 16]),
+                    path: RelativePath::new(format!("src/caller_{idx:02}.rs"))?,
+                    span: None,
+                    content_hash: None,
+                    freshness: SnapshotFreshness::Current,
+                },
+                symbol: None,
+                hops: Vec::new(),
+                file_hops: Vec::new(),
+            })
+        };
+        let shared: Vec<Dependent> = (0..30).map(make_dep).collect::<se_types::Result<_>>()?;
+        let mut combined = Combined::new(&[a, b]);
+        for _ in 0..2 {
+            combined.add(Impact {
+                dependents: shared.clone(),
+                tests: Vec::new(),
+                records: Vec::new(),
+                omitted_frontier: 5,
+                frontier_count_complete: true,
+                next: None,
+                complete: false,
+            });
+        }
+        assert_eq!(combined.impact.dependents.len(), 30);
+        assert!(
+            !combined.impact.frontier_count_complete,
+            "overlapping omitted callers across multiple changed files cannot claim exact frontier count"
+        );
+        assert!(!combined.impact.complete);
         Ok(())
     }
 }

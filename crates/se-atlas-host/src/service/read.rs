@@ -11,8 +11,8 @@ use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::
 use se_types::{
     EventId, Page, Read, Result,
     code::{
-        Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, FindQuery,
-        Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
+        Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, CoverageReason,
+        FindQuery, Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
         RecordPointer, ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest,
         SearchResults,
     },
@@ -173,13 +173,9 @@ impl Root {
         else {
             return Ok(None);
         };
-        let coverage = &index.coverage;
         Ok(Some(RepoMap {
             files: map.files,
-            current: index.state == IndexState::Current
-                && dirty.paths.is_empty()
-                && !dirty.overflowed
-                && coverage.stale_files == 0,
+            current: map_is_current(&index, &dirty),
             areas: map.areas,
             hubs: map
                 .hubs
@@ -304,5 +300,90 @@ impl Root {
             })
             .map_err(|e| index_error(&e))
         })
+    }
+}
+
+fn map_is_current(
+    index: &se_types::code::IndexSummary,
+    dirty: &crate::service::root::Dirty,
+) -> bool {
+    let coverage = &index.coverage;
+    let settled = matches!(
+        index.state,
+        IndexState::Current | IndexState::Partial { .. }
+    ) && coverage.discovery_complete
+        && coverage.watch_discovery_complete
+        && coverage.failed_files == 0
+        && !coverage.reasons.contains(&CoverageReason::StaleSnapshot)
+        && !coverage.reasons.contains(&CoverageReason::ReadFailure);
+    settled && dirty.paths.is_empty() && !dirty.overflowed && coverage.stale_files == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::root::Dirty;
+    use se_types::code::{Coverage, IndexSummary};
+
+    fn summary(state: IndexState, coverage: Coverage) -> Result<IndexSummary> {
+        Ok(IndexSummary {
+            project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
+            root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
+            memory: None,
+            epoch: None,
+            generation: None,
+            state,
+            coverage,
+        })
+    }
+
+    #[test]
+    fn repo_map_is_never_current_when_files_failed_to_read() -> Result<()> {
+        let clean = Dirty {
+            paths: Vec::new(),
+            overflowed: false,
+        };
+        let base = Coverage {
+            discovery_complete: true,
+            watch_discovery_complete: true,
+            ..Coverage::default()
+        };
+        assert!(map_is_current(
+            &summary(IndexState::Current, base.clone())?,
+            &clean
+        ));
+
+        let mut capped = base.clone();
+        capped.partial_files = 1;
+        capped.reasons.push(CoverageReason::SourceBytesLimit);
+        let partial_cap = IndexState::Partial {
+            error: se_types::SeError::new(se_types::Detail::AtlasPartialCoverage(
+                se_types::details::AtlasPartialCoverage {
+                    reason: "cap".into(),
+                    next_step: "split".into(),
+                },
+            ))
+            .body,
+        };
+        assert!(map_is_current(&summary(partial_cap, capped)?, &clean));
+
+        let mut unreadable = base;
+        unreadable.failed_files = 1;
+        unreadable.reasons.push(CoverageReason::ReadFailure);
+        let partial_unreadable = IndexState::Partial {
+            error: se_types::SeError::new(se_types::Detail::SourceUnreadable(
+                se_types::details::SourceUnreadable {
+                    subject: "part".into(),
+                    reason: "1 file unreadable".into(),
+                    next_step: "restore".into(),
+                },
+            ))
+            .body,
+        };
+        assert!(!map_is_current(
+            &summary(partial_unreadable, unreadable)?,
+            &clean
+        ));
+        Ok(())
     }
 }

@@ -122,40 +122,58 @@ impl Progress {
                 Watch::Failed(_) | Watch::Pending => IndexState::VerificationNeeded {
                     reason: CoverageReason::WatchLoss,
                 },
-                Watch::Armed { .. } if self.unlinked.is_some() => IndexState::Partial {
-                    error: partial(&format!(
-                        "cross-file links could not be settled ({}); retried with backoff",
-                        self.unlinked.as_deref().unwrap_or_default()
-                    )),
-                },
                 Watch::Armed { .. } if self.counts.failed > 0 => IndexState::Partial {
-                    error: partial(&format!(
+                    error: partial_unreadable(&format!(
                         "{} files could not be read; each is retried when it next changes",
                         self.counts.failed
                     )),
                 },
-                Watch::Armed { .. } if self.counts.extract_failed > 0 => IndexState::Partial {
-                    error: partial(&format!(
-                        "{} files could not be parsed; their symbols are missing until they next change",
-                        self.counts.extract_failed
+                Watch::Armed { .. } if !self.discovery_complete => IndexState::Partial {
+                    error: partial_unreadable(&format!(
+                        "discovery stopped early; {} directories could not be listed",
+                        self.counts.unlisted_directories
                     )),
+                },
+                Watch::Armed { .. } if self.unlinked.is_some() => IndexState::Partial {
+                    error: partial_coverage(
+                        &format!(
+                            "cross-file links could not be settled ({}); retried with backoff",
+                            self.unlinked.as_deref().unwrap_or_default()
+                        ),
+                        "Wait for the retry backoff to settle, or inspect host logs if it persists.",
+                    ),
+                },
+                Watch::Armed { .. } if self.counts.extract_failed > 0 => IndexState::Partial {
+                    error: partial_coverage(
+                        &format!(
+                            "{} files could not be parsed; their symbols are missing until they next change",
+                            self.counts.extract_failed
+                        ),
+                        "Affected files remain searchable as text; inspect or edit them to retry extraction.",
+                    ),
                 },
                 Watch::Armed { .. } if self.counts.oversized_ignore_files > 0 => {
                     IndexState::Partial {
-                        error: partial(&format!(
-                            "{} ignore files exceeded 64 KiB; their subtrees were skipped while unaffected files remain searchable",
-                            self.counts.oversized_ignore_files
-                        )),
+                        error: partial_coverage(
+                            &format!(
+                                "{} ignore files exceeded 64 KiB; their subtrees were skipped while unaffected files remain searchable",
+                                self.counts.oversized_ignore_files
+                            ),
+                            "Shrink or split oversized .gitignore or .atlasignore files under 64 KiB to index those subtrees.",
+                        ),
                     }
                 }
                 Watch::Armed { .. } if self.counts.truncated_files > 0 => IndexState::Partial {
-                    error: partial(&format!(
-                        "{} files hit an extraction cap and were partially indexed",
-                        self.counts.truncated_files
-                    )),
+                    error: partial_coverage(
+                        &format!(
+                            "{} files hit an extraction cap and were partially indexed",
+                            self.counts.truncated_files
+                        ),
+                        "Hits from indexed prefixes and the rest of the project are still returned; split oversized files or statements for full symbol coverage.",
+                    ),
                 },
                 Watch::Armed { .. } => IndexState::Partial {
-                    error: partial(&format!(
+                    error: partial_unreadable(&format!(
                         "discovery stopped early; {} directories could not be listed",
                         self.counts.unlisted_directories
                     )),
@@ -234,12 +252,22 @@ fn unreadable(reason: &str) -> ErrorBody {
     .body
 }
 
-fn partial(reason: &str) -> ErrorBody {
+fn partial_unreadable(reason: &str) -> ErrorBody {
     SeError::new(se_types::Detail::SourceUnreadable(
         details::SourceUnreadable {
             subject: "part of the project folder".into(),
             reason: reason.into(),
             next_step: "Restore read access to those files; hits from the rest of the project are still returned.".into(),
+        },
+    ))
+    .body
+}
+
+fn partial_coverage(reason: &str, next_step: &str) -> ErrorBody {
+    SeError::new(se_types::Detail::AtlasPartialCoverage(
+        details::AtlasPartialCoverage {
+            reason: reason.into(),
+            next_step: next_step.into(),
         },
     ))
     .body
@@ -298,6 +326,50 @@ mod tests {
             cold.state(&clean),
             IndexState::ColdIndexing { .. }
         ));
+    }
+
+    #[test]
+    fn extraction_cap_reports_partial_coverage_not_read_failure() {
+        let clean = DirtySet::default();
+        let mut capped = ready();
+        capped.counts.truncated_files = 1;
+        let IndexState::Partial { error } = capped.state(&clean) else {
+            panic!("expected Partial state");
+        };
+        assert_eq!(error.code(), se_types::Code::AtlasPartialCoverage);
+        assert!(
+            error.message().contains("extraction cap"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            !error.message().contains("Cannot read"),
+            "{}",
+            error.message()
+        );
+
+        let mut failed = ready();
+        failed.counts.failed = 1;
+        let IndexState::Partial { error: read_err } = failed.state(&clean) else {
+            panic!("expected Partial state");
+        };
+        assert_eq!(read_err.code(), se_types::Code::SourceUnreadable);
+
+        let mut failed_and_unlinked = ready();
+        failed_and_unlinked.counts.failed = 1;
+        failed_and_unlinked.unlinked = Some("relink backlog".into());
+        let IndexState::Partial { error: both_err } = failed_and_unlinked.state(&clean) else {
+            panic!("expected Partial state");
+        };
+        assert_eq!(both_err.code(), se_types::Code::SourceUnreadable);
+
+        let mut failed_and_capped = ready();
+        failed_and_capped.counts.failed = 1;
+        failed_and_capped.counts.truncated_files = 2;
+        let IndexState::Partial { error: cap_err } = failed_and_capped.state(&clean) else {
+            panic!("expected Partial state");
+        };
+        assert_eq!(cap_err.code(), se_types::Code::SourceUnreadable);
     }
 
     #[test]
