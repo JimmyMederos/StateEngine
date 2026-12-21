@@ -11,7 +11,11 @@ use se_store::{
 use se_types::Result;
 
 mod auxiliary;
+mod session;
 pub use auxiliary::{auxiliary_custody_held, codex_recovery_required};
+pub use session::verify_session_process;
+#[cfg(feature = "runtime")]
+pub(crate) use session::{verify_session_peer, verify_session_trees};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OwnerInventoryMode {
@@ -51,6 +55,9 @@ pub fn owner_mode_for(
 #[derive(Clone, Debug)]
 pub struct DecodedOwnerInventory {
     pub records: Vec<ProcessRecord>,
+    /// The agent whose tree each record (same index) holds; `None` for
+    /// owner-run and shared provider helper custody.
+    pub agents: Vec<Option<se_types::AgentId>>,
     pub has_live_pending_custody: bool,
 }
 
@@ -65,6 +72,7 @@ pub fn decode_auxiliary_custody(
 ) -> Result<DecodedOwnerInventory> {
     let auxiliary = auxiliary::read(home, mode)?;
     Ok(DecodedOwnerInventory {
+        agents: vec![None; auxiliary.records.len()],
         records: auxiliary.records,
         has_live_pending_custody: auxiliary.has_live_pending_custody,
     })
@@ -86,6 +94,7 @@ pub fn decode_owner_inventory_with_mode(
     mode: OwnerInventoryMode,
 ) -> Result<DecodedOwnerInventory> {
     let mut records = Vec::with_capacity(inventory.processes.len());
+    let mut agents = Vec::with_capacity(inventory.processes.len());
     let mut has_live_pending_custody = false;
     for entry in &inventory.processes {
         let identity = &entry.identity;
@@ -93,6 +102,10 @@ pub fn decode_owner_inventory_with_mode(
             se_proc::decode_checkpoint(identity.custody.format_version, &identity.custody.record)
                 .map_err(|error| unreadable(&error.to_string()))?;
         verify_checkpoint_header(&checkpoint, identity)?;
+        let agent = match &checkpoint.principal {
+            CheckpointPrincipal::Agent(agent) => Some(agent.clone()),
+            CheckpointPrincipal::Human(_) => None,
+        };
         match check_pending_owner(&checkpoint, entry.state, identity, mode)? {
             PendingOwnerDecision::Continue => {}
             PendingOwnerDecision::SkipDeadReservation => continue,
@@ -103,6 +116,7 @@ pub fn decode_owner_inventory_with_mode(
             PendingOwnerDecision::EmitLivePendingRoot(record) => {
                 has_live_pending_custody = true;
                 records.push(*record);
+                agents.push(agent);
                 continue;
             }
         }
@@ -124,13 +138,17 @@ pub fn decode_owner_inventory_with_mode(
         // and checked against the kernel by observe_owner; it is never replaced
         // by that label or by PID-only discovery here.
         records.push(record.clone());
+        agents.push(agent);
     }
     // Provider helpers whose custody is kept beside the store join the same
     // ancestry inventory, so a process in their trees is never read as Owner.
+    // A helper may serve several agents, so its tree names none of them.
     let auxiliary = auxiliary::read(&inventory.home, mode)?;
+    agents.resize(records.len() + auxiliary.records.len(), None);
     records.extend(auxiliary.records);
     Ok(DecodedOwnerInventory {
         records,
+        agents,
         has_live_pending_custody: has_live_pending_custody || auxiliary.has_live_pending_custody,
     })
 }

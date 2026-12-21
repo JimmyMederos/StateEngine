@@ -9,6 +9,7 @@ use se_types::{Result, SeError};
 use sha2::{Digest, Sha256 as Hasher};
 use std::sync::Arc;
 mod custody;
+mod session;
 use std::time::{Duration, Instant};
 
 pub(crate) struct LeaseGrant {
@@ -208,7 +209,7 @@ impl AdmissionContext {
 
     pub(crate) fn lease_caller(
         &self,
-        phase: &se_store::ReadPhase,
+        phase: &mut se_store::ReadPhase,
         peer: &PeerProof,
         connection: &PresentedAuthority,
         grant: &ConnectionGrant,
@@ -269,7 +270,9 @@ impl AdmissionContext {
                         "the same unfenced active original session",
                     ));
                 }
-                (Actor::Agent(agent.clone()), Some(session.clone()))
+                let actor = Actor::Agent(agent.clone());
+                self.session_peer(phase, peer, &actor)?;
+                (actor, Some(session.clone()))
             }
             _ => {
                 return Err(SeError::invalid(

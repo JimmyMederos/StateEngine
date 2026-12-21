@@ -288,7 +288,7 @@ fn can_create_needs_owner_ancestry_not_a_terminal() -> Check {
     Ok(())
 }
 
-/// Protects: a managed seat changes only its own safe settings; delegation
+/// Protects: a managed seat changes only its own safe settings; can-create
 /// needs the owner but no terminal; a bypass profile still needs the terminal.
 #[test]
 fn config_keys_admit_seats_owners_and_terminals_by_tier() -> Check {

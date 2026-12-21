@@ -3,10 +3,15 @@ use se_types::{Read, terminal};
 use std::io::{self, Write};
 #[path = "event/tool.rs"]
 mod tool;
-pub(super) fn output(value: &EventOutput, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn output(
+    value: &EventOutput,
+    hints: super::CommandHints<'_>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     match value {
         EventOutput::Present(value) | EventOutput::Other(Read::Present { value }) => {
             present(value, false, out)?;
+            continuation(value, hints, out)?;
             writeln!(out, "Use --json for full event details.")
         }
         EventOutput::Other(Read::Absent { checked }) => {
@@ -170,6 +175,56 @@ fn erased(payload: &serde_json::Value, path: &str) -> bool {
         payload.pointer(&format!("{parent}/erased")) == Some(&serde_json::Value::Bool(true))
     })
 }
+/// A sliced event read whose text [`present`] printed names the bytes it
+/// showed and the exact command, as the same caller, that reads the rest.
+fn continuation(
+    value: &HistoryEvent,
+    hints: super::CommandHints<'_>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let shown = summary_fields(&value.kind);
+    let Some(slice) = ["/body", "/prose"]
+        .into_iter()
+        .filter(|path| {
+            shown
+                .iter()
+                .any(|(_, field)| field.strip_suffix("/text") == Some(*path))
+        })
+        .filter_map(|path| value.payload.pointer(path))
+        .find(|slice| slice.get("complete") == Some(&serde_json::Value::Bool(false)))
+    else {
+        return Ok(());
+    };
+    let number = |key| slice.get(key).and_then(serde_json::Value::as_u64);
+    let (Some(offset), Some(total)) = (number("offset"), number("bytes")) else {
+        return Ok(());
+    };
+    let next = number("next_offset");
+    writeln!(
+        out,
+        "  Text shown: bytes {offset}..{} of {total}.",
+        next.unwrap_or(total)
+    )?;
+    let Some(next) = next else {
+        return Ok(());
+    };
+    let seat = match hints.act_as {
+        None => String::new(),
+        Some(seat) => match se_core::ops::AgentCommand::quoted_word(seat) {
+            Some(quoted) => format!(" --as {quoted}"),
+            // No portable command names this seat; the offset still does.
+            None => return writeln!(out, "  Continue from --offset {next}."),
+        },
+    };
+    writeln!(
+        out,
+        "  Read the rest with: {}{seat} --project {} history --event {} --offset {next}",
+        super::se_prefix(hints.home),
+        value.project.id,
+        value.event_id
+    )
+}
+
 fn fact(label: &str, text: &str, out: &mut impl Write) -> io::Result<()> {
     let mut lines = text.split('\n');
     writeln!(out, "  {label}: {}", lines.next().unwrap_or_default())?;
@@ -307,4 +362,73 @@ pub(super) fn search_page_at(
         "Use {se} history --event ID to read a full event, or --json for structured hits."
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use se_core::ops::HistoryEvent;
+    use serde_json::json;
+    type Check = Result<(), Box<dyn std::error::Error>>;
+
+    fn event(kind: &str, payload: serde_json::Value) -> Result<HistoryEvent, se_types::SeError> {
+        Ok(HistoryEvent {
+            event_id: se_types::EventId::from_parts(1_700_000_000_000, [8; 10])?,
+            position: se_types::Cursor::new("1")?,
+            recorded_at: "2026-12-21T00:00:00Z".into(),
+            project: se_core::ops::Named {
+                id: se_types::ProjectId::from_parts(1, [10; 10])?,
+                name: "demo".into(),
+            },
+            actor: se_types::ActorRef {
+                kind: "agent".into(),
+                id: "ag_test".into(),
+                name: "writer".into(),
+            },
+            writer: se_types::Writer::Direct,
+            read_at: se_types::Cursor::new("1")?,
+            kind: kind.into(),
+            payload,
+        })
+    }
+
+    fn hint(
+        value: &HistoryEvent,
+        act_as: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let mut out = Vec::new();
+        let hints = super::super::CommandHints { home: None, act_as };
+        super::continuation(value, hints, &mut out)?;
+        Ok(String::from_utf8(out)?)
+    }
+
+    /// Protects: only a sliced text the event renderer printed claims bytes
+    /// shown, and its continuation runs as the same `--as` seat.
+    #[test]
+    fn continuation_names_only_printed_text_as_the_same_caller() -> Check {
+        let sliced =
+            json!({"text": "abc", "offset": 0, "bytes": 10, "next_offset": 3, "complete": false});
+        let turn = event("session.turn", json!({"role": "assistant", "body": sliced}))?;
+        let owner = hint(&turn, None)?;
+        assert!(owner.contains("Text shown: bytes 0..3 of 10."), "{owner}");
+        assert!(
+            owner.contains("Read the rest with: se --project prj_"),
+            "{owner}"
+        );
+        assert!(
+            owner.ends_with("--offset 3\n") && !owner.contains("--as"),
+            "{owner}"
+        );
+        let seat = hint(&turn, Some("Review Seat"))?;
+        assert!(
+            seat.contains("se --as 'Review Seat' --project prj_"),
+            "{seat}"
+        );
+        let published = event("session.turn_published", json!({"prose": sliced}))?;
+        assert!(hint(&published, None)?.contains("--offset 3"));
+        for kind in ["legacy.retained", "import.unreadable", "transcript.event"] {
+            let unprinted = event(kind, json!({"body": sliced, "prose": sliced}))?;
+            assert_eq!(hint(&unprinted, Some("Review Seat"))?, "", "{kind}");
+        }
+        Ok(())
+    }
 }

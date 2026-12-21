@@ -370,11 +370,14 @@ fn refused(refusal: &Refusal) -> Response<Full<Bytes>> {
     response
 }
 
+/// Every HTTP body uses the same escaping as the stdio MCP door, so invisible,
+/// C1 and BiDi characters reach the client as JSON escapes, never literally,
+/// and the body is exactly the size the MCP response budget measured.
 fn json(status: StatusCode, value: &serde_json::Value) -> Response<Full<Bytes>> {
-    let bytes = match serde_json::to_vec(value) {
-        Ok(bytes) => bytes,
-        Err(_) => return status_only(StatusCode::INTERNAL_SERVER_ERROR),
-    };
+    let mut bytes = Vec::new();
+    if se_types::terminal::write_json(&mut bytes, value).is_err() {
+        return status_only(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let mut response = Response::new(Full::new(Bytes::from(bytes)));
     *response.status_mut() = status;
     let headers = response.headers_mut();

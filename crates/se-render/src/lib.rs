@@ -49,6 +49,16 @@ pub(crate) fn se_prefix(home: Option<&std::path::Path>) -> String {
     se_core::ops::AgentCommand::se_prefix(home)
 }
 
+/// The invocation words a printed follow-up command repeats, so it runs in
+/// the same state home and as the same caller.
+#[derive(Clone, Copy, Default)]
+pub struct CommandHints<'a> {
+    /// The state home, `None` when the platform default home is implied.
+    pub home: Option<&'a std::path::Path>,
+    /// The `--as <seat>` external seat the Owner is acting as.
+    pub act_as: Option<&'a str>,
+}
+
 /// Commands printed by a local consumer retain its resolved state home.
 pub fn output_at(
     value: &AnyOutput,
@@ -71,6 +81,19 @@ pub fn output_with_home_hint(
     atlas: Option<&se_core::ops::AtlasOptions>,
     out: &mut impl Write,
 ) -> io::Result<u8> {
+    let hints = CommandHints { home, act_as: None };
+    output_with_hints(value, json, quiet, hints, atlas, out)
+}
+
+/// Render CLI output, repeating `hints` in generated follow-up commands.
+pub fn output_with_hints(
+    value: &AnyOutput,
+    json: bool,
+    quiet: bool,
+    hints: CommandHints<'_>,
+    atlas: Option<&se_core::ops::AtlasOptions>,
+    out: &mut impl Write,
+) -> io::Result<u8> {
     // Atlas exits honor --require-complete in compact and JSON output alike.
     let atlas_code = atlas.and_then(|options| value.atlas_exit(options.require_complete));
     if !json
@@ -90,11 +113,11 @@ pub fn output_with_home_hint(
         out.flush()?;
         return Ok(code);
     }
-    let code = render_output(value, json, quiet, home, out)?;
+    let code = render_output(value, json, quiet, hints, out)?;
     Ok(atlas_code.unwrap_or(code))
 }
 pub fn output(value: &AnyOutput, json: bool, quiet: bool, out: &mut impl Write) -> io::Result<u8> {
-    render_output(value, json, quiet, None, out)
+    render_output(value, json, quiet, CommandHints::default(), out)
 }
 /// Render one human `se watch` batch while retaining friendly target names across follow pages,
 /// preserving the same exit code and `--quiet` contract as `output`.
@@ -106,7 +129,7 @@ pub fn watch_page(
     out: &mut impl Write,
 ) -> io::Result<u8> {
     let AnyOutput::RemoteWatch(watch) = value else {
-        return render_output(value, false, quiet, None, out);
+        return render_output(value, false, quiet, CommandHints::default(), out);
     };
     let code = value.exit_code();
     if !quiet || code != 0 {
@@ -121,7 +144,7 @@ fn render_output(
     value: &AnyOutput,
     json: bool,
     quiet: bool,
-    home: Option<&std::path::Path>,
+    hints: CommandHints<'_>,
     out: &mut impl Write,
 ) -> io::Result<u8> {
     if !json && matches!(value, AnyOutput::HookClaude(_)) {
@@ -147,14 +170,14 @@ fn render_output(
             out.flush()?;
             return Ok(value.exit_code());
         }
-        render_human(value, home, &mut TerminalWriter(out))?;
+        render_human(value, hints, &mut TerminalWriter(out))?;
     }
     out.flush()?;
     Ok(value.exit_code())
 }
 fn render_human(
     value: &AnyOutput,
-    home: Option<&std::path::Path>,
+    hints: CommandHints<'_>,
     out: &mut impl Write,
 ) -> io::Result<()> {
     match value {
@@ -165,10 +188,10 @@ fn render_human(
         _ => {}
     }
     let kind = value.human_kind();
-    if let Some(done) = render_core_outputs(kind, value, home, out) {
+    if let Some(done) = render_core_outputs(kind, value, hints.home, out) {
         return done;
     }
-    render_control_and_session(kind, value, home, out)
+    render_control_and_session(kind, value, hints, out)
 }
 
 fn render_core_outputs(
@@ -229,9 +252,10 @@ fn render_core_outputs(
 fn render_control_and_session(
     kind: HumanKind,
     value: &AnyOutput,
-    home: Option<&std::path::Path>,
+    hints: CommandHints<'_>,
     out: &mut impl Write,
 ) -> io::Result<()> {
+    let home = hints.home;
     match (kind, value) {
         (HumanKind::ConfigReceipt, AnyOutput::ConfigSet(v)) => {
             administration::config(&v.value, out)
@@ -274,7 +298,7 @@ fn render_control_and_session(
         (HumanKind::SearchPage, AnyOutput::HistorySearch(v)) => {
             event::search_page_at(&v.value, home, out)
         }
-        (HumanKind::Event, AnyOutput::EventRead(v)) => event::output(&v.value, out),
+        (HumanKind::Event, AnyOutput::EventRead(v)) => event::output(&v.value, hints, out),
         (HumanKind::MessageReceipt, AnyOutput::MessageSend(v)) => write::message(&v.value, out),
         (HumanKind::MessagePage, AnyOutput::MessageList(v)) => read::messages(&v.value, out),
         (HumanKind::MessageWait, AnyOutput::MessageWait(v)) => writeln!(

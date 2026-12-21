@@ -107,6 +107,10 @@ pub(crate) struct Turn {
     statuses: BTreeMap<String, String>,
     permission_tools: BTreeSet<String>,
     refused_tools: BTreeSet<String>,
+    /// Tool calls opened as `kind == "edit"`: their later updates may omit the
+    /// kind and still carry edit bodies. A subset of `statuses`, so bounded
+    /// by the same turn byte count.
+    edit_tools: BTreeSet<String>,
     bytes: usize,
     echo: String,
     last_message: Option<(String, Option<String>)>,
@@ -133,6 +137,7 @@ impl Turn {
             statuses: BTreeMap::new(),
             permission_tools: BTreeSet::new(),
             refused_tools: BTreeSet::new(),
+            edit_tools: BTreeSet::new(),
             bytes,
             echo: String::new(),
             last_message: None,
@@ -331,6 +336,10 @@ impl Turn {
             self.permission_tools.remove(id);
             self.statuses
                 .insert(id.into(), status.unwrap_or("pending").into());
+            if is_edit_tool(update) {
+                self.count(id.len())?;
+                self.edit_tools.insert(id.into());
+            }
         } else {
             if !self.statuses.contains_key(id) && !self.permission_tools.remove(id) {
                 return Err(failure("ACP tool", "update has no original tool call"));
@@ -351,7 +360,13 @@ impl Turn {
         }) {
             return Err(failure("ACP tool", "unknown tool state"));
         }
-        let update = bounded_tool_capture(update);
+        // An update without its own kind keeps the kind its call opened with;
+        // an explicit kind on the update still decides.
+        let is_edit = match update.get("kind") {
+            None => self.edit_tools.contains(id),
+            Some(_) => is_edit_tool(update),
+        };
+        let update = bounded_tool_capture(update, is_edit);
         let bytes = serde_json::to_vec(&update)
             .map_err(|_| failure("ACP tool", "encoding failed"))?
             .len();
@@ -511,8 +526,7 @@ pub(super) fn bounded_permission_tool(tool: &Value) -> Value {
 /// Transcript capture view: keeps all permission-relevant evidence identical
 /// to `bounded_permission_tool`, and also omits oversized strings in
 /// `rawOutput` (execution output, never read by permission policy).
-fn bounded_tool_capture(update: &Value) -> Value {
-    let is_edit = is_edit_tool(update);
+fn bounded_tool_capture(update: &Value, is_edit: bool) -> Value {
     map_object(update, |key, value| match key {
         "rawInput" if is_edit => bounded_edit_raw_input(value),
         "content" if is_edit => bounded_diff_content(value),
@@ -602,5 +616,37 @@ pub(super) fn text(content: Option<&Value>) -> Result<Option<&str>> {
             .ok_or_else(|| failure("ACP text", "text value is absent")),
         Some(_) => Ok(None),
         None => Err(failure("ACP text", "content block type is absent")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    /// Protects: an update without its own kind keeps the kind its call
+    /// opened with, so an edit's later bodies stay bounded; an update that
+    /// names a non-edit kind keeps its body whole, and only for itself.
+    #[test]
+    fn an_update_keeps_its_calls_edit_kind_unless_it_names_its_own() -> se_types::Result<()> {
+        let mut turn = super::Turn::new("turn-key".into(), "input".into())?;
+        let long = "x".repeat(super::MAX_TOOL_STRING + 1);
+        let update = |kind: Option<&str>| {
+            let mut update = json!({"toolCallId": "t1", "rawInput": {"newText": long}});
+            if let Some(kind) = kind {
+                update["kind"] = json!(kind);
+            }
+            update
+        };
+        turn.tool_call("tool_call", &update(Some("edit")))?;
+        turn.tool_call("tool_call_update", &update(None))?;
+        turn.tool_call("tool_call_update", &update(Some("execute")))?;
+        turn.tool_call("tool_call_update", &update(None))?;
+        let shrunk = |tool: &Value| tool.pointer("/rawInput/newText/omitted") == Some(&json!(true));
+        let kept = |tool: &Value| tool.pointer("/rawInput/newText") == Some(&json!(long));
+        let tools = &turn.tools;
+        assert_eq!(tools.len(), 4);
+        assert!(shrunk(&tools[0]) && shrunk(&tools[1]) && shrunk(&tools[3]));
+        assert!(kept(&tools[2]));
+        Ok(())
     }
 }

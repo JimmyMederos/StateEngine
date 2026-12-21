@@ -34,12 +34,12 @@ mod selection;
 /// Whether a still-prepared credential may be used: only for read-only tool
 /// discovery during its launch, never for an operation.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Pending {
+pub(crate) enum Pending {
     Discover,
     Refuse,
     ValidateOnly,
 }
-const RELAUNCH: &str = "relaunch the agent with `se launch AGENT`";
+pub(crate) const RELAUNCH: &str = "relaunch the agent with `se launch AGENT`";
 /// Purpose of the pin capability (`sec1.`) CLI, hooks and IPC present.
 pub(crate) const SESSION_CAPABILITY: &str = "session";
 #[derive(Clone)]
@@ -85,6 +85,13 @@ impl ConnectionGrant {
 pub(crate) struct OperationMetadata {
     pub selections: Option<serde_json::Value>,
     pub presence: Option<crate::client::presence::OwnerPresence>,
+}
+/// A credential row that passed its own checks, before any caller check.
+pub(crate) struct CheckedCredential {
+    pub(crate) admission: Admission,
+    /// A still-prepared credential and its hash, whose first use is recorded
+    /// only by [`AdmissionContext::admit_checked`].
+    prepared: Option<(se_store::CredentialRecord, [u8; 32])>,
 }
 pub(crate) struct CallerProof<'a> {
     pub(crate) peer: &'a PeerProof,
@@ -175,7 +182,9 @@ impl AdmissionContext {
                         self.owner_handshake(&mut phase, pending, OwnerInventoryMode::ReadOnly)
                     }
                     PresentedAuthority::Session(secret) => {
-                        self.session(&phase, secret)?;
+                        // Reject cross-agent handshakes up front; each call
+                        // also rechecks through `managed_session`.
+                        self.managed_session(&mut phase, pending.peer(), secret)?;
                         Ok(ConnectionGrant::empty())
                     }
                     PresentedAuthority::ExternalSession(secret) => {
@@ -249,7 +258,7 @@ impl AdmissionContext {
                 },
             ),
             Some(PresentedAuthority::Session(secret)) => (
-                self.session(phase, secret)?,
+                self.managed_session(phase, peer, secret)?,
                 HumanTerminal::Refused {
                     reason: "session authority cannot become an owner terminal".into(),
                 },
@@ -261,8 +270,11 @@ impl AdmissionContext {
                 ));
             }
             None => match connection {
+                // Recheck on every operation so a connection admitted during
+                // the launch window cannot continue once conflicting membership
+                // is recorded.
                 PresentedAuthority::Session(secret) => (
-                    self.session(phase, secret)?,
+                    self.managed_session(phase, peer, secret)?,
                     HumanTerminal::Refused {
                         reason: "session authority cannot become an owner terminal".into(),
                     },
@@ -480,63 +492,12 @@ impl AdmissionContext {
         })();
         super::executor::close_read(result, phase.close())
     }
-    /// Re-presenting a protected launch proof uses the normal current-session
-    /// verifier, including expiry, revocation and unproved-stop fences.
-    pub(crate) fn verify_session_capability(
-        &self,
-        secret: &se_types::Secret,
-        expected: &crate::SessionIdentity,
-    ) -> Result<()> {
-        let phase = self.reads.read_phase().map_err(|e| store_error(&e))?;
-        let admitted = match (|| -> Result<Admission> {
-            self.check_generation(&phase)?;
-            let admitted = self.session(&phase, secret)?;
-            if admitted.scope != Scope::Project(expected.project.clone())
-                || admitted.actor != Actor::Agent(expected.agent.clone())
-                || admitted.session.as_ref() != Some(&expected.session)
-            {
-                return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                    se_types::details::CapabilityInvalid {
-                        subject: "presented".into(),
-                        reason: "credential belongs to another launched session".into(),
-                        next_step: "Present the original proof for this agent's current session."
-                            .into(),
-                    },
-                )));
-            }
-            Ok(admitted)
-        })() {
-            Ok(admitted) => admitted,
-            Err(error) => return super::executor::close_read(Err(error), phase.close()),
-        };
-        let mut read = phase
-            .into_snapshot(se_core::admission::read_scope(&admitted))
-            .map_err(|error| store_error(&error))?;
-        let result = (|| {
-            let current = se_core::scope::require_present(
-                read.session(expected.session.clone())
-                    .map_err(|error| store_error(&error))?,
-                "session capability owner",
-                "Reconcile the original launched session.",
-            )?;
-            if !matches!(
-                current.current.body,
-                se_store::EventBody::SessionActivated { .. }
-            ) {
-                return Err(SeError::new(se_types::Detail::CapabilityInvalid(
-                    se_types::details::CapabilityInvalid {
-                        subject: "presented".into(),
-                        reason: "launched session is no longer active".into(),
-                        next_step: RELAUNCH.into(),
-                    },
-                )));
-            }
-            Ok(())
-        })();
-        super::executor::close_read(result, read.close())
-    }
 
-    fn session(&self, phase: &se_store::ReadPhase, secret: &se_types::Secret) -> Result<Admission> {
+    pub(crate) fn session(
+        &self,
+        phase: &se_store::ReadPhase,
+        secret: &se_types::Secret,
+    ) -> Result<Admission> {
         self.credential(phase, secret, SESSION_CAPABILITY)
     }
     /// One active credential of exactly `purpose`. The pin capability and the
@@ -557,6 +518,18 @@ impl AdmissionContext {
         purpose: &'static str,
         pending: Pending,
     ) -> Result<Admission> {
+        let checked = self.checked_credential(phase, secret, purpose, pending)?;
+        self.admit_checked(phase, checked, purpose, pending)
+    }
+    /// Every check of the credential row itself; a prepared credential's
+    /// first use is not recorded yet (see [`Self::admit_checked`]).
+    pub(crate) fn checked_credential(
+        &self,
+        phase: &se_store::ReadPhase,
+        secret: &se_types::Secret,
+        purpose: &'static str,
+        pending: Pending,
+    ) -> Result<CheckedCredential> {
         let hash: [u8; 32] = Hasher::digest(secret.expose()).into();
         let credential = match phase.credential(hash).map_err(|e| store_error(&e))? {
             Read::Present { value } => value,
@@ -614,19 +587,7 @@ impl AdmissionContext {
                 {
                     Some(("superseded by a later launch of this agent".to_owned(), RELAUNCH))
                 }
-                se_store::CredentialState::Prepared => {
-                    if pending != Pending::ValidateOnly {
-                        self.observe_prepared(phase, &credential, hash, purpose)?;
-                    }
-                    if pending == Pending::Refuse {
-                        return Err(SeError::new(se_types::Detail::SessionNotActive(
-                            se_types::details::SessionNotActive {
-                                subject: credential.session.as_str().to_owned(),
-                            },
-                        )));
-                    }
-                    None
-                }
+                se_store::CredentialState::Prepared => None,
             }
             };
         if let Some((reason, next_step)) = refusal {
@@ -638,12 +599,44 @@ impl AdmissionContext {
                 },
             )));
         }
-        Ok(Admission {
-            scope: Scope::Project(credential.project),
-            actor: Actor::Agent(credential.agent),
-            session: Some(credential.session),
-            generation: self.generation.get(),
+        Ok(CheckedCredential {
+            admission: Admission {
+                scope: Scope::Project(credential.project.clone()),
+                actor: Actor::Agent(credential.agent.clone()),
+                session: Some(credential.session.clone()),
+                generation: self.generation.get(),
+            },
+            prepared: (credential.state == se_store::CredentialState::Prepared)
+                .then_some((credential, hash)),
         })
+    }
+    /// Record a prepared credential's verified first use, then refuse it
+    /// unless `pending` lets it through. Callers run every caller check
+    /// first, so a refused caller never advances another agent's launch.
+    pub(crate) fn admit_checked(
+        &self,
+        phase: &se_store::ReadPhase,
+        checked: CheckedCredential,
+        purpose: &'static str,
+        pending: Pending,
+    ) -> Result<Admission> {
+        let CheckedCredential {
+            admission,
+            prepared,
+        } = checked;
+        if let Some((credential, hash)) = prepared {
+            if pending != Pending::ValidateOnly {
+                self.observe_prepared(phase, &credential, hash, purpose)?;
+            }
+            if pending == Pending::Refuse {
+                return Err(SeError::new(se_types::Detail::SessionNotActive(
+                    se_types::details::SessionNotActive {
+                        subject: credential.session.as_str().to_owned(),
+                    },
+                )));
+            }
+        }
+        Ok(admission)
     }
     pub(crate) fn machine_key(&self) -> Result<se_types::Secret> {
         let path = self.state_directory.join("credential");

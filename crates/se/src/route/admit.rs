@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 /// A hook may reach C3 with a prepared credential, but a retired or superseded
 /// session must not start a host. This read grants no operation authority: the
 /// host still authenticates and admits the request on its own current pin.
-pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
+pub fn hook_session(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Result<()> {
     use se_store::EventBody;
     let secret = cx.session.as_ref().ok_or_else(|| {
         SeError::new(se_types::Detail::SessionRequired(
@@ -22,23 +22,27 @@ pub fn hook_session(cx: &Bootstrap, phase: ReadPhase) -> Result<()> {
         ))
     })?;
     let states = [CredentialState::Prepared, CredentialState::Active];
+    let current = |phase: &ReadPhase, record: &se_store::CredentialRecord| {
+        let hash = Sha256::digest(secret.expose()).into();
+        if (record.state == CredentialState::Prepared
+            && record.activation_deadline_us <= super::execute::now_us()?)
+            || phase
+                .credential_superseded(hash)
+                .map_err(|e| store_error(&e))?
+            || phase
+                .credential_stop_unproved(hash)
+                .map_err(|e| store_error(&e))?
+        {
+            return Err(SeError::invalid(
+                "hook session credential",
+                "a current prepared or active unexpired session-purpose credential with no unresolved stop",
+            ));
+        }
+        Ok(())
+    };
+    let subject = "hook session credential";
     let (admission, record) =
-        session_admission(&phase, secret, "hook session credential", &states)?;
-    let hash = Sha256::digest(secret.expose()).into();
-    if (record.state == CredentialState::Prepared
-        && record.activation_deadline_us <= super::execute::now_us()?)
-        || phase
-            .credential_superseded(hash)
-            .map_err(|e| store_error(&e))?
-        || phase
-            .credential_stop_unproved(hash)
-            .map_err(|e| store_error(&e))?
-    {
-        return Err(SeError::invalid(
-            "hook session credential",
-            "a current prepared or active unexpired session-purpose credential with no unresolved stop",
-        ));
-    }
+        session_caller(&mut phase, files, secret, (subject, &states), current)?;
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
@@ -105,7 +109,7 @@ fn seat_read<T>(
     secret: &se_types::Secret,
     read: impl FnOnce(ReadPhase, Admission, se_types::ProjectId) -> Result<T>,
 ) -> Result<T> {
-    let super::setup::Setup::Present((_files, (_reader, phase))) =
+    let super::setup::Setup::Present((files, (_reader, mut phase))) =
         super::setup::inspect_phase(home, None)?
     else {
         return Err(scope::unreadable(
@@ -114,9 +118,41 @@ fn seat_read<T>(
         ));
     };
     let states = [CredentialState::Prepared, CredentialState::Active];
-    let (seat, _) = session_admission(&phase, secret, "seat scope credential", &states)?;
+    let subject = ("seat scope credential", &states[..]);
+    let (seat, _) = session_caller(&mut phase, &files, secret, subject, |_, _| Ok(()))?;
     let project = scope::project(&seat)?;
     read(phase, seat, project)
+}
+
+/// The one CLI admission of `SE_SESSION`, for direct reads (MCP `initialize`,
+/// hook preflight) and forwarded calls alike: the credential's own checks,
+/// including the caller's `current` rule for its record, then the caller's
+/// process tree, before anything is read or a host starts.
+fn session_caller(
+    phase: &mut ReadPhase,
+    files: &Files,
+    secret: &se_types::Secret,
+    (subject, states): (&str, &[CredentialState]),
+    current: impl FnOnce(&ReadPhase, &se_store::CredentialRecord) -> Result<()>,
+) -> Result<(Admission, se_store::CredentialRecord)> {
+    let (admission, record) = session_admission(phase, secret, subject, states)?;
+    current(phase, &record)?;
+    session_process(phase, files, &admission)?;
+    Ok((admission, record))
+}
+
+/// A direct read runs in this process, so it is refused inside another
+/// agent's tree exactly as the host refuses that agent's IPC peer.
+fn session_process(phase: &mut ReadPhase, files: &Files, admission: &Admission) -> Result<()> {
+    let agent = match &admission.actor {
+        Actor::Agent(agent) => agent,
+        Actor::Chief(chief) => &chief.agent,
+        Actor::Human(_) | Actor::Remote(_) | Actor::Guest => return Ok(()),
+    };
+    let inventory = phase
+        .owner_guard(files, owner::budget()?)
+        .map_err(|error| store_error(&error))?;
+    se_host::verify_session_process(&inventory, se_proc::OwnerTarget::Current, agent)
 }
 
 /// A session credential's own admission and record: present, session-purpose,
@@ -174,9 +210,10 @@ pub fn observe_with_mode(
     bound: Option<&Deadline>,
 ) -> Result<Caller> {
     if let Some(secret) = &cx.session {
-        let states = [CredentialState::Active];
+        let subject = ("session credential", &[CredentialState::Active][..]);
+        let admission = session_caller(phase, files, secret, subject, |_, _| Ok(()))?.0;
         return Ok(Caller {
-            admission: session_admission(phase, secret, "session credential", &states)?.0,
+            admission,
             terminal: HumanTerminal::Refused {
                 reason: "session authority cannot become an owner terminal".into(),
             },

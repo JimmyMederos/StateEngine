@@ -77,6 +77,7 @@ pub fn execute(
                 &context,
                 input,
                 &admitted.admission,
+                &admitted.terminal,
                 &deadline,
             )
             .await;

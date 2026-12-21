@@ -278,6 +278,9 @@ pub enum DelegationSetting {
 impl DelegationSetting {
     pub const KEYS: &'static str =
         "delegation.allow, delegation.remote_allow or delegation.max_preset";
+    /// The same keys as the head of a longer list.
+    pub const KEYS_LISTED: &'static str =
+        "delegation.allow, delegation.remote_allow, delegation.max_preset";
 
     /// The setting a `delegation.` configuration key names.
     pub fn from_key(key: &str) -> Result<Self> {
@@ -290,7 +293,7 @@ impl DelegationSetting {
                     argument: "delegation setting".into(),
                     got: key.chars().flat_map(char::escape_debug).collect(),
                     expected: format!(
-                        "{}; edit other [delegation] fields in config.toml",
+                        "{}; `se config get` reads the other [delegation] bounds, which change only by editing config.toml",
                         Self::KEYS
                     ),
                 },
