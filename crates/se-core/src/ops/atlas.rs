@@ -141,8 +141,10 @@ pub struct AtlasImpact {
     #[serde(default)]
     pub target: Option<AtlasTarget>,
     /// Combine the impact of every path the working tree changed against
-    /// this revision (staged, unstaged and untracked), e.g. HEAD or main.
-    #[serde(default)]
+    /// this revision (staged, unstaged and untracked), e.g. HEAD or main;
+    /// `true` means HEAD and `false` is the same as leaving it out.
+    #[serde(default, deserialize_with = "diff_flag")]
+    #[schemars(schema_with = "diff_schema")]
     pub diff: Option<String>,
     #[serde(default = "depth")]
     pub depth: u8,
@@ -150,6 +152,31 @@ pub struct AtlasImpact {
     pub include_name_only: bool,
     #[serde(flatten)]
     pub options: AtlasOptions,
+}
+/// How a caller names a diff base: `true` for HEAD, or a revision.
+fn diff_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "description": "true (or a base revision such as main) for the working tree's changes; false or absent for a target",
+        "anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "null"}],
+        "default": null
+    })
+}
+/// `diff` as a revision, `true` (HEAD) or `false` (no diff), so an agent can
+/// ask for its working-tree impact without spelling a base.
+fn diff_flag<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Spelling {
+        Flag(bool),
+        Base(String),
+    }
+    Ok(match Option::<Spelling>::deserialize(deserializer)? {
+        None | Some(Spelling::Flag(false)) => None,
+        Some(Spelling::Flag(true)) => Some("HEAD".to_owned()),
+        Some(Spelling::Base(base)) => Some(base),
+    })
 }
 /// Changed paths one diff impact reads at most.
 pub const IMPACT_DIFF_PATHS: usize = 32;
@@ -203,16 +230,16 @@ impl AtlasImpact {
                 }))
             }
             (None, Some(_)) => Err(SeError::invalid(
-                "Atlas impact --diff with a cursor",
-                "one diff answer without a cursor; narrow it with --depth 1 or raise --budget",
+                "Atlas impact diff with a cursor",
+                "one diff answer without a cursor; narrow it with depth 1 or a larger byte budget",
             )),
             (Some(_), Some(_)) => Err(SeError::invalid(
-                "Atlas impact target together with --diff",
-                "either a target (se atlas impact NAME) or --diff [BASE] for the changed files, not both",
+                "Atlas impact target together with diff",
+                "either a target or a diff base for the changed files, not both",
             )),
             (None, None) => Err(SeError::invalid(
                 "Atlas impact target",
-                "a symbol name, --file path, --path FILE --line N, or --diff [BASE]",
+                "a symbol name, file path or path and line, or a diff base for the changed files",
             )),
         }
     }
@@ -234,8 +261,8 @@ fn diff_base(base: &str) -> Result<String> {
         || !base.chars().all(allowed)
     {
         return Err(SeError::invalid(
-            "Atlas impact --diff base",
-            "a non-empty branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths; omit the value for HEAD",
+            "Atlas impact diff base",
+            "a non-empty branch, tag, commit or HEAD~N, up to 200 characters, without ranges or paths; pass HEAD for the current commit",
         ));
     }
     Ok(base.to_owned())
@@ -309,7 +336,7 @@ fn unpaged(family: &str, options: &AtlasOptions) -> Result<()> {
         Some(_) => Err(SeError::invalid(
             &format!("Atlas {family} cursor"),
             &format!(
-                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise --limit or --budget instead)"
+                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise the limit or byte budget instead)"
             ),
         )),
     }

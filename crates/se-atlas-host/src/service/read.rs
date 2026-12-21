@@ -22,8 +22,9 @@ use std::time::Instant;
 /// The refusal while a root has no store to read yet.
 pub const STARTING: &str = "Atlas indexing is queued or starting; retry this query in 1 second, or use se status to watch progress";
 
-/// Smallest file an edit hook outlines; smaller files are read whole anyway.
-const HOOK_OUTLINE_BYTES: i64 = 32 * 1024;
+/// Smallest file a read hook outlines: a few screens of code, below which
+/// the outline would only repeat what the read shows at once.
+const HOOK_OUTLINE_BYTES: i64 = 4 * 1024;
 /// Outline entries a hook lists.
 const HOOK_OUTLINE_ENTRIES: usize = 40;
 
@@ -33,7 +34,9 @@ pub trait RecordCheck {
     fn hit(&self, pointer: &RecordPointer, query: Option<&QueryText>) -> Result<Read<RecordHit>>;
 }
 
-/// Index-only context for an edit hook naming a symbol.
+/// Context for a hook naming a symbol: from the index alone, except the
+/// same-file callers, which come from one guarded read of the defining file
+/// while it is still the indexed revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookSymbol {
     pub name: String,
@@ -41,6 +44,10 @@ pub struct HookSymbol {
     pub line: u32,
     /// Files importing the defining file and holding the name.
     pub callers: Vec<String>,
+    /// Declarations in the defining file whose code names it, outside its own
+    /// definitions, and whether that list is every one of them.
+    pub local_callers: Vec<String>,
+    pub local_complete: bool,
     /// Records the viewer may read that mention the symbol or its file.
     pub mentions: usize,
 }
@@ -190,9 +197,11 @@ impl Root {
         }))
     }
 
-    /// A unique definition of `name`, with its importers, from SQL alone.
+    /// A unique definition of `name`, with its importers from SQL and its
+    /// same-file callers from the one defining file, read through custody.
     pub fn hook_symbol(&self, name: &str, hook: &HookRead) -> Result<Option<HookSymbol>> {
         let target = Target::Symbol(name.to_owned());
+        let source = self.shared.source();
         self.shared.with_reader(|reader| {
             se_atlas::query::within(reader, hook.deadline, |reader| {
                 let Found::Found(found) = hooks(reader, &target, Some(&hook.viewer))? else {
@@ -202,11 +211,26 @@ impl Root {
                 let ([symbol, ..], [file]) = (&found.definitions[..], &found.files[..]) else {
                     return Ok(None);
                 };
+                let local = match source {
+                    // A capped list may leave out some of the symbol's own
+                    // impl blocks, which would then read as its callers.
+                    Some(source) if !found.definitions_capped => {
+                        se_atlas::query::same_file_callers(
+                            reader,
+                            source,
+                            &found.definitions,
+                            hook.deadline,
+                        )?
+                    }
+                    Some(_) | None => se_atlas::query::SameFileCallers::default(),
+                };
                 Ok(Some(HookSymbol {
                     name: symbol.name.clone(),
                     path: file.path.clone(),
                     line: found.definitions.iter().map(|s| s.line).min().unwrap_or(1),
                     callers: found.importers.items.clone(),
+                    local_callers: local.names,
+                    local_complete: local.complete,
                     mentions: found.mentions,
                 }))
             })

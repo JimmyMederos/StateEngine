@@ -33,16 +33,23 @@ fn check(read: Read<()>, expected: &str) -> Check {
         render::refs(
             &answer(read.clone().map(|()| panic!("unavailable value")))?,
             4096,
+            render::Surface::Cli,
         )?,
         render::impact(
             &answer(read.clone().map(|()| panic!("unavailable value")))?,
             4096,
+            render::Surface::Cli,
         )?,
         render::changes(
             &answer(read.clone().map(|()| panic!("unavailable value")))?,
             4096,
+            render::Surface::Cli,
         )?,
-        render::outline(&answer(read.map(|()| panic!("unavailable value")))?, 4096)?,
+        render::outline(
+            &answer(read.map(|()| panic!("unavailable value")))?,
+            4096,
+            render::Surface::Cli,
+        )?,
     ];
     for output in outputs {
         assert!(

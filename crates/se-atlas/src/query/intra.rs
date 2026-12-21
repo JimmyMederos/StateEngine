@@ -8,9 +8,20 @@ use super::{
     impact::ImpactIncomplete,
     target::{file_symbols, tightest_enclosing},
 };
-use crate::index::{Result, custody::IndexSourceRoot, extract::find_words, store::ReadSnapshot};
-use crate::search::{Budget, FileRead, confirm::read_masked_lines};
-use std::collections::{HashMap, HashSet};
+use crate::index::{
+    Result,
+    custody::{GuardedRead, IndexSourceRoot},
+    extract::find_words,
+    store::{ReadSnapshot, Reader},
+};
+use crate::search::{
+    Budget, FileRead,
+    confirm::{masked_code, read_masked_lines},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 /// Defining files scanned for intra-file caller chains.
 const MAX_INTRA_FILES: usize = 16;
@@ -207,4 +218,88 @@ fn walk_file_callers(
         state.extra_names_by_file.insert(file_id, sorted);
     }
     Ok(())
+}
+
+/// Most same-file callers [`same_file_callers`] names.
+pub const SAME_FILE_CALLERS: usize = 5;
+
+/// Declarations in a symbol's own file whose code names it, one hop.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SameFileCallers {
+    /// Enclosing declarations, in file order, at most [`SAME_FILE_CALLERS`].
+    pub names: Vec<String>,
+    /// False when the file was not read whole, was unreadable or edited since
+    /// it was indexed, or more callers exist than are named.
+    pub complete: bool,
+}
+
+/// The declarations that name a symbol in its own file, outside every one of
+/// its `definitions` there (a type and its impl blocks are one symbol), for
+/// an edit-time hint. Reads that one file through custody with comments and
+/// strings masked, only while it is the very revision the index took the
+/// definitions' lines from: lines moved by an edit not yet indexed would name
+/// the wrong declarations. Stops at `deadline` or once more callers exist
+/// than are named.
+pub fn same_file_callers(
+    reader: &Reader,
+    root: &IndexSourceRoot,
+    definitions: &[SymbolRef],
+    deadline: Instant,
+) -> Result<SameFileCallers> {
+    let expired = || Instant::now() >= deadline;
+    let Some(symbol) = definitions.first().filter(|_| !expired()) else {
+        return Ok(SameFileCallers::default());
+    };
+    let Ok(GuardedRead::Source(file)) = root.read_guarded_file(&symbol.file.path) else {
+        return Ok(SameFileCallers::default());
+    };
+    let live = *blake3::hash(&file.bytes).as_bytes();
+    let snapshot = reader.snapshot()?;
+    // The index may have moved on since `definitions` were read, so the
+    // spans below must be of the same revision too.
+    if live != symbol.revision || !holds_revision(&snapshot, symbol.file.id, &live)? {
+        return Ok(SameFileCallers::default());
+    }
+    let symbols = file_symbols(&snapshot, symbol.file.id)?;
+    let own: Vec<&SymbolRef> = definitions
+        .iter()
+        .filter(|definition| definition.file.id == symbol.file.id)
+        .collect();
+    let mut seen: HashSet<i64> = own.iter().map(|definition| definition.id).collect();
+    let Some(code) = masked_code(&symbol.file.path, &file.bytes) else {
+        return Ok(SameFileCallers::default());
+    };
+    let mut found = SameFileCallers {
+        names: Vec::new(),
+        complete: !file.prefix_only,
+    };
+    for (line, text) in (1u32..).zip(code.lines()) {
+        if line % 256 == 1 && expired() {
+            found.complete = false;
+            break;
+        }
+        if own.iter().any(|d| (d.line..=d.end_line).contains(&line))
+            || find_words(text, &symbol.name, true).is_empty()
+        {
+            continue;
+        }
+        if let Some(caller) = tightest_enclosing(&symbols, line)
+            && seen.insert(caller.id)
+        {
+            if found.names.len() == SAME_FILE_CALLERS {
+                found.complete = false;
+                break;
+            }
+            found.names.push(caller.name.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the index holds exactly this revision of a file.
+fn holds_revision(snapshot: &ReadSnapshot<'_>, file: i64, revision: &[u8; 32]) -> Result<bool> {
+    Ok(snapshot
+        .connection()
+        .prepare_cached("SELECT 1 FROM files WHERE id=?1 AND hash=?2")?
+        .exists(rusqlite::params![file, revision.as_slice()])?)
 }

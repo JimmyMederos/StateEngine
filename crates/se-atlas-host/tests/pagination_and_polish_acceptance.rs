@@ -723,7 +723,7 @@ fn walk_signal_pages(
         let answer = live
             .root()?
             .find(&signal_query(2, cursor.take())?, &DenyAllRecords)?;
-        let text = render::search(&answer, 65_536, false)?;
+        let text = render::search(&answer, 65_536, false, render::Surface::Cli)?;
         let page = present(answer.data)?;
         paged.extend(signal_places(&page));
         let Some(next) = page.page.next().map(cursor_to_atlas).transpose()? else {
@@ -783,8 +783,8 @@ fn find_ranks_by_signal_pages_in_that_order_and_renders_grouped() -> TestResult 
     let answer = live
         .root()?
         .find(&signal_query(50, None)?, &DenyAllRecords)?;
-    let rendered = render::search(&answer, 65_536, false)?;
-    let explained = render::search(&answer, 65_536, true)?;
+    let rendered = render::search(&answer, 65_536, false, render::Surface::Cli)?;
+    let explained = render::search(&answer, 65_536, true, render::Surface::Cli)?;
     let whole = signal_places(&present(answer.data)?);
     let definition = ("src/widget.rs".to_owned(), 1, Signal::Definition);
     assert_eq!(whole.first(), Some(&definition), "{whole:?}");
@@ -834,7 +834,7 @@ fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> T
         narrowed.full = full;
         narrowed.scope.paths = vec![se_types::code::RelativePath::new("src/noisy.rs")?];
         let answer = live.root()?.find(&narrowed, &DenyAllRecords)?;
-        let rendered = render::search(&answer, 65_536, false)?;
+        let rendered = render::search(&answer, 65_536, false, render::Surface::Cli)?;
         let entries = rendered
             .lines()
             .filter(|line| line.starts_with("  L"))
@@ -854,7 +854,7 @@ fn narrowing_to_one_file_reveals_all_hits_and_rejects_unversioned_cursors() -> T
         None,
     )?;
     let empty_ans = live.root()?.find(&empty_q, &DenyAllRecords)?;
-    let empty_explain = render::search(&empty_ans, 16_384, true)?;
+    let empty_explain = render::search(&empty_ans, 16_384, true, render::Surface::Cli)?;
     assert!(
         empty_explain.contains("rank_version: none (0 hits)"),
         "{empty_explain}"
@@ -895,7 +895,7 @@ fn escaped_full_body_and_previews_respect_12kib_ceiling() -> TestResult {
         let mut q = find_query(SearchKind::All, term, budget(10, 16_384)?, None)?;
         q.full = true;
         let ans = live.root()?.find(&q, &DenyAllRecords)?;
-        let rendered = render::search(&ans, 16_384, false)?;
+        let rendered = render::search(&ans, 16_384, false, render::Surface::Cli)?;
         assert!(rendered.len() <= 12 * 1024, "{term} len={}", rendered.len());
         let res = present(ans.data)?;
         assert!(
@@ -924,7 +924,7 @@ fn escaped_full_body_and_previews_respect_12kib_ceiling() -> TestResult {
         synthetic.data = se_types::Read::Present {
             value: synthetic_value,
         };
-        assert!(render::search(&synthetic, 16_384, false).is_err());
+        assert!(render::search(&synthetic, 16_384, false, render::Surface::Cli).is_err());
 
         let mut preview_items = value.page.items().to_vec();
         if let Some(hit) = preview_items.first_mut() {
@@ -941,7 +941,7 @@ fn escaped_full_body_and_previews_respect_12kib_ceiling() -> TestResult {
         synthetic_preview.data = se_types::Read::Present {
             value: full_no_body,
         };
-        assert!(render::search(&synthetic_preview, 16_384, false).is_err());
+        assert!(render::search(&synthetic_preview, 16_384, false, render::Surface::Cli).is_err());
     }
 
     live.stop(STOP_TIMEOUT)
@@ -970,7 +970,7 @@ fn near_miss_spelling_suggestions_paginate_and_explain_honestly() -> TestResult 
             cursor.take(),
         )?;
         let ans = live.root()?.find(&q, &DenyAllRecords)?;
-        let explained = render::search(&ans, 16_384, true)?;
+        let explained = render::search(&ans, 16_384, true, render::Surface::Cli)?;
         assert!(
             explained.contains("order: near-match spelling suggestions (did you mean)"),
             "{explained}"

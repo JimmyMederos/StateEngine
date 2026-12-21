@@ -259,10 +259,11 @@ a conditional update into an unconditional overwrite.
         name: "atlas",
         title: "Inspect code before editing",
         summary: "Use optional code navigation: one pre-edit inspect call and focused find.",
-        body: r#"Atlas is optional code navigation. Agents get three tools: stateengine_atlas_inspect,
-stateengine_atlas_find and stateengine_atlas_map. se atlas inspect, find and map are the
-same calls from a shell; se atlas outline, refs, impact and changes page one section
-further, and se atlas impact --diff shows what your uncommitted changes reach.
+        body: r#"Atlas is optional code navigation. Agents get four tools: stateengine_atlas_inspect,
+stateengine_atlas_find, stateengine_atlas_impact and stateengine_atlas_map. se atlas
+inspect, find, impact and map are the same calls from a shell; se atlas outline, refs
+and changes page one section further. Impact with diff: true (se atlas impact --diff)
+shows what your uncommitted changes reach.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
 The native controller runs on Linux, Windows and macOS. Other compositions can report it
@@ -271,15 +272,18 @@ unavailable. Optional code indexing is separate from saved conversations and mai
 Before editing, inspect takes one target as a plain string: a path, path:line or
 symbol name, tried in that order, such as "src/auth.rs" or "authenticate". It returns
 a symbol's signature and first lines (or the definitions to choose from), the defining
-file's declarations, callers and other references, dependents within two hops with
-possible covering tests and linked records, and edits Atlas observed to that file in the
-last seven days. Each section keeps its own coverage and continuation, and says why when
+file's declarations (for a symbol, the ones next to it; section outline lists all),
+callers and other references, dependents within two hops with possible covering tests
+and linked records, and the changes Atlas indexed in that file in the last seven days,
+which are not attributed to an agent. Each section keeps its own coverage and continuation, and says why when
 the target has no single defining file; section plus its more: cursor continues one. Use se schema atlas.inspect for
 its complete grammar. root selects a registered worktree when a project has several;
 copy its ID from results. File paths are relative to that registered root.
 
 For stateengine_atlas_find, regex: true treats query as a case-sensitive regular
-expression over live source; (?i) requests case-insensitive matching. Inspect
+expression over live source; (?i) requests case-insensitive matching. Its default kind
+searches symbols, paths and live source; set kind to message, working, edit (captured
+agent edits), commit or turn to search those records instead. Inspect
 coverage, index state, confidence, omissions and continuation on bounded answers.
 Name-only reference candidates are not claimed as resolved references.
 "#,
@@ -411,8 +415,8 @@ instead of overwriting.
 Codebase navigation (Atlas):
 When Atlas tools are advertised, call stateengine_atlas_inspect with a path,
 path:line or symbol name before editing or tracing references, and
-stateengine_atlas_find (regex: true for regex) to search symbols, live source,
-recent agent edits and project messages together.
+stateengine_atlas_find (regex: true for regex) to search symbols, paths and live
+source; set kind to search messages, captured agent edits or other records.
 
 Safe retries and deeper topics:
 Write mutations (such as sending mail, updating working notes or writing

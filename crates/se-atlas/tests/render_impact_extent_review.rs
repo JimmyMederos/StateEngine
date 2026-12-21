@@ -77,7 +77,11 @@ fn page(
         next: None,
         complete: true,
     };
-    Ok(render::impact(&answer(value)?, 65_536)?)
+    Ok(render::impact(
+        &answer(value)?,
+        65_536,
+        render::Surface::Cli,
+    )?)
 }
 
 #[test]
@@ -166,9 +170,9 @@ fn fit_impact_trims_one_answer_until_it_renders() -> Check {
         complete: true,
     })?;
     let room = 2_000;
-    assert!(render::impact(&fitted, room).is_err());
+    assert!(render::impact(&fitted, room, render::Surface::Cli).is_err());
     render::fit_impact(&mut fitted, room);
-    render::impact(&fitted, room)?;
+    render::impact(&fitted, room, render::Surface::Cli)?;
     let Read::Present { value } = &fitted.data else {
         return Err("a trimmed answer stays present".into());
     };
@@ -180,5 +184,66 @@ fn fit_impact_trims_one_answer_until_it_renders() -> Check {
     let before = fitted.clone();
     render::fit_impact(&mut fitted, room);
     assert_eq!(fitted, before);
+    Ok(())
+}
+
+const NO_TESTS: &str = "tests: none reach this target\n";
+
+fn untested() -> Result<Answer<Read<Impact>>, Box<dyn std::error::Error>> {
+    answer(Impact {
+        dependents: vec![dependent(at(2, "src/caller.rs", None)?, Vec::new())],
+        tests: Vec::new(),
+        records: Vec::new(),
+        omitted_frontier: 0,
+        frontier_count_complete: true,
+        next: None,
+        complete: true,
+    })
+}
+
+#[test]
+fn only_a_whole_walk_of_a_settled_index_says_no_test_reaches() -> Check {
+    let says = |answer: &Answer<Read<Impact>>| -> Result<bool, Box<dyn std::error::Error>> {
+        Ok(render::impact(answer, 65_536, render::Surface::Tool)?.contains(NO_TESTS))
+    };
+    assert!(says(&untested()?)?);
+
+    let mut advanced = untested()?;
+    advanced.snapshot_advanced = true;
+    assert!(!says(&advanced)?, "the snapshot moved during the walk");
+
+    let mut retired = untested()?;
+    retired.epoch_retired = true;
+    assert!(!says(&retired)?, "the index was replaced");
+
+    let mut deferred = untested()?;
+    deferred.index.coverage.deferred_files = 1;
+    assert!(!says(&deferred)?, "a skipped file may be a test");
+    Ok(())
+}
+
+#[test]
+fn a_diff_that_changed_nothing_claims_nothing_about_tests() -> Check {
+    let page = |paths: Vec<RelativePath>| {
+        let scope = DiffScope {
+            base: "HEAD".into(),
+            paths,
+            more: false,
+        };
+        let mut found = untested()?;
+        if let Read::Present { value } = &mut found.data {
+            value.dependents.clear();
+        }
+        let page = render::diff_impact(&found, &scope, 65_536, render::Surface::Tool)?;
+        Ok::<_, Box<dyn std::error::Error>>(page)
+    };
+    let clean = page(Vec::new())?;
+    assert!(
+        clean.starts_with("diff against HEAD: 0 changed files\n"),
+        "{clean}"
+    );
+    assert!(!clean.contains(NO_TESTS), "{clean}");
+    let changed = page(vec![RelativePath::new("src/lib.rs")?])?;
+    assert!(changed.contains(NO_TESTS), "{changed}");
     Ok(())
 }

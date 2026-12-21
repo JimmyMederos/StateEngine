@@ -74,6 +74,7 @@ pub const MCP_IDENTITY_ARGUMENT_ROLES: &[(&str, &[FieldRole])] = &[
     ("stateengine_delegate_cancel", CALLER_FIELDS),
     ("stateengine_atlas_inspect", CALLER_FIELDS),
     ("stateengine_atlas_find", CALLER_FIELDS),
+    ("stateengine_atlas_impact", CALLER_FIELDS),
     ("stateengine_atlas_map", CALLER_FIELDS),
 ];
 pub fn fields(tool: &str) -> Result<&'static [FieldRole]> {

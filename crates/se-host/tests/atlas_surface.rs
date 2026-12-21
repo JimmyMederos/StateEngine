@@ -10,12 +10,12 @@ type Check = std::result::Result<(), Box<dyn std::error::Error>>;
 fn atlas_tools_and_cli_routes_share_closed_bounded_inputs() -> Check {
     let tools = mcp_tools()?;
     for name in ["find", "inspect", "refs", "impact", "changes", "outline"] {
-        // Agents get find and inspect; the other reads stay CLI pages.
+        // Agents get find, inspect and impact; the other reads stay CLI pages.
         assert_eq!(
             tools
                 .iter()
                 .any(|tool| tool.name == format!("stateengine_atlas_{name}")),
-            matches!(name, "find" | "inspect"),
+            matches!(name, "find" | "inspect" | "impact"),
             "{name}"
         );
         let meta = CATALOGUE

@@ -145,16 +145,21 @@ printed by `se status` (or the file selected by `SE_CONFIG`), set `enabled = tru
 `[atlas]`, then run `se down` and `se up` with the same `--home` you normally use.
 `se config set` changes saved agent settings only.
 
-Agents get three Atlas tools. `stateengine_atlas_inspect` takes one target before an
+Agents get four Atlas tools. `stateengine_atlas_inspect` takes one target before an
 edit and returns, in one call, the definition with its signature and first lines,
-the defining file's declarations, callers and other references, dependents within
-two hops with possible covering tests and linked records, and edits Atlas observed to
-that file in the last seven days. Each section keeps its own coverage; refs and
-recent edits continue with a cursor. `stateengine_atlas_find` locates code, text,
-recent edits and messages by query. `stateengine_atlas_map` returns a short digest of
-the repository: its largest areas and the files most others import. From a shell,
-`se atlas inspect TARGET`, `se atlas find QUERY` and `se atlas map` are the same
-calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
+callers and other references, dependents within two hops with possible covering
+tests and linked records, and the changes Atlas indexed in that file in the last
+seven days (not attributed to an agent). A file target lists its declarations; a
+symbol lists the declarations next to it, and `section: "outline"` returns them all.
+Each section keeps its own coverage; refs and recent changes continue with a cursor.
+`stateengine_atlas_find` locates symbols, paths and live source text by query; project
+messages, working notes, captured agent edits, commits and turns are searched by
+setting `kind`. `stateengine_atlas_impact` shows what a change reaches: dependents,
+possible covering tests (or that none reach it) and linked records, for one target or,
+with `diff: true` or a base revision, every file the working tree changed.
+`stateengine_atlas_map` returns a short digest of the repository: its largest areas and
+the files most others import. From a shell, `se atlas inspect TARGET`,
+`se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
 `se atlas outline` and `se atlas impact` answer in one page, and
 `se atlas impact --diff [BASE]` combines the dependents of every file the working
 tree changed against BASE (default `HEAD`). They start the host if it is not

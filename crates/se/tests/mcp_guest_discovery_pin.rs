@@ -1,5 +1,6 @@
 //! Reviewer-owned pin: a harness's server health check must leave no host
-//! running, and the host-less guest catalogue must equal the host-served one.
+//! running, and the host-less guest catalogue must equal the host-served one
+//! restricted to the tools a guest may call.
 //! No provider account is used; the provider is a synthetic stand-in that
 //! really starts the registered server and lists its tools, as a real
 //! harness's `mcp get` readback does.
@@ -350,15 +351,33 @@ mod served {
         Ok(())
     }
 
-    /// Both catalogues, fetched against the running host, must be identical.
+    /// Whether core admits an unbound guest to the named tool.
+    fn guest_callable(tool: &Value) -> bool {
+        se_core::ops::CATALOGUE.iter().any(|meta| {
+            matches!(meta.mcp, se_core::registry::McpExposure::Tool { name, .. } if Some(name) == tool["name"].as_str())
+                && se_core::admission::guest_callable(meta)
+        })
+    }
+
+    /// Both catalogues, fetched against the running host: the guest's is the
+    /// served one without the tools a guest would be refused.
     async fn compare(home: &Path, capability: &str) -> Check {
         // Served by the running host for an authenticated session.
         let served = catalogue(&stdio_list(home, Some(capability)).await?)?;
-        // Answered by a guest with no session: must be identical.
+        // Answered by a guest with no session: only what a guest may call.
         let guest = catalogue(&stdio_list(home, None).await?)?;
+        let callable: Vec<Value> = served
+            .iter()
+            .filter(|t| guest_callable(t))
+            .cloned()
+            .collect();
         require(
-            guest == served,
-            "host-less guest catalogue differs from the host-served catalogue",
+            callable.len() < served.len(),
+            "the served catalogue holds no session-only tool",
+        )?;
+        require(
+            guest == callable,
+            "host-less guest catalogue differs from the host-served guest-callable tools",
         )
     }
 

@@ -270,7 +270,7 @@ async fn dispatch_inner(
         match backend
             .atlas_available(Arc::clone(&capability))
             .await
-            .and_then(tools)
+            .and_then(|atlas| tools(atlas, Audience::Agent))
         {
             Ok(result) => success(id, result),
             Err(error) => rpc_error(id, SESSION_REQUIRED, &error.to_string()),
@@ -349,36 +349,59 @@ fn unauthenticated_tools_list(
             return None;
         }
         let atlas = backend.configured_atlas().unwrap_or(Ok(false));
-        return Some(match atlas.and_then(tools) {
-            Ok(result) => success(id.clone(), result),
-            Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
-        });
+        return Some(
+            match atlas.and_then(|atlas| tools(atlas, Audience::Agent)) {
+                Ok(result) => success(id.clone(), result),
+                Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
+            },
+        );
     }
     let explicit = params.get("_meta").is_some_and(|meta| {
         !meta.is_object() || meta.get("stateengine.session-capability-v1").is_some()
     });
     let guest = capability.is_none() && !explicit && std::env::var_os("SE_SESSION").is_none();
     if guest && let Some(atlas) = backend.configured_atlas() {
-        return Some(match atlas.and_then(tools) {
-            Ok(result) => success(id.clone(), result),
-            Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
-        });
+        // A guest is offered only what a guest may call; the rest would
+        // refuse with session-required, so listing it wastes the context.
+        return Some(
+            match atlas.and_then(|atlas| tools(atlas, Audience::Guest)) {
+                Ok(result) => success(id.clone(), result),
+                Err(error) => rpc_error(id.clone(), -32603, &error.to_string()),
+            },
+        );
     }
     None
+}
+
+/// Who a `tools/list` answers: a bound agent, or an unbound guest.
+#[derive(Clone, Copy, PartialEq)]
+enum Audience {
+    Agent,
+    Guest,
 }
 
 /// Discovery comes only from core's generated registry; listing is read-only.
 /// It advertises input schemas only: MCP makes outputSchema optional, the
 /// output schemas are ~97% of the catalogue's bytes, and they remain public
 /// through `se schema`. Results still carry the schema-tagged structuredContent.
-fn tools(atlas_available: bool) -> Result<Value> {
+/// A guest sees only the tools core admits for a guest.
+fn tools(atlas_available: bool, audience: Audience) -> Result<Value> {
+    let meta = |name: &str| {
+        se_core::ops::CATALOGUE.iter().find(|meta| {
+            matches!(meta.mcp, se_core::registry::McpExposure::Tool { name: tool, .. } if tool == name)
+        })
+        .copied()
+    };
     let tools: Vec<Value> = se_core::ops::mcp_tools()?
         .into_iter()
         .filter(|tool| {
-            atlas_available || !se_core::ops::CATALOGUE.iter().any(|meta| {
-                meta.feature == se_core::registry::Feature::Atlas
-                    && matches!(meta.mcp, se_core::registry::McpExposure::Tool { name, .. } if name == tool.name)
-            })
+            let meta = meta(tool.name);
+            let atlas = meta.is_some_and(|meta| meta.feature == se_core::registry::Feature::Atlas);
+            let admitted = match audience {
+                Audience::Agent => true,
+                Audience::Guest => meta.is_some_and(se_core::admission::guest_callable),
+            };
+            (atlas_available || !atlas) && admitted
         })
         .map(|tool| {
             json!({
@@ -622,17 +645,17 @@ pub fn compact(
     use se_atlas::render;
     use se_core::ops::AnyOutput;
     let text = match output {
-        AnyOutput::AtlasFind(value) => render::search(&value.value.answer, max_bytes, explain)?,
-        AnyOutput::AtlasInspect(value) => inspect(&value.value, max_bytes, surface)?,
-        AnyOutput::AtlasRefs(value) => render::refs(&value.value.answer, max_bytes)?,
-        AnyOutput::AtlasImpact(value) => {
-            let scope = value.value.diff.as_ref().map(render::diff_scope);
-            let scope = scope.unwrap_or_default();
-            let body = render::impact(&value.value.answer, max_bytes.saturating_sub(scope.len()))?;
-            scope + &body
+        AnyOutput::AtlasFind(value) => {
+            render::search(&value.value.answer, max_bytes, explain, surface)?
         }
-        AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes)?,
-        AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes)?,
+        AnyOutput::AtlasInspect(value) => inspect(&value.value, max_bytes, surface)?,
+        AnyOutput::AtlasRefs(value) => render::refs(&value.value.answer, max_bytes, surface)?,
+        AnyOutput::AtlasImpact(value) => match &value.value.diff {
+            Some(scope) => render::diff_impact(&value.value.answer, scope, max_bytes, surface)?,
+            None => render::impact(&value.value.answer, max_bytes, surface)?,
+        },
+        AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
+        AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
         _ => return Ok(None),
     };
@@ -660,7 +683,12 @@ fn inspect(
         value.focus.as_ref(),
         AtlasInspect::definition_room(max_bytes),
     );
+    let definition = match &value.focus {
+        Some(se_types::code::InspectFocus::Definition(definition)) => Some(&definition.candidate),
+        Some(se_types::code::InspectFocus::Candidates { .. }) | None => None,
+    };
     let sections = se_atlas::render::InspectSections {
+        definition,
         outline: value.outline.as_ref(),
         refs: value.refs.as_ref(),
         impact: value.impact.as_ref(),

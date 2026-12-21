@@ -1,7 +1,7 @@
 //! The inspect packet, the repository map and a diff's scope in compact
 //! text. Next-step hints name the reader's own surface: flags for the CLI,
 //! tool parameters for an agent, which never has a terminal to run `se` in.
-use super::pages::{available, changes, impact, outline, refs};
+use super::pages::{available, changes, coverage, impact, outline, refs};
 use super::*;
 use se_types::{Page, terminal};
 
@@ -22,9 +22,14 @@ pub const INSPECT_SINGLE_RESERVE: usize = 128;
 const NOTE: usize = 64;
 /// Longest signature shown on one line.
 const SIG_BYTES: usize = 240;
+/// Declarations a symbol's packet lists on each side of its definition.
+const NEARBY: usize = 3;
 
 /// Inspect's sections; each is absent when the call asked for another.
 pub struct InspectSections<'a> {
+    /// The one definition the packet is about. A whole packet then lists
+    /// only the declarations near it; `section` outline still has them all.
+    pub definition: Option<&'a InspectCandidate>,
     pub outline: Option<&'a Answer<Read<Outline>>>,
     pub refs: Option<&'a Answer<Read<Page<ReferenceHit>>>>,
     pub impact: Option<&'a Answer<Read<Impact>>>,
@@ -141,42 +146,58 @@ pub fn inspect(
     };
     let mut parts = Vec::new();
     if let Some(answer) = sections.outline {
-        let text = outline(answer, room(0));
-        parts.push((InspectSection::Outline, text, footer(&answer.index)));
+        let near = sections
+            .definition
+            .filter(|_| single.is_none())
+            .and_then(|at| nearby(answer, at, room(0), surface));
+        let (title, text) = match near {
+            Some(near) => near,
+            None => (
+                heading(InspectSection::Outline),
+                outline(answer, room(0), surface),
+            ),
+        };
+        parts.push((InspectSection::Outline, title, text, footer(&answer.index)));
     }
     if let Some(answer) = sections.refs {
-        let text = refs(answer, room(1));
-        parts.push((InspectSection::Refs, text, footer(&answer.index)));
+        let text = refs(answer, room(1), surface);
+        let title = heading(InspectSection::Refs);
+        parts.push((InspectSection::Refs, title, text, footer(&answer.index)));
     }
     if let Some(answer) = sections.impact {
-        let text = impact(answer, room(2));
-        parts.push((InspectSection::Impact, text, footer(&answer.index)));
+        let text = impact(answer, room(2), surface);
+        let title = heading(InspectSection::Impact);
+        parts.push((InspectSection::Impact, title, text, footer(&answer.index)));
     }
     if let Some(answer) = sections.changes {
-        let text = changes(answer, room(3));
-        parts.push((InspectSection::Changes, text, footer(&answer.index)));
+        let text = changes(answer, room(3), surface);
+        let title = heading(InspectSection::Changes);
+        parts.push((InspectSection::Changes, title, text, footer(&answer.index)));
     }
-    // The most common footer closes the packet once; a section whose
-    // coverage differs keeps its own.
+    // The most common footer closes the packet, once; a section whose
+    // coverage differs says how in place, never with a second footer.
     let shared = parts
         .iter()
-        .map(|(_, _, footer)| footer)
-        .max_by_key(|footer| parts.iter().filter(|(_, _, f)| f == *footer).count())
+        .map(|(_, _, _, footer)| footer)
+        .max_by_key(|footer| parts.iter().filter(|(.., f)| f == *footer).count())
         .cloned();
     let mut output = head.to_owned();
     let mut continued = false;
-    for (section, rendered, own) in parts {
-        output.push_str(heading(section));
+    for (section, title, rendered, own) in parts {
+        output.push_str(title);
         let text = match rendered {
             Err(error) if budget(&error) => over_share(section, surface),
             other => other?,
         };
         continued |= text.lines().any(|line| line.starts_with("more: "));
-        let text = match &shared {
-            Some(shared) if *shared == own => text.strip_suffix(own.as_str()).unwrap_or(&text),
-            _ => &text,
-        };
-        output.push_str(text);
+        match text.strip_suffix(own.as_str()) {
+            Some(body) if shared.as_ref() == Some(&own) => output.push_str(body),
+            Some(body) => {
+                output.push_str(body);
+                output.push_str(&differs(&own));
+            }
+            None => output.push_str(&text),
+        }
     }
     if continued {
         output.push_str(match surface {
@@ -193,6 +214,131 @@ pub fn inspect(
         ));
     }
     Ok(output)
+}
+
+/// A section's own coverage line, when it differs from the packet's footer.
+fn differs(footer: &str) -> String {
+    let facts = footer.trim_end().strip_prefix("index: ").unwrap_or(footer);
+    format!("[this section's index: {facts}]\n")
+}
+
+/// Trim an outline longer than `limit` to the declarations around the
+/// definition on `lines`, dropping the ones nested in it first, so a packet
+/// about a definition deep in a long file still lists its neighbours.
+pub fn keep_nearby(outline: &mut Outline, (first, last): (u32, u32), limit: usize) {
+    if outline.symbols.len() <= limit {
+        return;
+    }
+    let above = |symbol: &OutlineSymbol| symbol.span.start.line < first;
+    let side = limit.saturating_sub(1) / 2;
+    let skipped = outline
+        .symbols
+        .iter()
+        .filter(|symbol| above(symbol))
+        .count()
+        .saturating_sub(side);
+    let (mut before, mut inside, mut after) = (0, 0, 0);
+    outline.symbols.retain(|symbol| {
+        if above(symbol) {
+            before += 1;
+            before > skipped
+        } else if symbol.span.start.line <= last {
+            inside += 1;
+            inside == 1
+        } else {
+            after += 1;
+            after <= side
+        }
+    });
+    outline.complete = false;
+}
+
+/// The declarations nearest a definition in its file, at most [`NEARBY`] on
+/// each side and fewer when `room` is short, under their heading, then how to
+/// read them all. An outline cut short above the definition has no neighbours
+/// to show and says so instead. `None` when the outline is not the
+/// definition's own file, so the whole outline is shown instead.
+fn nearby(
+    answer: &Answer<Read<Outline>>,
+    at: &InspectCandidate,
+    room: usize,
+    surface: Surface,
+) -> Option<(&'static str, AtlasResult<String>)> {
+    let Read::Present { value } = &answer.data else {
+        return None;
+    };
+    if value.file.path != at.path {
+        return None;
+    }
+    let (first, last) = at.lines;
+    let indexed = matches!(value.coverage, FileCoverage::Indexed);
+    let cut = !value.complete || value.next.is_some();
+    let mut head = String::new();
+    if !indexed {
+        head = format!("{} · {}\n", pointer(&value.file), coverage(&value.coverage));
+    }
+    let footer = footer(&answer.index);
+    let starts = |symbol: &OutlineSymbol| symbol.span.start.line;
+    if cut && !value.symbols.iter().any(|symbol| starts(symbol) >= first) {
+        let hint = match surface {
+            Surface::Cli => "--section outline with a larger --limit and --budget",
+            Surface::Tool => {
+                "call again with section \"outline\" and a larger limit and byte_budget"
+            }
+        };
+        let text = format!("{head}[outline cut short before line {first}: {hint}]\n{footer}");
+        return Some((heading(InspectSection::Outline), within(text, room)));
+    }
+    let mut outside: Vec<&OutlineSymbol> = value
+        .symbols
+        .iter()
+        .filter(|symbol| !(first..=last).contains(&starts(symbol)))
+        .collect();
+    outside.sort_by_key(|symbol| starts(symbol));
+    if outside.is_empty() && !cut && indexed {
+        head.push_str("no other declarations in this file\n");
+    }
+    let split = outside.partition_point(|symbol| starts(symbol) < first);
+    let list = |side: usize| {
+        let shown = &outside[split.saturating_sub(side)..(split + side).min(outside.len())];
+        let mut output = head.clone();
+        for symbol in shown {
+            output.push_str(&format!(
+                "{} {:?} {}\n",
+                location(&value.file.path, Some(symbol.span)),
+                symbol.kind,
+                escape(&symbol.name)
+            ));
+        }
+        let rest = match outside.len() - shown.len() {
+            _ if cut => "more may be declared".to_owned(),
+            0 => return output + &footer,
+            rest => format!("{rest} more"),
+        };
+        let hint = match surface {
+            Surface::Cli => "--section outline",
+            Surface::Tool => "call again with section \"outline\"",
+        };
+        format!("{output}[{rest} in this file: {hint}]\n{footer}")
+    };
+    let text = (1..=NEARBY)
+        .rev()
+        .map(list)
+        .find(|text| text.len() <= room)
+        .unwrap_or_else(|| list(0));
+    Some(("# nearby declarations\n", within(text, room)))
+}
+
+/// `text`, or the refusal when it is over its `room`.
+fn within(text: String, room: usize) -> AtlasResult<String> {
+    if text.len() > room {
+        return Err(capacity(
+            "Atlas compact response bytes",
+            text.len() as u64,
+            room as u64,
+        ));
+    }
+    Ok(text)
 }
 
 fn heading(section: InspectSection) -> &'static str {

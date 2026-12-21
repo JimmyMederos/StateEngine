@@ -3,13 +3,20 @@
 //! `;`) steps and feed `|` filters, which never change what it searches or
 //! reads. Anything that could substitute, redirect or run more commands after
 //! it, and any option not known to keep a plain case-sensitive search, is not
-//! classified: an unsure reading stays silent.
+//! classified: an unsure reading stays silent. The one expansion allowed is
+//! a glob in a file-name filter's attached value (`--include=*.rs`): it can
+//! only match names in the working directory that start with the option.
 use std::path::{Component, Path, PathBuf};
 
 /// The pattern of a plain `rg` or `grep` search, or the file of a plain
 /// `cat`, `head`, `tail`, `nl` or `sed -n` print, after any leading `cd`.
 pub(super) enum Command {
-    Search(String),
+    /// The pattern, and whether it is an extended regular expression in
+    /// which `|` separates alternatives.
+    Search {
+        pattern: String,
+        extended: bool,
+    },
     Read(PathBuf),
 }
 
@@ -17,6 +24,9 @@ struct Word {
     text: String,
     /// Unquoted glob, brace or leading tilde expansion syntax appeared in this word.
     expanded: bool,
+    /// Of that syntax, brace or tilde expansion appeared, which can produce
+    /// several words or a path outside the working directory.
+    braced: bool,
 }
 
 fn stays_within_cwd(target: &str) -> bool {
@@ -55,13 +65,24 @@ pub(super) fn command(text: &str) -> Option<Command> {
     {
         return None;
     }
-    if primary.iter().any(|word| word.expanded) {
-        return None;
-    }
     let (program, arguments) = primary.split_first()?;
+    let search = match program.text.as_str() {
+        "rg" => Some(Program::Ripgrep),
+        "grep" => Some(Program::Grep),
+        _ => None,
+    };
+    // After `--` every word is a pattern or a path, however it is spelled.
+    let mut options_end = false;
+    for word in primary {
+        options_end |= word.text == "--";
+        let filter = !options_end && search.is_some_and(|program| program.filter_glob(word));
+        if word.expanded && !filter {
+            return None;
+        }
+    }
     let path = match program.text.as_str() {
-        "rg" => return pattern(arguments, Program::Ripgrep).map(Command::Search),
-        "grep" => return pattern(arguments, Program::Grep).map(Command::Search),
+        "rg" => return pattern(arguments, Program::Ripgrep),
+        "grep" => return pattern(arguments, Program::Grep),
         "cat" => file(arguments, "n", "")?,
         "head" | "tail" => file(arguments, "", "nc")?,
         "nl" => file(arguments, "p", "bdfhilnsvw")?,
@@ -92,6 +113,7 @@ fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
     }
     let (mut commands, mut words) = (Vec::new(), Vec::new());
     let (mut word, mut started, mut expanded) = (String::new(), false, false);
+    let mut braced = false;
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         let joint = match character {
@@ -117,11 +139,12 @@ fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
                 return None;
             }
             other => {
-                if matches!(other, '*' | '?' | '[' | ']' | '{' | '}')
-                    || (other == '~' && (!started || word.ends_with('=')))
-                {
+                let brace = matches!(other, '{' | '}')
+                    || (other == '~' && (!started || word.ends_with('=')));
+                if brace || matches!(other, '*' | '?' | '[' | ']') {
                     expanded = true;
                 }
+                braced |= brace;
                 started = true;
                 word.push(other);
                 continue;
@@ -131,6 +154,7 @@ fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
             words.push(Word {
                 text: std::mem::take(&mut word),
                 expanded: std::mem::take(&mut expanded),
+                braced: std::mem::take(&mut braced),
             });
         }
         if joint.is_some() {
@@ -141,6 +165,7 @@ fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
         words.push(Word {
             text: word,
             expanded,
+            braced,
         });
     }
     commands.push((words, None));
@@ -223,6 +248,32 @@ enum Arity {
 }
 
 impl Program {
+    /// A file-name filter whose glob is attached to the option, as in
+    /// `--include=*.rs`: the shell can only replace it with names in the
+    /// working directory spelled like the whole option, so the search,
+    /// its pattern and its paths stay as written. Brace and tilde
+    /// expansion, a glob in the option name, or any other option refuse.
+    fn filter_glob(self, word: &Word) -> bool {
+        let Some((name, _)) = word.text.strip_prefix("--").and_then(|w| w.split_once('=')) else {
+            return false;
+        };
+        let filters: &[&str] = match self {
+            Self::Ripgrep => &["glob"],
+            Self::Grep => &["include", "exclude", "exclude-dir"],
+        };
+        !word.braced && filters.contains(&name)
+    }
+
+    /// Whether `option` makes the pattern an extended regular expression
+    /// (`Some(true)`), or a fixed string or basic one (`Some(false)`).
+    fn syntax(self, option: &str) -> Option<bool> {
+        match (self, option) {
+            (_, "F" | "fixed-strings") | (Self::Grep, "G" | "basic-regexp") => Some(false),
+            (Self::Grep, "E" | "P" | "extended-regexp" | "perl-regexp") => Some(true),
+            _ => None,
+        }
+    }
+
     fn short(self, option: char) -> Option<Arity> {
         let (flags, values) = match self {
             Self::Ripgrep => ("nNwxFHsuoLaU", "ABCEMTegjmrt"),
@@ -310,8 +361,11 @@ impl Program {
 
 /// The one pattern a search names: the first operand, or its single `-e`.
 /// Later operands are paths. Any option this reader does not know refuses.
-fn pattern(arguments: &[Word], program: Program) -> Option<String> {
+/// `rg` reads extended syntax by default, `grep` basic; the last syntax
+/// option given wins, as both tools apply them.
+fn pattern(arguments: &[Word], program: Program) -> Option<Command> {
     let (mut explicit, mut operands, mut options_end) = (None, Vec::new(), false);
+    let mut extended = matches!(program, Program::Ripgrep);
     let mut arguments = arguments.iter();
     while let Some(word) = arguments.next() {
         let argument = word.text.as_str();
@@ -324,6 +378,9 @@ fn pattern(arguments: &[Word], program: Program) -> Option<String> {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (long, None),
             };
+            if let Some(syntax) = program.syntax(name) {
+                extended = syntax;
+            }
             match program.long(name)? {
                 // grep's `--color=WHEN` is the one flag with an optional value.
                 Arity::Flag if attached.is_some() && !name.starts_with("colo") => return None,
@@ -341,6 +398,9 @@ fn pattern(arguments: &[Word], program: Program) -> Option<String> {
         } else {
             let options: Vec<char> = argument[1..].chars().collect();
             for (index, option) in options.iter().enumerate() {
+                if let Some(syntax) = program.syntax(option.encode_utf8(&mut [0; 4])) {
+                    extended = syntax;
+                }
                 if program.short(*option)? == Arity::Value {
                     let rest: String = options[index + 1..].iter().collect();
                     let value = if rest.is_empty() {
@@ -369,5 +429,6 @@ fn pattern(arguments: &[Word], program: Program) -> Option<String> {
     {
         return None;
     }
-    explicit.or_else(|| operands.into_iter().next().map(|w| w.text.clone()))
+    let pattern = explicit.or_else(|| operands.into_iter().next().map(|w| w.text.clone()))?;
+    Some(Command::Search { pattern, extended })
 }

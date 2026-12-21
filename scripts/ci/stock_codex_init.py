@@ -42,6 +42,9 @@ WEBSOCKETS_WHEEL = ("https://files.pythonhosted.org/packages/fa/a8/"
 WEBSOCKETS_SHA = "f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f"
 COLLISION_NAMES = ("stateengine-agent", "stateengine-agent-2")
 TOOLS = {"stateengine_whoami", "stateengine_help", "stateengine_resume"}
+GUEST_TOOLS = {"stateengine_help", "stateengine_status", "stateengine_atlas_find",
+               "stateengine_atlas_inspect", "stateengine_atlas_impact", "stateengine_atlas_map"}
+SESSION_ONLY_TOOLS = {"stateengine_whoami", "stateengine_resume"}
 CONNECTOR = Path(__file__).resolve().parent / "fixtures/stock_codex_connector.py"
 LOOPBACK_NETWORK = {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9",
                     "ALL_PROXY": "http://127.0.0.1:9", "NO_PROXY": "127.0.0.1,localhost"}
@@ -122,11 +125,15 @@ class AppServer:
             require(reply.get("nextCursor") is None, "The MCP inventory unexpectedly has another page")
             active = {row["name"]: row for row in reply["data"]
                       if row.get("runtimeStatus") != "disabled"}
-            stateengine = [row for row in active.values() if TOOLS.intersection(row["tools"])]
+            expected_tools = TOOLS if expected_http else GUEST_TOOLS
+            stateengine = [row for row in active.values() if expected_tools.intersection(row["tools"])]
             if stateengine and all("fixture_status" in active.get(name, {}).get("tools", ()) for name in extra):
                 require(len(stateengine) == 1, "The stock thread sees duplicate StateEngine connectors")
                 row = stateengine[0]
-                require(TOOLS.issubset(row["tools"]), "The StateEngine catalogue is incomplete")
+                require(expected_tools.issubset(row["tools"]), "The StateEngine catalogue is incomplete")
+                if not expected_http:
+                    require(not SESSION_ONLY_TOOLS.intersection(row["tools"]),
+                            "An unbound stock thread advertised session-only StateEngine tools")
                 require((row.get("httpOrigin") is not None) == expected_http, "The StateEngine connector transport changed")
                 return row["name"], len(row["tools"])
             sleep(0.25)
