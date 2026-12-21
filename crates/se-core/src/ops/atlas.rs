@@ -231,15 +231,15 @@ impl AtlasImpact {
             }
             (None, Some(_)) => Err(SeError::invalid(
                 "Atlas impact --diff with a cursor",
-                "one diff answer without a cursor; narrow it with --depth 1 or raise --budget",
+                "one diff answer without a cursor; narrow it with depth 1 or a larger byte budget",
             )),
             (Some(_), Some(_)) => Err(SeError::invalid(
                 "Atlas impact target together with --diff",
-                "either a target (se atlas impact NAME) or --diff [BASE] for the changed files, not both",
+                "either a target or a diff base for the changed files, not both",
             )),
             (None, None) => Err(SeError::invalid(
                 "Atlas impact target",
-                "a symbol name, --file path, --path FILE --line N, or --diff [BASE]",
+                "a symbol name, file path or path and line, or a diff base for the changed files",
             )),
         }
     }
@@ -336,7 +336,7 @@ fn unpaged(family: &str, options: &AtlasOptions) -> Result<()> {
         Some(_) => Err(SeError::invalid(
             &format!("Atlas {family} cursor"),
             &format!(
-                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise --limit or --budget instead)"
+                "no cursor: {family} answers one page; only refs, changes and find continue from a more: cursor (raise the limit or byte budget instead)"
             ),
         )),
     }
