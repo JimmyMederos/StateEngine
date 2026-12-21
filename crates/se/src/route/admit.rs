@@ -22,28 +22,27 @@ pub fn hook_session(cx: &Bootstrap, files: &Files, mut phase: ReadPhase) -> Resu
         ))
     })?;
     let states = [CredentialState::Prepared, CredentialState::Active];
-    let (admission, record) = session_caller(
-        &mut phase,
-        files,
-        secret,
-        "hook session credential",
-        &states,
-    )?;
-    let hash = Sha256::digest(secret.expose()).into();
-    if (record.state == CredentialState::Prepared
-        && record.activation_deadline_us <= super::execute::now_us()?)
-        || phase
-            .credential_superseded(hash)
-            .map_err(|e| store_error(&e))?
-        || phase
-            .credential_stop_unproved(hash)
-            .map_err(|e| store_error(&e))?
-    {
-        return Err(SeError::invalid(
-            "hook session credential",
-            "a current prepared or active unexpired session-purpose credential with no unresolved stop",
-        ));
-    }
+    let current = |phase: &ReadPhase, record: &se_store::CredentialRecord| {
+        let hash = Sha256::digest(secret.expose()).into();
+        if (record.state == CredentialState::Prepared
+            && record.activation_deadline_us <= super::execute::now_us()?)
+            || phase
+                .credential_superseded(hash)
+                .map_err(|e| store_error(&e))?
+            || phase
+                .credential_stop_unproved(hash)
+                .map_err(|e| store_error(&e))?
+        {
+            return Err(SeError::invalid(
+                "hook session credential",
+                "a current prepared or active unexpired session-purpose credential with no unresolved stop",
+            ));
+        }
+        Ok(())
+    };
+    let subject = "hook session credential";
+    let (admission, record) =
+        session_caller(&mut phase, files, secret, (subject, &states), current)?;
     let mut read = phase
         .into_snapshot(se_core::admission::read_scope(&admission))
         .map_err(|e| store_error(&e))?;
@@ -119,24 +118,27 @@ fn seat_read<T>(
         ));
     };
     let states = [CredentialState::Prepared, CredentialState::Active];
-    let (seat, _) = session_caller(&mut phase, &files, secret, "seat scope credential", &states)?;
+    let subject = ("seat scope credential", &states[..]);
+    let (seat, _) = session_caller(&mut phase, &files, secret, subject, |_, _| Ok(()))?;
     let project = scope::project(&seat)?;
     read(phase, seat, project)
 }
 
 /// The one CLI admission of `SE_SESSION`, for direct reads (MCP `initialize`,
 /// hook preflight) and forwarded calls alike: the credential's own checks,
-/// then the caller's process tree, before anything is read or a host starts.
+/// including the caller's `current` rule for its record, then the caller's
+/// process tree, before anything is read or a host starts.
 fn session_caller(
     phase: &mut ReadPhase,
     files: &Files,
     secret: &se_types::Secret,
-    subject: &str,
-    states: &[CredentialState],
+    (subject, states): (&str, &[CredentialState]),
+    current: impl FnOnce(&ReadPhase, &se_store::CredentialRecord) -> Result<()>,
 ) -> Result<(Admission, se_store::CredentialRecord)> {
-    let admitted = session_admission(phase, secret, subject, states)?;
-    session_process(phase, files, &admitted.0)?;
-    Ok(admitted)
+    let (admission, record) = session_admission(phase, secret, subject, states)?;
+    current(phase, &record)?;
+    session_process(phase, files, &admission)?;
+    Ok((admission, record))
 }
 
 /// A direct read runs in this process, so it is refused inside another
@@ -208,8 +210,8 @@ pub fn observe_with_mode(
     bound: Option<&Deadline>,
 ) -> Result<Caller> {
     if let Some(secret) = &cx.session {
-        let states = [CredentialState::Active];
-        let admission = session_caller(phase, files, secret, "session credential", &states)?.0;
+        let subject = ("session credential", &[CredentialState::Active][..]);
+        let admission = session_caller(phase, files, secret, subject, |_, _| Ok(()))?.0;
         return Ok(Caller {
             admission,
             terminal: HumanTerminal::Refused {
