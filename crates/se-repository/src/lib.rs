@@ -190,9 +190,17 @@ fn scan<T: Send + 'static>(
             let _ = sender.send(work());
         })
         .map_err(|error| format!("cannot start working-tree scan: {error}"))?;
-    match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let received = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    finish_scan_result(received, Instant::now() >= deadline)
+}
+
+fn finish_scan_result<T>(
+    received: Result<Result<T, ScanError>, mpsc::RecvTimeoutError>,
+    expired: bool,
+) -> Result<Option<T>, ScanError> {
+    match received {
         Ok(Err(error)) => Err(error),
-        Ok(Ok(value)) if Instant::now() < deadline => Ok(Some(value)),
+        Ok(Ok(value)) if !expired => Ok(Some(value)),
         Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err("working-tree scan ended without a result".to_owned().into())
@@ -657,13 +665,23 @@ mod tests {
 
     #[test]
     fn scan_preserves_error_returned_at_deadline_boundary() -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_millis(30);
-        let res: Result<Option<()>, ScanError> = scan(deadline, move || {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            std::thread::sleep(wait.saturating_sub(Duration::from_millis(2)));
-            Err(ScanError::Fallback("cleanup error preserved".into()))
-        });
-        match res {
+        let at_deadline: Result<Option<()>, ScanError> = finish_scan_result(
+            Ok(Err(ScanError::Fallback("cleanup error preserved".into()))),
+            true,
+        );
+        match at_deadline {
+            Err(ScanError::Fallback(msg)) => assert_eq!(msg, "cleanup error preserved"),
+            Ok(other) => return Err(format!("expected preserved error, got Ok({other:?})")),
+            Err(ScanError::Unreadable(msg)) => {
+                return Err(format!("expected Fallback error, got Unreadable({msg})"));
+            }
+        }
+        assert!(matches!(finish_scan_result(Ok(Ok(())), true), Ok(None)));
+        let live: Result<Option<()>, ScanError> =
+            scan(Instant::now() + Duration::from_secs(5), || {
+                Err(ScanError::Fallback("cleanup error preserved".into()))
+            });
+        match live {
             Err(ScanError::Fallback(msg)) => {
                 assert_eq!(msg, "cleanup error preserved");
                 Ok(())
