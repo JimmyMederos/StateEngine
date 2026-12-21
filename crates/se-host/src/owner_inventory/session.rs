@@ -38,9 +38,11 @@ pub(crate) fn verify_session_peer(
 }
 
 /// Only witnessed membership counts: a vanished Windows job proves no tree,
-/// and a shared helper's tree names no agent. Any witnessed tree of the
-/// credential's own agent admits the caller, since one process can sit in
-/// several recorded scopes.
+/// and a shared helper's tree names no agent. Every managed agent starts
+/// under the host, never inside another agent, so a process witnessed in
+/// any other agent's tree is refused even when it also sits in the
+/// credential's own; every match is read, and one naming no custody record
+/// refuses as unreadable.
 fn session_tree(
     trees: &[se_proc::AgentTreeMatch],
     agents: &[Option<se_types::AgentId>],
@@ -52,9 +54,8 @@ fn session_tree(
             continue;
         }
         match agents.get(found.record_index) {
-            Some(Some(holder)) if holder == agent => return Ok(()),
-            Some(Some(holder)) => other = other.or(Some(holder)),
-            Some(None) => {}
+            Some(Some(holder)) if holder != agent => other = other.or(Some(holder)),
+            Some(_) => {}
             None => return Err(unreadable("an agent-tree match names no custody record")),
         }
     }
@@ -74,8 +75,9 @@ fn session_tree(
 
 #[cfg(test)]
 mod tests {
-    /// A session caller in another agent's witnessed tree is refused; its own
-    /// tree, a shared helper tree, a vanished job or no tree at all is not.
+    /// A session caller in another agent's witnessed tree is refused, even
+    /// alongside its own; its own tree, a shared helper tree, a vanished job
+    /// or no tree at all is not. A match naming no record is unreadable.
     #[test]
     fn a_session_is_refused_only_inside_another_agents_witnessed_tree() -> se_types::Result<()> {
         use se_proc::{AgentTreeBasis as B, AgentTreeMatch};
@@ -90,11 +92,20 @@ mod tests {
         assert!(check(&[]).is_ok());
         assert!(check(&[at(0, B::Ancestor)]).is_ok());
         assert!(check(&[at(2, B::Cgroup)]).is_ok());
+        assert!(check(&[at(0, B::Ancestor), at(2, B::Cgroup)]).is_ok());
         assert!(check(&[at(1, B::VanishedPersistentJob)]).is_ok());
-        assert!(check(&[at(1, B::Ancestor), at(0, B::ProcessGroup)]).is_ok());
+        assert!(check(&[at(0, B::Ancestor), at(1, B::VanishedPersistentJob)]).is_ok());
+        for conflicting in [
+            [at(1, B::Ancestor), at(0, B::ProcessGroup)],
+            [at(0, B::Ancestor), at(1, B::Cgroup)],
+        ] {
+            let refused = check(&conflicting).err().map(|e| e.to_string());
+            assert!(refused.is_some_and(|text| text.contains(other.as_str())));
+        }
         let refused = check(&[at(1, B::WindowsJob)]).err().map(|e| e.to_string());
         assert!(refused.is_some_and(|text| text.contains(other.as_str())));
         assert!(check(&[at(3, B::Ancestor)]).is_err());
+        assert!(check(&[at(0, B::Ancestor), at(3, B::Ancestor)]).is_err());
         Ok(())
     }
 }

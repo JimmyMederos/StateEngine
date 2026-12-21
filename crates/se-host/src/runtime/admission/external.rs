@@ -538,7 +538,7 @@ impl AdmissionContext {
             }
             PresentedAuthority::Session(secret) => {
                 let secret = Arc::new(se_types::Secret::new(secret.expose().to_vec())?);
-                let admission = self.session(owner::pinned(pin)?, &secret)?;
+                let admission = self.managed_session(owner::pinned(pin)?, peer, &secret)?;
                 check_bound_project(&admission, project.as_ref())?;
                 Ok(ExternalCall::MailWait {
                     principal: WaitPrincipal::Credential {
@@ -590,6 +590,7 @@ impl AdmissionContext {
         }
     }
 
+    /// Re-check a stream's session that [`Self::managed_session`] admitted.
     pub(crate) fn verify_session(
         &self,
         phase: &se_store::ReadPhase,

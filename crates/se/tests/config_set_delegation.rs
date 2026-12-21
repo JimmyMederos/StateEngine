@@ -126,6 +126,11 @@ fn on_terminal(command: &Command) -> Result<std::process::Output, Box<dyn std::e
         .map(|value| value.to_str().ok_or("UTF-8 fixture argv"))
         .collect::<Result<Vec<_>, _>>()?;
     let mut driver = Command::new("python3");
+    // A human terminal carries no inherited coding-agent marker, even when
+    // this test itself runs inside an agent session.
+    for marker in ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_CI"] {
+        driver.env_remove(marker);
+    }
     for (key, value) in command.get_envs() {
         match value {
             Some(value) => driver.env(key, value),
@@ -139,7 +144,7 @@ fn on_terminal(command: &Command) -> Result<std::process::Output, Box<dyn std::e
         .arg("-c")
         .arg(
             r#"
-import json,os,pty,select,subprocess,sys,time
+import errno,json,os,pty,select,subprocess,sys,time
 args=json.loads(sys.argv[1]);master,slave=pty.openpty()
 child=subprocess.Popen(args,stdin=slave,stdout=slave,stderr=subprocess.PIPE)
 os.close(slave);out,err=bytearray(),bytearray()
@@ -147,7 +152,10 @@ streams={master:out,child.stderr.fileno():err};deadline=time.monotonic()+60
 while streams and time.monotonic()<deadline:
     for fd in select.select(list(streams),[],[],1)[0]:
         try:part=os.read(fd,65536)
-        except OSError:part=b''
+        except OSError as error:
+            # Only the master's EIO is EOF: the child closed the terminal.
+            if fd!=master or error.errno!=errno.EIO:raise
+            part=b''
         if part:streams[fd].extend(part)
         else:del streams[fd]
 if streams:child.kill();raise RuntimeError('terminal fixture exceeded its deadline')

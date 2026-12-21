@@ -45,11 +45,16 @@ handshake (see [IPC.md](IPC.md)). They run only when every check below passes:
 `SE_SESSION` holds a session handle, not a secret: the credential itself stays in owner-only
 files under the StateEngine home, and the handle only selects it. Any process running as
 your OS user can therefore present any agent's handle. The host checks where its local IPC
-caller runs, and `se` checks itself the same way before it reads the store directly, with the
-same tree rules as above:
+caller runs for every session operation it serves, including hooks, `se msg wait` and event
+subscriptions. `se` checks itself the same way before it reads the store directly, including
+`se mcp --stdio` initialization and the hook check that runs before a host is reached or
+started. Both apply the same tree rules as above:
 
 - **Inside a different agent's tree: refused.** A process witnessed inside one agent's
   tree that presents another agent's session is refused with an error naming both agents.
+  This holds even when the process is also witnessed in the session's own agent's tree:
+  StateEngine starts every agent itself, never inside another agent, so membership in two
+  agents' trees is a conflict and is refused.
 - **Inside that agent's own tree: allowed.** This is the normal case: the agent's shell
   commands, hooks and MCP server.
 - **Outside every agent tree: allowed.** Your own shell, an IDE extension or an external
@@ -60,7 +65,10 @@ Only witnessed membership counts here. A Windows Job object that can no longer b
 or a shared provider helper that serves several agents, does not tie the caller to one
 agent, so such a caller is treated as outside. If the caller's ancestry or the recorded
 agent records cannot be read, the session call is refused. A process that left its agent's
-tree as described below also looks like one of yours. The loopback HTTP MCP endpoint takes
+tree as described below also looks like one of yours. While an agent's launch is still in
+progress, before StateEngine has recorded its process, processes in its tree are not yet
+recorded either, so they too look like yours until the launch commits. A refused caller
+never counts toward finishing another agent's launch. The loopback HTTP MCP endpoint takes
 its own bearer secret from the agent's MCP configuration and has no caller process to check.
 
 ## What it cannot guarantee

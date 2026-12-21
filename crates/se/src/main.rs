@@ -467,7 +467,11 @@ fn render_final(
     };
     match result {
         Ok(output) => {
-            let code = render::output_with_home_hint(&output, json, quiet, home, atlas, stdout)?;
+            let hints = render::CommandHints {
+                home,
+                act_as: context.selections.act_as.as_deref(),
+            };
+            let code = render::output_with_hints(&output, json, quiet, hints, atlas, stdout)?;
             if !json && !quiet {
                 warn_launch_workspace_mismatch(&output, context, home, stdout)?;
             }

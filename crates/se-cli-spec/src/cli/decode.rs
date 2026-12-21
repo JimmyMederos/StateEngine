@@ -470,9 +470,11 @@ fn decode_history(name: &str, m: &ArgMatches) -> Result<Option<AnyOp>> {
     };
     Ok(Some(op))
 }
-/// The text slice one CLI event read requests: at most half the CLI's 256 KiB
-/// IPC reply, so the event's envelope always fits beside it. A larger request
-/// is clamped and the read reports where its text continues.
+/// The text slice one CLI event read requests: at most 128 KiB, half the CLI's
+/// 256 KiB IPC reply, leaving the rest as headroom for the event's envelope.
+/// That bounds the text, not the envelope, so an event whose other fields are
+/// themselves very large can still exceed the reply. A larger request is
+/// clamped and the read reports where its text continues.
 fn event_text_bytes(requested: Option<String>) -> Result<u32> {
     const CLI_EVENT_TEXT_BYTES: u32 = 128 * 1024;
     let Some(requested) = requested else {

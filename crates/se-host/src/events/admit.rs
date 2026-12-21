@@ -128,7 +128,7 @@ pub(crate) fn admit_subscribe(
                 };
                 admit_session_subscribe(
                     context,
-                    &phase,
+                    &mut phase,
                     SessionAdmit {
                         peer,
                         secret,
@@ -163,7 +163,7 @@ struct SessionAdmit<'a> {
 
 fn admit_session_subscribe(
     context: &AdmissionContext,
-    phase: &se_store::ReadPhase,
+    phase: &mut se_store::ReadPhase,
     params: SessionAdmit<'_>,
 ) -> Result<AdmittedSubscribe> {
     let SessionAdmit {
@@ -183,7 +183,7 @@ fn admit_session_subscribe(
             Some(crate::runtime::admission::external::ExternalPeerIdentity::from_peer(peer)),
         )
     } else {
-        (context.verify_session(phase, &secret)?, None)
+        (context.managed_session(phase, peer, &secret)?, None)
     };
     let Scope::Project(bound_project) = admission.scope else {
         return Err(SeError::invalid(

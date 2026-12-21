@@ -618,3 +618,35 @@ pub(super) fn text(content: Option<&Value>) -> Result<Option<&str>> {
         None => Err(failure("ACP text", "content block type is absent")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    /// Protects: an update without its own kind keeps the kind its call
+    /// opened with, so an edit's later bodies stay bounded; an update that
+    /// names a non-edit kind keeps its body whole, and only for itself.
+    #[test]
+    fn an_update_keeps_its_calls_edit_kind_unless_it_names_its_own() -> se_types::Result<()> {
+        let mut turn = super::Turn::new("turn-key".into(), "input".into())?;
+        let long = "x".repeat(super::MAX_TOOL_STRING + 1);
+        let update = |kind: Option<&str>| {
+            let mut update = json!({"toolCallId": "t1", "rawInput": {"newText": long}});
+            if let Some(kind) = kind {
+                update["kind"] = json!(kind);
+            }
+            update
+        };
+        turn.tool_call("tool_call", &update(Some("edit")))?;
+        turn.tool_call("tool_call_update", &update(None))?;
+        turn.tool_call("tool_call_update", &update(Some("execute")))?;
+        turn.tool_call("tool_call_update", &update(None))?;
+        let shrunk = |tool: &Value| tool.pointer("/rawInput/newText/omitted") == Some(&json!(true));
+        let kept = |tool: &Value| tool.pointer("/rawInput/newText") == Some(&json!(long));
+        let tools = &turn.tools;
+        assert_eq!(tools.len(), 4);
+        assert!(shrunk(&tools[0]) && shrunk(&tools[1]) && shrunk(&tools[3]));
+        assert!(kept(&tools[2]));
+        Ok(())
+    }
+}
