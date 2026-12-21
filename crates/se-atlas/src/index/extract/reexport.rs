@@ -6,6 +6,20 @@
 //! (`export * as ns from './m'`) without lossy collapse when combined on one
 //! import spelling.
 
+/// Whether an edge carries an unaliased Go package import (`import "pkg/path"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PkgDefaultImport {
+    #[default]
+    Absent,
+    Present,
+}
+
+impl PkgDefaultImport {
+    pub const fn is_present(self) -> bool {
+        matches!(self, Self::Present)
+    }
+}
+
 /// Structured re-export and consumer default-import metadata for one `(file, spelling)` edge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReexportSpec {
@@ -25,6 +39,8 @@ pub struct ReexportSpec {
     pub import_wildcard: bool,
     /// Whether this edge directly chains `.default` / `?.default` on `import()` / `require()`.
     pub dynamic_default: bool,
+    /// Unaliased Go package import (`import "pkg/path"`), qualified by the target package name.
+    pub import_pkg_default: PkgDefaultImport,
 }
 
 impl ReexportSpec {
@@ -55,6 +71,7 @@ impl ReexportSpec {
                 .iter()
                 .any(|(src, local)| !src.is_empty() && !local.is_empty())
             || self.dynamic_default
+            || self.import_pkg_default.is_present()
     }
 
     /// Union `other` into `self` without collapsing explicit aliases or
@@ -68,6 +85,9 @@ impl ReexportSpec {
         merge_sorted(&mut self.import_namespaces, other.import_namespaces);
         merge_sorted(&mut self.import_aliases, other.import_aliases);
         self.dynamic_default |= other.dynamic_default;
+        if other.import_pkg_default.is_present() {
+            self.import_pkg_default = PkgDefaultImport::Present;
+        }
     }
 
     /// Canonical encoding for `imp.reexport_names`.
@@ -123,6 +143,9 @@ impl ReexportSpec {
         if self.dynamic_default {
             lines.push("<dynamic_default".to_owned());
         }
+        if self.import_pkg_default.is_present() {
+            lines.push("<pkg".to_owned());
+        }
         Some(lines.join("\n"))
     }
 
@@ -151,6 +174,8 @@ impl ReexportSpec {
                 }
             } else if line == "<dynamic_default" {
                 spec.dynamic_default = true;
+            } else if line == "<pkg" {
+                spec.import_pkg_default = PkgDefaultImport::Present;
             } else if let Some(rest) = line.strip_prefix('<') {
                 if let Some((src, local)) = rest.split_once('=')
                     && !src.is_empty()
@@ -631,5 +656,15 @@ mod tests {
             decoded_both.import_aliases,
             vec![("x".into(), "x".into()), ("x".into(), "y".into())]
         );
+
+        let go_pkg = ReexportSpec {
+            import_pkg_default: PkgDefaultImport::Present,
+            ..ReexportSpec::default()
+        };
+        let Some(go_enc) = go_pkg.encode() else {
+            panic!("Go default package import must encode");
+        };
+        let go_dec = ReexportSpec::decode(false, Some(&go_enc));
+        assert!(go_dec.import_pkg_default.is_present() && !go_dec.import_wildcard);
     }
 }

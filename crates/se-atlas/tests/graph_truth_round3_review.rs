@@ -743,38 +743,133 @@ fn go_external_test_filtering_enforces_local_package_qualifier() -> TestResult {
                 "demo/blank_wrong_test.go",
                 "package demo_test\nimport (\n\t\"testing\"\n\t_ \"example.com/app/demo\"\n\t\"example.com/app/other\"\n)\nfunc TestBlankWrong(t *testing.T) {\n\t_ = other.TargetFn()\n}\n",
             ),
+            (
+                "demo/same_pkg_test.go",
+                "package demo\nimport \"testing\"\nfunc TestSamePkg(t *testing.T) {\n\t_ = TargetFn()\n}\n",
+            ),
         ],
     )?;
     let reader = repo.reader()?;
-    let Answer::Found(imp) = impact_with_source(
-        &reader,
-        Some(&repo.root),
-        &ImpactRequest::new(Target::Auto("demo/a.go:2".into())),
-    )?
-    else {
-        return Err("demo/a.go:2 must resolve".into());
+    let req = ImpactRequest::new(Target::Auto("demo/a.go:2".into()));
+    let Answer::Found(src_imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
+        return Err("demo/a.go:2 impact_with_source must resolve".into());
     };
-    for included in [
-        "demo/good_qual_test.go",
-        "demo/alias_good_test.go",
-        "demo/dot_good_test.go",
+    let Answer::Found(snap_imp) = impact(&reader, &req)? else {
+        return Err("demo/a.go:2 snapshot impact must resolve".into());
+    };
+    for (mode, imp) in [
+        ("impact_with_source", src_imp),
+        ("snapshot impact", snap_imp),
     ] {
-        assert!(
-            imp.tests.items.iter().any(|t| t.path == included),
-            "{included} calling demo.TargetFn must be included: {:?}",
-            imp.tests.items
-        );
+        for included in [
+            "demo/good_qual_test.go",
+            "demo/alias_good_test.go",
+            "demo/dot_good_test.go",
+            "demo/same_pkg_test.go",
+        ] {
+            assert!(
+                imp.tests.items.iter().any(|t| t.path == included),
+                "[{mode}] {included} calling demo TargetFn must be included: {:?}",
+                imp.tests.items
+            );
+        }
+        for excluded in [
+            "demo/wrong_pkg_test.go",
+            "demo/alias_wrong_test.go",
+            "demo/dot_wrong_test.go",
+            "demo/blank_wrong_test.go",
+        ] {
+            assert!(
+                !imp.tests.items.iter().any(|t| t.path == excluded),
+                "[{mode}] {excluded} calling only other.TargetFn must be excluded: {:?}",
+                imp.tests.items
+            );
+        }
     }
-    for excluded in [
-        "demo/wrong_pkg_test.go",
-        "demo/alias_wrong_test.go",
-        "demo/dot_wrong_test.go",
-        "demo/blank_wrong_test.go",
+    Ok(())
+}
+
+#[test]
+fn namespace_import_does_not_shortcut_barrel_covering_test() -> TestResult {
+    let repo = TestRepo::build(
+        "namespace-no-shortcut-barrel",
+        &[
+            (
+                "src/def.ts",
+                "export function orig() { return 1; }\nexport function other() { return 2; }\n",
+            ),
+            ("src/barrel.ts", "export { orig as x } from './def';\n"),
+            ("src/barrel_same.ts", "export { orig } from './def';\n"),
+            (
+                "src/alias.test.ts",
+                "import * as ns from './def';\nimport { x } from './barrel';\n// orig mentioned outside ns.orig\nexport function runAlias() { ns.other(); return x(); }\n",
+            ),
+            (
+                "src/same_name.test.ts",
+                "import * as ns from './def';\nimport { orig } from './barrel_same';\nexport function runSameName() { ns.other(); return orig(); }\n",
+            ),
+            (
+                "src/direct_ns.test.ts",
+                "import * as ns from './def';\nexport function runDirect() { return ns.orig(); }\n",
+            ),
+        ],
+    )?;
+    let reader = repo.reader()?;
+    let req = ImpactRequest::new(Target::Symbol("orig".into()));
+    let Answer::Found(src_imp) = impact_with_source(&reader, Some(&repo.root), &req)? else {
+        return Err("orig impact_with_source must resolve".into());
+    };
+    let Answer::Found(snap_imp) = impact(&reader, &req)? else {
+        return Err("orig snapshot impact must resolve".into());
+    };
+    for (mode, imp) in [
+        ("impact_with_source", src_imp),
+        ("snapshot impact", snap_imp),
     ] {
-        assert!(
-            !imp.tests.items.iter().any(|t| t.path == excluded),
-            "{excluded} calling only other.TargetFn must be excluded: {:?}",
-            imp.tests.items
+        let alias = imp
+            .tests
+            .items
+            .iter()
+            .find(|t| t.path == "src/alias.test.ts")
+            .ok_or_else(|| format!("[{mode}] src/alias.test.ts missing: {:?}", imp.tests.items))?;
+        assert_eq!(
+            alias.chain,
+            vec!["src/def.ts", "src/barrel.ts", "src/alias.test.ts"],
+            "[{mode}] namespace import of other() must not shortcut barrel chain for alias.test.ts"
+        );
+
+        let same = imp
+            .tests
+            .items
+            .iter()
+            .find(|t| t.path == "src/same_name.test.ts")
+            .ok_or_else(|| {
+                format!(
+                    "[{mode}] src/same_name.test.ts missing: {:?}",
+                    imp.tests.items
+                )
+            })?;
+        assert_eq!(
+            same.chain,
+            vec!["src/def.ts", "src/barrel_same.ts", "src/same_name.test.ts"],
+            "[{mode}] namespace import of other() must not shortcut barrel chain for same_name.test.ts"
+        );
+
+        let direct = imp
+            .tests
+            .items
+            .iter()
+            .find(|t| t.path == "src/direct_ns.test.ts")
+            .ok_or_else(|| {
+                format!(
+                    "[{mode}] src/direct_ns.test.ts missing: {:?}",
+                    imp.tests.items
+                )
+            })?;
+        assert_eq!(
+            direct.chain,
+            vec!["src/def.ts", "src/direct_ns.test.ts"],
+            "[{mode}] genuine ns.orig() must keep 1-hop direct chain"
         );
     }
     Ok(())

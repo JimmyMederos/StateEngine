@@ -7,7 +7,7 @@
 mod c_family;
 pub mod covers;
 pub(crate) mod declared;
-mod go;
+pub(crate) mod go;
 pub mod imports;
 pub(crate) mod js_ts;
 pub(crate) mod lex;
@@ -332,24 +332,158 @@ struct FullText {
     imports: Vec<ImportSpec>,
 }
 
-fn record_default_member_tokens(masked: &str, tokens: &mut HashMap<String, u32>) {
-    let is_id = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    for (start, _) in find_words(masked, "default", true) {
-        let before = masked[..start].trim_end();
-        let Some(after_dot) = before.strip_suffix('.').filter(|p| !p.ends_with('.')) else {
+fn insert_synthetic_token(tokens: &mut HashMap<String, u32>, token: String) {
+    let token = token.to_lowercase();
+    if token.len() > tokens::MAX_TOKEN_BYTES {
+        return;
+    }
+    if let Some(tf) = tokens.get_mut(&token) {
+        *tf = tf.saturating_add(1);
+    } else if tokens.len() < MAX_UNIQUE_TOKENS {
+        tokens.insert(token, 1);
+    }
+}
+
+fn is_ident_start(c: char, allow_dollar: bool) -> bool {
+    c.is_alphabetic() || c == '_' || (allow_dollar && c == '$')
+}
+
+fn is_ident_cont(c: char, allow_dollar: bool) -> bool {
+    c.is_alphanumeric() || c == '_' || (allow_dollar && c == '$')
+}
+
+fn is_go_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "break"
+            | "case"
+            | "chan"
+            | "const"
+            | "continue"
+            | "default"
+            | "defer"
+            | "else"
+            | "fallthrough"
+            | "for"
+            | "func"
+            | "go"
+            | "goto"
+            | "if"
+            | "import"
+            | "interface"
+            | "map"
+            | "package"
+            | "range"
+            | "return"
+            | "select"
+            | "struct"
+            | "switch"
+            | "type"
+            | "var"
+    )
+}
+
+fn read_ident(text: &str, start: usize, allow_dollar: bool) -> Option<(&str, usize)> {
+    let rest = text.get(start..)?;
+    let first = rest.chars().next()?;
+    if !is_ident_start(first, allow_dollar) {
+        return None;
+    }
+    let rel_end = rest
+        .char_indices()
+        .find(|(_, c)| !is_ident_cont(*c, allow_dollar))
+        .map_or(rest.len(), |(i, _)| i);
+    Some((&rest[..rel_end], start + rel_end))
+}
+
+fn skip_ws(text: &str, pos: usize) -> usize {
+    let Some(rest) = text.get(pos..) else {
+        return pos;
+    };
+    pos + rest
+        .char_indices()
+        .find(|(_, c)| !c.is_whitespace())
+        .map_or(rest.len(), |(i, _)| i)
+}
+
+fn ends_with_word(before: &str, word: &str) -> bool {
+    let Some(prefix) = before.strip_suffix(word) else {
+        return false;
+    };
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+}
+
+fn member_separator(grammar: Grammar, tail: &str) -> Option<usize> {
+    match grammar {
+        Grammar::JavaScript | Grammar::TypeScript => {
+            if tail.starts_with("?.") && !tail.starts_with("?..") {
+                Some(2)
+            } else if tail.starts_with('.') && !tail.starts_with("..") {
+                Some(1)
+            } else {
+                None
+            }
+        }
+        Grammar::Python | Grammar::Go => {
+            (tail.starts_with('.') && !tail.starts_with("..")).then_some(1)
+        }
+        Grammar::Rust => (tail.starts_with("::") && !tail.starts_with(":::")).then_some(2),
+        _ => None,
+    }
+}
+
+fn record_qualified_member_tokens(
+    grammar: Grammar,
+    masked: &str,
+    tokens: &mut HashMap<String, u32>,
+) {
+    if !matches!(
+        grammar,
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Python | Grammar::Rust | Grammar::Go
+    ) {
+        return;
+    }
+    if grammar == Grammar::Go
+        && let Some(pkg) = go::package_name(masked)
+    {
+        insert_synthetic_token(tokens, format!(".@{pkg}"));
+    }
+    let allow_dollar = matches!(grammar, Grammar::JavaScript | Grammar::TypeScript);
+    let mut pos = 0usize;
+    while pos < masked.len() {
+        let Some((recv, recv_end)) = read_ident(masked, pos, allow_dollar) else {
+            let step = masked
+                .get(pos..)
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8);
+            pos += step;
             continue;
         };
-        let prefix = after_dot.trim_end();
-        let prefix = prefix.strip_suffix('?').unwrap_or(prefix).trim_end();
-        let at = prefix
-            .char_indices()
-            .rev()
-            .find(|(_, c)| !is_id(*c))
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let recv = &prefix[at..];
-        if !recv.is_empty() && recv.len() + 9 <= tokens::MAX_TOKEN_BYTES {
-            *tokens.entry(format!(".{recv}.default")).or_insert(0) += 1;
+        let before = masked[..pos].trim_end();
+        let after_dot = before.ends_with('.');
+        if grammar == Grammar::Go
+            && !after_dot
+            && !is_go_keyword(recv)
+            && !ends_with_word(before, "package")
+        {
+            insert_synthetic_token(tokens, format!(".!{recv}"));
         }
+        let sep_pos = skip_ws(masked, recv_end);
+        let tail = masked.get(sep_pos..).unwrap_or("");
+        if let Some(sep_len) = member_separator(grammar, tail) {
+            let mem_pos = skip_ws(masked, sep_pos + sep_len);
+            if let Some((member, _)) = read_ident(masked, mem_pos, allow_dollar)
+                && (grammar != Grammar::Go || !after_dot)
+            {
+                insert_synthetic_token(tokens, format!(".{recv}.{member}"));
+                pos = mem_pos;
+                continue;
+            }
+        }
+        pos = recv_end;
     }
 }
 
@@ -365,15 +499,13 @@ fn extract_text(path: &str, text: &str, grammar: Grammar) -> FullText {
         tokens_truncated = true;
     }
     let masked = lex::mask_for(grammar, text);
-    if matches!(grammar, Grammar::JavaScript | Grammar::TypeScript) {
-        record_default_member_tokens(&masked, &mut tokens);
-    }
+    record_qualified_member_tokens(grammar, &masked, &mut tokens);
     let (mut symbols, truncated) = outline::outline(grammar, text, &masked);
     outline::assign_keys(path, &mut symbols);
     let (imports, imports_truncated) = imports::extract_imports(grammar, text, &masked);
     for imp in &imports {
         if imp.reexport_spec.dynamic_default {
-            *tokens.entry(format!(".={}", imp.spelling)).or_insert(0) += 1;
+            insert_synthetic_token(&mut tokens, format!(".={}", imp.spelling));
         }
     }
     for symbol in &symbols {

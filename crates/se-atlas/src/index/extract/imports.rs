@@ -324,25 +324,25 @@ fn logical_lines(masked: &str) -> Vec<String> {
 }
 
 fn go_imports(text: &str, masked: &str, out: &mut ImportCollector) {
-    for at in word_sites(masked, "import") {
-        let rest = masked[at + 6..].trim_start();
-        let start = masked.len() - rest.len();
-        let end = if rest.starts_with('(') {
-            rest.find(')').map_or(masked.len(), |close| start + close)
-        } else {
-            rest.find('\n').map_or(masked.len(), |close| start + close)
-        };
-        let mut i = start;
-        while let Some(open) = masked[i..end].find(['"', '`']).map(|at| at + i) {
-            let Some(spelling) = literal_at(text, masked, open) else {
-                break;
-            };
-            out.push_plain(spelling.to_owned(), ImportKind::Import, false);
-            i = open + spelling.len() + 2;
-            if i >= end {
-                break;
+    for (prefix, spelling) in super::go::parse_go_import_entries(text, masked) {
+        let spec = if prefix == "." {
+            ReexportSpec::open_import()
+        } else if prefix == "_" {
+            ReexportSpec::default()
+        } else if prefix.is_empty() {
+            ReexportSpec {
+                import_pkg_default: reexport::PkgDefaultImport::Present,
+                ..ReexportSpec::default()
             }
-        }
+        } else if super::go::is_go_ident(prefix) {
+            ReexportSpec {
+                import_namespaces: vec![prefix.to_owned()],
+                ..ReexportSpec::default()
+            }
+        } else {
+            ReexportSpec::default()
+        };
+        out.push(spelling.to_owned(), ImportKind::Import, spec);
     }
 }
 

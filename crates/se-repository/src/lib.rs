@@ -384,19 +384,23 @@ mod tests {
         ctrl_fifo: std::path::PathBuf,
         done_fifo: std::path::PathBuf,
         ctrl_writer: Option<std::fs::File>,
-        done_rx: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+        done_rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
         done_thread: Option<std::thread::JoinHandle<()>>,
+        reader_done: bool,
         cleaned: bool,
     }
 
     #[cfg(target_os = "linux")]
     impl DetachedPipeGuard {
         fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "se-repository-setsid-{}-{}",
+                "se-repository-setsid-{}-{}-{}",
                 std::process::id(),
-                nanos.as_nanos()
+                nanos.as_nanos(),
+                seq,
             ));
             std::fs::create_dir(&dir)?;
             let ctrl_fifo = dir.join("ctrl.fifo");
@@ -428,39 +432,124 @@ mod tests {
                 ctrl_fifo,
                 done_fifo,
                 ctrl_writer: Some(ctrl_writer),
-                done_rx: Some(done_rx),
+                done_rx,
                 done_thread: Some(done_thread),
+                reader_done: false,
                 cleaned: false,
             })
         }
 
-        fn close_and_verify(mut self) -> Result<(), Box<dyn std::error::Error>> {
-            drop(self.ctrl_writer.take());
-            let rx = self
-                .done_rx
-                .take()
-                .ok_or("detached control done receiver missing")?;
-            let bytes = rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(|err| format!("detached grandchild did not exit on pipe EOF: {err}"))??;
-            let handle = self
-                .done_thread
-                .take()
-                .ok_or("detached control done thread missing")?;
-            handle
-                .join()
-                .map_err(|_| "detached control done thread panicked")?;
-            if bytes != b"ready" {
-                return Err(format!(
-                    "detached grandchild did not signal readiness before EOF: {bytes:?}"
-                )
-                .into());
+        fn unblock_reader(&mut self, timeout: Duration) -> Result<(), String> {
+            if self.reader_done {
+                return Ok(());
             }
-            std::fs::remove_file(&self.ctrl_fifo)?;
-            std::fs::remove_file(&self.done_fifo)?;
-            std::fs::remove_dir(&self.dir)?;
-            self.cleaned = true;
+            let unblocker = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.done_fifo)
+                .map_err(|err| {
+                    format!(
+                        "failed to open unblocker FIFO {}: {err}",
+                        self.done_fifo.display()
+                    )
+                })?;
+            drop(unblocker);
+            match self.done_rx.recv_timeout(timeout) {
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.reader_done = true;
+                    Ok(())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(
+                    "detached control done reader did not terminate after unblocking FIFO"
+                        .to_owned(),
+                ),
+            }
+        }
+
+        fn join_done_thread(&mut self) -> Result<(), String> {
+            if !self.reader_done {
+                return Err(
+                    "skipped join because detached control done reader did not terminate"
+                        .to_owned(),
+                );
+            }
+            if let Some(handle) = self.done_thread.take() {
+                handle
+                    .join()
+                    .map_err(|_| "detached control done thread panicked".to_owned())?;
+            }
             Ok(())
+        }
+
+        fn remove_paths(&self) -> Result<(), String> {
+            let mut errs = Vec::new();
+            for path in [&self.ctrl_fifo, &self.done_fifo] {
+                if let Err(err) = std::fs::remove_file(path)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    errs.push(format!("failed to remove {}: {err}", path.display()));
+                }
+            }
+            if let Err(err) = std::fs::remove_dir(&self.dir)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                errs.push(format!("failed to remove {}: {err}", self.dir.display()));
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            }
+        }
+
+        fn finish(mut self, wait_timeout: Duration) -> Result<(), Box<dyn std::error::Error>> {
+            drop(self.ctrl_writer.take());
+            let outcome: Result<(), Box<dyn std::error::Error>> =
+                match self.done_rx.recv_timeout(wait_timeout) {
+                    Ok(res) => {
+                        self.reader_done = true;
+                        self.join_done_thread()?;
+                        let bytes = res?;
+                        if bytes != b"ready" {
+                            Err(format!(
+                                "detached grandchild did not signal readiness before EOF: {bytes:?}"
+                            )
+                            .into())
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        self.reader_done = true;
+                        self.join_done_thread()?;
+                        Err("detached control done reader disconnected before reporting".into())
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let unblock = self.unblock_reader(Duration::from_secs(1));
+                        let join_err = if self.reader_done {
+                            self.join_done_thread().err()
+                        } else {
+                            None
+                        };
+                        let mut msg =
+                            "detached grandchild did not exit on pipe EOF: timed out".to_owned();
+                        if let Err(err) = unblock {
+                            msg.push_str(&format!("; {err}"));
+                        }
+                        if let Some(err) = join_err {
+                            msg.push_str(&format!("; {err}"));
+                        }
+                        Err(msg.into())
+                    }
+                };
+            let cleanup = self.remove_paths();
+            self.cleaned = true;
+            match (outcome, cleanup) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(err), Ok(())) => Err(err),
+                (Ok(()), Err(err)) => Err(err.into()),
+                (Err(err), Err(cleanup_err)) => Err(format!("{err}; {cleanup_err}").into()),
+            }
         }
     }
 
@@ -468,40 +557,59 @@ mod tests {
     impl Drop for DetachedPipeGuard {
         fn drop(&mut self) {
             drop(self.ctrl_writer.take());
-            if !self.cleaned {
-                if let Some(rx) = self.done_rx.take()
-                    && rx.recv_timeout(Duration::from_secs(2)).is_err()
-                {
-                    if let Ok(unblocker) = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&self.done_fifo)
-                    {
-                        drop(unblocker);
+            if self.cleaned {
+                return;
+            }
+            if !self.reader_done {
+                match self.done_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        self.reader_done = true;
                     }
-                    if rx.recv_timeout(Duration::from_secs(1)).is_err() {
-                        eprintln!("detached control done reader timed out during drop");
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(err) = self.unblock_reader(Duration::from_secs(1)) {
+                            eprintln!("{err}");
+                        }
                     }
-                }
-                if let Some(handle) = self.done_thread.take()
-                    && handle.join().is_err()
-                {
-                    eprintln!("detached control done thread panicked during drop");
-                }
-                for path in [&self.ctrl_fifo, &self.done_fifo] {
-                    if let Err(err) = std::fs::remove_file(path)
-                        && err.kind() != std::io::ErrorKind::NotFound
-                    {
-                        eprintln!("failed to remove {}: {err}", path.display());
-                    }
-                }
-                if let Err(err) = std::fs::remove_dir(&self.dir)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("failed to remove {}: {err}", self.dir.display());
                 }
             }
+            if self.reader_done
+                && let Err(err) = self.join_done_thread()
+            {
+                eprintln!("{err}");
+            }
+            if let Err(err) = self.remove_paths() {
+                eprintln!("{err}");
+            }
+            self.cleaned = true;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_pipe_guard_finish_returns_promptly_when_no_writer_connects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = DetachedPipeGuard::new()?;
+        let started = Instant::now();
+        let res = guard.finish(Duration::from_millis(100));
+        let elapsed = started.elapsed();
+        assert!(
+            res.is_err(),
+            "finish must report timeout error when no writer ever connects to FIFO"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "finish must unblock reader and return promptly without hanging (took {elapsed:?})"
+        );
+        // Dropping without calling finish must also unblock and return promptly.
+        let guard = DetachedPipeGuard::new()?;
+        let started = Instant::now();
+        drop(guard);
+        let drop_elapsed = started.elapsed();
+        assert!(
+            drop_elapsed < Duration::from_secs(2),
+            "drop must unblock reader and return promptly without hanging (took {drop_elapsed:?})"
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -526,7 +634,7 @@ mod tests {
         let started = Instant::now();
         let res = cli_diff::run_contained(spec, started + Duration::from_millis(200));
         let elapsed = started.elapsed();
-        guard.close_and_verify()?;
+        guard.finish(Duration::from_secs(5))?;
         let err = match res {
             Err(err) => err,
             Ok(other) => {

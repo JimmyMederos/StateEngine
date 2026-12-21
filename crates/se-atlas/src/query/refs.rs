@@ -484,6 +484,7 @@ fn symbol_candidates(
     let mut postings_cache: HashMap<String, HashSet<i64>> =
         HashMap::from([(symbol.name.to_lowercase(), postings.clone())]);
     let mut imported: Vec<i64> = Vec::new();
+    let mut rejected_importers: HashSet<i64> = HashSet::new();
     let mut imported_names: HashMap<i64, BTreeSet<String>> = HashMap::new();
     let mut imported_quals: HashMap<i64, HashSet<String>> = HashMap::new();
     let mut walk_stop = WalkStop::default();
@@ -521,6 +522,8 @@ fn symbol_candidates(
                     name_slot.insert(sym_match.encoded_scan());
                     qual_slot.extend(match_qualifiers(snapshot, [sym_match], chain)?);
                 }
+            } else {
+                rejected_importers.insert(importer);
             }
         }
         if walk_stop.deadline_reached {
@@ -529,6 +532,7 @@ fn symbol_candidates(
     }
     let mut seen = HashSet::new();
     imported.retain(|file| seen.insert(*file));
+    seen.extend(rejected_importers);
     let mut rest = paths(snapshot, postings.into_iter().filter(|f| !seen.contains(f)))?;
     rest.sort_unstable();
     let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();

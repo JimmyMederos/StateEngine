@@ -159,18 +159,14 @@ pub(crate) fn page_limit(limit: usize, default: usize, max: usize) -> usize {
     }
 }
 
-/// Files holding `name` in `vocab` (exact case for synthetic `.`-prefixed
-/// member tokens, lowercase for ordinary identifier tokens).
+/// Files holding `name` in `vocab` (all indexed tokens, including synthetic
+/// `.`-prefixed member tokens, are stored lowercase).
 pub(crate) fn cached_postings<'c>(
     snapshot: &ReadSnapshot<'_>,
     cache: &'c mut HashMap<String, HashSet<i64>>,
     name: &str,
 ) -> Result<&'c HashSet<i64>> {
-    let key = if name.starts_with('.') {
-        name.to_owned()
-    } else {
-        name.to_lowercase()
-    };
+    let key = name.to_lowercase();
     if !cache.contains_key(&key) {
         let mut files = HashSet::new();
         if let Some(token) = snapshot.token_id(&key)? {

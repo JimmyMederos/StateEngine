@@ -4,22 +4,29 @@
 //! importers, verified same-package Go tests (`SamePackage`), transitive
 //! caller tests, filename-convention edges (`Name`, gated by
 //! `include_name_only` on the wire), and name-only fallback matches (`how: None`).
+mod go;
+
 use super::{
-    TargetOf, cached_postings, dir_of,
+    TargetOf, dir_of,
     go_pkg::{self, CallerTestQuery},
     impact::{CoveringTest, ImpactIncomplete, Postings},
-    importers_with_chains, matched_symbol_entries,
-    reexports::{direct_import_matches, symbol_match_present},
+    importers_with_chains, match_qualifiers, matched_symbol_entries,
+    reexports::{SymbolMatch, direct_import_matches, symbol_match_present},
+    refs::{decode_scan_names, scan_profile},
     symbol_importers_with_chains,
     target::{FileRef, file_symbols},
 };
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
-    extract::{covers::CoverHow, find_word, flags},
+    extract::{SymbolKind, covers::CoverHow, flags},
     store::ReadSnapshot,
 };
-use crate::search::Budget;
+use crate::search::{
+    Budget, FileRead,
+    ref_lines::{RefScanSpec, TargetProfile, scan_ref_file},
+};
+use go::GoCoverCtx;
 use std::collections::{HashMap, HashSet};
 
 /// Cap on verified callers inspected for transitive covering tests.
@@ -41,6 +48,10 @@ struct TestCollector<'a> {
     snapshot: &'a ReadSnapshot<'a>,
     root: Option<&'a IndexSourceRoot>,
     symbol_name: Option<&'a str>,
+    profile: TargetProfile,
+    base_qualifiers: HashSet<String>,
+    declarations: HashSet<(i64, u32)>,
+    target_is_method: bool,
     postings: &'a Postings,
     budget: &'a Budget,
     postings_cache: HashMap<String, HashSet<i64>>,
@@ -58,18 +69,33 @@ impl<'a> TestCollector<'a> {
     fn new(
         snapshot: &'a ReadSnapshot<'a>,
         root: Option<&'a IndexSourceRoot>,
-        symbol_name: Option<&'a str>,
+        target: &'a TargetOf,
         postings: &'a Postings,
         budget: &'a Budget,
-    ) -> Self {
+    ) -> Result<Self> {
+        let symbol_name = target.symbols().first().map(|s| s.name.as_str());
+        let (profile, base_qualifiers) = scan_profile(snapshot, target)?;
+        let declarations: HashSet<(i64, u32)> = target
+            .symbols()
+            .iter()
+            .map(|s| (s.file.id, s.line))
+            .collect();
+        let target_is_method = target
+            .symbols()
+            .iter()
+            .any(|s| s.kind == Some(SymbolKind::Method));
         let mut postings_cache = HashMap::new();
         if let Some(name) = symbol_name {
             postings_cache.insert(name.to_lowercase(), postings.direct.clone());
         }
-        Self {
+        Ok(Self {
             snapshot,
             root,
             symbol_name,
+            profile,
+            base_qualifiers,
+            declarations,
+            target_is_method,
             postings,
             budget,
             postings_cache,
@@ -81,7 +107,7 @@ impl<'a> TestCollector<'a> {
             found: Vec::new(),
             deadline_reached: false,
             incomplete: ImpactIncomplete::default(),
-        }
+        })
     }
 
     fn expired(&mut self) -> bool {
@@ -184,7 +210,7 @@ impl<'a> TestCollector<'a> {
                     && !via_helper
                     && caller_chains.is_none()
                     && let Some(sym) = self.symbol_name
-                    && !self.verify_direct_import_cover(id, target_id, sym)?
+                    && !self.verify_direct_import_cover(id, &path, target_id, sym)?
                 {
                     self.rejected_name_only.insert(id);
                     continue;
@@ -267,16 +293,71 @@ impl<'a> TestCollector<'a> {
         Ok(false)
     }
 
+    fn verify_qualified_match_in_source(
+        &mut self,
+        test_id: i64,
+        test_path: &str,
+        target_id: i64,
+        active_name: &str,
+        m: &SymbolMatch,
+    ) -> Result<bool> {
+        let Some(root) = self.root else {
+            return Ok(true);
+        };
+        let extra = match_qualifiers(self.snapshot, std::iter::once(m), &[target_id, test_id])?;
+        let expected: HashSet<String> = self.base_qualifiers.union(&extra).cloned().collect();
+        let encoded = [m.encoded_scan()];
+        let names = decode_scan_names(&encoded, active_name, true);
+        let spec = RefScanSpec {
+            names: &names,
+            profile: self.profile,
+            declarations: &self.declarations,
+            expected_qualifiers: &expected,
+            kinds: &[],
+        };
+        let mut hit = false;
+        match scan_ref_file(root, test_path, test_id, false, &spec, |_, _, _| {
+            hit = true;
+        }) {
+            FileRead::Done { partial, .. } => {
+                if hit {
+                    Ok(true)
+                } else if partial {
+                    self.incomplete.partial_source = true;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            FileRead::Absent => Ok(false),
+            FileRead::Refused | FileRead::Failed => {
+                self.incomplete.unreadable_source = true;
+                Ok(true)
+            }
+        }
+    }
+
     fn verify_direct_import_cover(
         &mut self,
         test_id: i64,
+        test_path: &str,
         target_id: i64,
         sym: &str,
     ) -> Result<bool> {
-        for name in std::iter::once(sym).chain(self.postings.extra_names_for(target_id)) {
+        let names: Vec<String> = std::iter::once(sym)
+            .chain(self.postings.extra_names_for(target_id))
+            .map(str::to_owned)
+            .collect();
+        for name in &names {
             let matches = direct_import_matches(self.snapshot, target_id, test_id, name)?;
             for m in &matches {
-                if symbol_match_present(self.snapshot, &mut self.postings_cache, test_id, m)? {
+                if !symbol_match_present(self.snapshot, &mut self.postings_cache, test_id, m)? {
+                    continue;
+                }
+                if !m.qualifier_only
+                    || self
+                        .verify_qualified_match_in_source(test_id, test_path, target_id, name, m)?
+                {
                     return Ok(true);
                 }
             }
@@ -284,26 +365,20 @@ impl<'a> TestCollector<'a> {
         Ok(false)
     }
 
-    fn target_go_pkg(&mut self, target_id: i64) -> Result<Option<(String, String)>> {
-        if let Some(cached) = self.go_pkg_cache.get(&target_id) {
-            return Ok(cached.clone());
+    fn go_ctx(&mut self) -> GoCoverCtx<'_, 'a> {
+        GoCoverCtx {
+            snapshot: self.snapshot,
+            root: self.root,
+            symbol_name: self.symbol_name,
+            target_is_method: self.target_is_method,
+            postings: self.postings,
+            budget: self.budget,
+            postings_cache: &mut self.postings_cache,
+            go_pkg_cache: &mut self.go_pkg_cache,
+            rejected_go_tests: &self.rejected_go_tests,
+            deadline_reached: &mut self.deadline_reached,
+            incomplete: &mut self.incomplete,
         }
-        let target_path: String = self
-            .snapshot
-            .connection()
-            .prepare_cached("SELECT path FROM files WHERE id=?1")?
-            .query_row([target_id], |r| r.get(0))?;
-        let resolved = if target_path.ends_with(".go")
-            && let Some(root) = self.root
-            && let Some(masked) = go_pkg::read_masked(root, &target_path, &mut self.incomplete)
-            && let Some(pkg) = go_pkg::package_name(&masked)
-        {
-            Some((dir_of(&target_path).to_owned(), pkg.to_owned()))
-        } else {
-            None
-        };
-        self.go_pkg_cache.insert(target_id, resolved.clone());
-        Ok(resolved)
     }
 
     fn go_file_matches_names<'n>(
@@ -313,35 +388,8 @@ impl<'a> TestCollector<'a> {
         target_id: i64,
         names: impl Iterator<Item = &'n str>,
     ) -> Result<bool> {
-        let Some(root) = self.root else {
-            for name in names {
-                if go_pkg::is_go_exported(name)
-                    && cached_postings(self.snapshot, &mut self.postings_cache, name)?
-                        .contains(&file_id)
-                {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        };
-        let Some((raw, masked)) = go_pkg::read_source(root, file_path, &mut self.incomplete) else {
-            return Ok(false);
-        };
-        let target_info = self.target_go_pkg(target_id)?;
-        let target_pkg = target_info.as_ref().map(|(_, pkg)| pkg.as_str());
-        let same_pkg = target_info.as_ref().is_some_and(|(dir, pkg)| {
-            dir == dir_of(file_path) && go_pkg::package_name(&masked) == Some(pkg.as_str())
-        });
-        if same_pkg {
-            return Ok(names
-                .into_iter()
-                .any(|name| find_word(&masked, name).is_some()));
-        }
-        let spellings = go_pkg::resolved_import_spellings(self.snapshot, file_id, target_id)?;
-        let bindings = go_pkg::import_bindings(&raw, &masked, &spellings, target_pkg);
-        Ok(names.into_iter().any(|name| {
-            go_pkg::is_go_exported(name) && go_pkg::uses_qualified_symbol(&masked, &bindings, name)
-        }))
+        self.go_ctx()
+            .matches_names(file_id, file_path, target_id, names)
     }
 
     fn go_file_uses_target_symbol(
@@ -493,56 +541,15 @@ impl<'a> TestCollector<'a> {
         if candidates.is_empty() {
             return Ok(());
         }
-        let Some(root) = self.root else {
-            self.incomplete.unreadable_source = true;
-            return Ok(());
+        let hits = if let Some(root) = self.root {
+            self.go_ctx()
+                .same_package_source_hits(root, &defining_go, candidates)?
+        } else {
+            self.go_ctx()
+                .same_package_snapshot_hits(&defining_go, candidates)?
         };
-        let mut dir_defs: HashMap<&str, Vec<(i64, String)>> = HashMap::new();
-        for file in defining_go {
-            if self.expired() {
-                return Ok(());
-            }
-            if let Some(masked) = go_pkg::read_masked(root, &file.path, &mut self.incomplete)
-                && let Some(pkg) = go_pkg::package_name(&masked)
-            {
-                dir_defs
-                    .entry(dir_of(&file.path))
-                    .or_default()
-                    .push((file.id, pkg.to_owned()));
-            }
-        }
-        for (id, path) in candidates {
-            if self.expired() {
-                return Ok(());
-            }
-            if self.rejected_go_tests.contains(&id)
-                || (self.symbol_name.is_some()
-                    && !self.postings.chain.contains(&id)
-                    && !self.postings.direct.contains(&id))
-            {
-                continue;
-            }
-            let Some((raw, masked)) = go_pkg::read_source(root, &path, &mut self.incomplete) else {
-                continue;
-            };
-            let Some(test_pkg) = go_pkg::package_name(&masked) else {
-                continue;
-            };
-            let Some(defs) = dir_defs.get(dir_of(&path)) else {
-                continue;
-            };
-            let test = go_pkg::GoTestSource {
-                id,
-                pkg: test_pkg,
-                raw: &raw,
-                masked: &masked,
-            };
-            if let Some(def_id) = self.match_go_same_dir_def(&test, defs)?
-                && self.seen.insert(id)
-            {
-                let direct_hit = self
-                    .symbol_name
-                    .is_none_or(|sym| find_word(&masked, sym).is_some());
+        for (def_id, id, path, direct_hit) in hits {
+            if self.seen.insert(id) {
                 self.found.push(FoundTest {
                     tier: 1,
                     hop_len: 1,
@@ -557,30 +564,6 @@ impl<'a> TestCollector<'a> {
             }
         }
         Ok(())
-    }
-
-    fn match_go_same_dir_def(
-        &self,
-        test: &go_pkg::GoTestSource<'_>,
-        defs: &[(i64, String)],
-    ) -> Result<Option<i64>> {
-        for (def_id, pkg) in defs {
-            let names = self
-                .symbol_name
-                .into_iter()
-                .chain(self.postings.extra_names_for(*def_id));
-            if go_pkg::same_dir_test_matches(
-                self.snapshot,
-                test,
-                *def_id,
-                pkg,
-                names,
-                self.symbol_name.is_some(),
-            )? {
-                return Ok(Some(*def_id));
-            }
-        }
-        Ok(None)
     }
 
     fn collect_go_same_package_callers(
@@ -773,9 +756,8 @@ pub(crate) fn covering_tests(query: &CoveringQuery<'_>) -> Result<CoveredTests> 
         postings,
         budget,
     } = *query;
-    let symbol_name = target.symbols().first().map(|s| s.name.as_str());
-    let symbol = symbol_name.is_some();
-    let mut collector = TestCollector::new(snapshot, root, symbol_name, postings, budget);
+    let symbol = !target.symbols().is_empty();
+    let mut collector = TestCollector::new(snapshot, root, target, postings, budget)?;
     let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
     let callers = if verified_callers.len() > MAX_TRANSITIVE_TEST_CALLERS {
         collector.incomplete.limit_reached = true;

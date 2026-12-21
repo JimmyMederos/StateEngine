@@ -1,16 +1,14 @@
 //! Bounded reverse-import and re-export barrel traversals for `query`.
-use super::cached_postings;
-use crate::index::{
-    Result,
-    extract::{
-        ImportKind,
-        declared::{display_name, file_module_segments, norm_segment},
-        reexport::{ReexportSpec, is_rust_module_reexport, rust_module_stem},
-    },
-    store::ReadSnapshot,
-};
+mod bindings;
+
+use super::go_pkg;
+use crate::index::{Result, extract::ImportKind, store::ReadSnapshot};
 use crate::search::Budget;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry};
+use bindings::{EdgeBindings, ExportedBinding, initial_bindings};
+pub(crate) use bindings::{
+    SymbolMatch, match_qualifiers, matched_scan_names, matched_symbol_entries, symbol_match_present,
+};
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 
 const MAX_REEXPORT_HOPS: usize = 8;
 const MAX_REEXPORT_FILES: usize = 256;
@@ -53,379 +51,39 @@ impl WalkStop {
     }
 }
 
-/// How an importer file can reference a target symbol reached directly or
-/// through re-export barrels.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct SymbolMatch {
-    /// Identifier spelling to look up and scan in the importer file.
-    pub scan: String,
-    /// Namespace or container identifier that must also appear in the importer file.
-    pub required_namespace: Option<String>,
-    /// True when `required_namespace` is a module namespace (`import * as ns`,
-    /// `export * as ns`, `use m as ns`) that must directly qualify `scan`.
-    pub qualifier_only: bool,
-}
-
-impl SymbolMatch {
-    fn new(scan: impl Into<String>, ns: Option<String>, qualifier_only: bool) -> Self {
-        Self {
-            scan: scan.into(),
-            required_namespace: ns,
-            qualifier_only,
-        }
-    }
-
-    pub fn direct(name: impl Into<String>) -> Self {
-        Self::new(name, None, false)
-    }
-
-    pub fn namespaced(namespace: impl Into<String>, member: impl Into<String>) -> Self {
-        Self::new(member, Some(namespace.into()), false)
-    }
-
-    pub fn namespace_member(namespace: impl Into<String>, member: impl Into<String>) -> Self {
-        Self::new(member, Some(namespace.into()), true)
-    }
-
-    pub fn encoded_scan(&self) -> String {
-        if self.qualifier_only
-            && let Some(ns) = &self.required_namespace
-            && !self.scan.starts_with('.')
-        {
-            return format!(":{ns}:{}", self.scan);
-        }
-        self.scan.clone()
-    }
-}
-
-pub(crate) fn symbol_match_present(
+/// Stream distinct files with a direct `imp` edge targeting `target` into `out`,
+/// stopping on `bounds.budget` expiration or `bounds.max_files`.
+pub(crate) fn collect_direct_importers(
     snapshot: &ReadSnapshot<'_>,
-    cache: &mut HashMap<String, HashSet<i64>>,
-    file: i64,
-    m: &SymbolMatch,
-) -> Result<bool> {
-    if let Some(ns) = &m.required_namespace
-        && !cached_postings(snapshot, cache, ns)?.contains(&file)
-    {
-        return Ok(false);
+    target: i64,
+    bounds: WalkBounds<'_>,
+    out: &mut HashSet<i64>,
+) -> Result<WalkStop> {
+    let mut stop = WalkStop::default();
+    if bounds.budget.is_some_and(Budget::expired) {
+        stop.deadline_reached = true;
+        return Ok(stop);
     }
-    Ok(cached_postings(snapshot, cache, &m.scan)?.contains(&file))
-}
-
-/// Return the `(SymbolMatch, chain)` entries from `match_chains` whose required
-/// tokens are present in `file`.
-pub(crate) fn matched_symbol_entries<'a>(
-    snapshot: &ReadSnapshot<'_>,
-    cache: &mut HashMap<String, HashSet<i64>>,
-    file: i64,
-    match_chains: &'a BTreeMap<SymbolMatch, Vec<i64>>,
-) -> Result<Vec<(&'a SymbolMatch, &'a [i64])>> {
-    let mut out = Vec::new();
-    for (m, chain) in match_chains {
-        if symbol_match_present(snapshot, cache, file, m)? {
-            out.push((m, chain.as_slice()));
-        }
-    }
-    Ok(out)
-}
-
-/// Return the matching scan names from `matches` that `file` actually holds in
-/// its token postings.
-pub(crate) fn matched_scan_names(
-    snapshot: &ReadSnapshot<'_>,
-    cache: &mut HashMap<String, HashSet<i64>>,
-    file: i64,
-    matches: &BTreeSet<SymbolMatch>,
-) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    for m in matches {
-        if symbol_match_present(snapshot, cache, file, m)? {
-            out.push(m.encoded_scan());
-        }
-    }
-    out.sort_unstable();
-    out.dedup();
-    Ok(out)
-}
-
-/// Normalized `::` qualifiers valid for one importer reached via `chain` and `matches`.
-pub(crate) fn match_qualifiers<'a>(
-    snapshot: &ReadSnapshot<'_>,
-    matches: impl IntoIterator<Item = &'a SymbolMatch>,
-    chain: &[i64],
-) -> Result<HashSet<String>> {
-    let mut quals = HashSet::new();
-    for m in matches {
-        if let Some(ns) = &m.required_namespace {
-            quals.insert(norm_segment(ns));
-        }
-    }
-    if chain.len() > 2 {
-        let mut path_of = snapshot
-            .connection()
-            .prepare_cached("SELECT path FROM files WHERE id=?1")?;
-        for &barrel_id in &chain[1..chain.len() - 1] {
-            let path: String = path_of.query_row([barrel_id], |row| row.get(0))?;
-            quals.extend(file_module_segments(&path).into_iter().map(norm_segment));
-        }
-    }
-    Ok(quals)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum ExportedBinding {
-    Direct {
-        name: String,
-        is_default: bool,
-    },
-    Namespaced {
-        namespace: String,
-        member: String,
-        nested: bool,
-    },
-    MemberOf {
-        container: String,
-        member: String,
-    },
-}
-
-struct EdgeBindings<'a> {
-    spec: ReexportSpec,
-    rust_mod: Option<&'a str>,
-    is_reexport: bool,
-    rust_reexport_mod: bool,
-}
-
-impl<'a> EdgeBindings<'a> {
-    fn decode(
-        current_path: &'a str,
-        spelling: &str,
-        is_reexport: bool,
-        raw_names: Option<&str>,
-    ) -> Self {
-        let spec = ReexportSpec::decode(is_reexport, raw_names);
-        let rust_mod = rust_module_stem(current_path).filter(|stem| {
-            let suffix = format!("::{stem}");
-            let doubled = format!("::{stem}::{stem}");
-            spelling.ends_with(&suffix) && !spelling.ends_with(&doubled)
-        });
-        let rust_reexport_mod =
-            is_reexport && is_rust_module_reexport(current_path, spelling, &spec.bindings);
-        Self {
-            spec,
-            rust_mod,
-            is_reexport,
-            rust_reexport_mod,
-        }
-    }
-
-    fn local_names<'s>(&'s self, source: &'s str, include_ns_passthrough: bool) -> Vec<&'s str> {
-        let (mut out, mut renamed, mut kept_direct, mut has_rust_mod) =
-            (Vec::new(), false, false, false);
-        let push_unique = |out: &mut Vec<&'s str>, name: &'s str| {
-            if !out.contains(&name) {
-                out.push(name);
-            }
-        };
-        for (src, local) in &self.spec.import_aliases {
-            if self.rust_mod == Some(src.as_str()) {
-                has_rust_mod = true;
-            } else if src == source {
-                if local == source {
-                    kept_direct = true;
-                } else {
-                    renamed = true;
-                    push_unique(&mut out, local.as_str());
-                }
-            }
-        }
-        if kept_direct
-            || (self.spec.import_wildcard && !renamed)
-            || (include_ns_passthrough && (has_rust_mod || !self.spec.import_namespaces.is_empty()))
-        {
-            push_unique(&mut out, source);
-        }
-        if self.is_reexport {
-            if self.spec.wildcard || self.rust_reexport_mod {
-                push_unique(&mut out, source);
-            }
-            for (src, alias) in &self.spec.bindings {
-                if src == source {
-                    push_unique(&mut out, source);
-                    if alias != "default" {
-                        push_unique(&mut out, alias.as_str());
-                    }
-                }
-            }
-        }
-        out
-    }
-}
-
-impl EdgeBindings<'_> {
-    fn consumer_matches(&self, state: &ExportedBinding, spelling: &str) -> Vec<SymbolMatch> {
-        match state {
-            ExportedBinding::Direct {
-                name,
-                is_default: false,
-            } => {
-                let mut out: Vec<SymbolMatch> = self
-                    .local_names(name, false)
-                    .into_iter()
-                    .map(SymbolMatch::direct)
-                    .collect();
-                for (src, local) in &self.spec.import_aliases {
-                    if self.rust_mod == Some(src.as_str()) {
-                        out.push(SymbolMatch::namespace_member(local.clone(), name.clone()));
-                    }
-                }
-                out.extend(
-                    self.spec
-                        .import_namespaces
-                        .iter()
-                        .map(|ns| SymbolMatch::namespace_member(ns.clone(), name.clone())),
-                );
-                out
-            }
-            ExportedBinding::Direct {
-                is_default: true, ..
-            } => {
-                let mut out: Vec<SymbolMatch> = self
-                    .spec
-                    .import_defaults
-                    .iter()
-                    .cloned()
-                    .map(SymbolMatch::direct)
-                    .collect();
-                out.extend(
-                    self.spec
-                        .import_namespaces
-                        .iter()
-                        .map(|ns| SymbolMatch::direct(format!(".{ns}.default"))),
-                );
-                if self.spec.dynamic_default {
-                    out.push(SymbolMatch::direct(format!(".={spelling}")));
-                }
-                out
-            }
-            ExportedBinding::Namespaced {
-                namespace,
-                member,
-                nested,
-            } => self
-                .local_names(namespace, true)
-                .into_iter()
-                .map(|local| {
-                    if member == ".default" {
-                        SymbolMatch::direct(format!(".{local}.default"))
-                    } else if !*nested {
-                        SymbolMatch::namespace_member(local.to_owned(), member.clone())
-                    } else {
-                        SymbolMatch::namespaced(local.to_owned(), member.clone())
-                    }
-                })
-                .collect(),
-            ExportedBinding::MemberOf { container, member } => self
-                .local_names(container, true)
-                .into_iter()
-                .map(|local| SymbolMatch::namespaced(local.to_owned(), member.clone()))
-                .collect(),
-        }
-    }
-
-    fn forward(&self, state: &ExportedBinding) -> Vec<ExportedBinding> {
-        if !self.spec.has_reexport() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let passthrough = self.spec.wildcard || self.rust_reexport_mod;
-        match state {
-            ExportedBinding::Direct { name, is_default } => {
-                if passthrough && !*is_default {
-                    out.push(ExportedBinding::Direct {
-                        name: name.clone(),
-                        is_default: false,
-                    });
-                }
-                for (src, alias) in &self.spec.bindings {
-                    if (!*is_default && src == name) || (*is_default && src == "default") {
-                        let next_name = if alias == "default" { name } else { alias };
-                        out.push(ExportedBinding::Direct {
-                            name: next_name.clone(),
-                            is_default: alias == "default",
-                        });
-                    }
-                }
-                let member = if *is_default {
-                    ".default"
-                } else {
-                    name.as_str()
-                };
-                for ns in &self.spec.namespaces {
-                    out.push(ExportedBinding::Namespaced {
-                        namespace: ns.clone(),
-                        member: member.to_owned(),
-                        nested: false,
-                    });
-                }
-            }
-            ExportedBinding::Namespaced {
-                namespace: owner,
-                member,
-                ..
-            }
-            | ExportedBinding::MemberOf {
-                container: owner,
-                member,
-            } => {
-                let ns_nested = match state {
-                    ExportedBinding::Namespaced { nested, .. } => Some(*nested),
-                    _ => None,
-                };
-                if passthrough {
-                    out.push(state.clone());
-                }
-                for (src, alias) in &self.spec.bindings {
-                    if src == owner {
-                        out.push(match ns_nested {
-                            Some(nested) => ExportedBinding::Namespaced {
-                                namespace: alias.clone(),
-                                member: member.clone(),
-                                nested,
-                            },
-                            None => ExportedBinding::MemberOf {
-                                container: alias.clone(),
-                                member: member.clone(),
-                            },
-                        });
-                    }
-                }
-                let next_member = if ns_nested.is_some() && member == ".default" {
-                    format!(".{owner}.default")
-                } else {
-                    member.clone()
-                };
-                for ns in &self.spec.namespaces {
-                    out.push(ExportedBinding::Namespaced {
-                        namespace: ns.clone(),
-                        member: next_member.clone(),
-                        nested: true,
-                    });
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Distinct files with a direct `imp` edge targeting `target`.
-pub(crate) fn direct_importers_of(snapshot: &ReadSnapshot<'_>, target: i64) -> Result<Vec<i64>> {
     let mut select = snapshot
         .connection()
-        .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1")?;
-    let rows = select.query_map([target], |row| row.get(0))?;
-    rows.collect::<rusqlite::Result<Vec<i64>>>()
-        .map_err(Into::into)
+        .prepare_cached("SELECT DISTINCT file FROM imp WHERE target_file=?1 ORDER BY file")?;
+    let rows = select.query_map([target], |row| row.get::<_, i64>(0))?;
+    for row in rows {
+        if bounds.budget.is_some_and(Budget::expired) {
+            stop.deadline_reached = true;
+            break;
+        }
+        let file = row?;
+        if bounds.exclude.is_some_and(|ex| ex.contains(&file)) || out.contains(&file) {
+            continue;
+        }
+        if out.len() >= bounds.max_files {
+            stop.truncated = true;
+            break;
+        }
+        out.insert(file);
+    }
+    Ok(stop)
 }
 
 /// Return [`SymbolMatch`]es supplied directly by `imp` edges from `importer` to `target`.
@@ -439,6 +97,11 @@ pub(crate) fn direct_import_matches(
         .connection()
         .prepare_cached("SELECT path FROM files WHERE id=?1")?
         .query_row([target], |row| row.get(0))?;
+    let target_go_pkg = if target_path.ends_with(".go") {
+        go_pkg::snapshot_package_name(snapshot, target)?
+    } else {
+        None
+    };
     let initial = initial_bindings(snapshot, target, symbol)?;
     let mut select = snapshot.connection().prepare_cached(
         "SELECT spelling, reexport, reexport_names FROM imp WHERE file=?1 AND target_file=?2",
@@ -452,7 +115,13 @@ pub(crate) fn direct_import_matches(
         ))
     })? {
         let (spelling, is_reexport, raw_names) = row?;
-        let edge = EdgeBindings::decode(&target_path, &spelling, is_reexport, raw_names.as_deref());
+        let edge = EdgeBindings::decode(
+            &target_path,
+            target_go_pkg.as_deref(),
+            &spelling,
+            is_reexport,
+            raw_names.as_deref(),
+        );
         for state in &initial {
             out.extend(edge.consumer_matches(state, &spelling));
         }
@@ -616,6 +285,11 @@ pub(crate) fn symbol_importers_with_chains(
                 break 'hops;
             }
             let current_path: String = path_of.query_row([current], |row| row.get(0))?;
+            let current_go_pkg = if current_path.ends_with(".go") {
+                go_pkg::snapshot_package_name(snapshot, current)?
+            } else {
+                None
+            };
             let rows = select.query_map([current], |row| {
                 Ok(ImportEdge {
                     file: row.get(0)?,
@@ -630,7 +304,11 @@ pub(crate) fn symbol_importers_with_chains(
                     bfs.stop.deadline_reached = true;
                     break 'hops;
                 }
-                if !bfs.visit_edge(&current_path, &state, &chain, hop, row?, &mut next) {
+                let node = CurrentNode {
+                    path: &current_path,
+                    go_pkg: current_go_pkg.as_deref(),
+                };
+                if !bfs.visit_edge(node, &state, &chain, hop, row?, &mut next) {
                     break 'hops;
                 }
             }
@@ -641,6 +319,12 @@ pub(crate) fn symbol_importers_with_chains(
         frontier = next;
     }
     Ok((bfs.all, bfs.stop))
+}
+
+#[derive(Clone, Copy)]
+struct CurrentNode<'a> {
+    path: &'a str,
+    go_pkg: Option<&'a str>,
 }
 
 struct ImportEdge {
@@ -666,7 +350,7 @@ struct ReexportBfs<'a> {
 impl ReexportBfs<'_> {
     fn visit_edge(
         &mut self,
-        current_path: &str,
+        node: CurrentNode<'_>,
         state: &ExportedBinding,
         chain: &[i64],
         hop: usize,
@@ -680,7 +364,8 @@ impl ReexportBfs<'_> {
         edge_chain.extend_from_slice(chain);
         edge_chain.push(edge.file);
         let decoded = EdgeBindings::decode(
-            current_path,
+            node.path,
+            node.go_pkg,
             &edge.spelling,
             edge.is_reexport,
             edge.raw_names.as_deref(),
@@ -780,55 +465,59 @@ fn record_symbol_matches(
     })
 }
 
-fn initial_bindings(
-    snapshot: &ReadSnapshot<'_>,
-    target: i64,
-    symbol: &str,
-) -> Result<Vec<ExportedBinding>> {
-    let lower = symbol.to_lowercase();
-    let (named, default): (i64, i64) = snapshot.connection().query_row(
-        "SELECT COALESCE(MAX(s.exported & 1), 0), COALESCE(MAX(s.exported & 2), 0)
-         FROM sym s JOIN vocab v ON v.id = s.name
-         WHERE s.file = ?1 AND v.tok = ?2",
-        rusqlite::params![target, lower],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let mut out = Vec::new();
-    if named != 0 || default == 0 {
-        out.push(ExportedBinding::Direct {
-            name: symbol.to_owned(),
-            is_default: symbol == "default",
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::fixture::{Repo, TestResult};
+    use std::time::Duration;
+
+    #[test]
+    fn collect_direct_importers_enforces_cap_and_deadline() -> TestResult {
+        let repo = Repo::build(&[
+            ("src/def.ts", "export function target() { return 1; }\n"),
+            ("src/a.ts", "import { target } from './def';\ntarget();\n"),
+            ("src/b.ts", "import { target } from './def';\ntarget();\n"),
+            ("src/c.ts", "import { target } from './def';\ntarget();\n"),
+        ])?;
+        let reader = repo.reader()?;
+        let snapshot = reader.snapshot()?;
+        let def_id: i64 = snapshot.connection().query_row(
+            "SELECT id FROM files WHERE path='src/def.ts'",
+            [],
+            |row| row.get(0),
+        )?;
+
+        let mut capped = HashSet::new();
+        let stop = collect_direct_importers(
+            &snapshot,
+            def_id,
+            WalkBounds {
+                budget: None,
+                max_files: 2,
+                exclude: None,
+                max_hops: Some(1),
+            },
+            &mut capped,
+        )?;
+        assert!(stop.truncated, "cap of 2 must mark truncated");
+        assert!(!stop.deadline_reached);
+        assert_eq!(capped.len(), 2);
+
+        let expired = Budget::start(Duration::ZERO);
+        let mut timed_out = HashSet::new();
+        let stop = collect_direct_importers(
+            &snapshot,
+            def_id,
+            WalkBounds {
+                budget: Some(&expired),
+                max_files: 10,
+                exclude: None,
+                max_hops: Some(1),
+            },
+            &mut timed_out,
+        )?;
+        assert!(stop.deadline_reached, "expired budget must short-circuit");
+        assert!(timed_out.is_empty());
+        Ok(())
     }
-    if default != 0 {
-        let binding = ExportedBinding::Direct {
-            name: symbol.to_owned(),
-            is_default: true,
-        };
-        if !out.contains(&binding) {
-            out.push(binding);
-        }
-    }
-    let mut parents = snapshot.connection().prepare_cached(
-        "SELECT DISTINCT p.sig, pv.tok
-         FROM sym s JOIN vocab v ON v.id = s.name
-         JOIN sym p ON p.id = s.parent JOIN vocab pv ON pv.id = p.name
-         WHERE s.file = ?1 AND v.tok = ?2",
-    )?;
-    for row in parents.query_map(rusqlite::params![target, lower], |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
-    })? {
-        let (sig, parent_lower) = row?;
-        let container = display_name(sig.as_deref(), &parent_lower);
-        if !container.is_empty() && container != symbol {
-            let binding = ExportedBinding::MemberOf {
-                container,
-                member: symbol.to_owned(),
-            };
-            if !out.contains(&binding) {
-                out.push(binding);
-            }
-        }
-    }
-    Ok(out)
 }

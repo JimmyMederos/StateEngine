@@ -7,26 +7,22 @@ use super::{
 use crate::index::{
     Result,
     custody::{GuardedRead, IndexSourceRoot},
-    extract::{Grammar, find_word, find_words, flags, lex},
+    extract::{Grammar, find_word, find_words, flags, go, lex, reexport::ReexportSpec},
     store::ReadSnapshot,
 };
 use crate::search::Budget;
 use std::collections::{HashMap, HashSet};
 
-/// Extract the Go `package <name>` identifier from comment/string-masked Go source.
-pub(crate) fn package_name(masked: &str) -> Option<&str> {
-    let trimmed = masked.trim_start();
-    let rest = trimmed.strip_prefix("package")?;
-    let first = rest.as_bytes().first().copied()?;
-    if !first.is_ascii_whitespace() {
-        return None;
-    }
-    let after = rest.trim_start();
-    let end = after
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(after.len());
-    let name = &after[..end];
-    (!name.is_empty()).then_some(name)
+pub(crate) use go::package_name;
+
+/// Go package name stored as a synthetic `.@<pkg>` token in the index snapshot.
+pub(crate) fn snapshot_package_name(
+    snapshot: &ReadSnapshot<'_>,
+    file_id: i64,
+) -> Result<Option<String>> {
+    Ok(snapshot
+        .file_token_with_prefix(file_id, ".@", ".A")?
+        .and_then(|tok| tok.strip_prefix(".@").map(str::to_owned)))
 }
 
 pub(crate) fn read_source(
@@ -82,84 +78,45 @@ pub(crate) fn resolved_import_spellings(
         .map_err(Into::into)
 }
 
-fn is_go_ident(text: &str) -> bool {
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
-}
-
-fn default_pkg_segment(import_path: &str) -> Option<&str> {
-    let mut parts = import_path.trim_end_matches('/').rsplit('/');
-    let last = parts.next().filter(|s| !s.is_empty())?;
-    let is_major_version = last
-        .strip_prefix('v')
-        .and_then(|d| d.parse::<u32>().ok())
-        .is_some_and(|n| n >= 2);
-    if is_major_version && let Some(prev) = parts.next().filter(|s| !s.is_empty()) {
-        return Some(prev);
-    }
-    Some(last)
-}
-
-fn parse_go_import_spec<'a>(
-    raw: &'a str,
-    masked: &'a str,
-    start: usize,
-    end: usize,
-) -> Option<(&'a str, &'a str)> {
-    let seg = masked.get(start..end)?;
-    let rel_open = seg.find(['"', '`'])?;
-    let open = start + rel_open;
-    let quote = *masked.as_bytes().get(open)?;
-    let rel_close = masked.get(open + 1..end)?.find(quote as char)?;
-    let close = open + 1 + rel_close;
-    let import_path = raw.get(open + 1..close)?;
-    let prefix = masked.get(start..open)?.trim();
-    Some((prefix, import_path))
-}
-
-fn parse_go_import_entries<'a>(raw: &'a str, masked: &'a str) -> Vec<(&'a str, &'a str)> {
-    let bytes = masked.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    let mut entries = Vec::new();
-    for (at, _) in masked.match_indices("import") {
-        let before_ok = at.checked_sub(1).is_none_or(|p| !ident(bytes[p]));
-        let after_ok = bytes.get(at + 6).is_none_or(|&b| !ident(b));
-        if !before_ok || !after_ok {
-            continue;
+/// Snapshot-only Go import bindings decoded from `imp` edges for `(file_id, target_id)`.
+pub(crate) fn snapshot_import_bindings(
+    snapshot: &ReadSnapshot<'_>,
+    file_id: i64,
+    target_id: i64,
+    target_pkg: Option<&str>,
+) -> Result<Vec<GoImportBinding>> {
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT spelling, reexport, reexport_names FROM imp WHERE file=?1 AND target_file=?2",
+    )?;
+    let mut out = Vec::new();
+    for row in select.query_map(rusqlite::params![file_id, target_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })? {
+        let (spelling, is_reexport, raw_names) = row?;
+        let spec = ReexportSpec::decode(is_reexport, raw_names.as_deref());
+        if spec.import_wildcard && !out.contains(&GoImportBinding::Dot) {
+            out.push(GoImportBinding::Dot);
         }
-        let rest = masked[at + 6..].trim_start();
-        let start = masked.len() - rest.len();
-        if rest.starts_with('(') {
-            let body_start = start + 1;
-            let end = masked[body_start..]
-                .find(')')
-                .map_or(masked.len(), |c| body_start + c);
-            let mut seg_start = body_start;
-            for (rel, b) in masked.as_bytes()[body_start..end].iter().enumerate() {
-                if matches!(b, b'\n' | b';') {
-                    let seg_end = body_start + rel;
-                    if let Some(spec) = parse_go_import_spec(raw, masked, seg_start, seg_end) {
-                        entries.push(spec);
-                    }
-                    seg_start = seg_end + 1;
-                }
+        for ns in spec.import_namespaces {
+            let binding = GoImportBinding::Named(ns);
+            if !out.contains(&binding) {
+                out.push(binding);
             }
-            if let Some(spec) = parse_go_import_spec(raw, masked, seg_start, end) {
-                entries.push(spec);
-            }
-        } else {
-            let end = masked[start..]
-                .find(['\n', ';'])
-                .map_or(masked.len(), |c| start + c);
-            if let Some(spec) = parse_go_import_spec(raw, masked, start, end) {
-                entries.push(spec);
+        }
+        if spec.import_pkg_default.is_present()
+            && let Some(pkg) = target_pkg.or_else(|| go::default_pkg_segment(&spelling))
+        {
+            let binding = GoImportBinding::Named(pkg.to_owned());
+            if !out.contains(&binding) {
+                out.push(binding);
             }
         }
     }
-    entries
+    Ok(out)
 }
 
 /// Local Go import bindings for `spellings` (or fallback `target_pkg` when unresolved).
@@ -170,11 +127,11 @@ pub(crate) fn import_bindings(
     target_pkg: Option<&str>,
 ) -> Vec<GoImportBinding> {
     let mut out = Vec::new();
-    for (prefix, import_path) in parse_go_import_entries(raw, masked) {
+    for (prefix, import_path) in go::parse_go_import_entries(raw, masked) {
         let matched = if !spellings.is_empty() {
             spellings.iter().any(|s| s == import_path)
         } else {
-            target_pkg.is_some_and(|pkg| default_pkg_segment(import_path) == Some(pkg))
+            target_pkg.is_some_and(|pkg| go::default_pkg_segment(import_path) == Some(pkg))
         };
         if !matched {
             continue;
@@ -185,9 +142,9 @@ pub(crate) fn import_bindings(
             Some(GoImportBinding::Blank)
         } else if prefix.is_empty() {
             target_pkg
-                .or_else(|| default_pkg_segment(import_path))
+                .or_else(|| go::default_pkg_segment(import_path))
                 .map(|pkg| GoImportBinding::Named(pkg.to_owned()))
-        } else if is_go_ident(prefix) {
+        } else if go::is_go_ident(prefix) {
             Some(GoImportBinding::Named(prefix.to_owned()))
         } else {
             None
