@@ -156,6 +156,7 @@ Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogu
 Instead of burning context tokens grepping and loading entire files, your agent queries a pure-Rust incremental code index that runs locally on Linux, macOS, and Windows:
 
 - **One-call pre-edit dossier (`stateengine_atlas_inspect`):** Given a path, `path:line`, or symbol name, returns declarations, callers and references, dependents within two hops, likely covering tests, the changes Atlas indexed in that file in the last seven days with the agent behind each edit it witnessed, and linked project mail.
+- **Post-edit digest (`stateengine_atlas_impact` with `diff: true`):** Lists the symbols your changed lines touch, the callers to check, the tests to run, other agents' recent edits there, and, as a separate hint, files that Git history often changed together with these.
 - **Compact pointers, not file dumps:** Returns file paths, line ranges, and verified byte sizes so the agent reads only the slice it needs.
 - **Automatic repo map & pre-edit hooks:** Resume context embeds a compact map of key files and declarations. In Claude Code and Codex (managed or adopted), pre-search and pre-read hooks automatically surface confident Atlas hints within a strict deadline (75 ms, or 100 ms on Windows) and never block tool calls. Claude Code also gets one before an edit, naming any other agent that just edited the same file.
 - **19 languages out of the box:** Rust, TypeScript, JavaScript, Python, Go, C, C++, Java, C#, Kotlin, Zig, Shell, SQL, Markdown, TOML, YAML, JSON, Makefile, and Dockerfile (with text indexing for everything else).
@@ -167,6 +168,7 @@ Instead of burning context tokens grepping and loading entire files, your agent 
 se atlas inspect authenticate          # pre-edit view for a symbol or file
 se atlas find "session timeout"        # search code, text, recent edits & mail
 se atlas changes --since 30m           # changes across the repo
+se atlas impact --diff                 # after an edit: callers, tests, companions
 ```
 
 </details>

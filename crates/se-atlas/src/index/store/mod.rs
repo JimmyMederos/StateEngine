@@ -6,6 +6,7 @@
 //! keeps the file and its history and clears only the code index. Either way
 //! the caller runs a cold build. Other failures (permissions, a refused link,
 //! a locked file) are reported, never "repaired".
+pub mod cochange;
 mod cold;
 mod compact;
 mod files;
@@ -71,6 +72,7 @@ impl Store {
         let path = files.epoch_path(epoch);
         let mut conn = open_connection(&path, true)?;
         schema::configure_writer(&conn)?;
+        schema::add_missing(&mut conn)?;
         if verdict == Verdict::ExtractorChanged {
             let tx = conn.transaction()?;
             write::clear_index(&tx)?;

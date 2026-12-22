@@ -45,9 +45,10 @@ pub(crate) fn target(target: &AtlasTarget) -> Result<Target> {
                 in_file(path.as_ref(), name.as_str().to_owned())
             }
         }
-        AtlasTarget::Symbol(SymbolSelector::At { path, position }) => {
-            Target::Auto(format!("{}:{}", path.as_str(), position.line))
-        }
+        AtlasTarget::Symbol(SymbolSelector::At { path, position }) => Target::At {
+            path: path.as_str().to_owned(),
+            line: position.line,
+        },
         AtlasTarget::File(path) => Target::File(path.as_str().to_owned()),
         AtlasTarget::Auto(text) => Target::Auto(text.as_str().to_owned()),
         AtlasTarget::Symbol(SymbolSelector::Id(_)) => {

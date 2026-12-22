@@ -193,9 +193,9 @@ pub struct DiffImpact {
     pub budget: QueryBudget,
 }
 impl DiffImpact {
-    pub fn query(&self, path: RelativePath) -> ImpactQuery {
+    pub fn query(&self, target: AtlasTarget) -> ImpactQuery {
         ImpactQuery {
-            target: AtlasTarget::File(path),
+            target,
             depth: self.depth,
             include_name_only: self.include_name_only,
             next: None,
@@ -651,6 +651,10 @@ pub struct AtlasImpactOutput {
     /// The changed paths a `diff` impact combines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<DiffScope>,
+    /// Files Git history changed with the target or the diff, apart from the
+    /// verified answer. Absent when the target has no single place in history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub co_changed: Option<CoChanged>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AtlasChangesOutput {

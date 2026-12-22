@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod authorship;
+mod diff_reads;
 mod dirty;
 mod engine;
 mod error;

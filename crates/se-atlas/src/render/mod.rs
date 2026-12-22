@@ -1,17 +1,18 @@
 //! Compact text is budgeted as UTF-8 and escapes source/record terminal
 //! controls, BiDi and invisible characters through the shared sanitizer.
+mod diff;
 mod inspect;
 mod pages;
 mod pointer;
 use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
+pub use diff::{Beside, co_changed, diff_scope, impact_report};
 pub use inspect::{
-    INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, diff_scope, focus, inspect,
-    keep_nearby, map,
+    INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, focus, inspect, keep_nearby,
+    map,
 };
 pub use pages::{
-    changes, diff_impact, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows,
-    outline, refs,
+    changes, drop_impact_rows, fewest_dropped, fit_impact, impact, impact_rows, outline, refs,
 };
 use pointer::{extent, location, pointer};
 use se_types::{Read, code::*, terminal};

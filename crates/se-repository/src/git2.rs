@@ -425,7 +425,10 @@ pub(super) fn changed_paths(
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .include_ignored(false)
-        .ignore_submodules(true);
+        .ignore_submodules(true)
+        .context_lines(0)
+        .interhunk_lines(0)
+        .max_size(crate::diff::hunks::MAX_BYTES as i64);
     let diff = repository
         .diff_tree_to_workdir_with_index(Some(&tree), Some(&mut options))
         .map_err(|error| super::DiffError::Fallback(describe(error)))?;
@@ -438,9 +441,10 @@ pub(super) fn changed_paths(
     let mut found = crate::ChangedPaths {
         paths: Vec::new(),
         more: false,
+        hunks: crate::Hunks::new(),
     };
     let mut seen = std::collections::HashSet::new();
-    for delta in diff.deltas() {
+    for (at, delta) in diff.deltas().enumerate() {
         let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) else {
             continue;
         };
@@ -462,10 +466,48 @@ pub(super) fn changed_paths(
         #[cfg(not(windows))]
         let text = text.to_owned();
         if seen.insert(text.clone()) {
+            // A file whose lines cannot be read is changed as a whole.
+            if found.paths.len() < crate::diff::hunks::MAX_FILES
+                && let Ok(Some(hunks)) = file_hunks(repository, &diff, at, &delta)
+            {
+                found.hunks.insert(text.clone(), hunks);
+            }
             found.paths.push(text);
         }
     }
     Ok(found)
+}
+
+/// The changed lines of one delta, when it modified a text file.
+fn file_hunks(
+    repository: &Repository,
+    diff: &git2::Diff<'_>,
+    at: usize,
+    delta: &git2::DiffDelta<'_>,
+) -> Result<Option<crate::FileHunks>, git2::Error> {
+    let old = delta.old_file().id();
+    if delta.status() != git2::Delta::Modified || old.is_zero() {
+        return Ok(None);
+    }
+    let base = repository.find_blob(old)?;
+    if base.size() > crate::diff::hunks::MAX_BYTES {
+        return Ok(None);
+    }
+    let Some(patch) = git2::Patch::from_diff(diff, at)? else {
+        return Ok(None);
+    };
+    let mut runs = crate::diff::hunks::Runs::default();
+    for index in 0..patch.num_hunks() {
+        let (hunk, _) = patch.hunk(index)?;
+        let (old, new) = (
+            (hunk.old_start(), hunk.old_lines()),
+            (hunk.new_start(), hunk.new_lines()),
+        );
+        if !runs.add(old, new) {
+            return Ok(None);
+        }
+    }
+    Ok(runs.over(base.content().to_vec()))
 }
 
 #[cfg(any(windows, target_os = "macos"))]

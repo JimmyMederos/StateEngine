@@ -73,7 +73,9 @@ impl Engine<'_> {
             None if pending => Some(DEBOUNCE),
             None => Some(IDLE_TICK),
         };
-        if self.head_waiting.is_some() {
+        // History waits out a failed reconcile, which idles until its own retry.
+        let history = self.history.is_due() && self.reconcile_failure.is_none();
+        if self.head_waiting.is_some() || history {
             Some(wait.map_or(DEBOUNCE, |wait| wait.min(DEBOUNCE)))
         } else {
             wait

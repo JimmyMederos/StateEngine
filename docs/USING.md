@@ -157,13 +157,22 @@ messages, working notes, captured agent edits, commits and turns are searched by
 setting `kind`. `stateengine_atlas_impact` shows what a change reaches: callers, files that
 use the name with no import to prove it (marked `possible caller`), dependents,
 possible covering tests (or that none reach it) and linked records, for one target or,
-with `diff: true` or a base revision, every file the working tree changed.
+with `diff: true` or a base revision, for what the working tree changed. A diff follows
+only the functions and types your changed lines touch, so an edit inside one function
+does not list the callers of its neighbours; a change outside every symbol, or a name
+that is gone but still used elsewhere, lists what the whole file reaches. It also names
+changed tests to run and other agents' witnessed edits of the same files in the last day.
+Both forms end with files often changed together with these in Git history, such as
+`docs/guide.md · changed together in 6 commits`. That is a habit read from the last 1,000
+first-parent commits, without merges or commits of more than 40 files: a hint of what
+to look at next, never a caller or a test. A repository that lands work through merge
+commits, or renames a file, has less of it.
 `stateengine_atlas_map` returns a short digest of the repository: its largest areas and
 the files most others import. From a shell, `se atlas inspect TARGET`,
 `se atlas find QUERY`, `se atlas impact` and `se atlas map` are the same calls. `se atlas find`, `refs` and `changes` page further with `--cursor`;
 `se atlas outline` and `se atlas impact` answer in one page, and
-`se atlas impact --diff [BASE]` combines the dependents of every file the working
-tree changed against BASE (default `HEAD`). They start the host if it is not
+`se atlas impact --diff [BASE]` combines what the working tree changed against BASE
+(default `HEAD`). They start the host if it is not
 running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
 `--since` with a duration (`10m`), an ISO UTC time, a commit SHA, a cursor or Unix
 milliseconds, and `--in PATH` for one file's history.

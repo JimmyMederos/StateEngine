@@ -255,13 +255,17 @@ fn a_diff_that_changed_nothing_claims_nothing_about_tests() -> Check {
         let scope = DiffScope {
             base: "HEAD".into(),
             paths,
-            more: false,
+            ..DiffScope::default()
         };
         let mut found = untested()?;
         if let Read::Present { value } = &mut found.data {
             value.dependents.clear();
         }
-        let page = render::diff_impact(&found, &scope, 65_536, render::Surface::Tool)?;
+        let beside = render::Beside {
+            diff: Some(&scope),
+            co_changed: None,
+        };
+        let page = render::impact_report(&found, beside, 65_536, render::Surface::Tool)?;
         Ok::<_, Box<dyn std::error::Error>>(page)
     };
     let clean = page(Vec::new())?;

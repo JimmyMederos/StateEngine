@@ -6,6 +6,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// Stored in `PRAGMA user_version`; any other value rebuilds the store.
 pub const SCHEMA_VERSION: i64 = 8;
 const DDL: &str = include_str!("schema.sql");
+/// Tables added since that version, each `IF NOT EXISTS`. A writer creates
+/// them when it opens a store without them, which keeps everything the store
+/// holds; a build from before them ignores them, so either can open it.
+const ADDED: &str = include_str!("cochange.sql");
 
 /// Who the store belongs to, written once into `meta`. Reopening with a
 /// different identity rebuilds the store.
@@ -24,6 +28,7 @@ pub(crate) fn create(conn: &Connection, identity: &StoreIdentity) -> Result<()> 
     conn.pragma_update(None, "page_size", 2048)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.execute_batch(DDL)?;
+    conn.execute_batch(ADDED)?;
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -41,6 +46,14 @@ pub(crate) fn create(conn: &Connection, identity: &StoreIdentity) -> Result<()> 
         ],
     )?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+/// Bring a usable store of this version up to its current tables.
+pub(crate) fn add_missing(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(ADDED)?;
+    tx.commit()?;
     Ok(())
 }
 

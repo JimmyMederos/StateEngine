@@ -408,37 +408,3 @@ pub fn map(answer: &Answer<Read<RepoMap>>, max: usize) -> AtlasResult<String> {
     }
     Ok(output)
 }
-
-/// Most bytes [`diff_scope`] takes, whatever the paths' length.
-pub const DIFF_SCOPE_BYTES: usize = 384;
-
-/// One line naming the changed paths a diff impact combines, in at most
-/// [`DIFF_SCOPE_BYTES`]: as many of the first five as fit, each shortened.
-pub fn diff_scope(scope: &DiffScope) -> String {
-    let base = terminal::preview_line(&scope.base, 64, "…");
-    let paths: Vec<_> = scope
-        .paths
-        .iter()
-        .take(5)
-        .map(|path| terminal::preview_line(path.as_str(), 96, "…"))
-        .collect();
-    let line = |shown: &[String]| {
-        let more = scope.paths.len() - shown.len();
-        format!(
-            "diff against {base}: {} changed files{}{}{}\n",
-            scope.paths.len(),
-            if shown.is_empty() { "" } else { " · " },
-            shown.join(", "),
-            match (more, scope.more) {
-                (0, false) => String::new(),
-                (more, false) => format!(", +{more}"),
-                (more, true) => format!(", +{more} and more not listed"),
-            }
-        )
-    };
-    (0..=paths.len())
-        .rev()
-        .map(|shown| line(&paths[..shown]))
-        .find(|text| text.len() <= DIFF_SCOPE_BYTES)
-        .unwrap_or_else(|| line(&[]))
-}

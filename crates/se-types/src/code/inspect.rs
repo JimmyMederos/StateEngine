@@ -1,6 +1,7 @@
-//! The edit-ready head of an inspect answer and the changed-path scope of an
-//! impact-of-diff answer.
+//! The edit-ready head of an inspect answer, what an impact-of-diff answer
+//! read as changed, and the files Git history changed with an impact target.
 use super::{HitBody, RelativePath, SymbolKind};
+use crate::AgentId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -60,13 +61,69 @@ pub struct InspectCandidate {
 }
 
 /// The paths a diff changed, as impact read them.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DiffScope {
     /// The revision the working tree was compared with.
     pub base: String,
     /// Changed paths whose impact the answer combines, as many as fit.
     pub paths: Vec<RelativePath>,
-    /// More changed paths exist than are listed; past the read cap their
-    /// impact is missing and the answer is incomplete.
+    /// More changed paths, or symbols in them, exist than are listed; past the
+    /// read cap a path's impact is missing and the answer is incomplete.
     pub more: bool,
+    /// The symbols the changed lines touch: only their reach is listed. A
+    /// changed path with no entry here or in `removed` was read as a whole
+    /// file, because a line outside every symbol changed or it has no lines
+    /// to compare.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<InspectCandidate>,
+    /// Symbols the base revision had in a changed file that are now gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovedSymbol>,
+    /// Changed files that are tests or hold a changed test: run them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_tests: Vec<RelativePath>,
+    /// Other agents' latest witnessed edits of the changed files and of the
+    /// callers and tests listed, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<RecentEditor>,
+}
+
+/// A symbol deleted or renamed since the diff's base revision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RemovedSymbol {
+    pub path: RelativePath,
+    pub name: String,
+    /// Another indexed file still holds the name, so the whole file's reach
+    /// is listed for `path`.
+    pub named_elsewhere: bool,
+}
+
+/// One agent's latest edit of a file, as StateEngine witnessed it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RecentEditor {
+    pub path: RelativePath,
+    pub agent: AgentId,
+    pub name: String,
+    pub observed_unix_ms: i64,
+}
+
+/// Files recent commits changed together with an impact target. A habit read
+/// from Git history: never a dependency, and never a covering test.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CoChanged {
+    /// The strongest few that the answer does not already list, as many as fit.
+    pub files: Vec<CoChange>,
+    /// Commits the counts come from, merges and bulk changes left out; zero
+    /// when there is no Git history to read.
+    pub history_commits: u32,
+    /// All recent history has been read; false while the background read runs
+    /// or when part of it could not be read.
+    pub history_complete: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CoChange {
+    pub path: RelativePath,
+    /// Commits that changed it together with a target.
+    pub commits: u32,
 }

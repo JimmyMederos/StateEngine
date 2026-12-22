@@ -1,0 +1,106 @@
+//! Reads that relate a working-tree diff to the index: whether it has caught
+//! up with an edit, who else edited a file, and what Git history says.
+use crate::service::{
+    RecentEdit, authorship,
+    error::{index_error, sqlite},
+    root::Root,
+};
+use rusqlite::OptionalExtension;
+use se_atlas::{
+    index::custody::GuardedRead,
+    query::cochange::{Companions, companions},
+};
+use se_types::{AgentId, Result};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
+
+/// How often a wait for the writer looks again.
+const SETTLE_POLL: Duration = Duration::from_millis(15);
+
+impl Root {
+    /// The live text of `path`, read whole through custody, once the index
+    /// describes exactly that text. `None` when it is not indexed, cannot be
+    /// read whole, or the writer has not caught up with it by `deadline`.
+    pub(crate) fn settled_text(&self, path: &str, deadline: Instant) -> Result<Option<Vec<u8>>> {
+        let Some(source) = self.shared.source() else {
+            return Ok(None);
+        };
+        loop {
+            let live = match source.read_guarded_file(path) {
+                Ok(GuardedRead::Source(live)) if !live.prefix_only => Some(live.bytes),
+                Ok(_) => return Ok(None),
+                // It changed while it was read, so the next read is the newer text.
+                Err(_) => None,
+            };
+            let indexed = self.indexed_hash(path)?;
+            if let Some(live) = live {
+                let hash = blake3::hash(&live);
+                if indexed.is_none() || indexed.as_deref() == Some(hash.as_bytes().as_slice()) {
+                    return Ok(indexed.map(|_| live));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(SETTLE_POLL);
+        }
+    }
+
+    /// Wait until no reported edit is unindexed, or `deadline`.
+    pub(crate) fn settle(&self, deadline: Instant) -> Result<()> {
+        while !self.shared.dirty()?.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(SETTLE_POLL);
+        }
+        Ok(())
+    }
+
+    fn indexed_hash(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        self.shared.with_reader(|reader| {
+            reader
+                .connection()
+                .prepare_cached("SELECT hash FROM files WHERE path = ?1")
+                .and_then(|mut select| select.query_row([path], |row| row.get(0)).optional())
+                .map_err(|e| sqlite(&e))
+        })
+    }
+
+    /// Whether an indexed file other than `path` still holds `name`.
+    pub(crate) fn named_elsewhere(&self, name: &str, path: &str) -> Result<bool> {
+        self.shared.with_reader(|reader| {
+            se_atlas::query::touched::named_elsewhere(reader, name, path)
+                .map_err(|e| index_error(&e))
+        })
+    }
+
+    /// Files that recent commits changed together with `targets`.
+    pub(crate) fn companions(&self, targets: &[&str]) -> Result<Companions> {
+        self.shared
+            .with_reader(|reader| companions(reader, targets).map_err(|e| index_error(&e)))
+    }
+
+    /// The newest witnessed edits of `paths` since `since` (Unix
+    /// milliseconds) by anyone but `except`, at most `limit`.
+    pub(crate) fn recent_edits(
+        &self,
+        paths: &BTreeSet<&str>,
+        since: i64,
+        except: Option<&AgentId>,
+        limit: usize,
+    ) -> Result<Vec<(String, RecentEdit)>> {
+        self.shared.with_reader(|reader| {
+            let mut found = Vec::new();
+            for path in paths {
+                let edits = authorship::recent(reader.connection(), path, since, except)
+                    .map_err(|e| sqlite(&e))?;
+                found.extend(edits.into_iter().map(|edit| ((*path).to_owned(), edit)));
+            }
+            found.sort_by(|(a_path, a), (b_path, b)| {
+                (b.at_unix_ms, a_path).cmp(&(a.at_unix_ms, b_path))
+            });
+            found.truncate(limit);
+            Ok(found)
+        })
+    }
+}

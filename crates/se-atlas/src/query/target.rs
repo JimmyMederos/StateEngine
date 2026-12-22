@@ -41,6 +41,9 @@ pub enum Target {
     Symbol(String),
     /// The definitions of a name, optionally qualified, in one file.
     InFile { path: String, name: String },
+    /// The innermost symbol spanning a line of exactly this path, or the
+    /// file when none does.
+    At { path: String, line: u32 },
 }
 
 /// One indexed file.
@@ -135,8 +138,30 @@ pub(crate) fn resolve_in(snapshot: &ReadSnapshot<'_>, target: &Target) -> Result
                 }),
             }
         }
+        Target::At { path, line } => {
+            let path = normalize(path);
+            if policy::file_denied(&path) {
+                return Ok(Resolved::Refused { path });
+            }
+            match file_by_path(snapshot, &path)? {
+                Some(file) => at_line(snapshot, file, *line),
+                None => Ok(Resolved::NotFound {
+                    suggestions: path_suggestions(snapshot, &path)?,
+                }),
+            }
+        }
         Target::Auto(text) => auto(snapshot, text.trim()),
     }
+}
+
+fn at_line(snapshot: &ReadSnapshot<'_>, file: FileRef, line: u32) -> Result<Resolved> {
+    Ok(match enclosing(snapshot, &file, line)? {
+        Some(symbol) => Resolved::Symbols {
+            symbols: vec![symbol],
+            capped: false,
+        },
+        None => Resolved::File(file),
+    })
 }
 
 fn auto(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Resolved> {
@@ -156,13 +181,7 @@ fn auto(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Resolved> {
             });
         }
         if let Some(file) = file_by_path(snapshot, file_part)? {
-            return Ok(match enclosing(snapshot, &file, line)? {
-                Some(symbol) => Resolved::Symbols {
-                    symbols: vec![symbol],
-                    capped: false,
-                },
-                None => Resolved::File(file),
-            });
+            return at_line(snapshot, file, line);
         }
     }
     if path_like && let Some((file_part, name)) = path.split_once("::") {
