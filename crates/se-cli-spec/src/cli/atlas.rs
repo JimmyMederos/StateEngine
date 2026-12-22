@@ -45,7 +45,8 @@ fn scoped(c: Command) -> Command {
             ]),
     )
 }
-const TARGET: &str = "A symbol name, path or path:line; --file or --symbol-id reads it as that";
+const TARGET: &str =
+    "A symbol name, path::name, path or path:line; --file or --symbol-id reads it as that";
 fn targeted(c: Command) -> Command {
     c.arg(positional("target", 1, false).help(TARGET))
         .arg(value("path").help("File that defines the symbol, or holds the --line position"))
@@ -129,7 +130,7 @@ pub(super) fn command(name: &str, c: Command) -> Command {
             .about("Before editing, show a file or symbol's declarations, callers, dependents, possible tests, recent edits and linked records")
             .arg(
                 positional("target", 1, true)
-                    .help("A path, path:line or symbol name, tried in that order"),
+                    .help("A path, path:line, path::name or symbol name, tried in that order"),
             )
             .arg(
                 value("section")
@@ -162,7 +163,7 @@ pub(super) fn command(name: &str, c: Command) -> Command {
                     .help("Instead of a target, every file changed since BASE (default HEAD), untracked included"),
             )
             .arg(value("depth").default_value("2").help("Dependency hops to follow, 1..3"))
-            .arg(toggle("include_name_only").long("include-name-only").help("Also follow name-only references that did not resolve")),
+            .arg(toggle("include_name_only").long("include-name-only").help("Also list files that only mention the name, and tests matched by file name")),
         "atlas.changes" => scoped(c)
             .about("Read changes since a duration (10m), ISO UTC time, commit SHA, cursor or Unix ms")
             .arg(

@@ -208,3 +208,79 @@ fn a_filter_glob_after_the_options_end_refuses() {
         assert!(shell::command(refused).is_none(), "{refused}");
     }
 }
+
+fn searched(command: &str) -> Option<String> {
+    let event = serde_json::json!({"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":command},"cwd":"/repo"});
+    match classify(&event) {
+        Some(AtlasHookTarget::Symbol(name)) => Some(name.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+#[test]
+fn basic_alternation_reads_escaped_bars_only() {
+    for command in [
+        "grep 'alpha\\|beta' src",
+        "grep \"alpha\\|beta\" src",
+        "grep '\\(alpha\\|beta\\)' src",
+        "grep 'a.*z\\|\\balpha\\b' src",
+        "grep -E -G 'alpha\\|beta' src",
+    ] {
+        assert_eq!(searched(command).as_deref(), Some("alpha"), "{command}");
+    }
+    for command in [
+        // A bar that is text in this syntax, or an escaped backslash before it.
+        "grep 'alpha|beta' src",
+        "grep -F 'alpha\\|beta' src",
+        "grep -E 'alpha\\|beta' src",
+        "rg 'alpha\\|beta' src",
+        "grep 'alpha\\\\|beta' src",
+        // A group around part of the pattern, or one left open.
+        "grep 'foo\\(bar\\|baz\\)' src",
+        "grep '\\(foo\\|bar' src",
+        // Escapes the shell itself would read.
+        "grep \"alpha\\$beta\" src",
+        "grep \"alpha\\\\|beta\" src",
+        "grep alpha\\|beta src",
+    ] {
+        assert_eq!(searched(command), None, "{command}");
+    }
+}
+
+#[test]
+fn a_declaration_search_names_what_it_declares() {
+    for (pattern, name) in [
+        ("fn foo", "foo"),
+        ("pub fn foo", "foo"),
+        ("async fn foo", "foo"),
+        ("pub async fn foo", "foo"),
+        ("def foo", "foo"),
+        ("func foo", "foo"),
+        ("export default function foo", "foo"),
+        ("class Foo", "Foo"),
+        ("struct Foo", "Foo"),
+        ("enum Foo", "Foo"),
+        ("trait Foo", "Foo"),
+        ("type Foo", "Foo"),
+        ("interface Foo", "Foo"),
+        ("const Foo", "Foo"),
+        ("^fn foo$", "foo"),
+    ] {
+        for tool in ["rg", "grep", "git grep", "grep -E"] {
+            let command = format!("{tool} '{pattern}'");
+            assert_eq!(searched(&command).as_deref(), Some(name), "{command}");
+        }
+    }
+    for pattern in [
+        "return foo",
+        "fn foo bar",
+        "fn  foo",
+        "fn foo.*",
+        "pub fn",
+        "foo fn bar",
+        "pub foo",
+        "fn ",
+    ] {
+        assert_eq!(searched(&format!("rg '{pattern}'")), None, "{pattern}");
+    }
+}

@@ -4,17 +4,18 @@
 //! importers, verified same-package Go tests (`SamePackage`), transitive
 //! caller tests, filename-convention edges (`Name`, gated by
 //! `include_name_only` on the wire), and name-only fallback matches (`how: None`).
+mod found;
 mod go;
+mod last_look;
 
 use super::{
-    TargetOf, dir_of,
-    go_pkg::{self, CallerTestQuery},
-    impact::{CoveringTest, ImpactIncomplete, Postings},
+    TargetOf,
+    impact::{CoveringTest, ImpactIncomplete, Postings, WalkedCallers},
     importers_with_chains, match_qualifiers, matched_symbol_entries,
     reexports::{SymbolMatch, direct_import_matches, symbol_match_present},
     refs::{decode_scan_names, scan_profile},
     symbol_importers_with_chains,
-    target::{FileRef, file_symbols},
+    target::FileRef,
 };
 use crate::index::{
     Result,
@@ -26,23 +27,13 @@ use crate::search::{
     Budget, FileRead,
     ref_lines::{RefScanSpec, TargetProfile, scan_ref_file},
 };
-use go::GoCoverCtx;
-use std::collections::{HashMap, HashSet};
+pub(crate) use found::cover_how;
+use found::{FoundTest, Listing, rank_of};
+use last_look::LastLook;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Cap on verified callers inspected for transitive covering tests.
 const MAX_TRANSITIVE_TEST_CALLERS: usize = 256;
-
-struct FoundTest {
-    tier: u8,
-    hop_len: usize,
-    misses_name: bool,
-    how_rank: i64,
-    via_helper: bool,
-    path: String,
-    id: i64,
-    how: Option<CoverHow>,
-    chain: Vec<i64>,
-}
 
 struct TestCollector<'a> {
     snapshot: &'a ReadSnapshot<'a>,
@@ -61,6 +52,11 @@ struct TestCollector<'a> {
     rejected_go_tests: HashSet<i64>,
     rejected_name_only: HashSet<i64>,
     found: Vec<FoundTest>,
+    /// The defining files each verified test reaches.
+    origins: HashMap<i64, BTreeSet<i64>>,
+    /// Tests that reach a defining file itself: what they also reach through
+    /// a caller does not change which definition they test.
+    direct: HashSet<i64>,
     deadline_reached: bool,
     incomplete: ImpactIncomplete,
 }
@@ -105,6 +101,8 @@ impl<'a> TestCollector<'a> {
             rejected_go_tests: HashSet::new(),
             rejected_name_only: HashSet::new(),
             found: Vec::new(),
+            origins: HashMap::new(),
+            direct: HashSet::new(),
             deadline_reached: false,
             incomplete: ImpactIncomplete::default(),
         })
@@ -158,7 +156,7 @@ impl<'a> TestCollector<'a> {
     fn collect_covers(
         &mut self,
         target_ids: &[i64],
-        caller_chains: Option<&HashMap<i64, Vec<i64>>>,
+        callers: Option<&WalkedCallers>,
         tier: u8,
         require_name: bool,
         name_edges_only: bool,
@@ -198,9 +196,9 @@ impl<'a> TestCollector<'a> {
                         &path,
                         target_id,
                         via_helper,
-                        caller_chains.is_none(),
+                        callers.is_none(),
                     )? {
-                        if caller_chains.is_none() {
+                        if callers.is_none() {
                             self.rejected_go_tests.insert(id);
                             self.rejected_name_only.insert(id);
                         }
@@ -208,19 +206,29 @@ impl<'a> TestCollector<'a> {
                     }
                 } else if how == Some(CoverHow::Import)
                     && !via_helper
-                    && caller_chains.is_none()
+                    && callers.is_none()
                     && let Some(sym) = self.symbol_name
                     && !self.verify_direct_import_cover(id, &path, target_id, sym)?
                 {
                     self.rejected_name_only.insert(id);
                     continue;
                 }
+                if !is_name_edge && !self.direct.contains(&id) {
+                    let reached = callers.and_then(|walked| walked.origins.get(&target_id));
+                    let origins = self.origins.entry(id).or_default();
+                    match reached {
+                        Some(reached) => origins.extend(reached),
+                        None => {
+                            origins.insert(target_id);
+                        }
+                    }
+                }
                 if self.seen.insert(id) {
                     let chain = if how == Some(CoverHow::Inline) {
                         Vec::new()
                     } else {
-                        let prefix = caller_chains
-                            .and_then(|map| map.get(&target_id))
+                        let prefix = callers
+                            .and_then(|walked| walked.chains.get(&target_id))
                             .map(Vec::as_slice)
                             .unwrap_or(&[]);
                         self.extend_chain(prefix, target_id, id, via_helper)?
@@ -242,55 +250,6 @@ impl<'a> TestCollector<'a> {
             }
         }
         Ok(())
-    }
-
-    fn verify_go_import_cover(
-        &mut self,
-        test_id: i64,
-        test_path: &str,
-        target_id: i64,
-        via_helper: bool,
-        is_direct_target: bool,
-    ) -> Result<bool> {
-        let mut check_files = vec![(test_id, test_path.to_owned())];
-        if via_helper && let Some(helper_id) = self.helper_bridge(test_id, target_id)? {
-            let helper_path: String = self
-                .snapshot
-                .connection()
-                .prepare_cached("SELECT path FROM files WHERE id=?1")?
-                .query_row([helper_id], |r| r.get(0))?;
-            check_files.push((helper_id, helper_path));
-        }
-        if is_direct_target {
-            let Some(sym) = self.symbol_name else {
-                return Ok(true);
-            };
-            for (file_id, file_path) in check_files {
-                if self.go_file_uses_target_symbol(file_id, &file_path, target_id, sym)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-        let caller_syms: Vec<String> = match self.caller_syms_cache.entry(target_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let names: Vec<String> = file_symbols(self.snapshot, target_id)?
-                    .into_iter()
-                    .map(|s| s.name)
-                    .collect();
-                slot.insert(names).clone()
-            }
-        };
-        if caller_syms.is_empty() && self.symbol_name.is_none() {
-            return Ok(true);
-        }
-        for (file_id, file_path) in check_files {
-            if self.go_file_uses_caller_symbol(file_id, &file_path, target_id, &caller_syms)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     fn verify_qualified_match_in_source(
@@ -365,69 +324,6 @@ impl<'a> TestCollector<'a> {
         Ok(false)
     }
 
-    fn go_ctx(&mut self) -> GoCoverCtx<'_, 'a> {
-        GoCoverCtx {
-            snapshot: self.snapshot,
-            root: self.root,
-            symbol_name: self.symbol_name,
-            target_is_method: self.target_is_method,
-            postings: self.postings,
-            budget: self.budget,
-            postings_cache: &mut self.postings_cache,
-            go_pkg_cache: &mut self.go_pkg_cache,
-            rejected_go_tests: &self.rejected_go_tests,
-            deadline_reached: &mut self.deadline_reached,
-            incomplete: &mut self.incomplete,
-        }
-    }
-
-    fn go_file_matches_names<'n>(
-        &mut self,
-        file_id: i64,
-        file_path: &str,
-        target_id: i64,
-        names: impl Iterator<Item = &'n str>,
-    ) -> Result<bool> {
-        self.go_ctx()
-            .matches_names(file_id, file_path, target_id, names)
-    }
-
-    fn go_file_uses_target_symbol(
-        &mut self,
-        file_id: i64,
-        file_path: &str,
-        target_id: i64,
-        sym: &str,
-    ) -> Result<bool> {
-        if !self.postings.chain.contains(&file_id) && !self.postings.direct.contains(&file_id) {
-            return Ok(false);
-        }
-        let names: Vec<String> = std::iter::once(sym)
-            .chain(self.postings.extra_names_for(target_id))
-            .map(str::to_owned)
-            .collect();
-        self.go_file_matches_names(
-            file_id,
-            file_path,
-            target_id,
-            names.iter().map(String::as_str),
-        )
-    }
-
-    fn go_file_uses_caller_symbol(
-        &mut self,
-        file_id: i64,
-        file_path: &str,
-        target_id: i64,
-        caller_syms: &[String],
-    ) -> Result<bool> {
-        let names = caller_syms
-            .iter()
-            .map(String::as_str)
-            .chain(self.symbol_name);
-        self.go_file_matches_names(file_id, file_path, target_id, names)
-    }
-
     fn collect_reexports(&mut self, files: &[FileRef]) -> Result<()> {
         let test_flag = i64::from(flags::TEST);
         let mut test_meta = self
@@ -471,7 +367,9 @@ impl<'a> TestCollector<'a> {
                             if self.expired() {
                                 break;
                             }
-                            if self.seen.contains(&importer) {
+                            // Of several definitions a test may reach more than one.
+                            let known = self.seen.contains(&importer);
+                            if known && files.len() == 1 {
                                 continue;
                             }
                             let entries = matched_symbol_entries(
@@ -485,7 +383,10 @@ impl<'a> TestCollector<'a> {
                                 .map(|(_, chain)| chain)
                                 .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
                             {
-                                out.push((importer, name == sym_name, chain.to_vec()));
+                                self.origins.entry(importer).or_default().insert(file.id);
+                                if !known {
+                                    out.push((importer, name == sym_name, chain.to_vec()));
+                                }
                             }
                         }
                     }
@@ -520,97 +421,55 @@ impl<'a> TestCollector<'a> {
         Ok(())
     }
 
-    fn collect_go_same_package(&mut self, files: &[FileRef]) -> Result<()> {
-        let defining_go: Vec<&FileRef> = files
-            .iter()
-            .filter(|f| f.path.ends_with(".go") && !f.path.ends_with("_test.go"))
-            .collect();
-        if defining_go.is_empty() {
+    /// Tests whose own source names the target: those an import verifies, when
+    /// nothing above listed them, then those only the name ties to it. Read
+    /// already, so listed even past the deadline.
+    fn collect_named(&mut self, files: &[FileRef], walked: &WalkedCallers) -> Result<()> {
+        let Some(first_def) = files.first().map(|f| f.id) else {
             return Ok(());
-        }
-        let defining_dirs: HashSet<&str> = defining_go.iter().map(|f| dir_of(&f.path)).collect();
-        let defining_ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
-        let candidates = go_pkg::tests_in_dirs(
-            self.snapshot,
-            &defining_dirs,
-            &defining_ids,
-            &self.seen,
-            self.budget,
-            &mut self.deadline_reached,
-        )?;
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let hits = if let Some(root) = self.root {
-            self.go_ctx()
-                .same_package_source_hits(root, &defining_go, candidates)?
-        } else {
-            self.go_ctx()
-                .same_package_snapshot_hits(&defining_go, candidates)?
         };
-        for (def_id, id, path, direct_hit) in hits {
-            if self.seen.insert(id) {
-                self.found.push(FoundTest {
-                    tier: 1,
-                    hop_len: 1,
-                    misses_name: !direct_hit,
-                    how_rank: rank_of(Some(CoverHow::SamePackage)),
-                    via_helper: false,
-                    path,
-                    id,
-                    how: Some(CoverHow::SamePackage),
-                    chain: vec![def_id, id],
-                });
+        let mut named: Vec<i64> = walked.named.iter().copied().collect();
+        named.sort_unstable();
+        let mut select = self
+            .snapshot
+            .connection()
+            .prepare_cached("SELECT path, flags FROM files WHERE id=?1")?;
+        for (id, verified) in named
+            .into_iter()
+            .map(|id| (id, true))
+            .chain(walked.possible_tests.iter().map(|id| (*id, false)))
+        {
+            let (path, bits): (String, Option<u32>) =
+                select.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let test = bits.unwrap_or(0) & flags::TEST != 0;
+            if !test || self.rejected_go_tests.contains(&id) || !self.seen.insert(id) {
+                continue;
             }
+            let chain = match walked.chains.get(&id).filter(|_| verified) {
+                Some(chain) => chain.clone(),
+                None => vec![first_def, id],
+            };
+            if let Some(reached) = walked.origins.get(&id).filter(|_| verified) {
+                self.origins.entry(id).or_default().extend(reached);
+            }
+            let how = verified.then_some(CoverHow::Import);
+            self.found.push(FoundTest {
+                tier: if verified { 1 } else { 2 },
+                hop_len: chain.len().saturating_sub(1),
+                misses_name: false,
+                how_rank: rank_of(how),
+                via_helper: false,
+                path,
+                id,
+                how,
+                chain,
+            });
         }
         Ok(())
     }
 
-    fn collect_go_same_package_callers(
-        &mut self,
-        defining_files: &[FileRef],
-        callers: &[i64],
-        caller_chains: &HashMap<i64, Vec<i64>>,
-    ) -> Result<()> {
-        let hits = go_pkg::caller_tests(
-            &CallerTestQuery {
-                snapshot: self.snapshot,
-                root: self.root,
-                defining_files,
-                symbol_name: self.symbol_name,
-                callers,
-                seen: &self.seen,
-                budget: self.budget,
-            },
-            &mut self.incomplete,
-            &mut self.deadline_reached,
-        )?;
-        for (caller_id, id, path) in hits {
-            if self.seen.insert(id) {
-                let prefix = caller_chains
-                    .get(&caller_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let chain = self.extend_chain(prefix, caller_id, id, false)?;
-                let hop_len = chain.len().saturating_sub(1);
-                let direct_hit = self.postings.chain.contains(&id);
-                self.found.push(FoundTest {
-                    tier: 1,
-                    hop_len,
-                    misses_name: !direct_hit,
-                    how_rank: rank_of(Some(CoverHow::SamePackage)),
-                    via_helper: false,
-                    path,
-                    id,
-                    how: Some(CoverHow::SamePackage),
-                    chain,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn collect_name_only_refs(&mut self, files: &[FileRef]) -> Result<()> {
+    /// Tests that hold the name without their code using it.
+    fn collect_mentions(&mut self, files: &[FileRef], walked: &WalkedCallers) -> Result<()> {
         let Some(first_def) = files.first().map(|f| f.id) else {
             return Ok(());
         };
@@ -630,106 +489,40 @@ impl<'a> TestCollector<'a> {
                 break;
             }
             let (id, path) = row?;
-            if defining_ids.contains(&id)
-                || self.seen.contains(&id)
-                || self.rejected_go_tests.contains(&id)
-                || self.rejected_name_only.contains(&id)
+            if [&defining_ids, &self.seen, &self.rejected_go_tests]
+                .into_iter()
+                .chain([&self.rejected_name_only, &walked.elsewhere])
+                .any(|placed| placed.contains(&id))
+                || !self.postings.direct.contains(&id)
             {
                 continue;
             }
-            if self.postings.direct.contains(&id) && self.seen.insert(id) {
-                self.found.push(FoundTest {
-                    tier: 2,
-                    hop_len: 1,
-                    misses_name: false,
-                    how_rank: rank_of(None),
-                    via_helper: false,
-                    path,
-                    id,
-                    how: None,
-                    chain: vec![first_def, id],
-                });
-            }
+            self.seen.insert(id);
+            self.push_unlinked(id, path, vec![first_def, id]);
         }
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<(i64, CoveringTest)>> {
-        self.found.sort_by(|a, b| {
-            (
-                a.tier,
-                a.hop_len,
-                a.misses_name,
-                a.how_rank,
-                a.via_helper,
-                &a.path,
-                a.id,
-            )
-                .cmp(&(
-                    b.tier,
-                    b.hop_len,
-                    b.misses_name,
-                    b.how_rank,
-                    b.via_helper,
-                    &b.path,
-                    b.id,
-                ))
+    /// A test nothing in the index links to the target.
+    fn push_unlinked(&mut self, id: i64, path: String, chain: Vec<i64>) {
+        self.found.push(FoundTest {
+            tier: 2,
+            hop_len: chain.len().saturating_sub(1),
+            misses_name: false,
+            how_rank: rank_of(None),
+            via_helper: false,
+            path,
+            id,
+            how: None,
+            chain,
         });
-        let mut path_cache: HashMap<i64, String> = HashMap::new();
-        let mut path_of = self
-            .snapshot
-            .connection()
-            .prepare_cached("SELECT path FROM files WHERE id=?1")?;
-        let mut out = Vec::with_capacity(self.found.len());
-        for entry in self.found {
-            let mut chain_paths = Vec::with_capacity(entry.chain.len());
-            for file_id in entry.chain {
-                let p = match path_cache.entry(file_id) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        let resolved: String = path_of.query_row([file_id], |r| r.get(0))?;
-                        slot.insert(resolved).clone()
-                    }
-                };
-                chain_paths.push(p);
-            }
-            out.push((
-                entry.id,
-                CoveringTest {
-                    path: entry.path,
-                    how: entry.how,
-                    via_helper: entry.via_helper,
-                    chain: chain_paths,
-                },
-            ));
-        }
-        Ok(out)
-    }
-}
-
-pub(crate) fn cover_how(code: i64) -> Option<CoverHow> {
-    [
-        CoverHow::Import,
-        CoverHow::Inline,
-        CoverHow::Name,
-        CoverHow::SamePackage,
-    ]
-    .into_iter()
-    .find(|how| *how as i64 == code)
-}
-
-fn rank_of(how: Option<CoverHow>) -> i64 {
-    match how {
-        Some(CoverHow::Import) => 1,
-        Some(CoverHow::Inline) => 2,
-        Some(CoverHow::SamePackage) => 3,
-        Some(CoverHow::Name) => 4,
-        None => 99,
     }
 }
 
 pub(crate) struct CoveredTests {
     pub items: Vec<(i64, CoveringTest)>,
+    /// Listed tests that are callers with inline tests, so stay callers too.
+    pub inline_callers: HashSet<i64>,
     pub incomplete: ImpactIncomplete,
     pub deadline_reached: bool,
 }
@@ -739,8 +532,7 @@ pub(crate) struct CoveringQuery<'a> {
     pub root: Option<&'a IndexSourceRoot>,
     pub target: &'a TargetOf,
     pub files: &'a [FileRef],
-    pub verified_callers: &'a [i64],
-    pub caller_chains: &'a HashMap<i64, Vec<i64>>,
+    pub walked: &'a WalkedCallers,
     pub postings: &'a Postings,
     pub budget: &'a Budget,
 }
@@ -751,14 +543,14 @@ pub(crate) fn covering_tests(query: &CoveringQuery<'_>) -> Result<CoveredTests> 
         root,
         target,
         files,
-        verified_callers,
-        caller_chains,
+        walked,
         postings,
         budget,
     } = *query;
     let symbol = !target.symbols().is_empty();
     let mut collector = TestCollector::new(snapshot, root, target, postings, budget)?;
     let file_ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+    let verified_callers = walked.verified.as_slice();
     let callers = if verified_callers.len() > MAX_TRANSITIVE_TEST_CALLERS {
         collector.incomplete.limit_reached = true;
         &verified_callers[..MAX_TRANSITIVE_TEST_CALLERS]
@@ -772,25 +564,65 @@ pub(crate) fn covering_tests(query: &CoveringQuery<'_>) -> Result<CoveredTests> 
     if !collector.deadline_reached {
         collector.collect_go_same_package(files)?;
     }
+    collector.direct.clone_from(&collector.seen);
     if !collector.deadline_reached && !callers.is_empty() {
-        collector.collect_covers(callers, Some(caller_chains), 1, false, false, false)?;
+        collector.collect_covers(callers, Some(walked), 1, false, false, false)?;
     }
     if !collector.deadline_reached && !callers.is_empty() {
-        collector.collect_go_same_package_callers(files, callers, caller_chains)?;
+        collector.collect_go_same_package_callers(files, callers, walked)?;
     }
     if !collector.deadline_reached {
         collector.collect_covers(&file_ids, None, 2, symbol, true, false)?;
     }
     if !collector.deadline_reached && !callers.is_empty() {
-        collector.collect_covers(callers, Some(caller_chains), 2, false, true, false)?;
+        collector.collect_covers(callers, Some(walked), 2, false, true, false)?;
     }
+    collector.collect_named(files, walked)?;
     if !collector.deadline_reached {
-        collector.collect_name_only_refs(files)?;
+        collector.collect_mentions(files, walked)?;
+    }
+    let mut seen_naming: HashSet<i64> = walked.possible_tests.iter().copied().collect();
+    let mut inline_callers = HashSet::new();
+    let linked = |test: &FoundTest| {
+        !matches!(test.how, None | Some(CoverHow::Name)) || seen_naming.contains(&test.id)
+    };
+    if !collector.deadline_reached && !collector.found.iter().any(linked) {
+        let mut look = LastLook {
+            snapshot,
+            root,
+            target,
+            files,
+            walked,
+            postings,
+            budget,
+            incomplete: ImpactIncomplete::default(),
+            deadline_reached: false,
+        };
+        let sightings = look.tests()?;
+        collector.incomplete.merge(look.incomplete);
+        collector.deadline_reached |= look.deadline_reached;
+        let callers: HashSet<i64> = walked.found.iter().map(|(_, _, file)| *file).collect();
+        for sighting in sightings {
+            if callers.contains(&sighting.id) {
+                inline_callers.insert(sighting.id);
+            }
+            seen_naming.insert(sighting.id);
+            collector.found.retain(|test| test.id != sighting.id);
+            collector.push_unlinked(sighting.id, sighting.path, sighting.chain);
+        }
     }
     let deadline_reached = collector.deadline_reached;
     let incomplete = collector.incomplete;
+    let listing = Listing {
+        snapshot,
+        walked,
+        naming: &seen_naming,
+        defining: files,
+        origins: collector.origins,
+    };
     Ok(CoveredTests {
-        items: collector.finish()?,
+        items: listing.resolve(collector.found)?,
+        inline_callers,
         incomplete,
         deadline_reached,
     })

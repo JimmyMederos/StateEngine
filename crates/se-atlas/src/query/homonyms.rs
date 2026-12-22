@@ -1,0 +1,175 @@
+//! Files that hold a target's name but bind it to another definition.
+//!
+//! Two unrelated `mergePath` functions share every index posting. A file that
+//! imports one of them, or declares its own, does not use the other, so it is
+//! never offered as a possible user of it.
+use super::{
+    TargetOf, WalkBounds, dir_of, matched_symbol_entries, symbol_importers_with_chains,
+    target::symbol_scope,
+};
+use crate::index::{
+    Result,
+    extract::{SymbolKind, display_name, reexport::ReexportSpec},
+    store::ReadSnapshot,
+};
+use crate::search::Budget;
+use std::collections::{HashMap, HashSet};
+
+/// Other definitions of one name whose importers are followed. Past it their
+/// users stay possible users of the target: more to read, nothing lost.
+const MAX_RIVALS: usize = 64;
+
+struct Rival {
+    file: i64,
+    path: String,
+}
+
+/// The files among `holders` whose bare use of the name reaches a definition
+/// outside `target`. Empty for a method, field or other member: a call through
+/// a value (`store.save()`) says nothing about which definition it reaches.
+pub(crate) fn bound_elsewhere(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    holders: &HashSet<i64>,
+    budget: &Budget,
+) -> Result<HashSet<i64>> {
+    let mut bound = HashSet::new();
+    let Some(symbol) = target.symbols().first() else {
+        return Ok(bound);
+    };
+    for symbol in target.symbols() {
+        if symbol_scope(snapshot, symbol)?.0 {
+            return Ok(bound);
+        }
+    }
+    let mut rivals = rivals(snapshot, target, &symbol.name)?;
+    rivals.extend(aliases(snapshot, target, holders, &symbol.name)?);
+    let mut postings = HashMap::from([(symbol.name.to_lowercase(), holders.clone())]);
+    for rival in &rivals {
+        if budget.expired() {
+            return Ok(bound);
+        }
+        bound.insert(rival.file);
+        let (importers, _) = symbol_importers_with_chains(
+            snapshot,
+            rival.file,
+            &symbol.name,
+            WalkBounds::new(Some(budget)),
+        )?;
+        for (importer, matches) in importers {
+            if !matched_symbol_entries(snapshot, &mut postings, importer, &matches)?.is_empty() {
+                bound.insert(importer);
+            }
+        }
+    }
+    bind_go_packages(snapshot, target, &rivals, holders, &mut bound)?;
+    for file in target.files() {
+        bound.remove(&file.id);
+    }
+    Ok(bound)
+}
+
+/// Other files declaring `name` at their top level. A Rust `impl` block names
+/// a type declared elsewhere, and a C header declares what its source defines,
+/// so neither is a definition of its own.
+fn rivals(snapshot: &ReadSnapshot<'_>, target: &TargetOf, name: &str) -> Result<Vec<Rival>> {
+    let own: HashSet<i64> = target.files().into_iter().map(|file| file.id).collect();
+    let lower = name.to_lowercase();
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT s.file, f.path, s.sig FROM sym s
+         JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
+         WHERE v.tok=?1 AND s.parent IS NULL AND COALESCE(s.kind, 0) != ?2
+           AND f.lang NOT IN ('c', 'cpp')
+         ORDER BY f.path, s.line LIMIT ?3",
+    )?;
+    let limit = i64::try_from(MAX_RIVALS + own.len()).unwrap_or(i64::MAX);
+    let rows = select.query_map(
+        rusqlite::params![lower, SymbolKind::Impl.code(), limit],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let (file, path, sig) = row?;
+        if !own.contains(&file) && display_name(sig.as_deref(), &lower) == name && seen.insert(file)
+        {
+            out.push(Rival { file, path });
+        }
+    }
+    Ok(out)
+}
+
+/// Files re-exporting some other symbol under `name`
+/// (`export { y as name } from './def'`).
+fn aliases(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    holders: &HashSet<i64>,
+    name: &str,
+) -> Result<Vec<Rival>> {
+    let mut select = snapshot.connection().prepare_cached(
+        "SELECT f.path, i.reexport_names FROM imp i JOIN files f ON f.id = i.file
+         WHERE i.file=?1 AND i.reexport != 0 AND i.reexport_names IS NOT NULL",
+    )?;
+    let own: HashSet<i64> = target.files().into_iter().map(|file| file.id).collect();
+    let mut files: Vec<i64> = holders.difference(&own).copied().collect();
+    files.sort_unstable();
+    let mut out = Vec::new();
+    for file in files {
+        let (mut renamed, mut kept) = (None, false);
+        for row in select.query_map([file], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (path, names) = row?;
+            for (source, alias) in ReexportSpec::decode(true, Some(&names)).bindings {
+                if alias == name {
+                    kept |= source == name;
+                    renamed.get_or_insert(path.clone());
+                }
+            }
+        }
+        if let Some(path) = renamed.filter(|_| !kept)
+            && out.len() < MAX_RIVALS
+        {
+            out.push(Rival { file, path });
+        }
+    }
+    Ok(out)
+}
+
+/// A Go package shares its names without imports: every file beside a rival
+/// uses the rival, unless the target is declared there too.
+fn bind_go_packages(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    rivals: &[Rival],
+    holders: &HashSet<i64>,
+    bound: &mut HashSet<i64>,
+) -> Result<()> {
+    let own: HashSet<&str> = target.files().iter().map(|f| dir_of(&f.path)).collect();
+    let packages: HashSet<&str> = rivals
+        .iter()
+        .filter(|rival| rival.path.ends_with(".go"))
+        .map(|rival| dir_of(&rival.path))
+        .filter(|dir| !own.contains(dir))
+        .collect();
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let mut path_of = snapshot
+        .connection()
+        .prepare_cached("SELECT path FROM files WHERE id=?1")?;
+    for &file in holders {
+        let path: String = path_of.query_row([file], |row| row.get(0))?;
+        if path.ends_with(".go") && packages.contains(dir_of(&path)) {
+            bound.insert(file);
+        }
+    }
+    Ok(())
+}

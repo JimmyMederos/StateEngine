@@ -497,6 +497,19 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
         "{rendered}"
     );
 
+    assert!(rendered.contains("tests/covers.rs"), "{rendered}");
+
+    // Editing the test as well must not make the change read as untested.
+    live.repo.write(
+        "tests/covers.rs",
+        "use example::shared;\n#[test]\nfn shared_is_42() { assert_eq!(shared(), 42); }\n",
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
+    let rendered = compact(&output, 16384 - 256, false, Surface::Cli)?.ok_or("no text")?;
+    assert!(rendered.contains("tests/covers.rs · "), "{rendered}");
+    assert!(!rendered.contains("tests: none"), "{rendered}");
+
     let both = impact_of(Some("shared"), Some("HEAD"))?;
     let refusal = se_core::ops::Validate::validate(&both)
         .err()
