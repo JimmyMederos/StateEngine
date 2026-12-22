@@ -10,7 +10,7 @@ use std::{
 
 /// Leftover worktrees a refusal names; the rest are only counted.
 const MAX_NAMED: usize = 5;
-/// Worktree records looked at in all.
+/// Worktree records counted at most.
 const MAX_LISTED: usize = 256;
 /// Most bytes read from one record's `gitdir` file.
 const GITDIR_BYTES: u64 = 4096;
@@ -81,6 +81,14 @@ enum Linked {
     Unknown(String),
 }
 
+/// Git's worktree list: its first records by name, and how many it holds.
+struct Records {
+    named: Vec<Linked>,
+    total: usize,
+    /// Whether `total` is all of them.
+    complete: bool,
+}
+
 /// Name the worktrees that share this repository's metadata and how to remove
 /// each. Reading them only improves the refusal and never lifts it.
 fn linked_refusal(workspace: &Path, registry: &Path) -> se_types::SeError {
@@ -90,7 +98,7 @@ fn linked_refusal(workspace: &Path, registry: &Path) -> se_types::SeError {
         let folder = shown(workspace);
         format!("{what} with `git worktree list` in {folder}")
     };
-    let (records, complete) = match linked_records(registry) {
+    let records = match linked_records(registry) {
         Ok(found) => found,
         Err(cause) => {
             return refusal(
@@ -100,7 +108,7 @@ fn linked_refusal(workspace: &Path, registry: &Path) -> se_types::SeError {
         }
     };
     let (mut names, mut steps, mut stale, mut unclear) = (Vec::new(), Vec::new(), false, false);
-    for record in records.iter().take(MAX_NAMED) {
+    for record in &records.named {
         match record {
             Linked::At(path) => {
                 names.push(shown(path));
@@ -119,14 +127,14 @@ fn linked_refusal(workspace: &Path, registry: &Path) -> se_types::SeError {
             }
         }
     }
-    let more = records.len().saturating_sub(MAX_NAMED);
+    let more = records.total.saturating_sub(records.named.len());
     let mut reason = if names.is_empty() {
         format!("{WHY}; its worktree list is still there but empty")
     } else {
         format!("{WHY}: {}", names.join(", "))
     };
     if more > 0 {
-        let least = if complete { "" } else { "at least " };
+        let least = if records.complete { "" } else { "at least " };
         reason.push_str(&format!(" and {least}{more} more"));
     }
     let mut next = Vec::new();
@@ -139,7 +147,7 @@ fn linked_refusal(workspace: &Path, registry: &Path) -> se_types::SeError {
     if unclear || more > 0 {
         next.push(format!("{}.", list("Find the others")));
     }
-    if stale || records.is_empty() {
+    if stale || records.total == 0 {
         next.push(format!(
             "Run `git worktree prune` in {} to drop records without a folder.",
             shown(workspace)
@@ -149,9 +157,9 @@ fn linked_refusal(workspace: &Path, registry: &Path) -> se_types::SeError {
     refusal(reason, next.join(" "))
 }
 
-/// The records under Git's `worktrees` folder in name order, and whether that
-/// is all of them. No link is followed.
-fn linked_records(registry: &Path) -> std::result::Result<(Vec<Linked>, bool), String> {
+/// Count the records under Git's `worktrees` folder and read the ones a
+/// refusal names. No link is followed.
+fn linked_records(registry: &Path) -> std::result::Result<Records, String> {
     let root = se_proc::NativeSourceRoot::open(registry).map_err(|cause| cause.to_string())?;
     let mut entries = std::fs::read_dir(registry).map_err(|cause| cause.to_string())?;
     let mut names = Vec::new();
@@ -160,8 +168,9 @@ fn linked_records(registry: &Path) -> std::result::Result<(Vec<Linked>, bool), S
     }
     let complete = entries.next().is_none();
     names.sort();
-    let records = names
+    let named = names
         .iter()
+        .take(MAX_NAMED)
         .map(|name| {
             let name = name.to_string_lossy().into_owned();
             match linked_folder(&root, registry, &name) {
@@ -174,7 +183,11 @@ fn linked_records(registry: &Path) -> std::result::Result<(Vec<Linked>, bool), S
             }
         })
         .collect();
-    Ok((records, complete))
+    Ok(Records {
+        named,
+        total: names.len(),
+        complete,
+    })
 }
 
 /// The worktree folder one record names: its `gitdir` without the final

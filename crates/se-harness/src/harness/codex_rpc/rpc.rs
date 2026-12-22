@@ -203,8 +203,8 @@ pub(super) async fn read(
             Err(error) => Err(error),
         };
         if let Err(error) = result {
-            if ended && binding.closed_by_host().unwrap_or(false) {
-                binding.completion.nudge();
+            if ended {
+                binding.ended(error);
             } else {
                 binding.fail(error);
             }
@@ -234,7 +234,8 @@ async fn handle_server_request(
 ) -> Result<()> {
     let parked = {
         let mut state = binding.state.lock().map_err(|_| poisoned())?;
-        if state.conversation.is_none() {
+        // After its own close the host can no longer refuse anything.
+        if state.conversation.is_none() || state.end_expected() {
             return Ok(());
         }
         match approval::classify_conversation(state.conversation.as_ref(), &params) {
@@ -337,43 +338,6 @@ mod tests {
         active: Option<&str>,
         stop: bool,
     ) -> std::result::Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
-        struct NoIo;
-        impl ProviderIoPlatform for NoIo {
-            fn open(
-                &self,
-                _: &se_proc::OwnedProcess,
-                _: &crate::SessionIdentity,
-            ) -> Result<crate::ProviderIo> {
-                Err(poisoned())
-            }
-            fn read<'a>(
-                &'a self,
-                _: &'a ProviderTransport,
-                _: ProviderStream,
-                _: std::num::NonZeroU32,
-                _: CallContext,
-            ) -> HostFuture<'a, StreamRead> {
-                Box::pin(async { Err(poisoned()) })
-            }
-            fn write<'a>(
-                &'a self,
-                _: &'a ProviderTransport,
-                _: Vec<u8>,
-                _: CallContext,
-            ) -> HostFuture<'a, crate::StreamWrite> {
-                Box::pin(async { Err(poisoned()) })
-            }
-            fn finish_input<'a>(
-                &'a self,
-                _: &'a ProviderTransport,
-                _: CallContext,
-            ) -> HostFuture<'a, ()> {
-                Box::pin(async { Err(poisoned()) })
-            }
-            fn close<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-        }
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("se-cr-{}-{next}", std::process::id()));
@@ -388,7 +352,7 @@ mod tests {
         let server = tokio::spawn(resetting_server(listener, answers));
         let home = std::env::temp_dir();
         let harness = CodexHarness::new(
-            Arc::new(NoIo),
+            Arc::<settle::tests::Server>::default(),
             BlockingPool::new(tokio::runtime::Handle::current()),
             home.clone(),
             home.clone(),

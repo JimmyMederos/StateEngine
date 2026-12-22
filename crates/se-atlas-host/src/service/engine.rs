@@ -167,7 +167,7 @@ impl<'a> Engine<'a> {
         };
         let (store, rebuild) = Store::open(&shared.db(), &identity)
             .map_err(|e| format!("cannot open atlas.db: {e}"))?;
-        let _ = shared.source.set(source.clone());
+        shared.set_source(source.clone());
         let mut engine = Self {
             shared,
             store,

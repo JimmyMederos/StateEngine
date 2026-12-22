@@ -464,7 +464,7 @@ impl Thread<'_> {
             return false;
         };
         filter::classify_directory(path) == Reported::Source
-            && self.ignores.ignored_directory(source, path)
+            && self.ignores.ignored_directory(&source, path)
     }
 
     /// Notifications on Linux and macOS carry the directory bit.

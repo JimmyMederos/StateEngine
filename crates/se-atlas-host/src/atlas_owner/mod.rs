@@ -30,6 +30,7 @@ pub struct Service {
     closing: Mutex<Vec<worktrees::Closing>>,
     /// Projects whose committed records may not all be in their engines.
     feeding: Mutex<Vec<ProjectId>>,
+    /// Lock order everywhere: this, then `roots`, then `closing`.
     pending_feed: Mutex<feed::Queue>,
 }
 
@@ -312,9 +313,11 @@ impl Service {
         let changed = self.feeding.lock().map_err(|_| busy())?.clone();
         self.close_retired(host, &changed)?;
         self.finish_closing(&mut pass)?;
+        // The queue first: a root released after this look waits for this pass
+        // and then leaves the queue, so it is never queued again.
+        let mut pending = self.pending_feed.lock().map_err(|_| busy())?;
         let started = self.started()?;
         let waiting = std::mem::take(&mut *self.feeding.lock().map_err(|_| busy())?);
-        let mut pending = self.pending_feed.lock().map_err(|_| busy())?;
         pending.update(&started, &waiting);
         pending.advance(host, &self.owner, &mut pass);
         Ok(pass)

@@ -34,9 +34,7 @@ pub(super) struct State {
     pub canonical_bytes: usize,
     pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
-    /// The host is closing this connection and no turn was running, so its
-    /// end is the expected one and never a failure.
-    pub(super) closed_by_host: bool,
+    pub(super) host_close: settle::HostClose,
     pub(super) pending_approvals: BTreeMap<String, super::approval::PendingCodexApproval>,
 }
 #[derive(Default)]
@@ -96,23 +94,13 @@ impl Binding {
         if let Some(error) = &state.failure {
             return Err(error.clone().into());
         }
-        if state.closed_by_host {
+        if state.end_expected() {
             return Err(SeError::invalid(
                 "Codex transport",
                 "a connection this host has not closed",
             ));
         }
         Ok(state.active_turn.clone())
-    }
-    /// Note that the host closes this connection now. Only a settled one is
-    /// marked: one lost before this, or with a turn running, stays a failure.
-    pub(super) fn expect_close(&self) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
-        state.closed_by_host = state.failure.is_none() && state.active_turn.is_none();
-        Ok(())
-    }
-    pub(super) fn closed_by_host(&self) -> Result<bool> {
-        Ok(self.state.lock().map_err(|_| poisoned())?.closed_by_host)
     }
     pub fn capture_overflow(&self) -> Result<Option<se_types::ErrorBody>> {
         Ok(self
@@ -157,6 +145,7 @@ impl Binding {
             state.progress.terminal_with("failed", category);
             state.failure.get_or_insert_with(|| error.body.clone());
             state.pending_approvals.clear();
+            state.host_close.failed();
             for (_, reply) in std::mem::take(&mut state.pending) {
                 let _ = reply.send(Err(SeError::from(error.body.clone()).into()));
             }

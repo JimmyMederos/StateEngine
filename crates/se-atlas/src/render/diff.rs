@@ -16,6 +16,8 @@ const LINE_ITEMS: usize = 5;
 const NAME_BYTES: usize = 96;
 /// Digits of a worktree's base commit shown.
 const BASE_BYTES: usize = 12;
+/// The fewest digits read as a shortened commit hash.
+const SHORT_HASH: usize = 7;
 /// The longest agent name shown with an edit.
 const AGENT_BYTES: usize = 48;
 
@@ -95,7 +97,7 @@ fn worktree_base(
     surface: Surface,
 ) -> Option<String> {
     let base = &answer.index.worktree.as_ref()?.base;
-    if &scope.base == base {
+    if names_commit(&scope.base, base) {
         return None;
     }
     let base = preview_line(base, BASE_BYTES, "");
@@ -106,6 +108,16 @@ fn worktree_base(
     Some(format!(
         "this worktree started at {base}; {ask} covers its commits too"
     ))
+}
+
+/// Whether `asked` is `commit`'s hash, in full or shortened as Git shortens
+/// one. A shorter or other spelling may be a branch or tag.
+fn names_commit(asked: &str, commit: &str) -> bool {
+    asked.len() >= SHORT_HASH
+        && asked.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && commit
+            .get(..asked.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(asked))
 }
 
 /// The companions that fit in `room` bytes under their heading, or nothing.

@@ -172,7 +172,7 @@ fn focus(engine: &Root, resolved: &Resolved, input: &AtlasInspect) -> Option<Ins
     if let (Some(symbol), false) = (primary(symbols), *capped) {
         let candidate = candidate(symbol)?;
         let source = match (input.include_body, engine.shared.source()) {
-            (true, Some(source)) => live(source, symbol),
+            (true, Some(source)) => live(&source, symbol),
             _ => None,
         };
         let mut lines = BODY_LINES;

@@ -14,7 +14,7 @@ use se_types::{
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender, SyncSender},
     },
@@ -77,7 +77,9 @@ pub(crate) struct ReaderPool {
 
 pub(crate) struct Shared {
     pub spec: RootSpec,
-    pub source: OnceLock<Arc<IndexSourceRoot>>,
+    /// The open project folder, from the store's opening until the root is
+    /// closed. Windows cannot remove a folder while a handle on it is open.
+    source: Mutex<Option<Arc<IndexSourceRoot>>>,
     pub dirty: Mutex<DirtySet>,
     witnesses: Mutex<Witnesses>,
     pub progress: Mutex<Progress>,
@@ -96,7 +98,7 @@ impl Shared {
         let (sender, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
             spec,
-            source: OnceLock::new(),
+            source: Mutex::new(None),
             dirty: Mutex::new(DirtySet::default()),
             witnesses: Mutex::new(Witnesses::default()),
             progress: Mutex::new(Progress::default()),
@@ -203,8 +205,17 @@ impl Shared {
         }
     }
 
-    pub fn source(&self) -> Option<&Arc<IndexSourceRoot>> {
-        self.source.get()
+    pub fn source(&self) -> Option<Arc<IndexSourceRoot>> {
+        self.source_slot().clone()
+    }
+
+    pub fn set_source(&self, source: Arc<IndexSourceRoot>) {
+        *self.source_slot() = Some(source);
+    }
+
+    /// Every hold is one whole read or write, so poison cannot tear the slot.
+    fn source_slot(&self) -> MutexGuard<'_, Option<Arc<IndexSourceRoot>>> {
+        self.source.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -286,12 +297,14 @@ impl Root {
         self.shared.send(Msg::Stop);
     }
 
-    /// Close idle store connections, so a stopped root's folder can be deleted.
+    /// Close a stopped root's idle store connections and its project folder, so
+    /// both folders can be deleted while something still holds this root.
     #[cfg(all(
         feature = "listener",
         any(target_os = "linux", target_os = "macos", windows)
     ))]
-    pub(crate) fn close_readers(&self) -> Result<()> {
+    pub(crate) fn close_handles(&self) -> Result<()> {
+        self.shared.source_slot().take();
         let mut pool = self.shared.readers.lock();
         pool.as_mut()
             .map(|pool| pool.idle.clear())

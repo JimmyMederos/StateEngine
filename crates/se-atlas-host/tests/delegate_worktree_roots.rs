@@ -23,7 +23,10 @@ use se_atlas_host::{
 use se_core::ops::{AnyOutput, AtlasRead};
 use se_repository::managed_worktree::{self, ManagedWorktree};
 use se_store::*;
-use se_types::{AgentId, Generation, NativePath, code::RootId};
+use se_types::{
+    AgentId, Generation, NativePath,
+    code::{IndexState, RootId},
+};
 use std::{
     any::Any,
     error::Error,
@@ -174,6 +177,25 @@ impl Desk {
     fn index_folder(&self, root: &RootId) -> PathBuf {
         let home = self.f.options.state_directory.join("atlas-v5");
         home.join(self.f.project.as_str()).join(root.as_str())
+    }
+
+    fn host(&self) -> Case<Arc<Host>> {
+        Ok(Arc::new(Host {
+            reader: Arc::new(present(SqliteFactory::open_reader(&self.f.options)?)?),
+            fence: self.owner.records.clone(),
+            generation: Generation::new(1)?,
+        }))
+    }
+
+    /// Whether `root` holds every committed record and has nothing left to do.
+    fn settled(&self, root: &RootId) -> bool {
+        let records = &self.owner.records;
+        let current = || {
+            let summary = self.service.summary(&self.f.project, Some(root))?;
+            let fed = records.is_root_current(&self.f.project, &summary, records.ticket()?)?;
+            Ok::<_, se_types::SeError>(fed && summary.state == IndexState::Current)
+        };
+        current().unwrap_or(false)
     }
 
     fn release(&self) -> Case<()> {
@@ -360,48 +382,67 @@ fn a_new_host_restores_live_worktrees_and_ends_retired_ones() -> Check {
     std::fs::create_dir_all(desk.index_folder(&stray))?;
     desk.release()?;
 
-    let reader = Arc::new(present(SqliteFactory::open_reader(&desk.f.options)?)?);
-    let host = Arc::new(Host {
-        reader,
-        fence: desk.owner.records.clone(),
-        generation: Generation::new(1)?,
-    });
+    beside_owner_loop(desk.service.clone(), desk.host()?, async {
+        settle(|| desk.service.engine(&desk.f.project, Some(&own)).is_ok()).await?;
+        settle(|| !desk.index_folder(&stray).exists()).await?;
+        let write = desk
+            .owner
+            .records
+            .before_scoped_write(&Scope::Project(desk.f.project.clone()))?;
+        desk.direct.append(
+            desk.f.batch(
+                desk.f.owner_project(),
+                Some(request("retire")?),
+                vec![EventBody::AgentRetired {
+                    agent: desk.worker.clone(),
+                    reason: RetirementReason::Completed,
+                    final_session: None,
+                }],
+            )?,
+            &*desk.lease,
+        )?;
+        drop(write);
+        settle(|| desk.service.engine(&desk.f.project, Some(&own)).is_err()).await?;
+        settle(|| !desk.index_folder(&own).exists()).await
+    })
+}
+
+#[test]
+fn an_idle_owner_loop_finishes_a_release_that_ran_out_of_time() -> Check {
+    let desk = Desk::new()?;
+    beside_owner_loop(desk.service.clone(), desk.host()?, async {
+        let (own, saved) = (desk.root_of(&desk.worker)?, desk.root_of(&desk.f.a)?);
+        settle(|| desk.settled(&own) && desk.settled(&saved)).await?;
+        // Let the pass that certified them end: the loop then has no timer.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let late = Instant::now();
+        let released = desk
+            .owner
+            .release_worktree(&desk.f.project, &desk.worktree, late);
+        assert!(released.is_err(), "the writer stopped in no time at all");
+        settle(|| !desk.index_folder(&own).exists()).await?;
+        // Off the closing list too, so the same worktree can be read again.
+        settle(|| desk.root_of(&desk.worker).is_ok()).await
+    })
+}
+
+/// Run `check` beside the owner loop, then stop both it and every writer.
+fn beside_owner_loop(
+    service: Arc<Service>,
+    host: Arc<Host>,
+    check: impl Future<Output = Check>,
+) -> Check {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
     runtime.block_on(async {
         let (stop, stopped) = tokio::sync::watch::channel(None::<()>);
-        let runner = tokio::spawn(desk.service.clone().run(host.clone(), stopped));
-        let checked: Check = async {
-            settle(|| desk.service.engine(&desk.f.project, Some(&own)).is_ok()).await?;
-            settle(|| !desk.index_folder(&stray).exists()).await?;
-            let write = desk
-                .owner
-                .records
-                .before_scoped_write(&Scope::Project(desk.f.project.clone()))?;
-            desk.direct.append(
-                desk.f.batch(
-                    desk.f.owner_project(),
-                    Some(request("retire")?),
-                    vec![EventBody::AgentRetired {
-                        agent: desk.worker.clone(),
-                        reason: RetirementReason::Completed,
-                        final_session: None,
-                    }],
-                )?,
-                &*desk.lease,
-            )?;
-            drop(write);
-            settle(|| desk.service.engine(&desk.f.project, Some(&own)).is_err()).await?;
-            settle(|| !desk.index_folder(&own).exists()).await
-        }
-        .await;
+        let runner = tokio::spawn(service.clone().run(host.clone(), stopped));
+        let checked = check.await;
         stop.send(Some(()))?;
         runner.await??;
-        desk.service
-            .clone()
-            .close(host.as_ref(), support::STOP_TIMEOUT)
-            .await?;
+        service.close(host.as_ref(), support::STOP_TIMEOUT).await?;
         checked
     })
 }

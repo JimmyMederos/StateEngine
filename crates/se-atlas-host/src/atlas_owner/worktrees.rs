@@ -7,7 +7,7 @@ use se_core::admission::read_scope;
 use se_repository::managed_worktree::{self as managed, ManagedWorktree};
 use se_types::code::DescribedWorktree;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::{path::Path, sync::TryLockError};
 
 /// The time part of every worktree root's ID. Saved roots use another, so the
 /// two kinds never collide and a leftover index folder says which kind it was.
@@ -110,7 +110,6 @@ impl Service {
             Err(reason) => return Err(refused(worktree, &reason)),
         }
         {
-            // Lock order everywhere: roots, then closing.
             let mut roots = self.roots()?;
             if roots.iter().any(|known| known.spec == spec) {
                 return Ok(id);
@@ -207,11 +206,13 @@ impl Service {
         root: Option<Arc<Root>>,
         until: Instant,
     ) -> Result<()> {
+        let unqueued = self.stop_feeding(id, until);
         let closed = root
             .map_or(Ok(()), |root| {
                 root.join(until)?;
-                root.close_readers()
+                root.close_handles()
             })
+            .and(unqueued)
             .and_then(|()| match std::fs::remove_dir_all(directory) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(
                     se_core::scope::unreadable("Atlas worktree index removal", &error.to_string()),
@@ -225,8 +226,31 @@ impl Service {
             last.held = false;
             last.due = feed::retry_delay(last.attempts).map(|delay| Instant::now() + delay);
             last.attempts += 1;
+            // An idle owner loop sleeps without a timer until it is woken.
+            self.interests.wake_owner();
         }
         closed
+    }
+
+    /// Take `id` out of the feed queue, waiting until `until` for a pass that
+    /// is feeding. Call it with no other lock held.
+    fn stop_feeding(&self, id: &RootId, until: Instant) -> Result<()> {
+        loop {
+            match self.pending_feed.try_lock() {
+                Ok(mut pending) => {
+                    pending.forget(id);
+                    return Ok(());
+                }
+                Err(TryLockError::Poisoned(_)) => return Err(busy()),
+                Err(TryLockError::WouldBlock) if Instant::now() >= until => {
+                    return Err(SeError::invalid(
+                        "Atlas worktree release",
+                        "the record feed to finish its pass within the release bound",
+                    ));
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(RELEASE_LOOK),
+            }
+        }
     }
 
     /// Close what is due, and come back for what failed.
@@ -362,5 +386,63 @@ impl Service {
             .map_err(|error| store_error(&error))?;
         let found = read(&mut snapshot);
         close_read(found, snapshot.close())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Check = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A late query may still hold a closed root, but its queue entry and its
+    /// open folder are gone: on Windows either would keep the worktree there.
+    #[test]
+    fn a_closed_worktree_leaves_the_feed_and_lets_go_of_its_folder() -> Check {
+        let home = std::env::temp_dir().join(format!("se-atlas-close-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("worker"))?;
+        let scratch = Scratch(home.clone());
+        let home = se_proc::canonicalize_path(&home)?;
+        let worktree = ManagedWorktree {
+            root: home.clone(),
+            path: home.join("worker"),
+            branch: "se/delegate/worker".into(),
+            base: "0".repeat(40),
+        };
+        let project = ProjectId::from_parts(1, [1; 10])?;
+        let owner = HumanId::from_parts(1, [2; 10])?;
+        let service = Service::new(&home, owner, true, Arc::default())?;
+        let spec = spec(&project, &worktree, &service.home)?;
+        let root = service.start_root(&spec)?.ok_or("an enabled service")?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while root.is_preparing() && Instant::now() < until {
+            std::thread::sleep(RELEASE_LOOK);
+        }
+        let folder = Arc::downgrade(&root.shared.source().ok_or("an open folder")?);
+        service
+            .pending_feed
+            .lock()
+            .map_err(|_| busy())?
+            .update(std::slice::from_ref(&root), std::slice::from_ref(&project));
+        service.roots()?.push(Registered {
+            spec,
+            origin: RootOrigin::DelegateWorktree(AgentId::from_parts(1, [3; 10])?),
+            root: Some(root.clone()),
+        });
+        assert_eq!(Arc::strong_count(&root), 3, "registered, queued and held");
+
+        service.discard_worktree(&project, &worktree, until)?;
+        assert_eq!(Arc::strong_count(&root), 1, "only this test holds it");
+        assert_eq!(folder.strong_count(), 0, "its folder is still open");
+        drop(scratch);
+        Ok(())
     }
 }

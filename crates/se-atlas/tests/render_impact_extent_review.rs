@@ -499,7 +499,15 @@ fn a_worktree_page_names_its_folder_and_the_commit_it_started_at() -> Check {
     );
     let tool = page(&found, "HEAD", render::Surface::Tool)?;
     assert!(tool.contains("diff \"0123456789ab\" covers"), "{tool}");
-    let covered = page(&found, base, render::Surface::Cli)?;
-    assert!(!covered.contains("started at"), "{covered}");
+    // The suggested spelling, and any other of that commit, is not repeated.
+    for same in [base, &base[..12], &base[..7], "0123456789ABCDEF"] {
+        let covered = page(&found, same, render::Surface::Cli)?;
+        assert!(!covered.contains("started at"), "{same}: {covered}");
+    }
+    let longer = format!("{base}0");
+    for other in [&base[..6], "0123457", "1234567", "012345g", &longer] {
+        let hinted = page(&found, other, render::Surface::Cli)?;
+        assert!(hinted.contains("started at"), "{other}: {hinted}");
+    }
     Ok(())
 }
