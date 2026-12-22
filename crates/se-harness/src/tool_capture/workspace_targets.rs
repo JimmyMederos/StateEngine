@@ -67,6 +67,14 @@ pub(crate) fn matches_any_norm(raw: &str, canonicals: &[&str]) -> bool {
     canonicals.iter().any(|c| eq_key_norm(raw, c))
 }
 
+/// Whether `raw` names a field this module reads one target or folder from.
+pub(crate) fn is_path_key(raw: &str) -> bool {
+    matches_any_norm(raw, &PATH_KEYS_NORM)
+        || matches_any_norm(raw, &TARGET_MOVE_KEYS_NORM)
+        || matches_any_norm(raw, &TARGET_DIR_KEYS_NORM)
+        || matches_any_norm(raw, &BASE_DIR_KEYS_NORM)
+}
+
 /// One real target discovered in a tool call: a single human-facing `display`
 /// label paired with every raw, prefixed, and joined `check_paths` form that
 /// containment must verify.
