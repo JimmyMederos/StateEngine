@@ -388,12 +388,14 @@ fn a_companion_never_counts_as_a_test() -> TestResult {
     live.stop(STOP_TIMEOUT)
 }
 
-/// Ten changed files with something to say on every line of the page: the
-/// smallest budget still answers, and callers outlast companions.
-#[test]
-fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions() -> TestResult {
-    // Longer than any one token the index keeps.
-    let lost = format!("lost_{}", "y".repeat(140));
+fn handler(n: usize) -> String {
+    format!("src/connection_handler_{n}.rs")
+}
+
+/// A live root with ten changed files, each of eight handlers called from
+/// its own file, and something to say on every line of the page. `lost` is
+/// renamed away while a caller still names it.
+fn wide(lost: &str) -> Outcome<LiveRoot> {
     let repo = TempDir::new("wide-repo")?;
     git(repo.path(), &["init", "-q"])?;
     let module = |n: usize, body: &str| {
@@ -404,7 +406,6 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
         };
         format!("{gone}pub fn connection_handler_{n}() -> u32 {{\n    {body}\n}}\n")
     };
-    let path = |n: usize| format!("src/connection_handler_{n}.rs");
     let mut root = String::new();
     for n in 0..8 {
         root.push_str(&format!(
@@ -427,26 +428,34 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
     repo.write("tests/second_check.rs", &check("assert!(true);"))?;
     for round in 0..4 {
         for n in 0..8 {
-            repo.write(&path(n), &module(n, &round.to_string()))?;
+            repo.write(&handler(n), &module(n, &round.to_string()))?;
         }
         for name in ["guide", "notes", "design"] {
             repo.write(&format!("docs/{name}.md"), &round.to_string())?;
         }
         commit(&repo, &[])?;
     }
-    let mut live = LiveRoot::start_in(repo, TempDir::new("wide-state")?)?;
+    let live = LiveRoot::start_in(repo, TempDir::new("wide-state")?)?;
     wait_current(live.root()?, SETTLE_TIMEOUT)?;
     for n in 0..8 {
-        let text = module(n, "40 + 2").replace(&lost, "found");
-        live.repo.write(&path(n), &text)?;
+        let text = module(n, "40 + 2").replace(lost, "found");
+        live.repo.write(&handler(n), &text)?;
     }
     for name in ["first", "second"] {
         let path = format!("tests/{name}_check.rs");
         live.repo.write(&path, &check("assert!(1 < 2);"))?;
     }
     with_history(&live, &json!({"diff": true}))?;
-    edited_by(&live, &path(3), "rhea")?;
+    edited_by(&live, &handler(3), "rhea")?;
+    Ok(live)
+}
 
+/// The smallest budget still answers, and callers outlast companions.
+#[test]
+fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions() -> TestResult {
+    // Longer than any one token the index keeps.
+    let lost = format!("lost_{}", "y".repeat(140));
+    let mut live = wide(&lost)?;
     let output = impact(
         &live,
         json!({"diff": true, "format": "json", "byte_budget": 65536}),
@@ -504,7 +513,7 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
             let ask = |budget: usize| {
                 impact(
                     &live,
-                    json!({"target": path(0), "format": format, "byte_budget": budget}),
+                    json!({"target": handler(0), "format": format, "byte_budget": budget}),
                 )
             };
             let (whole, output) = (ask(65536)?, ask(budget)?);
