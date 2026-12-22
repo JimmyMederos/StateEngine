@@ -232,60 +232,131 @@ fn prev_go_ident(before: &str) -> &str {
     &before[start..]
 }
 
-fn looks_like_go_field_or_param_decl(before: &str, after: &str) -> bool {
-    let starts_item = before.is_empty() || before.ends_with(['{', ';', '(', ',']);
-    if !starts_item {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoBraceKind {
+    Struct,
+    Interface,
+}
+
+/// If `pos` sits directly inside a `struct { ... }` or `interface { ... }`
+/// block (not nested inside `(...)`, `[...]`, or another `{...}`), returns it.
+fn enclosing_go_type_block(masked: &str, pos: usize) -> Option<GoBraceKind> {
+    let bytes = masked.as_bytes();
+    let (mut parens, mut brackets, mut braces) = (0usize, 0usize, 0usize);
+    let mut i = pos;
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => parens += 1,
+            b'(' => {
+                if parens == 0 {
+                    return None;
+                }
+                parens -= 1;
+            }
+            b']' => brackets += 1,
+            b'[' => {
+                if brackets == 0 {
+                    return None;
+                }
+                brackets -= 1;
+            }
+            b'}' => braces += 1,
+            b'{' => {
+                if braces == 0 {
+                    return match prev_go_ident(masked[..i].trim_end()) {
+                        "struct" => Some(GoBraceKind::Struct),
+                        "interface" => Some(GoBraceKind::Interface),
+                        _ => None,
+                    };
+                }
+                braces -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True when `before` ends with `func (<receiver>)` and `line_after` starts `(`.
+fn is_go_method_decl_header(before: &str, line_after: &str) -> bool {
+    if !line_after.starts_with('(') || !before.ends_with(')') {
         return false;
     }
-    if after.starts_with("[]") || after.starts_with("<-chan") {
-        return true;
+    let bytes = before.as_bytes();
+    let mut depth = 0usize;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return prev_go_ident(before[..i].trim_end()) == "func";
+                }
+            }
+            b'{' | b'}' | b';' => return false,
+            _ => {}
+        }
     }
-    if let Some(rest) = after.strip_prefix('*')
-        && rest
+    false
+}
+
+fn starts_go_field_type(line_after: &str) -> bool {
+    line_after.starts_with("[]")
+        || line_after.starts_with("<-chan")
+        || line_after.starts_with(',')
+        || line_after.starts_with('*')
+        || line_after
             .chars()
             .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+}
+
+fn is_go_type_member_decl(masked: &str, start: usize, line_before: &str, line_after: &str) -> bool {
+    let starts_field = line_before.is_empty() || line_before.ends_with(['{', ';', ',']);
+    let starts_method = line_before.is_empty() || line_before.ends_with(['{', ';']);
+    if !(starts_field && starts_go_field_type(line_after))
+        && !(starts_method && line_after.starts_with('('))
     {
-        return true;
+        return false;
     }
-    after
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    match enclosing_go_type_block(masked, start) {
+        Some(GoBraceKind::Struct) => starts_field && starts_go_field_type(line_after),
+        Some(GoBraceKind::Interface) => starts_method && line_after.starts_with('('),
+        None => false,
+    }
 }
 
 /// True when `masked` Go source in the same package references `name` as an
-/// actual use rather than a dot-selected field/method on another value (for
-/// package-level symbols), a declaration, or a keyed struct literal field.
+/// actual use rather than an unambiguous non-use (dot-selected member on
+/// another value for non-method targets, declaration header, short variable
+/// declaration, or `struct`/`interface` member declaration).
 fn uses_same_package_symbol(masked: &str, name: &str, is_member: bool) -> bool {
-    for line in masked.lines() {
-        for (start, end) in find_words(line, name, true) {
-            let before = line[..start].trim_end();
-            let after = line[end..].trim_start();
-            if !is_member && before.ends_with('.') {
-                continue;
-            }
-            let prev = prev_go_ident(before);
-            if matches!(prev, "package" | "func" | "type" | "var" | "const") {
-                continue;
-            }
-            if before.trim_start().starts_with("func")
-                && before.ends_with(')')
-                && after.starts_with('(')
-            {
-                continue;
-            }
-            if after.starts_with(":=") {
-                continue;
-            }
-            if after.starts_with(':') && !after.starts_with(":=") && prev != "case" {
-                continue;
-            }
-            if looks_like_go_field_or_param_decl(before, after) {
-                continue;
-            }
-            return true;
+    for (start, end) in find_words(masked, name, true) {
+        let before = masked[..start].trim_end();
+        if !is_member && before.strip_suffix('.').is_some_and(|p| !p.ends_with('.')) {
+            continue;
         }
+        let prev = prev_go_ident(before);
+        if matches!(prev, "package" | "func" | "type" | "var" | "const") {
+            continue;
+        }
+        let line_start = masked[..start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = masked[end..].find('\n').map_or(masked.len(), |i| end + i);
+        let line_before = masked[line_start..start].trim_end();
+        let line_after = masked[end..line_end].trim_start();
+        if is_go_method_decl_header(before, line_after) {
+            continue;
+        }
+        if line_after.starts_with(":=") {
+            continue;
+        }
+        if is_go_type_member_decl(masked, start, line_before, line_after) {
+            continue;
+        }
+        return true;
     }
     false
 }
@@ -667,4 +738,85 @@ pub(crate) fn caller_tests(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_same_package_symbol;
+    use crate::index::extract::{Grammar, lex};
+
+    #[test]
+    fn go_same_package_symbol_precision_and_recall() {
+        let cases = [
+            (
+                "package p\nfunc f(k Kind) { switch k { case KindA, KindB: } }",
+                "KindB",
+                false,
+                true,
+            ),
+            (
+                "package p\nvar m = map[Kind]string{KindB: \"b\"}",
+                "KindB",
+                false,
+                true,
+            ),
+            (
+                "package p\nfunc f(b []byte) []byte { return b[HeaderLen:] }",
+                "HeaderLen",
+                false,
+                true,
+            ),
+            (
+                "package p\nfunc f(x int) int { return G(Target*x) }",
+                "Target",
+                false,
+                true,
+            ),
+            ("package p\nfunc f(xs ...Target) {}", "Target", false, true),
+            (
+                "package p\ntype W struct {\n\tTarget\n}",
+                "Target",
+                false,
+                true,
+            ),
+            (
+                "package p\nfunc f(s *Store) { s.store() }",
+                "store",
+                true,
+                true,
+            ),
+            (
+                "package p\ntype C struct {\n\tTarget string\n}\nfunc f(c C) string { return c.Target }",
+                "Target",
+                false,
+                false,
+            ),
+            (
+                "package p\ntype B struct{}\nfunc (B) Target() int { return 1 }\nfunc f(b B) int { return b.\n\tTarget() }",
+                "Target",
+                false,
+                false,
+            ),
+            (
+                "package p\ntype I interface {\n\tTarget(int) error\n}",
+                "Target",
+                false,
+                false,
+            ),
+            (
+                "package p\nfunc f() { Target := 1 }",
+                "Target",
+                false,
+                false,
+            ),
+        ];
+        for (src, name, is_member, expected) in cases {
+            let masked = lex::mask_for(Grammar::Go, src);
+            assert_eq!(
+                uses_same_package_symbol(&masked, name, is_member),
+                expected,
+                "{src}"
+            );
+        }
+    }
 }

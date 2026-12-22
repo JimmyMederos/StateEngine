@@ -219,18 +219,11 @@ pub(super) fn impact_page(
 /// while unchecked whole-file dependents stay `None` unless a hop is
 /// name-only.
 fn dependent_relation(dependent: &Dependent) -> Option<DependentRelation> {
-    if let Some(relation) = dependent.relation {
-        return Some(relation);
-    }
-    let unverified = dependent
-        .hops
-        .iter()
-        .any(|hop| hop.accuracy == Accuracy::NameOnly)
-        || dependent
-            .file_hops
-            .iter()
-            .any(|hop| hop.accuracy == Accuracy::NameOnly);
-    unverified.then_some(DependentRelation::PossibleCaller)
+    dependent.relation.or_else(|| {
+        dependent
+            .has_name_only_hop()
+            .then_some(DependentRelation::PossibleCaller)
+    })
 }
 
 fn render_dependent(
@@ -240,14 +233,7 @@ fn render_dependent(
     section_unverified: bool,
 ) {
     let hop_count = dependent.hops.len() + dependent.file_hops.len();
-    let unverified = dependent
-        .hops
-        .iter()
-        .any(|hop| hop.accuracy == Accuracy::NameOnly)
-        || dependent
-            .file_hops
-            .iter()
-            .any(|hop| hop.accuracy == Accuracy::NameOnly);
+    let unverified = dependent.has_name_only_hop();
     output.push_str(&pointer(&dependent.pointer));
     if is_test && hop_count == 0 {
         output.push_str(" · inline");

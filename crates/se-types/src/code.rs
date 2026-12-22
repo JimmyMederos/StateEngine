@@ -410,6 +410,19 @@ pub struct Dependent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation: Option<DependentRelation>,
 }
+
+impl Dependent {
+    /// True when any symbol or file hop on this dependent is name-only.
+    pub fn has_name_only_hop(&self) -> bool {
+        self.hops
+            .iter()
+            .any(|hop| hop.accuracy == Accuracy::NameOnly)
+            || self
+                .file_hops
+                .iter()
+                .any(|hop| hop.accuracy == Accuracy::NameOnly)
+    }
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Impact {
     pub dependents: Vec<Dependent>,

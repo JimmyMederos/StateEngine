@@ -37,9 +37,15 @@ pub(crate) struct WalkedCallers {
 /// The order callers are listed and, past the cap, kept in: files verified to
 /// name the symbol, then possible users of it, then what only depends on
 /// those, then bare mentions.
-fn rank_callers(found: &mut [RawCaller], named: &HashSet<i64>, possible_users: &HashSet<i64>) {
+fn rank_callers(
+    found: &mut [RawCaller],
+    named: &HashSet<i64>,
+    direct_callers: &HashSet<i64>,
+    possible_users: &HashSet<i64>,
+) {
     let mut possible = 0usize;
     let mut group = |via: CallerVia, file: i64| match via {
+        _ if direct_callers.contains(&file) => 0u8,
         CallerVia::Imports if named.contains(&file) => 0u8,
         CallerVia::Imports | CallerVia::Dependent if possible_users.contains(&file) => 1,
         CallerVia::Possible => {
@@ -96,7 +102,7 @@ pub(super) fn finalize_callers(
         ..
     } = walked;
     found.retain(|(_, _, file)| !tests.contains(file));
-    rank_callers(&mut found, &named, &possible_callers);
+    rank_callers(&mut found, &named, &direct_callers, &possible_callers);
     let more = found.len().saturating_sub(MAX_CALLERS);
     let mut path_cache: HashMap<i64, String> = HashMap::new();
     let mut path_of = snapshot
@@ -122,9 +128,10 @@ pub(super) fn finalize_callers(
         };
         let relation = if out.symbols.is_empty() {
             None
+        } else if direct_callers.contains(&file) {
+            Some(DependentRelation::Caller)
         } else {
             Some(match via {
-                CallerVia::Imports if direct_callers.contains(&file) => DependentRelation::Caller,
                 CallerVia::Possible | CallerVia::NameOnly => DependentRelation::PossibleCaller,
                 CallerVia::Imports | CallerVia::Dependent if possible_callers.contains(&file) => {
                     DependentRelation::PossibleCaller

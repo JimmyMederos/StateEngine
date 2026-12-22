@@ -197,14 +197,7 @@ fn relation_rank(relation: Option<DependentRelation>) -> u8 {
 }
 
 fn dependent_rank(dependent: &Dependent) -> (u8, bool, usize) {
-    let unverified = dependent
-        .hops
-        .iter()
-        .any(|hop| hop.accuracy == Accuracy::NameOnly)
-        || dependent
-            .file_hops
-            .iter()
-            .any(|hop| hop.accuracy == Accuracy::NameOnly);
+    let unverified = dependent.has_name_only_hop();
     let relation = dependent
         .relation
         .or_else(|| unverified.then_some(DependentRelation::PossibleCaller));

@@ -600,3 +600,176 @@ fn go_same_package_wrapper_and_field_shadow_are_not_direct_callers() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn go_same_package_recall_covers_switch_map_slice_mul_multiline_dot_and_methods() -> TestResult {
+    use se_types::code::DependentRelation;
+    let repo = TestRepo::build(
+        "go-sibling-recall",
+        &[
+            ("go.mod", "module example.com/demo\n\ngo 1.22\n"),
+            (
+                "kind/kind.go",
+                "package kind\n\ntype Kind int\n\nconst KindA Kind = 0\nconst KindB Kind = 1\nconst HeaderLen = 4\nconst Target = 3\n",
+            ),
+            (
+                "kind/classify.go",
+                "package kind\n\nfunc Classify(k Kind) bool {\n\tswitch k {\n\tcase KindA, KindB:\n\t\treturn true\n\t}\n\treturn false\n}\n",
+            ),
+            (
+                "kind/names.go",
+                "package kind\n\nvar Names = map[Kind]string{KindB: \"b\"}\n",
+            ),
+            (
+                "kind/slice.go",
+                "package kind\n\nfunc Body(b []byte) []byte { return b[HeaderLen:] }\n",
+            ),
+            (
+                "kind/mul.go",
+                "package kind\n\nfunc G(n int) int { return n }\nfunc Scale(x int) int { return G(Target*x) }\n",
+            ),
+            (
+                "kind/multiline_shadow.go",
+                "package kind\n\ntype Box struct{}\nfunc (Box) Target() int { return 2 }\nfunc UseMultiline(b Box) int {\n\treturn b.\n\t\tTarget()\n}\n",
+            ),
+            (
+                "app/app.go",
+                "package app\n\nimport \"example.com/demo/kind\"\n\nfunc Run(k kind.Kind) bool { return kind.Classify(k) }\n",
+            ),
+            (
+                "store/store.go",
+                "package store\n\ntype Store struct{}\nfunc (s *Store) store() int { return 1 }\n",
+            ),
+            (
+                "store/use.go",
+                "package store\n\nfunc Save(s *Store) int { return s.store() }\n",
+            ),
+        ],
+    )?;
+    let relation_of = |found: &Impact, path: &str| {
+        found
+            .callers
+            .items
+            .iter()
+            .find(|c| c.path == path)
+            .map(|c| c.relation)
+    };
+
+    let kind_b = impact_of(&repo, Target::Auto("kind/kind.go::KindB".into()))?;
+    assert_eq!(
+        relation_of(&kind_b, "kind/classify.go"),
+        Some(Some(DependentRelation::Caller)),
+        "case KindA, KindB: must be a Caller: {:?}",
+        kind_b.callers.items
+    );
+    assert_eq!(
+        relation_of(&kind_b, "kind/names.go"),
+        Some(Some(DependentRelation::Caller)),
+        "map[Kind]string{{KindB: ...}} must be a Caller: {:?}",
+        kind_b.callers.items
+    );
+    assert_eq!(
+        relation_of(&kind_b, "app/app.go"),
+        Some(Some(DependentRelation::ImportOnly)),
+        "transitive app/app.go importing kind.Classify must stay reachable: {:?}",
+        kind_b.callers.items
+    );
+
+    let header_len = impact_of(&repo, Target::Auto("kind/kind.go::HeaderLen".into()))?;
+    assert_eq!(
+        relation_of(&header_len, "kind/slice.go"),
+        Some(Some(DependentRelation::Caller)),
+        "b[HeaderLen:] must be a Caller: {:?}",
+        header_len.callers.items
+    );
+
+    let target = impact_of(&repo, Target::Auto("kind/kind.go::Target".into()))?;
+    assert_eq!(
+        relation_of(&target, "kind/mul.go"),
+        Some(Some(DependentRelation::Caller)),
+        "G(Target*x) must be a Caller: {:?}",
+        target.callers.items
+    );
+    assert_ne!(
+        relation_of(&target, "kind/multiline_shadow.go"),
+        Some(Some(DependentRelation::Caller)),
+        "multiline b.\\nTarget() on unrelated struct must not be a Caller: {:?}",
+        target.callers.items
+    );
+
+    let method = impact_of(&repo, Target::Auto("store/store.go::store".into()))?;
+    assert_eq!(
+        relation_of(&method, "store/use.go"),
+        Some(Some(DependentRelation::Caller)),
+        "s.store() must be a Caller when target is a Go method: {:?}",
+        method.callers.items
+    );
+    Ok(())
+}
+
+#[test]
+fn ts_direct_caller_with_shorter_dependent_route_keeps_caller_label_and_rank() -> TestResult {
+    use se_types::code::DependentRelation;
+    let repo = TestRepo::build(
+        "ts-nested-barrel-vs-shorter-dependent",
+        &[
+            ("src/target.ts", "export function target() { return 1; }\n"),
+            ("src/barrel1.ts", "export { target } from './target';\n"),
+            ("src/barrel2.ts", "export { target } from './barrel1';\n"),
+            (
+                "src/x.ts",
+                "import { target } from './target';\nexport function helper() { return target(); }\n",
+            ),
+            (
+                "src/y.ts",
+                "import { target } from './barrel2';\nimport { helper } from './x';\nexport function run() { return target() + helper(); }\n",
+            ),
+            (
+                "src/only_x.ts",
+                "import { helper } from './x';\nexport function wrap() { return helper(); }\n",
+            ),
+        ],
+    )?;
+    let found = impact_of(&repo, Target::Auto("src/target.ts::target".into()))?;
+    let y_idx = found
+        .callers
+        .items
+        .iter()
+        .position(|c| c.path == "src/y.ts")
+        .ok_or("src/y.ts missing from impact callers")?;
+    let only_x_idx = found
+        .callers
+        .items
+        .iter()
+        .position(|c| c.path == "src/only_x.ts")
+        .ok_or("src/only_x.ts missing from impact callers")?;
+    let y = &found.callers.items[y_idx];
+    assert_eq!(
+        y.relation,
+        Some(DependentRelation::Caller),
+        "y.ts calls target() via nested barrels and must not be ImportOnly: {y:?}"
+    );
+    assert_eq!(
+        y.depth, 2,
+        "shortest 2-hop dependency path still wins per graph_truth_correctness: {y:?}"
+    );
+    assert_eq!(
+        y.chain,
+        vec![
+            "src/target.ts".to_owned(),
+            "src/x.ts".to_owned(),
+            "src/y.ts".to_owned(),
+        ],
+        "{y:?}"
+    );
+    assert!(
+        y_idx < only_x_idx,
+        "direct caller y.ts must rank ahead of import-only dependent only_x.ts: {:?}",
+        found.callers.items
+    );
+    assert_eq!(
+        found.callers.items[only_x_idx].relation,
+        Some(DependentRelation::ImportOnly)
+    );
+    Ok(())
+}
