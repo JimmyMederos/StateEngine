@@ -57,8 +57,9 @@ impl Runs {
 }
 
 /// The hunks of a one-file `git diff -U0`, or `None` when it is not a plain
-/// text change of bounded size. Content lines start with `+`, `-` or `\`, so
-/// a line starting `@@ ` is always a hunk header.
+/// text change of bounded size: a binary or mode-only change has none. Content
+/// lines start with `+`, `-` or `\`, so a line starting `@@ ` is always a hunk
+/// header.
 pub(crate) fn parse_unified(diff: &[u8]) -> Option<Runs> {
     let mut runs = Runs::default();
     for line in diff.split(|byte| *byte == b'\n') {
@@ -71,7 +72,7 @@ pub(crate) fn parse_unified(diff: &[u8]) -> Option<Runs> {
             return None;
         }
     }
-    Some(runs)
+    (runs.hunks > 0).then_some(runs)
 }
 
 /// `start` or `start,count`.
@@ -98,7 +99,14 @@ mod tests {
                 base: b"base".to_vec(),
             })
         );
-        assert_eq!(parse_unified(b"").and_then(|r| r.over(Vec::new())), None);
+        // No hunk means no base text to read.
+        for none in [
+            "",
+            "old mode 100644\nnew mode 100755\n",
+            "Binary files a/x and b/x differ\n",
+        ] {
+            assert!(parse_unified(none.as_bytes()).is_none(), "{none}");
+        }
         assert!(parse_unified(b"@@ -x +1 @@\n").is_none());
         let many = "@@ -1 +1 @@\n".repeat(MAX_HUNKS + 1);
         assert!(parse_unified(many.as_bytes()).is_none());

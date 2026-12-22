@@ -131,6 +131,24 @@ fn companions(found: &AtlasImpactOutput) -> Vec<(&str, u32)> {
         .collect()
 }
 
+/// Record `name` as the witnessed author of the newest edit of `path`.
+fn edited_by(live: &LiveRoot, path: &str, name: &str) -> TestResult {
+    let hint = AuthorHint::Witnessed {
+        agent: agent_id(7)?,
+        name: Some(name.into()),
+    };
+    let conn = rusqlite::Connection::open(epoch_db_path(live.state.path())?)?;
+    conn.busy_timeout(QUERY_TIMEOUT)?;
+    let marked = conn.execute(
+        "INSERT INTO authors(generation, ordinal, resolved_at_generation, hint_json)
+         SELECT generation, ordinal, generation, ?1 FROM changes
+         WHERE path = ?2 ORDER BY generation DESC, ordinal LIMIT 1",
+        [serde_json::to_string(&hint)?.as_str(), path],
+    )?;
+    assert_eq!(marked, 1, "no change of {path}");
+    Ok(())
+}
+
 /// Ask until the background read of history has finished.
 fn with_history(live: &LiveRoot, request: &serde_json::Value) -> Outcome<AnyOutput> {
     wait_until(SETTLE_TIMEOUT, "Git history read", || {
@@ -276,19 +294,7 @@ fn the_whole_digest_reads_the_same_from_either_surface_and_fits_its_budget() -> 
     live.repo
         .write("src/lib.rs", &LIB.replace("    1\n", "    1 + 0\n"))?;
     with_history(&live, &json!({"diff": true}))?;
-    let hint = AuthorHint::Witnessed {
-        agent: agent_id(7)?,
-        name: Some("rhea\u{202e}".into()),
-    };
-    let conn = rusqlite::Connection::open(epoch_db_path(live.state.path())?)?;
-    conn.busy_timeout(QUERY_TIMEOUT)?;
-    let marked = conn.execute(
-        "INSERT INTO authors(generation, ordinal, resolved_at_generation, hint_json)
-         SELECT generation, 0, generation, ?1 FROM changes
-         WHERE path = 'src/lib.rs' AND ordinal = 0 ORDER BY generation DESC LIMIT 1",
-        [serde_json::to_string(&hint)?],
-    )?;
-    assert_eq!(marked, 1);
+    edited_by(&live, "src/lib.rs", "rhea\u{202e}")?;
 
     for format in ["json", "compact"] {
         let tool = impact(&live, json!({"diff": true, "format": format}))?;
@@ -379,5 +385,134 @@ fn a_companion_never_counts_as_a_test() -> TestResult {
         text.contains("tests/covers_beta.rs · changed together in 3 commits"),
         "{text}"
     );
+    live.stop(STOP_TIMEOUT)
+}
+
+/// Ten changed files with something to say on every line of the page: the
+/// smallest budget still answers, and callers outlast companions.
+#[test]
+fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions() -> TestResult {
+    // Longer than any one token the index keeps.
+    let lost = format!("lost_{}", "y".repeat(140));
+    let repo = TempDir::new("wide-repo")?;
+    git(repo.path(), &["init", "-q"])?;
+    let module = |n: usize, body: &str| {
+        let gone = if n == 0 {
+            format!("pub fn {lost}() {{}}\n\n")
+        } else {
+            String::new()
+        };
+        format!("{gone}pub fn connection_handler_{n}() -> u32 {{\n    {body}\n}}\n")
+    };
+    let path = |n: usize| format!("src/connection_handler_{n}.rs");
+    let mut root = String::new();
+    for n in 0..8 {
+        root.push_str(&format!(
+            "pub mod connection_handler_{n};\npub mod user_{n};\n"
+        ));
+        repo.write(
+            &format!("src/user_{n}.rs"),
+            &format!(
+                "use crate::connection_handler_{n}::connection_handler_{n};\n\npub fn user_{n}() -> u32 {{\n    connection_handler_{n}()\n}}\n"
+            ),
+        )?;
+    }
+    repo.write("src/lib.rs", &root)?;
+    repo.write(
+        "src/late.rs",
+        &format!("pub fn late() {{\n    crate::connection_handler_0::{lost}();\n}}\n"),
+    )?;
+    let check = |body: &str| format!("#[test]\nfn checks() {{\n    {body}\n}}\n");
+    repo.write("tests/first_check.rs", &check("assert!(true);"))?;
+    repo.write("tests/second_check.rs", &check("assert!(true);"))?;
+    for round in 0..4 {
+        for n in 0..8 {
+            repo.write(&path(n), &module(n, &round.to_string()))?;
+        }
+        for name in ["guide", "notes", "design"] {
+            repo.write(&format!("docs/{name}.md"), &round.to_string())?;
+        }
+        commit(&repo, &[])?;
+    }
+    let mut live = LiveRoot::start_in(repo, TempDir::new("wide-state")?)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    for n in 0..8 {
+        let text = module(n, "40 + 2").replace(&lost, "found");
+        live.repo.write(&path(n), &text)?;
+    }
+    for name in ["first", "second"] {
+        let path = format!("tests/{name}_check.rs");
+        live.repo.write(&path, &check("assert!(1 < 2);"))?;
+    }
+    with_history(&live, &json!({"diff": true}))?;
+    edited_by(&live, &path(3), "rhea")?;
+
+    let output = impact(
+        &live,
+        json!({"diff": true, "format": "json", "byte_budget": 65536}),
+    )?;
+    let (found, every) = body(&output)?;
+    let scope = found.diff.as_ref().ok_or("no diff scope")?;
+    assert_eq!(scope.paths.len(), 10, "{scope:?}");
+    assert!(!scope.symbols.is_empty() && !scope.edits.is_empty());
+    assert_eq!(scope.changed_tests.len(), 2, "{scope:?}");
+    let gone = scope.removed.first().ok_or("no lost symbol")?;
+    assert!(gone.name == lost && gone.named_elsewhere, "{scope:?}");
+    assert_eq!(companions(found).len(), 3, "{found:?}");
+    let every = reached(every).len();
+    assert!(every >= 8, "{found:?}");
+
+    for budget in [1024, 1200, 1500, 2048, 4096] {
+        let ask = |format: &str| {
+            impact(
+                &live,
+                json!({"diff": true, "format": format, "byte_budget": budget}),
+            )
+        };
+        let output = ask("compact")?;
+        let kept = reached(body(&output)?.1).len();
+        assert!(kept > 0, "{budget}: no caller left");
+        for (max, surface) in [(budget - 256, Surface::Tool), (budget, Surface::Cli)] {
+            let text = compact(&output, max, false, surface)?.ok_or("no text")?;
+            assert!(text.len() <= max, "{text}");
+            // A tool call carries it as one JSON string in its envelope.
+            let wire = serde_json::to_string(&text)?.len();
+            assert!(max == budget || wire + 100 <= budget, "{wire}: {text}");
+            for line in [
+                "diff against HEAD: 10 changed files",
+                "touched symbols: ",
+                "removed or renamed: ",
+                "whole files: ",
+                "changed tests to run: ",
+                "recent edits by others: ",
+            ] {
+                assert!(text.lines().any(|text| text.starts_with(line)), "{text}");
+            }
+            assert!(
+                kept == every || !text.contains("changed together"),
+                "{text}"
+            );
+        }
+        let output = ask("json")?;
+        let (found, value) = body(&output)?;
+        let kept = reached(value).len();
+        assert!(kept == every || companions(found).is_empty(), "{found:?}");
+    }
+    // A plain target obeys the same order.
+    for budget in (1024..3072).step_by(128) {
+        for format in ["compact", "json"] {
+            let ask = |budget: usize| {
+                impact(
+                    &live,
+                    json!({"target": path(0), "format": format, "byte_budget": budget}),
+                )
+            };
+            let (whole, output) = (ask(65536)?, ask(budget)?);
+            let every = reached(body(&whole)?.1).len();
+            let (found, value) = body(&output)?;
+            let kept = reached(value).len();
+            assert!(kept == every || companions(found).is_empty(), "{found:?}");
+        }
+    }
     live.stop(STOP_TIMEOUT)
 }

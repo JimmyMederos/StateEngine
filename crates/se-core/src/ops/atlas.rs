@@ -185,12 +185,21 @@ pub enum ImpactPlan {
     Target(ImpactQuery),
     Diff(DiffImpact),
 }
-/// The per-path query of a diff impact, all under the call's one budget.
+/// The per-path query of a diff impact. The call's budget bounds the combined
+/// answer, never one path's walk: rows cut there could not be told apart from
+/// room to spare.
 pub struct DiffImpact {
     pub base: String,
     depth: u8,
     include_name_only: bool,
     pub budget: QueryBudget,
+}
+/// `budget` with room for a whole walk, for an answer its reader fits later.
+pub fn walk(budget: QueryBudget) -> QueryBudget {
+    QueryBudget {
+        max_bytes: ATLAS_MAX_BYTES,
+        ..budget
+    }
 }
 impl DiffImpact {
     pub fn query(&self, target: AtlasTarget) -> ImpactQuery {
@@ -199,7 +208,7 @@ impl DiffImpact {
             depth: self.depth,
             include_name_only: self.include_name_only,
             next: None,
-            budget: self.budget,
+            budget: walk(self.budget),
         }
     }
 }

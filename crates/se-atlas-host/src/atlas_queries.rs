@@ -178,13 +178,16 @@ pub fn execute(
             let compact_max =
                 compact.then(|| input.options.byte_budget.saturating_sub(256) as usize);
             let (mut found, max_bytes) = match input.plan()? {
-                ImpactPlan::Target(query) => {
+                ImpactPlan::Target(mut query) => {
+                    let max_bytes = query.budget.max_bytes;
+                    // Walked whole, then trimmed once with what stands beside it.
+                    query.budget = se_core::ops::walk(query.budget);
                     let found = AtlasImpactOutput {
                         answer: engine.impact(&query, records)?,
                         diff: None,
                         co_changed: beside::target(engine, &query.target)?,
                     };
-                    (found, query.budget.max_bytes)
+                    (found, max_bytes)
                 }
                 ImpactPlan::Diff(diff) => (
                     diff::impact(engine, &diff, records, viewer)?,

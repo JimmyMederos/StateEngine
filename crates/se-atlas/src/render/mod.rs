@@ -6,7 +6,7 @@ mod pages;
 mod pointer;
 use crate::errors::{AtlasResult, capacity};
 use crate::search::Signal;
-pub use diff::{Beside, co_changed, diff_scope, impact_report};
+pub use diff::{Beside, fit_report, impact_report};
 pub use inspect::{
     INSPECT_HEADING, INSPECT_SINGLE_RESERVE, InspectSections, Surface, focus, inspect, keep_nearby,
     map,

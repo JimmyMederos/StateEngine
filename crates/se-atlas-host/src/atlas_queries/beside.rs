@@ -49,8 +49,8 @@ pub(super) fn companions(engine: &Root, files: &[&str]) -> AtlasResult<CoChanged
 }
 
 /// Fit a whole impact answer to its budget: `compact` bytes of rendered text
-/// when given, else `max` bytes of JSON. Companions and touched symbols keep
-/// to a share of it, then the walk's last rows go, then everything else.
+/// when given, else `max` bytes of JSON. Either way companions go before any
+/// row of the walk does.
 pub(super) fn fit(found: &mut AtlasImpactOutput, compact: Option<usize>, max: usize) {
     if let Read::Present { value } = &found.answer.data
         && let Some(co_changed) = &mut found.co_changed
@@ -63,11 +63,8 @@ pub(super) fn fit(found: &mut AtlasImpactOutput, compact: Option<usize>, max: us
         co_changed.files.truncate(MAX_COMPANIONS);
     }
     if let Some(max) = compact {
-        let head = found.diff.as_ref().map(render::diff_scope);
-        let beside = found.co_changed.as_ref();
-        let beside = beside.map_or(0, |beside| render::co_changed(beside, max / 8).len());
-        let room = max.saturating_sub(head.map_or(0, |head| head.len()) + beside);
-        render::fit_impact(&mut found.answer, room);
+        let (diff, beside) = (found.diff.as_ref(), found.co_changed.as_mut());
+        render::fit_report(&mut found.answer, diff, beside, max);
         return;
     }
     if size(found) <= max {
@@ -84,10 +81,10 @@ pub(super) fn fit(found: &mut AtlasImpactOutput, compact: Option<usize>, max: us
     trim(found, max);
 }
 
-/// Drop the last tests, dependents, then records, then what stands beside
-/// them, and last the listed paths, until the whole JSON answer fits `max`
-/// bytes. Each dropped row counts as omitted; a dropped path or symbol leaves
-/// `more` set. The fewest dropped entries are found by bisection, so the
+/// Drop the last companions and other agents' edits, then tests, dependents
+/// and records, then what the diff changed, and last its paths, until the
+/// whole JSON answer fits `max` bytes. Each dropped row counts as omitted; a
+/// dropped path or symbol leaves `more` set. The fewest dropped entries are found by bisection, so the
 /// answer is measured a logarithmic number of times however many it holds.
 fn trim(found: &mut AtlasImpactOutput, max: usize) {
     let Read::Present { value } = &found.answer.data else {
@@ -99,16 +96,21 @@ fn trim(found: &mut AtlasImpactOutput, max: usize) {
     let rows = render::impact_rows(value);
     let trimmed = |count: usize| {
         let mut found = found.clone();
-        if let Read::Present { value } = &mut found.answer.data {
-            render::drop_impact_rows(value, count.min(rows));
-            value.complete = false;
-        }
-        let mut left = count.saturating_sub(rows);
+        let mut left = count;
         if let Some(co_changed) = &mut found.co_changed {
             drop_last(&mut co_changed.files, &mut left);
         }
         if let Some(scope) = &mut found.diff {
             drop_last(&mut scope.edits, &mut left);
+        }
+        if let Read::Present { value } = &mut found.answer.data
+            && left > 0
+        {
+            render::drop_impact_rows(value, left);
+            value.complete = false;
+            left = left.saturating_sub(rows);
+        }
+        if let Some(scope) = &mut found.diff {
             let kept = left;
             drop_last(&mut scope.changed_tests, &mut left);
             drop_last(&mut scope.removed, &mut left);
@@ -138,4 +140,108 @@ fn drop_last<T>(items: &mut Vec<T>, left: &mut usize) {
     let dropped = items.len().min(*left);
     items.truncate(items.len() - dropped);
     *left -= dropped;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::wire::answer;
+
+    fn row(path: String) -> se_types::Result<Dependent> {
+        Ok(Dependent {
+            pointer: CodePointer {
+                file: FileId([1; 16]),
+                path: RelativePath::new(path)?,
+                span: None,
+                content_hash: None,
+                freshness: SnapshotFreshness::Current,
+            },
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: Vec::new(),
+            definition: None,
+        })
+    }
+
+    fn whole() -> se_types::Result<AtlasImpactOutput> {
+        let index = IndexSummary {
+            project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
+            root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
+            memory: None,
+            epoch: None,
+            generation: None,
+            state: IndexState::Current,
+            coverage: se_types::code::Coverage::default(),
+        };
+        let rows = |stem: &'static str| (0..6).map(move |n| row(format!("{stem}_{n}.rs")));
+        let impact = Impact {
+            dependents: rows("src/caller").collect::<se_types::Result<_>>()?,
+            tests: rows("tests/check").collect::<se_types::Result<_>>()?,
+            records: Vec::new(),
+            omitted_frontier: 0,
+            frontier_count_complete: true,
+            next: None,
+            complete: true,
+        };
+        let companion = |n: u32| {
+            Ok(CoChange {
+                path: RelativePath::new(format!("docs/{n}.md"))?,
+                commits: 9,
+            })
+        };
+        let edit = |n: u32| {
+            Ok(RecentEditor {
+                path: RelativePath::new(format!("src/{n}.rs"))?,
+                agent: "ag_01890000-0000-7000-8000-000000000003".parse()?,
+                name: "rhea".into(),
+                observed_unix_ms: 1,
+            })
+        };
+        Ok(AtlasImpactOutput {
+            answer: answer(&index, Read::Present { value: impact }),
+            diff: Some(DiffScope {
+                base: "HEAD".into(),
+                paths: vec![RelativePath::new("src/lib.rs")?],
+                edits: (0..3).map(edit).collect::<se_types::Result<_>>()?,
+                ..DiffScope::default()
+            }),
+            co_changed: Some(CoChanged {
+                files: (0..8).map(companion).collect::<se_types::Result<_>>()?,
+                history_commits: 20,
+                history_complete: true,
+            }),
+        })
+    }
+
+    /// At every budget from the whole answer down to nothing left to drop.
+    #[test]
+    fn json_loses_companions_then_edits_before_any_row_of_the_walk() -> se_types::Result<()> {
+        let whole = whole()?;
+        let (mut only_beside, mut rows_too) = (0, 0);
+        for max in (1024..=size(&whole)).rev() {
+            let mut found = whole.clone();
+            fit(&mut found, None, max);
+            let Read::Present { value } = &found.answer.data else {
+                return Err(se_types::SeError::invalid("test impact", "Present"));
+            };
+            let rows = render::impact_rows(value);
+            let companions = found.co_changed.as_ref().map_or(0, |c| c.files.len());
+            let scope = found.diff.as_ref();
+            let edits = scope.map_or(0, |scope| scope.edits.len());
+            assert_eq!(value.complete, rows == 12, "{max}: {found:?}");
+            assert_eq!(value.omitted_frontier, 12 - rows as u64, "{max}");
+            if rows < 12 {
+                rows_too += 1;
+                assert_eq!((companions, edits), (0, 0), "{max}: {found:?}");
+            } else if edits < 3 {
+                assert_eq!(companions, 0, "{max}: {found:?}");
+            } else if companions < 8 {
+                only_beside += 1;
+            }
+            assert!(size(&found) <= max, "{} of {max}", size(&found));
+            assert_eq!(scope.map(|scope| scope.paths.len()), Some(1), "{max}");
+        }
+        assert!(only_beside > 0 && rows_too > 0);
+        Ok(())
+    }
 }

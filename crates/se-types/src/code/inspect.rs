@@ -83,7 +83,7 @@ pub struct DiffScope {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed_tests: Vec<RelativePath>,
     /// Other agents' latest witnessed edits of the changed files and of the
-    /// callers and tests listed, newest first.
+    /// callers and tests listed, newest first, as many as fit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edits: Vec<RecentEditor>,
 }

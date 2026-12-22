@@ -7,6 +7,7 @@ use crate::index::{
     Result,
     extract::{
         Grammar, Symbol, SymbolKind, covers::is_test_path, extract, flags, is_module_source, lex,
+        tokens::MAX_TOKEN_BYTES,
     },
     store::Reader,
 };
@@ -117,7 +118,8 @@ pub fn touched(edit: &Edit<'_>) -> Option<Touched> {
 /// Whether an indexed file other than `path` holds `name` anywhere in its
 /// text. A name the index does not keep as one token counts as held.
 pub fn named_elsewhere(reader: &Reader, name: &str, path: &str) -> Result<bool> {
-    if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+    let whole = !name.is_empty() && name.len() <= MAX_TOKEN_BYTES;
+    if !whole || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Ok(true);
     }
     let snapshot = reader.snapshot()?;

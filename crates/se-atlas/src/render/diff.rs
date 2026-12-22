@@ -3,13 +3,15 @@
 //! part is short and bounded, and none of it reads as a caller or a test.
 use super::{
     AtlasResult, Surface, footer,
-    pages::{age, impact_page},
+    pages::{age, fit_impact, impact_page, impact_rows},
 };
 use crate::index::store::now_unix_ms;
 use se_types::{Read, code::*, terminal::preview_line};
 
 /// Most bytes one line of [`diff_scope`] takes, whatever its names' length.
 const LINE_BYTES: usize = 384;
+/// Most items one line of [`diff_scope`] names.
+const LINE_ITEMS: usize = 5;
 /// The longest path or name shown in full.
 const NAME_BYTES: usize = 96;
 /// The longest agent name shown with an edit.
@@ -22,22 +24,53 @@ pub struct Beside<'a> {
     pub co_changed: Option<&'a CoChanged>,
 }
 
+/// The most of a page [`diff_scope`] may take; the rest is for what the diff
+/// reaches.
+fn head_room(max: usize) -> usize {
+    max / 2
+}
+
+/// Trim an impact answer until [`impact_report`] renders it in `max` bytes.
+/// Companions take no room from the walk: once a row of it has to go, they go.
+pub fn fit_report(
+    answer: &mut Answer<Read<Impact>>,
+    diff: Option<&DiffScope>,
+    co_changed: Option<&mut CoChanged>,
+    max: usize,
+) {
+    let rows = |answer: &Answer<Read<Impact>>| match &answer.data {
+        Read::Present { value } => impact_rows(value),
+        Read::Absent { .. } | Read::Unknown { .. } | Read::Unreadable { .. } => 0,
+    };
+    let head = diff.map_or(0, |scope| diff_scope(scope, head_room(max)).len());
+    let found = rows(answer);
+    fit_impact(answer, max.saturating_sub(head));
+    if rows(answer) < found
+        && let Some(co_changed) = co_changed
+    {
+        co_changed.files.clear();
+    }
+}
+
 /// An impact page: what a diff changed, what the target or the diff reaches,
-/// then the files Git history changed along, in whatever room is left.
+/// then the files Git history changed along, in whatever room is left. The
+/// diff's own lines shorten to fit beside an answer [`fit_report`] trimmed.
 pub fn impact_report(
     answer: &Answer<Read<Impact>>,
     beside: Beside<'_>,
     max: usize,
     surface: Surface,
 ) -> AtlasResult<String> {
-    let head = beside.diff.map(diff_scope).unwrap_or_default();
     let targeted = beside
         .diff
         .is_none_or(|scope| !scope.paths.is_empty() && scope.changed_tests.is_empty());
-    let room = max.saturating_sub(head.len());
-    let mut body = impact_page(answer, room, surface, targeted)?;
+    let mut body = impact_page(answer, max, surface, targeted)?;
+    let room = max.saturating_sub(body.len());
+    let head = beside.diff.map_or_else(String::new, |scope| {
+        diff_scope(scope, room.min(head_room(max)))
+    });
     if let Some(found) = beside.co_changed {
-        let section = co_changed(found, room.saturating_sub(body.len()));
+        let section = co_changed(found, room.saturating_sub(head.len()));
         // The page ends with its one-line index state.
         let end = body.len().saturating_sub(footer(&answer.index).len());
         if body.is_char_boundary(end) {
@@ -48,7 +81,7 @@ pub fn impact_report(
 }
 
 /// The companions that fit in `room` bytes under their heading, or nothing.
-pub fn co_changed(found: &CoChanged, room: usize) -> String {
+fn co_changed(found: &CoChanged, room: usize) -> String {
     let mut out = format!(
         "also changed together (Git history{}; not callers or tests):\n",
         if found.history_complete {
@@ -75,10 +108,10 @@ pub fn co_changed(found: &CoChanged, room: usize) -> String {
     out
 }
 
-/// What a diff changed, one line per fact and each line bounded: the paths,
-/// the symbols touched in them, the tests among them and who else edited
-/// what it reaches.
-pub fn diff_scope(scope: &DiffScope) -> String {
+/// What a diff changed in at most `max` bytes, one bounded line per fact: the
+/// paths, the symbols touched in them, the tests among them and who else
+/// edited what it reaches.
+fn diff_scope(scope: &DiffScope, max: usize) -> String {
     let name = |text: &str| preview_line(text, NAME_BYTES, "…");
     let path = |path: &RelativePath| name(path.as_str());
     let paths: Vec<String> = scope.paths.iter().map(path).collect();
@@ -87,17 +120,17 @@ pub fn diff_scope(scope: &DiffScope) -> String {
     } else {
         ""
     };
-    let mut out = bounded(
-        &format!(
+    let mut lines = vec![Line {
+        label: format!(
             "diff against {}: {} changed file{}",
             preview_line(&scope.base, 64, "…"),
             paths.len(),
             if paths.len() == 1 { "" } else { "s" }
         ),
-        " · ",
-        &paths,
-        more,
-    );
+        separator: " · ",
+        items: paths,
+        tail: more,
+    }];
     let symbols: Vec<String> = scope
         .symbols
         .iter()
@@ -155,17 +188,30 @@ pub fn diff_scope(scope: &DiffScope) -> String {
         ("recent edits by others", edits),
     ] {
         if !items.is_empty() {
-            out.push_str(&bounded(label, ": ", &items, ""));
+            lines.push(Line {
+                label: label.to_owned(),
+                separator: ": ",
+                items,
+                tail: "",
+            });
         }
     }
-    out
+    share(&lines, max)
 }
 
-/// `label` and as many of the first items as fit [`LINE_BYTES`], the rest
-/// counted.
-fn bounded(label: &str, separator: &str, items: &[String], tail: &str) -> String {
-    let line = |shown: usize| {
-        let (shown, rest) = items.split_at(shown);
+/// One line of [`diff_scope`]: a label, its items and what follows them.
+struct Line<'a> {
+    label: String,
+    separator: &'a str,
+    items: Vec<String>,
+    tail: &'a str,
+}
+
+impl Line<'_> {
+    /// The line with its first `shown` items, the rest counted.
+    fn show(&self, shown: usize) -> String {
+        let (shown, rest) = self.items.split_at(shown.min(self.items.len()));
+        let separator = self.separator;
         let count = if rest.is_empty() {
             String::new()
         } else if shown.is_empty() {
@@ -174,15 +220,38 @@ fn bounded(label: &str, separator: &str, items: &[String], tail: &str) -> String
             format!(", +{}", rest.len())
         };
         let separator = if shown.is_empty() { "" } else { separator };
-        let tail = match (tail.is_empty(), rest.is_empty()) {
-            (false, true) => format!(",{tail}"),
-            (false, false) | (true, _) => tail.to_owned(),
+        let tail = match (self.tail.is_empty(), rest.is_empty()) {
+            (false, true) => format!(",{}", self.tail),
+            (false, false) | (true, _) => self.tail.to_owned(),
         };
+        let label = &self.label;
         format!("{label}{separator}{}{count}{tail}\n", shown.join(", "))
-    };
-    (0..=items.len().min(5))
-        .rev()
-        .map(line)
-        .find(|text| text.len() <= LINE_BYTES)
-        .unwrap_or_else(|| line(0))
+    }
+}
+
+/// `lines` in at most `max` bytes. Every line first only counts its items, the
+/// last lines left out if even that is too long; then each in turn names one
+/// more item while there is room, so no line's names cost another its count.
+fn share(lines: &[Line<'_>], max: usize) -> String {
+    let mut texts: Vec<String> = lines.iter().map(|line| line.show(0)).collect();
+    let mut used: usize = texts.iter().map(String::len).sum();
+    while used > max
+        && let Some(last) = texts.pop()
+    {
+        used -= last.len();
+    }
+    for shown in 1..=LINE_ITEMS {
+        for (line, text) in lines.iter().zip(&mut texts) {
+            if shown > line.items.len() {
+                continue;
+            }
+            let longer = line.show(shown);
+            let total = used - text.len() + longer.len();
+            if longer.len() <= LINE_BYTES && total <= max {
+                used = total;
+                *text = longer;
+            }
+        }
+    }
+    texts.concat()
 }
