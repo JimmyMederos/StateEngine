@@ -24,6 +24,8 @@ pub struct Fact {
     pub tool: ToolName,
     pub target: Target,
     pub outcome: Outcome,
+    /// The provider's own record time of a completion, when it carries one.
+    pub completed_unix_ms: Option<i64>,
 }
 impl Fact {
     pub fn vendor(&self, session: &SessionId) -> String {
@@ -52,6 +54,7 @@ impl Fact {
             tool: self.tool.clone(),
             target: self.target.clone(),
             outcome: self.outcome.clone(),
+            completed_unix_ms: self.completed_unix_ms,
         };
         // Preserve the whole native range, never a shortened target set.
         if serde_json::to_vec(&observation).map_err(json_error)?.len() > MAX_BYTES {
@@ -127,6 +130,10 @@ pub fn committed(
 }
 fn json_error(_: serde_json::Error) -> SeError {
     SeError::invalid("captured tool", "bounded serializable native facts")
+}
+/// The top-level record time both transcript formats stamp on every line.
+fn recorded_at(line: &serde_json::Value) -> Option<i64> {
+    se_types::code::utc_millis(line.get("timestamp")?.as_str()?)
 }
 fn label(value: Option<&serde_json::Value>, maximum: usize) -> Option<String> {
     value

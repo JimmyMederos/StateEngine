@@ -8,6 +8,7 @@ use super::{
     size, unknown,
 };
 use crate::service::{
+    authorship,
     error::{index_error, sqlite},
     root::Shared,
 };
@@ -247,7 +248,11 @@ fn change(entry: &ChangeEntry, at: Generation) -> Result<Option<CodeChange>> {
         kind,
         baseline_reset: entry.baseline_reset,
         previous_hash: None,
-        author: AuthorHint::Unknown,
+        author: entry
+            .author_json
+            .as_deref()
+            .map_or(AuthorHint::Unknown, authorship::parse),
+        observed_unix_ms: Some(entry.observed_unix_ms),
         dependents: DependentCount {
             count: 0,
             at_generation: at,
@@ -255,6 +260,11 @@ fn change(entry: &ChangeEntry, at: Generation) -> Result<Option<CodeChange>> {
             reason: None,
         },
     }))))
+}
+
+fn attributed(entry: &ChangeEntry) -> bool {
+    let author = entry.author_json.as_deref().map(authorship::parse);
+    author.is_some_and(|author| author.agent().is_some())
 }
 
 /// A summarised change that records an index rebuild, not an edit.
@@ -297,9 +307,9 @@ fn bulk(entry: &ChangeEntry, id: ChangeId) -> Result<Option<BulkChange>> {
     }))
 }
 
-/// The resume digest for one viewer. The store does not attribute edits to
-/// agents, so edits are counted as unattributed rather than shown as
-/// another agent's work; rebuilds and bursts are listed.
+/// The resume digest for one viewer. It lists rebuilds and bursts and counts
+/// edits: attributed ones among the omitted, the rest as unattributed. The
+/// retrieval cursor returns both with their authors.
 pub(crate) fn resume(
     shared: &Shared,
     index: &IndexSummary,
@@ -314,7 +324,7 @@ pub(crate) fn resume(
         index: issued.clone(),
         state: ResumeCodeState::Available,
         items: scan.bulk.into_iter().map(ResumeChange::Bulk).collect(),
-        omitted: (!scan.limited).then_some(scan.omitted_bulk),
+        omitted: (!scan.limited).then_some(scan.omitted),
         unattributed_omitted: Some(scan.unattributed),
         complete: false,
         omitted_since: None,
@@ -386,7 +396,8 @@ struct ResumeScan {
     /// No usable saved cursor, or it predates retained history.
     gap: bool,
     bulk: Vec<BulkChange>,
-    omitted_bulk: u64,
+    /// Bulk changes past the listed ones, and every attributed edit.
+    omitted: u64,
     unattributed: u64,
     limited: bool,
 }
@@ -422,9 +433,11 @@ fn scan_resume(
     };
     let mut select = conn
         .prepare_cached(
-            "SELECT generation, ordinal, kind, path, bulk_json FROM changes
-             WHERE generation > ?1 AND generation <= ?2
-             ORDER BY generation DESC, ordinal DESC LIMIT ?3",
+            "SELECT c.generation, c.ordinal, c.kind, c.path, c.bulk_json, a.hint_json
+             FROM changes c
+             LEFT JOIN authors a ON a.generation = c.generation AND a.ordinal = 0
+             WHERE c.generation > ?1 AND c.generation <= ?2
+             ORDER BY c.generation DESC, c.ordinal DESC LIMIT ?3",
         )
         .map_err(|e| sqlite(&e))?;
     let rows = select
@@ -441,6 +454,7 @@ fn scan_resume(
                 line: None,
                 baseline_reset: false,
                 bulk_json: row.get(4)?,
+                author_json: row.get(5)?,
             })
         })
         .map_err(|e| sqlite(&e))?;
@@ -449,7 +463,7 @@ fn scan_resume(
         published: u64::try_from(published).unwrap_or(0),
         gap,
         bulk: Vec::new(),
-        omitted_bulk: 0,
+        omitted: 0,
         unattributed: 0,
         limited: false,
     };
@@ -464,9 +478,10 @@ fn scan_resume(
         match entry.kind {
             Some(V5Change::Bulk) | None => match bulk(&entry, id)? {
                 Some(change) if scan.bulk.len() < RESUME_BULK => scan.bulk.push(change),
-                Some(_) => scan.omitted_bulk += 1,
+                Some(_) => scan.omitted += 1,
                 None => {}
             },
+            Some(_) if attributed(&entry) => scan.omitted += 1,
             Some(_) => scan.unattributed += 1,
         }
     }

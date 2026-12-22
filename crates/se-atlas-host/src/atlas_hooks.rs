@@ -8,8 +8,8 @@ use crate::{
     atlas_runtime::{read_port::AtlasOwnerPort, record_fence::RecordFeedTicket},
 };
 use se_core::ops::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
-use se_store::{Admission, Scope, Snapshot};
-use se_types::{Result, code::*};
+use se_store::{Actor, Admission, Scope, Snapshot};
+use se_types::{AgentId, Result, code::*};
 
 pub fn owner_augment<R: Snapshot>(
     owner: &AtlasOwnerPort,
@@ -17,6 +17,23 @@ pub fn owner_augment<R: Snapshot>(
     input: &AtlasAugment,
     read: &mut R,
     admission: &Admission,
+) -> Result<AtlasHookOutput> {
+    let editor = match &admission.actor {
+        Actor::Agent(agent) => Some(agent),
+        Actor::Human(_) | Actor::Guest | Actor::Remote(_) | Actor::Chief(_) => None,
+    };
+    owner_augment_for(owner, ticket, input, read, admission, editor)
+}
+
+/// [`owner_augment`] for a call made by `editor`, which the host has proved.
+/// An adopted session reads as the owner, so its agent is named here.
+pub fn owner_augment_for<R: Snapshot>(
+    owner: &AtlasOwnerPort,
+    ticket: Option<RecordFeedTicket>,
+    input: &AtlasAugment,
+    read: &mut R,
+    admission: &Admission,
+    editor: Option<&AgentId>,
 ) -> Result<AtlasHookOutput> {
     let Some(end) = input
         .deadline
@@ -26,7 +43,7 @@ pub fn owner_augment<R: Snapshot>(
     };
     // An uncertain index/authority/IO/deadline is no augmentation, never a block.
     // Public Atlas operations retain these errors; this private hint is optional.
-    let text = augment_v5(owner, ticket, input, read, admission, end)
+    let text = augment_v5(owner, ticket, input, read, admission, editor, end)
         .ok()
         .flatten();
     Ok(AtlasHookOutput {
@@ -47,6 +64,7 @@ fn augment_v5<R: Snapshot>(
     input: &AtlasAugment,
     read: &mut R,
     admission: &Admission,
+    editor: Option<&AgentId>,
     end: std::time::Instant,
 ) -> Result<Option<String>> {
     let Scope::Project(project) = &admission.scope else {
@@ -54,6 +72,14 @@ fn augment_v5<R: Snapshot>(
     };
     let root = input.root.as_ref();
     request_project(owner, read, project, root)?;
+    if let (AtlasHookTarget::Edit(path), Some(editor)) = (&input.target, editor) {
+        let engine = owner.engine(project, root)?;
+        if let Some(path) = relative(&engine, &path.to_local()?) {
+            // An unreadable name leaves the agent's ID to speak for it.
+            let name = crate::records::author_name(read, editor).unwrap_or(None);
+            engine.expect_edit(&path, editor, name)?;
+        }
+    }
     let summary = owner.summary(project, root)?;
     if !readable(&summary) || matches!(summary.state, IndexState::ColdIndexing { .. }) {
         return Ok(None);
@@ -61,7 +87,7 @@ fn augment_v5<R: Snapshot>(
     // A mention count from a feed that lags core would be a guess.
     let counted = owner.records.is_root_current(project, &summary, ticket)?;
     let engine = owner.engine(project, root)?;
-    let hook = HookRead::new(principal(admission)?, end);
+    let hook = HookRead::new(principal(admission)?, end).for_editor(editor.cloned());
     match &input.target {
         AtlasHookTarget::Symbol(name) => symbol(&engine, name.as_str(), counted, &hook),
         AtlasHookTarget::File(path) => outline(&engine, &path.to_local()?, counted, &hook),
@@ -69,10 +95,12 @@ fn augment_v5<R: Snapshot>(
             let Some(relative) = relative(&engine, &path.to_local()?) else {
                 return Ok(None);
             };
-            let Some(found) = engine.hook_edit(&relative, &hook)? else {
+            let now = edit::now_ms();
+            let recent = now.map(|now| now.saturating_sub(edit::RECENT_MS));
+            let Some(found) = engine.hook_edit(&relative, recent, &hook)? else {
                 return Ok(None);
             };
-            Ok(edit::heads_up(&found, counted, edit::now_ms()).and_then(|t| encode(&t)))
+            Ok(edit::heads_up(&found, counted, now).and_then(|t| encode(&t)))
         }
     }
 }
@@ -145,8 +173,10 @@ fn relative(engine: &Root, path: &std::path::Path) -> Option<String> {
     if is_directory_spelling(path) {
         return None;
     }
-    let relative = path.strip_prefix(&engine.spec().source).ok()?.to_str()?;
-    Some(relative.replace(std::path::MAIN_SEPARATOR, "/"))
+    let relative = path.strip_prefix(&engine.spec().source).ok()?;
+    // Rejoined from its components, `a/./b` and `a//b` are the indexed `a/b`.
+    let parts: Option<Vec<&str>> = relative.iter().map(std::ffi::OsStr::to_str).collect();
+    Some(parts?.join("/"))
 }
 fn outline(
     engine: &Root,

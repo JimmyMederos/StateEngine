@@ -103,6 +103,8 @@ pub(super) fn canonicalize_tool<R: Snapshot>(
     tool.session = original_session;
     tool.source = original_tool.source;
     tool.position = original_tool.position.clone();
+    // A copied rollout may restamp its lines; the original event keeps its time.
+    tool.completed_unix_ms = original_tool.completed_unix_ms;
     if matches!(
         tool.target,
         super::super::transcript::tool::Target::Unknown(_)

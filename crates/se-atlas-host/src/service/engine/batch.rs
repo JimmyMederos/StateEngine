@@ -1,6 +1,7 @@
 //! Applying dirty paths, reconciling lost changes, and scheduling recovery.
 use super::{DEBOUNCE, Engine, FailedOp, IDLE_TICK, UNWATCHED_RECONCILE, set_phase, settle_phase};
 use crate::service::{
+    authorship,
     dirty::{Change, DirtyPath},
     ignores, reconcile,
     settle::Phase,
@@ -104,7 +105,10 @@ impl Engine<'_> {
                 self.forget(path);
             } else {
                 match op {
-                    FailedOp::Forget | FailedOp::Index => self.index(path),
+                    // When the file changed is unknown, so nobody is named.
+                    FailedOp::Forget | FailedOp::Index => {
+                        self.index(path);
+                    }
                 }
             }
         }
@@ -240,7 +244,13 @@ impl Engine<'_> {
             self.forget(&path.path);
             return;
         }
-        self.index(&path.path);
+        let recorded = self.index(&path.path);
+        // The change is stored either way; without its row it reads as
+        // unattributed, which is what is then known.
+        if let Err(error) = authorship::settle(self.shared, self.store.connection(), path, recorded)
+        {
+            crate::service::report("An edit stays unattributed", &error);
+        }
     }
 }
 

@@ -409,6 +409,7 @@ fn capture_tool_actions(
             tool: ToolName::Known(name.into()),
             target,
             outcome,
+            completed_unix_ms: None,
         });
         for event in &mut batch.events {
             event.header.door = Door::Hook;

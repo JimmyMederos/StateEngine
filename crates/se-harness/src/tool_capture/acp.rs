@@ -73,6 +73,7 @@ pub fn facts(update: &Value, request: u64, cwd: &str) -> Result<Vec<Fact>> {
             tool: ToolName::Unknown(UnknownReason::UnsupportedShape),
             target: target.clone(),
             outcome,
+            completed_unix_ms: None,
         })
         .collect())
 }

@@ -274,8 +274,10 @@ symbol name, tried in that order, such as "src/auth.rs" or "authenticate". It re
 a symbol's signature and first lines (or the definitions to choose from), the defining
 file's declarations (for a symbol, the ones next to it; section outline lists all),
 callers and other references, dependents within two hops with possible covering tests
-and linked records, and the changes Atlas indexed in that file in the last seven days,
-which are not attributed to an agent. Each section keeps its own coverage and continuation, and says why when
+and linked records, and the changes Atlas indexed in that file in the last seven days.
+A change names an agent only when StateEngine witnessed the edit, from its edit hook or
+its Claude Code or Codex transcript; manual, shell, Git, ACP and Pi edits, and edits two
+agents were making at once, stay unattributed. Each section keeps its own coverage and continuation, and says why when
 the target has no single defining file; section plus its more: cursor continues one. Use se schema atlas.inspect for
 its complete grammar. root selects a registered worktree when a project has several;
 copy its ID from results. File paths are relative to that registered root.

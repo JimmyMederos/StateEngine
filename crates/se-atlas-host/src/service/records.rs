@@ -3,11 +3,15 @@
 //! touches carry `restricted_record`, so queries never count it for a viewer
 //! core has not checked. Bodies are tokenized into a contentless index and
 //! then dropped; no plaintext body is stored.
-use crate::service::{error::sqlite, root::FeedReceipt};
+use crate::service::{
+    authorship,
+    error::sqlite,
+    root::{FeedReceipt, Shared},
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use se_types::code::AtlasText as _;
 use se_types::{
-    EventId, ProjectId, Result, SeError,
+    EventId, Result, SeError,
     code::{
         FeedRecord, GitObjectId, MentionTarget, QueryText, RecordFeed, RecordFeedChange, RecordKey,
         RecordKind, RecordVisibility, RelativePath,
@@ -42,13 +46,9 @@ pub(crate) fn state(conn: &Connection) -> Result<(Option<EventId>, bool)> {
     }
 }
 
-pub(crate) fn apply(
-    conn: &Connection,
-    project: &ProjectId,
-    feed: &RecordFeed,
-) -> Result<FeedReceipt> {
+pub(crate) fn apply(conn: &Connection, shared: &Shared, feed: &RecordFeed) -> Result<FeedReceipt> {
     feed.validate()?;
-    if &feed.project != project {
+    if feed.project != shared.spec.project {
         return Err(SeError::invalid(
             "Atlas record feed",
             "a feed of this worktree's project",
@@ -74,13 +74,14 @@ pub(crate) fn apply(
             },
         )));
     }
-    let run = || -> rusqlite::Result<FeedReceipt> {
-        let tx = conn.unchecked_transaction()?;
+    let run = || -> Result<FeedReceipt> {
+        let tx = conn.unchecked_transaction().map_err(|e| sqlite(&e))?;
         let mut degraded = was_degraded;
         for change in &feed.changes {
             match change {
-                RecordFeedChange::Remove { key, .. } => remove(&tx, key)?,
-                RecordFeedChange::Upsert(record) => upsert(&tx, record)?,
+                RecordFeedChange::Remove { key, .. } => remove(&tx, key).map_err(|e| sqlite(&e))?,
+                RecordFeedChange::Upsert(record) => upsert(&tx, record).map_err(|e| sqlite(&e))?,
+                RecordFeedChange::Edited(edit) => authorship::claim(shared, &tx, edit)?,
                 RecordFeedChange::Skipped(_) => degraded = true,
             }
         }
@@ -89,14 +90,15 @@ pub(crate) fn apply(
              ON CONFLICT(singleton) DO UPDATE SET last_event=excluded.last_event,
              degraded=MAX(record_feed.degraded, excluded.degraded)",
             params![feed.through.as_str(), i64::from(degraded)],
-        )?;
-        tx.commit()?;
+        )
+        .map_err(|e| sqlite(&e))?;
+        tx.commit().map_err(|e| sqlite(&e))?;
         Ok(FeedReceipt {
             changed: u32::try_from(feed.changes.len()).unwrap_or(u32::MAX),
             complete: feed.complete && !degraded,
         })
     };
-    run().map_err(|e| sqlite(&e))
+    run()
 }
 
 fn remove(tx: &Transaction<'_>, key: &RecordKey) -> rusqlite::Result<()> {

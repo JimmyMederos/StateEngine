@@ -7,13 +7,12 @@ mod read;
 pub mod records;
 mod roots;
 use crate::host::AtlasHost;
-use crate::service::{Root, RootSpec};
+use crate::service::{Root, RootSpec, report};
 use se_core::store_error::store_error;
 use se_store::{Actor, Admission, Scope, Snapshot};
 use se_types::{HumanId, ProjectId, Result, SeError, code::RootId};
 use std::{
     any::Any,
-    io::Write as _,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -150,11 +149,6 @@ impl Service {
             .filter_map(|registered| registered.root.clone())
             .collect())
     }
-}
-
-/// Best-effort: a detached host's closed stderr drops the line, never panics.
-fn report(context: &str, error: &dyn std::fmt::Display) {
-    let _ = writeln!(std::io::stderr(), "{context}: {error}");
 }
 
 fn busy() -> SeError {

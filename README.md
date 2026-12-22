@@ -155,9 +155,9 @@ Managed Claude Code, Codex, and ACP sessions get StateEngine's MCP tool catalogu
 
 Instead of burning context tokens grepping and loading entire files, your agent queries a pure-Rust incremental code index that runs locally on Linux, macOS, and Windows:
 
-- **One-call pre-edit dossier (`stateengine_atlas_inspect`):** Given a path, `path:line`, or symbol name, returns declarations, callers and references, dependents within two hops, likely covering tests, the changes Atlas indexed in that file in the last seven days, and linked project mail.
+- **One-call pre-edit dossier (`stateengine_atlas_inspect`):** Given a path, `path:line`, or symbol name, returns declarations, callers and references, dependents within two hops, likely covering tests, the changes Atlas indexed in that file in the last seven days with the agent behind each edit it witnessed, and linked project mail.
 - **Compact pointers, not file dumps:** Returns file paths, line ranges, and verified byte sizes so the agent reads only the slice it needs.
-- **Automatic repo map & pre-edit hooks:** Resume context embeds a compact map of key files and declarations. In Claude Code and Codex (managed or adopted), pre-search and pre-read hooks automatically surface confident Atlas hints within a strict deadline (75 ms, or 100 ms on Windows) and never block tool calls.
+- **Automatic repo map & pre-edit hooks:** Resume context embeds a compact map of key files and declarations. In Claude Code and Codex (managed or adopted), pre-search, pre-read and pre-edit hooks automatically surface confident Atlas hints within a strict deadline (75 ms, or 100 ms on Windows) and never block tool calls. Before an edit, the hint says which other agent just edited the same file.
 - **19 languages out of the box:** Rust, TypeScript, JavaScript, Python, Go, C, C++, Java, C#, Kotlin, Zig, Shell, SQL, Markdown, TOML, YAML, JSON, Makefile, and Dockerfile (with text indexing for everything else).
 
 <details>

@@ -32,6 +32,12 @@ fn store_unreadable(reason: String) -> SeError {
     }))
 }
 
+/// Best-effort: a detached host's closed stderr drops the line, never panics.
+pub(crate) fn report(context: &str, error: &dyn std::fmt::Display) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{context}: {error}");
+}
+
 pub fn poisoned(what: &str) -> SeError {
     SeError::new(Detail::SourceUnreadable(details::SourceUnreadable {
         subject: format!("the Atlas {what}"),

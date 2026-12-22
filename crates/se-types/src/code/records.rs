@@ -155,9 +155,44 @@ impl FeedRecord {
         Ok(())
     }
 }
+/// The longest agent name kept with an attributed change, in bytes.
+pub const MAX_AUTHOR_NAME: usize = 160;
+
+/// One committed provider edit, as evidence for who changed its files. Its
+/// private record stays restricted; project members learn only that this
+/// agent edited these files, never the event's content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CapturedEdit {
+    pub project: ProjectId,
+    pub agent: AgentId,
+    pub name: Option<String>,
+    pub evidence: EventId,
+    /// The provider's own completion time. Capture may commit much later.
+    pub completed_unix_ms: i64,
+    pub paths: Vec<RelativePath>,
+}
+impl CapturedEdit {
+    fn validate(&self) -> Result<()> {
+        if self.paths.is_empty()
+            || self.paths.len() > 16
+            || self
+                .name
+                .as_ref()
+                .is_some_and(|name| name.len() > MAX_AUTHOR_NAME)
+        {
+            return Err(SeError::invalid(
+                "Atlas captured edit",
+                "1..16 repository paths and an agent name of at most 160 bytes",
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug)]
 pub enum RecordFeedChange {
     Upsert(FeedRecord),
+    /// Evidence for the author of an indexed change; it stores no record.
+    Edited(CapturedEdit),
     /// Deletion is a committed core fact, never inferred from a failed read.
     Remove {
         project: ProjectId,
@@ -203,12 +238,17 @@ impl RecordFeed {
                         + record.pointer.key.as_str().len()
                         + record.pointer.source_event.as_str().len();
                 }
-                RecordFeedChange::Remove { project, .. } | RecordFeedChange::Skipped(project)
-                    if project != &self.project =>
-                {
-                    return Err(project_err());
+                RecordFeedChange::Edited(edit) => {
+                    edit.validate()?;
+                    if edit.project != self.project {
+                        return Err(project_err());
+                    }
                 }
-                _ => (),
+                RecordFeedChange::Remove { project, .. } | RecordFeedChange::Skipped(project) => {
+                    if project != &self.project {
+                        return Err(project_err());
+                    }
+                }
             }
         }
         if bytes > 65536 || metadata > 32768 {

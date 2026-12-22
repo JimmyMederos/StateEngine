@@ -62,7 +62,8 @@ impl HostedRouter {
         self.check_open()?;
         let NativeCall { input, provider } = call;
         if input.action == Action::Context {
-            return self.adopted_context(input, deadline).await;
+            let identity = observed_identity(&input, &provider, self.execution.generation)?;
+            return self.adopted_context(input, identity.agent, deadline).await;
         }
         let identity = observed_identity(&input, &provider, self.execution.generation)?;
         let _serial = if input.action == Action::Mail {

@@ -2,19 +2,21 @@
 //! stood when the query began, taken together with the dirty paths the
 //! answer overlays; the host decides beforehand whether the root can answer.
 use crate::service::{
+    RecentEdit, authorship,
     error::index_error,
     reconcile,
     root::Root,
     wire::{find, history, nav, outline},
 };
 use se_atlas::query::{Answer as Found, Resolved, Target, hooks::hooks, outline::OutlineRequest};
+use se_types::code::AtlasText as _;
 use se_types::{
-    EventId, Page, Read, Result,
+    AgentId, EventId, Page, Read, Result,
     code::{
         Answer, AtlasActor, AtlasPrincipal, AtlasTarget, ChangesQuery, CodeChange, CoverageReason,
         FindQuery, Impact, ImpactQuery, IndexState, Outline, OutlineQuery, QueryText, RecordHit,
-        RecordPointer, ReferenceHit, RefsQuery, RepoHub, RepoMap, ResumeCode, ResumeRequest,
-        SearchResults,
+        RecordPointer, ReferenceHit, RefsQuery, RelativePath, RepoHub, RepoMap, ResumeCode,
+        ResumeRequest, SearchResults,
     },
 };
 use std::time::Instant;
@@ -56,13 +58,24 @@ pub struct HookSymbol {
 pub struct HookRead {
     /// Restricted records count toward mentions only where it may read them.
     viewer: AtlasPrincipal,
+    /// The agent about to edit, whose own edits are no news to it.
+    editor: Option<AgentId>,
     /// Store reads are interrupted, and lock waits cut short, here.
     deadline: Instant,
 }
 
 impl HookRead {
     pub fn new(viewer: AtlasPrincipal, deadline: Instant) -> Self {
-        Self { viewer, deadline }
+        Self {
+            viewer,
+            editor: None,
+            deadline,
+        }
+    }
+
+    /// Read on behalf of `editor`, who may differ from the admitted viewer.
+    pub(crate) fn for_editor(self, editor: Option<AgentId>) -> Self {
+        Self { editor, ..self }
     }
 }
 
@@ -87,8 +100,10 @@ pub(crate) struct HookEdit {
     pub(crate) test_total: usize,
     /// Message records the viewer may read that mention it.
     pub(crate) message_mentions: usize,
-    /// Authorized touches by anyone but the viewer, newest first: the
-    /// actor's name and when, in Unix milliseconds.
+    /// Witnessed edits of this file by other agents, newest first.
+    pub(crate) edits: Vec<RecentEdit>,
+    /// Authorized touches by anyone but the viewer and the agents in `edits`,
+    /// newest first: the actor's name and when, in Unix milliseconds.
     pub(crate) others: Vec<(String, i64)>,
 }
 
@@ -238,9 +253,32 @@ impl Root {
         })
     }
 
-    /// What an edit to an indexed file reaches, or `None` for an unknown,
-    /// replaced, or non-exact file.
-    pub(crate) fn hook_edit(&self, path: &str, hook: &HookRead) -> Result<Option<HookEdit>> {
+    /// Note that `agent` is about to edit `path`. It names an author only if
+    /// the file then really changes; a private or excluded path is not noted.
+    pub(crate) fn expect_edit(
+        &self,
+        path: &str,
+        agent: &AgentId,
+        name: Option<String>,
+    ) -> Result<()> {
+        let Ok(path) = RelativePath::new(path) else {
+            return Ok(());
+        };
+        if crate::service::classify(path.as_str()) != crate::service::Reported::Source {
+            return Ok(());
+        }
+        authorship::expect(&self.shared, path.as_str(), agent, name)
+    }
+
+    /// What an edit to an indexed file reaches and who else edited it since
+    /// `recent` (Unix milliseconds; `None` leaves edits out), or `None` for an
+    /// unknown, replaced, or non-exact file.
+    pub(crate) fn hook_edit(
+        &self,
+        path: &str,
+        recent: Option<i64>,
+        hook: &HookRead,
+    ) -> Result<Option<HookEdit>> {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
@@ -262,6 +300,21 @@ impl Root {
                 if file.path != path {
                     return Ok(None);
                 }
+                let editor = hook.editor.as_ref();
+                let edits = match recent {
+                    Some(since) => {
+                        authorship::recent(reader.connection(), &file.path, since, editor)?
+                    }
+                    None => Vec::new(),
+                };
+                let named = |principal: &AtlasPrincipal| match principal {
+                    AtlasPrincipal::Agent(agent) => {
+                        editor == Some(agent) || edits.iter().any(|edit| edit.agent == *agent)
+                    }
+                    AtlasPrincipal::Human(_)
+                    | AtlasPrincipal::Guest
+                    | AtlasPrincipal::Remote(_) => false,
+                };
                 let mut others: Vec<(String, i64)> =
                     found
                         .activity
@@ -272,7 +325,8 @@ impl Root {
                         }))
                         .filter_map(|(raw, at)| {
                             let actor: AtlasActor = serde_json::from_str(raw).ok()?;
-                            (actor.principal != hook.viewer).then_some((actor.name, at))
+                            (actor.principal != hook.viewer && !named(&actor.principal))
+                                .then_some((actor.name, at))
                         })
                         .collect();
                 others.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -284,6 +338,7 @@ impl Root {
                     test_total: found.tests.items.len() + found.tests.more,
                     tests: found.tests.items.iter().map(|t| t.path.clone()).collect(),
                     message_mentions: found.message_mentions,
+                    edits,
                     others,
                 }))
             })

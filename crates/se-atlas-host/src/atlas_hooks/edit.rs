@@ -1,5 +1,5 @@
-//! The one-line heads-up before a file changes: who else touched it lately,
-//! linked messages, what imports it and which tests cover it. It says nothing
+//! The one-line heads-up before a file changes: who else edited it lately, as
+//! witnessed by the index, who else touched it in a readable record, linked messages, what imports it and which tests cover it. It says nothing
 //! when none of these apply, so an edit with no reach costs no context.
 use crate::service::HookEdit;
 use se_types::terminal::preview_line;
@@ -7,7 +7,7 @@ use se_types::terminal::preview_line;
 /// The most a heads-up says, in UTF-8 bytes: strictly under 300.
 pub(super) const MAX_BYTES: usize = 299;
 /// How long another actor's touch counts as current activity.
-const RECENT_MS: i64 = 30 * 60 * 1000;
+pub(super) const RECENT_MS: i64 = 30 * 60 * 1000;
 /// Names listed per clause; the counts carry the rest.
 const EXAMPLES: usize = 2;
 /// The longest a single path or name may run before it is cut.
@@ -27,6 +27,20 @@ pub(super) fn now_ms() -> Option<i64> {
 pub(super) fn heads_up(found: &HookEdit, counted: bool, now: Option<i64>) -> Option<String> {
     let name = |value: &str| preview_line(value, NAME_BYTES, "…");
     let mut clauses = Vec::new();
+    // Witnessed edits come from the index itself, so a lagging record feed
+    // never hides them.
+    let edits: Vec<String> = found
+        .edits
+        .iter()
+        .filter_map(|edit| {
+            let age = now?.saturating_sub(edit.at_unix_ms).max(0);
+            (age <= RECENT_MS).then(|| format!("{} edited {}m ago", name(&edit.name), age / 60_000))
+        })
+        .take(EXAMPLES)
+        .collect();
+    if !edits.is_empty() {
+        clauses.push(format!("recent: {}", edits.join(", ")));
+    }
     // A lagging record feed hides both record activity and linked messages;
     // an unread clock hides activity rather than guessing its age.
     if counted {

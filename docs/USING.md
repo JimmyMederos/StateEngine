@@ -149,7 +149,7 @@ Agents get four Atlas tools. `stateengine_atlas_inspect` takes one target before
 edit and returns, in one call, the definition with its signature and first lines,
 callers and other references, dependents within two hops with possible covering
 tests and linked records, and the changes Atlas indexed in that file in the last
-seven days (not attributed to an agent). A file target lists its declarations; a
+seven days, with the agent and age of each edit StateEngine witnessed. A file target lists its declarations; a
 symbol lists the declarations next to it, and `section: "outline"` returns them all.
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `stateengine_atlas_find` locates symbols, paths and live source text by query; project
@@ -166,7 +166,21 @@ the files most others import. From a shell, `se atlas inspect TARGET`,
 tree changed against BASE (default `HEAD`). They start the host if it is not
 running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
 `--since` with a duration (`10m`), an ISO UTC time, a commit SHA, a cursor or Unix
-milliseconds.
+milliseconds, and `--in PATH` for one file's history.
+
+A change reads `edited by NAME 6m ago` only when StateEngine witnessed that agent's edit:
+
+- its edit hook named the file and the file then changed within 30 seconds, or
+- its Claude Code or Codex transcript records a successful edit of the file at the time
+  the change was seen.
+
+Everything else reads `unattributed`: your own edits, `git checkout`, files changed by a
+shell command, ACP and Pi agents' edits, an edit approved more than 30 seconds after its
+hook with no transcript to match, and any change that two agents were about to make at
+once. An edit that was refused or never made the file change is not listed at all. The
+match is by file and time, so a change made by hand within seconds of an agent's edit of
+the same file can carry that agent's name. Everyone in the project sees who edited a
+file; the captured edit record itself stays private to its agent and the Owner.
 Answers are compact pointers: a line range and byte count show how much source a target
 contains before you read it. JSON retains the full span and byte offsets. An extent
 that was not measured shows no byte count; stale revisions stay labelled.
@@ -179,9 +193,11 @@ resume. `se resume` in an agent session shows it when a host is running.
 
 Launched agents are told to inspect a file or symbol with Atlas before editing it. With `hooks = true`
 in `[atlas]` (the default), managed Claude Code and Codex sessions, and sessions first
-adopted with `se init --adopt`, run a hook before a search or single-file read. When
-Atlas has a confident answer for that lookup, the agent receives a few lines of indexed
-context first. ACP protocol agents don't get this hook; re-run `se init --adopt`
+adopted with `se init --adopt`, run a hook before a search, single-file read or
+single-file edit. When Atlas has a confident answer for that lookup, the agent receives a
+few lines of indexed context first. Before an edit that is one line under 300 bytes: which
+other agents edited the file in the last 30 minutes (`recent: NAME edited 6m ago`), linked
+messages, importers and covering tests. ACP protocol agents don't get this hook; re-run `se init --adopt`
 on an existing adoption to add it. A hook with no confident answer within its deadline
 (75 ms, or 100 ms on Windows) adds nothing and never blocks the tool call. Set
 `hooks = false` to turn this off.

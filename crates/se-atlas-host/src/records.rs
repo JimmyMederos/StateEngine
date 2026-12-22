@@ -227,30 +227,40 @@ impl<'a, R: Snapshot> RecordAccess<'a, R> {
                 });
             }
         };
-        let actor = match visible(self.read.principal(header.actor.clone()))? {
-            Read::Present { value } => {
-                let name = match value.current.body {
-                    EventBody::PrincipalRegistered { name, .. }
-                    | EventBody::PrincipalRenamed { name, .. } => name,
-                    _ => {
-                        return Err(scope::unreadable(
-                            "Atlas record actor",
-                            "principal metadata has an unexpected event kind",
-                        ));
-                    }
-                };
-                Some(AtlasActor { principal, name })
-            }
-            Read::Absent { .. } => None,
-            Read::Unknown { what } => return Err(scope::unreadable("Atlas record actor", &what)),
-            Read::Unreadable { source, reason, .. } => {
-                return Err(scope::unreadable(&source, &reason));
-            }
-        };
+        let actor = principal_name(self.read, header.actor.clone())?
+            .map(|name| AtlasActor { principal, name });
         Ok(Read::Present {
             value: Document { actor, at, body },
         })
     }
+}
+/// The registered name of a principal this snapshot may see.
+fn principal_name<R: Snapshot>(read: &mut R, actor: Actor) -> Result<Option<String>> {
+    match visible(read.principal(actor))? {
+        Read::Present { value } => match value.current.body {
+            EventBody::PrincipalRegistered { name, .. }
+            | EventBody::PrincipalRenamed { name, .. } => Ok(Some(name)),
+            _ => Err(scope::unreadable(
+                "Atlas record actor",
+                "principal metadata has an unexpected event kind",
+            )),
+        },
+        Read::Absent { .. } => Ok(None),
+        Read::Unknown { what } => Err(scope::unreadable("Atlas record actor", &what)),
+        Read::Unreadable { source, reason, .. } => Err(scope::unreadable(&source, &reason)),
+    }
+}
+/// An agent's name as an attributed change keeps it, cut to what the index
+/// stores. `None` leaves the agent's ID to speak for it.
+pub(crate) fn author_name<R: Snapshot>(
+    read: &mut R,
+    agent: &se_types::AgentId,
+) -> Result<Option<String>> {
+    let mut name = principal_name(read, Actor::Agent(agent.clone()))?;
+    if let Some(name) = &mut name {
+        name.truncate(name.floor_char_boundary(MAX_AUTHOR_NAME));
+    }
+    Ok(name)
 }
 struct Document {
     actor: Option<AtlasActor>,

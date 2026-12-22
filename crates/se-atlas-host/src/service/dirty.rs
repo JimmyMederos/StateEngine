@@ -5,7 +5,7 @@
 //! The set is bounded. Past [`MAX_DIRTY`] paths it stops listing and marks
 //! itself overflowed: queries then report the index as updating, and the
 //! writer reconciles the whole tree by file stats instead of path by path.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
 
 /// Paths listed before the set overflows.
 pub const MAX_DIRTY: usize = 256;
@@ -24,6 +24,8 @@ pub struct DirtyPath {
     pub change: Change,
     /// Bumped on every mark, so a commit settles only the version it read.
     pub serial: u64,
+    /// When the oldest change still waiting here was first reported.
+    pub since: Instant,
 }
 
 /// A token from [`DirtySet::begin_reconcile`].
@@ -32,7 +34,7 @@ pub struct ReconcileToken(u64);
 
 #[derive(Debug, Default)]
 pub struct DirtySet {
-    entries: BTreeMap<String, (Change, u64)>,
+    entries: BTreeMap<String, (Change, u64, Instant)>,
     serial: u64,
     /// Marks dropped since the set overflowed; zero when it has not.
     dropped: u64,
@@ -44,14 +46,15 @@ impl DirtySet {
     pub fn mark(&mut self, path: &str, change: Change) -> bool {
         self.serial += 1;
         if let Some(entry) = self.entries.get_mut(path) {
-            *entry = (change, self.serial);
+            (entry.0, entry.1) = (change, self.serial);
             return true;
         }
         if self.dropped > 0 || self.entries.len() >= MAX_DIRTY {
             self.dropped += 1;
             return false;
         }
-        self.entries.insert(path.to_owned(), (change, self.serial));
+        self.entries
+            .insert(path.to_owned(), (change, self.serial, Instant::now()));
         true
     }
 
@@ -71,6 +74,11 @@ impl DirtySet {
         self.dropped > 0
     }
 
+    /// Whether a change to `path` may still await its commit.
+    pub fn holds(&self, path: &str) -> bool {
+        self.overflowed() || self.entries.contains_key(path)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -83,10 +91,11 @@ impl DirtySet {
     pub fn snapshot(&self) -> Vec<DirtyPath> {
         self.entries
             .iter()
-            .map(|(path, (change, serial))| DirtyPath {
+            .map(|(path, (change, serial, since))| DirtyPath {
                 path: path.clone(),
                 change: *change,
                 serial: *serial,
+                since: *since,
             })
             .collect()
     }
@@ -97,7 +106,7 @@ impl DirtySet {
         if self
             .entries
             .get(path)
-            .is_some_and(|(_, current)| *current == serial)
+            .is_some_and(|(_, current, _)| *current == serial)
         {
             self.entries.remove(path);
         }

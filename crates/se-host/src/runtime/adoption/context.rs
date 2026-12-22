@@ -1,6 +1,7 @@
 //! Atlas context for an adopted provider's tool call. Admission has already
 //! proved the registered provider and its conversation; this reads the index
-//! for that registered project only and observes or commits nothing.
+//! for that registered project only and commits nothing. An edit also notes in
+//! memory which observed agent is about to make it.
 use super::*;
 use se_core::ops::{AtlasAugment, atlas_hook::HOOK_HOST_BUDGET};
 use std::sync::Arc;
@@ -9,6 +10,7 @@ impl HostedRouter {
     pub(super) async fn adopted_context(
         &self,
         input: crate::adoption::Input,
+        editor: se_types::AgentId,
         deadline: &Deadline,
     ) -> Result<crate::OperationOutput> {
         let target = input
@@ -30,7 +32,14 @@ impl HostedRouter {
         let atlas = Arc::clone(&self.execution.atlas);
         let output = self
             .adoption_read(owner, deadline, move |_, cx| {
-                crate::atlas_hooks::owner_augment(&atlas, ticket, &augment, cx.read, cx.admission)
+                crate::atlas_hooks::owner_augment_for(
+                    &atlas,
+                    ticket,
+                    &augment,
+                    cx.read,
+                    cx.admission,
+                    Some(&editor),
+                )
             })
             .await?;
         Ok(crate::OperationOutput {
