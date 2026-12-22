@@ -266,6 +266,8 @@ pub(super) struct Cleanup {
 
 pub(super) struct Work {
     pub one_shot_exit: OneShotExit,
+    /// The temporary agent's worktree as its committed completion reported it.
+    pub worktree: Option<se_core::ops::delegate::DelegateWorktreeReport>,
     pub meta: LifecycleMetadata,
     pub admission: Admission,
     #[cfg(feature = "remote")]
@@ -312,6 +314,7 @@ impl Work {
         cleanup_admission.session = None;
         Self {
             one_shot_exit: OneShotExit::Natural,
+            worktree: None,
             meta,
             admission,
             #[cfg(feature = "remote")]

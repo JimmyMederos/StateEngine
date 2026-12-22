@@ -82,14 +82,14 @@ fn refuse_retired_or_expired(
             "original agent registration is unavailable",
         ));
     };
-    let ephemeral = *ephemeral;
+    let ephemeral = ephemeral.clone();
     if replayed {
         return Ok(ephemeral);
     }
     if control.retired {
         return Err(retired_agent_refusal("agent.launch"));
     }
-    let lifetime = match ephemeral {
+    let lifetime = match &ephemeral {
         Some(spec) => {
             Some(delegation_ttl.map_or(spec.ttl_seconds, |limit| spec.ttl_seconds.min(limit)))
         }
@@ -118,7 +118,7 @@ fn refuse_retired_or_expired(
 
 fn recheck_delegated_launch(
     actor: &Actor,
-    ephemeral: Option<se_store::EphemeralSpec>,
+    ephemeral: Option<&se_store::EphemeralSpec>,
     profile: &se_store::Profile,
     configuration: &ConfigFile,
 ) -> Result<()> {
@@ -182,28 +182,24 @@ pub fn launch<R: Snapshot>(
     let delegation_ttl = matches!(cx.admission.actor, Actor::Agent(_))
         .then(|| configuration.delegation.ttl_seconds());
     let ephemeral = refuse_retired_or_expired(kernel, &control, replayed, delegation_ttl)?;
-    let name = match &control.principal.current.body {
-        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
-            name.clone()
-        }
-        _ => {
-            return Err(scope::unreadable(
-                "launch target",
-                "principal projection has the wrong event kind",
-            ));
-        }
-    };
+    let name = current_name(&control)?;
     let saved = scope::require_present(
         control.profile.clone(),
         "saved launch profile",
         "Save a profile for this agent before launching it.",
     )?;
     let profile_revision = saved.revision;
-    let (id, owner, project_name, cwd, workspace) = project_facts(kernel, cx)?;
+    let (id, owner, project_name, root, workspace) = project_facts(kernel, cx)?;
+    let cwd = working_folder(ephemeral.as_ref(), root);
     let owner_seat = launches_owner_seat(configuration, &control, &saved, &owner, cx)?;
     let (mut profile, provider) = saved_profile(&mut input, &control, saved)?;
     let parent_profile = if !owner_seat {
-        recheck_delegated_launch(&cx.admission.actor, ephemeral, &profile, configuration)?;
+        recheck_delegated_launch(
+            &cx.admission.actor,
+            ephemeral.as_ref(),
+            &profile,
+            configuration,
+        )?;
         check_launch_parent_ceiling(&agent, &profile, provider, configuration, cx)?
     } else {
         None
@@ -254,7 +250,7 @@ pub fn launch<R: Snapshot>(
         conversation,
         saved_conversation_age,
         capture: configuration.capture.enabled,
-        ephemeral_one_shot: ephemeral.is_some_and(|spec| spec.one_shot),
+        ephemeral_one_shot: ephemeral.as_ref().is_some_and(|spec| spec.one_shot),
         control,
         moved_from_roots,
         seed,
@@ -262,6 +258,26 @@ pub fn launch<R: Snapshot>(
         session: se_types::SessionId::from_bytes(bytes)?,
         lifecycle: se_types::LifecycleId::from_bytes(bytes)?,
     })
+}
+fn current_name(control: &se_store::ControlTarget) -> Result<String> {
+    match &control.principal.current.body {
+        EventBody::PrincipalRegistered { name, .. } | EventBody::PrincipalRenamed { name, .. } => {
+            Ok(name.clone())
+        }
+        _ => Err(scope::unreadable(
+            "launch target",
+            "principal projection has the wrong event kind",
+        )),
+    }
+}
+/// A temporary agent with its own worktree never starts in the project root.
+fn working_folder(
+    ephemeral: Option<&se_store::EphemeralSpec>,
+    root: se_types::NativePath,
+) -> se_types::NativePath {
+    ephemeral
+        .and_then(|spec| spec.worktree.as_ref())
+        .map_or(root, |worktree| worktree.path.clone())
 }
 /// Identity facts the launch plan carries into its refusal and repair messages.
 struct LaunchIdentity {
@@ -710,9 +726,10 @@ mod delegation_tests {
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 60,
+                worktree: None,
             }),
         ] {
-            assert!(recheck_delegated_launch(&actor, lease, &profile, &config).is_err());
+            assert!(recheck_delegated_launch(&actor, lease.as_ref(), &profile, &config).is_err());
         }
         config.delegation.allow.push(DelegationAllowEntry {
             provider: Provider::Claude,
@@ -724,9 +741,10 @@ mod delegation_tests {
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 60,
+                worktree: None,
             }),
         ] {
-            recheck_delegated_launch(&actor, lease, &profile, &config)?;
+            recheck_delegated_launch(&actor, lease.as_ref(), &profile, &config)?;
             for rejected in [
                 Profile {
                     external: true,
@@ -741,7 +759,9 @@ mod delegation_tests {
                     crate::ops::agent::require_delegated_profile(&config, &rejected, false)
                         .is_err()
                 );
-                assert!(recheck_delegated_launch(&actor, lease, &rejected, &config).is_err());
+                assert!(
+                    recheck_delegated_launch(&actor, lease.as_ref(), &rejected, &config).is_err()
+                );
             }
         }
         Ok(())

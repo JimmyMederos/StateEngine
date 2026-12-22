@@ -177,7 +177,7 @@ impl Default for View {
         }
     }
 }
-fn event(value: StoredEvent) -> Result<TranscriptEvent> {
+pub(super) fn event(value: StoredEvent) -> Result<TranscriptEvent> {
     let EventBody::SessionTurn {
         session,
         agent,

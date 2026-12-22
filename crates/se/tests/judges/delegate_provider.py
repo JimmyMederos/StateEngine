@@ -7,7 +7,9 @@ and `fail` exits before it starts. The nesting modes first delegate once more
 over the child's own HTTP session, as `<tag>g`, and record the reply: `nest`
 starts a `deepest` grandchild and then holds, `nesthold` starts a `hold`
 grandchild and then holds, and `deepest` tries one level further and then
-answers.
+answers. `edit` changes files in its folder, `commit` commits one there, and
+`holdedit` changes files and then holds. A child in a managed worktree keeps
+its records in `notes` beside the data home, so only its work is in the folder.
 """
 import json
 import os
@@ -48,14 +50,40 @@ def call_http(server, method, params, number):
         return response.status, json.load(response)
 
 
+def work(mode):
+    folder = Path.cwd()
+    if mode in ("edit", "holdedit"):
+        with (folder / "README.md").open("a") as readme:
+            readme.write("edited by the child\n")
+        (folder / "new\x1b[31m.txt").write_text("untracked\n")
+    if mode == "commit":
+        (folder / "committed.txt").write_text("one\ntwo\n")
+        git = ["git", "-c", "user.name=Child", "-c", "user.email=child@example.invalid"]
+        subprocess.run([*git, "add", "committed.txt"], check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-m", "child work"], check=True, capture_output=True)
+
+
+def tool_records(conversation, tag):
+    call = {"type": "tool_use", "id": f"toolu_{tag}", "name": "Edit",
+            "input": {"file_path": str(Path.cwd() / "README.md"), "old_string": "a", "new_string": "b"}}
+    answer = {"type": "tool_result", "tool_use_id": f"toolu_{tag}", "content": "ok"}
+    return [{"type": "assistant", "sessionId": conversation, "uuid": f"call-{tag}",
+             "message": {"role": "assistant", "content": [call]}},
+            {"type": "user", "sessionId": conversation, "uuid": f"result-{tag}",
+             "message": {"role": "user", "content": [answer]}}]
+
+
 def child(se, home, arguments, first, mode, tag):
-    repo = Path.cwd()
+    folder = repo = Path.cwd()
+    if Path(home).resolve() in folder.resolve().parents:
+        repo = Path(home).parent / "notes"
+        repo.mkdir(exist_ok=True)
     if mode == "fail":
         write_json(repo / f"child-{tag}-failed.json", {"pid": os.getpid()})
         sys.exit(3)
     conversation = arguments[arguments.index("--session-id") + 1]
-    assert str(repo).isascii() and len(str(repo)) < 200
-    slug = "".join(c if c.isalnum() else "-" for c in str(repo))
+    assert str(folder).isascii() and len(str(folder)) < 200
+    slug = "".join(c if c.isalnum() else "-" for c in str(folder))
     transcript = Path(os.environ["HOME"]) / ".claude/projects" / slug / (conversation + ".jsonl")
     emit({"type": "system", "subtype": "init", "session_id": conversation})
     transcript.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +108,8 @@ def child(se, home, arguments, first, mode, tag):
         closed.set()
 
     threading.Thread(target=record_input, daemon=True).start()
-    write_json(repo / f"child-{tag}-ready.json", {"conversation": conversation,
+    work(mode)
+    write_json(repo / f"child-{tag}-ready.json", {"conversation": conversation, "cwd": str(folder),
                                                   "native_root_pid": os.getppid(),
                                                   "helper_pid": os.getpid()})
     nested = {"nest": "deepest", "nesthold": "hold", "deepest": "complete"}.get(mode)
@@ -96,11 +125,14 @@ def child(se, home, arguments, first, mode, tag):
                 break
             time.sleep(0.2)
         write_json(repo / f"child-{tag}-nested.json", {"status": status, "reply": reply})
-    if mode in ("hold", "nest", "nesthold"):
+    if mode in ("hold", "holdedit", "nest", "nesthold"):
         while not (repo / f"release-{tag}").exists():
             time.sleep(0.05)
     answer = f"DELEGATE-ANSWER-{tag}"
     with transcript.open("a") as output:
+        if mode == "edit":
+            for record in tool_records(conversation, tag):
+                output.write(json.dumps(record) + "\n")
         output.write(json.dumps({"type": "assistant", "sessionId": conversation, "uuid": f"answer-{tag}",
                                  "message": {"role": "assistant", "content": answer}}) + "\n")
         output.flush()
@@ -118,7 +150,7 @@ def main():
     se, home, *arguments = sys.argv[1:]
     first = sys.stdin.readline()
     assert first, "host did not deliver its initial task"
-    marker = re.search(r"DELEGATE-CHILD:(complete|hold|nesthold|nest|deepest|fail):([A-Za-z0-9-]+)", first)
+    marker = re.search(r"DELEGATE-CHILD:(complete|holdedit|hold|nesthold|nest|deepest|fail|edit|commit):([A-Za-z0-9-]+)", first)
     if marker is None:
         sys.stdin = Replay(first)
         mail_provider.main()

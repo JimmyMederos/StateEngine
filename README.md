@@ -179,7 +179,7 @@ Run specialists side by side—for example, a Codex implementer, a Claude Code r
 
 - **Honest agent mail (`stateengine_msg_send`, `stateengine_msg_list`, `stateengine_msg_read`):** Agents exchange direct mail or shared floor messages. StateEngine records *saved*, *delivered*, *read*, and *acknowledged* separately—never conflating "sent" with "done".
 - **Captain & tracked assignments (`stateengine_assignment_write`, `stateengine_assignment_list`):** A designated project captain receives questions, blockers, and completions. Work moves explicitly through `open`, `accept`, `block`, `hand-back` (MCP: `hand_back`), and `done`, with every transition recorded in project history.
-- **Bounded one-shot delegation (`stateengine_delegate`):** An agent with an explicit creation grant can spin up a temporary specialist under an allowlisted `(provider, profile)` policy, pass along a bounded context handoff, receive its completion notice, and let it retire automatically when its turn or TTL finishes.
+- **Bounded one-shot delegation (`stateengine_delegate`):** An agent with an explicit creation grant can spin up a temporary specialist under an allowlisted `(provider, profile)` policy, pass along a bounded context handoff, receive its completion notice, and let it retire automatically when its turn or TTL finishes. With `worktree: true` the specialist works on its own branch in its own Git worktree, and the notice lists what the host saw change there.
 - **At-a-glance crew visibility (`se status` / `stateengine_status`):** Shows every agent, session state, **live context-window fill**, unread mail, and Atlas index readiness.
 
 <details>

@@ -120,6 +120,7 @@ impl Store {
                     ephemeral: Some(EphemeralSpec {
                         one_shot: operation == "delegate.start",
                         ttl_seconds: 600,
+                        worktree: None,
                     }),
                     expected: Expected::Absent,
                 },

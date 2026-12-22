@@ -28,6 +28,7 @@ fn seat(f: &Fixture, id: &AgentId, by: Option<&AgentId>, ttl: Option<u32>) -> Ev
         ephemeral: ttl.map(|ttl_seconds| EphemeralSpec {
             one_shot: false,
             ttl_seconds,
+            worktree: None,
         }),
         expected: Expected::Absent,
     }

@@ -230,6 +230,31 @@ project targets. Temporary delegated agents may also delegate nested sub-agents 
 `[delegation].max_depth` (default `2`, maximum `4`), bounded by their parent chain's
 remaining lifetime, active tree cap, and root `can-create` authority.
 
+When a temporary agent finishes, its creator gets one notice with the outcome and what
+the host itself saw: how many turns and tool calls were captured, or that nothing was
+observed. The notice never claims that the work is correct.
+
+### Delegating in an isolated worktree
+
+`se delegate --worktree --task TEXT` (or `worktree: true` in `stateengine_delegate`)
+runs the agent in its own Git worktree on a new branch, `se/delegate/<agent name>`,
+starting from the project's current commit. Your checkout, index and current branch are
+not touched, and uncommitted changes in your checkout are not copied. The worktree lives
+under `worktrees/` in the data home. Git filters and hooks do not run when it is made, so
+files kept in Git LFS appear as pointers.
+
+When the agent finishes, is cancelled or expires, an untouched worktree and its branch are
+removed. Anything else is kept: new commits, changed, untracked or ignored files, or a
+state that could not be read. The notice then lists the commits and files, the path and
+branch, and the `se worktree remove` command to run once you are done. Removing a worktree
+that way keeps its branch.
+
+The project folder must be the top of a Git repository with at least one commit. A profile
+with `git_write = true` is refused, because a worktree shares its `.git` metadata with the
+project. For the same reason, a `git_write` launch in the project itself is refused while a
+delegated worktree exists. A worktree whose commit contains symbolic links is always kept.
+`se remote delegate` does not offer worktrees.
+
 ## Private project instructions
 
 To give every agent in a project the same standing instructions without committing

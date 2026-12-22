@@ -264,6 +264,7 @@ mod tests {
             ephemeral: ttl.map(|ttl_seconds| EphemeralSpec {
                 one_shot: false,
                 ttl_seconds,
+                worktree: None,
             }),
             expected: Expected::Absent,
         })

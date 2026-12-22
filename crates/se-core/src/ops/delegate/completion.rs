@@ -1,8 +1,10 @@
 //! Single atomic `Door::Host` / owner batch committing both the automated
 //! completion notice (`MessageSent`) and terminal retirement (`AgentRetired`).
+use super::proof::{self, DelegateWorktreeReport};
 use crate::{commit::Cx, dispatch::Kernel, ops::process_commit, store_error::store_error};
 use se_store::{
-    Actor, AtomicBatch, EventBody, InputText, RetirementReason, Role, Snapshot, StoredText,
+    Actor, AtomicBatch, EventBody, InputText, RetirementReason, Role, Snapshot, StoredEvent,
+    StoredText,
 };
 use se_types::{AgentId, IdempotencyKey, Named, Result, SessionId};
 
@@ -29,6 +31,8 @@ pub struct CompletionNoticeInput {
     pub outcome: String,
     pub capture: CaptureOutcome,
     pub reason: RetirementReason,
+    /// What the host saw of the agent's worktree, and how it left it.
+    pub worktree: Option<DelegateWorktreeReport>,
 }
 
 /// Build one atomic `Door::Host` / owner batch committing both `MessageSent`
@@ -60,11 +64,19 @@ pub fn completion_notice_batch<R: Snapshot>(
         Actor::Agent(agent) => Some(agent.clone()),
         Actor::Human(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => None,
     };
-    let excerpt = if input.capture == CaptureOutcome::Verified {
-        latest_assistant_excerpt(&input.child_session, cx)?
-    } else {
-        None
+    let turns = match input.capture {
+        CaptureOutcome::Verified => Some(crate::ops::last_reply::latest_chat_turns(
+            &input.child_session,
+            64,
+            256 * 1024,
+            cx,
+        )?),
+        CaptureOutcome::Incomplete | CaptureOutcome::Disabled => None,
     };
+    let excerpt = turns
+        .as_ref()
+        .and_then(|page| latest_assistant_excerpt(page.items()));
+    let activity = proof::activity(input.capture, &input.child_session, turns.as_ref(), cx);
     let capture_label = match input.capture {
         CaptureOutcome::Verified => "verified",
         CaptureOutcome::Incomplete => "incomplete",
@@ -80,8 +92,12 @@ pub fn completion_notice_batch<R: Snapshot>(
         RetirementReason::Cancelled => ("was cancelled", "cancelled"),
         RetirementReason::Expired => ("expired after reaching its TTL", "expired"),
     };
+    let worktree = input
+        .worktree
+        .as_ref()
+        .map_or_else(String::new, |worktree| format!("{}\n", worktree.text()));
     let mut text = format!(
-        "[StateEngine automated notice] Temporary agent {} ({}) {headline}.\nProvider: {} ({})\nOutcome: {}\nCapture: {}\nHistory: se history --agent {}",
+        "[StateEngine automated notice] Temporary agent {} ({}) {headline}.\nProvider: {} ({})\nOutcome: {}\nCapture: {}\n{activity}\n{worktree}History: se history --agent {}",
         input.agent.name,
         input.agent.id,
         provider_label,
@@ -126,25 +142,18 @@ pub fn completion_notice_batch<R: Snapshot>(
     Ok((batch, notify_agent))
 }
 
-fn latest_assistant_excerpt<R: Snapshot>(
-    session: &SessionId,
-    cx: &mut Cx<'_, R>,
-) -> Result<Option<String>> {
-    let page = crate::ops::last_reply::latest_chat_turns(session, 64, 256 * 1024, cx)?;
-    for event in page.into_items() {
-        if let EventBody::SessionTurn {
+fn latest_assistant_excerpt(newest_first: &[StoredEvent]) -> Option<String> {
+    newest_first.iter().find_map(|event| match &event.body {
+        EventBody::SessionTurn {
             role: Role::Assistant,
             text: StoredText::Present(text),
             ..
-        } = event.body
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(clip_utf8(trimmed, MAX_EXCERPT_BYTES)));
-            }
-        }
-    }
-    Ok(None)
+        } if !text.trim().is_empty() => Some(clip_utf8(
+            &se_types::terminal::text(text.trim()),
+            MAX_EXCERPT_BYTES,
+        )),
+        _ => None,
+    })
 }
 
 fn clip_utf8(text: &str, max_bytes: usize) -> String {

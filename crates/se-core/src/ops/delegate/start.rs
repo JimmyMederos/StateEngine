@@ -190,7 +190,9 @@ pub(crate) fn plan_worker<R: Snapshot>(
         ephemeral: EphemeralSpec {
             one_shot: true,
             ttl_seconds: launch.ttl_seconds,
+            worktree: launch.worktree,
         },
+        worktree: input.worktree,
         max_active_per_parent,
         max_depth,
         parent_profile,
@@ -211,6 +213,7 @@ struct Launch {
     named_profile: String,
     permission: PermissionProfile,
     ttl_seconds: u32,
+    worktree: Option<se_store::DelegateWorktree>,
 }
 
 /// A new worker's launch from this machine's current configuration.
@@ -265,6 +268,9 @@ fn new_launch(
         "delegate.start",
     )?;
     allow_scope.check(configuration, provider, &named_profile)?;
+    if input.worktree {
+        require_worktree_profile(configuration, &named_profile)?;
+    }
     let configured_ttl = configuration.delegation.ttl_seconds();
     Ok(Launch {
         provider,
@@ -278,7 +284,31 @@ fn new_launch(
         ttl_seconds: input
             .ttl_seconds
             .map_or(configured_ttl, |requested| requested.min(configured_ttl)),
+        worktree: None,
     })
+}
+
+/// A linked worktree keeps its Git metadata in the primary repository, so a
+/// sandboxed profile that may write `.git` would reach every other worktree's
+/// metadata too. The host never grants that; it refuses before anything exists.
+/// Full bypass has no sandbox to widen, and configuration never pairs the two.
+fn require_worktree_profile(configuration: &ConfigFile, named_profile: &str) -> Result<()> {
+    let git_write = configuration
+        .profiles
+        .get(named_profile)
+        .is_some_and(|profile| profile.git_write);
+    if !git_write {
+        return Ok(());
+    }
+    Err(SeError::new(Detail::ConfigurationInvalid(
+        details::ConfigurationInvalid {
+            subject: "delegate worktree profile".into(),
+            reason: format!(
+                "'{named_profile}' grants Git writes (git_write = true), but an isolated worktree shares its .git metadata with the project, and that shared access is never granted"
+            ),
+            next_step: "Use --worktree with a profile that writes only its workspace, such as --profile default, or omit --worktree and delegate in a dedicated clone.".into(),
+        },
+    )))
 }
 
 /// An existing worker's launch, exactly as its store saved it. It is read
@@ -321,6 +351,7 @@ fn committed_launch<R: Snapshot>(agent: &AgentId, cx: &mut Cx<'_, R>) -> Result<
         named_profile: profile.named_profile,
         permission: profile.permission,
         ttl_seconds: spec.ttl_seconds,
+        worktree: spec.worktree.clone(),
     })
 }
 
@@ -358,7 +389,7 @@ pub fn create_ephemeral_batch<R: Snapshot>(
         created_by: Some(plan.creator.clone()),
         name: plan.name.clone(),
         role: plan.role.clone(),
-        ephemeral: Some(plan.ephemeral),
+        ephemeral: Some(plan.ephemeral.clone()),
         expected: Expected::Absent,
     };
     let profile = EventBody::ProfileSaved {

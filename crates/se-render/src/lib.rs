@@ -288,11 +288,9 @@ fn render_control_and_session(
         (HumanKind::DelegateStart, AnyOutput::DelegateStart(v)) => {
             control::delegate_start(&v.value, home, out)
         }
-        (HumanKind::DelegateCancel, AnyOutput::DelegateCancel(v)) => writeln!(
-            out,
-            "Cancelled temporary agent {} ({}): retired={}, stopped_lifecycle={}",
-            v.value.name, v.value.agent_id, v.value.retired, v.value.stopped_lifecycle
-        ),
+        (HumanKind::DelegateCancel, AnyOutput::DelegateCancel(v)) => {
+            control::delegate_cancel(&v.value, out)
+        }
         (HumanKind::Remove, AnyOutput::ProjectRemove(v)) => control::remove(&v.value, out),
         (HumanKind::HistoryPage, AnyOutput::HistoryList(v)) => event::page(&v.value, hints, out),
         (HumanKind::SearchPage, AnyOutput::HistorySearch(v)) => {

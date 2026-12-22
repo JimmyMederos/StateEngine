@@ -87,6 +87,7 @@ fn temporary(f: &Fixture, id: &AgentId, by: &AgentId, ttl: u32) -> EventBody<Inp
         ephemeral: Some(EphemeralSpec {
             one_shot: true,
             ttl_seconds: ttl,
+            worktree: None,
         }),
         expected: Expected::Absent,
     }
@@ -119,11 +120,32 @@ fn plan(
         profile: Some("default".into()),
         handoff: None,
         ttl_seconds: Some(3_600),
+        worktree: false,
         idempotency_key: format!("nested-plan-{}", serial()).parse()?,
     };
     Ok(plan_start(
         &kernel()?,
         input,
+        Some(config),
+        &mut Cx {
+            read: &mut read,
+            admission: &scope.admission,
+        },
+    ))
+}
+
+fn plan_request(
+    direct: &SqliteDirect,
+    f: &Fixture,
+    config: &ConfigFile,
+    input: serde_json::Value,
+) -> Boxed<se_types::Result<DelegateStartPlan>> {
+    let mut scope = f.self_scope(&f.a);
+    scope.admission.session = Some(session_id()?);
+    let mut read = direct.snapshot(scope.clone())?;
+    Ok(plan_start(
+        &kernel()?,
+        serde_json::from_value(input)?,
         Some(config),
         &mut Cx {
             read: &mut read,
@@ -300,6 +322,7 @@ fn offline_default_parent_cannot_delegate_network_or_git_write_child() -> Boxed<
                 profile: Some(profile.into()),
                 handoff: None,
                 ttl_seconds: Some(300),
+                worktree: false,
                 idempotency_key: format!("offline-{profile}-{}", serial()).parse()?,
             },
             Some(&config),
@@ -450,6 +473,7 @@ fn omitted_profile_inheritance_from_offline_parent_never_widens_network_or_git_w
             profile: None,
             handoff: None,
             ttl_seconds: Some(300),
+            worktree: false,
             idempotency_key: format!("omit-offline-{}", serial()).parse()?,
         },
         Some(&config),
@@ -460,5 +484,68 @@ fn omitted_profile_inheritance_from_offline_parent_never_widens_network_or_git_w
     )?;
     assert_eq!(plan.named_profile, "locked");
     read.close()?;
+    Ok(())
+}
+
+/// A request saved before worktrees existed must keep its identity, and a
+/// profile that may write `.git` must never get a worktree sharing it.
+#[test]
+fn a_worktree_is_opt_in_and_never_planned_for_a_git_write_profile() -> Boxed<()> {
+    let f = Fixture::new()?;
+    let (mut direct, lease) = f.direct()?;
+    // The parent may write `.git` itself, so its own ceiling allows the child
+    // and only the worktree rule is left to refuse it.
+    let mut parent = default_profile(&f.a);
+    if let EventBody::ProfileSaved { profile, .. } = &mut parent {
+        profile.named_profile = "commits".into();
+    }
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request("worktree-policy-seed")?),
+            vec![grant(&f, true, Expected::Absent), parent],
+        )?,
+        &*lease,
+    )?;
+    add_project_root(&mut direct, &lease, &f, "worktree-policy-root")?;
+    let mut config = configuration(None);
+    config.delegation.allow.push(DelegationAllowEntry {
+        provider: ConfigProvider::Claude,
+        profile: "commits".into(),
+    });
+    config.profiles.insert(
+        "commits".into(),
+        serde_json::from_value(serde_json::json!({"preset": "default", "git_write": true}))?,
+    );
+    let ask = |profile: &str, worktree: Option<bool>| {
+        let mut input = serde_json::json!({
+            "task": "summarize the module",
+            "provider": "claude",
+            "profile": profile,
+            "idempotency_key": format!("worktree-plan-{}", serial()),
+        });
+        if let Some(worktree) = worktree {
+            input["worktree"] = worktree.into();
+        }
+        input
+    };
+
+    let omitted: DelegateStart = serde_json::from_value(ask("default", None))?;
+    assert!(!omitted.worktree);
+    assert_eq!(serde_json::to_value(&omitted)?.get("worktree"), None);
+    let plain = plan_request(&direct, &f, &config, ask("default", None))??;
+    assert!(!plain.worktree && plain.ephemeral.worktree.is_none());
+    let isolated = plan_request(&direct, &f, &config, ask("default", Some(true)))??;
+    assert!(isolated.worktree);
+
+    plan_request(&direct, &f, &config, ask("commits", None))??;
+    let refused = refusal(plan_request(
+        &direct,
+        &f,
+        &config,
+        ask("commits", Some(true)),
+    )?)?;
+    assert!(refused.contains("git_write = true"), "{refused}");
+    direct.close()?;
     Ok(())
 }

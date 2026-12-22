@@ -306,6 +306,7 @@ fn decode_delegate_start(
                     .map_err(|_| SeError::invalid("ttl", "1..=86400 seconds"))
             })
             .transpose()?,
+        worktree: flag(m, "worktree"),
         idempotency_key: key()?,
     }))
 }

@@ -208,6 +208,7 @@ fn worker_create_batch(
                 ephemeral: Some(EphemeralSpec {
                     one_shot: true,
                     ttl_seconds: 600,
+                    worktree: None,
                 }),
                 expected: Expected::Absent,
             },
@@ -325,6 +326,23 @@ fn remote_worker_reservation_refuses_access_broader_than_anchor_review() -> Chec
             "cannot exceed its anchor's Owner-approved permissions",
         )?;
     }
+    let mut isolated =
+        worker_create_batch(&f, &setup, &worker_id, "isolated", setup.anchor_access)?;
+    if let EventBody::PrincipalRegistered {
+        ephemeral: Some(spec),
+        ..
+    } = &mut isolated.events[0].body
+    {
+        spec.worktree = Some(DelegateWorktree {
+            path: se_types::NativePath::from_local(f.home.join("worktrees"))?,
+            branch: "se/delegate/isolated".into(),
+            base_sha: "a".repeat(40),
+        });
+    }
+    assert!(
+        wait(client.submit(isolated)?)?.is_err(),
+        "a remote worker recorded a worktree on this machine"
+    );
     let good_create =
         worker_create_batch(&f, &setup, &worker_id, "good-worker", setup.anchor_access)?;
     assert_eq!(

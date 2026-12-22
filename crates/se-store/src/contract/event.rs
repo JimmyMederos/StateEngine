@@ -123,11 +123,26 @@ pub enum PrincipalKind {
     Agent,
 }
 /// Ephemeral lifecycle policy recorded at registration for temporary agents.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EphemeralSpec {
     pub one_shot: bool,
     pub ttl_seconds: u32,
+    /// The agent's own Git worktree; absent when it works in the project root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<DelegateWorktree>,
+}
+/// Every branch the host makes for a temporary agent is below this name.
+pub const DELEGATE_BRANCH_PREFIX: &str = "se/delegate/";
+/// A linked Git worktree the host makes for one temporary agent, recorded with
+/// its registration so every later step finds the same folder and branch.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateWorktree {
+    pub path: NativePath,
+    pub branch: String,
+    /// Commit the branch started at, in hexadecimal.
+    pub base_sha: String,
 }
 /// Terminal reason why an ephemeral agent was retired.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -86,6 +86,7 @@ pub fn create<R: Snapshot>(
             ephemeral: delegated.map(|policy| EphemeralSpec {
                 one_shot: false,
                 ttl_seconds: policy.ttl_seconds,
+                worktree: None,
             }),
             expected: Expected::Absent,
         },

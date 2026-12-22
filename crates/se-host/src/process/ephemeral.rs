@@ -2,6 +2,7 @@
 use super::*;
 use crate::client::lease::Deadline;
 use se_core::{ops::process_commit, store_error::store_error};
+use se_repository::managed_worktree::Cleanup;
 use se_store::{
     Actor, Admission, EphemeralAgentRecord, EventBody, RetirementReason, Scope, Snapshot,
 };
@@ -56,6 +57,14 @@ impl TtlTimer {
         )
         .await?
     }
+}
+
+/// What stopping a temporary agent's running work did.
+#[derive(Default)]
+pub(super) struct StoppedJobs {
+    pub any: bool,
+    /// Its worktree, as a completion committed by this stop reported it.
+    pub worktree: Option<se_core::ops::delegate::DelegateWorktreeReport>,
 }
 
 impl LaunchCoordinator {
@@ -194,11 +203,19 @@ impl LaunchCoordinator {
             }
             if child.one_shot
                 && let Some(session_id) = &child.latest_session
-                && self
-                    .finish_ended_one_shot(project, &child.agent, session_id, deadline)
-                    .await?
             {
-                continue;
+                match self
+                    .finish_ended_one_shot(project, &child.agent, session_id, None, deadline)
+                    .await
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    // One worker that cannot finish yet must not hold up the rest.
+                    Err(failure) => {
+                        first_failure.get_or_insert(failure);
+                        continue;
+                    }
+                }
             }
             let Some(ttl_seconds) = child.ttl_seconds else {
                 continue;
@@ -293,12 +310,15 @@ impl LaunchCoordinator {
     /// latest session has already committed `SessionEnded` (with no live
     /// sessions or processes remaining) but `retired_seq` is still NULL, commit
     /// the exact same idempotent completion notice + `AgentRetired { Completed }`
-    /// batch. Returns `Ok(true)` if the child was finalized.
+    /// batch. The store lets only an activated session end, so that state alone
+    /// proves the child ran. Returns `Ok(true)` if the child was finalized.
+    /// `expired` is the reason for a session whose own ending names none.
     async fn finish_ended_one_shot(
         &self,
         project: &ProjectId,
         agent: &AgentId,
         session: &SessionId,
+        expired: Option<RetirementReason>,
         deadline: &Deadline,
     ) -> Result<bool> {
         let admission = self.owner_project_admission(project);
@@ -336,7 +356,7 @@ impl LaunchCoordinator {
                     se_store::StoredText::Present(text) => text.clone(),
                     _ => "session ended".to_owned(),
                 };
-                let Some(retirement_reason) = classify_ended_reason(&outcome) else {
+                let Some(retirement_reason) = classify_ended_reason(&outcome).or(expired) else {
                     return Ok(None);
                 };
                 let prepared = session_head
@@ -350,11 +370,7 @@ impl LaunchCoordinator {
                         ..
                     }
                 );
-                let (activated, capture) =
-                    inspect_session_completion(cx.read, &target_session, capture_enabled)?;
-                if !activated {
-                    return Ok(None);
-                }
+                let capture = capture_outcome(cx.read, &target_session, capture_enabled)?;
                 let name = match &control.principal.current.body {
                     EventBody::PrincipalRegistered { name, .. }
                     | EventBody::PrincipalRenamed { name, .. } => name.clone(),
@@ -435,7 +451,6 @@ impl LaunchCoordinator {
 
     /// Filter jobs by `(project, agent)` and `exclude_lifecycle` BEFORE locking
     /// any `job.state` mutex so a parent's retirement never self-deadlocks.
-    /// Returns `true` if at least one active lifecycle job was stopped.
     pub(super) async fn stop_ephemeral_jobs(
         &self,
         project: &ProjectId,
@@ -443,7 +458,7 @@ impl LaunchCoordinator {
         exclude_lifecycle: Option<&LifecycleId>,
         exit_kind: owned::OneShotExit,
         deadline: &Deadline,
-    ) -> Result<bool> {
+    ) -> Result<StoppedJobs> {
         let matching: Vec<_> = self
             .jobs
             .0
@@ -458,7 +473,7 @@ impl LaunchCoordinator {
             })
             .cloned()
             .collect();
-        let mut stopped = false;
+        let mut stopped = StoppedJobs::default();
         for job in matching {
             let mut work = crate::runtime::pool::within(deadline, job.state.lock()).await?;
             if !work.custody.released && !work.retirement.session_retired {
@@ -472,7 +487,8 @@ impl LaunchCoordinator {
                     self.finish(&mut work, witness, deadline).await?;
                 }
                 self.settle(&job);
-                stopped = true;
+                stopped.any = true;
+                stopped.worktree = work.worktree.take().or(stopped.worktree);
             }
             work.wake.event.notify_waiters();
             work.wake.event.notify_one();
@@ -498,6 +514,21 @@ impl LaunchCoordinator {
                 format!("expired ephemeral agent {agent} still has live or unresolved work"),
             ));
         }
+        // Expiry alone is silent, but a worktree must never be left unreported.
+        if self.has_worktree(project, &agent, deadline).await?
+            && let Some(session) = &child.latest_session
+            && self
+                .finish_ended_one_shot(
+                    project,
+                    &agent,
+                    session,
+                    Some(RetirementReason::Expired),
+                    deadline,
+                )
+                .await?
+        {
+            return Ok(());
+        }
         let admission = self.owner_project_admission(project);
         let target = agent.clone();
         let retired = self
@@ -510,6 +541,14 @@ impl LaunchCoordinator {
             .await?;
         if retired {
             return Ok(());
+        }
+        // No session ever ran in it, so there is no notice to carry this.
+        if let Some(left) = self
+            .settle_worktree(project, &agent, Cleanup::IfUntouched, deadline)
+            .await?
+            .filter(|report| !report.is_removed())
+        {
+            diagnostic!("Expired temporary agent {agent}: {}", left.text());
         }
         self.store
             .commit(admission, deadline, None, move |kernel, cx| {
@@ -634,19 +673,17 @@ fn classify_ended_reason(outcome: &str) -> Option<RetirementReason> {
     })
 }
 
-fn inspect_session_completion<R: Snapshot>(
+fn capture_outcome<R: Snapshot>(
     read: &mut R,
     session: &SessionId,
     capture_enabled: bool,
-) -> Result<(bool, se_core::ops::delegate::CaptureOutcome)> {
+) -> Result<se_core::ops::delegate::CaptureOutcome> {
     use se_core::ops::delegate::CaptureOutcome;
+    if !capture_enabled {
+        return Ok(CaptureOutcome::Disabled);
+    }
     let mut after = None;
-    let mut activated = false;
-    let mut capture = if capture_enabled {
-        CaptureOutcome::Incomplete
-    } else {
-        CaptureOutcome::Disabled
-    };
+    let mut capture = CaptureOutcome::Incomplete;
     loop {
         let budget = crate::read_budget(after.clone(), 64, 256 * 1024, Duration::from_secs(2));
         let page = read
@@ -654,7 +691,6 @@ fn inspect_session_completion<R: Snapshot>(
                 se_store::HistoryQuery {
                     agent: None,
                     kinds: vec![
-                        se_store::EventKind::SessionActivated,
                         se_store::EventKind::CaptureVerified,
                         se_store::EventKind::CaptureFailed,
                     ],
@@ -670,19 +706,14 @@ fn inspect_session_completion<R: Snapshot>(
         let next = page.next().cloned();
         for event in page.into_items() {
             match event.body {
-                EventBody::SessionActivated { .. } => activated = true,
-                EventBody::CaptureVerified { .. } if capture_enabled => {
-                    capture = CaptureOutcome::Verified;
-                }
-                EventBody::CaptureFailed { .. } if capture_enabled => {
-                    capture = CaptureOutcome::Incomplete;
-                }
+                EventBody::CaptureVerified { .. } => capture = CaptureOutcome::Verified,
+                EventBody::CaptureFailed { .. } => capture = CaptureOutcome::Incomplete,
                 _ => {}
             }
         }
         match next {
             Some(cursor) => after = Some(cursor),
-            None => return Ok((activated, capture)),
+            None => return Ok(capture),
         }
     }
 }
