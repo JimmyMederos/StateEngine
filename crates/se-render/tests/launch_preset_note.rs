@@ -442,7 +442,7 @@ fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std:
         Some(Preset::Locked),
     )?;
     assert!(
-        capped_locked.contains("Capped at locked by [delegation].max_preset.")
+        capped_locked.contains("Delegation capped at locked by [delegation].max_preset.")
             && !capped_locked.contains("init --preset")
             && !capped_locked.contains("config set"),
         "max_preset=locked must state cap without invalid switch commands:\n{capped_locked}"
@@ -456,7 +456,7 @@ fn launch_and_delegate_notes_respect_max_preset_cap() -> Result<(), Box<dyn std:
     let locked_del =
         render_delegate_capped(Provider::Claude, Preset::Locked, Some(Preset::Locked))?;
     assert!(
-        locked_del.contains("Capped at locked by [delegation].max_preset.")
+        locked_del.contains("Delegation capped at locked by [delegation].max_preset.")
             && !locked_del.contains("Choose another profile"),
         "capped locked delegate must report max_preset cap:\n{locked_del}"
     );

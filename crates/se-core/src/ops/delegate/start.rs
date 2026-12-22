@@ -74,6 +74,13 @@ enum AllowScope {
 }
 
 impl AllowScope {
+    fn max_preset_policy(self) -> crate::ops::agent::MaxPresetPolicy {
+        match self {
+            Self::Owner => crate::ops::agent::MaxPresetPolicy::UncappedOwner,
+            Self::Agent | Self::Remote => crate::ops::agent::MaxPresetPolicy::Enforced,
+        }
+    }
+
     fn check(
         self,
         configuration: &ConfigFile,
@@ -231,6 +238,7 @@ fn new_launch(
                 let (named_profile, _) = crate::ops::agent::resolve_child_profile(
                     &preview,
                     parent,
+                    allow_scope.max_preset_policy(),
                     se_config::config_policy::Provider::Acp,
                     Some(harness),
                     input.profile.as_deref(),
@@ -250,6 +258,7 @@ fn new_launch(
     let (named_profile, resolved) = crate::ops::agent::resolve_child_profile(
         configuration,
         parent,
+        allow_scope.max_preset_policy(),
         provider,
         binding.harness.as_deref(),
         input.profile.as_deref(),

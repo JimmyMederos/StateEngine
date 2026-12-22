@@ -23,6 +23,9 @@ fn delegation_and_network_need_the_owner_and_bypass_keeps_the_terminal() -> Chec
         ("agent.main.model", ConfigKeyAuthority::AnyCaller),
         ("agent.main.reasoning_effort", ConfigKeyAuthority::AnyCaller),
         ("agent.main.can-create", ConfigKeyAuthority::Owner),
+        ("delegation.allow", ConfigKeyAuthority::Owner),
+        ("delegation.remote_allow", ConfigKeyAuthority::Owner),
+        ("delegation.max_preset", ConfigKeyAuthority::Owner),
         ("agent.main.profile", ConfigKeyAuthority::Owner),
         ("agent.main.base_url", ConfigKeyAuthority::Owner),
         ("profiles.work.network", ConfigKeyAuthority::Owner),
@@ -247,28 +250,22 @@ fn absent_builtin_profile_error_mentions_plain_init_recovery()
 }
 
 #[test]
-fn absent_builtin_profile_above_max_preset_reports_cap_without_init_hint() -> Check {
+fn absent_builtin_profile_above_max_preset_still_reports_absent_with_init_hint() -> Check {
     let mut config = ConfigFile::default();
     config.delegation.max_preset = Some(Preset::Default);
 
-    let full_err = config
-        .resolve_profile("full", Provider::Claude, true)
-        .err()
-        .ok_or("absent full profile above max_preset must fail closed")?;
-    let full_text = format!("{full_err:?}");
-    assert!(
-        full_text.contains("max_preset") && !full_text.contains("`se init`"),
-        "absent full above max_preset=default must cite max_preset without advising `se init`: {full_text}"
-    );
-
-    let locked_err = config
-        .resolve_profile("locked", Provider::Claude, true)
-        .err()
-        .ok_or("absent locked profile must still fail closed")?;
-    let locked_text = format!("{locked_err:?}");
-    assert!(
-        locked_text.contains("`se init`"),
-        "absent locked within max_preset=default should still suggest `se init`: {locked_text}"
-    );
+    for name in ["full", "locked"] {
+        let err = config
+            .resolve_profile(name, Provider::Claude, true)
+            .err()
+            .ok_or("absent built-in profile must fail closed")?;
+        let text = format!("{err:?}");
+        assert!(
+            text.contains("saved named profile is absent")
+                && text.contains("`se init`")
+                && !text.contains("max_preset"),
+            "absent {name} under max_preset=default must report absent with `se init` recovery, not cap Owner: {text}"
+        );
+    }
     Ok(())
 }

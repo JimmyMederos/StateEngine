@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::{num::NonZeroU32, time::Duration};
 
 const DEFAULT_PAGE_BUDGET: u32 = 192 * 1024;
+/// Store page ceiling that admits any valid bounded turn (up to 1 MiB raw UTF-8,
+/// even under worst-case JSON escaping) as a single-item fallback page.
+const OVERSIZED_ENTRY_STORE_BUDGET: u32 = 2 * se_types::SESSION_TURN_MAX_TEXT_BYTES as u32;
+/// Maximum JSON-encoded text bytes kept when shortening an oversized history
+/// entry into a preview so pages remain concise and well inside the budget.
+const OVERSIZED_ENTRY_PREVIEW_BYTES: usize = 16 * 1024;
 const MIN_SEARCH_BUDGET: u32 = 1024;
 const MAX_SEARCH_BUDGET: u32 = 1_048_576;
 
@@ -214,26 +220,59 @@ pub fn list<R: Snapshot>(input: HistoryList, cx: &mut Cx<'_, R>) -> Result<Histo
         "history.list",
         cx,
     )?;
-    let page = cx
-        .read
-        .history(
-            query,
-            ReadBudget {
-                page: PageRequest {
-                    after: input.cursor,
-                    limit: NonZeroU32::new(u32::from(input.limit))
-                        .ok_or_else(|| SeError::invalid("history limit", "positive"))?,
-                    max_bytes: NonZeroU32::new(DEFAULT_PAGE_BUDGET)
-                        .ok_or_else(|| SeError::invalid("history bytes", "positive"))?,
-                },
-                deadline: Duration::from_secs(5),
+    let requested_limit = NonZeroU32::new(u32::from(input.limit))
+        .ok_or_else(|| SeError::invalid("history limit", "positive"))?;
+    let page_budget = NonZeroU32::new(DEFAULT_PAGE_BUDGET)
+        .ok_or_else(|| SeError::invalid("history bytes", "positive"))?;
+    let (page, oversized_fallback) = match cx.read.history(
+        query.clone(),
+        ReadBudget {
+            page: PageRequest {
+                after: input.cursor.clone(),
+                limit: requested_limit,
+                max_bytes: page_budget,
             },
-        )
-        .map_err(|error| store_error(&error))?;
+            deadline: Duration::from_secs(5),
+        },
+    ) {
+        Ok(page) => (page, false),
+        Err(error) if error.code == se_store::StoreErrorCode::ReadBudgetTooSmall => {
+            let one =
+                NonZeroU32::new(1).ok_or_else(|| SeError::invalid("history limit", "positive"))?;
+            let fallback_budget = NonZeroU32::new(OVERSIZED_ENTRY_STORE_BUDGET)
+                .ok_or_else(|| SeError::invalid("history bytes", "positive"))?;
+            let page = cx
+                .read
+                .history(
+                    query,
+                    ReadBudget {
+                        page: PageRequest {
+                            after: input.cursor,
+                            limit: one,
+                            max_bytes: fallback_budget,
+                        },
+                        deadline: Duration::from_secs(5),
+                    },
+                )
+                .map_err(|error| store_error(&error))?;
+            (page, true)
+        }
+        Err(error) => return Err(store_error(&error)),
+    };
     let mut fields =
         page.window().fields().cloned().ok_or_else(|| {
             scope::unreadable("history window", "store accounting is unavailable")
         })?;
+    if oversized_fallback {
+        fields.max_bytes = page_budget;
+        fields.limit = requested_limit;
+        if fields.stop_reason == se_types::StopReason::ItemLimit && requested_limit.get() > 1 {
+            fields.stop_reason = se_types::StopReason::ByteLimit;
+            fields.omitted_after = se_types::Omission::Unknown {
+                reason: se_types::OmissionReason::Budget,
+            };
+        }
+    }
     let read_at = fields.end_cursor.clone().ok_or_else(|| {
         scope::unreadable(
             "history checkpoint",
@@ -245,9 +284,7 @@ pub fn list<R: Snapshot>(input: HistoryList, cx: &mut Cx<'_, R>) -> Result<Histo
     for record in page.into_items() {
         items.push(super::event::project_event(record, cx)?);
     }
-    fields.bytes = serde_json::to_vec(&items)
-        .map_err(|_| SeError::invalid("history page", "encodable complete events"))?
-        .len() as u64;
+    fields.bytes = fit_history_page(&mut items, fields.max_bytes.get() as usize)?;
     if fields.bytes > u64::from(fields.max_bytes.get()) {
         return Err(SeError::too_large(
             "history page; repeat with a smaller --limit",
@@ -261,6 +298,54 @@ pub fn list<R: Snapshot>(input: HistoryList, cx: &mut Cx<'_, R>) -> Result<Histo
         page: Page::new(items, se_types::Window::new(fields)?, next)?,
     })
 }
+
+fn fit_history_page(items: &mut [HistoryEvent], budget: usize) -> Result<u64> {
+    let encode_len = |items: &[HistoryEvent]| -> Result<usize> {
+        let mut buf = Vec::new();
+        se_types::terminal::write_json(&mut buf, &items)
+            .map_err(|_| SeError::invalid("history page", "encodable complete events"))?;
+        Ok(buf.len())
+    };
+    let mut total = encode_len(items)?;
+    while total > budget {
+        let excess = total - budget;
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for (i, item) in items.iter().enumerate() {
+            let Some(text) = super::event::sliceable_text(&item.payload).filter(|t| !t.is_empty())
+            else {
+                continue;
+            };
+            let json_len = super::event::terminal_json_len(text)?;
+            if best.is_none_or(|(_, best_json, _, _)| json_len > best_json) {
+                let min_char = match text.chars().next() {
+                    Some(ch) => super::event::terminal_json_len(&text[..ch.len_utf8()])?,
+                    None => 1,
+                };
+                best = Some((i, json_len, text.len(), min_char));
+            }
+        }
+        let Some((idx, item_text_json, text_len, min_char)) = best else {
+            break;
+        };
+        let metadata_pad = 128usize;
+        let reduced = item_text_json.saturating_sub(excess.saturating_add(metadata_pad));
+        let target = if items.len() == 1 {
+            reduced.min(OVERSIZED_ENTRY_PREVIEW_BYTES)
+        } else {
+            reduced
+        };
+        let target_u32 = u32::try_from(target.max(min_char)).unwrap_or(u32::MAX);
+        super::event::slice_event_text(&mut items[idx].payload, Some(0), Some(target_u32))?;
+        let after_text_len = super::event::sliceable_text(&items[idx].payload).map_or(0, str::len);
+        let new_total = encode_len(items)?;
+        if after_text_len >= text_len && new_total >= total {
+            break;
+        }
+        total = new_total;
+    }
+    Ok(total as u64)
+}
+
 pub fn search<R: Snapshot>(input: HistorySearch, cx: &mut Cx<'_, R>) -> Result<SearchPage> {
     input.validate()?;
     let history = build_query(

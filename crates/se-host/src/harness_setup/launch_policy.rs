@@ -97,7 +97,9 @@ pub(crate) fn verify_delegate_create_config(
 ) -> Result<()> {
     let provider: se_config::config_policy::Provider = plan.stored_provider.into();
     let live_resolved = live.resolve_profile(&plan.named_profile, provider, true)?;
-    live.require_within_max_preset(live_resolved.preset, "delegate.start")?;
+    if plan.remote.is_some() || !matches!(actor, se_store::Actor::Human(_)) {
+        live.require_within_max_preset(live_resolved.preset, "delegate.start")?;
+    }
     if let Some(origin) = &plan.remote {
         live.require_delegation_allowed(provider, &plan.named_profile, true)?;
         let worker_profile = se_store::Profile {
@@ -172,10 +174,14 @@ fn check_launch_config_unchanged(
     let provider: se_config::config_policy::Provider = planned.profile.provider.into();
     let live_resolved =
         live.resolve_profile(&planned.profile.named_profile, provider, planned.detach)?;
-    live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
     match planned.delegation {
-        DelegationCheck::None => (),
+        DelegationCheck::None => {
+            if planned.is_remote {
+                live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
+            }
+        }
         DelegationCheck::OwnerSeat => {
+            live.require_within_max_preset(live_resolved.preset, "agent.launch")?;
             if !live.delegation.allow_captain_owner_profiles {
                 return Err(se_types::SeError::new(se_types::Detail::StateConflict(
                     se_types::details::StateConflict {

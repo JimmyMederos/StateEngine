@@ -294,7 +294,7 @@ fn render_control_and_session(
             v.value.name, v.value.agent_id, v.value.retired, v.value.stopped_lifecycle
         ),
         (HumanKind::Remove, AnyOutput::ProjectRemove(v)) => control::remove(&v.value, out),
-        (HumanKind::HistoryPage, AnyOutput::HistoryList(v)) => event::page(&v.value, out),
+        (HumanKind::HistoryPage, AnyOutput::HistoryList(v)) => event::page(&v.value, hints, out),
         (HumanKind::SearchPage, AnyOutput::HistorySearch(v)) => {
             event::search_page_at(&v.value, home, out)
         }

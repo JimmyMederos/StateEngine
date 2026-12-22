@@ -283,6 +283,12 @@ fn can_create_needs_owner_ancestry_not_a_terminal() -> Check {
         .body,
         EventBody::GrantRecorded { active: true, .. }
     ));
+    let delegation_op = AnyOp::DelegationSet(se_core::ops::DelegationSet {
+        setting: se_core::ops::DelegationSetting::Allow,
+        value: "claude".into(),
+    });
+    assert!(delegation_op.requires_owner()?);
+    assert!(!delegation_op.requires_human_terminal()?);
     snapshot.close()?;
     store.close()?;
     Ok(())

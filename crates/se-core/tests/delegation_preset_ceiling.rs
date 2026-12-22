@@ -824,16 +824,83 @@ fn assert_max_preset_refused<T>(res: se_types::Result<T>, cap: &str) -> Boxed<()
         "expected CapabilityInvalid, got {:?}",
         err.body.detail()
     );
-    let msg = err.body.message();
+    let text = format!("{:?} {}", err.body.detail(), err.body.message());
     assert!(
-        msg.contains("max_preset") && msg.contains(cap),
-        "unexpected max_preset message: {msg}"
+        text.contains("max_preset")
+            && text.contains(cap)
+            && text.contains("--profile")
+            && !text.to_ascii_lowercase().contains("choose a preset"),
+        "unexpected max_preset refusal wording: {text}"
     );
     Ok(())
 }
 
+fn assert_agent_ops_capped_by_max_preset(
+    f: &Fixture,
+    direct: &mut SqliteDirect,
+    lease: &Lease,
+    config: &ConfigFile,
+) -> Boxed<()> {
+    let full_child = AgentId::from_parts(1_700_000_000_099, [0x77; 10])?;
+    direct.append(
+        f.batch(
+            f.owner_project(),
+            Some(request(&format!("full-child-{}", serial()))?),
+            register_ephemeral(
+                f,
+                &full_child,
+                "full-child",
+                "full",
+                PermissionProfile::NamedFullBypass,
+            ),
+        )?,
+        lease,
+    )?;
+    let mut agent_scope = f.self_scope(&f.a);
+    agent_scope.admission.session = Some(session_id()?);
+    let agent_adm = agent_scope.admission.clone();
+    let mut read = direct.snapshot(agent_scope)?;
+    let mut cx = Cx {
+        read: &mut read,
+        admission: &agent_adm,
+    };
+    let agent_create: se_core::ops::AgentCreate = serde_json::from_value(serde_json::json!({
+        "name": "agent-capped", "provider": "codex", "profile": "full",
+        "idempotency_key": format!("agent-create-{}", serial()),
+    }))?;
+    assert_max_preset_refused(
+        agent::create(&kernel()?, agent_create, config, &mut cx),
+        "default",
+    )?;
+    let agent_del = DelegateStart {
+        task: "agent capped".into(),
+        role: None,
+        provider: Some(ConfigProvider::Claude),
+        harness: None,
+        model: None,
+        profile: Some("full".into()),
+        handoff: None,
+        ttl_seconds: Some(300),
+        idempotency_key: format!("agent-del-{}", serial()).parse()?,
+    };
+    assert_max_preset_refused(
+        plan_start(&kernel()?, agent_del, Some(config), &mut cx),
+        "default",
+    )?;
+    let agent_launch: AgentLaunch = serde_json::from_value(serde_json::json!({
+        "target_agent_id": full_child, "detach": true,
+        "idempotency_key": format!("agent-launch-{}", serial()),
+    }))?;
+    assert_max_preset_refused(
+        process_plan::launch(&kernel()?, agent_launch, config, &mut cx),
+        "default",
+    )?;
+    read.close()?;
+    Ok(())
+}
+
 #[test]
-fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed<()> {
+fn delegation_max_preset_caps_agents_not_owner_launch_or_resume() -> Boxed<()> {
     let (f, mut direct, lease) = init_rooted_fixture()?;
     let mut config = config_allowing_all_presets();
     config.delegation.max_preset = Some(Preset::Default);
@@ -848,45 +915,22 @@ fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed
     )?;
 
     let mut read = direct.snapshot(f.scoped(Visibility::Owner))?;
+    let mut cx = Cx {
+        read: &mut read,
+        admission: &owner_adm,
+    };
     let create_input: se_core::ops::AgentCreate = serde_json::from_value(serde_json::json!({
-        "name": "capped-worker",
-        "provider": "codex",
-        "profile": "full",
-        "idempotency_key": format!("cap-create-{}", serial()),
+        "name": "owner-full-worker", "provider": "codex", "profile": "full",
+        "idempotency_key": format!("owner-create-{}", serial()),
     }))?;
-    assert_max_preset_refused(
-        agent::create(
-            &kernel()?,
-            create_input,
-            &config,
-            &mut Cx {
-                read: &mut read,
-                admission: &owner_adm,
-            },
-        ),
-        "default",
-    )?;
-
+    agent::create(&kernel()?, create_input, &config, &mut cx)?;
     let set_input: se_core::ops::ConfigSet = serde_json::from_value(serde_json::json!({
-        "key": format!("agent.{}.profile", f.a),
-        "value": "full",
-        "idempotency_key": format!("cap-set-{}", serial()),
+        "key": format!("agent.{}.profile", f.a), "value": "full",
+        "idempotency_key": format!("owner-set-{}", serial()),
     }))?;
-    assert_max_preset_refused(
-        se_core::ops::agent_config::set(
-            &kernel()?,
-            set_input,
-            &config,
-            &mut Cx {
-                read: &mut read,
-                admission: &owner_adm,
-            },
-        ),
-        "default",
-    )?;
-
-    let del_input = DelegateStart {
-        task: "capped task".into(),
+    se_core::ops::agent_config::set(&kernel()?, set_input, &config, &mut cx)?;
+    let owner_del = DelegateStart {
+        task: "owner full task".into(),
         role: None,
         provider: Some(ConfigProvider::Claude),
         harness: None,
@@ -894,20 +938,9 @@ fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed
         profile: Some("full".into()),
         handoff: None,
         ttl_seconds: Some(300),
-        idempotency_key: format!("cap-del-{}", serial()).parse()?,
+        idempotency_key: format!("owner-del-{}", serial()).parse()?,
     };
-    assert_max_preset_refused(
-        plan_start(
-            &kernel()?,
-            del_input,
-            Some(&config),
-            &mut Cx {
-                read: &mut read,
-                admission: &owner_adm,
-            },
-        ),
-        "default",
-    )?;
+    plan_start(&kernel()?, owner_del, Some(&config), &mut cx)?;
     read.close()?;
 
     save_profile(
@@ -920,24 +953,24 @@ fn delegation_max_preset_caps_owner_create_config_launch_and_delegate() -> Boxed
     )?;
     let mut read = direct.snapshot(f.scoped(Visibility::Owner))?;
     let launch_input: AgentLaunch = serde_json::from_value(serde_json::json!({
-        "target_agent_id": f.a,
-        "detach": true,
-        "idempotency_key": format!("cap-launch-{}", serial()),
+        "target_agent_id": f.a, "detach": true,
+        "idempotency_key": format!("owner-launch-{}", serial()),
     }))?;
-    assert_max_preset_refused(
-        process_plan::launch(
-            &kernel()?,
-            launch_input,
-            &config,
-            &mut Cx {
-                read: &mut read,
-                admission: &owner_adm,
-            },
-        ),
-        "default",
+    let planned = process_plan::launch(
+        &kernel()?,
+        launch_input,
+        &config,
+        &mut Cx {
+            read: &mut read,
+            admission: &owner_adm,
+        },
     )?;
+    assert_eq!(
+        (planned.resolved.name.as_str(), planned.resolved.preset),
+        ("full", Preset::Full)
+    );
     read.close()?;
-    Ok(())
+    assert_agent_ops_capped_by_max_preset(&f, &mut direct, &lease, &config)
 }
 
 #[test]

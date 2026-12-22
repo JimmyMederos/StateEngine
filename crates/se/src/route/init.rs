@@ -68,6 +68,7 @@ fn append(
 fn prepare_input(
     cx: &Bootstrap,
     input: &mut ProjectInit,
+    fresh_home: bool,
 ) -> Result<(
     ConfigFile,
     repository::Repository,
@@ -81,7 +82,6 @@ fn prepare_input(
         )));
     }
     let mut configuration = super::harness_setup::prepare(cx, input)?;
-    preset_profile(&mut configuration, input)?;
     if input.harness.is_some() {
         let binding = se_core::harness_selection::resolve(
             &configuration,
@@ -91,6 +91,7 @@ fn prepare_input(
         input.provider = Some(binding.provider);
         input.harness = binding.harness;
     }
+    preset_profile(&mut configuration, input, fresh_home)?;
     if input.provider == Some(se_types::Provider::Acp)
         && (input.preset.is_some() || input.harness.is_some())
     {
@@ -127,13 +128,25 @@ fn prepare_input(
         .transpose()?;
     Ok((configuration, repository, adoption))
 }
-/// Ensure built-in preset profiles within `[delegation].max_preset` exist.
-/// When `--preset` is given, also verify and select it as the home default.
-fn preset_profile(configuration: &mut ConfigFile, input: &ProjectInit) -> Result<()> {
+/// Ensure built-in preset profiles exist. When `--preset` is given, also
+/// verify and select it as the home default. On a fresh home, persist an
+/// explicit built-in `--provider` as `[launch].provider`.
+fn preset_profile(
+    configuration: &mut ConfigFile,
+    input: &ProjectInit,
+    fresh_home: bool,
+) -> Result<()> {
     if let Some(preset) = input.preset {
         project::ensure_preset_profile(configuration, input.provider, preset)?;
     } else {
         project::ensure_builtin_profiles(configuration);
+    }
+    if fresh_home {
+        se_core::harness_selection::ensure_launch_provider(
+            configuration,
+            input.provider,
+            input.harness.as_deref(),
+        );
     }
     Ok(())
 }
@@ -372,16 +385,15 @@ pub fn execute(cx: &Bootstrap, mut input: ProjectInit) -> Result<AnyOutput> {
     // Fresh home initialization defaults to the `full` preset unless the owner
     // explicitly picks a stricter level (`--preset default|locked`). Re-init on
     // an existing home preserves its configured preset unless `--preset` is passed.
-    if input.preset.is_none()
-        && matches!(cx.config.origin, crate::config::Origin::BuiltIn)
+    let fresh_home = matches!(cx.config.origin, crate::config::Origin::BuiltIn)
         && matches!(
             setup::inspect_for_init(&cx.home, receipt::timestamp(execute::now_us()?)?, false),
             Ok(setup::Setup::Absent(_))
-        )
-    {
+        );
+    if input.preset.is_none() && fresh_home {
         input.preset = Some(se_config::config_policy::Preset::Full);
     }
-    let (configuration, repository, adoption) = prepare_input(cx, &mut input)?;
+    let (configuration, repository, adoption) = prepare_input(cx, &mut input, fresh_home)?;
     let mut lease = match acquire_setup_lease(cx)? {
         SetupLease::Direct(lease) => lease,
         SetupLease::LiveHost {

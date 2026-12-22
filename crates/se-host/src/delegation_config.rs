@@ -353,12 +353,8 @@ pub(crate) async fn execute(
     context: &ExecutionContext,
     input: DelegationSet,
     admission: &Admission,
-    terminal: &se_core::admission::HumanTerminal,
     deadline: &Deadline,
 ) -> Result<ExecutedCall> {
-    // This call skips the kernel plan, so it applies the registry's
-    // human-terminal policy for delegation settings itself.
-    se_core::admission::require_human_terminal("config.set", admission, terminal)?;
     require_owner(admission, "config.set")?;
     if admission.scope != Scope::Registry {
         return Err(SeError::new(Detail::OwnerRequired(
