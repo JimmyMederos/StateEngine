@@ -114,7 +114,7 @@ fn file_hops_skip_self_sites_and_empty_ranges() -> Check {
     };
     let output = page(vec![dependent(caller, vec![self_hop])], Vec::new())?;
     let lines: Vec<&str> = output.lines().take(2).collect();
-    assert_eq!(lines, ["callers:", "src/caller.rs"]);
+    assert_eq!(lines, ["dependents:", "src/caller.rs"]);
     assert!(!output.contains("bytes 0..0"), "{output}");
     assert!(!output.contains("(ImportedFile)"), "{output}");
 
@@ -154,24 +154,83 @@ fn an_unverified_caller_and_its_definition_are_labelled() -> Check {
     let mut verified = dependent(caller.clone(), vec![hop(Accuracy::ImportedFile)]);
     verified.definition = Some(RelativePath::new("src/url.rs")?);
     verified.relation = Some(DependentRelation::Caller);
+    let barrel = at(3, "src/barrel.rs", None)?;
     let mut import_only = dependent(
-        at(3, "src/barrel.rs", None)?,
-        vec![hop(Accuracy::ImportedFile)],
+        barrel.clone(),
+        vec![FileImpactHop {
+            from: FileId([1; 16]),
+            to: FileId([3; 16]),
+            site: barrel,
+            start_byte: 0,
+            end_byte: 0,
+            accuracy: Accuracy::ImportedFile,
+        }],
     );
     import_only.relation = Some(DependentRelation::ImportOnly);
-    let output = page(vec![verified, possible, import_only], Vec::new())?;
-    let lines: Vec<&str> = output.lines().take(6).collect();
+    let unchecked = dependent(
+        at(4, "src/whole_dep.rs", None)?,
+        vec![FileImpactHop {
+            from: FileId([1; 16]),
+            to: FileId([4; 16]),
+            site: at(4, "src/whole_dep.rs", None)?,
+            start_byte: 0,
+            end_byte: 0,
+            accuracy: Accuracy::ImportedFile,
+        }],
+    );
+    let output = page(vec![verified, unchecked, possible, import_only], Vec::new())?;
+    let lines: Vec<&str> = output.lines().take(8).collect();
     assert_eq!(
         lines,
         [
             "callers:",
             "src/caller.rs · of src/url.rs",
+            "dependents:",
+            "src/whole_dep.rs",
             "possible callers (name-only):",
             "src/caller.rs",
             "import-only dependents:",
             "src/barrel.rs",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn multi_hop_via_routes_render_without_byte_span_bloat() -> Check {
+    let via = at(2, "src/render/mod.rs", None)?;
+    let beside = at(3, "src/beside.rs", None)?;
+    let hops = vec![
+        FileImpactHop {
+            from: FileId([1; 16]),
+            to: FileId([2; 16]),
+            site: via,
+            start_byte: 0,
+            end_byte: 0,
+            accuracy: Accuracy::ImportedFile,
+        },
+        FileImpactHop {
+            from: FileId([2; 16]),
+            to: FileId([3; 16]),
+            site: beside.clone(),
+            start_byte: 0,
+            end_byte: 0,
+            accuracy: Accuracy::ImportedFile,
+        },
+    ];
+    let mut row = dependent(beside, hops);
+    row.relation = Some(DependentRelation::ImportOnly);
+    let output = page(vec![row], Vec::new())?;
+    let lines: Vec<&str> = output.lines().take(2).collect();
+    assert_eq!(
+        lines,
+        [
+            "import-only dependents:",
+            "src/beside.rs · 2 hops → src/render/mod.rs",
+        ]
+    );
+    assert!(!output.contains("bytes 0..0"), "{output}");
+    assert!(!output.contains("(ImportedFile)"), "{output}");
     Ok(())
 }
 
@@ -424,7 +483,7 @@ fn a_wide_diff_fits_every_budget_with_all_its_lines_and_its_callers() -> Check {
                     let count = page.lines().filter(|text| text.starts_with(line)).count();
                     assert_eq!(count, 1, "{line} at {max}: {page}");
                 }
-                assert!(page.contains("callers:\nsrc/caller_00.rs\n"), "{page}");
+                assert!(page.contains("dependents:\nsrc/caller_00.rs\n"), "{page}");
                 assert!(page.ends_with("some files unreadable\n"), "{page}");
             }
         }

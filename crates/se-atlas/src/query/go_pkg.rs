@@ -195,14 +195,99 @@ pub(crate) fn uses_qualified_symbol(
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SiblingMatch {
+    /// Sibling code directly references the primary target symbol itself.
+    Direct,
+    /// Sibling code references only an indirect same-file wrapper declaration.
+    Wrapper,
+    /// Whole-file target: symbol usage was not checked.
+    WholeFile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SiblingHit {
+    pub def_id: i64,
+    pub sibling_id: i64,
+    pub kind: SiblingMatch,
+}
+
 pub(crate) struct SiblingQuery<'a> {
     pub snapshot: &'a ReadSnapshot<'a>,
     pub root: Option<&'a IndexSourceRoot>,
     pub files: &'a [FileRef],
     pub symbol_name: Option<&'a str>,
+    pub is_member: bool,
     pub postings: &'a Postings,
     pub seen: &'a HashSet<i64>,
     pub budget: &'a Budget,
+}
+
+fn prev_go_ident(before: &str) -> &str {
+    let start = before
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    &before[start..]
+}
+
+fn looks_like_go_field_or_param_decl(before: &str, after: &str) -> bool {
+    let starts_item = before.is_empty() || before.ends_with(['{', ';', '(', ',']);
+    if !starts_item {
+        return false;
+    }
+    if after.starts_with("[]") || after.starts_with("<-chan") {
+        return true;
+    }
+    if let Some(rest) = after.strip_prefix('*')
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return true;
+    }
+    after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// True when `masked` Go source in the same package references `name` as an
+/// actual use rather than a dot-selected field/method on another value (for
+/// package-level symbols), a declaration, or a keyed struct literal field.
+fn uses_same_package_symbol(masked: &str, name: &str, is_member: bool) -> bool {
+    for line in masked.lines() {
+        for (start, end) in find_words(line, name, true) {
+            let before = line[..start].trim_end();
+            let after = line[end..].trim_start();
+            if !is_member && before.ends_with('.') {
+                continue;
+            }
+            let prev = prev_go_ident(before);
+            if matches!(prev, "package" | "func" | "type" | "var" | "const") {
+                continue;
+            }
+            if before.trim_start().starts_with("func")
+                && before.ends_with(')')
+                && after.starts_with('(')
+            {
+                continue;
+            }
+            if after.starts_with(":=") {
+                continue;
+            }
+            if after.starts_with(':') && !after.starts_with(":=") && prev != "case" {
+                continue;
+            }
+            if looks_like_go_field_or_param_decl(before, after) {
+                continue;
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn dir_go_candidates(
@@ -253,12 +338,11 @@ fn dir_go_candidates(
 }
 
 /// Verified same-package non-test Go sibling callers of `query.files`.
-/// Returns `(defining_file_id, sibling_file_id)` pairs.
 pub(crate) fn same_package_siblings(
     query: &SiblingQuery<'_>,
     incomplete: &mut ImpactIncomplete,
     deadline_reached: &mut bool,
-) -> Result<Vec<(i64, i64)>> {
+) -> Result<Vec<SiblingHit>> {
     let defining_go: Vec<&FileRef> = query
         .files
         .iter()
@@ -306,19 +390,43 @@ pub(crate) fn same_package_siblings(
         let Some(sib_pkg) = package_name(&masked) else {
             continue;
         };
-        if let Some(def_id) = defs.iter().find_map(|(def_id, pkg)| {
+        let mut best: Option<(i64, SiblingMatch)> = None;
+        for (def_id, pkg) in defs {
             if pkg != sib_pkg {
-                return None;
+                continue;
             }
-            let code_hit = match query.symbol_name {
-                None => true,
-                Some(sym) => std::iter::once(sym)
-                    .chain(query.postings.extra_names_for(*def_id))
-                    .any(|name| find_word(&masked, name).is_some()),
+            let hit = match query.symbol_name {
+                None => Some(SiblingMatch::WholeFile),
+                Some(sym) => {
+                    if uses_same_package_symbol(&masked, sym, query.is_member) {
+                        Some(SiblingMatch::Direct)
+                    } else if query
+                        .postings
+                        .extra_names_for(*def_id)
+                        .any(|name| uses_same_package_symbol(&masked, name, true))
+                    {
+                        Some(SiblingMatch::Wrapper)
+                    } else {
+                        None
+                    }
+                }
             };
-            code_hit.then_some(*def_id)
-        }) {
-            out.push((def_id, id));
+            if let Some(kind) = hit {
+                best = match best {
+                    Some((_, SiblingMatch::Direct)) => best,
+                    _ => Some((*def_id, kind)),
+                };
+                if matches!(kind, SiblingMatch::Direct | SiblingMatch::WholeFile) {
+                    break;
+                }
+            }
+        }
+        if let Some((def_id, kind)) = best {
+            out.push(SiblingHit {
+                def_id,
+                sibling_id: id,
+                kind,
+            });
         }
     }
     Ok(out)

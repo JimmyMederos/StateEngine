@@ -437,3 +437,166 @@ fn a_test_read_in_part_leaves_the_listed_tests_a_floor() -> TestResult {
     assert!(part.incomplete.partial_source && part.tests.more_is_floor);
     Ok(())
 }
+
+#[test]
+fn whole_file_target_leaves_dependent_relation_unchecked() -> TestResult {
+    let repo = TestRepo::build(
+        "whole-file-relation",
+        &[
+            ("src/w.ts", "export function alpha() { return 1; }\n"),
+            (
+                "src/caller.ts",
+                "import { alpha } from './w';\nexport function run() { return alpha(); }\n",
+            ),
+            (
+                "src/outer.ts",
+                "import { run } from './caller';\nexport function main() { return run(); }\n",
+            ),
+        ],
+    )?;
+    let found = impact_of(&repo, Target::File("src/w.ts".into()))?;
+    assert_eq!(found.callers.items.len(), 2, "{:?}", found.callers.items);
+    assert!(
+        found.callers.items.iter().all(|c| c.relation.is_none()),
+        "whole-file targets must not guess ImportOnly or Caller: {:?}",
+        found.callers.items
+    );
+    Ok(())
+}
+
+#[test]
+fn ts_reexport_with_wrapper_call_is_not_a_direct_caller() -> TestResult {
+    use se_types::code::DependentRelation;
+    let repo = TestRepo::build(
+        "ts-reexport-wrapper",
+        &[
+            (
+                "src/def.ts",
+                "export function target() { return 1; }\nexport function outer() { return target(); }\n",
+            ),
+            (
+                "src/real.ts",
+                "import { target } from './def';\nexport function useTarget() { return target(); }\n",
+            ),
+            (
+                "src/reexport_and_outer.ts",
+                "export { target } from './def';\nimport { outer } from './def';\nexport function run() { return outer(); }\n",
+            ),
+            (
+                "src/only_outer.ts",
+                "import { outer } from './def';\nexport function viaOuter() { return outer(); }\n",
+            ),
+            (
+                "src/downstream.ts",
+                "import { run } from './reexport_and_outer';\nexport function app() { return run(); }\n",
+            ),
+        ],
+    )?;
+    let found = impact_of(&repo, Target::Auto("src/def.ts::target".into()))?;
+    let relation_of = |path: &str| {
+        found
+            .callers
+            .items
+            .iter()
+            .find(|c| c.path == path)
+            .map(|c| c.relation)
+    };
+    assert_eq!(
+        relation_of("src/real.ts"),
+        Some(Some(DependentRelation::Caller)),
+        "{:?}",
+        found.callers.items
+    );
+    assert_eq!(
+        relation_of("src/reexport_and_outer.ts"),
+        Some(Some(DependentRelation::ImportOnly)),
+        "re-exporting target while calling only outer() must not claim Caller: {:?}",
+        found.callers.items
+    );
+    assert_eq!(
+        relation_of("src/only_outer.ts"),
+        Some(Some(DependentRelation::ImportOnly)),
+        "{:?}",
+        found.callers.items
+    );
+    assert_eq!(
+        relation_of("src/downstream.ts"),
+        Some(Some(DependentRelation::ImportOnly)),
+        "transitive dependents of wrapper callers stay reachable: {:?}",
+        found.callers.items
+    );
+    Ok(())
+}
+
+#[test]
+fn go_same_package_wrapper_and_field_shadow_are_not_direct_callers() -> TestResult {
+    use se_types::code::DependentRelation;
+    let repo = TestRepo::build(
+        "go-sibling-relation",
+        &[
+            (
+                "pkg/target.go",
+                "package demo\n\nfunc Target() int { return 1 }\nfunc Outer() int { return Target() }\n",
+            ),
+            (
+                "pkg/real.go",
+                "package demo\n\nfunc Real() int { return Target() }\n",
+            ),
+            (
+                "pkg/onlyouter.go",
+                "package demo\n\nfunc CallOuter() int { return Outer() }\n",
+            ),
+            (
+                "pkg/shadow.go",
+                "package demo\n\ntype Config struct {\n\tTarget string\n}\n\nfunc UseField(c Config) string { return c.Target }\n",
+            ),
+            (
+                "pkg/shadow_method.go",
+                "package demo\n\ntype Box struct{}\nfunc (Box) Target() int { return 2 }\nfunc UseMethod(b Box) int { return b.Target() }\n",
+            ),
+        ],
+    )?;
+    let found = impact_of(&repo, Target::Auto("pkg/target.go::Target".into()))?;
+    let relation_of = |items: &[se_atlas::query::impact::Caller], path: &str| {
+        items.iter().find(|c| c.path == path).map(|c| c.relation)
+    };
+    assert_eq!(
+        relation_of(&found.callers.items, "pkg/real.go"),
+        Some(Some(DependentRelation::Caller)),
+        "{:?}",
+        found.callers.items
+    );
+    assert_eq!(
+        relation_of(&found.callers.items, "pkg/onlyouter.go"),
+        Some(Some(DependentRelation::ImportOnly)),
+        "onlyouter.go calls Outer(), not Target(): {:?}",
+        found.callers.items
+    );
+    assert_eq!(
+        relation_of(&found.callers.items, "pkg/shadow.go"),
+        None,
+        "field-only c.Target must not be labeled Caller: {:?}",
+        found.callers.items
+    );
+    assert_ne!(
+        relation_of(&found.callers.items, "pkg/shadow_method.go"),
+        Some(Some(DependentRelation::Caller)),
+        "b.Target() on unrelated struct must not be labeled verified Caller: {:?}",
+        found.callers.items
+    );
+
+    // Even with include_name_only=true, shadow.go is at most PossibleCaller, never Caller.
+    let mut with_mentions = ImpactRequest::new(Target::Auto("pkg/target.go::Target".into()));
+    with_mentions.deadline = Duration::from_secs(30);
+    let Answer::Found(all) = impact_with_source(&repo.reader()?, Some(&repo.root), &with_mentions)?
+    else {
+        return Err("target did not resolve".into());
+    };
+    assert_eq!(
+        relation_of(&all.callers.items, "pkg/shadow.go"),
+        Some(Some(DependentRelation::PossibleCaller)),
+        "{:?}",
+        all.callers.items
+    );
+    Ok(())
+}

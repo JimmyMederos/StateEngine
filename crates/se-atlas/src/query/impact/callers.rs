@@ -1,4 +1,5 @@
 //! Bounded shortest-path caller walk and finalization for `query::impact`.
+use crate::index::extract::SymbolKind;
 use crate::index::{
     Result,
     custody::IndexSourceRoot,
@@ -7,7 +8,7 @@ use crate::index::{
 };
 use crate::query::{
     TargetOf, WalkBounds, WalkStop,
-    go_pkg::{SiblingQuery, same_package_siblings},
+    go_pkg::{SiblingMatch, SiblingQuery, same_package_siblings},
     impact::{
         CallerVia, DEFAULT_DEPTH, Impact, ImpactRequest, MAX_DEPTH, MAX_WALK, Postings,
         listing::{RawCaller, WalkedCallers},
@@ -47,6 +48,7 @@ struct CallerWalk<'a> {
     max_depth: u32,
     max_walk: usize,
     profile: TargetProfile,
+    is_member: bool,
     base_qualifiers: HashSet<String>,
     declarations: HashSet<(i64, u32)>,
     postings_cache: HashMap<String, HashSet<i64>>,
@@ -61,6 +63,7 @@ struct CallerWalk<'a> {
     excluded: HashSet<i64>,
     /// Files importing the symbol itself, by whether their code uses it.
     named: HashSet<i64>,
+    direct_callers: HashSet<i64>,
     users: HashSet<i64>,
     passing: HashSet<i64>,
     /// The defining files each caller reaches.
@@ -88,6 +91,10 @@ impl<'a> CallerWalk<'a> {
             postings_cache.insert(name.to_lowercase(), postings.direct.clone());
         }
         let (profile, base_qualifiers) = scan_profile(snapshot, target)?;
+        let is_member = target
+            .symbols()
+            .iter()
+            .any(|sym| matches!(sym.kind, Some(SymbolKind::Method)));
         let declarations = target
             .symbols()
             .iter()
@@ -102,6 +109,7 @@ impl<'a> CallerWalk<'a> {
             max_depth,
             max_walk: MAX_WALK,
             profile,
+            is_member,
             base_qualifiers,
             declarations,
             postings_cache,
@@ -112,6 +120,7 @@ impl<'a> CallerWalk<'a> {
             rejected_direct: HashSet::new(),
             excluded: HashSet::new(),
             named: HashSet::new(),
+            direct_callers: HashSet::new(),
             users: HashSet::new(),
             passing: HashSet::new(),
             origins: HashMap::new(),
@@ -402,6 +411,9 @@ impl<'a> CallerWalk<'a> {
                 if let Some(used) = self.verify_symbol_importer(&check, out)? {
                     if is_primary {
                         self.named.insert(importer);
+                        if used == Use::Code {
+                            self.direct_callers.insert(importer);
+                        }
                     }
                     if used == Use::Code {
                         self.passing.remove(&importer);
@@ -502,6 +514,7 @@ impl CallerWalk<'_> {
                 root: self.root,
                 files: &out.files,
                 symbol_name,
+                is_member: self.is_member,
                 postings: self.postings,
                 seen: &self.defining,
                 budget: self.budget,
@@ -509,13 +522,20 @@ impl CallerWalk<'_> {
             &mut out.incomplete,
             &mut out.deadline_reached,
         )?;
-        for (def_id, sibling) in siblings {
-            if symbol_name.is_some() {
-                self.named.insert(sibling);
-                self.users.insert(sibling);
+        for hit in siblings {
+            match hit.kind {
+                SiblingMatch::Direct => {
+                    self.named.insert(hit.sibling_id);
+                    self.direct_callers.insert(hit.sibling_id);
+                    self.users.insert(hit.sibling_id);
+                }
+                SiblingMatch::Wrapper => {
+                    self.users.insert(hit.sibling_id);
+                }
+                SiblingMatch::WholeFile => {}
             }
-            let chain = vec![def_id, sibling];
-            if !self.relax(sibling, 1, CallerVia::Imports, chain, out) {
+            let chain = vec![hit.def_id, hit.sibling_id];
+            if !self.relax(hit.sibling_id, 1, CallerVia::Imports, chain, out) {
                 break;
             }
         }
@@ -696,7 +716,7 @@ pub(super) fn walk_callers(
         verified: walk.verified,
         chains,
         named: walk.named,
-        passing: walk.passing,
+        direct_callers: walk.direct_callers,
         possible_tests: possible.tests,
         possible_callers: possible.callers.into_iter().collect(),
         excluded: walk.excluded,

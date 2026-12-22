@@ -155,12 +155,16 @@ pub(super) fn impact_page(
         }
     };
     for (heading, wanted) in [
-        ("callers:", DependentRelation::Caller),
+        ("callers:", Some(DependentRelation::Caller)),
+        ("dependents:", None),
         (
             "possible callers (name-only):",
-            DependentRelation::PossibleCaller,
+            Some(DependentRelation::PossibleCaller),
         ),
-        ("import-only dependents:", DependentRelation::ImportOnly),
+        (
+            "import-only dependents:",
+            Some(DependentRelation::ImportOnly),
+        ),
     ] {
         let mut headed = false;
         for dependent in &value.dependents {
@@ -176,7 +180,7 @@ pub(super) fn impact_page(
                 &mut output,
                 dependent,
                 false,
-                wanted == DependentRelation::PossibleCaller,
+                wanted == Some(DependentRelation::PossibleCaller),
             );
         }
     }
@@ -211,11 +215,12 @@ pub(super) fn impact_page(
         fit,
     )
 }
-/// Classify a dependent row when `relation` is present, falling back cleanly
-/// for older wire payloads that omit it.
-fn dependent_relation(dependent: &Dependent) -> DependentRelation {
+/// Classify a dependent row: checked symbol relations keep their variant,
+/// while unchecked whole-file dependents stay `None` unless a hop is
+/// name-only.
+fn dependent_relation(dependent: &Dependent) -> Option<DependentRelation> {
     if let Some(relation) = dependent.relation {
-        return relation;
+        return Some(relation);
     }
     let unverified = dependent
         .hops
@@ -225,13 +230,7 @@ fn dependent_relation(dependent: &Dependent) -> DependentRelation {
             .file_hops
             .iter()
             .any(|hop| hop.accuracy == Accuracy::NameOnly);
-    if unverified {
-        DependentRelation::PossibleCaller
-    } else if dependent.hops.is_empty() && dependent.file_hops.len() > 1 {
-        DependentRelation::ImportOnly
-    } else {
-        DependentRelation::Caller
-    }
+    unverified.then_some(DependentRelation::PossibleCaller)
 }
 
 fn render_dependent(
@@ -262,7 +261,9 @@ fn render_dependent(
     let hops = dependent.hops.iter().map(|h| (&h.site, h.accuracy));
     let files = dependent.file_hops.iter().map(|h| (&h.site, h.accuracy));
     for (site, accuracy) in hops.chain(files) {
-        if *site == dependent.pointer || site.span.is_none() {
+        if *site == dependent.pointer
+            || (site.path == dependent.pointer.path && site.span.is_none())
+        {
             continue;
         }
         output.push_str(&format!(" → {}", pointer(site)));

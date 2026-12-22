@@ -81,8 +81,9 @@ pub struct Caller {
     pub path: String,
     pub depth: u32,
     pub via: CallerVia,
-    /// How this caller relates to the target (verified caller, possible caller, or import-only).
-    pub relation: se_types::code::DependentRelation,
+    /// How this caller relates to the target symbol (`None` for whole-file targets
+    /// where symbol usage was not checked).
+    pub relation: Option<se_types::code::DependentRelation>,
     /// File path chain from the defining file to `path` (inclusive).
     pub chain: Vec<String>,
     /// The one defining file it reaches, when the target names several.
