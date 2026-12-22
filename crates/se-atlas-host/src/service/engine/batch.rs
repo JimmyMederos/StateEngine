@@ -342,6 +342,7 @@ mod tests {
         let scratch = Scratch(path);
         std::fs::create_dir(scratch.0.join("source"))?;
         let (shared, _mailbox) = Shared::new(RootSpec {
+            worktree: None,
             project: ProjectId::from_parts(1_700_000_000_000, [3; 10])?,
             root: RootId::from_parts(1_700_000_000_000, [4; 10])?,
             source: scratch.0.join("source"),

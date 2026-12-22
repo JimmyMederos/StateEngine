@@ -161,6 +161,7 @@ mod tests {
             state: se_types::code::IndexState::Disabled,
             coverage: se_types::code::Coverage::default(),
             memory: None,
+            worktree: None,
         };
         let dirty = "evil \x1b[31mred\x1b[0m \u{202e}bidi\u{0085}c1";
         let output: se_core::ops::AnyOutput =
@@ -230,6 +231,7 @@ mod tests {
             state: se_types::code::IndexState::Disabled,
             coverage: se_types::code::Coverage::default(),
             memory: None,
+            worktree: None,
         };
         let dirty = "\u{202e}".repeat(64);
         let output: se_core::ops::AnyOutput =

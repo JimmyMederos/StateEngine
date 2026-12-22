@@ -9,7 +9,7 @@ use crate::service::{
 use se_atlas::index::{custody::IndexSourceRoot, store::Reader};
 use se_types::{
     ProjectId, Result,
-    code::{CacheEpoch, IndexSummary, RecordFeed, RootId},
+    code::{CacheEpoch, DescribedWorktree, IndexSummary, RecordFeed, RootId},
 };
 use std::{
     path::PathBuf,
@@ -31,6 +31,8 @@ pub struct RootSpec {
     pub source: PathBuf,
     /// A directory owned by this root alone; the store lives inside it.
     pub directory: PathBuf,
+    /// Set when `source` is a temporary agent's worktree; answers name it.
+    pub worktree: Option<DescribedWorktree>,
 }
 
 /// What a record feed batch did.
@@ -152,6 +154,7 @@ impl Shared {
             state: progress.state(&dirty),
             coverage: progress.coverage(&dirty),
             memory: None,
+            worktree: self.spec.worktree.clone(),
         };
         let paths = Dirty {
             paths: dirty.snapshot(),
@@ -281,6 +284,18 @@ impl Root {
     pub fn signal_stop(&self) {
         self.shared.stopping.store(true, Ordering::Release);
         self.shared.send(Msg::Stop);
+    }
+
+    /// Close idle store connections, so a stopped root's folder can be deleted.
+    #[cfg(all(
+        feature = "listener",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    pub(crate) fn close_readers(&self) -> Result<()> {
+        let mut pool = self.shared.readers.lock();
+        pool.as_mut()
+            .map(|pool| pool.idle.clear())
+            .map_err(|_| poisoned("reader pool"))
     }
 
     /// Wait until `until` for a signalled writer. A writer still running at

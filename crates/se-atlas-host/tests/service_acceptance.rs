@@ -486,6 +486,7 @@ fn failed_startup_preserves_unreadable_and_stop_shuts_down_cleanly() -> TestResu
     let missing_parent = TempDir::new("missing-src")?;
     let state_open = TempDir::new("missing-state")?;
     let bad_spec = RootSpec {
+        worktree: None,
         project: project_id(2)?,
         root: root_id(2)?,
         source: missing_parent.join("does-not-exist"),

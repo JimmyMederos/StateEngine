@@ -11,6 +11,7 @@ pub mod atlas_owner;
 pub mod atlas_queries;
 pub mod atlas_records;
 pub mod atlas_runtime;
+pub mod delegate_worktree;
 #[cfg(all(
     feature = "listener",
     any(target_os = "linux", target_os = "macos", windows)

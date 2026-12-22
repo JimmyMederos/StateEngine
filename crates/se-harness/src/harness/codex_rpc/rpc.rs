@@ -139,6 +139,12 @@ pub(super) async fn read(
         let Some(binding) = weak.upgrade() else {
             return;
         };
+        // A lost connection, as opposed to a message that breaks the protocol.
+        let ended = match &next {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(error) => error.code() == se_types::Code::SourceUnreadable,
+        };
         let result = match next {
             Ok(Some((
                 wire::Message::Response {
@@ -197,7 +203,11 @@ pub(super) async fn read(
             Err(error) => Err(error),
         };
         if let Err(error) = result {
-            binding.fail(error);
+            if ended && binding.closed_by_host().unwrap_or(false) {
+                binding.completion.nudge();
+            } else {
+                binding.fail(error);
+            }
             return;
         }
     }
@@ -295,6 +305,143 @@ mod tests {
             );
         }
         Ok(())
+    }
+    /// The app-server side of one connection. It answers every request with an
+    /// empty page and, once the host closes or `answers` run out, drops the
+    /// connection with bytes unread: the host then reads a reset.
+    #[cfg(unix)]
+    async fn resetting_server(
+        listener: tokio::net::UnixListener,
+        answers: usize,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        let (stream, _) = listener.accept().await?;
+        let mut socket = tokio_tungstenite::accept_async(stream).await?;
+        for _ in 0..answers {
+            let Some(Ok(Frame::Text(text))) = socket.next().await else {
+                return Err("expected one request".into());
+            };
+            let request: Value = serde_json::from_str(&text)?;
+            let reply = json!({"id": request["id"], "result": {"data": []}});
+            socket.send(Frame::text(reply.to_string())).await?;
+        }
+        socket.get_ref().readable().await?;
+        Ok(())
+    }
+
+    /// What the binding reports after its connection is reset, with
+    /// `active` as the running turn and `stop` as a host-requested stop.
+    #[cfg(unix)]
+    async fn failure_after_reset(
+        active: Option<&str>,
+        stop: bool,
+    ) -> std::result::Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        struct NoIo;
+        impl ProviderIoPlatform for NoIo {
+            fn open(
+                &self,
+                _: &se_proc::OwnedProcess,
+                _: &crate::SessionIdentity,
+            ) -> Result<crate::ProviderIo> {
+                Err(poisoned())
+            }
+            fn read<'a>(
+                &'a self,
+                _: &'a ProviderTransport,
+                _: ProviderStream,
+                _: std::num::NonZeroU32,
+                _: CallContext,
+            ) -> HostFuture<'a, StreamRead> {
+                Box::pin(async { Err(poisoned()) })
+            }
+            fn write<'a>(
+                &'a self,
+                _: &'a ProviderTransport,
+                _: Vec<u8>,
+                _: CallContext,
+            ) -> HostFuture<'a, crate::StreamWrite> {
+                Box::pin(async { Err(poisoned()) })
+            }
+            fn finish_input<'a>(
+                &'a self,
+                _: &'a ProviderTransport,
+                _: CallContext,
+            ) -> HostFuture<'a, ()> {
+                Box::pin(async { Err(poisoned()) })
+            }
+            fn close<'a>(&'a self, _: &'a ProviderTransport, _: CallContext) -> HostFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("se-cr-{}-{next}", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        // The stop lists the thread's turns, then cleans its terminals; a
+        // running turn is interrupted first.
+        let answers = match (stop, active) {
+            (false, _) => 0,
+            (true, None) => 2,
+            (true, Some(_)) => 3,
+        };
+        let server = tokio::spawn(resetting_server(listener, answers));
+        let home = std::env::temp_dir();
+        let harness = CodexHarness::new(
+            Arc::new(NoIo),
+            BlockingPool::new(tokio::runtime::Handle::current()),
+            home.clone(),
+            home.clone(),
+            1,
+            ConfigFile::default(),
+        );
+        let cx = context(se_types::Generation::new(1)?, Duration::from_secs(10));
+        let transport = ProviderTransport::console();
+        let connected = harness
+            .connect(transport, Some(&path), false, None, &home, &cx)
+            .await;
+        std::fs::remove_file(&path)?;
+        let binding = connected?;
+        {
+            let mut state = binding.state.lock().map_err(|_| "binding state")?;
+            state.conversation = Some(ProviderSessionId::new("thread")?);
+            state.active_turn = active.map(str::to_owned);
+        }
+        let held = HarnessBinding::new(binding.clone());
+        if stop {
+            harness.graceful_stop(&held, cx).await?;
+        } else {
+            // Bytes the server never reads turn its drop into a reset.
+            let ping = binding.notify("ping", json!({}), &cx).await;
+            ping?;
+        }
+        server.await??;
+        let reader = binding.tasks.lock().map_err(|_| "tasks")?.remove(0);
+        tokio::time::timeout(Duration::from_secs(10), reader).await??;
+        let observed = held.observe(false);
+        assert!(stop || observed.failure.is_some());
+        Ok(observed.failure.map(|failure| failure.message()))
+    }
+
+    /// The reset that follows the host's own close of a settled worker is not
+    /// a failure; one with a turn running, or that the host did not ask for,
+    /// still is.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_reset_the_host_did_not_cause_is_a_binding_failure()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            assert_eq!(failure_after_reset(None, true).await?, None);
+            for (active, stop) in [(None, false), (Some("turn"), false), (Some("turn"), true)] {
+                let failure = failure_after_reset(active, stop).await?;
+                let text = failure.ok_or("a lost connection was not reported")?;
+                assert!(text.contains("Codex"), "{text}");
+            }
+            Ok(())
+        })
     }
     #[test]
     fn provider_diagnostics_never_reflect_credentials_or_their_encodings() {

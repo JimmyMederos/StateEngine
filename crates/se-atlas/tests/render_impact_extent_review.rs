@@ -23,6 +23,7 @@ fn answer(value: Impact) -> Result<Answer<Read<Impact>>, Box<dyn std::error::Err
                 "watch_activation_attempts":0,"watch_limited_activations":0,"reasons":[]
             }))?,
             memory: None,
+            worktree: None,
         },
         snapshot_advanced: false,
         epoch_retired: false,
@@ -448,5 +449,57 @@ fn companions_leave_a_compact_page_before_any_caller_or_test() -> Check {
         }
     }
     assert!(with > 0 && without > 0, "{with} with, {without} without");
+    Ok(())
+}
+
+/// An answer about a temporary agent's worktree names that folder, and a diff
+/// against HEAD says how to cover the commits HEAD already holds.
+#[test]
+fn a_worktree_page_names_its_folder_and_the_commit_it_started_at() -> Check {
+    let base = "0123456789abcdef0123456789abcdef01234567";
+    let empty = Impact {
+        dependents: Vec::new(),
+        tests: Vec::new(),
+        records: Vec::new(),
+        omitted_frontier: 0,
+        frontier_count_complete: true,
+        next: None,
+        complete: true,
+    };
+    let mut found = answer(empty)?;
+    let page = |found: &Answer<Read<Impact>>, against: &str, surface| {
+        let scope = DiffScope {
+            base: against.into(),
+            ..DiffScope::default()
+        };
+        let beside = render::Beside {
+            diff: Some(&scope),
+            co_changed: None,
+        };
+        render::impact_report(found, beside, 4096, surface)
+    };
+    let plain = page(&found, "HEAD", render::Surface::Cli)?;
+    assert!(!plain.contains("worktree"), "{plain}");
+    found.index.worktree = Some(DescribedWorktree {
+        path: "/data/worktrees/wo\u{1b}rker".into(),
+        base: base.into(),
+    });
+    let own = page(&found, "HEAD", render::Surface::Cli)?;
+    assert!(
+        own.starts_with("diff against HEAD: 0 changed files\n"),
+        "{own}"
+    );
+    assert!(
+        own.contains("started at 0123456789ab; --diff 0123456789ab covers"),
+        "{own}"
+    );
+    assert!(
+        own.contains(" · worktree /data/worktrees/wo") && !own.contains('\u{1b}'),
+        "{own}"
+    );
+    let tool = page(&found, "HEAD", render::Surface::Tool)?;
+    assert!(tool.contains("diff \"0123456789ab\" covers"), "{tool}");
+    let covered = page(&found, base, render::Surface::Cli)?;
+    assert!(!covered.contains("started at"), "{covered}");
     Ok(())
 }

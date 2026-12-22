@@ -132,6 +132,7 @@ impl LiveRoot {
 
     pub fn start_in(repo: TempDir, state: TempDir) -> Result<Self, Box<dyn std::error::Error>> {
         let spec = RootSpec {
+            worktree: None,
             project: project_id(1)?,
             root: root_id(1)?,
             source: repo.path().to_path_buf(),

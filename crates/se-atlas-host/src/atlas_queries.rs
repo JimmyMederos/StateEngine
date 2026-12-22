@@ -2,7 +2,10 @@
 //! project's worktrees and signal interest; they never start a build
 //! themselves, and records reach an answer only through core's check.
 #[cfg(feature = "listener")]
-use crate::atlas_records::AtlasRecordReader;
+use crate::{
+    atlas_records::AtlasRecordReader,
+    delegate_worktree::{agent, own_root},
+};
 use se_atlas::errors::AtlasResult;
 #[cfg(feature = "listener")]
 use se_store::Scope;
@@ -107,7 +110,13 @@ pub fn owner_read<R: Snapshot>(
             "one admitted registered project",
         ));
     };
-    let root = request.options().root.as_ref();
+    // An agent working in its own worktree means that one, not the project's
+    // checkout, unless it names a root.
+    let root = match &request.options().root {
+        Some(root) => Some(root.clone()),
+        None => own_root(owner, read, project, agent(admission))?,
+    };
+    let root = root.as_ref();
     request_project(owner, read, project, root)?;
     let summary = owner.summary(project, root)?;
     if &summary.project != project || root.is_some_and(|root| root != &summary.root) {
@@ -185,6 +194,10 @@ pub fn remote_owner_read(
     };
     let root = request.options().root.as_ref();
     owner.observe_project(project, roots)?;
+    if let Some(root) = root {
+        // A temporary agent's worktree is never a remote caller's to read.
+        owner.require_saved_root(project, root)?;
+    }
     owner.request_interest(project, root)?;
     let summary = owner.summary(project, root)?;
     if &summary.project != project || root.is_some_and(|root| root != &summary.root) {
@@ -440,6 +453,7 @@ mod refusal_tests {
             project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
             root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
             memory: None,
+            worktree: None,
             epoch: None,
             generation: None,
             state: IndexState::Disabled,
@@ -474,6 +488,7 @@ mod refusal_tests {
             project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
             root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
             memory: None,
+            worktree: None,
             epoch: None,
             generation: None,
             state: IndexState::Unreadable {

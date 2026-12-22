@@ -43,6 +43,7 @@ fn index() -> std::result::Result<IndexSummary, Box<dyn std::error::Error>> {
         state: IndexState::Current,
         coverage: Coverage::default(),
         memory: None,
+        worktree: None,
     })
 }
 

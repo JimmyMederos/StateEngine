@@ -4,8 +4,9 @@
 #[cfg(feature = "listener")]
 use super::read_slot::{Bounded, ReadSlot};
 use super::record_fence::*;
+use se_repository::managed_worktree::ManagedWorktree;
 use se_types::{
-    ProjectId, Result, SeError,
+    AgentId, ProjectId, Result, SeError,
     code::{IndexSummary, RootId},
 };
 use std::sync::{Arc, OnceLock};
@@ -19,6 +20,34 @@ pub trait AtlasReadPort: Send + Sync {
     fn is_enabled(&self) -> bool;
     /// Current project roots from the caller's authoritative read snapshot.
     fn observe_project(&self, _project: &ProjectId, _roots: &[se_store::Root]) -> Result<()> {
+        Ok(())
+    }
+    /// Index one temporary agent's own worktree beside the project's saved
+    /// roots and name its root. Repeating it is cheap; a worktree that is gone
+    /// or no longer the recorded one is refused.
+    fn observe_worktree(
+        &self,
+        _project: &ProjectId,
+        _agent: &AgentId,
+        _worktree: &ManagedWorktree,
+    ) -> Result<RootId> {
+        Err(se_core::scope::unreadable(
+            "Atlas worktree",
+            "this controller cannot index a temporary agent's worktree; restart the host",
+        ))
+    }
+    /// Stop indexing a temporary agent's worktree and delete its index,
+    /// including one an earlier host left behind.
+    fn release_worktree(
+        &self,
+        _project: &ProjectId,
+        _worktree: &ManagedWorktree,
+        _until: std::time::Instant,
+    ) -> Result<()> {
+        Ok(())
+    }
+    /// Refuse a root that is not one of the project's saved roots.
+    fn require_saved_root(&self, _project: &ProjectId, _root: &RootId) -> Result<()> {
         Ok(())
     }
     /// Signal an admitted query's project without doing native work here.
@@ -65,6 +94,39 @@ impl AtlasOwnerPort {
             reader.observe_project(project, roots)?;
         }
         Ok(())
+    }
+    pub fn observe_worktree(
+        &self,
+        project: &ProjectId,
+        agent: &AgentId,
+        worktree: &ManagedWorktree,
+    ) -> Result<RootId> {
+        self.reader
+            .get()
+            .ok_or_else(no_controller)?
+            .observe_worktree(project, agent, worktree)
+    }
+    /// Nothing to release when this host has no controller.
+    pub fn release_worktree(
+        &self,
+        project: &ProjectId,
+        worktree: &ManagedWorktree,
+        until: std::time::Instant,
+    ) -> Result<()> {
+        self.reader.get().map_or(Ok(()), |reader| {
+            reader.release_worktree(project, worktree, until)
+        })
+    }
+    #[cfg(feature = "listener")]
+    pub(crate) fn require_saved_root(&self, project: &ProjectId, root: &RootId) -> Result<()> {
+        self.reader
+            .get()
+            .ok_or_else(no_controller)?
+            .require_saved_root(project, root)
+    }
+    /// Whether a controller is installed, enabled or not.
+    pub fn is_installed(&self) -> bool {
+        self.reader.get().is_some()
     }
     #[cfg(feature = "listener")]
     pub fn is_available(&self) -> bool {

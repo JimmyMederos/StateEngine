@@ -641,6 +641,7 @@ fn captured_provider_edit_reaches_v5_activity_and_only_its_author() -> Check {
     )?)?);
     let state_dir = f.home.join("atlas");
     let spec = RootSpec {
+        worktree: None,
         project: f.project.clone(),
         root: support::root_id(9)?,
         source: worktree.clone(),

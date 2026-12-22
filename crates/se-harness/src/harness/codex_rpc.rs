@@ -527,6 +527,18 @@ impl Harness for CodexHarness {
         Box::pin(async move {
             let binding = bound(binding)?;
             let conversation = binding.conversation()?;
+            if binding.closed_by_host()? {
+                // An earlier attempt settled and closed this connection. Only
+                // the native stop is left.
+                return Ok(ProviderInterrupt {
+                    conversation,
+                    requested: true,
+                    unconfirmed_cleanup: None,
+                    vendor_event: Read::Absent {
+                        checked: "the host already closed this settled connection".into(),
+                    },
+                });
+            }
             let active = binding.active_turn()?;
             // One grace budget bounds the whole stop: the interrupt takes at
             // most a third, so the asks that leave the shared server's thread
@@ -569,6 +581,7 @@ impl Harness for CodexHarness {
                     unconfirmed.join(" and ")
                 )
             });
+            binding.expect_close()?;
             let closed = binding
                 .sender
                 .lock()
@@ -671,6 +684,10 @@ impl AdapterBinding for Arc<Binding> {
             capture_pending: changed,
             ..Default::default()
         };
+        // Closed after its last turn: neither working nor failed.
+        if self.closed_by_host().unwrap_or(false) {
+            return observed;
+        }
         let has_approvals = self
             .state
             .lock()

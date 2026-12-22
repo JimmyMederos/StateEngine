@@ -293,6 +293,14 @@ pub enum IndexState {
     Draining,
     Closed,
 }
+/// The temporary agent's worktree an index describes, so its reader can tell
+/// the answer is about that folder and not the project's own checkout.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DescribedWorktree {
+    pub path: String,
+    /// The commit its branch started at: a diff against it covers its commits.
+    pub base: String,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct IndexSummary {
     pub project: ProjectId,
@@ -303,6 +311,9 @@ pub struct IndexSummary {
     pub coverage: Coverage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryBudget>,
+    /// Absent when the index describes one of the project's saved roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<DescribedWorktree>,
 }
 impl IndexSummary {
     /// Record a coverage gap once.

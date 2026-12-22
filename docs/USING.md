@@ -247,6 +247,11 @@ not touched, and uncommitted changes in your checkout are not copied. The worktr
 under `worktrees/` in the data home. Git filters and hooks do not run when it is made, so
 files kept in Git LFS appear as pointers.
 
+The agent's Atlas queries and edit hints read its own worktree, never your checkout, and
+each answer names the worktree. `impact --diff HEAD` shows its uncommitted work; use the
+starting commit shown there to include its commits. The index is deleted when the agent
+finishes, even if the worktree is kept.
+
 When the agent finishes, is cancelled or expires, an untouched worktree and its branch are
 removed. Anything else is kept: new commits, changed, untracked or ignored files, or a
 state that could not be read. The notice then lists the commits and files, the path and
@@ -256,7 +261,8 @@ that way keeps its branch.
 The project folder must be the top of a Git repository with at least one commit. A profile
 with `git_write = true` is refused, because a worktree shares its `.git` metadata with the
 project. For the same reason, a `git_write` launch in the project itself is refused while a
-delegated worktree exists. A worktree whose commit contains symbolic links is always kept.
+delegated worktree exists; the refusal names what is left and how to remove it. A
+worktree whose commit contains symbolic links is always kept.
 `se remote delegate` does not offer worktrees.
 
 ## Private project instructions

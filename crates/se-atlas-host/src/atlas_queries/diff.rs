@@ -318,6 +318,7 @@ mod tests {
             project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
             root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
             memory: None,
+            worktree: None,
             epoch: None,
             generation: None,
             state: IndexState::Current,
