@@ -235,6 +235,15 @@ machine's `[delegation].allow`. The worker is one-shot, cannot delegate
 further, never exceeds the approved agent's profile, and its lifetime is capped
 by each machine. Watch or message it with the returned worker target and
 session.
+
+Read-only remote Atlas queries run through CLI `se remote atlas
+<find|inspect|refs|impact|outline|map|changes> --host NAME --project PROJECT-ID`
+or MCP `stateengine_remote_atlas` (`{ host, request: { project, query: { kind, ... } } }`).
+They are authorized by the existing paired machine grant (`list` verb plus
+project scope; no separate consent step), enforce narrow project scope and
+coordination-home exclusion on the destination, cap answers at 49152 bytes,
+refuse record-only `find` kinds, and never write, trigger hooks, read
+destination project records, or expose destination edit authorship.
 "#,
     },
     Topic {

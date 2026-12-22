@@ -31,6 +31,24 @@ impl crate::remote_cli::client::ClientPresentation for Host {
     ) -> io::Result<u8> {
         crate::render::output(value, json, quiet, stdout)
     }
+
+    fn write_atlas_output<O: Write>(
+        &self,
+        value: &AnyOutput,
+        json: bool,
+        quiet: bool,
+        atlas: &se_core::ops::AtlasOptions,
+        stdout: &mut O,
+    ) -> io::Result<u8> {
+        crate::render::output_with_hints(
+            value,
+            json,
+            quiet,
+            crate::render::CommandHints::default(),
+            Some(atlas),
+            stdout,
+        )
+    }
 }
 
 /// A native send's keyed pending record. JSON callers get it up front; people see it only

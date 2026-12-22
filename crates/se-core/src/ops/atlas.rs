@@ -677,15 +677,16 @@ pub struct AtlasOutlineOutput {
 }
 
 impl super::AnyOp {
-    pub fn atlas_options(&self) -> Option<&AtlasOptions> {
+    pub fn atlas_options(&self) -> Option<AtlasOptions> {
         match self {
-            Self::AtlasFind(v) => Some(&v.options),
-            Self::AtlasInspect(v) => Some(&v.options),
-            Self::AtlasRefs(v) => Some(&v.options),
-            Self::AtlasImpact(v) => Some(&v.options),
-            Self::AtlasChanges(v) => Some(&v.options),
-            Self::AtlasOutline(v) => Some(&v.options),
-            Self::AtlasMap(v) => Some(&v.options),
+            Self::AtlasFind(v) => Some(v.options.clone()),
+            Self::AtlasInspect(v) => Some(v.options.clone()),
+            Self::AtlasRefs(v) => Some(v.options.clone()),
+            Self::AtlasImpact(v) => Some(v.options.clone()),
+            Self::AtlasChanges(v) => Some(v.options.clone()),
+            Self::AtlasOutline(v) => Some(v.options.clone()),
+            Self::AtlasMap(v) => Some(v.options.clone()),
+            Self::RemoteAtlas(v) => Some(AtlasOptions::from(v.request.query.options())),
             _ => None,
         }
     }
@@ -697,31 +698,34 @@ impl super::AnyOutput {
     /// not missing results. Loose fallback guesses are never real hits.
     pub fn atlas_exit(&self, require_complete: bool) -> Option<u8> {
         Some(match self {
-            Self::AtlasFind(v) => exit(&v.value.answer, require_complete, |s| {
-                let (hits, gap) = page_facts(&s.page);
-                let loose = matches!(s.mode, SearchMode::Broad | SearchMode::Related);
-                let guess = loose && s.fallback_from.is_some();
-                (if guess { 0 } else { hits }, gap)
-            }),
+            Self::AtlasFind(v) => exit(&v.value.answer, require_complete, find_facts),
             Self::AtlasRefs(v) => exit(&v.value.answer, require_complete, page_facts),
             Self::AtlasChanges(v) => exit(&v.value.answer, require_complete, page_facts),
             Self::AtlasImpact(v) => exit(&v.value.answer, require_complete, impact_facts),
             Self::AtlasOutline(v) => exit(&v.value.answer, require_complete, outline_facts),
-            Self::AtlasMap(v) => exit(&v.value.answer, require_complete, |map| {
-                (
-                    map.areas.len() + map.hubs.len(),
-                    !map.complete || !map.current,
-                )
-            }),
+            Self::AtlasMap(v) => exit(&v.value.answer, require_complete, map_facts),
             Self::AtlasInspect(v) => inspect_exit(&v.value, require_complete),
+            Self::RemoteAtlas(v) => super::remote::remote_atlas_exit(&v.value, require_complete),
             _ => return None,
         })
     }
 }
+pub(super) fn find_facts(s: &SearchResults) -> (usize, bool) {
+    let (hits, gap) = page_facts(&s.page);
+    let loose = matches!(s.mode, SearchMode::Broad | SearchMode::Related);
+    let guess = loose && s.fallback_from.is_some();
+    (if guess { 0 } else { hits }, gap)
+}
+pub(super) fn map_facts(map: &RepoMap) -> (usize, bool) {
+    (
+        map.areas.len() + map.hubs.len(),
+        !map.complete || !map.current,
+    )
+}
 /// Refs and impact always apply; outline and changes count only when the
 /// target has one defining file to read them from, or are the one section
 /// asked for.
-fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
+pub(super) fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
     let only = v.sections() == 1;
     let mut codes = Vec::new();
     codes.extend(v.refs.as_ref().map(|a| exit(a, required, page_facts)));
@@ -749,11 +753,11 @@ fn inspect_exit(v: &AtlasInspectOutput, required: bool) -> u8 {
 }
 /// One page with no cursor: rows trimmed to the byte budget, or changed paths
 /// a diff left unread (past its cap or deadline, or unreadable), are a gap.
-fn impact_facts(impact: &Impact) -> (usize, bool) {
+pub(super) fn impact_facts(impact: &Impact) -> (usize, bool) {
     let hits = impact.dependents.len() + impact.tests.len() + impact.records.len();
     (hits, !impact.complete || !impact.frontier_count_complete)
 }
-fn outline_facts(outline: &Outline) -> (usize, bool) {
+pub(super) fn outline_facts(outline: &Outline) -> (usize, bool) {
     (
         outline.symbols.len() + outline.records.len(),
         !outline.complete,
@@ -761,11 +765,15 @@ fn outline_facts(outline: &Outline) -> (usize, bool) {
 }
 /// Hits, and whether the page misses results its sources hold (unreadable or
 /// incomplete), as opposed to one a page or byte limit cut short.
-fn page_facts<T>(page: &Page<T>) -> (usize, bool) {
+pub(super) fn page_facts<T>(page: &Page<T>) -> (usize, bool) {
     (page.items().len(), page.window().exit_code(false) != 0)
 }
 /// `facts` gives the hit count and whether the family itself left a gap.
-fn exit<T>(answer: &Answer<Read<T>>, required: bool, facts: impl Fn(&T) -> (usize, bool)) -> u8 {
+pub(super) fn exit<T>(
+    answer: &Answer<Read<T>>,
+    required: bool,
+    facts: impl Fn(&T) -> (usize, bool),
+) -> u8 {
     let index = &answer.index;
     let value = match &answer.data {
         Read::Present { value } => value,

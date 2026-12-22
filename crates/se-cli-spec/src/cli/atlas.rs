@@ -1,21 +1,22 @@
 //! Human CLI selectors become the same bounded inputs used by MCP.
 use super::*;
 use se_types::code::*;
-fn root(c: Command) -> Command {
+fn root(c: Command, remote: bool) -> Command {
+    let budget_help = if remote {
+        "Most bytes in the answer, 1024..49152 (inspect requires 8192..49152)"
+    } else {
+        "Most bytes in the answer, 1024..262144 (inspect requires 8192..262144)"
+    };
     c.arg(value("root").help("Registered worktree ID when the project has several"))
-        .arg(
-            value("budget")
-                .default_value("16384")
-                .help("Most bytes in the answer, 1024..262144 (inspect requires 8192..262144)"),
-        )
+        .arg(value("budget").default_value("16384").help(budget_help))
         .arg(
             toggle("require_complete")
                 .long("require-complete")
                 .help("Exit 2 when the answer is incomplete or stale, even with hits"),
         )
 }
-fn common(c: Command) -> Command {
-    root(c)
+fn common(c: Command, remote: bool) -> Command {
+    root(c, remote)
         .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect takes it only with --section refs or changes)"))
         .arg(value("limit").help(
             "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
@@ -104,30 +105,57 @@ fn targeted(c: Command) -> Command {
         )
 }
 pub(super) fn command(name: &str, c: Command) -> Command {
+    command_for(name, c, false)
+}
+
+fn find_command(c: Command, remote: bool) -> Command {
+    let kind_arg = if remote {
+        value("kind")
+            .default_value("all")
+            .help("What to find: repository code only (all, code, symbol, text, path); project records are excluded remotely")
+            .value_parser(["all", "code", "symbol", "text", "path"])
+    } else {
+        value("kind")
+            .default_value("all")
+            .help("What to find: code (all, code, symbol, text, path) or project records")
+            .value_parser([
+                "all", "code", "symbol", "text", "path", "message", "working", "edit", "commit",
+                "turn",
+            ])
+    };
+    scoped(c)
+        .about(if remote {
+            "Find repository code, symbols, text and paths (project records are excluded remotely)"
+        } else {
+            "Find code, text and project records; try authenticate or 'packet budget'"
+        })
+        .arg(positional("query", 1, true).help("Words, identifiers or a \"quoted phrase\"; a pattern with --regex"))
+        .arg(kind_arg)
+        .arg(value("mode").help("phrase quotes the whole query; literal is the only mode --regex takes; others match automatically").value_parser(["exact", "literal", "phrase", "broad", "related"]))
+        .arg(
+            value("order")
+                .default_value("relevance")
+                .help("Reserved: hits keep their ranked order whichever value is given")
+                .value_parser(["relevance", "recency"]),
+        )
+        .arg(toggle("full").help("Show two lines either side of each code hit (whole answer at most 12 KiB)"))
+        .arg(toggle("regex").help("Match a regular expression in live source (all/code/text; automatic or literal mode)"))
+}
+
+pub(super) fn command_for(name: &str, c: Command, remote: bool) -> Command {
     if name == "atlas.map" {
-        return root(c)
+        return root(c, remote)
             .about("Summarize the repository: its largest areas and most-imported files");
     }
-    let c = common(c);
+    let c = common(c, remote);
     match name {
-        "atlas.find" => scoped(c)
-            .about("Find code, text and project records; try authenticate or 'packet budget'")
-            .arg(positional("query", 1, true).help("Words, identifiers or a \"quoted phrase\"; a pattern with --regex"))
-            .arg(value("kind").default_value("all").help("What to find: code (all, code, symbol, text, path) or project records").value_parser([
-                "all", "code", "symbol", "text", "path", "message", "working", "edit",
-                "commit", "turn",
-            ]))
-            .arg(value("mode").help("phrase quotes the whole query; literal is the only mode --regex takes; others match automatically").value_parser(["exact", "literal", "phrase", "broad", "related"]))
-            .arg(
-                value("order")
-                    .default_value("relevance")
-                    .help("Reserved: hits keep their ranked order whichever value is given")
-                    .value_parser(["relevance", "recency"]),
-            )
-            .arg(toggle("full").help("Show two lines either side of each code hit (whole answer at most 12 KiB)"))
-            .arg(toggle("regex").help("Match a regular expression in live source (all/code/text; automatic or literal mode)")),
+        "atlas.find" => find_command(c, remote),
         "atlas.inspect" => c
-            .about("Before editing, show a file or symbol's declarations, callers, dependents, possible tests, recent edits and linked records")
+            .about(if remote {
+                "Show a file or symbol's declarations, callers, dependents, possible tests and recent edits (project records and edit authorship are excluded remotely)"
+            } else {
+                "Before editing, show a file or symbol's declarations, callers, dependents, possible tests, recent edits and linked records"
+            })
             .arg(
                 positional("target", 1, true)
                     .help("A path, path:line, path::name or symbol name, tried in that order"),
@@ -153,7 +181,11 @@ pub(super) fn command(name: &str, c: Command) -> Command {
             )
             .arg(toggle("resolved_only").long("resolved-only").help("Leave out name-only candidates that did not resolve")),
         "atlas.impact" => targeted(c)
-            .about("Show bounded dependents, possible tests and linked records of a target or your diff")
+            .about(if remote {
+                "Show bounded dependents and possible tests of a target or the destination diff (project records and edit authorship are excluded remotely)"
+            } else {
+                "Show bounded dependents, possible tests and linked records of a target or your diff"
+            })
             .arg(
                 Arg::new("diff")
                     .long("diff")
@@ -165,7 +197,11 @@ pub(super) fn command(name: &str, c: Command) -> Command {
             .arg(value("depth").default_value("2").help("Dependency hops to follow, 1..3"))
             .arg(toggle("include_name_only").long("include-name-only").help("Also list files that only mention the name, and tests matched by file name")),
         "atlas.changes" => scoped(c)
-            .about("Read changes since a duration (10m), ISO UTC time, commit SHA, cursor or Unix ms")
+            .about(if remote {
+                "Read changes since a duration (10m), ISO UTC time, commit SHA, cursor or Unix ms (edit authorship is excluded remotely)"
+            } else {
+                "Read changes since a duration (10m), ISO UTC time, commit SHA, cursor or Unix ms"
+            })
             .arg(
                 positional("start", 1, false)
                     .value_name("SINCE")
@@ -177,7 +213,11 @@ pub(super) fn command(name: &str, c: Command) -> Command {
                     .help("The same start point as a flag, e.g. --since 10m"),
             ),
         "atlas.outline" => c
-            .about("Show declarations and project records linked to this file")
+            .about(if remote {
+                "Show declarations in this file (project records are excluded remotely)"
+            } else {
+                "Show declarations and project records linked to this file"
+            })
             .arg(positional("path", 1, true).help("Registered relative path of the file")),
         _ => c,
     }
@@ -187,14 +227,19 @@ fn parse<T: serde::de::DeserializeOwned>(name: &str, value: &str) -> Result<T> {
         .map_err(|_| SeError::invalid(name, "a value listed in this command's help"))
 }
 /// The options every Atlas command shares; `map` has no paging or ranking.
-fn base_options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
+fn base_options(m: &ArgMatches, json: bool, remote: bool) -> Result<AtlasOptions> {
+    let range = if remote {
+        "1024..49152"
+    } else {
+        "1024..262144"
+    };
     Ok(AtlasOptions {
         root: text(m, "root").map(|s| s.parse()).transpose()?,
         cursor: None,
         limit: None,
         byte_budget: required(m, "budget")?
             .parse()
-            .map_err(|_| SeError::invalid("budget", "1024..262144"))?,
+            .map_err(|_| SeError::invalid("budget", range))?,
         format: if json {
             AtlasFormat::Json
         } else {
@@ -204,7 +249,7 @@ fn base_options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
         require_complete: flag(m, "require_complete"),
     })
 }
-fn options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
+fn options(m: &ArgMatches, json: bool, remote: bool) -> Result<AtlasOptions> {
     Ok(AtlasOptions {
         cursor: text(m, "cursor").map(AtlasCursor::new).transpose()?,
         limit: text(m, "limit")
@@ -214,7 +259,7 @@ fn options(m: &ArgMatches, json: bool) -> Result<AtlasOptions> {
             })
             .transpose()?,
         explain: flag(m, "explain"),
-        ..base_options(m, json)?
+        ..base_options(m, json, remote)?
     })
 }
 fn scope(m: &ArgMatches) -> Result<(Vec<RelativePath>, Vec<Language>)> {
@@ -317,14 +362,18 @@ fn target(m: &ArgMatches) -> Result<AtlasTarget> {
     }))
 }
 pub(super) fn decode(name: &str, m: &ArgMatches, json: bool) -> Result<AnyOp> {
+    decode_for(name, m, json, false)
+}
+
+pub(super) fn decode_for(name: &str, m: &ArgMatches, json: bool, remote: bool) -> Result<AnyOp> {
     if name == "atlas.map" {
         let op = AnyOp::AtlasMap(AtlasMap {
-            options: base_options(m, json)?,
+            options: base_options(m, json, remote)?,
         });
         op.validate()?;
         return Ok(op);
     }
-    let options = options(m, json)?;
+    let options = options(m, json, remote)?;
     let op = match name {
         "atlas.find" => {
             let (paths, languages) = scope(m)?;

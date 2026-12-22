@@ -79,8 +79,7 @@ impl EmbeddedHost {
         let operation = ops::decode_tool(&call.name, call.arguments)?;
         let presentation = operation
             .atlas_options()
-            .ok_or_else(|| invalid("one of the registered Atlas read tools"))?
-            .clone();
+            .ok_or_else(|| invalid("one of the registered Atlas read tools"))?;
         let family = operation.meta().family;
         let owner = router.execution.atlas.clone();
         let ticket = owner.records.ticket()?;

@@ -79,6 +79,7 @@ pub fn authorize_stop(
         grant,
         verb: RemoteVerb::Stop,
         targets: vec![input.target.clone()],
+        project: None,
         launched: Some(launched),
     })
 }

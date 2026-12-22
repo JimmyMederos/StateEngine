@@ -50,8 +50,11 @@ async fn execute(
     id: wire::RequestId,
     request: auth::AuthorizedRemoteRequest,
 ) -> Result<()> {
-    let read_source =
-        matches!(request.request(), RemoteRequest::List(_)).then(|| request.attribution().clone());
+    let read_source = matches!(
+        request.request(),
+        RemoteRequest::List(_) | RemoteRequest::Atlas(_)
+    )
+    .then(|| request.attribution().clone());
     let result = endpoint.service.execute(request).await?;
     if let Some(source) = read_source {
         endpoint.security.remember_read_source(source).await?;

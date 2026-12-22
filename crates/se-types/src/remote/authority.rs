@@ -60,6 +60,14 @@ impl RemoteScope {
     pub fn allows(&self, verb: RemoteVerb, target: &RemoteTarget) -> bool {
         self.verbs.contains(&verb) && (self.targets.is_empty() || self.targets.contains(target))
     }
+    /// Project-scoped read-only authorization: requires `verb` and either a
+    /// wildcard target list (further constrained on destination to active
+    /// repository projects excluding the coordination home) or at least one
+    /// target naming `project`.
+    pub fn allows_project(&self, verb: RemoteVerb, project: &ProjectId) -> bool {
+        self.verbs.contains(&verb)
+            && (self.targets.is_empty() || self.targets.iter().any(|t| &t.project == project))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

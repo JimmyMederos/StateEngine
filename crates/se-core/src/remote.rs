@@ -25,6 +25,8 @@ pub struct RemoteAdmission {
     grant: GrantRecord,
     verb: RemoteVerb,
     targets: Vec<RemoteTarget>,
+    /// Project-scoped read-only remote admission (e.g. remote Atlas).
+    project: Option<se_types::ProjectId>,
     /// Stop only: the principal's own recorded launch of the requested session.
     launched: Option<se_store::remote::LaunchAttribution>,
 }
@@ -37,6 +39,9 @@ impl RemoteAdmission {
     }
     pub fn verb(&self) -> &RemoteVerb {
         &self.verb
+    }
+    pub fn project(&self) -> Option<&se_types::ProjectId> {
+        self.project.as_ref()
     }
 }
 /// The native call must be this exact grant's one-target, sessionless project call.
@@ -89,6 +94,42 @@ pub fn authorize(
         grant,
         verb,
         targets,
+        project: None,
+        launched: None,
+    })
+}
+
+/// Authorize one exact destination project for a read-only remote query
+/// (such as remote Atlas) under an active, unexpired grant carrying `verb`.
+/// Wildcard grants still require destination SQLite verification that `project`
+/// is an active repository project and never Chief of Staff's coordination home.
+pub fn authorize_project(
+    grant: GrantRecord,
+    verb: RemoteVerb,
+    project: &se_types::ProjectId,
+    now: i64,
+) -> Result<RemoteAdmission> {
+    if grant.state != GrantState::Active
+        || grant.expires_at_us <= now
+        || !grant.scope.verbs.contains(&verb)
+    {
+        return Err(scope::unreadable(
+            "remote grant",
+            "machine session is expired, revoked or does not permit this operation; the machine owner can explicitly reconnect with se remote add",
+        ));
+    }
+    grant.scope.validate()?;
+    if !grant.scope.allows_project(verb, project) {
+        return Err(scope::unreadable(
+            "remote scope",
+            "requested project is outside the machine session's scope; select an authorized project",
+        ));
+    }
+    Ok(RemoteAdmission {
+        grant,
+        verb,
+        targets: Vec::new(),
+        project: Some(project.clone()),
         launched: None,
     })
 }
@@ -117,6 +158,7 @@ pub fn authorize_launch(
         grant,
         verb: RemoteVerb::Launch,
         targets: vec![target.clone()],
+        project: None,
         launched: None,
     })
 }

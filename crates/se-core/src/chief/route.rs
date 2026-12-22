@@ -54,6 +54,7 @@ impl AnyOp {
             | RemoteLaunch(_)
             | RemoteStop(_)
             | RemoteDelegate(_)
+            | RemoteAtlas(_)
             | RemoteSend(_)
             | MetaVersion(_)
             | MetaHelp(_)

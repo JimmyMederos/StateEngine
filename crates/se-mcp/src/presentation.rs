@@ -86,6 +86,7 @@ pub fn presented(value: &AnyOutput) -> Presented<'_> {
             | AnyOutput::AtlasChanges(_)
             | AnyOutput::AtlasOutline(_)
             | AnyOutput::AtlasMap(_)
+            | AnyOutput::RemoteAtlas(_)
             | AnyOutput::Resume(_)
     ) {
         Presented::Compacted(value)

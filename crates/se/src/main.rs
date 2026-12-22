@@ -113,7 +113,7 @@ pub fn run(
     if matches!(&operation, AnyOp::RuntimeUp(input) if input.foreground) {
         return foreground_takeover(&context, json, quiet, stdout, stderr);
     }
-    let atlas_presentation = operation.atlas_options().cloned();
+    let atlas_presentation = operation.atlas_options();
     #[cfg(windows)]
     let foreground_fallback = matches!(&operation, AnyOp::RuntimeUp(_));
     let result = dispatch_operation(&context, operation, &mut stderr, &mut dispatch);

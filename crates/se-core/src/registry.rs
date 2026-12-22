@@ -74,6 +74,7 @@ pub enum HumanKind {
     RemoteLaunch,
     RemoteStop,
     RemoteDelegate,
+    RemoteAtlas,
     Version,
     Help,
     Guide,

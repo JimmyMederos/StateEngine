@@ -661,6 +661,13 @@ pub fn compact(
         AnyOutput::AtlasChanges(value) => render::changes(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasOutline(value) => render::outline(&value.value.answer, max_bytes, surface)?,
         AnyOutput::AtlasMap(value) => render::map(&value.value.answer, max_bytes)?,
+        AnyOutput::RemoteAtlas(value) => {
+            let local = se_core::ops::remote::remote_atlas_local_output(&value.value);
+            let Some(rendered) = compact(&local, max_bytes, explain, surface)? else {
+                return Ok(None);
+            };
+            se_types::terminal::text(&rendered).into_owned()
+        }
         _ => return Ok(None),
     };
     // Every renderer keeps its own bound; the whole text is checked once more.
