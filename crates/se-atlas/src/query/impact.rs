@@ -277,7 +277,7 @@ pub fn impact_with_source(
         MAX_TESTS,
     );
     section.more_is_floor |=
-        out.tests.more_is_floor || out.deadline_reached || covered.incomplete.any();
+        out.tests.more_is_floor || out.deadline_reached || out.incomplete.any();
     out.tests = section;
     finalize_callers(&snapshot, walked, &test_ids, &mut out)?;
     if on_time(&mut out) {

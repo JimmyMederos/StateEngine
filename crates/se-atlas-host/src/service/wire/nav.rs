@@ -53,7 +53,7 @@ pub(crate) fn target(target: &AtlasTarget) -> Result<Target> {
         AtlasTarget::Symbol(SymbolSelector::Id(_)) => {
             return Err(SeError::invalid(
                 "Atlas target",
-                "a path, path:line or symbol name",
+                "a path, path:line, path::name or symbol name",
             ));
         }
     })
@@ -88,7 +88,7 @@ pub(crate) fn unresolved<T, U>(
             if matches!(asked, AtlasTarget::Auto(_)) && index.negative_complete() {
                 return Err(SeError::invalid(
                     "Atlas target",
-                    &format!("an indexed path, path:line or exact symbol name{hint}"),
+                    &format!("an indexed path, path:line, path::name or exact symbol name{hint}"),
                 ));
             }
             Ok(Err(unknown(

@@ -2,14 +2,15 @@
 //!
 //! Two unrelated `mergePath` functions share every index posting. A file that
 //! imports one of them, or declares its own, does not use the other, so it is
-//! never offered as a possible user of it.
+//! never offered as a possible user of it. A test often carries the name of
+//! what it tests, so a test file's own declaration says nothing of the kind.
 use super::{
     TargetOf, WalkBounds, dir_of, matched_symbol_entries, symbol_importers_with_chains,
     target::symbol_scope,
 };
 use crate::index::{
     Result,
-    extract::{SymbolKind, display_name, reexport::ReexportSpec},
+    extract::{SymbolKind, display_name, flags, reexport::ReexportSpec},
     store::ReadSnapshot,
 };
 use crate::search::Budget;
@@ -71,20 +72,31 @@ pub(crate) fn bound_elsewhere(
 
 /// Other files declaring `name` at their top level. A Rust `impl` block names
 /// a type declared elsewhere, and a C header declares what its source defines,
-/// so neither is a definition of its own.
+/// so neither is a definition of its own. Nor is a test, or anything in a test
+/// file, unless the target itself is declared only in test files.
 fn rivals(snapshot: &ReadSnapshot<'_>, target: &TargetOf, name: &str) -> Result<Vec<Rival>> {
-    let own: HashSet<i64> = target.files().into_iter().map(|file| file.id).collect();
+    let defining = target.files();
+    let own: HashSet<i64> = defining.iter().map(|file| file.id).collect();
+    let among_tests = defining.iter().all(|file| file.flags & flags::TEST != 0);
     let lower = name.to_lowercase();
     let mut select = snapshot.connection().prepare_cached(
         "SELECT s.file, f.path, s.sig FROM sym s
          JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file
          WHERE v.tok=?1 AND s.parent IS NULL AND COALESCE(s.kind, 0) != ?2
            AND f.lang NOT IN ('c', 'cpp')
-         ORDER BY f.path, s.line LIMIT ?3",
+           AND (?3 OR (COALESCE(f.flags, 0) & ?4 = 0 AND COALESCE(s.kind, 0) != ?5))
+         ORDER BY f.path, s.line LIMIT ?6",
     )?;
     let limit = i64::try_from(MAX_RIVALS + own.len()).unwrap_or(i64::MAX);
     let rows = select.query_map(
-        rusqlite::params![lower, SymbolKind::Impl.code(), limit],
+        rusqlite::params![
+            lower,
+            SymbolKind::Impl.code(),
+            among_tests,
+            flags::TEST,
+            SymbolKind::Test.code(),
+            limit
+        ],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,

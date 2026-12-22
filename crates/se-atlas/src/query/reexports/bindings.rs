@@ -116,7 +116,8 @@ pub(crate) fn matched_scan_names(
     Ok(out)
 }
 
-/// Normalized `::` qualifiers valid for one importer reached via `chain` and `matches`.
+/// Normalized `::` qualifiers valid for one importer reached via `chain` and
+/// `matches`, including the name it imports a crate root by, which no path tells.
 pub(crate) fn match_qualifiers<'a>(
     snapshot: &ReadSnapshot<'_>,
     matches: impl IntoIterator<Item = &'a SymbolMatch>,
@@ -135,6 +136,20 @@ pub(crate) fn match_qualifiers<'a>(
         for &barrel_id in &chain[1..chain.len() - 1] {
             let path: String = path_of.query_row([barrel_id], |row| row.get(0))?;
             quals.extend(file_module_segments(&path).into_iter().map(norm_segment));
+        }
+    }
+    if let [.., supplier, importer] = *chain {
+        let mut spelled = snapshot.connection().prepare_cached(
+            "SELECT i.spelling FROM imp i JOIN files f ON f.id = i.target_file
+             WHERE i.file=?1 AND i.target_file=?2
+               AND (f.path = 'lib.rs' OR f.path LIKE '%/lib.rs')",
+        )?;
+        for spelling in spelled.query_map([importer, supplier], |row| row.get::<_, String>(0))? {
+            let spelling = spelling?;
+            let name = spelling.split("::").next().unwrap_or_default();
+            if !matches!(name, "" | "crate" | "self" | "super") && !name.starts_with("mod ") {
+                quals.insert(norm_segment(name));
+            }
         }
     }
     Ok(quals)

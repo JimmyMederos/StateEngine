@@ -7,7 +7,7 @@ use se_atlas::query::{
     impact::{CallerVia, Impact, ImpactRequest, MAX_CALLERS, impact_with_source},
     refs::{Refs, RefsRequest, refs},
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 use support::{TestRepo, TestResult};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
@@ -16,6 +16,8 @@ type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 fn impact_of(repo: &TestRepo, target: Target) -> Outcome<Impact> {
     let mut request = ImpactRequest::new(target);
     request.include_name_only = false;
+    // A loaded machine must not turn a whole answer into a late one.
+    request.deadline = Duration::from_secs(30);
     match impact_with_source(&repo.reader()?, Some(&repo.root), &request)? {
         Answer::Found(found) => Ok(found),
         other => Err(format!("target did not resolve: {other:?}").into()),
@@ -293,5 +295,145 @@ fn weak_evidence_of_a_test_is_shown_before_none_is_claimed() -> TestResult {
     let none = of("never_tested")?;
     assert!(tests(&none).is_empty(), "{:?}", none.tests);
     assert!(!none.tests.more_is_floor && !none.incomplete.any());
+    Ok(())
+}
+
+#[test]
+fn a_test_named_after_its_target_is_no_other_definition_of_it() -> TestResult {
+    let manifest = ("Cargo.toml", "[package]\nname = \"fixture\"\n");
+    let own = ("src/lib.rs", "pub fn my_unique_fn() {}\n");
+    for test in [
+        "#[test]\nfn my_unique_fn() {\n    fixture::my_unique_fn();\n}\n",
+        "#[test] fn my_unique_fn() { fixture::my_unique_fn(); }\n",
+        "#[test]\nfn my_unique_fn() {\n    use fixture::*;\n    assert!(run(my_unique_fn()));\n}\n",
+    ] {
+        let test = ("tests/same_name_test.rs", test);
+        // Without a manifest no import resolves, and only the name is left.
+        for tree in [&[manifest, own, test][..], &[own, test]] {
+            let repo = TestRepo::build("same-name-test", tree)?;
+            let target = Target::Auto("src/lib.rs::my_unique_fn".into());
+            let found = refs_of(&repo, target.clone())?;
+            assert!(files(&found).contains(test.0), "{tree:?}: {found:?}");
+            let found = impact_of(&repo, target)?;
+            assert_eq!(tests(&found), [test.0], "{tree:?}");
+            assert!(found.tests.items.iter().all(|t| t.names_target), "{tree:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_root_crate_is_known_by_its_own_name_and_no_other() -> TestResult {
+    let repo = TestRepo::build(
+        "root-crate-name",
+        &[
+            ("Cargo.toml", "[package]\nname = \"fixture\"\n"),
+            ("src/lib.rs", "pub fn swap() {}\n"),
+            ("examples/own.rs", "fn main() { fixture::swap(); }\n"),
+            (
+                "examples/other.rs",
+                "fn main() { std::mem::swap(&mut 1, &mut 2); }\n",
+            ),
+        ],
+    )?;
+    let target = Target::Auto("src/lib.rs::swap".into());
+    let found = refs_of(&repo, target.clone())?;
+    assert_eq!(files(&found), BTreeSet::from(["examples/own.rs"]));
+    let found = impact_of(&repo, target)?;
+    assert_eq!(callers(&found), [("examples/own.rs", CallerVia::Imports)]);
+    Ok(())
+}
+
+#[test]
+fn helpers_of_one_name_in_two_test_files_stay_apart() -> TestResult {
+    let helper = "fn shared_name() -> u32 { 1 }\n#[test]\nfn uses() { shared_name(); }\n";
+    let repo = TestRepo::build(
+        "test-helper-homonyms",
+        &[("tests/one.rs", helper), ("tests/two.rs", helper)],
+    )?;
+    let target = Target::Auto("tests/one.rs::shared_name".into());
+    let found = refs_of(&repo, target.clone())?;
+    assert!(!files(&found).contains("tests/two.rs"), "{found:?}");
+    let found = impact_of(&repo, target)?;
+    assert!(tests(&found).is_empty(), "{:?}", found.tests);
+    Ok(())
+}
+
+#[test]
+fn a_test_file_is_never_matched_by_its_own_helper_names() -> TestResult {
+    let repo = TestRepo::build(
+        "test-file-target",
+        &[
+            (
+                "crates/one/tests/edited.rs",
+                "fn files() -> u32 { 1 }\n#[test]\nfn counts() { assert_eq!(files(), 1); }\n",
+            ),
+            (
+                "crates/two/src/capture/command_tests.rs",
+                "use helpers::*;\n#[test]\nfn captures() { assert_eq!(files(), 2); }\n",
+            ),
+        ],
+    )?;
+    let found = impact_of(&repo, Target::File("crates/one/tests/edited.rs".into()))?;
+    assert!(tests(&found).is_empty(), "{:?}", found.tests);
+    assert!(callers(&found).is_empty(), "{:?}", found.callers);
+    assert!(!found.deadline_reached && !found.incomplete.any());
+    Ok(())
+}
+
+/// Source past the full-read limit: `head`, then blank lines.
+fn oversized(head: &str) -> String {
+    let blank = format!("{}\n", " ".repeat(1023));
+    format!("{head}{}", blank.repeat(1025))
+}
+
+#[test]
+fn a_caller_read_in_part_never_proves_that_no_test_exists() -> TestResult {
+    let caller = "use crate::deep::untested;\npub fn run_it() -> u32 { untested() }\n";
+    let repo = TestRepo::build(
+        "partial-caller",
+        &[
+            ("src/lib.rs", "mod deep;\npub mod caller;\n"),
+            ("src/deep.rs", "pub fn untested() -> u32 { 1 }\n"),
+            ("src/caller.rs", caller),
+        ],
+    )?;
+    let whole = impact_of(&repo, Target::Symbol("untested".into()))?;
+    assert!(!whole.tests.more_is_floor && !whole.incomplete.any());
+    repo.repo.write("src/caller.rs", &oversized(caller))?;
+    let part = impact_of(&repo, Target::Symbol("untested".into()))?;
+    assert!(tests(&part).is_empty(), "{:?}", part.tests);
+    assert!(part.incomplete.partial_source, "{:?}", part.incomplete);
+    assert!(part.tests.more_is_floor);
+    Ok(())
+}
+
+#[test]
+fn a_test_read_in_part_leaves_the_listed_tests_a_floor() -> TestResult {
+    let repo = TestRepo::build(
+        "partial-test",
+        &[
+            (
+                "lib/store.py",
+                "class Store:\n    def persist_all(self):\n        return 1\n",
+            ),
+            (
+                "tests/test_known.py",
+                "from lib.store import Store\n\ndef test_known():\n    assert Store().persist_all() == 1\n",
+            ),
+            (
+                "tests/test_long.py",
+                "def test_long(store):\n    assert store.persist_all() == 1\n",
+            ),
+        ],
+    )?;
+    let target = || Target::Symbol("persist_all".into());
+    let whole = impact_of(&repo, target())?;
+    assert_eq!(tests(&whole).len(), 2, "{:?}", whole.tests);
+    assert!(!whole.tests.more_is_floor);
+    repo.repo.write("tests/test_long.py", &oversized(""))?;
+    let part = impact_of(&repo, target())?;
+    assert_eq!(tests(&part), ["tests/test_known.py"]);
+    assert!(part.incomplete.partial_source && part.tests.more_is_floor);
     Ok(())
 }

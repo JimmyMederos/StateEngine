@@ -493,8 +493,8 @@ struct Frame {
     kind: Option<SymbolKind>,
     saved_paren: u32,
     start: usize,
-    /// The header in progress when a block opens inside parentheses, such
-    /// or a type list, such as a `= {}` default or a callback body. It resumes when the
+    /// The header in progress when a block opens inside parentheses or a type
+    /// list, such as a `= {}` default or a callback body. It resumes when the
     /// block closes, so the enclosing declaration keeps its name.
     outer: Option<usize>,
 }

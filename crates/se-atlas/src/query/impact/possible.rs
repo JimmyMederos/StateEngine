@@ -99,12 +99,14 @@ pub(super) fn possible_users(query: &PossibleQuery<'_>, out: &mut Impact) -> Res
                 if partial && !names_it {
                     out.incomplete.partial_source = true;
                     out.callers.more_is_floor = true;
+                    out.tests.more_is_floor |= candidate.is_test;
                 }
             }
             FileRead::Absent => continue,
             FileRead::Refused | FileRead::Failed => {
                 out.incomplete.unreadable_source = true;
                 out.callers.more_is_floor = true;
+                out.tests.more_is_floor |= candidate.is_test;
                 continue;
             }
         }

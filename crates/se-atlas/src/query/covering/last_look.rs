@@ -138,9 +138,11 @@ impl LastLook<'_> {
 
     /// `(path, name, chain)` of the declarations a test may use instead of the
     /// target: what a file target declares, or what encloses a symbol's uses.
+    /// A test file's own helpers are left out: no test covers a test file, and
+    /// their common names (`files`, `run`) only match unrelated tests.
     fn related_names(&mut self) -> Result<Vec<(String, String, Vec<i64>)>> {
         let mut names: BTreeSet<(String, String, Vec<i64>)> = BTreeSet::new();
-        for file in self.files {
+        for file in self.files.iter().filter(|f| f.flags & flags::TEST == 0) {
             let declared: Vec<String> = if self.target.symbols().is_empty() {
                 file_symbols(self.snapshot, file.id)?
                     .into_iter()
@@ -163,7 +165,14 @@ impl LastLook<'_> {
             let callers = self.direct_callers();
             self.incomplete.limit_reached |= callers.len() > MAX_CALLER_FILES;
             for caller in callers.into_iter().take(MAX_CALLER_FILES) {
-                let (path, _) = self.file(caller)?;
+                if self.budget.expired() {
+                    self.deadline_reached = true;
+                    break;
+                }
+                let (path, bits) = self.file(caller)?;
+                if bits & flags::TEST != 0 {
+                    continue;
+                }
                 let chain = self.chain_to(caller);
                 for name in self.enclosing_names(caller, &path)? {
                     names.insert((path.clone(), name, chain.clone()));
@@ -174,12 +183,14 @@ impl LastLook<'_> {
         Ok(names.into_iter().take(MAX_NAMES).collect())
     }
 
-    /// The declarations of `file` whose bodies use the target.
-    fn enclosing_names(&self, file: i64, path: &str) -> Result<BTreeSet<String>> {
+    /// The declarations of `file` whose bodies use the target. A file read in
+    /// part may hold more of them, whatever the part read shows.
+    fn enclosing_names(&mut self, file: i64, path: &str) -> Result<BTreeSet<String>> {
         let mut lines = Vec::new();
-        self.scan(self.target, Reading::Strict, file, path, |line| {
+        let read = self.scan(self.target, Reading::Strict, file, path, |line| {
             lines.push(line);
         })?;
+        self.note_read(read.as_ref(), false);
         let symbols = file_symbols(self.snapshot, file)?;
         Ok(lines
             .into_iter()
@@ -188,7 +199,22 @@ impl LastLook<'_> {
             .collect())
     }
 
-    /// Tests whose code names `target`, reached through `chain`.
+    /// Record what a file read left unseen; `settled` when the part read
+    /// already answered the question.
+    fn note_read(&mut self, read: Option<&FileRead>, settled: bool) {
+        match read {
+            Some(FileRead::Refused | FileRead::Failed) => {
+                self.incomplete.unreadable_source = true;
+            }
+            Some(FileRead::Done { partial, .. }) => {
+                self.incomplete.partial_source |= *partial && !settled;
+            }
+            Some(FileRead::Absent) | None => {}
+        }
+    }
+
+    /// Tests whose code names `target`, reached through `chain`. The files
+    /// asked about are never their own tests.
     fn naming(
         &mut self,
         target: &TargetOf,
@@ -208,7 +234,8 @@ impl LastLook<'_> {
                 break;
             }
             let (path, bits) = self.file(id)?;
-            let placed = elsewhere.contains(&id)
+            let placed = self.files.iter().any(|file| file.id == id)
+                || elsewhere.contains(&id)
                 || (reading == Reading::Loose && self.walked.excluded.contains(&id));
             // A member is called through a value, so its name alone says
             // little unless the test names its type too.
@@ -222,15 +249,7 @@ impl LastLook<'_> {
             }
             let mut named = false;
             let read = self.scan(target, reading, id, &path, |_| named = true)?;
-            match read {
-                Some(FileRead::Refused | FileRead::Failed) => {
-                    self.incomplete.unreadable_source = true;
-                }
-                Some(FileRead::Done { partial: true, .. }) if !named => {
-                    self.incomplete.partial_source = true;
-                }
-                Some(FileRead::Done { .. } | FileRead::Absent) | None => {}
-            }
+            self.note_read(read.as_ref(), named);
             if named {
                 let mut chain = chain.to_vec();
                 chain.push(id);
@@ -304,5 +323,78 @@ impl LastLook<'_> {
             .query_row([id], |row| {
                 Ok((row.get(0)?, row.get::<_, Option<u32>>(1)?.unwrap_or(0)))
             })?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::fixture::{Repo, TestResult};
+    use std::{collections::HashMap, fs, time::Duration};
+
+    /// What `related_names` finds and records for `deep`, called by one file.
+    fn look(
+        repo: &Repo,
+        budget: &Budget,
+    ) -> std::result::Result<(usize, ImpactIncomplete, bool), Box<dyn std::error::Error>> {
+        let reader = repo.reader()?;
+        let snapshot = reader.snapshot()?;
+        let wanted = Target::Symbol("deep".into());
+        let Resolved::Symbols { symbols, capped } = resolve_in(&snapshot, &wanted)? else {
+            return Err("deep must resolve".into());
+        };
+        let target = TargetOf::Symbols { symbols, capped };
+        let files: Vec<FileRef> = target.files().into_iter().cloned().collect();
+        let caller: i64 = snapshot.connection().query_row(
+            "SELECT id FROM files WHERE path='src/caller.rs'",
+            [],
+            |row| row.get(0),
+        )?;
+        let walked = WalkedCallers {
+            found: vec![(1, CallerVia::Possible, caller)],
+            ..WalkedCallers::default()
+        };
+        let postings = Postings {
+            direct: HashSet::new(),
+            chain: HashSet::new(),
+            extra_names_by_file: HashMap::new(),
+        };
+        let mut look = LastLook {
+            snapshot: &snapshot,
+            root: Some(&repo.root),
+            target: &target,
+            files: &files,
+            walked: &walked,
+            postings: &postings,
+            budget,
+            incomplete: ImpactIncomplete::default(),
+            deadline_reached: false,
+        };
+        let names = look.related_names()?.len();
+        Ok((names, look.incomplete, look.deadline_reached))
+    }
+
+    #[test]
+    fn an_unread_caller_is_recorded_and_an_expired_budget_reads_none() -> TestResult {
+        let repo = Repo::build(&[
+            ("src/deep.rs", "pub fn deep() -> u32 { 1 }\n"),
+            ("src/caller.rs", "pub fn run() -> u32 { deep() }\n"),
+        ])?;
+        let ample = Budget::start(Duration::from_secs(60));
+        assert_eq!(
+            look(&repo, &ample)?,
+            (1, ImpactIncomplete::default(), false)
+        );
+        let late = Budget::start(Duration::ZERO);
+        assert_eq!(look(&repo, &late)?, (0, ImpactIncomplete::default(), true));
+
+        // A directory in the file's place is refused, not absent.
+        let path = repo.root.physical_root().join("src").join("caller.rs");
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        let (names, incomplete, late) = look(&repo, &ample)?;
+        assert!(incomplete.unreadable_source, "{incomplete:?}");
+        assert_eq!((names, late), (0, false));
+        Ok(())
     }
 }

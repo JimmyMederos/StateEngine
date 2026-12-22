@@ -520,6 +520,37 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
     live.stop(STOP_TIMEOUT)
 }
 
+#[test]
+fn a_diff_of_source_and_test_reaches_no_test_through_helper_names() -> TestResult {
+    let mut live = committed(
+        "impact-diff-helpers",
+        &[
+            ("crates/one/src/lib.rs", "pub fn quiet() -> u32 { 1 }\n"),
+            (
+                "crates/one/tests/edited.rs",
+                "fn files() -> u32 { 1 }\n#[test]\nfn counts() { assert_eq!(files(), 1); }\n",
+            ),
+            (
+                "crates/two/src/capture/command_tests.rs",
+                "use helpers::*;\n#[test]\nfn captures() { assert_eq!(files(), 2); }\n",
+            ),
+        ],
+    )?;
+    live.repo
+        .write("crates/one/src/lib.rs", "pub fn quiet() -> u32 { 2 }\n")?;
+    live.repo.write(
+        "crates/one/tests/edited.rs",
+        "fn files() -> u32 { 3 }\n#[test]\nfn counts() { assert_eq!(files(), 3); }\n",
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
+    let (value, scope) = impact_answer(&output)?;
+    assert_eq!(scope.paths.len(), 2, "{scope:?}");
+    assert!(value.tests.is_empty(), "{:?}", value.tests);
+    assert!(value.dependents.is_empty(), "{:?}", value.dependents);
+    live.stop(STOP_TIMEOUT)
+}
+
 /// The JSON a caller receives, envelope included.
 fn json_bytes(output: &AnyOutput) -> Outcome<usize> {
     Ok(serde_json::to_vec(output)?.len())

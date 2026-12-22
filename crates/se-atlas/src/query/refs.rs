@@ -416,6 +416,17 @@ pub(crate) fn scan_profile(
         has_parent |= parent;
         quals.extend(scopes);
     }
+    if !has_parent && symbols.iter().any(|s| s.file.path == "src/lib.rs") {
+        // With no manifest indexed, any qualifier may be the crate's name.
+        let named: bool = snapshot.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE path='Cargo.toml')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !named {
+            quals.clear();
+        }
+    }
     let ks: Vec<S> = symbols.iter().filter_map(|s| s.kind).collect();
     let all = |f: fn(&S) -> bool| !ks.is_empty() && ks.iter().all(f);
     let profile = if all(|k| matches!(k, S::Function | S::Method | S::Macro)) {
