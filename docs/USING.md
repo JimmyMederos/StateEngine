@@ -197,7 +197,8 @@ adopted with `se init --adopt`, run a hook before a search, single-file read or
 single-file edit. When Atlas has a confident answer for that lookup, the agent receives a
 few lines of indexed context first. Before an edit that is one line under 300 bytes: which
 other agents edited the file in the last 30 minutes (`recent: NAME edited 6m ago`), linked
-messages, importers and covering tests. ACP protocol agents don't get this hook; re-run `se init --adopt`
+messages, importers and covering tests. Codex's own patch edits run no hook, so Codex gets
+no heads-up before them; its transcript still names it as their author. ACP protocol agents don't get this hook; re-run `se init --adopt`
 on an existing adoption to add it. A hook with no confident answer within its deadline
 (75 ms, or 100 ms on Windows) adds nothing and never blocks the tool call. Set
 `hooks = false` to turn this off.
