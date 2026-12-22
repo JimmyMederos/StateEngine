@@ -370,13 +370,20 @@ fn run_se_json(
 
 #[cfg(target_os = "linux")]
 fn expose_trace_env(home: &Path, repo: &Path, bin: &Path, env: &[(&str, &str)]) -> Check {
-    let cfg = fs::read_to_string(home.join("config.toml"))?;
+    let cfg_path = home.join("config.toml");
+    let cfg = fs::read_to_string(&cfg_path)?;
     let updated = cfg.replace(
         "\"WINDSURF_API_KEY\"",
         "\"WINDSURF_API_KEY\", \"TEST_DEVIN_TRACE\", \"TEST_DEVIN_HISTORY\", \"TEST_DEVIN_OUTSIDE_FILE\", \"TEST_DEVIN_FAIL_PROMPT_AUTH\", \"TEST_DEVIN_OPEN_QUOTA_FILE\"",
     );
     assert_ne!(cfg, updated, "config.toml must include WINDSURF_API_KEY");
-    fs::write(home.join("config.toml"), updated)?;
+    // Strip the static listen_port written by `se init` so parallel test hosts
+    // bind OS-selected ephemeral loopback ports instead of colliding.
+    let mut table: toml::Table = toml::from_str(&updated)?;
+    if let Some(runtime) = table.get_mut("runtime").and_then(toml::Value::as_table_mut) {
+        runtime.remove("listen_port");
+    }
+    fs::write(&cfg_path, toml::to_string_pretty(&table)?)?;
     let _ = run_se(home, repo, bin, &["down"], env)?;
     Ok(())
 }
@@ -635,7 +642,7 @@ fn devin_unauthenticated_prompt_32000_surfaces_login_remedy() -> Check {
         ok,
         "launch itself opens session before prompt fails:\n{stdout}\n{stderr}"
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let combined = loop {
         let (_ok, st_out, st_err) = run_se(&home, &repo, &bin, &["status", "--json"], &env)?;
         let text = format!("{st_out}\n{st_err}");

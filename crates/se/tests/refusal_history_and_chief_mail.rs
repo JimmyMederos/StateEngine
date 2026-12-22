@@ -343,6 +343,7 @@ fn setup_refusal_worker(root: &Path, home: &Path, repo: &Path) -> Check {
             "--arg=refuse",
         ],
     )?;
+    use_ephemeral_listen_port(home)?;
     let cfg_path = home.join("config.toml");
     let mut cfg = fs::read_to_string(&cfg_path)?;
     cfg.push_str("\n[harnesses.refuse-acp.permissions.locked]\narguments = []\nmode = \"\"\n");
@@ -372,8 +373,8 @@ fn setup_refusal_worker(root: &Path, home: &Path, repo: &Path) -> Check {
             "try the blocked command",
         ],
     )?;
-    let _session = wait_file(&session_file, Duration::from_secs(15))?;
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let _session = wait_file(&session_file, Duration::from_secs(30))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut denied = false;
     while Instant::now() < deadline {
         let (ok, out, _) = run_se(home, repo, &["approve", "--json"])?;
@@ -391,24 +392,60 @@ fn setup_refusal_worker(root: &Path, home: &Path, repo: &Path) -> Check {
     Ok(())
 }
 
-fn wait_history_contains(
+/// Remove the static `listen_port` written by `se init` so parallel test hosts
+/// bind OS-selected ephemeral loopback ports instead of colliding.
+fn use_ephemeral_listen_port(home: &Path) -> Check {
+    let path = home.join("config.toml");
+    let text = fs::read_to_string(&path)?;
+    let mut table: toml::Table = toml::from_str(&text)?;
+    if let Some(runtime) = table.get_mut("runtime").and_then(toml::Value::as_table_mut) {
+        runtime.remove("listen_port");
+    }
+    fs::write(&path, toml::to_string_pretty(&table)?)?;
+    Ok(())
+}
+
+fn wait_history_contains_all(
     home: &Path,
     repo: &Path,
-    needle: &str,
+    needles: &[&str],
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut plain_history = String::new();
     while Instant::now() < deadline {
         let (ok, out, _) = run_se(home, repo, &["history", "--agent", "locked-worker"])?;
         if ok {
             plain_history = out;
-            if plain_history.contains(needle) {
+            if needles.iter().all(|needle| plain_history.contains(needle)) {
                 return Ok(plain_history);
             }
         }
         thread::sleep(Duration::from_millis(150));
     }
-    Err(format!("plain history never contained {needle:?}:\n{plain_history}").into())
+    Err(format!("plain history never contained {needles:?}:\n{plain_history}").into())
+}
+
+fn wait_status(
+    home: &Path,
+    repo: &Path,
+    label: &str,
+    predicate: impl Fn(&str) -> bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        let (ok, out, err) = run_se(home, repo, &["status"])?;
+        if ok {
+            if predicate(&out) {
+                return Ok(out);
+            }
+            last = out;
+        } else {
+            last = format!("status failed: {err}\n{out}");
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err(format!("se status never satisfied {label}:\n{last}").into())
 }
 
 #[test]
@@ -419,11 +456,17 @@ fn plain_history_and_status_show_permission_refusals_end_to_end() -> Check {
     fs::create_dir_all(&repo)?;
     setup_refusal_worker(root.path(), &home, &repo)?;
 
-    let plain_history = wait_history_contains(&home, &repo, "Permission refused")?;
+    let plain_history = wait_history_contains_all(
+        &home,
+        &repo,
+        &[
+            "Permission refused",
+            "rm -rf /tmp/blocked-cmd",
+            "Command was refused by locked preset.",
+        ],
+    )?;
     assert!(
-        plain_history.contains("rm -rf /tmp/blocked-cmd")
-            && plain_history.contains("Command was refused by locked preset.")
-            && !plain_history.contains("Session prepared"),
+        !plain_history.contains("Session prepared"),
         "plain `se history` should show refusal and chat turn without lifecycle noise:\n{plain_history}"
     );
 
@@ -447,27 +490,32 @@ fn plain_history_and_status_show_permission_refusals_end_to_end() -> Check {
         "explicit `--kind session.turn` must remain chat-only:\n{chat_only}"
     );
 
-    let (ok_live, live_status, err_live) = run_se(&home, &repo, &["status"])?;
-    assert!(ok_live, "live se status failed: {err_live}");
-    assert!(
-        live_status.contains("Agent locked-worker:")
-            && live_status.contains("tool request refused")
-            && live_status.contains("rm -rf /tmp/blocked-cmd")
-            && live_status.matches("Tool request refused:").count() == 1,
-        "live `se status` must show refusal once on header and detail:\n{live_status}"
-    );
+    let _live_status = wait_status(
+        &home,
+        &repo,
+        "live refusal shown once on header and detail",
+        |status| {
+            status.contains("Agent locked-worker:")
+                && status.contains("tool request refused")
+                && status.contains("rm -rf /tmp/blocked-cmd")
+                && status.matches("Tool request refused:").count() == 1
+        },
+    )?;
 
     // Trigger a second clean turn: the live refusal clears, so live status must
     // no longer flag the agent with the stale turn-1 refusal.
     let _follow_up = run_se_json(&home, &repo, &["msg", "send", "locked-worker", "follow up"])?;
-    let _turn2 = wait_history_contains(&home, &repo, "Clean turn 2.")?;
-    let (ok_clean, clean_status, err_clean) = run_se(&home, &repo, &["status"])?;
-    assert!(ok_clean, "post-recovery se status failed: {err_clean}");
-    assert!(
-        !clean_status.contains("tool request refused")
-            && !clean_status.contains("Tool request refused:"),
-        "live `se status` must clear refusal after a clean turn:\n{clean_status}"
-    );
+    let _turn2 = wait_history_contains_all(&home, &repo, &["Clean turn 2."])?;
+    let _clean_status = wait_status(
+        &home,
+        &repo,
+        "live refusal cleared after clean turn",
+        |status| {
+            status.contains("Agent locked-worker:")
+                && !status.contains("tool request refused")
+                && !status.contains("Tool request refused:")
+        },
+    )?;
 
     // After stop, the saved session refusal remains visible for inspection.
     let _stop = run_se_json(&home, &repo, &["stop", "locked-worker"])?;
@@ -504,6 +552,7 @@ fn setup_chief_and_crew(
     let worker_session_file = root.join("worker_session.txt");
 
     let _init = run_se_json(home, repo, &["init", "--repo", &repo.display().to_string()])?;
+    use_ephemeral_listen_port(home)?;
     for (name, file) in [
         ("cap-acp", &cap_session_file),
         ("worker-acp", &worker_session_file),

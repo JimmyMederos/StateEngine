@@ -160,6 +160,7 @@ mod tests {
             hops: Vec::new(),
             file_hops: Vec::new(),
             definition: None,
+            relation: None,
         })
     }
 

@@ -318,7 +318,7 @@ fn the_whole_digest_reads_the_same_from_either_surface_and_fits_its_budget() -> 
     );
     assert!(!text.contains('\u{202e}'), "{text}");
     assert!(
-        text.contains("tests/covers_alpha.rs · 1 hop · possible test"),
+        text.contains("possible tests:\ntests/covers_alpha.rs\n"),
         "{text}"
     );
     assert!(
@@ -523,5 +523,110 @@ fn a_ten_file_diff_answers_at_the_smallest_budget_with_callers_before_companions
             assert!(kept == every || companions(found).is_empty(), "{found:?}");
         }
     }
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn whole_file_and_removed_symbol_fallback_render_as_neutral_dependents() -> TestResult {
+    let repo = TempDir::new("whole-fallback-repo")?;
+    git(repo.path(), &["init", "-q"])?;
+    commit(
+        &repo,
+        &[
+            (
+                "src/w.ts",
+                "export function gamma() { return 1; }\nexport function keep() { return 2; }\n",
+            ),
+            (
+                "src/realcaller.ts",
+                "import { gamma } from './w';\nexport function run() { return gamma(); }\n",
+            ),
+        ],
+    )?;
+    let mut live = LiveRoot::start_in(repo, TempDir::new("whole-fallback-state")?)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    // Whole-file impact renders neutral `dependents:` with `relation: None`.
+    let whole_out = impact(&live, json!({"target": "src/w.ts", "format": "compact"}))?;
+    let (_, whole_val) = body(&whole_out)?;
+    assert_eq!(whole_val.dependents.len(), 1, "{whole_val:?}");
+    assert_eq!(whole_val.dependents[0].relation, None, "{whole_val:?}");
+    let whole_text = compact(&whole_out, 4096, false, Surface::Cli)?.ok_or("no text")?;
+    assert!(
+        whole_text.contains("dependents:\nsrc/realcaller.ts\n"),
+        "{whole_text}"
+    );
+    assert!(!whole_text.contains("indirect dependents:"), "{whole_text}");
+
+    // Rename `gamma` -> `gamma_v2` while `realcaller.ts` still calls `gamma`:
+    // diff falls back to whole-file target and must render under `dependents:`.
+    live.repo.write(
+        "src/w.ts",
+        "export function gamma_v2() { return 1; }\nexport function keep() { return 2; }\n",
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let diff_out = impact(&live, json!({"diff": true, "format": "compact"}))?;
+    let (_, diff_val) = body(&diff_out)?;
+    assert_eq!(diff_val.dependents.len(), 1, "{diff_val:?}");
+    assert_eq!(diff_val.dependents[0].relation, None, "{diff_val:?}");
+    let diff_text = compact(&diff_out, 4096, false, Surface::Cli)?.ok_or("no text")?;
+    assert!(
+        diff_text.contains("dependents:\nsrc/realcaller.ts\n"),
+        "{diff_text}"
+    );
+    assert!(!diff_text.contains("indirect dependents:"), "{diff_text}");
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn multi_symbol_diff_merge_pairs_caller_relation_with_direct_hop() -> TestResult {
+    let repo = TempDir::new("multi-symbol-merge-repo")?;
+    git(repo.path(), &["init", "-q"])?;
+    commit(
+        &repo,
+        &[
+            ("src/alpha.ts", "export function alpha() { return 1; }\n"),
+            ("src/zeta.ts", "export function zeta() { return 2; }\n"),
+            (
+                "src/mid.ts",
+                "import { alpha } from './alpha';\nexport function mid() { return alpha(); }\n",
+            ),
+            (
+                "src/both.ts",
+                "import { mid } from './mid';\nimport { zeta } from './zeta';\nexport function run() { return mid() + zeta(); }\n",
+            ),
+        ],
+    )?;
+    let mut live = LiveRoot::start_in(repo, TempDir::new("multi-symbol-merge-state")?)?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    live.repo
+        .write("src/alpha.ts", "export function alpha() { return 10; }\n")?;
+    live.repo
+        .write("src/zeta.ts", "export function zeta() { return 20; }\n")?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+
+    let out = impact(&live, json!({"diff": true, "format": "compact"}))?;
+    let (_, val) = body(&out)?;
+    let both = val
+        .dependents
+        .iter()
+        .find(|d| d.pointer.path.as_str() == "src/both.ts")
+        .ok_or("src/both.ts missing")?;
+    assert_eq!(
+        both.relation,
+        Some(se_types::code::DependentRelation::Caller),
+        "{both:?}"
+    );
+    assert_eq!(
+        both.file_hops.len(),
+        1,
+        "Caller relation must carry the 1-hop zeta route, not alpha's 2-hop route: {both:?}"
+    );
+    let text = compact(&out, 4096, false, Surface::Cli)?.ok_or("no text")?;
+    assert!(
+        text.contains("callers:\n") && !text.contains("src/both.ts · 2 hops"),
+        "{text}"
+    );
     live.stop(STOP_TIMEOUT)
 }

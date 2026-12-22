@@ -4,6 +4,7 @@ use crate::query::{
     impact::{Caller, CallerVia, Impact, MAX_CALLERS},
     target::FileRef,
 };
+use se_types::code::DependentRelation;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) type RawCaller = (u32, CallerVia, i64);
@@ -19,6 +20,8 @@ pub(crate) struct WalkedCallers {
     pub(crate) chains: HashMap<i64, Vec<i64>>,
     /// Files whose imports verify that they name the symbol itself.
     pub(crate) named: HashSet<i64>,
+    /// Files whose code directly references the primary target symbol itself.
+    pub(crate) direct_callers: HashSet<i64>,
     /// Tests whose code names the symbol with no import to verify it.
     pub(crate) possible_tests: Vec<i64>,
     /// Callers whose code names the symbol with no import to verify it.
@@ -34,9 +37,15 @@ pub(crate) struct WalkedCallers {
 /// The order callers are listed and, past the cap, kept in: files verified to
 /// name the symbol, then possible users of it, then what only depends on
 /// those, then bare mentions.
-fn rank_callers(found: &mut [RawCaller], named: &HashSet<i64>, possible_users: &HashSet<i64>) {
+fn rank_callers(
+    found: &mut [RawCaller],
+    named: &HashSet<i64>,
+    direct_callers: &HashSet<i64>,
+    possible_users: &HashSet<i64>,
+) {
     let mut possible = 0usize;
     let mut group = |via: CallerVia, file: i64| match via {
+        _ if direct_callers.contains(&file) => 0u8,
         CallerVia::Imports if named.contains(&file) => 0u8,
         CallerVia::Imports | CallerVia::Dependent if possible_users.contains(&file) => 1,
         CallerVia::Possible => {
@@ -87,12 +96,13 @@ pub(super) fn finalize_callers(
         mut found,
         chains,
         named,
+        direct_callers,
         possible_callers,
         origins,
         ..
     } = walked;
     found.retain(|(_, _, file)| !tests.contains(file));
-    rank_callers(&mut found, &named, &possible_callers);
+    rank_callers(&mut found, &named, &direct_callers, &possible_callers);
     let more = found.len().saturating_sub(MAX_CALLERS);
     let mut path_cache: HashMap<i64, String> = HashMap::new();
     let mut path_of = snapshot
@@ -116,10 +126,24 @@ pub(super) fn finalize_callers(
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
         };
+        let relation = if out.symbols.is_empty() {
+            None
+        } else if direct_callers.contains(&file) {
+            Some(DependentRelation::Caller)
+        } else {
+            Some(match via {
+                CallerVia::Possible | CallerVia::NameOnly => DependentRelation::PossibleCaller,
+                CallerVia::Imports | CallerVia::Dependent if possible_callers.contains(&file) => {
+                    DependentRelation::PossibleCaller
+                }
+                CallerVia::Imports | CallerVia::Dependent => DependentRelation::Indirect,
+            })
+        };
         items.push(Caller {
             path,
             depth,
             via,
+            relation,
             chain,
             definition: only_origin(&origins, file, &out.files),
         });

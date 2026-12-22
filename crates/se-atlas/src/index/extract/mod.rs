@@ -37,7 +37,7 @@ pub mod flags {
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
-pub const EXTRACTOR_VERSION: i64 = 9;
+pub const EXTRACTOR_VERSION: i64 = 10;
 const BINARY_SNIFF: usize = 8 * 1024;
 const MAX_LINE: usize = 4 * 1024;
 const MAX_TOKENIZE_BYTES: usize = 1 << 20;

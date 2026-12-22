@@ -344,6 +344,7 @@ fn collect_impact_nodes(
             hops: Vec::new(),
             file_hops: hops,
             definition: definition(caller.definition.as_deref())?,
+            relation: caller.relation,
         });
     }
     let mut tests = Vec::new();
@@ -380,6 +381,7 @@ fn collect_impact_nodes(
             hops: Vec::new(),
             file_hops: hops,
             definition: definition(test.definition.as_deref())?,
+            relation: None,
         });
     }
     Ok((dependents, tests, dropped))

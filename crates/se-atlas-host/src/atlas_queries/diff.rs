@@ -187,6 +187,24 @@ impl Coverage {
     }
 }
 
+fn relation_rank(relation: Option<DependentRelation>) -> u8 {
+    match relation {
+        Some(DependentRelation::Caller) => 0,
+        None => 1,
+        Some(DependentRelation::PossibleCaller) => 2,
+        Some(DependentRelation::Indirect) => 3,
+    }
+}
+
+fn dependent_rank(dependent: &Dependent) -> (u8, bool, usize) {
+    let unverified = dependent.has_name_only_hop();
+    let relation = dependent
+        .relation
+        .or_else(|| unverified.then_some(DependentRelation::PossibleCaller));
+    let hops = dependent.hops.len() + dependent.file_hops.len();
+    (relation_rank(relation), unverified, hops)
+}
+
 /// Dependents and tests of every changed file, each listed once. A
 /// dependent that is itself changed is already in the diff, so it is left
 /// out; a changed test stays, or a tested change would read as untested.
@@ -244,16 +262,25 @@ impl Combined {
         {
             let path = dependent.pointer.path.as_str();
             let line = dependent.pointer.span.map_or(0, |span| span.start.line);
-            if (!is_test && self.changed.contains(path))
-                || !self.seen.insert((is_test, path.to_owned(), line))
-            {
+            if !is_test && self.changed.contains(path) {
                 continue;
             }
-            if is_test {
-                impact.tests.push(dependent);
+            let rows = if is_test {
+                &mut impact.tests
             } else {
-                impact.dependents.push(dependent);
+                &mut impact.dependents
+            };
+            if !self.seen.insert((is_test, path.to_owned(), line)) {
+                if let Some(existing) = rows.iter_mut().find(|d| {
+                    d.pointer.path.as_str() == path
+                        && d.pointer.span.map_or(0, |span| span.start.line) == line
+                }) && dependent_rank(&dependent) < dependent_rank(existing)
+                {
+                    *existing = dependent;
+                }
+                continue;
             }
+            rows.push(dependent);
         }
         for record in value.records {
             if self.records.insert(record.pointer.key.as_str().to_owned()) {
@@ -380,6 +407,7 @@ mod tests {
                     hops: Vec::new(),
                     file_hops: Vec::new(),
                     definition: None,
+                    relation: None,
                 },
                 Dependent {
                     pointer: ptr(&caller),
@@ -387,6 +415,7 @@ mod tests {
                     hops: Vec::new(),
                     file_hops: Vec::new(),
                     definition: None,
+                    relation: None,
                 },
             ],
             tests: vec![Dependent {
@@ -395,6 +424,7 @@ mod tests {
                 hops: Vec::new(),
                 file_hops: Vec::new(),
                 definition: None,
+                relation: None,
             }],
             records: Vec::new(),
             omitted_frontier: 0,
@@ -429,6 +459,7 @@ mod tests {
                 hops: Vec::new(),
                 file_hops: Vec::new(),
                 definition: None,
+                relation: None,
             })
         };
         let shared: Vec<Dependent> = (0..30).map(make_dep).collect::<se_types::Result<_>>()?;
@@ -450,6 +481,91 @@ mod tests {
             "overlapping omitted callers across multiple changed files cannot claim exact frontier count"
         );
         assert!(!combined.impact.complete);
+        Ok(())
+    }
+
+    #[test]
+    fn combined_replaces_entire_row_when_stronger_relation_wins() -> se_types::Result<()> {
+        let a = RelativePath::new("src/alpha.ts")?;
+        let z = RelativePath::new("src/zeta.ts")?;
+        let mid = RelativePath::new("src/mid.ts")?;
+        let both = RelativePath::new("src/both.ts")?;
+        let ptr = |id: u8, p: &RelativePath| CodePointer {
+            file: FileId([id; 16]),
+            path: p.clone(),
+            span: None,
+            content_hash: None,
+            freshness: SnapshotFreshness::Current,
+        };
+        let hop = |from: u8, to: u8, site: CodePointer, accuracy: Accuracy| FileImpactHop {
+            from: FileId([from; 16]),
+            to: FileId([to; 16]),
+            site,
+            start_byte: 0,
+            end_byte: 0,
+            accuracy,
+        };
+        let weak_two_hop = Dependent {
+            pointer: ptr(4, &both),
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: vec![
+                hop(1, 3, ptr(3, &mid), Accuracy::ImportedFile),
+                hop(3, 4, ptr(4, &both), Accuracy::NameOnly),
+            ],
+            definition: Some(a.clone()),
+            relation: Some(DependentRelation::PossibleCaller),
+        };
+        let strong_one_hop = Dependent {
+            pointer: ptr(4, &both),
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: vec![hop(2, 4, ptr(4, &both), Accuracy::ImportedFile)],
+            definition: Some(z.clone()),
+            relation: Some(DependentRelation::Caller),
+        };
+        let one_impact = |dep: Dependent| Impact {
+            dependents: vec![dep],
+            tests: Vec::new(),
+            records: Vec::new(),
+            omitted_frontier: 0,
+            frontier_count_complete: true,
+            next: None,
+            complete: true,
+        };
+        let mut combined = Combined::new(&[whole(&a), whole(&z)]);
+        combined.add(one_impact(weak_two_hop.clone()));
+        combined.add(one_impact(strong_one_hop.clone()));
+        assert_eq!(combined.impact.dependents, vec![strong_one_hop.clone()]);
+
+        // Reverse order keeps the stronger 1-hop Caller intact.
+        let mut reverse = Combined::new(&[whole(&a), whole(&z)]);
+        reverse.add(one_impact(strong_one_hop.clone()));
+        reverse.add(one_impact(weak_two_hop));
+        assert_eq!(reverse.impact.dependents, vec![strong_one_hop]);
+
+        // Unchecked whole-file dependent (`None`) beats checked `Indirect` so a
+        // merged diff never falsely claims indirect for a whole-file change.
+        let indirect = Dependent {
+            pointer: ptr(4, &both),
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: vec![hop(1, 4, ptr(4, &both), Accuracy::ImportedFile)],
+            definition: Some(a.clone()),
+            relation: Some(DependentRelation::Indirect),
+        };
+        let whole_dep = Dependent {
+            pointer: ptr(4, &both),
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: vec![hop(2, 4, ptr(4, &both), Accuracy::ImportedFile)],
+            definition: None,
+            relation: None,
+        };
+        let mut mixed = Combined::new(&[whole(&a), whole(&z)]);
+        mixed.add(one_impact(indirect));
+        mixed.add(one_impact(whole_dep.clone()));
+        assert_eq!(mixed.impact.dependents, vec![whole_dep]);
         Ok(())
     }
 }
