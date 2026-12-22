@@ -1,9 +1,10 @@
 //! What an edit to a target could affect, in sections read from one
 //! snapshot and never from the disk:
 //!
-//! * callers: files that import a defining file through `imp_target` and
-//!   hold the target's name, then their own importers up to `depth`, then
-//!   files that only hold the name;
+//! * callers: files whose resolved imports reach the target and whose code
+//!   names it, then possible callers whose code names it with no import to
+//!   verify it, then the importers of verified callers up to `depth`, and on
+//!   request files that only mention the name;
 //! * covering tests, from `covers_target`, keeping how each covers it;
 //! * project-visible records that mention the target;
 //! * recent changes to the target, from `changes` and `touches`.
@@ -11,6 +12,8 @@
 //! Past the soft deadline the sections gathered so far come back with
 //! `deadline_reached` set; impact never fails for running out of time.
 mod callers;
+mod listing;
+mod possible;
 
 use super::{
     Answer, Section, SymbolRef, Target,
@@ -22,7 +25,9 @@ use super::{
 };
 use crate::index::{Result, custody::IndexSourceRoot, extract::covers::CoverHow, store::Reader};
 use crate::search::{Budget, DEFAULT_DEADLINE};
-use callers::{WalkedCallers, finalize_callers, walk_callers};
+use callers::walk_callers;
+use listing::finalize_callers;
+pub(crate) use listing::{WalkedCallers, only_origin};
 use std::{
     collections::{HashMap, HashSet},
     time::Duration,
@@ -43,6 +48,8 @@ pub struct ImpactRequest {
     /// Reverse import levels, 1 to [`MAX_DEPTH`]; zero means the default.
     pub depth: u32,
     pub deadline: Duration,
+    /// Also list files that hold the name without using it in code, and tests
+    /// matched by filename alone.
     pub include_name_only: bool,
 }
 
@@ -63,7 +70,9 @@ pub enum CallerVia {
     Imports,
     /// Imports a caller, `depth` levels from the target.
     Dependent,
-    /// Holds the name without importing a defining file.
+    /// Its code names the symbol, but no import verifies which one it means.
+    Possible,
+    /// Holds the name, perhaps only in a comment or a string.
     NameOnly,
 }
 
@@ -74,16 +83,31 @@ pub struct Caller {
     pub via: CallerVia,
     /// File path chain from the defining file to `path` (inclusive).
     pub chain: Vec<String>,
+    /// The one defining file it reaches, when the target names several.
+    pub definition: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoveringTest {
     pub path: String,
+    /// How the index links it; `None` when only the name does.
     pub how: Option<CoverHow>,
+    /// Its code names the symbol, even when no link verifies which one.
+    pub names_target: bool,
     /// Covered through a shared test helper's import.
     pub via_helper: bool,
     /// File path chain from the defining file to `path` (empty for inline tests).
     pub chain: Vec<String>,
+    /// The one defining file it reaches, when the target names several.
+    pub definition: Option<String>,
+}
+
+impl CoveringTest {
+    /// Whether anything beyond a shared filename or a mention ties it to the
+    /// target.
+    pub fn reaches(&self) -> bool {
+        self.names_target || !matches!(self.how, None | Some(CoverHow::Name))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +166,12 @@ pub struct ImpactIncomplete {
 impl ImpactIncomplete {
     pub fn any(self) -> bool {
         self.unreadable_source || self.partial_source || self.limit_reached
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.unreadable_source |= other.unreadable_source;
+        self.partial_source |= other.partial_source;
+        self.limit_reached |= other.limit_reached;
     }
 }
 
@@ -218,42 +248,38 @@ pub fn impact_with_source(
         out.callers.more_is_floor = true;
         WalkedCallers::default()
     };
-    let (raw_callers, verified_callers, caller_chains) =
-        (walked.found, walked.verified, walked.chains);
     let mut test_ids = HashSet::new();
-    if on_time(&mut out) {
-        let covered = covering_tests(&CoveringQuery {
-            snapshot: &snapshot,
-            root,
-            target: &target,
-            files: &out.files,
-            verified_callers: &verified_callers,
-            caller_chains: &caller_chains,
-            postings: &postings,
-            budget: &budget,
-        })?;
-        out.deadline_reached |= covered.deadline_reached;
-        out.incomplete.unreadable_source |= covered.incomplete.unreadable_source;
-        out.incomplete.partial_source |= covered.incomplete.partial_source;
-        out.incomplete.limit_reached |= covered.incomplete.limit_reached;
-        let mut covered_items = covered.items;
-        if !request.include_name_only {
-            covered_items.retain(|(_, test)| !matches!(test.how, None | Some(CoverHow::Name)));
-        }
-        test_ids.extend(covered_items.iter().map(|(id, _)| *id));
-        let mut section = Section::capped(
-            covered_items.into_iter().map(|(_, test)| test).collect(),
-            MAX_TESTS,
-        );
-        section.more_is_floor |=
-            out.tests.more_is_floor || covered.deadline_reached || covered.incomplete.any();
-        out.tests = section;
-    } else {
-        out.tests.more_is_floor = true;
+    // Run even past the deadline: tests the walk already read are listed.
+    out.deadline_reached |= budget.expired();
+    let covered = covering_tests(&CoveringQuery {
+        snapshot: &snapshot,
+        root,
+        target: &target,
+        files: &out.files,
+        walked: &walked,
+        postings: &postings,
+        budget: &budget,
+    })?;
+    out.deadline_reached |= covered.deadline_reached;
+    out.incomplete.merge(covered.incomplete);
+    let mut covered_items = covered.items;
+    if !request.include_name_only {
+        covered_items.retain(|(_, test)| test.reaches());
     }
-    if !raw_callers.is_empty() {
-        finalize_callers(&snapshot, raw_callers, &caller_chains, &test_ids, &mut out)?;
-    }
+    test_ids.extend(
+        covered_items
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !covered.inline_callers.contains(id)),
+    );
+    let mut section = Section::capped(
+        covered_items.into_iter().map(|(_, test)| test).collect(),
+        MAX_TESTS,
+    );
+    section.more_is_floor |=
+        out.tests.more_is_floor || out.deadline_reached || out.incomplete.any();
+    out.tests = section;
+    finalize_callers(&snapshot, walked, &test_ids, &mut out)?;
     if on_time(&mut out) {
         records(&snapshot, &target, &budget, &mut out)?;
     } else {

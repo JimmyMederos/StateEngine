@@ -3,7 +3,8 @@
 //! An automatic target is tried, inside one snapshot, as: an indexed path
 //! (a path the private-file policy denies is refused, never looked up), then
 //! `path:line` for the innermost symbol spanning that line (the file itself
-//! when none does), then an exact symbol name (case-insensitive, optionally
+//! when none does), then `path::name` for the definitions of a name in one
+//! file, then an exact symbol name (case-insensitive, optionally
 //! qualified as `Parent::name` or `Parent.name`). When nothing matches, up
 //! to three close spellings come back from the typo-tolerant matcher.
 use super::dir_of;
@@ -38,6 +39,8 @@ pub enum Target {
     File(String),
     /// A symbol name only.
     Symbol(String),
+    /// The definitions of a name, optionally qualified, in one file.
+    InFile { path: String, name: String },
 }
 
 /// One indexed file.
@@ -113,6 +116,25 @@ pub(crate) fn resolve_in(snapshot: &ReadSnapshot<'_>, target: &Target) -> Result
                 suggestions: symbol_suggestions(snapshot, name.trim())?,
             }),
         },
+        Target::InFile { path, name } => {
+            let path = normalize(path);
+            if policy::file_denied(&path) {
+                return Ok(Resolved::Refused { path });
+            }
+            let Some(file) = file_by_path(snapshot, &path)? else {
+                return Ok(Resolved::NotFound {
+                    suggestions: path_suggestions(snapshot, &path)?,
+                });
+            };
+            match named_in_file(snapshot, &file, name.trim())? {
+                (symbols, capped) if !symbols.is_empty() => {
+                    Ok(Resolved::Symbols { symbols, capped })
+                }
+                _ => Ok(Resolved::NotFound {
+                    suggestions: symbol_suggestions(snapshot, name.trim())?,
+                }),
+            }
+        }
         Target::Auto(text) => auto(snapshot, text.trim()),
     }
 }
@@ -141,6 +163,19 @@ fn auto(snapshot: &ReadSnapshot<'_>, text: &str) -> Result<Resolved> {
                 },
                 None => Resolved::File(file),
             });
+        }
+    }
+    if path_like && let Some((file_part, name)) = path.split_once("::") {
+        if policy::file_denied(file_part) {
+            return Ok(Resolved::Refused {
+                path: file_part.to_owned(),
+            });
+        }
+        if let Some(file) = file_by_path(snapshot, file_part)? {
+            let (symbols, capped) = named_in_file(snapshot, &file, name)?;
+            if !symbols.is_empty() {
+                return Ok(Resolved::Symbols { symbols, capped });
+            }
         }
     }
     let (symbols, capped) = symbols_named(snapshot, text)?;
@@ -302,6 +337,23 @@ pub(crate) fn symbols_named(
     snapshot: &ReadSnapshot<'_>,
     text: &str,
 ) -> Result<(Vec<SymbolRef>, bool)> {
+    named_among(snapshot, None, text)
+}
+
+/// The definitions of a name in one file.
+fn named_in_file(
+    snapshot: &ReadSnapshot<'_>,
+    file: &FileRef,
+    text: &str,
+) -> Result<(Vec<SymbolRef>, bool)> {
+    named_among(snapshot, Some(file.id), text)
+}
+
+fn named_among(
+    snapshot: &ReadSnapshot<'_>,
+    file: Option<i64>,
+    text: &str,
+) -> Result<(Vec<SymbolRef>, bool)> {
     let (qualifiers, name) = parse_qualified(text);
     let Some(token) = (!name.is_empty())
         .then(|| snapshot.token_id(&name.to_lowercase()))
@@ -314,7 +366,7 @@ pub(crate) fn symbols_named(
     let (mut exact_both, mut exact_name, mut any, mut scanned) =
         (Vec::new(), Vec::new(), Vec::new(), 0usize);
     let sql = if qualifiers.is_empty() {
-        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line, f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file WHERE s.name=?1 ORDER BY f.path, s.line, s.id LIMIT ?2".to_owned()
+        "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line, f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent FROM sym s JOIN vocab v ON v.id = s.name JOIN files f ON f.id = s.file WHERE s.name=?1 AND (?3 IS NULL OR s.file=?3) ORDER BY f.path, s.line, s.id LIMIT ?2".to_owned()
     } else {
         "SELECT s.id, s.key, v.tok, s.sig, s.kind, s.line, s.end_line,
             f.id, f.path, f.key, f.lang, f.flags, f.hash, s.parent
@@ -325,12 +377,12 @@ pub(crate) fn symbols_named(
                 OR (length(vp.tok) >= length(?2) + 2 AND substr(vp.tok, -length(?2) - 2) = '::' || ?2)
                 OR (length(vp.tok) >= length(?2) + 1 AND substr(vp.tok, -length(?2) - 1) = '.' || ?2)))
               OR (s.parent IS NULL AND (?3 = '' OR instr(lower(replace(f.path, '-', '_')), ?3) > 0))
-            ) ORDER BY f.path, s.line, s.id LIMIT ?4"
+            ) AND (?5 IS NULL OR s.file=?5) ORDER BY f.path, s.line, s.id LIMIT ?4"
             .to_owned()
     };
     let mut select = snapshot.connection().prepare_cached(&sql)?;
     let mut rows = if qualifiers.is_empty() {
-        select.query(params![token, scan])?
+        select.query(params![token, scan, file])?
     } else {
         let last = qualifiers.last().copied().unwrap_or("");
         let last_norm = norm_segment(last);
@@ -339,7 +391,7 @@ pub(crate) fn symbols_named(
         } else {
             last_norm.as_str()
         };
-        select.query(params![token, last.to_lowercase(), needle, scan])?
+        select.query(params![token, last.to_lowercase(), needle, scan, file])?
     };
     while let Some(row) = rows.next()? {
         let (symbol, parent) = (symbol_row(row)?, row.get::<_, Option<i64>>(13)?);

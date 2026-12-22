@@ -1,6 +1,8 @@
 //! JavaScript and TypeScript outline rules: functions, classes and members,
 //! interfaces, type aliases, enums, namespaces, and arrow functions bound to
 //! `const`/`let`/`var`.
+pub(super) mod type_args;
+
 use super::outline::{Decl, Scope, SymbolKind, ident, keyword, skip_group};
 use super::reexport::ReexportSpec;
 
@@ -172,7 +174,7 @@ fn function_value(value: &str) -> bool {
     if keyword(value, "function").is_some() {
         return true;
     }
-    let value = skip_group(value, b'<', b'>').trim_start();
+    let value = type_args::skip(value).trim_start();
     let rest = if value.starts_with('(') {
         skip_group(value, b'(', b')')
     } else {
@@ -199,7 +201,7 @@ fn member(rest: &str) -> Option<Decl> {
         .trim_start_matches(['?', '!'])
         .trim_start();
     let tail = if tail.starts_with('<') {
-        skip_group(tail, b'<', b'>').trim_start()
+        type_args::skip(tail).trim_start()
     } else {
         tail
     };

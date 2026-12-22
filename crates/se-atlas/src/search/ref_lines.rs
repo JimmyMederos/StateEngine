@@ -285,7 +285,7 @@ fn symbol_line(
         }
         let colon = after.starts_with(':')
             && !after.starts_with("::")
-            && !before.ends_with(['?', '>', '<', '=', '+', '-', '*', '/', '&', '|'])
+            && !before.ends_with(['?', '>', '<', '=', '+', '-', '*', '/', '&', '|', '.'])
             && !kw(EXPR_KW, prev);
         let param_hit = env
             .ctx

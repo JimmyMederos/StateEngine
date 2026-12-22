@@ -363,6 +363,9 @@ pub struct Reference {
     pub enclosing_name: Option<String>,
     pub resolved_target: Option<SymbolId>,
     pub accuracy: Accuracy,
+    /// The one defining file this reaches, when the target names several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<RelativePath>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ImpactHop {
@@ -378,6 +381,9 @@ pub struct Dependent {
     pub hops: Vec<ImpactHop>,
     #[serde(default)]
     pub file_hops: Vec<FileImpactHop>,
+    /// The one defining file this reaches, when the target names several.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<RelativePath>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Impact {

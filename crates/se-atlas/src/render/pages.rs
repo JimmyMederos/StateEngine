@@ -103,6 +103,7 @@ pub fn refs(
                     text.push_str(&format!(" · in {}", escape(enclosing)));
                 }
                 text.push_str(&format!(" · {:?}", site.accuracy));
+                text.push_str(&of(site.definition.as_ref()));
                 text
             }
             ReferenceHit::Record(hit) => record(hit),
@@ -122,6 +123,12 @@ pub fn refs(
             .as_ref(),
         fit,
     )
+}
+/// Which definition a row reaches, when the target names several.
+fn of(definition: Option<&RelativePath>) -> String {
+    definition.map_or_else(String::new, |path| {
+        format!(" · of {}", escape(path.as_str()))
+    })
 }
 pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> AtlasResult<String> {
     impact_page(answer, Fit { max, surface }, true)
@@ -150,8 +157,13 @@ fn impact_page(answer: &Answer<Read<Impact>>, fit: Fit, targeted: bool) -> Atlas
     };
     for (is_test, items) in [(false, &value.dependents), (true, &value.tests)] {
         for dependent in items {
+            // Nothing verified ties a name-only row to the target.
+            let unverified = dependent
+                .file_hops
+                .iter()
+                .any(|hop| hop.accuracy == Accuracy::NameOnly);
             output.push_str(&format!(
-                "{} · {} hop{}{}",
+                "{} · {} hop{}{}{}",
                 pointer(&dependent.pointer),
                 dependent.hops.len() + dependent.file_hops.len(),
                 if dependent.hops.len() + dependent.file_hops.len() == 1 {
@@ -159,7 +171,12 @@ fn impact_page(answer: &Answer<Read<Impact>>, fit: Fit, targeted: bool) -> Atlas
                 } else {
                     "s"
                 },
-                if is_test { " · possible test" } else { "" }
+                match (is_test, unverified) {
+                    (true, _) => " · possible test",
+                    (false, true) => " · possible caller",
+                    (false, false) => "",
+                },
+                of(dependent.definition.as_ref()),
             ));
             let hops = dependent.hops.iter().map(|h| (&h.site, 0, 0, h.accuracy));
             let files = dependent

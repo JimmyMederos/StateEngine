@@ -154,7 +154,8 @@ symbol lists the declarations next to it, and `section: "outline"` returns them 
 Each section keeps its own coverage; refs and recent changes continue with a cursor.
 `stateengine_atlas_find` locates symbols, paths and live source text by query; project
 messages, working notes, captured agent edits, commits and turns are searched by
-setting `kind`. `stateengine_atlas_impact` shows what a change reaches: dependents,
+setting `kind`. `stateengine_atlas_impact` shows what a change reaches: callers, files that
+use the name with no import to prove it (marked `possible caller`), dependents,
 possible covering tests (or that none reach it) and linked records, for one target or,
 with `diff: true` or a base revision, every file the working tree changed.
 `stateengine_atlas_map` returns a short digest of the repository: its largest areas and

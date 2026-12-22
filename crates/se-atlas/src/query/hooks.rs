@@ -120,8 +120,10 @@ pub fn hooks(
             Ok(CoveringTest {
                 path: row.get(0)?,
                 how: cover_how(row.get(1)?),
+                names_target: false,
                 via_helper: row.get(2)?,
                 chain: Vec::new(),
+                definition: None,
             })
         })?;
         for row in rows {

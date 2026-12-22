@@ -228,7 +228,8 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
     };
     match name {
         "Grep" if input.get("-i").and_then(serde_json::Value::as_bool) != Some(true) => {
-            symbol(&identifier(input.get("pattern")?.as_str()?, true)?)
+            let pattern = input.get("pattern")?.as_str()?;
+            symbol(&identifier(pattern, shell::Syntax::Extended)?)
         }
         "Read" | "read_file" | "mcp__filesystem__read_file" => named().map(AtlasHookTarget::File),
         "Edit"
@@ -245,14 +246,14 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
                 .or_else(|| input.get("cmd"))?
                 .as_str()?;
             match shell::command(command)? {
-                shell::Command::Search { pattern, extended } => {
+                shell::Command::Search { pattern, syntax } => {
                     if let Some(dir) = tool_dir.as_deref() {
                         let cwd = payload_cwd()?;
                         if dir.strip_prefix(&cwd).is_err() {
                             return None;
                         }
                     }
-                    symbol(&identifier(&pattern, extended)?)
+                    symbol(&identifier(&pattern, syntax)?)
                 }
                 shell::Command::Read(path) => (!is_directory_spelling(&path))
                     .then(|| resolve_in(tool_dir.as_deref(), &path))
@@ -264,34 +265,80 @@ pub fn classify(payload: &serde_json::Value) -> Option<AtlasHookTarget> {
     }
 }
 
-/// The identifier a search pattern looks for: the pattern itself, or in an
-/// extended regular expression the first alternative of `a|b` that is a
-/// plain identifier, with `^`, `$`, `\b` anchors and one group around the
-/// whole pattern trimmed. A group around part of it makes each alternative
-/// only a piece of what is searched for, so any other parenthesis refuses.
-fn identifier(pattern: &str, extended: bool) -> Option<String> {
-    let plain = |text: &str| {
-        let first = text.chars().next()?;
-        ((first.is_ascii_alphabetic() || first == '_')
-            && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .then(|| text.to_owned())
+/// The identifier a search pattern looks for: the pattern itself, or the first
+/// of its alternatives that is a plain identifier or declares one (`fn name`),
+/// with `^`, `$`, `\b` anchors and one group around the whole pattern trimmed.
+/// A group around part of it makes each alternative only a piece of what is
+/// searched for, so any other parenthesis refuses.
+fn identifier(pattern: &str, syntax: shell::Syntax) -> Option<String> {
+    let (bar, open, close) = match syntax {
+        shell::Syntax::Extended => ("|", "(", ")"),
+        shell::Syntax::Basic => ("\\|", "\\(", "\\)"),
+        shell::Syntax::Fixed => return Some(declared(pattern).unwrap_or(pattern).to_owned()),
     };
-    if !extended || !pattern.contains('|') {
-        return Some(pattern.to_owned());
+    if !pattern.contains(bar) {
+        return Some(named(pattern).unwrap_or(pattern).to_owned());
     }
-    let pattern = pattern
-        .strip_prefix('(')
-        .and_then(|inner| inner.strip_suffix(')'))
-        .unwrap_or(pattern);
-    if pattern.contains(['(', ')']) {
+    // An escaped bar is text here, as is a bar after an escaped backslash.
+    let literal_bar = syntax == shell::Syntax::Extended && pattern.contains("\\|");
+    if literal_bar || pattern.contains("\\\\") {
         return None;
     }
-    pattern.split('|').find_map(|alternative| {
-        let mut text = alternative.trim_start_matches('^').trim_end_matches('$');
-        text = text.strip_prefix("\\b").unwrap_or(text);
-        text = text.strip_suffix("\\b").unwrap_or(text);
-        plain(text)
-    })
+    let pattern = pattern
+        .strip_prefix(open)
+        .and_then(|inner| inner.strip_suffix(close))
+        .unwrap_or(pattern);
+    if pattern.contains(open) || pattern.contains(close) {
+        return None;
+    }
+    pattern
+        .split(bar)
+        .find_map(|alternative| named(alternative).map(str::to_owned))
+}
+
+/// The identifier one alternative names, inside its anchors.
+fn named(alternative: &str) -> Option<&str> {
+    let mut text = alternative.trim_start_matches('^').trim_end_matches('$');
+    text = text.strip_prefix("\\b").unwrap_or(text);
+    text = text.strip_suffix("\\b").unwrap_or(text);
+    plain(text).or_else(|| declared(text))
+}
+
+fn plain(text: &str) -> Option<&str> {
+    let first = text.chars().next()?;
+    ((first.is_ascii_alphabetic() || first == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+    .then_some(text)
+}
+
+/// The name in a declaration's opening words: one declaring keyword after any
+/// modifiers, then one plain identifier (`pub async fn name`, `class Name`).
+fn declared(text: &str) -> Option<&str> {
+    const MODIFIERS: &[&str] = &[
+        "pub", "async", "unsafe", "const", "export", "default", "abstract",
+    ];
+    const DECLARES: &[&str] = &[
+        "fn",
+        "def",
+        "func",
+        "function",
+        "class",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "interface",
+        "const",
+        "static",
+    ];
+    let (head, name) = text.rsplit_once(' ')?;
+    let (modifiers, keyword) = head.rsplit_once(' ').unwrap_or(("", head));
+    let opens = DECLARES.contains(&keyword)
+        && (modifiers.is_empty() || modifiers.split(' ').all(|word| MODIFIERS.contains(&word)));
+    if DECLARES.contains(&name) || MODIFIERS.contains(&name) {
+        return None;
+    }
+    plain(name).filter(|_| opens)
 }
 
 fn shell_workdir(

@@ -61,6 +61,7 @@ fn dependent(pointer: CodePointer, file_hops: Vec<FileImpactHop>) -> Dependent {
         symbol: None,
         hops: Vec::new(),
         file_hops,
+        definition: None,
     }
 }
 
@@ -129,6 +130,32 @@ fn file_hops_skip_self_sites_and_empty_ranges() -> Check {
     assert!(
         output.contains(" → src/site.rs:4 (10 B) bytes 10..20 (ExplicitImport)"),
         "{output}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unverified_caller_and_its_definition_are_labelled() -> Check {
+    let caller = at(2, "src/caller.rs", None)?;
+    let hop = |accuracy| FileImpactHop {
+        from: FileId([1; 16]),
+        to: FileId([2; 16]),
+        site: caller.clone(),
+        start_byte: 0,
+        end_byte: 0,
+        accuracy,
+    };
+    let possible = dependent(caller.clone(), vec![hop(Accuracy::NameOnly)]);
+    let mut verified = dependent(caller.clone(), vec![hop(Accuracy::ImportedFile)]);
+    verified.definition = Some(RelativePath::new("src/url.rs")?);
+    let output = page(vec![verified, possible], Vec::new())?;
+    let lines: Vec<&str> = output.lines().take(2).collect();
+    assert_eq!(
+        lines,
+        [
+            "src/caller.rs · 1 hop · of src/url.rs (ImportedFile)",
+            "src/caller.rs · 1 hop · possible caller (NameOnly)",
+        ]
     );
     Ok(())
 }

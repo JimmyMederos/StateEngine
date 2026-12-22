@@ -37,7 +37,7 @@ pub mod flags {
 }
 
 /// Raised whenever extraction changes its output, so stored indexes rebuild.
-pub const EXTRACTOR_VERSION: i64 = 8;
+pub const EXTRACTOR_VERSION: i64 = 9;
 const BINARY_SNIFF: usize = 8 * 1024;
 const MAX_LINE: usize = 4 * 1024;
 const MAX_TOKENIZE_BYTES: usize = 1 << 20;
@@ -109,6 +109,17 @@ pub(crate) fn is_prose_or_data(path: &str) -> bool {
         Grammar::detect(path),
         Grammar::Markdown | Grammar::Text | Grammar::Json | Grammar::Toml | Grammar::Yaml
     )
+}
+
+/// Whether two files are written in languages that call each other by name.
+pub(crate) fn same_family(a: &str, b: &str) -> bool {
+    let family = |path: &str| match Grammar::detect(path) {
+        Grammar::JavaScript => Grammar::TypeScript,
+        Grammar::C => Grammar::Cpp,
+        Grammar::Kotlin => Grammar::Java,
+        other => other,
+    };
+    family(a) == family(b)
 }
 
 /// Outline rules selected for one file.

@@ -14,6 +14,7 @@
 pub mod changes;
 mod covering;
 mod go_pkg;
+mod homonyms;
 pub mod hooks;
 pub mod impact;
 mod impact_history;

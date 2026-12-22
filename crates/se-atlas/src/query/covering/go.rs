@@ -1,16 +1,25 @@
 //! Go-specific covering-test verification for both source-backed and
 //! snapshot-only `query::impact` queries.
-use crate::index::{Result, custody::IndexSourceRoot, extract::find_word, store::ReadSnapshot};
+use super::{
+    TestCollector,
+    found::{FoundTest, rank_of},
+};
+use crate::index::{
+    Result,
+    custody::IndexSourceRoot,
+    extract::{covers::CoverHow, find_word},
+    store::ReadSnapshot,
+};
 use crate::query::{
     cached_postings, dir_of,
-    go_pkg::{self, GoImportBinding},
-    impact::{ImpactIncomplete, Postings},
-    target::FileRef,
+    go_pkg::{self, CallerTestQuery, GoImportBinding},
+    impact::{ImpactIncomplete, Postings, WalkedCallers},
+    target::{FileRef, file_symbols},
 };
 use crate::search::Budget;
 use std::collections::{HashMap, HashSet};
 
-pub(super) struct GoCoverCtx<'a, 's> {
+struct GoCoverCtx<'a, 's> {
     pub snapshot: &'a ReadSnapshot<'s>,
     pub root: Option<&'a IndexSourceRoot>,
     pub symbol_name: Option<&'a str>,
@@ -296,5 +305,216 @@ impl GoCoverCtx<'_, '_> {
             }
         }
         Ok(None)
+    }
+}
+
+impl<'a> TestCollector<'a> {
+    pub(super) fn verify_go_import_cover(
+        &mut self,
+        test_id: i64,
+        test_path: &str,
+        target_id: i64,
+        via_helper: bool,
+        is_direct_target: bool,
+    ) -> Result<bool> {
+        let mut check_files = vec![(test_id, test_path.to_owned())];
+        if via_helper && let Some(helper_id) = self.helper_bridge(test_id, target_id)? {
+            let helper_path: String = self
+                .snapshot
+                .connection()
+                .prepare_cached("SELECT path FROM files WHERE id=?1")?
+                .query_row([helper_id], |r| r.get(0))?;
+            check_files.push((helper_id, helper_path));
+        }
+        if is_direct_target {
+            let Some(sym) = self.symbol_name else {
+                return Ok(true);
+            };
+            for (file_id, file_path) in check_files {
+                if self.go_file_uses_target_symbol(file_id, &file_path, target_id, sym)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let caller_syms: Vec<String> = match self.caller_syms_cache.entry(target_id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let names: Vec<String> = file_symbols(self.snapshot, target_id)?
+                    .into_iter()
+                    .map(|s| s.name)
+                    .collect();
+                slot.insert(names).clone()
+            }
+        };
+        if caller_syms.is_empty() && self.symbol_name.is_none() {
+            return Ok(true);
+        }
+        for (file_id, file_path) in check_files {
+            if self.go_file_uses_caller_symbol(file_id, &file_path, target_id, &caller_syms)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn go_ctx(&mut self) -> GoCoverCtx<'_, 'a> {
+        GoCoverCtx {
+            snapshot: self.snapshot,
+            root: self.root,
+            symbol_name: self.symbol_name,
+            target_is_method: self.target_is_method,
+            postings: self.postings,
+            budget: self.budget,
+            postings_cache: &mut self.postings_cache,
+            go_pkg_cache: &mut self.go_pkg_cache,
+            rejected_go_tests: &self.rejected_go_tests,
+            deadline_reached: &mut self.deadline_reached,
+            incomplete: &mut self.incomplete,
+        }
+    }
+
+    fn go_file_matches_names<'n>(
+        &mut self,
+        file_id: i64,
+        file_path: &str,
+        target_id: i64,
+        names: impl Iterator<Item = &'n str>,
+    ) -> Result<bool> {
+        self.go_ctx()
+            .matches_names(file_id, file_path, target_id, names)
+    }
+
+    fn go_file_uses_target_symbol(
+        &mut self,
+        file_id: i64,
+        file_path: &str,
+        target_id: i64,
+        sym: &str,
+    ) -> Result<bool> {
+        if !self.postings.chain.contains(&file_id) && !self.postings.direct.contains(&file_id) {
+            return Ok(false);
+        }
+        let names: Vec<String> = std::iter::once(sym)
+            .chain(self.postings.extra_names_for(target_id))
+            .map(str::to_owned)
+            .collect();
+        self.go_file_matches_names(
+            file_id,
+            file_path,
+            target_id,
+            names.iter().map(String::as_str),
+        )
+    }
+
+    fn go_file_uses_caller_symbol(
+        &mut self,
+        file_id: i64,
+        file_path: &str,
+        target_id: i64,
+        caller_syms: &[String],
+    ) -> Result<bool> {
+        let names = caller_syms
+            .iter()
+            .map(String::as_str)
+            .chain(self.symbol_name);
+        self.go_file_matches_names(file_id, file_path, target_id, names)
+    }
+
+    pub(super) fn collect_go_same_package(&mut self, files: &[FileRef]) -> Result<()> {
+        let defining_go: Vec<&FileRef> = files
+            .iter()
+            .filter(|f| f.path.ends_with(".go") && !f.path.ends_with("_test.go"))
+            .collect();
+        if defining_go.is_empty() {
+            return Ok(());
+        }
+        let defining_dirs: HashSet<&str> = defining_go.iter().map(|f| dir_of(&f.path)).collect();
+        let defining_ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
+        let candidates = go_pkg::tests_in_dirs(
+            self.snapshot,
+            &defining_dirs,
+            &defining_ids,
+            &self.seen,
+            self.budget,
+            &mut self.deadline_reached,
+        )?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let hits = if let Some(root) = self.root {
+            self.go_ctx()
+                .same_package_source_hits(root, &defining_go, candidates)?
+        } else {
+            self.go_ctx()
+                .same_package_snapshot_hits(&defining_go, candidates)?
+        };
+        for (def_id, id, path, direct_hit) in hits {
+            self.origins.entry(id).or_default().insert(def_id);
+            if self.seen.insert(id) {
+                self.found.push(FoundTest {
+                    tier: 1,
+                    hop_len: 1,
+                    misses_name: !direct_hit,
+                    how_rank: rank_of(Some(CoverHow::SamePackage)),
+                    via_helper: false,
+                    path,
+                    id,
+                    how: Some(CoverHow::SamePackage),
+                    chain: vec![def_id, id],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn collect_go_same_package_callers(
+        &mut self,
+        defining_files: &[FileRef],
+        callers: &[i64],
+        walked: &WalkedCallers,
+    ) -> Result<()> {
+        let hits = go_pkg::caller_tests(
+            &CallerTestQuery {
+                snapshot: self.snapshot,
+                root: self.root,
+                defining_files,
+                symbol_name: self.symbol_name,
+                callers,
+                seen: &self.seen,
+                budget: self.budget,
+            },
+            &mut self.incomplete,
+            &mut self.deadline_reached,
+        )?;
+        for (caller_id, id, path) in hits {
+            if let Some(reached) = walked.origins.get(&caller_id)
+                && !self.direct.contains(&id)
+            {
+                self.origins.entry(id).or_default().extend(reached);
+            }
+            if self.seen.insert(id) {
+                let prefix = walked
+                    .chains
+                    .get(&caller_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let chain = self.extend_chain(prefix, caller_id, id, false)?;
+                let hop_len = chain.len().saturating_sub(1);
+                let direct_hit = self.postings.chain.contains(&id);
+                self.found.push(FoundTest {
+                    tier: 1,
+                    hop_len,
+                    misses_name: !direct_hit,
+                    how_rank: rank_of(Some(CoverHow::SamePackage)),
+                    via_helper: false,
+                    path,
+                    id,
+                    how: Some(CoverHow::SamePackage),
+                    chain,
+                });
+            }
+        }
+        Ok(())
     }
 }

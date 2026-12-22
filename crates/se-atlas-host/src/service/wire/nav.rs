@@ -22,8 +22,8 @@ use se_types::code::AtlasText as _;
 use se_types::{
     Page, Read, Result, SeError,
     code::{
-        Accuracy, Answer, AtlasCursor, AtlasTarget, CodePointer, CoverageReason, Dependent,
-        FileImpactHop, Impact, ImpactQuery, IndexSummary, Reference, ReferenceHit, RefsQuery,
+        Accuracy, Answer, AtlasCursor, AtlasTarget, CoverageReason, Dependent, FileImpactHop,
+        Impact, ImpactQuery, IndexSummary, Reference, ReferenceHit, RefsQuery, RelativePath,
         SnapshotFreshness, SymbolId, SymbolSelector,
     },
 };
@@ -40,9 +40,9 @@ pub(crate) fn target(target: &AtlasTarget) -> Result<Target> {
             if let (Some(p), Some(l)) = (path, line) {
                 Target::Auto(format!("{}:{l}", p.as_str()))
             } else if let Some(c) = container {
-                Target::Symbol(format!("{}::{}", c.as_str(), name.as_str()))
+                in_file(path.as_ref(), format!("{}::{}", c.as_str(), name.as_str()))
             } else {
-                Target::Symbol(name.as_str().to_owned())
+                in_file(path.as_ref(), name.as_str().to_owned())
             }
         }
         AtlasTarget::Symbol(SymbolSelector::At { path, position }) => {
@@ -53,10 +53,21 @@ pub(crate) fn target(target: &AtlasTarget) -> Result<Target> {
         AtlasTarget::Symbol(SymbolSelector::Id(_)) => {
             return Err(SeError::invalid(
                 "Atlas target",
-                "a path, path:line or symbol name",
+                "a path, path:line, path::name or symbol name",
             ));
         }
     })
+}
+
+/// A symbol name, only among one file's definitions when the file is given.
+fn in_file(path: Option<&RelativePath>, name: String) -> Target {
+    match path {
+        Some(path) => Target::InFile {
+            path: path.as_str().to_owned(),
+            name,
+        },
+        None => Target::Symbol(name),
+    }
 }
 
 /// The answer for a target that resolved to nothing usable.
@@ -77,7 +88,7 @@ pub(crate) fn unresolved<T, U>(
             if matches!(asked, AtlasTarget::Auto(_)) && index.negative_complete() {
                 return Err(SeError::invalid(
                     "Atlas target",
-                    &format!("an indexed path, path:line or exact symbol name{hint}"),
+                    &format!("an indexed path, path:line, path::name or exact symbol name{hint}"),
                 ));
             }
             Ok(Err(unknown(
@@ -181,6 +192,7 @@ pub(crate) fn refs(
                 enclosing_name: line.enclosing.as_ref().map(|e| e.name.clone()),
                 resolved_target: resolved,
                 accuracy,
+                definition: definition(group.definition.as_deref())?,
             });
             let cost = size(&hit) + 1;
             if items.is_empty() && bytes + cost > max_bytes {
@@ -314,7 +326,7 @@ fn collect_impact_nodes(
     for caller in &found.callers.items {
         let accuracy = match caller.via {
             CallerVia::NameOnly if !include_name_only => continue,
-            CallerVia::NameOnly => Accuracy::NameOnly,
+            CallerVia::Possible | CallerVia::NameOnly => Accuracy::NameOnly,
             CallerVia::Imports | CallerVia::Dependent => Accuracy::ImportedFile,
         };
         let Some(fresh) = freshness(dirty, &caller.path) else {
@@ -329,11 +341,17 @@ fn collect_impact_nodes(
             fresh,
             accuracy,
         )?;
-        dependents.push(dependent(pointer(&caller.path, None, None, fresh)?, hops));
+        dependents.push(Dependent {
+            pointer: pointer(&caller.path, None, None, fresh)?,
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: hops,
+            definition: definition(caller.definition.as_deref())?,
+        });
     }
     let mut tests = Vec::new();
     for test in &found.tests.items {
-        if matches!(test.how, None | Some(CoverHow::Name)) && !include_name_only {
+        if !test.reaches() && !include_name_only {
             continue;
         }
         let Some(fresh) = freshness(dirty, &test.path) else {
@@ -359,7 +377,13 @@ fn collect_impact_nodes(
                 Accuracy::ImportedFile,
             )?,
         };
-        tests.push(dependent(pointer(&test.path, None, None, fresh)?, hops));
+        tests.push(Dependent {
+            pointer: pointer(&test.path, None, None, fresh)?,
+            symbol: None,
+            hops: Vec::new(),
+            file_hops: hops,
+            definition: definition(test.definition.as_deref())?,
+        });
     }
     Ok((dependents, tests, dropped))
 }
@@ -400,13 +424,8 @@ fn hops_for(
     }])
 }
 
-fn dependent(pointer: CodePointer, file_hops: Vec<FileImpactHop>) -> Dependent {
-    Dependent {
-        pointer,
-        symbol: None,
-        hops: Vec::new(),
-        file_hops,
-    }
+fn definition(path: Option<&str>) -> Result<Option<RelativePath>> {
+    path.map(RelativePath::new).transpose()
 }
 
 /// Drop the last listed rows until the answer fits, counting each.

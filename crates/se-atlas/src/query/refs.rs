@@ -11,12 +11,18 @@
 //!    that hold it. A same-directory prose or data file is name-only.
 //! 2. [`RefAccuracy::NameOnly`]: every other file holding the name token.
 //!
+//! A file whose imports or own declaration bind the name to a definition
+//! outside the target is no candidate, and when the target names several
+//! defining files each group says which one it reaches.
+//!
 //! Each page reads at most [`MAX_SCAN_FILES`] files or [`MAX_SCAN_BYTES`]
 //! through [`IndexSourceRoot`] custody and keeps only lines where the name
 //! stands as a whole identifier. Declaration lines are not references.
 use super::{
-    Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of, importers, match_qualifiers,
-    matched_symbol_entries, name_postings, page_limit, symbol_importers_with_chains,
+    Answer, SymbolRef, Target, TargetOf, WalkStop, dir_of,
+    homonyms::bound_elsewhere,
+    importers, match_qualifiers, matched_symbol_entries, name_postings, page_limit,
+    symbol_importers_with_chains,
     target::{file_symbols, resolve_in, symbol_scope, tightest_enclosing},
 };
 use crate::index::{
@@ -99,6 +105,8 @@ pub struct RefGroup {
     pub at: usize,
     pub path: String,
     pub accuracy: RefAccuracy,
+    /// The one defining file it reaches, when the target names several.
+    pub definition: Option<String>,
     /// Reference lines of this file an earlier page listed before `lines`.
     pub first: usize,
     pub lines: Vec<RefLine>,
@@ -156,6 +164,7 @@ struct Candidate {
     accuracy: RefAccuracy,
     match_names: Vec<String>,
     extra_qualifiers: HashSet<String>,
+    definition: Option<String>,
 }
 
 impl Candidate {
@@ -172,6 +181,7 @@ impl Candidate {
             accuracy,
             match_names,
             extra_qualifiers,
+            definition: None,
         }
     }
 }
@@ -265,6 +275,7 @@ fn refs_with_hook(
             at,
             path: candidate.path.clone(),
             accuracy: candidate.accuracy,
+            definition: candidate.definition.clone(),
             first,
             lines,
         });
@@ -405,6 +416,17 @@ pub(crate) fn scan_profile(
         has_parent |= parent;
         quals.extend(scopes);
     }
+    if !has_parent && symbols.iter().any(|s| s.file.path == "src/lib.rs") {
+        // With no manifest indexed, any qualifier may be the crate's name.
+        let named: bool = snapshot.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE path='Cargo.toml')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !named {
+            quals.clear();
+        }
+    }
     let ks: Vec<S> = symbols.iter().filter_map(|s| s.kind).collect();
     let all = |f: fn(&S) -> bool| !ks.is_empty() && ks.iter().all(f);
     let profile = if all(|k| matches!(k, S::Function | S::Method | S::Macro)) {
@@ -473,31 +495,38 @@ fn candidates(
     })
 }
 
-fn symbol_candidates(
+/// The files verified to import a symbol, and what each calls it.
+#[derive(Default)]
+struct SymbolImporters<'a> {
+    files: Vec<i64>,
+    /// Importers of a defining file that do not import the symbol.
+    rejected: HashSet<i64>,
+    names: HashMap<i64, BTreeSet<String>>,
+    quals: HashMap<i64, HashSet<String>>,
+    /// The defining files each importer reaches.
+    origins: HashMap<i64, BTreeSet<&'a str>>,
+    walk_stop: WalkStop,
+}
+
+fn symbol_import_sites<'a>(
     snapshot: &ReadSnapshot<'_>,
-    target: &TargetOf,
     symbol: &SymbolRef,
-    defining: &[&super::FileRef],
+    defining: &[&'a super::FileRef],
+    postings: &HashSet<i64>,
     budget: &Budget,
-) -> Result<CandidateSet> {
-    let postings = name_postings(snapshot, target)?;
+) -> Result<SymbolImporters<'a>> {
     let mut postings_cache: HashMap<String, HashSet<i64>> =
         HashMap::from([(symbol.name.to_lowercase(), postings.clone())]);
-    let mut imported: Vec<i64> = Vec::new();
-    let mut rejected_importers: HashSet<i64> = HashSet::new();
-    let mut imported_names: HashMap<i64, BTreeSet<String>> = HashMap::new();
-    let mut imported_quals: HashMap<i64, HashSet<String>> = HashMap::new();
-    let mut walk_stop = WalkStop::default();
+    let mut out = SymbolImporters::default();
     for file in defining {
-        imported.push(file.id);
-        imported_names
-            .entry(file.id)
-            .or_default()
-            .insert(symbol.name.clone());
+        out.files.push(file.id);
+        out.origins.entry(file.id).or_default().insert(&file.path);
+        let names = out.names.entry(file.id).or_default();
+        names.insert(symbol.name.clone());
     }
     for file in defining {
         if budget.expired() {
-            walk_stop.deadline_reached = true;
+            out.walk_stop.deadline_reached = true;
             break;
         }
         let (sym_imps, stop) = symbol_importers_with_chains(
@@ -506,33 +535,54 @@ fn symbol_candidates(
             &symbol.name,
             super::WalkBounds::new(Some(budget)),
         )?;
-        walk_stop.merge(stop);
+        out.walk_stop.merge(stop);
         for (importer, match_chains) in sym_imps {
             if budget.expired() {
-                walk_stop.deadline_reached = true;
+                out.walk_stop.deadline_reached = true;
                 break;
             }
             let entries =
                 matched_symbol_entries(snapshot, &mut postings_cache, importer, &match_chains)?;
-            if !entries.is_empty() {
-                imported.push(importer);
-                let name_slot = imported_names.entry(importer).or_default();
-                let qual_slot = imported_quals.entry(importer).or_default();
-                for (sym_match, chain) in entries {
-                    name_slot.insert(sym_match.encoded_scan());
-                    qual_slot.extend(match_qualifiers(snapshot, [sym_match], chain)?);
-                }
-            } else {
-                rejected_importers.insert(importer);
+            if entries.is_empty() {
+                out.rejected.insert(importer);
+                continue;
+            }
+            out.files.push(importer);
+            out.origins.entry(importer).or_default().insert(&file.path);
+            let names = out.names.entry(importer).or_default();
+            let quals = out.quals.entry(importer).or_default();
+            for (sym_match, chain) in entries {
+                names.insert(sym_match.encoded_scan());
+                quals.extend(match_qualifiers(snapshot, [sym_match], chain)?);
             }
         }
-        if walk_stop.deadline_reached {
+        if out.walk_stop.deadline_reached {
             break;
         }
     }
     let mut seen = HashSet::new();
-    imported.retain(|file| seen.insert(*file));
-    seen.extend(rejected_importers);
+    out.files.retain(|file| seen.insert(*file));
+    Ok(out)
+}
+
+fn symbol_candidates(
+    snapshot: &ReadSnapshot<'_>,
+    target: &TargetOf,
+    symbol: &SymbolRef,
+    defining: &[&super::FileRef],
+    budget: &Budget,
+) -> Result<CandidateSet> {
+    let postings = name_postings(snapshot, target)?;
+    let SymbolImporters {
+        files: imported,
+        rejected,
+        names: mut imported_names,
+        quals: mut imported_quals,
+        origins,
+        walk_stop,
+    } = symbol_import_sites(snapshot, symbol, defining, &postings, budget)?;
+    let mut seen: HashSet<i64> = imported.iter().copied().chain(rejected).collect();
+    seen.extend(bound_elsewhere(snapshot, target, &postings, budget)?);
     let mut rest = paths(snapshot, postings.into_iter().filter(|f| !seen.contains(f)))?;
     rest.sort_unstable();
     let dirs: HashSet<&str> = defining.iter().map(|file| dir_of(&file.path)).collect();
@@ -544,7 +594,13 @@ fn symbol_candidates(
                 .map(|s| s.into_iter().collect())
                 .unwrap_or_else(|| vec![symbol.name.clone()]);
             let quals = imported_quals.remove(&file).unwrap_or_default();
-            Candidate::new(file, path, RefAccuracy::ImportedFile, names, quals)
+            let mut candidate = Candidate::new(file, path, RefAccuracy::ImportedFile, names, quals);
+            candidate.definition = origins
+                .get(&file)
+                .filter(|reached| defining.len() > 1 && reached.len() == 1)
+                .and_then(|reached| reached.first())
+                .map(|path| (*path).to_owned());
+            candidate
         })
         .collect();
     let (siblings, others): (Vec<_>, Vec<_>) = rest

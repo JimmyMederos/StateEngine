@@ -497,6 +497,19 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
         "{rendered}"
     );
 
+    assert!(rendered.contains("tests/covers.rs"), "{rendered}");
+
+    // Editing the test as well must not make the change read as untested.
+    live.repo.write(
+        "tests/covers.rs",
+        "use example::shared;\n#[test]\nfn shared_is_42() { assert_eq!(shared(), 42); }\n",
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
+    let rendered = compact(&output, 16384 - 256, false, Surface::Cli)?.ok_or("no text")?;
+    assert!(rendered.contains("tests/covers.rs · "), "{rendered}");
+    assert!(!rendered.contains("tests: none"), "{rendered}");
+
     let both = impact_of(Some("shared"), Some("HEAD"))?;
     let refusal = se_core::ops::Validate::validate(&both)
         .err()
@@ -504,6 +517,37 @@ fn impact_of_a_diff_combines_changed_files_and_refuses_a_second_target() -> Test
     assert!(refusal.to_string().contains("not both"), "{refusal}");
     let bad = impact_of(None, Some("HEAD..main"))?;
     assert!(se_core::ops::Validate::validate(&bad).is_err());
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn a_diff_of_source_and_test_reaches_no_test_through_helper_names() -> TestResult {
+    let mut live = committed(
+        "impact-diff-helpers",
+        &[
+            ("crates/one/src/lib.rs", "pub fn quiet() -> u32 { 1 }\n"),
+            (
+                "crates/one/tests/edited.rs",
+                "fn files() -> u32 { 1 }\n#[test]\nfn counts() { assert_eq!(files(), 1); }\n",
+            ),
+            (
+                "crates/two/src/capture/command_tests.rs",
+                "use helpers::*;\n#[test]\nfn captures() { assert_eq!(files(), 2); }\n",
+            ),
+        ],
+    )?;
+    live.repo
+        .write("crates/one/src/lib.rs", "pub fn quiet() -> u32 { 2 }\n")?;
+    live.repo.write(
+        "crates/one/tests/edited.rs",
+        "fn files() -> u32 { 3 }\n#[test]\nfn counts() { assert_eq!(files(), 3); }\n",
+    )?;
+    wait_current(live.root()?, SETTLE_TIMEOUT)?;
+    let output = run(&live, AtlasRead::Impact(impact_of(None, Some("HEAD"))?))?;
+    let (value, scope) = impact_answer(&output)?;
+    assert_eq!(scope.paths.len(), 2, "{scope:?}");
+    assert!(value.tests.is_empty(), "{:?}", value.tests);
+    assert!(value.dependents.is_empty(), "{:?}", value.dependents);
     live.stop(STOP_TIMEOUT)
 }
 

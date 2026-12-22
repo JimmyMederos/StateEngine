@@ -132,11 +132,11 @@ impl Coverage {
 
 /// Dependents and tests of every changed file, each listed once. A
 /// dependent that is itself changed is already in the diff, so it is left
-/// out.
+/// out; a changed test stays, or a tested change would read as untested.
 struct Combined {
     impact: Impact,
     changed: BTreeSet<String>,
-    seen: BTreeSet<(String, u32)>,
+    seen: BTreeSet<(bool, String, u32)>,
     records: BTreeSet<String>,
 }
 
@@ -184,10 +184,8 @@ impl Combined {
         {
             let path = dependent.pointer.path.as_str();
             let line = dependent.pointer.span.map_or(0, |span| span.start.line);
-            let inline_test =
-                is_test && dependent.hops.is_empty() && dependent.file_hops.is_empty();
-            if (!inline_test && self.changed.contains(path))
-                || !self.seen.insert((path.to_owned(), line))
+            if (!is_test && self.changed.contains(path))
+                || !self.seen.insert((is_test, path.to_owned(), line))
             {
                 continue;
             }
@@ -339,12 +337,14 @@ mod tests {
                     symbol: None,
                     hops: Vec::new(),
                     file_hops: Vec::new(),
+                    definition: None,
                 },
                 Dependent {
                     pointer: ptr(&caller),
                     symbol: None,
                     hops: Vec::new(),
                     file_hops: Vec::new(),
+                    definition: None,
                 },
             ],
             tests: vec![Dependent {
@@ -352,6 +352,7 @@ mod tests {
                 symbol: None,
                 hops: Vec::new(),
                 file_hops: Vec::new(),
+                definition: None,
             }],
             records: Vec::new(),
             omitted_frontier: 0,
@@ -385,6 +386,7 @@ mod tests {
                 symbol: None,
                 hops: Vec::new(),
                 file_hops: Vec::new(),
+                definition: None,
             })
         };
         let shared: Vec<Dependent> = (0..30).map(make_dep).collect::<se_types::Result<_>>()?;

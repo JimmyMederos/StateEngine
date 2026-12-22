@@ -5,7 +5,8 @@
 //! since the last statement boundary is the header; at `{` the grammar names
 //! the block (or leaves it anonymous), at `;` (and, for newline-terminated
 //! languages, at a completed line) it may name a bodyless declaration.
-//! Headers are capped at 32 lines and 4 KiB.
+//! Headers are capped at 32 lines (128 in TypeScript, whose type lists run
+//! long) and 4 KiB.
 use super::{Grammar, MAX_SYMBOLS, c_family, go, js_ts, markup, python, rust};
 use std::collections::HashMap;
 
@@ -208,6 +209,7 @@ pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol
         (Some((classify, newline_ends)), _) => {
             let mut scan = BraceScan::new(text, masked, classify, newline_ends, &mut builder);
             scan.preprocessor = matches!(grammar, Grammar::C | Grammar::Cpp | Grammar::CSharp);
+            scan.type_lists = matches!(grammar, Grammar::TypeScript);
             scan.run();
         }
         (None, Grammar::Python) => python::outline(text, masked, &mut builder),
@@ -491,14 +493,15 @@ struct Frame {
     kind: Option<SymbolKind>,
     saved_paren: u32,
     start: usize,
-    /// The header in progress when a block opens inside parentheses, such
-    /// as a `= {}` default parameter or a callback body. It resumes when the
+    /// The header in progress when a block opens inside parentheses or a type
+    /// list, such as a `= {}` default or a callback body. It resumes when the
     /// block closes, so the enclosing declaration keeps its name.
     outer: Option<usize>,
 }
 
 const MAX_HEADER_BYTES: usize = 4096;
 const MAX_HEADER_LINES: u32 = 32;
+const MAX_TYPED_HEADER_LINES: u32 = 128;
 
 /// The delimiter-depth scanner for brace languages.
 struct BraceScan<'a, 'b> {
@@ -508,6 +511,8 @@ struct BraceScan<'a, 'b> {
     newline_ends: bool,
     /// Lines starting with `#` are directives, never part of a header.
     preprocessor: bool,
+    /// A `<...>` list may hold braces and line breaks of its own.
+    type_lists: bool,
     builder: &'b mut Builder<'a>,
     stack: Vec<Frame>,
     header_start: usize,
@@ -529,6 +534,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             classify,
             newline_ends,
             preprocessor: false,
+            type_lists: false,
             builder,
             stack: Vec::new(),
             header_start: 0,
@@ -587,8 +593,34 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         self.builder.open(decl, range, parent)
     }
 
+    /// Where `i` stands to the `<...>` type lists of the header in progress.
+    fn type_list(&self, i: usize) -> js_ts::type_args::Position {
+        if self.type_lists {
+            js_ts::type_args::position(self.masked, self.header_start, i)
+        } else {
+            js_ts::type_args::Position::Outside
+        }
+    }
+
+    fn in_type_list(&self, i: usize) -> bool {
+        self.type_list(i) == js_ts::type_args::Position::Inside
+    }
+
+    /// Whether a header from `start` to `at` runs past its line cap; one that
+    /// holds a type list may run longer than any other.
+    fn too_long(&self, lines: u32, start: usize, at: usize) -> bool {
+        lines > MAX_TYPED_HEADER_LINES
+            || lines > MAX_HEADER_LINES
+                && !(self.type_lists && js_ts::type_args::holds_list(self.masked, start, at))
+    }
+
     fn open_block(&mut self, i: usize) {
         let range = self.header(i);
+        let saved_paren = self.paren;
+        if self.paren == 0 && self.in_type_list(i) {
+            // Its members are types: read them as if inside parentheses.
+            self.paren = 1;
+        }
         let symbol = if self.paren == 0 {
             self.classify_header(range, false)
         } else {
@@ -599,7 +631,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         self.stack.push(Frame {
             symbol,
             kind,
-            saved_paren: self.paren,
+            saved_paren,
             start: range.0,
             outer,
         });
@@ -623,7 +655,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
                 let lines = self.masked[start..=i].bytes().filter(|b| *b == b'\n');
                 Some((start, u32::try_from(lines.count()).ok()?))
             })
-            .filter(|(_, lines)| *lines <= MAX_HEADER_LINES);
+            .filter(|(start, lines)| !self.too_long(*lines, *start, i));
         match resumed {
             Some((start, lines)) => {
                 self.header_start = start;
@@ -649,11 +681,13 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             self.reset(i + 1);
             return;
         }
-        if self.newline_ends && self.paren == 0 && !self.continues(i) {
+        if self.newline_ends && self.paren == 0 && !self.continues(i) && !self.in_type_list(i) {
             self.statement(i);
             return;
         }
-        if self.header_lines > MAX_HEADER_LINES || i - self.header_start > MAX_HEADER_BYTES {
+        if self.too_long(self.header_lines, self.header_start, i)
+            || i - self.header_start > MAX_HEADER_BYTES
+        {
             self.reset(i + 1);
         }
     }
@@ -668,7 +702,10 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             .bytes()
             .find(|b| !b.is_ascii_whitespace())
             .unwrap_or(b';');
-        b",([{=+-*/%|&.<>:?!^~\\".contains(&last) || b"{.)]?:=,|&".contains(&next)
+        let closed = last == b'>'
+            && self.type_list(self.header_start + header.len() - 1)
+                == js_ts::type_args::Position::Closes;
+        (!closed && b",([{=+-*/%|&.<>:?!^~\\".contains(&last)) || b"{.)]?:=,|&".contains(&next)
     }
 
     fn reset(&mut self, at: usize) {

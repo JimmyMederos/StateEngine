@@ -1,5 +1,5 @@
-//! Read the search pattern from one `rg` or `grep` command, or the file of one
-//! plain read, without running a shell. The command may follow `cd DIR &&` (or
+//! Read the search pattern from one `rg`, `grep` or `git grep` command, or the
+//! file of one plain read, without running a shell. The command may follow `cd DIR &&` (or
 //! `;`) steps and feed `|` filters, which never change what it searches or
 //! reads. Anything that could substitute, redirect or run more commands after
 //! it, and any option not known to keep a plain case-sensitive search, is not
@@ -8,16 +8,22 @@
 //! only match names in the working directory that start with the option.
 use std::path::{Component, Path, PathBuf};
 
-/// The pattern of a plain `rg` or `grep` search, or the file of a plain
-/// `cat`, `head`, `tail`, `nl` or `sed -n` print, after any leading `cd`.
+/// The pattern of a plain `rg`, `grep` or `git grep` search, or the file of a
+/// plain `cat`, `head`, `tail`, `nl` or `sed -n` print, after any leading `cd`.
 pub(super) enum Command {
-    /// The pattern, and whether it is an extended regular expression in
-    /// which `|` separates alternatives.
-    Search {
-        pattern: String,
-        extended: bool,
-    },
+    Search { pattern: String, syntax: Syntax },
     Read(PathBuf),
+}
+
+/// How a search tool reads its pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Syntax {
+    /// `|` separates alternatives and `(` opens a group.
+    Extended,
+    /// `\|` separates alternatives and `\(` opens a group; bare ones are text.
+    Basic,
+    /// Every character is text.
+    Fixed,
 }
 
 struct Word {
@@ -66,10 +72,11 @@ pub(super) fn command(text: &str) -> Option<Command> {
         return None;
     }
     let (program, arguments) = primary.split_first()?;
-    let search = match program.text.as_str() {
-        "rg" => Some(Program::Ripgrep),
-        "grep" => Some(Program::Grep),
-        _ => None,
+    let (search, arguments) = match program.text.as_str() {
+        "rg" => (Some(Program::Ripgrep), arguments),
+        "grep" => (Some(Program::Grep), arguments),
+        "git" => (Some(Program::GitGrep), git_grep(arguments)?),
+        _ => (None, arguments),
     };
     // After `--` every word is a pattern or a path, however it is spelled.
     let mut options_end = false;
@@ -80,9 +87,10 @@ pub(super) fn command(text: &str) -> Option<Command> {
             return None;
         }
     }
+    if let Some(search) = search {
+        return pattern(arguments, search);
+    }
     let path = match program.text.as_str() {
-        "rg" => return pattern(arguments, Program::Ripgrep),
-        "grep" => return pattern(arguments, Program::Grep),
         "cat" => file(arguments, "n", "")?,
         "head" | "tail" => file(arguments, "", "nc")?,
         "nl" => file(arguments, "p", "bdfhilnsvw")?,
@@ -94,6 +102,28 @@ pub(super) fn command(text: &str) -> Option<Command> {
     };
     (!path.text.is_empty() && !path.text.starts_with('-'))
         .then(|| Command::Read(directory.join(&path.text)))
+}
+
+/// The arguments of `git grep`, past the global options that neither change
+/// what is searched nor run anything: `--no-pager`, and `-C DIR` inside the
+/// working directory. Any other global option or subcommand refuses.
+fn git_grep(arguments: &[Word]) -> Option<&[Word]> {
+    let mut rest = arguments;
+    loop {
+        let (word, after) = rest.split_first()?;
+        rest = match word.text.as_str() {
+            "grep" => return Some(after),
+            "--no-pager" => after,
+            "-C" => {
+                let (directory, after) = after.split_first()?;
+                if !stays_within_cwd(&directory.text) {
+                    return None;
+                }
+                after
+            }
+            _ => return None,
+        };
+    }
 }
 
 /// What joins a command to the next one.
@@ -128,7 +158,14 @@ fn commands(text: &str) -> Option<Vec<(Vec<Word>, Option<Joint>)>> {
                     if next == character {
                         break;
                     }
-                    if character == '"' && matches!(next, '$' | '`' | '\\') {
+                    // In double quotes a backslash is itself text unless it
+                    // escapes one of these, which this reader never unescapes.
+                    let escapes = next == '\\'
+                        && matches!(
+                            characters.peek(),
+                            None | Some('$' | '`' | '"' | '\\' | '\n')
+                        );
+                    if character == '"' && (matches!(next, '$' | '`') || escapes) {
                         return None;
                     }
                     word.push(next);
@@ -236,6 +273,7 @@ fn printing(script: &str) -> bool {
 enum Program {
     Ripgrep,
     Grep,
+    GitGrep,
 }
 
 /// How a known option affects reading the pattern. Every option missing from
@@ -260,24 +298,34 @@ impl Program {
         let filters: &[&str] = match self {
             Self::Ripgrep => &["glob"],
             Self::Grep => &["include", "exclude", "exclude-dir"],
+            Self::GitGrep => &[],
         };
         !word.braced && filters.contains(&name)
     }
 
-    /// Whether `option` makes the pattern an extended regular expression
-    /// (`Some(true)`), or a fixed string or basic one (`Some(false)`).
-    fn syntax(self, option: &str) -> Option<bool> {
+    /// The pattern syntax `option` selects, if it selects one.
+    fn syntax(self, option: &str) -> Option<Syntax> {
         match (self, option) {
-            (_, "F" | "fixed-strings") | (Self::Grep, "G" | "basic-regexp") => Some(false),
-            (Self::Grep, "E" | "P" | "extended-regexp" | "perl-regexp") => Some(true),
+            (_, "F" | "fixed-strings") => Some(Syntax::Fixed),
+            (Self::Grep | Self::GitGrep, "G" | "basic-regexp") => Some(Syntax::Basic),
+            (Self::Grep | Self::GitGrep, "E" | "P" | "extended-regexp" | "perl-regexp") => {
+                Some(Syntax::Extended)
+            }
             _ => None,
         }
+    }
+
+    /// Whether a path operand can name files outside the working directory by
+    /// a syntax of the tool's own: git's `:/` and `:(top)` pathspecs.
+    fn leaves_cwd(self, path: &str) -> bool {
+        matches!(self, Self::GitGrep) && path.starts_with(':')
     }
 
     fn short(self, option: char) -> Option<Arity> {
         let (flags, values) = match self {
             Self::Ripgrep => ("nNwxFHsuoLaU", "ABCEMTegjmrt"),
             Self::Grep => ("nHhwxFGEPrRsaoI", "ABCDdem"),
+            Self::GitGrep => ("nHhwFGEPraoIWp", "ABCem"),
         };
         if flags.contains(option) {
             Some(Arity::Flag)
@@ -347,9 +395,27 @@ impl Program {
             "colour",
         ];
         const GREP_VALUES: &[&str] = &["include", "exclude", "exclude-dir"];
+        const GIT_FLAGS: &[&str] = &[
+            "extended-regexp",
+            "basic-regexp",
+            "perl-regexp",
+            "recursive",
+            "cached",
+            "untracked",
+            "full-name",
+            "function-context",
+            "show-function",
+            "heading",
+            "break",
+            "column",
+            "color",
+            "no-color",
+        ];
+        const GIT_VALUES: &[&str] = &["max-depth", "threads"];
         let (flags, values) = match self {
             Self::Ripgrep => (RIPGREP_FLAGS, RIPGREP_VALUES),
             Self::Grep => (GREP_FLAGS, GREP_VALUES),
+            Self::GitGrep => (GIT_FLAGS, GIT_VALUES),
         };
         if FLAGS.contains(&name) || flags.contains(&name) {
             Some(Arity::Flag)
@@ -361,11 +427,14 @@ impl Program {
 
 /// The one pattern a search names: the first operand, or its single `-e`.
 /// Later operands are paths. Any option this reader does not know refuses.
-/// `rg` reads extended syntax by default, `grep` basic; the last syntax
-/// option given wins, as both tools apply them.
+/// `rg` reads extended syntax by default, `grep` and `git grep` basic; the
+/// last syntax option given wins, as the tools apply them.
 fn pattern(arguments: &[Word], program: Program) -> Option<Command> {
     let (mut explicit, mut operands, mut options_end) = (None, Vec::new(), false);
-    let mut extended = matches!(program, Program::Ripgrep);
+    let mut syntax = match program {
+        Program::Ripgrep => Syntax::Extended,
+        Program::Grep | Program::GitGrep => Syntax::Basic,
+    };
     let mut arguments = arguments.iter();
     while let Some(word) = arguments.next() {
         let argument = word.text.as_str();
@@ -378,9 +447,7 @@ fn pattern(arguments: &[Word], program: Program) -> Option<Command> {
                 Some((name, value)) => (name, Some(value.to_owned())),
                 None => (long, None),
             };
-            if let Some(syntax) = program.syntax(name) {
-                extended = syntax;
-            }
+            syntax = program.syntax(name).unwrap_or(syntax);
             match program.long(name)? {
                 // grep's `--color=WHEN` is the one flag with an optional value.
                 Arity::Flag if attached.is_some() && !name.starts_with("colo") => return None,
@@ -398,9 +465,9 @@ fn pattern(arguments: &[Word], program: Program) -> Option<Command> {
         } else {
             let options: Vec<char> = argument[1..].chars().collect();
             for (index, option) in options.iter().enumerate() {
-                if let Some(syntax) = program.syntax(option.encode_utf8(&mut [0; 4])) {
-                    extended = syntax;
-                }
+                syntax = program
+                    .syntax(option.encode_utf8(&mut [0; 4]))
+                    .unwrap_or(syntax);
                 if program.short(*option)? == Arity::Value {
                     let rest: String = options[index + 1..].iter().collect();
                     let value = if rest.is_empty() {
@@ -425,10 +492,10 @@ fn pattern(arguments: &[Word], program: Program) -> Option<Command> {
     };
     if path_operands
         .iter()
-        .any(|path| !stays_within_cwd(&path.text))
+        .any(|path| !stays_within_cwd(&path.text) || program.leaves_cwd(&path.text))
     {
         return None;
     }
     let pattern = explicit.or_else(|| operands.into_iter().next().map(|w| w.text.clone()))?;
-    Some(Command::Search { pattern, extended })
+    Some(Command::Search { pattern, syntax })
 }
