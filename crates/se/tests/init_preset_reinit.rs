@@ -220,21 +220,30 @@ fn init_creates_all_builtin_profiles_for_owner_even_under_max_preset() -> Check 
     }
 
     // `se init --preset default` also creates locked and full.
-    let home_def = root.path().join("home-default");
+    // Use an isolated fixture root and repo so Claude's local MCP entry for `repo`
+    // (registered to `home` above when `claude` is on PATH) does not collide with
+    // the separate `home_def` init.
+    let root_def = TempRoot::new("init-all-builtins-default")?;
+    let home_def = root_def.path().join("home");
+    let repo_def = root_def.path().join("repo");
+    fs::create_dir_all(&repo_def)?;
     run_se_ok(
-        root.path(),
+        root_def.path(),
         &home_def,
-        &repo,
+        &repo_def,
         &["init", "--provider", "claude", "--preset", "default"],
     )?;
     for target in ["locked", "full", "default"] {
         run_se_ok(
-            root.path(),
+            root_def.path(),
             &home_def,
-            &repo,
+            &repo_def,
             &["config", "set", "agent.main.profile", target],
         )?;
-        assert_eq!(saved_profile(root.path(), &home_def, &repo)?, target);
+        assert_eq!(
+            saved_profile(root_def.path(), &home_def, &repo_def)?,
+            target
+        );
     }
 
     Ok(())

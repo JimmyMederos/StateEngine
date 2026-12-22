@@ -458,7 +458,7 @@ fn whole_file_target_leaves_dependent_relation_unchecked() -> TestResult {
     assert_eq!(found.callers.items.len(), 2, "{:?}", found.callers.items);
     assert!(
         found.callers.items.iter().all(|c| c.relation.is_none()),
-        "whole-file targets must not guess ImportOnly or Caller: {:?}",
+        "whole-file targets must not guess Indirect or Caller: {:?}",
         found.callers.items
     );
     Ok(())
@@ -509,19 +509,19 @@ fn ts_reexport_with_wrapper_call_is_not_a_direct_caller() -> TestResult {
     );
     assert_eq!(
         relation_of("src/reexport_and_outer.ts"),
-        Some(Some(DependentRelation::ImportOnly)),
+        Some(Some(DependentRelation::Indirect)),
         "re-exporting target while calling only outer() must not claim Caller: {:?}",
         found.callers.items
     );
     assert_eq!(
         relation_of("src/only_outer.ts"),
-        Some(Some(DependentRelation::ImportOnly)),
+        Some(Some(DependentRelation::Indirect)),
         "{:?}",
         found.callers.items
     );
     assert_eq!(
         relation_of("src/downstream.ts"),
-        Some(Some(DependentRelation::ImportOnly)),
+        Some(Some(DependentRelation::Indirect)),
         "transitive dependents of wrapper callers stay reachable: {:?}",
         found.callers.items
     );
@@ -568,7 +568,7 @@ fn go_same_package_wrapper_and_field_shadow_are_not_direct_callers() -> TestResu
     );
     assert_eq!(
         relation_of(&found.callers.items, "pkg/onlyouter.go"),
-        Some(Some(DependentRelation::ImportOnly)),
+        Some(Some(DependentRelation::Indirect)),
         "onlyouter.go calls Outer(), not Target(): {:?}",
         found.callers.items
     );
@@ -670,7 +670,7 @@ fn go_same_package_recall_covers_switch_map_slice_mul_multiline_dot_and_methods(
     );
     assert_eq!(
         relation_of(&kind_b, "app/app.go"),
-        Some(Some(DependentRelation::ImportOnly)),
+        Some(Some(DependentRelation::Indirect)),
         "transitive app/app.go importing kind.Classify must stay reachable: {:?}",
         kind_b.callers.items
     );
@@ -747,7 +747,7 @@ fn ts_direct_caller_with_shorter_dependent_route_keeps_caller_label_and_rank() -
     assert_eq!(
         y.relation,
         Some(DependentRelation::Caller),
-        "y.ts calls target() via nested barrels and must not be ImportOnly: {y:?}"
+        "y.ts calls target() via nested barrels and must not be Indirect: {y:?}"
     );
     assert_eq!(
         y.depth, 2,
@@ -764,12 +764,12 @@ fn ts_direct_caller_with_shorter_dependent_route_keeps_caller_label_and_rank() -
     );
     assert!(
         y_idx < only_x_idx,
-        "direct caller y.ts must rank ahead of import-only dependent only_x.ts: {:?}",
+        "direct caller y.ts must rank ahead of indirect dependent only_x.ts: {:?}",
         found.callers.items
     );
     assert_eq!(
         found.callers.items[only_x_idx].relation,
-        Some(DependentRelation::ImportOnly)
+        Some(DependentRelation::Indirect)
     );
     Ok(())
 }

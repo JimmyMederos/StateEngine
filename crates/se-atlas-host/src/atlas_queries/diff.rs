@@ -192,7 +192,7 @@ fn relation_rank(relation: Option<DependentRelation>) -> u8 {
         Some(DependentRelation::Caller) => 0,
         None => 1,
         Some(DependentRelation::PossibleCaller) => 2,
-        Some(DependentRelation::ImportOnly) => 3,
+        Some(DependentRelation::Indirect) => 3,
     }
 }
 
@@ -544,15 +544,15 @@ mod tests {
         reverse.add(one_impact(weak_two_hop));
         assert_eq!(reverse.impact.dependents, vec![strong_one_hop]);
 
-        // Unchecked whole-file dependent (`None`) beats checked `ImportOnly` so a
-        // merged diff never falsely claims import-only for a whole-file change.
-        let import_only = Dependent {
+        // Unchecked whole-file dependent (`None`) beats checked `Indirect` so a
+        // merged diff never falsely claims indirect for a whole-file change.
+        let indirect = Dependent {
             pointer: ptr(4, &both),
             symbol: None,
             hops: Vec::new(),
             file_hops: vec![hop(1, 4, ptr(4, &both), Accuracy::ImportedFile)],
             definition: Some(a.clone()),
-            relation: Some(DependentRelation::ImportOnly),
+            relation: Some(DependentRelation::Indirect),
         };
         let whole_dep = Dependent {
             pointer: ptr(4, &both),
@@ -563,7 +563,7 @@ mod tests {
             relation: None,
         };
         let mut mixed = Combined::new(&[whole(&a), whole(&z)]);
-        mixed.add(one_impact(import_only));
+        mixed.add(one_impact(indirect));
         mixed.add(one_impact(whole_dep.clone()));
         assert_eq!(mixed.impact.dependents, vec![whole_dep]);
         Ok(())

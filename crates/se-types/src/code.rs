@@ -393,8 +393,8 @@ pub enum DependentRelation {
     Caller,
     /// Code or text names the target with no verified import link.
     PossibleCaller,
-    /// Reaches the target through module imports without a direct verified call site.
-    ImportOnly,
+    /// Reaches the target via imports without a direct call or transitively through helpers.
+    Indirect,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Dependent {

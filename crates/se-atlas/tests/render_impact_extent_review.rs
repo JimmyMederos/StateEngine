@@ -155,7 +155,7 @@ fn an_unverified_caller_and_its_definition_are_labelled() -> Check {
     verified.definition = Some(RelativePath::new("src/url.rs")?);
     verified.relation = Some(DependentRelation::Caller);
     let barrel = at(3, "src/barrel.rs", None)?;
-    let mut import_only = dependent(
+    let mut indirect = dependent(
         barrel.clone(),
         vec![FileImpactHop {
             from: FileId([1; 16]),
@@ -166,7 +166,7 @@ fn an_unverified_caller_and_its_definition_are_labelled() -> Check {
             accuracy: Accuracy::ImportedFile,
         }],
     );
-    import_only.relation = Some(DependentRelation::ImportOnly);
+    indirect.relation = Some(DependentRelation::Indirect);
     let unchecked = dependent(
         at(4, "src/whole_dep.rs", None)?,
         vec![FileImpactHop {
@@ -178,7 +178,7 @@ fn an_unverified_caller_and_its_definition_are_labelled() -> Check {
             accuracy: Accuracy::ImportedFile,
         }],
     );
-    let output = page(vec![verified, unchecked, possible, import_only], Vec::new())?;
+    let output = page(vec![verified, unchecked, possible, indirect], Vec::new())?;
     let lines: Vec<&str> = output.lines().take(8).collect();
     assert_eq!(
         lines,
@@ -189,7 +189,7 @@ fn an_unverified_caller_and_its_definition_are_labelled() -> Check {
             "src/whole_dep.rs",
             "possible callers (name-only):",
             "src/caller.rs",
-            "import-only dependents:",
+            "indirect dependents:",
             "src/barrel.rs",
         ]
     );
@@ -219,13 +219,13 @@ fn multi_hop_via_routes_render_without_byte_span_bloat() -> Check {
         },
     ];
     let mut row = dependent(beside, hops);
-    row.relation = Some(DependentRelation::ImportOnly);
+    row.relation = Some(DependentRelation::Indirect);
     let output = page(vec![row], Vec::new())?;
     let lines: Vec<&str> = output.lines().take(2).collect();
     assert_eq!(
         lines,
         [
-            "import-only dependents:",
+            "indirect dependents:",
             "src/beside.rs · 2 hops → src/render/mod.rs",
         ]
     );

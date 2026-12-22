@@ -136,7 +136,7 @@ pub(super) fn finalize_callers(
                 CallerVia::Imports | CallerVia::Dependent if possible_callers.contains(&file) => {
                     DependentRelation::PossibleCaller
                 }
-                CallerVia::Imports | CallerVia::Dependent => DependentRelation::ImportOnly,
+                CallerVia::Imports | CallerVia::Dependent => DependentRelation::Indirect,
             })
         };
         items.push(Caller {

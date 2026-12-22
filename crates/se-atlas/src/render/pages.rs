@@ -161,10 +161,7 @@ pub(super) fn impact_page(
             "possible callers (name-only):",
             Some(DependentRelation::PossibleCaller),
         ),
-        (
-            "import-only dependents:",
-            Some(DependentRelation::ImportOnly),
-        ),
+        ("indirect dependents:", Some(DependentRelation::Indirect)),
     ] {
         let mut headed = false;
         for dependent in &value.dependents {

@@ -556,10 +556,7 @@ fn whole_file_and_removed_symbol_fallback_render_as_neutral_dependents() -> Test
         whole_text.contains("dependents:\nsrc/realcaller.ts\n"),
         "{whole_text}"
     );
-    assert!(
-        !whole_text.contains("import-only dependents:"),
-        "{whole_text}"
-    );
+    assert!(!whole_text.contains("indirect dependents:"), "{whole_text}");
 
     // Rename `gamma` -> `gamma_v2` while `realcaller.ts` still calls `gamma`:
     // diff falls back to whole-file target and must render under `dependents:`.
@@ -577,10 +574,7 @@ fn whole_file_and_removed_symbol_fallback_render_as_neutral_dependents() -> Test
         diff_text.contains("dependents:\nsrc/realcaller.ts\n"),
         "{diff_text}"
     );
-    assert!(
-        !diff_text.contains("import-only dependents:"),
-        "{diff_text}"
-    );
+    assert!(!diff_text.contains("indirect dependents:"), "{diff_text}");
     live.stop(STOP_TIMEOUT)
 }
 

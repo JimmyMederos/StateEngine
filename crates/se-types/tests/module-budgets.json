@@ -30,7 +30,7 @@
     "se-windows-ipc-client": 1568,
     "se-native-path": 1708,
     "se-config": 2178,
-    "se-atlas": 24570,
+    "se-atlas": 24567,
     "se-local-socket": 828
   },
   "directories": {
@@ -107,7 +107,7 @@
     "crates/se-state-files/src/state_files/unix": 892,
     "crates/se-core/src/ops/process_commit": 631,
     "crates/se-atlas-host/src/atlas_runtime": 840,
-    "crates/se-atlas/src/render": 1632,
+    "crates/se-atlas/src/render": 1629,
     "crates/se-core/src/ops/mail": 819,
     "crates/se/src/route/init": 799,
     "crates/se-host/src/process/acp": 782,
