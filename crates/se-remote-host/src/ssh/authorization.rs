@@ -209,33 +209,51 @@ async fn exchange(
     .await
     .map_err(|_| unavailable("cannot start protected SSH authorization"))?;
     let exchange = tokio::time::timeout(deadline, async {
-        let mut input = child.stdin.take()
+        let mut input = child
+            .stdin
+            .take()
             .ok_or_else(|| unavailable("SSH authorization input pipe is absent"))?;
-        input.write_all(&bytes).await
+        input
+            .write_all(&bytes)
+            .await
             .map_err(|_| unavailable("SSH authorization write failed"))?;
-        input.shutdown().await
+        input
+            .shutdown()
+            .await
             .map_err(|_| unavailable("SSH authorization input did not close"))?;
         drop(input);
-        let mut output = child.stdout.take()
-            .ok_or_else(|| unavailable("SSH authorization output pipe is absent"))?.take(32769);
-        let mut errors = child.stderr.take()
-            .ok_or_else(|| unavailable("SSH authorization error pipe is absent"))?.take(4097);
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or_else(|| unavailable("SSH authorization output pipe is absent"))?
+            .take(32769);
+        let mut errors = child
+            .stderr
+            .take()
+            .ok_or_else(|| unavailable("SSH authorization error pipe is absent"))?
+            .take(4097);
         let mut response = Vec::new();
         let mut diagnostics = Vec::new();
-        tokio::try_join!(output.read_to_end(&mut response), errors.read_to_end(&mut diagnostics))
-            .map_err(|_| unavailable("SSH authorization response could not be read"))?;
+        tokio::try_join!(
+            output.read_to_end(&mut response),
+            errors.read_to_end(&mut diagnostics)
+        )
+        .map_err(|_| unavailable("SSH authorization response could not be read"))?;
         if response.len() > 32768 || diagnostics.len() > 4096 {
             return Err(unavailable("SSH authorization exceeded its output bound"));
         }
-        let status = child.wait().await
+        let status = child
+            .wait()
+            .await
             .map_err(|_| unavailable("SSH authorization exit could not be observed"))?;
         if !status.success() {
             // The native CLI's bounded public envelope retains its actual start
             // refusal and remedy. Never echo unstructured SSH diagnostics, which
             // may contain terminal control bytes or private command arguments.
-            if let Some(error) = [&response, &diagnostics].into_iter().find_map(|bytes| {
-                serde_json::from_slice::<se_types::ErrorEnvelope>(bytes).ok()
-            }) {
+            if let Some(error) = [&response, &diagnostics]
+                .into_iter()
+                .find_map(|bytes| serde_json::from_slice::<se_types::ErrorEnvelope>(bytes).ok())
+            {
                 let body = error.body().clone().with_far_origin();
                 let mut remedy = body.remedy(&se_types::RenderCx::default())?;
                 remedy.text = format!("On the destination machine: {}", remedy.text);
@@ -243,10 +261,11 @@ async fn exchange(
                 remedy.command = None;
                 return Err(body.with_remedy(remedy).into());
             }
-            return Err(unavailable("SSH authorization refused; check the saved SSH destination and native owner access"));
+            return Err(authorization_refusal(&diagnostics));
         }
         Ok(response)
-    }).await;
+    })
+    .await;
     match exchange {
         Ok(Ok(response)) => Ok(response),
         result => {
@@ -254,11 +273,23 @@ async fn exchange(
             match result {
                 Ok(Err(error)) => Err(error),
                 _ => Err(unavailable(
-                    "SSH native command exceeded its startup or authorization deadline",
+                    "SSH native command timed out; the remote machine may be off or unreachable, or its startup or authorization exceeded the deadline",
                 )),
             }
         }
     }
+}
+
+fn authorization_refusal(diagnostics: &[u8]) -> se_types::SeError {
+    let text = String::from_utf8_lossy(diagnostics);
+    if let Some(cause) = crate::ssh_transport::unreachable_reason(&text) {
+        return super::unavailable(&format!(
+            "SSH authorization failed because the remote machine may be off or unreachable (SSH reported: {cause})"
+        ));
+    }
+    super::unavailable(
+        "SSH authorization failed; the remote machine may be off or unreachable, or the saved SSH destination, login or native owner access was refused",
+    )
 }
 
 #[cfg(test)]
@@ -299,6 +330,45 @@ mod tests {
                 "localhost",
                 "se remote __authorize --json",
             ]
+        );
+    }
+
+    #[test]
+    fn authorization_refusal_names_unreachable_host_without_echoing_raw_stderr() {
+        let error = authorization_refusal(
+            b"secret-arg [31m ssh: connect to host sleeper port 22: No route to host
+",
+        );
+        let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                error.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("off or unreachable"),
+            "{}",
+            detail.reason
+        );
+        assert!(
+            detail.reason.contains("no route to host"),
+            "{}",
+            detail.reason
+        );
+        assert!(!detail.reason.contains("secret-arg"), "{}", detail.reason);
+        assert!(!detail.reason.contains(''), "{}", detail.reason);
+
+        let generic = authorization_refusal(b"");
+        let se_types::Detail::ListenerUnavailable(detail) = generic.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                generic.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("off or unreachable"),
+            "{}",
+            detail.reason
         );
     }
 }

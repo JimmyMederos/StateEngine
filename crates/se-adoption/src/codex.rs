@@ -30,7 +30,7 @@ pub fn qualify(command: &Path) -> Result<()> {
     run(async move {
         let version = se_harness::harness::codex_rpc::probe::probe(
             &command,
-            std::time::Duration::from_secs(5),
+            se_harness::harness::codex_rpc::probe::DEFAULT_BUDGET,
         )
         .await?;
         let parsed = se_harness::version::parse_semver(&version.version)

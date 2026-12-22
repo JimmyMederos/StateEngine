@@ -4,6 +4,53 @@ use se_types::{Detail, Result, SeError, details};
 use std::time::Duration;
 use tokio::{io::AsyncReadExt, sync::watch, task::JoinHandle};
 
+const UNREACHABLE_MARKERS: [(&str, &str); 6] = [
+    ("connection timed out", "connection timed out"),
+    ("operation timed out", "connection timed out"),
+    ("no route to host", "no route to host"),
+    ("host is down", "host is down"),
+    ("network is unreachable", "network is unreachable"),
+    ("connection refused", "connection refused"),
+];
+
+/// Classify standard OpenSSH unreachable/powered-off transport messages into
+/// a fixed static summary so callers never echo unstructured stderr.
+pub(crate) fn unreachable_reason(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    UNREACHABLE_MARKERS
+        .into_iter()
+        .find_map(|(needle, label)| lower.contains(needle).then_some(label))
+}
+
+fn hostname_resolution_error(destination: &str) -> SeError {
+    SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
+        subject: format!("SSH destination {destination}"),
+        reason: format!("SSH could not resolve the host name for {destination}"),
+        next_step: "Check the host name or define the destination alias in your SSH configuration, then retry.".into(),
+    }))
+}
+
+fn unreachable_error(destination: &str, cause: &str) -> SeError {
+    SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
+        subject: format!("SSH destination {destination}"),
+        reason: format!("the remote machine may be off or unreachable (SSH reported: {cause})"),
+        next_step: format!(
+            "Check that the remote machine is powered on and reachable on the network, then verify the SSH destination with `ssh {destination} true` (host, login, key or SSH service) before retrying."
+        ),
+    }))
+}
+
+fn forwarding_error(port: u16) -> SeError {
+    SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
+        subject: "SSH local TCP forwarding".into(),
+        reason: "The SSH server refused the forwarded connection: administratively prohibited."
+            .into(),
+        next_step: format!(
+            "Ask the SSH server owner to allow local forwarding (AllowTcpForwarding local and DisableForwarding no), remove no-port-forwarding or enable port-forwarding on a restricted authorized key, and let PermitOpen/permitopen allow 127.0.0.1:{port}; then retry se remote add."
+        ),
+    }))
+}
+
 pub(super) async fn read_errors(
     destination: &str,
     reader: impl tokio::io::AsyncRead + Unpin,
@@ -26,11 +73,7 @@ pub(super) async fn read_errors(
             .split(|byte| *byte == b'\n')
             .any(|line| line.starts_with(b"ssh: Could not resolve hostname "))
         {
-            return Err(SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
-                subject: format!("SSH destination {destination}"),
-                reason: format!("SSH could not resolve the host name for {destination}"),
-                next_step: "Check the host name or define the destination alias in your SSH configuration, then retry.".into(),
-            })));
+            return Err(hostname_resolution_error(destination));
         }
         if count == 0 {
             return Ok(sanitized_stderr_tail(&bytes));
@@ -129,10 +172,44 @@ pub(super) fn sanitized_stderr_tail(bytes: &[u8]) -> String {
     String::new()
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum TransportDiagnostic {
+    #[default]
+    None,
+    ForwardingRefused,
+    HostnameUnresolved,
+    Unreachable(&'static str),
+}
+
 #[derive(Clone, Copy, Default)]
 struct Observation {
-    forwarding_refused: bool,
+    diagnostic: TransportDiagnostic,
     ended: bool,
+}
+
+fn classify_overlap(overlap: &[u8], current: TransportDiagnostic) -> TransportDiagnostic {
+    if overlap
+        .windows(b"administratively prohibited".len())
+        .any(|value| value == b"administratively prohibited")
+    {
+        return TransportDiagnostic::ForwardingRefused;
+    }
+    if current == TransportDiagnostic::ForwardingRefused {
+        return current;
+    }
+    if overlap
+        .windows(b"ssh: Could not resolve hostname ".len())
+        .any(|value| value == b"ssh: Could not resolve hostname ")
+    {
+        return TransportDiagnostic::HostnameUnresolved;
+    }
+    if current == TransportDiagnostic::HostnameUnresolved {
+        return current;
+    }
+    if let Some(cause) = unreachable_reason(&String::from_utf8_lossy(overlap)) {
+        return TransportDiagnostic::Unreachable(cause);
+    }
+    current
 }
 
 pub struct Diagnostics {
@@ -161,14 +238,12 @@ impl Diagnostics {
                     Ok(count) => count,
                 };
                 overlap.extend_from_slice(&block[..count]);
-                if overlap
-                    .windows(b"administratively prohibited".len())
-                    .any(|value| value == b"administratively prohibited")
-                {
-                    seen.forwarding_refused = true;
+                let classified = classify_overlap(&overlap, seen.diagnostic);
+                if classified != seen.diagnostic {
+                    seen.diagnostic = classified;
                     sender.send_replace(seen);
                 }
-                let discard = overlap.len().saturating_sub(64);
+                let discard = overlap.len().saturating_sub(96);
                 overlap.drain(..discard);
             }
         });
@@ -178,37 +253,45 @@ impl Diagnostics {
         }
     }
 
-    pub async fn forwarding_refusal(&mut self, port: u16) -> Option<SeError> {
-        // SSH writes the refusal before closing the forwarded socket. Allow its
-        // reader to catch up only on a failed transport, never on the happy path.
+    async fn wait_for_diagnostic(&mut self, forwarding_only: bool) -> TransportDiagnostic {
+        // SSH writes its refusal before closing the forwarded socket or exiting.
+        // Allow its reader to catch up only on a failed transport, never on the happy path.
         let wait = async {
             loop {
                 let seen = *self.observation.borrow_and_update();
-                if seen.forwarding_refused || seen.ended {
-                    return seen.forwarding_refused;
+                let ready = if forwarding_only {
+                    seen.diagnostic == TransportDiagnostic::ForwardingRefused || seen.ended
+                } else {
+                    seen.diagnostic != TransportDiagnostic::None || seen.ended
+                };
+                if ready {
+                    return seen.diagnostic;
                 }
                 if self.observation.changed().await.is_err() {
-                    return false;
+                    return seen.diagnostic;
                 }
             }
         };
-        if !tokio::time::timeout(Duration::from_millis(100), wait)
+        tokio::time::timeout(Duration::from_millis(100), wait)
             .await
-            .unwrap_or(false)
-        {
-            return None;
+            .unwrap_or_else(|_| self.observation.borrow().diagnostic)
+    }
+
+    pub async fn forwarding_refusal(&mut self, port: u16) -> Option<SeError> {
+        if self.wait_for_diagnostic(true).await == TransportDiagnostic::ForwardingRefused {
+            Some(forwarding_error(port))
+        } else {
+            None
         }
-        Some(SeError::new(se_types::Detail::ListenerUnavailable(
-            se_types::details::ListenerUnavailable {
-                subject: "SSH local TCP forwarding".into(),
-                reason:
-                    "The SSH server refused the forwarded connection: administratively prohibited."
-                        .into(),
-                next_step: format!(
-                    "Ask the SSH server owner to allow local forwarding (AllowTcpForwarding local and DisableForwarding no), remove no-port-forwarding or enable port-forwarding on a restricted authorized key, and let PermitOpen/permitopen allow 127.0.0.1:{port}; then retry se remote add."
-                ),
-            },
-        )))
+    }
+
+    pub async fn exit_refusal(&mut self, destination: &str, port: u16) -> Option<SeError> {
+        match self.wait_for_diagnostic(false).await {
+            TransportDiagnostic::ForwardingRefused => Some(forwarding_error(port)),
+            TransportDiagnostic::HostnameUnresolved => Some(hostname_resolution_error(destination)),
+            TransportDiagnostic::Unreachable(cause) => Some(unreachable_error(destination, cause)),
+            TransportDiagnostic::None => None,
+        }
     }
 
     pub async fn close(&mut self) -> Result<()> {
@@ -241,7 +324,7 @@ impl Drop for Diagnostics {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_errors, sanitized_stderr_tail};
+    use super::{Diagnostics, read_errors, sanitized_stderr_tail, unreachable_reason};
     use se_types::Detail;
 
     #[test]
@@ -290,6 +373,39 @@ mod tests {
         assert_eq!(sanitized_stderr_tail(b"\xff\xfe"), "");
     }
 
+    #[test]
+    fn unreachable_reason_matches_offline_and_network_stderr_tails() {
+        for (line, expected) in [
+            (
+                "ssh: connect to host box.local port 22: Connection timed out",
+                Some("connection timed out"),
+            ),
+            (
+                "ssh: connect to host box.local port 22: Operation timed out",
+                Some("connection timed out"),
+            ),
+            (
+                "ssh: connect to host box.local port 22: No route to host",
+                Some("no route to host"),
+            ),
+            (
+                "ssh: connect to host box.local port 22: Host is down",
+                Some("host is down"),
+            ),
+            (
+                "ssh: connect to host box.local port 22: Network is unreachable",
+                Some("network is unreachable"),
+            ),
+            (
+                "ssh: connect to host box.local port 22: Connection refused",
+                Some("connection refused"),
+            ),
+            ("user@host: Permission denied (publickey).", None),
+        ] {
+            assert_eq!(unreachable_reason(line), expected, "{line}");
+        }
+    }
+
     #[tokio::test]
     async fn read_errors_returns_the_sanitized_tail() {
         let bytes = b"user@host: Permission denied (publickey).\n";
@@ -320,5 +436,79 @@ mod tests {
             }
             other => panic!("expected listener-unavailable, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn exit_refusal_names_unreachable_host_and_keeps_forwarding_and_hostname_diagnostics()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut unreachable = Diagnostics::start(std::io::Cursor::new(
+            b"ssh: connect to host sleeper port 22: Connection timed out\n".to_vec(),
+        ));
+        let error = unreachable
+            .exit_refusal("sleeper", 2345)
+            .await
+            .ok_or("expected unreachable refusal")?;
+        match error.body.detail() {
+            Detail::ListenerUnavailable(detail) => {
+                assert!(
+                    detail.reason.contains("off or unreachable"),
+                    "{}",
+                    detail.reason
+                );
+                assert!(
+                    detail.reason.contains("connection timed out"),
+                    "{}",
+                    detail.reason
+                );
+                assert!(
+                    detail.next_step.contains("powered on and reachable"),
+                    "{}",
+                    detail.next_step
+                );
+            }
+            other => return Err(format!("expected listener-unavailable, got {other:?}").into()),
+        }
+        unreachable.close().await?;
+
+        let mut unresolved = Diagnostics::start(std::io::Cursor::new(
+            b"ssh: Could not resolve hostname ghost: Name or service not known\n".to_vec(),
+        ));
+        let error = unresolved
+            .exit_refusal("ghost", 2345)
+            .await
+            .ok_or("expected hostname refusal")?;
+        match error.body.detail() {
+            Detail::ListenerUnavailable(detail) => {
+                assert!(
+                    detail
+                        .reason
+                        .contains("could not resolve the host name for ghost"),
+                    "{}",
+                    detail.reason
+                );
+            }
+            other => return Err(format!("expected listener-unavailable, got {other:?}").into()),
+        }
+        unresolved.close().await?;
+
+        let mut forbidden = Diagnostics::start(std::io::Cursor::new(
+            b"channel 2: open failed: administratively prohibited: open failed\n".to_vec(),
+        ));
+        let error = forbidden
+            .exit_refusal("locked", 2345)
+            .await
+            .ok_or("expected forwarding refusal")?;
+        match error.body.detail() {
+            Detail::ListenerUnavailable(detail) => {
+                assert!(
+                    detail.reason.contains("administratively prohibited"),
+                    "{}",
+                    detail.reason
+                );
+            }
+            other => return Err(format!("expected listener-unavailable, got {other:?}").into()),
+        }
+        forbidden.close().await?;
+        Ok(())
     }
 }

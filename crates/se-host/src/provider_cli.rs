@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-const BUDGET: Duration = Duration::from_secs(5);
+const BUDGET: Duration = se_harness::codex_rpc::probe::DEFAULT_BUDGET;
 
 /// One provider CLI as launch would find it. A refusal keeps the launch probe's own reason.
 pub enum CliState {

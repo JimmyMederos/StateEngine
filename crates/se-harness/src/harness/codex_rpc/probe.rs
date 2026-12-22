@@ -3,7 +3,7 @@
 use super::incompatible;
 use crate::harness::codex_input::provider_environment;
 use crate::{CODEX_MINIMUM_VERSION, HarnessKind, ProviderVersion};
-use se_types::{NativePath, Result};
+use se_types::{NativePath, Result, SeError};
 use std::{
     future::{Future, poll_fn},
     path::Path,
@@ -14,7 +14,17 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
+/// Default total budget for standalone Codex version probes (two 15-second attempts).
+pub const DEFAULT_BUDGET: Duration = Duration::from_secs(30);
+const MAX_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
+const MAX_ATTEMPTS: usize = 2;
+const MIN_RETRY_BUDGET: Duration = Duration::from_millis(250);
 const OUTPUT_PER_STREAM: u64 = 8 * 1024;
+
+enum AttemptError {
+    TimedOut,
+    Fatal(SeError),
+}
 
 async fn output(stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -33,9 +43,75 @@ async fn output(stream: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
 }
 
 /// Bound both pipes while the child is running: a full pipe cannot deadlock
-/// the probe. Timeout/error kills only this direct child and awaits its exit.
+/// the probe. Timeout/error kills only this direct child and awaits its exit
+/// before any retry or refusal returns.
 pub async fn probe(command: &Path, budget: Duration) -> Result<ProviderVersion> {
-    let (end, run_end) = probe_deadlines(command, budget)?;
+    probe_with_limits(command, budget, MAX_ATTEMPT_BUDGET).await
+}
+
+async fn probe_with_limits(
+    command: &Path,
+    budget: Duration,
+    max_attempt_budget: Duration,
+) -> Result<ProviderVersion> {
+    if !command.is_absolute() {
+        return Err(incompatible(
+            "probe executable is not absolute",
+            "Resolve the configured executable before probing.",
+        ));
+    }
+    let total_budget = budget.min(max_attempt_budget.saturating_mul(MAX_ATTEMPTS as u32));
+    if total_budget.is_zero() || max_attempt_budget.is_zero() {
+        return Err(incompatible(
+            "probe deadline expired",
+            "Retry with an unexpired launch deadline.",
+        ));
+    }
+    let total_end = Instant::now() + total_budget;
+    let mut attempts = 0usize;
+    while attempts < MAX_ATTEMPTS {
+        let remaining = total_end.saturating_duration_since(Instant::now());
+        if attempts > 0 && remaining < MIN_RETRY_BUDGET {
+            break;
+        }
+        let attempt_budget = remaining.min(max_attempt_budget);
+        if attempt_budget.is_zero() {
+            break;
+        }
+        attempts += 1;
+        match probe_once(command, attempt_budget).await {
+            Ok(version) => return Ok(version),
+            Err(AttemptError::Fatal(error)) => return Err(error),
+            Err(AttemptError::TimedOut) => {}
+        }
+    }
+    Err(timeout_error(attempts))
+}
+
+fn timeout_error(attempts: usize) -> SeError {
+    let reason = if attempts > 1 {
+        "version probe timed out after retry; the machine or disk may be busy"
+    } else {
+        "version probe timed out; the machine or disk may be busy"
+    };
+    incompatible(
+        reason,
+        "Retry once the machine is less busy, or check that the configured Codex executable runs `codex --version` promptly.",
+    )
+}
+
+fn attempt_deadlines(budget: Duration) -> (Instant, Instant) {
+    let end = Instant::now() + budget;
+    // Reserve part of this attempt's ceiling for killing and reaping.
+    let run_end = end - (budget / 5).min(Duration::from_millis(500));
+    (end, run_end)
+}
+
+async fn probe_once(
+    command: &Path,
+    attempt_budget: Duration,
+) -> std::result::Result<ProviderVersion, AttemptError> {
+    let (end, run_end) = attempt_deadlines(attempt_budget);
     let mut child = crate::child_io::spawn(
         Command::from(se_proc::background_command(command))
             .arg("--version")
@@ -54,43 +130,56 @@ pub async fn probe(command: &Path, budget: Duration) -> Result<ProviderVersion> 
         },
     )
     .await
-    .map_err(|e| se_core::scope::unreadable("Codex executable probe", &e.to_string()))?;
+    .map_err(|e| {
+        AttemptError::Fatal(se_core::scope::unreadable(
+            "Codex executable probe",
+            &e.to_string(),
+        ))
+    })?;
     let measured = read_probe(&mut child, run_end, end).await?;
-    parse_version(&measured, command)
+    parse_version(&measured, command).map_err(AttemptError::Fatal)
 }
-fn probe_deadlines(command: &Path, budget: Duration) -> Result<(Instant, Instant)> {
-    if !command.is_absolute() {
+
+async fn reap_child(child: &mut crate::child_io::Child, end: Instant) -> Result<()> {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
+    }
+    // start_kill is idempotent for this retained direct child; wait() below
+    // proves exit and reaps it before any retry or refusal returns.
+    if let Err(error) = child.start_kill()
+        && !matches!(child.try_wait(), Ok(Some(_)))
+    {
         return Err(incompatible(
-            "probe executable is not absolute",
-            "Resolve the configured executable before probing.",
+            &format!("version probe child could not be terminated: {error}"),
+            "Reconcile the exact probe child before retrying.",
         ));
     }
-    let budget = budget.min(Duration::from_secs(5));
-    if budget.is_zero() {
-        return Err(incompatible(
-            "probe deadline expired",
-            "Retry with an unexpired launch deadline.",
-        ));
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(end), child.wait()).await {
+        Ok(Ok(_)) => Ok(()),
+        _ => Err(incompatible(
+            "version probe failed and its child exit is unproved",
+            "Reconcile the exact probe child before retrying.",
+        )),
     }
-    let end = Instant::now() + budget;
-    // Reserve part of the same five-second ceiling for killing and reaping.
-    let run_end = end - (budget / 10).min(Duration::from_millis(500));
-    Ok((end, run_end))
 }
 
 async fn read_probe(
     child: &mut crate::child_io::Child,
     run_end: Instant,
     end: Instant,
-) -> Result<(Vec<u8>, Vec<u8>, ExitStatus)> {
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| incompatible("probe stdout is absent", "Retry the executable probe."))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| incompatible("probe stderr is absent", "Retry the executable probe."))?;
+) -> std::result::Result<(Vec<u8>, Vec<u8>, ExitStatus), AttemptError> {
+    let stdout = child.stdout.take().ok_or_else(|| {
+        AttemptError::Fatal(incompatible(
+            "probe stdout is absent",
+            "Retry the executable probe.",
+        ))
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        AttemptError::Fatal(incompatible(
+            "probe stderr is absent",
+            "Retry the executable probe.",
+        ))
+    })?;
     let read = {
         let mut stdout = pin!(output(stdout));
         let mut stderr = pin!(output(stderr));
@@ -129,32 +218,17 @@ async fn read_probe(
         });
         tokio::time::timeout_at(tokio::time::Instant::from_std(run_end), together).await
     };
-    let measured = match read {
-        Ok(result) => result,
-        Err(_) => Err(incompatible(
-            "version probe exceeded its five-second deadline",
-            "Update or repair the configured Codex executable.",
-        )),
-    };
-    let measured = match measured {
-        Ok(value) => value,
-        Err(error) => {
-            // start_kill is idempotent for this retained direct child. Keep the
-            // original probe error unless cleanup itself cannot be proved.
-            let _ = child.start_kill();
-            if !matches!(
-                tokio::time::timeout_at(tokio::time::Instant::from_std(end), child.wait()).await,
-                Ok(Ok(_))
-            ) {
-                return Err(incompatible(
-                    "version probe failed and its child exit is unproved",
-                    "Reconcile the exact probe child before retrying.",
-                ));
-            }
-            return Err(error);
+    match read {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => {
+            reap_child(child, end).await.map_err(AttemptError::Fatal)?;
+            Err(AttemptError::Fatal(error))
         }
-    };
-    Ok(measured)
+        Err(_) => {
+            reap_child(child, end).await.map_err(AttemptError::Fatal)?;
+            Err(AttemptError::TimedOut)
+        }
+    }
 }
 
 fn parse_version(
@@ -197,4 +271,180 @@ fn parse_version(
         version: version.into(),
         protocol: "app-server/stdio-json-lines".into(),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::{probe, probe_with_limits};
+    use se_types::Detail;
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    static NEXT_CASE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        dir: PathBuf,
+        script: PathBuf,
+        pids: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(body: &str) -> Check<Self> {
+            let dir = std::env::temp_dir().join(format!(
+                "se-codex-probe-test-{}-{}",
+                std::process::id(),
+                NEXT_CASE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir)?;
+            let script = dir.join("fake-codex");
+            let pids = dir.join("pids.txt");
+            let marker = dir.join("first-attempt");
+            let rendered = body
+                .replace("__PIDS__", &pids.display().to_string())
+                .replace("__MARKER__", &marker.display().to_string());
+            fs::write(&script, format!("#!/bin/sh\n{rendered}\n"))?;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+            Ok(Self { dir, script, pids })
+        }
+
+        fn recorded_pids(&self) -> Check<Vec<String>> {
+            let raw = fs::read_to_string(&self.pids)?;
+            Ok(raw
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(ToOwned::to_owned)
+                .collect())
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Err(error) = fs::remove_dir_all(&self.dir) {
+                eprintln!("codex probe fixture cleanup failed: {error}");
+            }
+        }
+    }
+
+    fn assert_reaped(pid: &str) -> Check {
+        let status = std::process::Command::new("kill")
+            .args(["-0", pid])
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        assert!(
+            !status.success(),
+            "probe child pid {pid} should have been terminated and reaped"
+        );
+        Ok(())
+    }
+
+    fn incompatible_detail(
+        error: &se_types::SeError,
+    ) -> Check<&se_types::details::ProviderIncompatible> {
+        match error.body.detail() {
+            Detail::ProviderIncompatible(detail) => Ok(detail),
+            other => Err(format!("expected ProviderIncompatible, got {other:?}").into()),
+        }
+    }
+
+    fn assert_busy_timeout(error: &se_types::SeError) -> Check {
+        let detail = incompatible_detail(error)?;
+        assert!(detail.reason.contains("timed out"), "{}", detail.reason);
+        assert!(detail.reason.contains("busy"), "{}", detail.reason);
+        assert!(
+            detail.next_step.contains("less busy"),
+            "{}",
+            detail.next_step
+        );
+        assert!(
+            !detail.next_step.contains("Update or repair"),
+            "{}",
+            detail.next_step
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retry_succeeds_after_first_timeout_with_no_leaked_child() -> Check {
+        let fixture = Fixture::new(
+            "printf '%s\\n' \"$$\" >> '__PIDS__'\n\
+             if [ ! -f '__MARKER__' ]; then\n\
+               : > '__MARKER__'\n\
+               exec sleep 30\n\
+             fi\n\
+             printf 'codex-cli 0.166.0\\n'",
+        )?;
+        let version = probe_with_limits(
+            Path::new(&fixture.script),
+            Duration::from_secs(3),
+            Duration::from_millis(600),
+        )
+        .await?;
+        assert_eq!(version.version, "0.166.0");
+        let pids = fixture.recorded_pids()?;
+        assert_eq!(
+            pids.len(),
+            2,
+            "expected one timeout and one retry: {pids:?}"
+        );
+        for pid in &pids {
+            assert_reaped(pid)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_consecutive_timeouts_report_busy_machine_and_reap_both_children() -> Check {
+        let fixture = Fixture::new("printf '%s\\n' \"$$\" >> '__PIDS__'\nexec sleep 30")?;
+        let error = match probe_with_limits(
+            Path::new(&fixture.script),
+            Duration::from_secs(3),
+            Duration::from_millis(500),
+        )
+        .await
+        {
+            Ok(version) => return Err(format!("hanging probe succeeded: {version:?}").into()),
+            Err(error) => error,
+        };
+        assert_busy_timeout(&error)?;
+        let detail = incompatible_detail(&error)?;
+        assert!(detail.reason.contains("after retry"), "{}", detail.reason);
+        let pids = fixture.recorded_pids()?;
+        assert_eq!(pids.len(), 2, "expected two attempts: {pids:?}");
+        for pid in &pids {
+            assert_reaped(pid)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn short_explicit_budget_times_out_promptly_and_reaps_child() -> Check {
+        let fixture = Fixture::new("printf '%s\\n' \"$$\" >> '__PIDS__'\nexec sleep 30")?;
+        let started = Instant::now();
+        let error = match probe(Path::new(&fixture.script), Duration::from_millis(300)).await {
+            Ok(version) => return Err(format!("hanging probe succeeded: {version:?}").into()),
+            Err(error) => error,
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "short budget probe took too long: {elapsed:?}"
+        );
+        assert_busy_timeout(&error)?;
+        let pids = fixture.recorded_pids()?;
+        assert_eq!(
+            pids.len(),
+            1,
+            "expected single attempt under short budget: {pids:?}"
+        );
+        assert_reaped(&pids[0])?;
+        Ok(())
+    }
 }

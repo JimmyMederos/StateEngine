@@ -101,10 +101,15 @@ impl Forward {
             loop {
                 let running = child.try_wait().map_err(|_| unavailable("cannot inspect SSH readiness"))?.is_none();
                 if !running {
-                    if let Some(error) = diagnostics.forwarding_refusal(self.config.remote_port).await {
+                    if let Some(error) = diagnostics
+                        .exit_refusal(&self.config.destination, self.config.remote_port)
+                        .await
+                    {
                         return Err(error);
                     }
-                    return Err(unavailable("SSH forwarding failed; check authentication, host-key trust and forwarding permission"));
+                    return Err(unavailable(
+                        "SSH connection or forwarding failed; the remote machine may be off or unreachable, or SSH login, host-key trust or forwarding permission was refused",
+                    ));
                 }
                 if let Ok(Ok(stream)) = timeout(Duration::from_millis(100), tokio::net::TcpStream::connect(self.config.local)).await {
                     drop(stream);
@@ -121,7 +126,7 @@ impl Forward {
                 match result {
                     Ok(Err(error)) => Err(error),
                     _ => Err(unavailable(
-                        "SSH forwarding readiness exceeded fifteen seconds",
+                        "SSH connection timed out after fifteen seconds; the remote machine may be off or unreachable",
                     )),
                 }
             }

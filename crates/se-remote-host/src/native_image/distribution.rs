@@ -155,19 +155,38 @@ fn reported_discovery_cause<'a>(first: &'a str, fallback: &'a str) -> &'a str {
 /// said one; the uninformative fallback stays when stderr carried nothing.
 fn discovery_failure(destination: &str, reported: &str) -> SeError {
     if reported.is_empty() {
-        return unavailable(
-            "remote platform discovery failed; check the SSH destination and supported native platform",
+        return unavailable_with_next_step(
+            "remote platform discovery failed; the remote machine may be off or unreachable, or the SSH destination or platform may be unsupported",
+            &format!(
+                "Check that the remote machine is powered on and reachable, verify the destination with `ssh {destination} true` (host, login, key or network), then retry the pairing."
+            ),
         );
     }
+    let (reason, next_step) = if crate::ssh_transport::unreachable_reason(reported).is_some() {
+        (
+            format!(
+                "remote platform discovery failed because the remote machine may be off or unreachable; the SSH client reported: {}",
+                terminal::line(reported)
+            ),
+            format!(
+                "Check that the remote machine is powered on and reachable on the network, verify the destination with `ssh {destination} true` (host, login, key or SSH service), then retry the pairing."
+            ),
+        )
+    } else {
+        (
+            format!(
+                "remote platform discovery failed; the SSH client reported: {}",
+                terminal::line(reported)
+            ),
+            format!(
+                "Check that the remote machine is powered on and reachable, verify the destination login with `ssh {destination} true`, fix what it reports (host, key, account or network), then retry the pairing."
+            ),
+        )
+    };
     SeError::new(Detail::ListenerUnavailable(details::ListenerUnavailable {
         subject: "remote machine connection".into(),
-        reason: format!(
-            "remote platform discovery failed; the SSH client reported: {}",
-            terminal::line(reported)
-        ),
-        next_step: format!(
-            "Verify the destination login with `ssh {destination} true`, fix what it reports (key, account or network), then retry the pairing."
-        ),
+        reason,
+        next_step,
     }))
 }
 
@@ -224,7 +243,8 @@ fn image(target: &str, executable: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::reported_discovery_cause;
+    use super::{discovery_failure, reported_discovery_cause};
+    use se_types::Detail;
 
     #[test]
     fn keeps_the_first_cause_when_the_fallback_is_silent() {
@@ -245,5 +265,75 @@ mod tests {
     #[test]
     fn stays_empty_when_both_probes_said_nothing() {
         assert_eq!(reported_discovery_cause("", ""), "");
+    }
+
+    #[test]
+    fn discovery_failure_mentions_unreachable_machine_for_offline_and_generic_tails() {
+        for tail in [
+            "ssh: connect to host sleeper port 22: Connection timed out",
+            "ssh: connect to host sleeper port 22: No route to host",
+            "ssh: connect to host sleeper port 22: Host is down",
+            "ssh: connect to host sleeper port 22: Connection refused",
+        ] {
+            let error = discovery_failure("sleeper", tail);
+            let Detail::ListenerUnavailable(detail) = error.body.detail() else {
+                panic!(
+                    "expected listener-unavailable, got {:?}",
+                    error.body.detail()
+                );
+            };
+            assert!(
+                detail.reason.contains("off or unreachable"),
+                "{}",
+                detail.reason
+            );
+            assert!(detail.reason.contains(tail), "{}", detail.reason);
+            assert!(
+                detail.next_step.contains("powered on and reachable"),
+                "{}",
+                detail.next_step
+            );
+            assert!(
+                detail.next_step.contains("ssh sleeper true"),
+                "{}",
+                detail.next_step
+            );
+        }
+
+        let empty = discovery_failure("sleeper", "");
+        let Detail::ListenerUnavailable(detail) = empty.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                empty.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("off or unreachable"),
+            "{}",
+            detail.reason
+        );
+        assert!(
+            detail.next_step.contains("powered on and reachable"),
+            "{}",
+            detail.next_step
+        );
+
+        let auth = discovery_failure("sleeper", "user@sleeper: Permission denied (publickey).");
+        let Detail::ListenerUnavailable(detail) = auth.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                auth.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("Permission denied (publickey)."),
+            "{}",
+            detail.reason
+        );
+        assert!(
+            detail.next_step.contains("powered on and reachable"),
+            "{}",
+            detail.next_step
+        );
     }
 }

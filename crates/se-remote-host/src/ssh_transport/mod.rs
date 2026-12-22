@@ -26,6 +26,7 @@ mod transfer;
 mod windows_stdout_eof;
 pub use diagnostics::Diagnostics;
 use diagnostics::read_errors;
+pub(crate) use diagnostics::unreachable_reason;
 pub use transfer::upload;
 
 /// Require an already trusted host key on every StateEngine SSH channel.
@@ -294,7 +295,7 @@ fn deadline_refusal(ev: &Mutex<DeadlineEvidence>, bound: Duration, child_state: 
             pipe_state(stdout_closed),
             pipe_state(stderr_closed),
         ),
-        "Check the saved SSH destination and machine name, then retry the bootstrap.",
+        "The remote machine may be off or unreachable; check that it is powered on and reachable, verify the saved SSH destination and machine name, then retry the bootstrap.",
     )
 }
 

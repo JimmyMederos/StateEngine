@@ -94,7 +94,8 @@ fn assert_remote_stderr(text: &str, json: bool) -> Result<(), Box<dyn std::error
         assert_eq!(rows[1]["idempotency_key"], rows[0]["idempotency_key"]);
     } else {
         assert!(text.contains("Pending remote send synthetic-review-key"));
-        assert!(text.contains("no durable receipt yet"));
+        assert!(text.contains("waiting for durable receipt..."));
+        assert!(!text.contains("no durable receipt yet"));
         assert!(text.contains("not initialized"));
     }
     Ok(())

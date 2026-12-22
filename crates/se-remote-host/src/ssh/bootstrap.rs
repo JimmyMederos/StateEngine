@@ -15,13 +15,23 @@ use std::path::PathBuf;
 /// A refused bootstrap answer carries the peer's own error body: mark it as
 /// far-origin so the renderer escapes its terminal text. An unstructured
 /// refusal stays a local error.
-fn refused_setup(bytes: &[u8]) -> se_types::SeError {
+fn refused_setup_with_stderr(bytes: &[u8], stderr_tail: &str) -> se_types::SeError {
     if let Ok(body) = serde_json::from_slice::<se_types::ErrorBody>(bytes) {
         return body.with_far_origin().into();
     }
+    if let Some(cause) = crate::ssh_transport::unreachable_reason(stderr_tail) {
+        return unavailable(&format!(
+            "remote bootstrap failed because the remote machine may be off or unreachable (SSH reported: {cause}); the existing host was preserved"
+        ));
+    }
     unavailable(
-        "remote bootstrap refused without a structured reason; the existing host was preserved",
+        "remote bootstrap failed without a structured reason; the remote machine may be off or unreachable, or the SSH connection or remote setup was refused; the existing host was preserved",
     )
+}
+
+#[cfg(test)]
+fn refused_setup(bytes: &[u8]) -> se_types::SeError {
+    refused_setup_with_stderr(bytes, "")
 }
 pub async fn connect(
     destination: &str,
@@ -68,7 +78,7 @@ pub async fn connect(
         if bytes.starts_with(format!("{}\n", image_commands::VERIFY_FAILED).as_bytes()) {
             return Err(super::command::verification_error(&bytes));
         }
-        return Err(refused_setup(&bytes));
+        return Err(refused_setup_with_stderr(&bytes, &outcome.stderr_tail));
     }
     #[derive(serde::Deserialize)]
     struct Envelope {
@@ -202,7 +212,10 @@ pub async fn run_verified_se_command(
         if let Ok(envelope) = serde_json::from_slice::<se_types::ErrorEnvelope>(&outcome.stdout) {
             return Err(envelope.body().clone().with_far_origin().into());
         }
-        return Err(refused_setup(&outcome.stdout));
+        return Err(refused_setup_with_stderr(
+            &outcome.stdout,
+            &outcome.stderr_tail,
+        ));
     }
     // Moves the single allocation out; no copy is made.
     Ok(std::mem::take(&mut *outcome.stdout))
@@ -223,5 +236,35 @@ mod tests {
     fn refused_setup_without_a_structured_body_stays_local() {
         let error = refused_setup(b"no structured body");
         assert!(!error.body.far());
+        let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                error.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("off or unreachable"),
+            "{}",
+            detail.reason
+        );
+    }
+
+    #[test]
+    fn refused_setup_with_unreachable_stderr_names_offline_host() {
+        let error =
+            refused_setup_with_stderr(b"", "ssh: connect to host sleeper port 22: Host is down");
+        assert!(!error.body.far());
+        let se_types::Detail::ListenerUnavailable(detail) = error.body.detail() else {
+            panic!(
+                "expected listener-unavailable, got {:?}",
+                error.body.detail()
+            );
+        };
+        assert!(
+            detail.reason.contains("off or unreachable"),
+            "{}",
+            detail.reason
+        );
+        assert!(detail.reason.contains("host is down"), "{}", detail.reason);
     }
 }

@@ -12,7 +12,7 @@ pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn unavailable(reason: &str) -> SeError {
     unavailable_with_next_step(
         reason,
-        "Check the saved SSH destination and machine name. Keep the original request key when retrying a send.",
+        "Check that the remote machine is powered on and reachable, and verify the saved SSH destination, login, key and machine name. Keep the original request key when retrying a send.",
     )
 }
 /// Non-send operations (the initial bootstrap) carry their own next step;
