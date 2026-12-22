@@ -133,9 +133,15 @@ fn new_profile_for(
     let provider = binding.provider;
     input.provider_settings.validate(provider)?;
     let defaults = configuration.provider(provider);
+    let max_preset = if parent.is_some() {
+        MaxPresetPolicy::Enforced
+    } else {
+        MaxPresetPolicy::UncappedOwner
+    };
     let (named_profile, resolved) = resolve_child_profile(
         configuration,
         parent,
+        max_preset,
         provider,
         binding.harness.as_deref(),
         input.profile.as_deref(),
@@ -248,7 +254,7 @@ pub fn require_within_parent_preset(
                     ceiling.name()
                 ),
                 next_step: format!(
-                    "Choose a profile at or below preset '{}', or widen the parent's preset as Owner.",
+                    "Choose a --profile at or below '{}', or widen the parent's profile as Owner.",
                     ceiling.name()
                 ),
             },
@@ -263,7 +269,7 @@ pub fn require_within_parent_preset(
                     child_named_profile
                 ),
                 next_step:
-                    "Choose a profile no broader than the parent's, or widen the parent as Owner."
+                    "Choose a --profile no broader than the parent's, or widen the parent as Owner."
                         .into(),
             },
         )));
@@ -282,7 +288,7 @@ pub fn require_within_parent_preset(
                     child_named_profile
                 ),
                 next_step:
-                    "Choose a profile no broader than the parent's, or widen the parent as Owner."
+                    "Choose a --profile no broader than the parent's, or widen the parent as Owner."
                         .into(),
             },
         )));
@@ -310,15 +316,25 @@ pub(crate) fn parent_network_and_git(configuration: &ConfigFile, parent: &Profil
     (network, git)
 }
 
+/// Whether `[delegation].max_preset` caps profile selection for this caller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxPresetPolicy {
+    /// Local Owner operations stay uncapped by `[delegation].max_preset`.
+    UncappedOwner,
+    /// Agent-initiated and remote delegation operations enforce `[delegation].max_preset`.
+    Enforced,
+}
+
 /// Resolve the launch profile for a new or delegated agent.
-/// - Explicit `requested` profiles refuse if above `max_preset`, above `parent`,
-///   or unmapped on the selected ACP harness (no silent step-down).
+/// - Explicit `requested` profiles refuse if above `max_preset` (when enforced),
+///   above `parent`, or unmapped on the selected ACP harness (no silent step-down).
 /// - Omitted profiles inherit from `parent` when present, stepping down to the
 ///   closest lower preset supported by the ACP harness and failing closed when
 ///   no safe lower level exists (for example Antigravity, Gemini, Grok, Hermes, Muse Code, or Oh My Pi on `locked`).
 pub fn resolve_child_profile(
     configuration: &ConfigFile,
     parent: Option<&Profile>,
+    max_preset: MaxPresetPolicy,
     child_provider: Provider,
     child_harness: Option<&str>,
     requested: Option<&str>,
@@ -326,8 +342,25 @@ pub fn resolve_child_profile(
 ) -> Result<(String, ResolvedProfile)> {
     let effective_harness = child_harness.or(configuration.acp.harness.as_deref());
     if let Some(name) = requested {
-        let resolved = configuration.resolve_profile(name, child_provider, true)?;
-        configuration.require_within_max_preset(resolved.preset, subject)?;
+        let resolved = match configuration.resolve_profile(name, child_provider, true) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if max_preset == MaxPresetPolicy::Enforced
+                    && let Some(preset) = match name {
+                        "locked" => Some(Preset::Locked),
+                        "default" => Some(Preset::Default),
+                        "full" => Some(Preset::Full),
+                        _ => None,
+                    }
+                {
+                    configuration.require_within_max_preset(preset, subject)?;
+                }
+                return Err(err);
+            }
+        };
+        if max_preset == MaxPresetPolicy::Enforced {
+            configuration.require_within_max_preset(resolved.preset, subject)?;
+        }
         if let Some(parent) = parent {
             require_within_parent_preset(configuration, parent, child_provider, name)?;
             if child_provider == Provider::Acp && effective_harness.is_some() {
@@ -339,7 +372,9 @@ pub fn resolve_child_profile(
     let Some(parent) = parent else {
         let name = configuration.provider(child_provider).profile.clone();
         let resolved = configuration.resolve_profile(&name, child_provider, true)?;
-        configuration.require_within_max_preset(resolved.preset, subject)?;
+        if max_preset == MaxPresetPolicy::Enforced {
+            configuration.require_within_max_preset(resolved.preset, subject)?;
+        }
         return Ok((name, resolved));
     };
     inherit_from_parent(
@@ -384,6 +419,7 @@ pub fn authorized_agent_catalog_profile(
     let Ok((profile, resolved)) = resolve_child_profile(
         &preview,
         Some(parent),
+        MaxPresetPolicy::Enforced,
         Provider::Acp,
         Some(harness),
         requested,

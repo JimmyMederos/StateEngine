@@ -308,9 +308,14 @@ fn summary_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-pub(super) fn page(value: &se_core::ops::HistoryPage, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn page(
+    value: &se_core::ops::HistoryPage,
+    hints: super::CommandHints<'_>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     for event in value.page.items() {
         present(event, true, out)?;
+        continuation(event, hints, out)?;
     }
     if value.page.items().is_empty() {
         writeln!(

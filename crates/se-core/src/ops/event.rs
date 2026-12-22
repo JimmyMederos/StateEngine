@@ -82,7 +82,7 @@ pub fn read<R: Snapshot>(input: EventRead, cx: &mut Cx<'_, R>) -> Result<EventOu
 
 const DEFAULT_EVENT_TEXT_SLICE_BYTES: usize = 256 * 1024;
 
-fn terminal_json_len(value: &str) -> Result<usize> {
+pub(super) fn terminal_json_len(value: &str) -> Result<usize> {
     let mut buf = Vec::new();
     se_types::terminal::write_json(&mut buf, &value)
         .map_err(|e| scope::unreadable("event text encoding", &e.to_string()))?;
@@ -109,7 +109,22 @@ fn text_container_mut(
     None
 }
 
-fn slice_event_text(
+pub(super) fn sliceable_text(payload: &serde_json::Value) -> Option<&str> {
+    let root = payload.as_object()?;
+    for key in ["body", "prose"] {
+        if let Some(text) = root
+            .get(key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|obj| obj.get("text"))
+            .and_then(serde_json::Value::as_str)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+pub(super) fn slice_event_text(
     payload: &mut serde_json::Value,
     offset: Option<u64>,
     max_bytes: Option<u32>,
@@ -173,10 +188,17 @@ fn slice_event_text(
         lo
     };
     let end = start + slice_len;
-    if start == 0 && end == full.len() {
+    let total = if obj.get("complete") == Some(&serde_json::Value::Bool(false)) {
+        obj.get("bytes")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(full.len())
+    } else {
+        full.len()
+    };
+    if start == 0 && end == full.len() && total == full.len() {
         return Ok(());
     }
-    let total = full.len();
     let chunk = full[start..end].to_owned();
     obj.insert("text".into(), serde_json::Value::String(chunk));
     obj.insert("bytes".into(), serde_json::json!(total));
@@ -184,6 +206,8 @@ fn slice_event_text(
     obj.insert("complete".into(), serde_json::json!(false));
     if end < total {
         obj.insert("next_offset".into(), serde_json::json!(end));
+    } else {
+        obj.remove("next_offset");
     }
     Ok(())
 }

@@ -341,7 +341,6 @@ fn profile_body(
             se_store::Provider::Acp => se_config::config_policy::Provider::Acp,
         };
         let resolved = configuration.resolve_profile(value, provider, false)?;
-        configuration.require_within_max_preset(resolved.preset, "config.set")?;
         profile.permission = match resolved.sandbox {
             EffectiveSandbox::ReadOnly => PermissionProfile::ReadOnly,
             EffectiveSandbox::WorkspaceWrite => PermissionProfile::WorkspaceWrite,

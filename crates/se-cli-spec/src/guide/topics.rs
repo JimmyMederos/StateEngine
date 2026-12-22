@@ -165,7 +165,7 @@ OS workspace-write sandbox, ACP checks requested edits when asked (outside paths
 Owner; shell is not OS-confined), Claude uses native auto (no OS workspace boundary); locked is read/search only.
 
 Delegation ([delegation] in config.toml):
-Grant se config set agent.AGENT.can-create true, then, from your own terminal,
+Grant se config set agent.AGENT.can-create true, then, as Owner outside managed agent trees,
 se config set delegation.allow claude,codex:worker (replaces the list; none clears
 it), delegation.remote_allow the same way, and delegation.max_preset
 locked|default|full|none. In config.toml,
@@ -173,9 +173,9 @@ allow accepts shorthand names (allow = ["claude", "antigravity"], where a named 
 tables (allow = [{ provider = "acp", profile = "protocol" }]). Helpers inherit
 their parent's preset by default, step down if an ACP harness lacks that level
 (failing closed when no safe lower level exists), and never receive a
-wider preset than its parent (locked < default < full). max_preset caps every caller
-(Owner included); max_depth caps nested delegation levels (default 2, max 4);
-remote_allow governs remote peers.
+wider preset than its parent (locked < default < full). max_preset caps delegated,
+agent-initiated, and remote launches (not local Owner launches); max_depth caps
+nested delegation levels (default 2, max 4); remote_allow governs remote peers.
 
 Owner-only setup, credential changes and destructive administration are not
 agent tools. A request key or an identity label is not permission to run them.

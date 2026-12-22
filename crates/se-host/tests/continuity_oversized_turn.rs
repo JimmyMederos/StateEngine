@@ -27,6 +27,7 @@ struct Harness {
     direct: SqliteDirect,
     lease: Arc<Lease>,
     session: SessionId,
+    source: RecordId,
     large: String,
 }
 
@@ -72,6 +73,7 @@ impl Harness {
             direct,
             lease,
             session,
+            source,
             large,
         })
     }
@@ -654,4 +656,204 @@ fn mcp_event_read_fits_escaped_metadata_plus_quote_heavy_text_under_one_mib() ->
     );
     assert_eq!(reassembled, full_text);
     Ok(())
+}
+
+#[test]
+fn history_list_projects_oversized_turn_preview_and_pages_past_it() -> Check {
+    for large_bytes in [220 * 1024, 512 * 1024] {
+        let h = Harness::new(large_bytes)?;
+        // Also append a normal turn AFTER the oversized one so we prove paging continues past it.
+        let mut after_batch = capture::capture(
+            &h.f,
+            &h.session,
+            h.source,
+            b"first",
+            30,
+            4,
+            "after-oversized-turn",
+        )?;
+        after_batch.events[0].header.door = Door::Hook;
+        let mut h = h;
+        h.direct.append(after_batch, &*h.lease)?;
+
+        // Check both agent-scoped and project-wide, both oldest-first and newest-first.
+        for (agent_filter, newest) in [
+            (Some(h.f.a.clone()), false),
+            (Some(h.f.a.clone()), true),
+            (None, false),
+            (None, true),
+        ] {
+            let scope = h.f.scoped(Visibility::Owner);
+            let admission = scope.admission.clone();
+            let mut read = h.direct.snapshot(scope)?;
+            let mut cursor = None;
+            let mut collected = Vec::new();
+            for _ in 0..10 {
+                let page = se_core::ops::history::list(
+                    se_core::ops::HistoryList {
+                        session: None,
+                        kinds: vec!["session.turn".into()],
+                        since: None,
+                        limit: 20,
+                        cursor: cursor.clone(),
+                        newest,
+                        include_refusals: false,
+                        owner_agent: agent_filter.clone(),
+                    },
+                    &mut Cx {
+                        read: &mut read,
+                        admission: &admission,
+                    },
+                )?;
+                assert!(!page.page.items().is_empty(), "stalled history page");
+                collected.extend(page.page.items().iter().cloned());
+                cursor = page.page.next().cloned();
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            read.close()?;
+            assert!(cursor.is_none(), "history paging did not exhaust");
+            assert_eq!(
+                collected.len(),
+                4,
+                "must visit all 4 turns without skipping"
+            );
+            let oversized = collected
+                .iter()
+                .find(|ev| ev.payload["body"]["complete"] == serde_json::json!(false))
+                .ok_or("missing shortened preview entry for oversized turn")?;
+            let body = &oversized.payload["body"];
+            assert_eq!(body["offset"], serde_json::json!(0));
+            assert_eq!(body["bytes"], serde_json::json!(h.large.len()));
+            let preview_text = body["text"].as_str().ok_or("preview text")?;
+            assert!(preview_text.starts_with("LARGE-START"));
+            assert!(h.large.starts_with(preview_text));
+            let next_offset = body["next_offset"].as_u64().ok_or("next_offset")? as usize;
+            assert_eq!(next_offset, preview_text.len());
+            assert!(h.large.is_char_boundary(next_offset));
+            assert!(next_offset < h.large.len());
+            // Full event read still returns the complete text intact.
+            assert_eq!(h.event_text(&oversized.event_id)?, h.large);
+            // Normal turns stay complete: true with no offset/next_offset.
+            let normals: Vec<_> = collected
+                .iter()
+                .filter(|ev| ev.event_id != oversized.event_id)
+                .collect();
+            assert_eq!(normals.len(), 3);
+            for ev in normals {
+                assert_eq!(ev.payload["body"]["complete"], serde_json::json!(true));
+                assert!(ev.payload["body"].get("offset").is_none());
+            }
+        }
+        h.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn history_list_handles_max_size_escaped_quotes_turn() -> Check {
+    let quotes = "\"".repeat(se_types::SESSION_TURN_MAX_TEXT_BYTES);
+    let h = Harness::with_text(quotes.clone())?;
+    let scope = h.f.scoped(Visibility::Owner);
+    let admission = scope.admission.clone();
+    let mut read = h.direct.snapshot(scope)?;
+    let page = se_core::ops::history::list(
+        se_core::ops::HistoryList {
+            session: None,
+            kinds: vec!["session.turn".into()],
+            since: None,
+            limit: 20,
+            cursor: None,
+            newest: true,
+            include_refusals: false,
+            owner_agent: Some(h.f.a.clone()),
+        },
+        &mut Cx {
+            read: &mut read,
+            admission: &admission,
+        },
+    )?;
+    read.close()?;
+    let first = page
+        .page
+        .items()
+        .first()
+        .ok_or("missing oversized quotes turn")?;
+    assert_eq!(first.payload["body"]["complete"], serde_json::json!(false));
+    assert_eq!(
+        first.payload["body"]["bytes"],
+        serde_json::json!(quotes.len())
+    );
+    assert_eq!(first.payload["body"]["offset"], serde_json::json!(0));
+    assert!(
+        first.payload["body"]["next_offset"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert!(page.page.next().is_some(), "must continue to older turns");
+    assert_eq!(h.event_text(&first.event_id)?, quotes);
+    h.finish()
+}
+
+#[test]
+fn history_list_slices_bidi_c1_turn_under_terminal_json_budget() -> Check {
+    // 25,000 * (U+0085 [2B] + U+202E [3B]) = 125,000 raw UTF-8 bytes (< 192 KiB),
+    // which expands to 300,000+ bytes (> 192 KiB) under terminal::write_json escaping.
+    let bidi_c1 = "\u{0085}\u{202e}".repeat(25_000);
+    assert!(bidi_c1.len() < 192 * 1024);
+    let h = Harness::with_text(bidi_c1.clone())?;
+    let scope = h.f.scoped(Visibility::Owner);
+    let admission = scope.admission.clone();
+    let mut read = h.direct.snapshot(scope)?;
+    let page = se_core::ops::history::list(
+        se_core::ops::HistoryList {
+            session: None,
+            kinds: vec!["session.turn".into()],
+            since: None,
+            limit: 20,
+            cursor: None,
+            newest: true,
+            include_refusals: false,
+            owner_agent: Some(h.f.a.clone()),
+        },
+        &mut Cx {
+            read: &mut read,
+            admission: &admission,
+        },
+    )?;
+    read.close()?;
+
+    let mut escaped = Vec::new();
+    se_types::terminal::write_json(&mut escaped, &page.page.items())?;
+    assert!(
+        escaped.len() <= 192 * 1024,
+        "terminal-escaped history page {} exceeded 192 KiB budget",
+        escaped.len()
+    );
+    let fields = page
+        .page
+        .window()
+        .fields()
+        .ok_or("missing history window fields")?;
+    assert_eq!(fields.bytes, escaped.len() as u64);
+
+    let first = page
+        .page
+        .items()
+        .first()
+        .ok_or("missing BiDi/C1 turn entry")?;
+    assert_eq!(first.payload["body"]["complete"], serde_json::json!(false));
+    assert_eq!(
+        first.payload["body"]["bytes"],
+        serde_json::json!(bidi_c1.len())
+    );
+    assert_eq!(first.payload["body"]["offset"], serde_json::json!(0));
+    assert!(
+        first.payload["body"]["next_offset"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    assert_eq!(h.event_text(&first.event_id)?, bidi_c1);
+    h.finish()
 }

@@ -1,4 +1,4 @@
-//! Persist and reload `se init` built-in profiles, preset selections, and provider defaults on a live host.
+//! Persist and reload `se init` built-in profiles and preset selections on a live host.
 use super::{
     live::LiveConfig,
     publish::{load_observed_config, publish_bytes},

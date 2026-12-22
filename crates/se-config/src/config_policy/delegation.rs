@@ -102,8 +102,8 @@ pub struct DelegationConfig {
     /// more level of temporary helpers, which may not start any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_depth: Option<u32>,
-    /// Optional admin ceiling on the highest permission preset any caller
-    /// (Owner included) may configure, launch, or delegate in this home.
+    /// Optional admin ceiling on the highest permission preset delegated,
+    /// agent-initiated, or remote operations may use in this home.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_preset: Option<Preset>,
     /// Owner-authored `(provider, profile)` allowlist for agent-initiated delegation.
@@ -492,7 +492,7 @@ fn require_listed(
         };
         pairs.push(format!("{name}:{profile}"));
         format!(
-            "Owner: run `se config set delegation.{field} {}` from your own terminal (or add {table}), then retry.",
+            "Owner: run `se config set delegation.{field} {}` outside any managed agent tree (or add {table}), then retry.",
             pairs.join(",")
         )
     } else {
@@ -581,7 +581,7 @@ impl ConfigFile {
             .refresh_shorthands(&self.providers, &self.harnesses, &self.profiles);
     }
 
-    /// Enforce `[delegation].max_preset` (if configured) for any caller.
+    /// Enforce `[delegation].max_preset` (if configured) for delegated operations.
     pub fn require_within_max_preset(&self, preset: Preset, subject: &str) -> Result<()> {
         if let Some(cap) = self.delegation.max_preset
             && preset > cap
@@ -595,7 +595,7 @@ impl ConfigFile {
                         cap.name()
                     ),
                     next_step: format!(
-                        "Choose a preset at or below '{}', or have the Owner raise the ceiling from their own terminal with `se config set delegation.max_preset {}` (or [delegation].max_preset in config.toml).",
+                        "Choose a --profile at or below '{}', or have the Owner raise the ceiling with `se config set delegation.max_preset {}` (or [delegation].max_preset in config.toml).",
                         cap.name(),
                         preset.name()
                     ),

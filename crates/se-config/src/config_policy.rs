@@ -451,23 +451,13 @@ impl ConfigFile {
             self.profiles.get(name).unwrap_or(&default)
         } else {
             self.profiles.get(name).ok_or_else(|| {
-                let builtin = match name {
-                    "locked" => Some(Preset::Locked),
-                    "full" => Some(Preset::Full),
-                    _ => None,
-                };
-                if let Some(preset) = builtin
-                    && let Err(capped) = self.require_within_max_preset(preset, "profile")
-                {
-                    return capped;
-                }
-                if builtin.is_some() {
+                if matches!(name, "locked" | "full") {
                     SeError::new(Detail::ConfigurationInvalid(
                         details::ConfigurationInvalid {
                             subject: "profile".into(),
                             reason: "saved named profile is absent".into(),
                             next_step: format!(
-                                "Define [profiles.{name}] in config.toml or run `se init` to add missing built-in profiles within [delegation].max_preset, then retry."
+                                "Define [profiles.{name}] in config.toml or run `se init` to add missing built-in profiles, then retry."
                             ),
                         },
                     ))

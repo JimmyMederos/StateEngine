@@ -42,8 +42,9 @@ keeps the saved preset unless you pass `--preset`.
 - `locked` keeps agents read-only (read and search only; no edits or shell). A
   locked agent never receives your SSH agent (`SSH_AUTH_SOCK`).
 
-`se init` adds each missing built-in preset profile, up to `[delegation].max_preset`,
-to the state home's `config.toml` as `[profiles.NAME]`:
+`se init` adds each missing built-in preset profile to the state home's `config.toml`
+as `[profiles.NAME]` (`[delegation].max_preset` caps delegated, agent-initiated, and
+remote launches rather than local Owner setup):
 
 <!-- BEGIN GENERATED: preset-profiles (do not edit between the markers) -->
 | `se init --preset` | `sandbox` | `bypass` | `network` |

@@ -142,3 +142,23 @@ pub fn resolve(
     }
     Ok(binding)
 }
+
+/// On fresh home initialization, persist an explicit built-in `--provider`
+/// (or built-in `--harness`) as `[launch].provider` so `se config get launch.provider`
+/// matches the owner's selected provider. Existing homes and named ACP descriptors
+/// keep `[launch].provider` unchanged so adding another project or descriptor
+/// never silently redirects default launches.
+pub fn ensure_launch_provider(
+    configuration: &mut ConfigFile,
+    provider: Option<Provider>,
+    harness: Option<&str>,
+) -> bool {
+    if harness.is_none()
+        && let Some(provider) = provider
+        && configuration.launch.provider != provider
+    {
+        configuration.launch.provider = provider;
+        return true;
+    }
+    false
+}

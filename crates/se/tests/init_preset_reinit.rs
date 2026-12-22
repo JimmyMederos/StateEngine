@@ -185,7 +185,7 @@ fn direct_reinit_updates_preset_and_detects_root_python_tests() -> Check {
 }
 
 #[test]
-fn init_creates_all_builtin_profiles_within_max_preset_for_config_set() -> Check {
+fn init_creates_all_builtin_profiles_for_owner_even_under_max_preset() -> Check {
     // Plain `se init` creates locked, default, and full so `config set` works immediately.
     let root = TempRoot::new("init-all-builtins")?;
     let home = root.path().join("home");
@@ -237,7 +237,17 @@ fn init_creates_all_builtin_profiles_within_max_preset_for_config_set() -> Check
         assert_eq!(saved_profile(root.path(), &home_def, &repo)?, target);
     }
 
-    // With [delegation].max_preset = "default", init must not create [profiles.full].
+    Ok(())
+}
+
+#[test]
+fn init_under_max_preset_default_still_allows_owner_full_profile_and_preset() -> Check {
+    // Even with [delegation].max_preset = "default" set before first init,
+    // init creates all built-in profiles so the Owner stays uncapped for
+    // `se agent add --profile full` and `se init --preset full`.
+    let root = TempRoot::new("init-owner-full-under-max-preset")?;
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
     se_proc::initialize_file_creation_owner()?;
     let home_cap = root.path().join("home-capped");
     let _protected = se_proc::NativeStateFiles::create(&home_cap)?;
@@ -261,11 +271,48 @@ fn init_creates_all_builtin_profiles_within_max_preset_for_config_set() -> Check
     )?;
     let capped_cfg: se_config::config_policy::ConfigFile =
         toml::from_str(&fs::read_to_string(home_cap.join("config.toml"))?)?;
-    assert!(capped_cfg.profiles.contains_key("locked"));
-    assert!(capped_cfg.profiles.contains_key("default"));
-    assert!(
-        !capped_cfg.profiles.contains_key("full"),
-        "init must not create [profiles.full] above [delegation].max_preset"
+    for name in ["locked", "default", "full"] {
+        assert!(
+            capped_cfg.profiles.contains_key(name),
+            "init under max_preset=default must still create [profiles.{name}] for Owner use"
+        );
+    }
+    assert_eq!(
+        capped_cfg.delegation.max_preset,
+        Some(se_config::config_policy::Preset::Default)
+    );
+    // Owner can add a full-profile agent and re-init with --preset full under max_preset=default.
+    run_se_ok(
+        root.path(),
+        &home_cap,
+        &repo,
+        &[
+            "agent",
+            "add",
+            "w",
+            "--provider",
+            "claude",
+            "--profile",
+            "full",
+        ],
+    )?;
+    assert_eq!(
+        saved_agent_profile(root.path(), &home_cap, &repo, "w")?,
+        "full"
+    );
+    run_se_ok(
+        root.path(),
+        &home_cap,
+        &repo,
+        &["init", "--provider", "claude", "--preset", "full"],
+    )?;
+    assert_eq!(saved_profile(root.path(), &home_cap, &repo)?, "full");
+    let after_full: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home_cap.join("config.toml"))?)?;
+    assert_eq!(
+        after_full.delegation.max_preset,
+        Some(se_config::config_policy::Preset::Default),
+        "Owner init --preset full must preserve [delegation].max_preset"
     );
     Ok(())
 }
@@ -670,5 +717,133 @@ fn plain_reinit_backfills_missing_builtin_profiles_without_changing_defaults() -
         &["config", "set", "agent.main.profile", "locked"],
     )?;
     assert_eq!(saved_profile(root.path(), &home, &repo)?, "locked");
+    Ok(())
+}
+
+#[test]
+fn init_provider_codex_writes_codex_as_launch_provider() -> Check {
+    let root = TempRoot::new("init-provider-codex")?;
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    fs::create_dir_all(&repo)?;
+
+    run_se_ok(root.path(), &home, &repo, &["init", "--provider", "codex"])?;
+    let cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    assert_eq!(
+        cfg.launch.provider,
+        se_config::config_policy::Provider::Codex,
+        "init --provider codex must write launch.provider = codex"
+    );
+
+    let listed_raw = run_se_ok(root.path(), &home, &repo, &["config", "list", "--json"])?;
+    let listed: serde_json::Value = serde_json::from_str(&listed_raw)?;
+    let launch_provider = listed["items"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["key"] == "launch.provider"))
+        .and_then(|row| row["value"]["value"].as_str());
+    assert_eq!(launch_provider, Some("codex"), "{listed}");
+
+    let status_raw = run_se_ok(root.path(), &home, &repo, &["status", "--json"])?;
+    let status: serde_json::Value = serde_json::from_str(&status_raw)?;
+    assert_eq!(
+        status["agents"]["items"][0]["provider"], "codex",
+        "{status}"
+    );
+
+    let added_raw = run_se_ok(
+        root.path(),
+        &home,
+        &repo,
+        &["agent", "add", "helper", "--json"],
+    )?;
+    let added: serde_json::Value = serde_json::from_str(&added_raw)?;
+    assert_eq!(added["agent"]["provider"], "codex", "{added}");
+
+    run_se_ok(root.path(), &home, &repo, &["init"])?;
+    let reread: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    assert_eq!(
+        reread.launch.provider,
+        se_config::config_policy::Provider::Codex
+    );
+
+    let home_default = root.path().join("home-default");
+    run_se_ok(root.path(), &home_default, &repo, &["init"])?;
+    let def_cfg: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home_default.join("config.toml"))?)?;
+    assert_eq!(
+        def_cfg.launch.provider,
+        se_config::config_policy::Provider::Claude
+    );
+    Ok(())
+}
+
+#[test]
+fn init_provider_on_existing_home_preserves_launch_provider() -> Check {
+    let root = TempRoot::new("init-provider-existing-home")?;
+    let home = root.path().join("home");
+    let repo1 = root.path().join("repo1");
+    let repo2 = root.path().join("repo2");
+    fs::create_dir_all(&repo1)?;
+    fs::create_dir_all(&repo2)?;
+
+    // Fresh home init with --provider codex sets launch.provider = "codex".
+    run_se_ok(root.path(), &home, &repo1, &["init", "--provider", "codex"])?;
+    let cfg1: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    assert_eq!(
+        cfg1.launch.provider,
+        se_config::config_policy::Provider::Codex
+    );
+
+    // Subsequent init of a second repo with --provider claude leaves launch.provider
+    // untouched while creating repo2's agent with claude.
+    run_se_ok(
+        root.path(),
+        &home,
+        &repo2,
+        &["init", "--provider", "claude"],
+    )?;
+    let cfg2: se_config::config_policy::ConfigFile =
+        toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+    assert_eq!(
+        cfg2.launch.provider,
+        se_config::config_policy::Provider::Codex,
+        "subsequent init --provider claude must not flip existing home launch.provider"
+    );
+    let status2_raw = run_se_ok(root.path(), &home, &repo2, &["status", "--json"])?;
+    let status2: serde_json::Value = serde_json::from_str(&status2_raw)?;
+    assert_eq!(
+        status2["agents"]["items"][0]["provider"], "claude",
+        "repo2 main agent must still use requested --provider claude: {status2}"
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let repo3 = root.path().join("repo3");
+        fs::create_dir_all(&repo3)?;
+        run_se_ok(root.path(), &home, &repo1, &["up"])?;
+        run_se_ok(
+            root.path(),
+            &home,
+            &repo3,
+            &["init", "--provider", "claude"],
+        )?;
+        let cfg3: se_config::config_policy::ConfigFile =
+            toml::from_str(&fs::read_to_string(home.join("config.toml"))?)?;
+        assert_eq!(
+            cfg3.launch.provider,
+            se_config::config_policy::Provider::Codex,
+            "live-host init --provider claude must not flip existing home launch.provider"
+        );
+        let status3_raw = run_se_ok(root.path(), &home, &repo3, &["status", "--json"])?;
+        let status3: serde_json::Value = serde_json::from_str(&status3_raw)?;
+        assert_eq!(
+            status3["agents"]["items"][0]["provider"], "claude",
+            "live-host repo3 main agent must still use requested --provider claude: {status3}"
+        );
+        run_se_ok(root.path(), &home, &repo1, &["down"])?;
+    }
     Ok(())
 }

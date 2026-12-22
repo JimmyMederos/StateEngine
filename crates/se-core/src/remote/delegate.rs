@@ -59,7 +59,7 @@ pub fn admit_source_delegate<R: Snapshot>(
                             "'{}' bypasses the sandbox, which remote delegation never admits",
                             resolved.name
                         ),
-                        next_step: "Choose a non-bypass profile such as default or locked for remote delegation.".into(),
+                        next_step: "Choose a non-bypass --profile such as default or locked for remote delegation.".into(),
                     },
                 )));
             }
@@ -84,11 +84,10 @@ pub fn admit_source_delegate<R: Snapshot>(
                                 "'{}' bypasses the sandbox, which remote delegation never admits",
                                 resolved.name
                             ),
-                            next_step: "Choose a non-bypass profile such as default or locked for remote delegation.".into(),
+                            next_step: "Choose a non-bypass --profile such as default or locked for remote delegation.".into(),
                         },
                     )));
                 }
-                configuration.require_within_max_preset(resolved.preset, "remote.delegate")?;
             }
         }
         Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {

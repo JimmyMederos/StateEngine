@@ -208,7 +208,13 @@ pub fn launch<R: Snapshot>(
     } else {
         None
     };
-    let resolved = resolve_launch_profile(configuration, &profile, provider, input.detach)?;
+    let resolved = resolve_launch_profile(
+        configuration,
+        &cx.admission.actor,
+        &profile,
+        provider,
+        input.detach,
+    )?;
     let git_write = git_write_access(configuration, &profile.named_profile);
     if let Some(model) = &input.model {
         profile.model = Some(model.clone());
@@ -265,12 +271,20 @@ struct LaunchIdentity {
 }
 fn resolve_launch_profile(
     configuration: &ConfigFile,
+    actor: &Actor,
     profile: &se_store::Profile,
     provider: Provider,
     detach: bool,
 ) -> Result<se_config::config_policy::ResolvedProfile> {
     let resolved = configuration.resolve_profile(&profile.named_profile, provider, detach)?;
-    configuration.require_within_max_preset(resolved.preset, "agent.launch")?;
+    match actor {
+        // [delegation].max_preset caps agent-initiated and remote launches,
+        // never the local Owner launching or resuming their own saved agent.
+        Actor::Human(_) => {}
+        Actor::Agent(_) | Actor::Remote(_) | Actor::Guest | Actor::Chief(_) => {
+            configuration.require_within_max_preset(resolved.preset, "agent.launch")?;
+        }
+    }
     if super::agent::permission_of(&resolved) != profile.permission {
         return Err(SeError::invalid(
             "saved launch permissions",
