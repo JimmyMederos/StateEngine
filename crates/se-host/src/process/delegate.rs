@@ -1,5 +1,7 @@
 //! Host-owned composite `delegate.start`, `delegate.cancel`, one-shot turn-1
 //! auto-stop, and atomic post-`SessionEnded` completion notice + retirement.
+mod worktree;
+
 use super::{supervisor::Job, *};
 use crate::client::lease::Deadline;
 use se_core::{
@@ -13,6 +15,7 @@ use se_core::{
     },
     store_error::store_error,
 };
+use se_repository::managed_worktree::Cleanup;
 use se_store::{Admission, EventBody, RetirementReason, Snapshot};
 use se_types::{Named, Read, Result};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -50,11 +53,21 @@ impl LaunchCoordinator {
         let (agent_id, name, newly_created) = self
             .create_delegate(&plan, &admission, CreateWrite::Local, deadline)
             .await?;
-        let launch_plan = self
-            .plan_delegate_launch(&plan, &agent_id, &admission, deadline)
-            .await;
-        let reply = match launch_plan {
-            Ok((lp, _)) => self.launch(lp, admission.clone(), deadline).await,
+        let mut worktree = None;
+        let reply = match self
+            .ready_worktree(&plan.project.id, &agent_id, newly_created, deadline)
+            .await
+        {
+            Ok(ready) => {
+                worktree = ready;
+                match self
+                    .plan_delegate_launch(&plan, &agent_id, &admission, deadline)
+                    .await
+                {
+                    Ok((lp, _)) => self.launch(lp, admission.clone(), deadline).await,
+                    Err(err) => Err(err),
+                }
+            }
             Err(err) => Err(err),
         };
         let reply = self
@@ -66,6 +79,11 @@ impl LaunchCoordinator {
             }
             LaunchReply::Pending(pending) => (pending.session_id, None),
         };
+        let (worktree_path, worktree_branch, worktree_base_sha) = worktree
+            .map(|made| (made.path, made.branch, made.base_sha))
+            .map_or((None, None, None), |(path, branch, base)| {
+                (Some(path), Some(branch), Some(base))
+            });
         Ok(DelegateStartOutput {
             agent_id,
             name,
@@ -77,6 +95,9 @@ impl LaunchCoordinator {
             max_preset: self.live_configuration().delegation.max_preset,
             ttl_seconds: plan.ephemeral.ttl_seconds,
             handoff_included: plan.handoff_included,
+            worktree_path,
+            worktree_branch,
+            worktree_base_sha,
         })
     }
 
@@ -96,7 +117,8 @@ impl LaunchCoordinator {
             return Ok((agent.clone(), name.clone(), false));
         }
         self.qualify_delegate(plan, deadline).await?;
-        let commit_plan = plan.clone();
+        let mut commit_plan = plan.clone();
+        commit_plan.ephemeral.worktree = self.plan_worktree(plan, deadline).await?;
         let work = move |kernel: &se_core::dispatch::Kernel,
                          cx: &mut se_core::commit::Cx<'_, _>| {
             create_ephemeral_batch(kernel, &commit_plan, cx)
@@ -233,20 +255,29 @@ impl LaunchCoordinator {
             | se_store::Actor::Guest
             | se_store::Actor::Chief(_) => admission.clone(),
         };
-        if newly_created
-            && let Err(cleanup_err) = self
-                .retire_failed_delegate(&plan.project.id, agent, &cleanup, deadline)
-                .await
+        if !newly_created {
+            return Err(launch_err);
+        }
+        match self
+            .retire_failed_delegate(&plan.project.id, agent, &cleanup, deadline)
+            .await
         {
-            return Err(error(
+            Ok(None) => Err(launch_err),
+            Ok(Some(left)) => Err(error(
+                "delegate.start",
+                format!(
+                    "launch failed ({}); the worktree of temporary agent {agent} was not cleaned up. {left}",
+                    launch_err.body
+                ),
+            )),
+            Err(cleanup_err) => Err(error(
                 "delegate.start",
                 format!(
                     "launch failed ({}); cleanup of temporary agent {agent} also failed ({}) and it remains active until TTL",
                     launch_err.body, cleanup_err.body
                 ),
-            ));
+            )),
         }
-        Err(launch_err)
     }
 
     async fn qualify_delegate(&self, plan: &DelegateStartPlan, deadline: &Deadline) -> Result<()> {
@@ -289,14 +320,15 @@ impl LaunchCoordinator {
 
     /// Clean up a freshly created ephemeral agent if `self.launch` fails before
     /// activation, so failed launches never leave counted orphans until TTL.
-    /// Surfaces any cleanup failure instead of discarding it silently.
+    /// Surfaces any cleanup failure instead of discarding it silently. Its
+    /// worktree goes too when untouched; otherwise the text says what is left.
     async fn retire_failed_delegate(
         &self,
         project: &se_types::ProjectId,
         agent: &se_types::AgentId,
         admission: &Admission,
         deadline: &Deadline,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let bound = deadline.stage(Duration::from_secs(5))?;
         self.stop_ephemeral_jobs(project, agent, None, owned::OneShotExit::Cancelled, &bound)
             .await?;
@@ -309,13 +341,21 @@ impl LaunchCoordinator {
                 format!("temporary agent {agent} still has unresolved live work"),
             ));
         }
+        let left = match self
+            .settle_worktree(project, agent, Cleanup::IfUntouched, &bound)
+            .await
+        {
+            Ok(None) => None,
+            Ok(Some(report)) => (!report.is_removed()).then(|| report.text().replace('\n', "; ")),
+            Err(failure) => Some(failure.body.to_string()),
+        };
         let target = agent.clone();
         self.store
             .commit(admission.clone(), &bound, None, move |kernel, cx| {
                 process_commit::retire_agent(kernel, target, RetirementReason::Cancelled, None, cx)
             })
             .await?;
-        Ok(())
+        Ok(left)
     }
 
     /// Stop any active lifecycle for a temporary agent and terminally retire it
@@ -326,7 +366,7 @@ impl LaunchCoordinator {
         admission: Admission,
         deadline: &Deadline,
     ) -> Result<DelegateCancelOutput> {
-        let stopped_lifecycle = self
+        let stopped = self
             .stop_ephemeral_jobs(
                 &plan.project,
                 &plan.agent.id,
@@ -335,6 +375,9 @@ impl LaunchCoordinator {
                 deadline,
             )
             .await?;
+        // A retry after the agent retired only reports its worktree: by then
+        // someone may be using it.
+        let mut cleanup = Cleanup::Never;
         if !plan.already_retired {
             if self
                 .has_unresolved_live_work(&plan.project, &plan.agent.id, deadline)
@@ -349,7 +392,6 @@ impl LaunchCoordinator {
                 ));
             }
             let agent = plan.agent.id.clone();
-            let final_session = plan.final_session.clone();
             let retired = self
                 .store
                 .read(admission.clone(), deadline, move |cx| {
@@ -359,42 +401,64 @@ impl LaunchCoordinator {
                 })
                 .await?;
             if !retired {
-                let agent = plan.agent.id.clone();
-                if let Err(commit_err) = self
-                    .store
-                    .commit(admission.clone(), deadline, None, move |kernel, cx| {
-                        process_commit::retire_agent(
-                            kernel,
-                            agent,
-                            RetirementReason::Cancelled,
-                            final_session,
-                            cx,
-                        )
-                    })
-                    .await
-                {
-                    let recheck = plan.agent.id.clone();
-                    let now_retired = self
-                        .store
-                        .read(admission, deadline, move |cx| {
-                            cx.read
-                                .principal_retired(recheck)
-                                .map_err(|e| store_error(&e))
-                        })
-                        .await
-                        .unwrap_or(false);
-                    if !now_retired {
-                        return Err(commit_err);
-                    }
-                }
+                cleanup = Cleanup::IfUntouched;
             }
+        }
+        let worktree = match stopped.worktree {
+            Some(witnessed) => Some(witnessed),
+            None => {
+                self.settle_worktree(&plan.project, &plan.agent.id, cleanup, deadline)
+                    .await?
+            }
+        };
+        if cleanup == Cleanup::IfUntouched {
+            self.retire_cancelled(&plan, admission, deadline).await?;
         }
         Ok(DelegateCancelOutput {
             agent_id: plan.agent.id,
             name: plan.agent.name,
             retired: true,
-            stopped_lifecycle,
+            stopped_lifecycle: stopped.any,
+            worktree,
         })
+    }
+
+    async fn retire_cancelled(
+        &self,
+        plan: &DelegateCancelPlan,
+        admission: Admission,
+        deadline: &Deadline,
+    ) -> Result<()> {
+        let final_session = plan.final_session.clone();
+        let agent = plan.agent.id.clone();
+        if let Err(commit_err) = self
+            .store
+            .commit(admission.clone(), deadline, None, move |kernel, cx| {
+                process_commit::retire_agent(
+                    kernel,
+                    agent,
+                    RetirementReason::Cancelled,
+                    final_session,
+                    cx,
+                )
+            })
+            .await
+        {
+            let recheck = plan.agent.id.clone();
+            let now_retired = self
+                .store
+                .read(admission, deadline, move |cx| {
+                    cx.read
+                        .principal_retired(recheck)
+                        .map_err(|e| store_error(&e))
+                })
+                .await
+                .unwrap_or(false);
+            if !now_retired {
+                return Err(commit_err);
+            }
+        }
+        Ok(())
     }
 
     /// For a one-shot temporary agent, trigger normal graceful stop as soon as
@@ -425,7 +489,7 @@ impl LaunchCoordinator {
     /// re-derives the exact same idempotent batch.
     pub(super) async fn finalize_one_shot_completion(
         &self,
-        work: &owned::Work,
+        work: &mut owned::Work,
         outcome: String,
         capture: se_core::ops::delegate::CaptureOutcome,
         reason: RetirementReason,
@@ -441,7 +505,7 @@ impl LaunchCoordinator {
         let Ok(bound) = deadline.stage(cap) else {
             return;
         };
-        if let Err(failure) = self
+        match self
             .commit_one_shot_completion(
                 OneShotCompletion {
                     project: work.meta.project.id.clone(),
@@ -458,19 +522,21 @@ impl LaunchCoordinator {
             )
             .await
         {
-            diagnostic!(
+            Ok(worktree) => work.worktree = worktree,
+            Err(failure) => diagnostic!(
                 "One-shot completion notice/retire deferred for {}: {}",
                 work.meta.agent.id,
                 failure.body
-            );
+            ),
         }
     }
 
+    /// Returns the worktree report its notice carries, when there was one.
     pub(super) async fn commit_one_shot_completion(
         &self,
         info: OneShotCompletion,
         deadline: &Deadline,
-    ) -> Result<()> {
+    ) -> Result<Option<se_core::ops::delegate::DelegateWorktreeReport>> {
         let OneShotCompletion {
             project,
             agent,
@@ -514,8 +580,14 @@ impl LaunchCoordinator {
             })
             .await?;
         if retired {
-            return Ok(());
+            return Ok(None);
         }
+        // Settled before the notice, which then reports what was witnessed. A
+        // host that stops in between settles again, and says so if it was gone.
+        let worktree = self
+            .settle_worktree(&project, &agent.id, Cleanup::IfUntouched, deadline)
+            .await?;
+        let reported = worktree.clone();
         let notify_target = std::sync::Arc::new(std::sync::Mutex::new(None));
         let capture_notify = notify_target.clone();
         self.store
@@ -532,6 +604,7 @@ impl LaunchCoordinator {
                         outcome,
                         capture,
                         reason,
+                        worktree,
                     },
                     cx,
                 )?;
@@ -545,7 +618,7 @@ impl LaunchCoordinator {
         if let Some(parent_agent) = recipient {
             self.notify_mail_recipient(project, parent_agent)?;
         }
-        Ok(())
+        Ok(reported)
     }
 
     fn notify_mail_recipient(

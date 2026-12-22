@@ -324,6 +324,16 @@ fn principal_registered(
     scope: &Scope,
 ) -> StoreResult<EventBody<StoredText>> {
     use EventBody::*;
+    let optional = |name: &str| v.get(name).filter(|value| !value.is_null()).cloned();
+    let ephemeral = optional("ephemeral")
+        .map(|value| {
+            let mut spec: EphemeralSpec = serde_json::from_value(value).map_err(invalid)?;
+            spec.worktree = optional("ephemeral_worktree")
+                .map(|value| serde_json::from_value(value).map_err(invalid))
+                .transpose()?;
+            StoreResult::Ok(spec)
+        })
+        .transpose()?;
     Ok(PrincipalRegistered {
         principal: actor_field(c, &v, "principal", scope)?,
         kind: field(&v, "kind")?,
@@ -331,11 +341,7 @@ fn principal_registered(
         created_by: optional_actor_field(c, &v, "created_by", scope)?,
         name: field(&v, "name")?,
         role: field(&v, "role")?,
-        ephemeral: v
-            .get("ephemeral")
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::from_value(v.clone()).map_err(invalid))
-            .transpose()?,
+        ephemeral,
         expected: field(&v, "expected")?,
     })
 }

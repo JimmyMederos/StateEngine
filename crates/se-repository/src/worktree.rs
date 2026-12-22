@@ -1,6 +1,8 @@
 //! Safe linked Git worktree removal with a non-following link/junction/mount guard.
+pub(crate) mod record;
+
 pub use crate::worktree_guard::parse_linux_mountinfo;
-use crate::worktree_guard::{prune_verified_admin_dir, remove_tree_no_follow, scan_tree_for_links};
+use crate::worktree_guard::{remove_tree_no_follow, scan_tree_for_links};
 use crate::worktree_types::{VerifiedWorktree, format_dir_op_err, late_prune_err};
 pub use crate::worktree_types::{WorktreeRemoveError, WorktreeRemoveReport};
 use git2::{Repository, RepositoryOpenFlags, StatusOptions, WorktreeLockStatus};
@@ -28,12 +30,32 @@ pub fn remove_worktree(
     let dir_identities = scan_tree_for_links(&verified)?;
     remove_tree_no_follow(&verified, &dir_identities)?;
     verify_gone(&verified)?;
-    prune_verified_admin_dir(&verified)
-        .map_err(|err| late_prune_err(&verified.worktree_name, err))?;
+    record::prune_admin_dir(&record::AdminDir {
+        registry: &verified.worktrees_parent,
+        name: &verified.worktree_name,
+        id: verified.admin_dir_id,
+        path: &verified.admin_dir,
+        worktree: &verified.canonical_root,
+    })
+    .map_err(|err| late_prune_err(&verified.worktree_name, err))?;
+    let VerifiedWorktree {
+        canonical_root,
+        common_dir,
+        worktrees_parent,
+        worktree_name,
+        ..
+    } = verified;
+    if let Err(reason) = record::drop_empty_registry(&common_dir, worktrees_parent) {
+        return Err(WorktreeRemoveError::PruneFailed {
+            worktree_name,
+            reason,
+            locked_path: None,
+        });
+    }
     Ok(WorktreeRemoveReport {
-        path: verified.canonical_root,
-        worktree_name: verified.worktree_name,
-        common_dir: verified.common_dir,
+        path: canonical_root,
+        worktree_name,
+        common_dir,
         forced: force,
         pruned: true,
     })

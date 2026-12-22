@@ -7,6 +7,7 @@ mod diff;
 mod fast_scan;
 mod history;
 mod index_format;
+pub mod managed_worktree;
 mod registered_root;
 pub mod worktree;
 mod worktree_guard;

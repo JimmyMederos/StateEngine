@@ -197,10 +197,47 @@ Session: {}",
         value.ttl_seconds,
         value.session_id
     )?;
+    if let Some(path) = &value.worktree_path {
+        let path = path.to_local().map_err(io::Error::other)?;
+        writeln!(
+            out,
+            "Worktree: {}",
+            se_types::terminal::line(&path.display().to_string())
+        )?;
+    }
+    if let Some(branch) = &value.worktree_branch {
+        writeln!(
+            out,
+            "Branch: {}{}",
+            se_types::terminal::line(branch),
+            value
+                .worktree_base_sha
+                .as_deref()
+                .map_or_else(String::new, |base| format!(
+                    " (from {})",
+                    se_types::terminal::preview_line(base, 12, "")
+                ))
+        )?;
+    }
     if let Some(profile) = &value.permission_profile {
         headless_preset_note_for(value.provider, profile, value.max_preset, None, home, out)?;
     }
     codex_home_note(value.provider, out)
+}
+
+pub(super) fn delegate_cancel(
+    value: &se_core::ops::DelegateCancelOutput,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "Cancelled temporary agent {} ({}): retired={}, stopped_lifecycle={}",
+        value.name, value.agent_id, value.retired, value.stopped_lifecycle
+    )?;
+    match &value.worktree {
+        Some(worktree) => writeln!(out, "{}", worktree.text()),
+        None => Ok(()),
+    }
 }
 
 fn running(value: &LaunchResult, home: Option<&Path>, out: &mut impl Write) -> io::Result<()> {

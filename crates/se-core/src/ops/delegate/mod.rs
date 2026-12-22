@@ -2,6 +2,7 @@
 //! and atomic post-`SessionEnded` completion notice + retirement batch builder.
 mod cancel;
 mod completion;
+mod proof;
 mod start;
 
 pub use cancel::plan_cancel;
@@ -9,10 +10,14 @@ pub use completion::{
     ApprovalNoticeInput, CaptureOutcome, CompletionNoticeInput, approval_notice_batch,
     completion_notice_batch,
 };
+pub use proof::{DelegateWorktreeReport, WorktreeChanges, WorktreeFile, WorktreeOutcome};
 pub(crate) use start::{
     RemoteRequest, Requester, plan_worker, principal_is_ephemeral, require_delegate_authority,
 };
-pub use start::{committed_worker, create_ephemeral_batch, enforce_active_child_cap, plan_start};
+pub use start::{
+    committed_worker, create_ephemeral_batch, enforce_active_child_cap, plan_start,
+    require_worktree_profile,
+};
 
 use crate::{
     commit::{Cx, OpStep},
@@ -75,6 +80,12 @@ pub struct DelegateStart {
     /// Optional TTL backstop in seconds (1..=86400; capped at configured `[delegation].ttl_seconds`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u32>,
+    /// Work in a new Git worktree on its own branch, outside the repository,
+    /// starting at the project's current commit. It is removed afterwards only
+    /// if nothing changed. Omitted from the request identity when false, so
+    /// requests made before this field keep their keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktree: bool,
     pub idempotency_key: IdempotencyKey,
 }
 
@@ -137,6 +148,13 @@ pub struct DelegateStartOutput {
     pub max_preset: Option<se_config::config_policy::Preset>,
     pub ttl_seconds: u32,
     pub handoff_included: bool,
+    /// The worker's own Git worktree, when one was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<NativePath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_base_sha: Option<String>,
 }
 
 #[derive(Clone)]
@@ -154,7 +172,11 @@ pub struct DelegateStartPlan {
     pub model: Option<String>,
     pub named_profile: String,
     pub permission: PermissionProfile,
+    /// Holds the committed worktree of a retried request. For a new worker the
+    /// host fills it just before the write, since only it reads the repository.
     pub ephemeral: EphemeralSpec,
+    /// The request asks for a worktree.
+    pub worktree: bool,
     pub max_active_per_parent: u32,
     /// `[delegation].max_depth` when planned; the writer rechecks the chain.
     pub max_depth: u32,
@@ -206,6 +228,9 @@ pub struct DelegateCancelOutput {
     pub name: String,
     pub retired: bool,
     pub stopped_lifecycle: bool,
+    /// What became of the agent's worktree, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<DelegateWorktreeReport>,
 }
 
 #[derive(Clone)]

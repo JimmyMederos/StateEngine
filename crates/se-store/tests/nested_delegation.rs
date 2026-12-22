@@ -107,6 +107,7 @@ impl Store {
                     ephemeral: Some(EphemeralSpec {
                         one_shot: true,
                         ttl_seconds: ttl,
+                        worktree: None,
                     }),
                     expected: Expected::Absent,
                 },

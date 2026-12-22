@@ -104,6 +104,7 @@ fn register_ephemeral_helper(
                 ephemeral: Some(EphemeralSpec {
                     one_shot: false,
                     ttl_seconds: 3600,
+                    worktree: None,
                 }),
                 expected: Expected::Absent,
             }],
@@ -288,6 +289,7 @@ fn a_retired_agent_with_no_assignment_takes_no_work() -> Check {
                 ephemeral: Some(EphemeralSpec {
                     one_shot: false,
                     ttl_seconds: 3600,
+                    worktree: None,
                 }),
                 expected: Expected::Absent,
             }],

@@ -653,6 +653,6 @@ fn config_bool(config: &git2::Config, name: &str, default: bool) -> Result<bool,
     }
 }
 
-fn describe(error: git2::Error) -> String {
+pub(super) fn describe(error: git2::Error) -> String {
     error.message().to_owned()
 }

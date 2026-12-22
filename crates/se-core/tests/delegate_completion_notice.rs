@@ -4,7 +4,10 @@
 use se_core::{
     commit::Cx,
     dispatch::{CallFacts, Kernel},
-    ops::delegate::{CaptureOutcome, CompletionNoticeInput, completion_notice_batch},
+    ops::delegate::{
+        CaptureOutcome, CompletionNoticeInput, DelegateWorktreeReport, WorktreeOutcome,
+        completion_notice_batch,
+    },
 };
 use se_store::*;
 use se_types::{AgentId, Named, NativePath, SessionId};
@@ -35,6 +38,7 @@ fn seed_worker_session(
             ephemeral: Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 3_600,
+                worktree: None,
             }),
             expected: Expected::Absent,
         },
@@ -148,6 +152,15 @@ fn build_notice_text(
     with_assistant_turn: bool,
     outcome: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    notice_text(with_assistant_turn, outcome, CaptureOutcome::Verified, None)
+}
+
+fn notice_text(
+    with_assistant_turn: bool,
+    outcome: &str,
+    capture: CaptureOutcome,
+    worktree: Option<DelegateWorktreeReport>,
+) -> Result<String, Box<dyn std::error::Error>> {
     let f = Fixture::new()?;
     let (mut store, lease) = f.direct()?;
     let worker = agent()?;
@@ -190,8 +203,9 @@ fn build_notice_text(
             provider: Some(Provider::Acp),
             model: None,
             outcome: outcome.into(),
-            capture: CaptureOutcome::Verified,
+            capture,
             reason: RetirementReason::Completed,
+            worktree,
         },
         &mut cx,
     )?;
@@ -241,5 +255,75 @@ fn verified_completion_with_reply_includes_excerpt_without_no_reply_note() -> Ch
         "{text}"
     );
     assert!(!text.contains("No assistant reply was captured"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn the_notice_states_what_the_host_saw_and_what_it_could_not_see() -> Check {
+    let seen = notice_text(true, "done", CaptureOutcome::Verified, None)?;
+    assert!(
+        seen.contains(
+            "Session activity: 1 captured turn (1 assistant); no tool calls captured\nHistory:"
+        ),
+        "{seen}"
+    );
+    assert!(!seen.contains("Worktree"), "{seen}");
+    for (capture, cause) in [
+        (CaptureOutcome::Incomplete, "incomplete"),
+        (CaptureOutcome::Disabled, "disabled"),
+    ] {
+        let unseen = notice_text(true, "done", capture, None)?;
+        assert!(
+            unseen.contains(&format!(
+                "Session activity: unobserved (capture is {cause})"
+            )),
+            "{unseen}"
+        );
+        assert!(!unseen.contains("captured turn"), "{unseen}");
+    }
+    let report = |outcome| {
+        Some(DelegateWorktreeReport {
+            path: "/data/worktrees/project/helper".into(),
+            branch: "se/delegate/tmp-worker".into(),
+            base_sha: "b".repeat(40),
+            outcome,
+        })
+    };
+    let cleaned = notice_text(
+        false,
+        "done",
+        CaptureOutcome::Disabled,
+        report(WorktreeOutcome::Cleaned { note: None }),
+    )?;
+    assert!(
+        cleaned.contains("\nWorktree: cleaned (no changes)\nHistory:"),
+        "{cleaned}"
+    );
+    let gone = notice_text(
+        false,
+        "done",
+        CaptureOutcome::Disabled,
+        report(WorktreeOutcome::Gone { note: None }),
+    )?;
+    assert!(
+        gone.contains("\nWorktree: already removed (nothing was left to inspect)\n")
+            && !gone.contains("no changes"),
+        "{gone}"
+    );
+    let unread = notice_text(
+        false,
+        "done",
+        CaptureOutcome::Disabled,
+        report(WorktreeOutcome::Unreadable {
+            reason: "its folder is missing".into(),
+        }),
+    )?;
+    for part in [
+        "Worktree: unreadable (its folder is missing)",
+        "Path: /data/worktrees/project/helper",
+        "Branch: se/delegate/tmp-worker",
+    ] {
+        assert!(unread.contains(part), "missing {part:?} in {unread}");
+    }
     Ok(())
 }

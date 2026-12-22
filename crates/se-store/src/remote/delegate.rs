@@ -64,6 +64,8 @@ pub(crate) fn validate_create(
             Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds,
+                // No consent covers making a worktree for another machine.
+                worktree: None,
             }),
         expected: Expected::Absent,
         ..

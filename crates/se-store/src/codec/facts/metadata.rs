@@ -194,7 +194,12 @@ fn principal_process<T>(body: &EventBody<T>) -> StoreResult<(&'static str, Value
             expected,
         } => {
             let mut facts = json!({"principal":principal,"kind":kind,"owner":owner,"created_by":created_by,"name":name,"role":role,"expected":expected});
-            if let Some(ephemeral) = ephemeral {
+            if let Some(mut ephemeral) = ephemeral.clone() {
+                // Beside the policy, not in it: a version from before worktrees
+                // still reads the agent and leaves its worktree alone.
+                if let Some(worktree) = ephemeral.worktree.take() {
+                    facts["ephemeral_worktree"] = json!(worktree);
+                }
                 facts["ephemeral"] = json!(ephemeral);
             }
             ("principal.registered", facts)

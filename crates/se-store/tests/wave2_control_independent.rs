@@ -126,18 +126,11 @@ fn delegated_creation_rechecks_grants_and_capacity_in_the_writer() -> Check {
         snapshot.principal(Actor::Agent(extra))?,
         Read::Absent { .. }
     ));
-    assert!(matches!(
-        present(snapshot.principal(Actor::Agent(first))?)?
-            .current
-            .body,
-        EventBody::PrincipalRegistered {
-            ephemeral: Some(EphemeralSpec {
-                one_shot: false,
-                ttl_seconds: 60
-            }),
-            ..
-        }
-    ));
+    let saved = present(snapshot.principal(Actor::Agent(first))?)?;
+    let EventBody::PrincipalRegistered { ephemeral, .. } = saved.current.body else {
+        return Err("the first child's registration is not its head".into());
+    };
+    assert_eq!(ephemeral, Some(MINUTE_CHILD));
     drop(snapshot);
     drop(reader);
     drop(wait_drained(writer.drain(DRAIN_DEADLINE))??);
@@ -243,13 +236,16 @@ fn delegated_reservation_fences_the_profile_revision_and_created_lifetime() -> C
     Ok(())
 }
 
+const MINUTE_CHILD: EphemeralSpec = EphemeralSpec {
+    one_shot: false,
+    ttl_seconds: 60,
+    worktree: None,
+};
+
 fn temporary_child(f: &Fixture, child: &AgentId) -> EventBody<InputText> {
     let mut registration = helper(f, child, Some(&f.a));
     if let EventBody::PrincipalRegistered { ephemeral, .. } = &mut registration {
-        *ephemeral = Some(EphemeralSpec {
-            one_shot: false,
-            ttl_seconds: 60,
-        });
+        *ephemeral = Some(MINUTE_CHILD);
     }
     registration
 }

@@ -335,7 +335,9 @@ fn check_creation(batch: &AtomicBatch, limit: u32) -> StoreResult<&Profile> {
             ..
         } = &event.body
             && (child.replace(agent).is_some()
-                || !ephemeral.is_some_and(|spec| spec.ttl_seconds > 0 && spec.ttl_seconds <= limit))
+                || !ephemeral
+                    .as_ref()
+                    .is_some_and(|spec| spec.ttl_seconds > 0 && spec.ttl_seconds <= limit))
         {
             return Err(refused(&format!(
                 "delegated creation requires one child with a lifetime of at most {limit}s, the configured TTL lowered to every temporary ancestor's remaining lifetime"

@@ -164,6 +164,8 @@ pub fn plan_delegate<R: Snapshot>(
         profile: Some(input.profile.unwrap_or(inherited_profile)),
         handoff: None,
         ttl_seconds: input.ttl_seconds,
+        // The destination Owner's consent does not cover making worktrees.
+        worktree: false,
         idempotency_key: delegate_key(&attribution, &input.idempotency_key)?,
     };
     let origin = RemoteDelegation {
@@ -281,7 +283,7 @@ fn ephemeral_ttl<R: Snapshot>(cx: &mut Cx<'_, R>, agent: &AgentId) -> Result<Opt
     )?;
     match &record.original.as_deref().unwrap_or(&record.current).body {
         EventBody::PrincipalRegistered { ephemeral, .. } => {
-            Ok(ephemeral.map(|spec| spec.ttl_seconds))
+            Ok(ephemeral.as_ref().map(|spec| spec.ttl_seconds))
         }
         _ => Err(scope::unreadable(
             "remote delegate agent",

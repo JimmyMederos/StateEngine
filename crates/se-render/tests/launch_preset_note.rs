@@ -265,6 +265,9 @@ fn codex_delegate_start_renders_git_readonly_and_codex_home_notes()
             max_preset: None,
             ttl_seconds: 1800,
             handoff_included: false,
+            worktree_path: None,
+            worktree_branch: None,
+            worktree_base_sha: None,
         }
         .into();
         let mut buf = Vec::new();
@@ -409,6 +412,9 @@ fn render_delegate_capped(
         max_preset,
         ttl_seconds: 1800,
         handoff_included: false,
+        worktree_path: None,
+        worktree_branch: None,
+        worktree_base_sha: None,
     }
     .into();
     let mut buf = Vec::new();

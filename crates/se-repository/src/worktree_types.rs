@@ -69,6 +69,57 @@ pub enum WorktreeRemoveError {
 }
 
 impl WorktreeRemoveError {
+    /// The cause in one phrase, naming the first path it concerns.
+    pub fn summary(&self) -> String {
+        let first = |entries: &[(PathBuf, String)], total: usize| {
+            let more = total.saturating_sub(1);
+            let suffix = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            entries.first().map_or_else(String::new, |(path, what)| {
+                format!("{} ({what}){suffix}", path.display())
+            })
+        };
+        match self {
+            Self::Absent { path } => format!("{} does not exist", path.display()),
+            Self::Unreadable { entries, total } => {
+                format!("cannot read {}", first(entries, *total))
+            }
+            Self::LinksDetected {
+                links, total_links, ..
+            } => format!(
+                "it holds a link or mount, which is never deleted: {}",
+                first(links, *total_links)
+            ),
+            Self::NestedGitRepositories { paths, total } => {
+                format!("it holds another repository: {}", first(paths, *total))
+            }
+            Self::CustodyChanged { path, reason } | Self::NotLinkedWorktree { path, reason } => {
+                format!("{}: {reason}", path.display())
+            }
+            Self::Locked { reason, .. } => match reason {
+                Some(reason) => format!("it is locked: {reason}"),
+                None => "it is locked".to_owned(),
+            },
+            Self::Dirty { count, .. } => format!("it has {count} change(s)"),
+            Self::DeleteFailed {
+                path,
+                reason,
+                partial,
+                ..
+            } => format!(
+                "deleting {} failed{}: {reason}",
+                path.display(),
+                if *partial { " part way" } else { "" }
+            ),
+            Self::PruneFailed { reason, .. } => {
+                format!("the folder is gone, but Git's record of it stayed: {reason}")
+            }
+        }
+    }
+
     /// Construct a single-entry `LinksDetected` refusal.
     pub(crate) fn single_link(path: PathBuf, kind: impl Into<String>) -> Self {
         Self::LinksDetected {

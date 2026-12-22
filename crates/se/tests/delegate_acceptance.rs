@@ -7,13 +7,14 @@ mod directory;
 type Check = Result<(), Box<dyn std::error::Error>>;
 
 fn run_case(case: &str) -> Check {
+    run_judge("delegate_acceptance.py", case)
+}
+
+fn run_judge(judge: &str, case: &str) -> Check {
     let parent = directory::private_directory()?;
     let output = std::process::Command::new("python3")
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/judges/delegate_acceptance.py"
-        ))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/judges/").to_owned() + judge)
         .arg("--se")
         .arg(env!("CARGO_BIN_EXE_se"))
         .arg("--output")
@@ -53,4 +54,32 @@ fn agent_delegated_temporary_agents_enforce_allowlist_depth_and_parent_end() -> 
 #[test]
 fn capture_disabled_delegated_temporary_agent_reports_unverified_capture() -> Check {
     run_case("capture-off")
+}
+
+/// Protects: a worktree delegate starts at HEAD on its own branch inside the
+/// data home; the primary checkout never changes; an untouched worktree goes
+/// away with its branch; and a retry reuses the first one.
+#[test]
+fn untouched_delegate_worktrees_are_isolated_replayed_and_cleaned() -> Check {
+    run_judge("delegate_worktree.py", "clean")
+}
+
+/// Protects: edits and commits are never deleted, and the completion, cancel
+/// and expiry reports each name the kept folder, branch and witnessed changes.
+#[test]
+fn changed_delegate_worktrees_are_kept_and_reported() -> Check {
+    run_judge("delegate_worktree.py", "kept")
+}
+
+/// Protects: a worktree is refused, with no agent, branch or folder left, for
+/// a non-Git project, an unborn HEAD, a Git-write profile and a linked root.
+#[test]
+fn unsafe_delegate_worktrees_are_refused_before_anything_exists() -> Check {
+    run_judge("delegate_worktree.py", "refused")
+}
+
+/// Protects: a host killed mid-task still settles the recorded worktree.
+#[test]
+fn a_restarted_host_settles_the_recorded_worktree() -> Check {
+    run_judge("delegate_worktree.py", "restart")
 }

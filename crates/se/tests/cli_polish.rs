@@ -262,6 +262,7 @@ fn register_finished_worker(
                 ephemeral: Some(EphemeralSpec {
                     one_shot: true,
                     ttl_seconds: 300,
+                    worktree: None,
                 }),
                 expected: Expected::Absent,
             },
@@ -343,6 +344,7 @@ fn seed_finished_worker_notice(f: &Fixture, project_id: &ProjectId, owner_id: &H
                 outcome: "completed".into(),
                 capture: CaptureOutcome::Disabled,
                 reason: RetirementReason::Completed,
+                worktree: None,
             },
             &mut cx,
         )?;

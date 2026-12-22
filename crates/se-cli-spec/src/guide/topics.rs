@@ -177,6 +177,12 @@ wider preset than its parent (locked < default < full). max_preset caps delegate
 agent-initiated, and remote launches (not local Owner launches); max_depth caps
 nested delegation levels (default 2, max 4); remote_allow governs remote peers.
 
+se delegate --worktree --task TEXT (worktree: true over MCP) runs the helper in its
+own Git worktree and branch at the projects current commit, leaving the projects
+checkout alone. An untouched worktree is removed when the helper is done; changed
+work is kept, and the notice gives its path, branch and removal command. It needs a
+Git project with a commit and a profile without git_write.
+
 Owner-only setup, credential changes and destructive administration are not
 agent tools. A request key or an identity label is not permission to run them.
 "#,

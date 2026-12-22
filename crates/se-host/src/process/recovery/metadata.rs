@@ -124,7 +124,7 @@ impl LaunchCoordinator {
                     .as_deref()
                     .unwrap_or(&control.principal.current);
                 let ephemeral_one_shot = matches!(
-                    registration.body,
+                    &registration.body,
                     EventBody::PrincipalRegistered {
                         ephemeral: Some(spec),
                         ..

@@ -33,13 +33,16 @@ pub(super) fn register(
     else {
         return Err(invalid("principal registration dispatch"));
     };
-    if let Some(spec) = ephemeral {
+    if let Some(spec) = &ephemeral {
         require_ephemeral_schema(c)?;
         if !matches!(kind, PrincipalKind::Agent) || x.pk.is_none() {
             return Err(invalid("ephemeral registration requires a project agent"));
         }
         if spec.ttl_seconds == 0 || spec.ttl_seconds > 86_400 {
             return Err(invalid("ephemeral ttl_seconds must be within 1..=86400"));
+        }
+        if let Some(worktree) = &spec.worktree {
+            check_worktree(worktree)?;
         }
     }
     if name.is_empty() || name.len() > 64 {
@@ -107,6 +110,29 @@ pub(super) fn register(
             crate::sql_value::sql_params![x.project()?, a, seq],
         )
         .map_err(sql)?;
+    }
+    Ok(())
+}
+
+/// Cleanup acts on this record alone, so it may only ever name a branch the
+/// host makes for temporary agents and a complete commit ID. The name is also a
+/// folder in Git's metadata, so it is one plain path part.
+fn check_worktree(worktree: &DelegateWorktree) -> StoreResult<()> {
+    let named = worktree
+        .branch
+        .strip_prefix(DELEGATE_BRANCH_PREFIX)
+        .is_some_and(|name| {
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
+    let commit = matches!(worktree.base_sha.len(), 40 | 64)
+        && worktree.base_sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if !named || !commit {
+        return Err(invalid(
+            "a temporary agent's worktree needs a se/delegate/<name> branch and a full base commit ID",
+        ));
     }
     Ok(())
 }

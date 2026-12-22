@@ -382,7 +382,8 @@ fn input_command_agent(name: &str, c: Command) -> Command {
             .arg(value("handoff_from").long("handoff-from").help("Agent name or ID to export context handoff from (implies --handoff)"))
             .arg(value("handoff_budget").long("handoff-budget").help("Maximum UTF-8 bytes in the handoff packet (256..=8192, implies --handoff)"))
             .arg(value("handoff_since").long("handoff-since").help("Continuity cursor for incremental handoff export (implies --handoff)"))
-            .arg(value("ttl").help("TTL backstop in seconds (1..=86400)")),
+            .arg(value("ttl").help("TTL backstop in seconds (1..=86400)"))
+            .arg(toggle("worktree").help("Work in a new Git worktree and se/delegate/<name> branch, kept outside the repository and removed afterwards only if nothing changed")),
         "delegate.cancel" => c.arg(
             positional("agent", 1, true).help("Temporary agent name or ID to stop and retire"),
         ),

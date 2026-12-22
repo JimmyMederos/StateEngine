@@ -127,6 +127,7 @@ fn plan_delegate_as_agent(
         profile: Some(profile.into()),
         handoff: None,
         ttl_seconds: Some(300),
+        worktree: false,
         idempotency_key: format!("ceiling-plan-{}", serial()).parse()?,
     };
     Ok(plan_start(
@@ -201,6 +202,7 @@ fn register_ephemeral(
             ephemeral: Some(EphemeralSpec {
                 one_shot: true,
                 ttl_seconds: 600,
+                worktree: None,
             }),
             expected: Expected::Absent,
         },
@@ -344,6 +346,7 @@ fn direct_delegation_and_creation_obey_parent_preset_while_owner_allows_full() -
             profile: Some("full".into()),
             handoff: None,
             ttl_seconds: Some(300),
+            worktree: false,
             idempotency_key: format!("ceiling-owner-full-{}", serial()).parse()?,
         },
         Some(&config),
@@ -661,6 +664,7 @@ fn plan_delegate_with(
         profile: profile.map(str::to_owned),
         handoff: None,
         ttl_seconds: Some(300),
+        worktree: false,
         idempotency_key: format!("inherit-plan-{}", serial()).parse()?,
     };
     Ok(plan_start(
@@ -881,6 +885,7 @@ fn assert_agent_ops_capped_by_max_preset(
         profile: Some("full".into()),
         handoff: None,
         ttl_seconds: Some(300),
+        worktree: false,
         idempotency_key: format!("agent-del-{}", serial()).parse()?,
     };
     assert_max_preset_refused(
@@ -938,6 +943,7 @@ fn delegation_max_preset_caps_agents_not_owner_launch_or_resume() -> Boxed<()> {
         profile: Some("full".into()),
         handoff: None,
         ttl_seconds: Some(300),
+        worktree: false,
         idempotency_key: format!("owner-del-{}", serial()).parse()?,
     };
     plan_start(&kernel()?, owner_del, Some(&config), &mut cx)?;

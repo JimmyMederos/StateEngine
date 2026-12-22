@@ -132,6 +132,7 @@ fn a_temporary_worker_is_refused_remote_launch_at_the_source() -> Check {
                 ephemeral: Some(EphemeralSpec {
                     one_shot: false,
                     ttl_seconds: 3600,
+                    worktree: None,
                 }),
                 expected: Expected::Absent,
             }],
