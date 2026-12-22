@@ -154,50 +154,36 @@ pub(super) fn impact_page(
             return finish(output, &answer.index, true, None, fit);
         }
     };
-    for (is_test, items) in [(false, &value.dependents), (true, &value.tests)] {
-        for dependent in items {
-            // Nothing verified ties a name-only row to the target.
-            let unverified = dependent
-                .file_hops
-                .iter()
-                .any(|hop| hop.accuracy == Accuracy::NameOnly);
-            output.push_str(&format!(
-                "{} · {} hop{}{}{}",
-                pointer(&dependent.pointer),
-                dependent.hops.len() + dependent.file_hops.len(),
-                if dependent.hops.len() + dependent.file_hops.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                match (is_test, unverified) {
-                    (true, _) => " · possible test",
-                    (false, true) => " · possible caller",
-                    (false, false) => "",
-                },
-                of(dependent.definition.as_ref()),
-            ));
-            let hops = dependent.hops.iter().map(|h| (&h.site, 0, 0, h.accuracy));
-            let files = dependent
-                .file_hops
-                .iter()
-                .map(|h| (&h.site, h.start_byte, h.end_byte, h.accuracy));
-            let mut last_accuracy = None;
-            for (site, start, end, accuracy) in hops.chain(files) {
-                // A site that only repeats the dependent's own pointer adds nothing.
-                let repeats_self = *site == dependent.pointer;
-                if !repeats_self {
-                    output.push_str(&format!(" → {}", pointer(site)));
-                }
-                if end > start {
-                    output.push_str(&format!(" bytes {start}..{end}"));
-                }
-                if !repeats_self || end > start || last_accuracy != Some(accuracy) {
-                    output.push_str(&format!(" ({accuracy:?})"));
-                    last_accuracy = Some(accuracy);
-                }
+    for (heading, wanted) in [
+        ("callers:", DependentRelation::Caller),
+        (
+            "possible callers (name-only):",
+            DependentRelation::PossibleCaller,
+        ),
+        ("import-only dependents:", DependentRelation::ImportOnly),
+    ] {
+        let mut headed = false;
+        for dependent in &value.dependents {
+            if dependent_relation(dependent) != wanted {
+                continue;
             }
-            output.push('\n');
+            if !headed {
+                output.push_str(heading);
+                output.push('\n');
+                headed = true;
+            }
+            render_dependent(
+                &mut output,
+                dependent,
+                false,
+                wanted == DependentRelation::PossibleCaller,
+            );
+        }
+    }
+    if !value.tests.is_empty() {
+        output.push_str("possible tests:\n");
+        for dependent in &value.tests {
+            render_dependent(&mut output, dependent, true, false);
         }
     }
     for hit in &value.records {
@@ -225,6 +211,68 @@ pub(super) fn impact_page(
         fit,
     )
 }
+/// Classify a dependent row when `relation` is present, falling back cleanly
+/// for older wire payloads that omit it.
+fn dependent_relation(dependent: &Dependent) -> DependentRelation {
+    if let Some(relation) = dependent.relation {
+        return relation;
+    }
+    let unverified = dependent
+        .hops
+        .iter()
+        .any(|hop| hop.accuracy == Accuracy::NameOnly)
+        || dependent
+            .file_hops
+            .iter()
+            .any(|hop| hop.accuracy == Accuracy::NameOnly);
+    if unverified {
+        DependentRelation::PossibleCaller
+    } else if dependent.hops.is_empty() && dependent.file_hops.len() > 1 {
+        DependentRelation::ImportOnly
+    } else {
+        DependentRelation::Caller
+    }
+}
+
+fn render_dependent(
+    output: &mut String,
+    dependent: &Dependent,
+    is_test: bool,
+    section_unverified: bool,
+) {
+    let hop_count = dependent.hops.len() + dependent.file_hops.len();
+    let unverified = dependent
+        .hops
+        .iter()
+        .any(|hop| hop.accuracy == Accuracy::NameOnly)
+        || dependent
+            .file_hops
+            .iter()
+            .any(|hop| hop.accuracy == Accuracy::NameOnly);
+    output.push_str(&pointer(&dependent.pointer));
+    if is_test && hop_count == 0 {
+        output.push_str(" · inline");
+    } else if hop_count > 1 {
+        output.push_str(&format!(" · {hop_count} hops"));
+    }
+    if is_test && unverified {
+        output.push_str(" · name-only");
+    }
+    output.push_str(&of(dependent.definition.as_ref()));
+    let hops = dependent.hops.iter().map(|h| (&h.site, h.accuracy));
+    let files = dependent.file_hops.iter().map(|h| (&h.site, h.accuracy));
+    for (site, accuracy) in hops.chain(files) {
+        if *site == dependent.pointer || site.span.is_none() {
+            continue;
+        }
+        output.push_str(&format!(" → {}", pointer(site)));
+        if accuracy == Accuracy::NameOnly && !section_unverified && !(is_test && unverified) {
+            output.push_str(" (name-only)");
+        }
+    }
+    output.push('\n');
+}
+
 /// Whether an impact answer walked everything it could reach, in one
 /// snapshot of an index that holds every file.
 fn covered(answer: &Answer<Read<Impact>>, value: &Impact) -> bool {

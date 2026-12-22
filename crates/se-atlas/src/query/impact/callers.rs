@@ -510,6 +510,10 @@ impl CallerWalk<'_> {
             &mut out.deadline_reached,
         )?;
         for (def_id, sibling) in siblings {
+            if symbol_name.is_some() {
+                self.named.insert(sibling);
+                self.users.insert(sibling);
+            }
             let chain = vec![def_id, sibling];
             if !self.relax(sibling, 1, CallerVia::Imports, chain, out) {
                 break;
@@ -692,6 +696,7 @@ pub(super) fn walk_callers(
         verified: walk.verified,
         chains,
         named: walk.named,
+        passing: walk.passing,
         possible_tests: possible.tests,
         possible_callers: possible.callers.into_iter().collect(),
         excluded: walk.excluded,

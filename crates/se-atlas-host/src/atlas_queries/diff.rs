@@ -190,6 +190,15 @@ impl Coverage {
 /// Dependents and tests of every changed file, each listed once. A
 /// dependent that is itself changed is already in the diff, so it is left
 /// out; a changed test stays, or a tested change would read as untested.
+fn relation_rank(relation: Option<DependentRelation>) -> u8 {
+    match relation {
+        Some(DependentRelation::Caller) => 0,
+        Some(DependentRelation::PossibleCaller) => 1,
+        Some(DependentRelation::ImportOnly) => 2,
+        None => 3,
+    }
+}
+
 struct Combined {
     impact: Impact,
     changed: BTreeSet<String>,
@@ -244,9 +253,19 @@ impl Combined {
         {
             let path = dependent.pointer.path.as_str();
             let line = dependent.pointer.span.map_or(0, |span| span.start.line);
-            if (!is_test && self.changed.contains(path))
-                || !self.seen.insert((is_test, path.to_owned(), line))
-            {
+            if !is_test && self.changed.contains(path) {
+                continue;
+            }
+            if !self.seen.insert((is_test, path.to_owned(), line)) {
+                if !is_test
+                    && let Some(existing) = impact.dependents.iter_mut().find(|d| {
+                        d.pointer.path.as_str() == path
+                            && d.pointer.span.map_or(0, |span| span.start.line) == line
+                    })
+                    && relation_rank(dependent.relation) < relation_rank(existing.relation)
+                {
+                    existing.relation = dependent.relation;
+                }
                 continue;
             }
             if is_test {
@@ -380,6 +399,7 @@ mod tests {
                     hops: Vec::new(),
                     file_hops: Vec::new(),
                     definition: None,
+                    relation: None,
                 },
                 Dependent {
                     pointer: ptr(&caller),
@@ -387,6 +407,7 @@ mod tests {
                     hops: Vec::new(),
                     file_hops: Vec::new(),
                     definition: None,
+                    relation: None,
                 },
             ],
             tests: vec![Dependent {
@@ -395,6 +416,7 @@ mod tests {
                 hops: Vec::new(),
                 file_hops: Vec::new(),
                 definition: None,
+                relation: None,
             }],
             records: Vec::new(),
             omitted_frontier: 0,
@@ -429,6 +451,7 @@ mod tests {
                 hops: Vec::new(),
                 file_hops: Vec::new(),
                 definition: None,
+                relation: None,
             })
         };
         let shared: Vec<Dependent> = (0..30).map(make_dep).collect::<se_types::Result<_>>()?;

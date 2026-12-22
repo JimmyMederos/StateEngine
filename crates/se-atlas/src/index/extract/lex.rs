@@ -489,6 +489,30 @@ fn regex_may_start(bytes: &[u8], i: usize, previous: u8) -> bool {
     )
 }
 
+/// Whether the `/` at `close` in masked JS/TS source is the closing delimiter
+/// of a regular-expression literal rather than a division operator.
+pub(crate) fn closes_regex(raw: &str, masked: &str, close: usize) -> bool {
+    let (rbytes, mbytes) = (raw.as_bytes(), masked.as_bytes());
+    if rbytes.len() != mbytes.len() || mbytes.get(close) != Some(&b'/') {
+        return false;
+    }
+    // `mask_for` blanks a regex literal's interior to spaces on one line.
+    let mut i = close;
+    while i > 0 && mbytes[i - 1] == b' ' {
+        i -= 1;
+    }
+    let Some(open) = i.checked_sub(1).filter(|&p| mbytes[p] == b'/') else {
+        return false;
+    };
+    let prev_end = mbytes[..open]
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map_or(0, |p| p + 1);
+    let previous = prev_end.checked_sub(1).map_or(b'\n', |p| mbytes[p]);
+    regex_may_start(mbytes, open, previous)
+        && regex(rbytes, open).is_some_and(|(_, end)| end == close + 1)
+}
+
 fn regex(bytes: &[u8], i: usize) -> Option<Span> {
     let next = *bytes.get(i + 1)?;
     if next == b'/' || next == b'*' {

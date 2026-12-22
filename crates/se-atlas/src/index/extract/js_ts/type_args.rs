@@ -204,4 +204,31 @@ mod tests {
             ],
         );
     }
+
+    #[test]
+    fn regex_literals_and_postfix_operators_end_statements_before_classes() {
+        expect(
+            "const splitPathRe = /\\/(:\\w+(?:{(?:(?:{[\\d,]+})|[^}])+})?)|\\/[^\\/\\?]+|\\/$|(\\?)/g\nconst splitByStarRe = /\\*(?=\\/|$)/\nexport class LinearRouter<T> implements Router<T> {\n  name: string = 'LinearRouter'\n  #routes: [string, string, T][] = []\n  add(method: string, path: string, handler: T) {\n    return handler\n  }\n  match(method: string, path: string): Result<T> {\n    return [[], []]\n  }\n}\n",
+            &[
+                ("splitPathRe", 1, 1),
+                ("splitByStarRe", 2, 2),
+                ("LinearRouter", 3, 12),
+                ("add", 6, 8),
+                ("match", 9, 11),
+            ],
+        );
+        expect(
+            "const re = /^foo$/ // comment after regex\nexport function afterRegex() {\n  return re\n}\nconst chained = /^bar$/\n  .test('bar')\nconst divided = a /\n  b\nconst count = n++\nexport class AfterPostfix {}\nconst required = map.get(k)!\nexport class AfterNonNull {}\n",
+            &[
+                ("re", 1, 1),
+                ("afterRegex", 2, 4),
+                ("chained", 5, 6),
+                ("divided", 7, 8),
+                ("count", 9, 9),
+                ("AfterPostfix", 10, 10),
+                ("required", 11, 11),
+                ("AfterNonNull", 12, 12),
+            ],
+        );
+    }
 }

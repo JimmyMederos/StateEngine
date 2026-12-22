@@ -318,7 +318,7 @@ fn the_whole_digest_reads_the_same_from_either_surface_and_fits_its_budget() -> 
     );
     assert!(!text.contains('\u{202e}'), "{text}");
     assert!(
-        text.contains("tests/covers_alpha.rs · 1 hop · possible test"),
+        text.contains("possible tests:\ntests/covers_alpha.rs\n"),
         "{text}"
     );
     assert!(

@@ -385,6 +385,17 @@ pub struct ImpactHop {
     pub site: CodePointer,
     pub accuracy: Accuracy,
 }
+/// How a dependent row in an impact answer relates to the target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DependentRelation {
+    /// Verified by imports and code use to call or reference the target symbol.
+    Caller,
+    /// Code or text names the target with no verified import link.
+    PossibleCaller,
+    /// Reaches the target through module imports without a direct verified call site.
+    ImportOnly,
+}
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Dependent {
     pub pointer: CodePointer,
@@ -395,6 +406,9 @@ pub struct Dependent {
     /// The one defining file this reaches, when the target names several.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<RelativePath>,
+    /// How this dependent reaches the target, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<DependentRelation>,
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Impact {

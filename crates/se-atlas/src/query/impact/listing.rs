@@ -4,6 +4,7 @@ use crate::query::{
     impact::{Caller, CallerVia, Impact, MAX_CALLERS},
     target::FileRef,
 };
+use se_types::code::DependentRelation;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) type RawCaller = (u32, CallerVia, i64);
@@ -19,6 +20,8 @@ pub(crate) struct WalkedCallers {
     pub(crate) chains: HashMap<i64, Vec<i64>>,
     /// Files whose imports verify that they name the symbol itself.
     pub(crate) named: HashSet<i64>,
+    /// Files whose imports/re-exports pass the symbol on without calling it in code.
+    pub(crate) passing: HashSet<i64>,
     /// Tests whose code names the symbol with no import to verify it.
     pub(crate) possible_tests: Vec<i64>,
     /// Callers whose code names the symbol with no import to verify it.
@@ -87,6 +90,7 @@ pub(super) fn finalize_callers(
         mut found,
         chains,
         named,
+        passing,
         possible_callers,
         origins,
         ..
@@ -116,10 +120,21 @@ pub(super) fn finalize_callers(
                 .collect::<Result<Vec<_>>>()?,
             None => Vec::new(),
         };
+        let relation = match via {
+            CallerVia::Imports if named.contains(&file) && !passing.contains(&file) => {
+                DependentRelation::Caller
+            }
+            CallerVia::Possible | CallerVia::NameOnly => DependentRelation::PossibleCaller,
+            CallerVia::Imports | CallerVia::Dependent if possible_callers.contains(&file) => {
+                DependentRelation::PossibleCaller
+            }
+            CallerVia::Imports | CallerVia::Dependent => DependentRelation::ImportOnly,
+        };
         items.push(Caller {
             path,
             depth,
             via,
+            relation,
             chain,
             definition: only_origin(&origins, file, &out.files),
         });

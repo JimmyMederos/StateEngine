@@ -7,7 +7,7 @@
 //! languages, at a completed line) it may name a bodyless declaration.
 //! Headers are capped at 32 lines (128 in TypeScript, whose type lists run
 //! long) and 4 KiB.
-use super::{Grammar, MAX_SYMBOLS, c_family, go, js_ts, markup, python, rust};
+use super::{Grammar, MAX_SYMBOLS, c_family, go, js_ts, lex, markup, python, rust};
 use std::collections::HashMap;
 
 /// What a symbol declares; stored as `sym.kind`.
@@ -193,24 +193,20 @@ pub(crate) fn accuracy_of(grammar: Grammar) -> Accuracy {
 /// Outline one file; the flag reports the symbol cap was reached.
 pub(crate) fn outline(grammar: Grammar, text: &str, masked: &str) -> (Vec<Symbol>, bool) {
     let mut builder = Builder::new(text, masked);
-    let brace = |classify: Classify, newline_ends: bool| (classify, newline_ends);
-    let rules = match grammar {
-        Grammar::Rust => Some(brace(rust::classify, false)),
-        Grammar::TypeScript | Grammar::JavaScript => Some(brace(js_ts::classify, true)),
-        Grammar::Go => Some(brace(go::classify, true)),
-        Grammar::C | Grammar::Cpp => Some(brace(c_family::classify_c, false)),
-        Grammar::Java | Grammar::CSharp => Some(brace(c_family::classify_managed, false)),
-        Grammar::Kotlin => Some(brace(c_family::classify_kotlin, true)),
-        Grammar::Zig => Some(brace(c_family::classify_zig, false)),
-        Grammar::Shell => Some(brace(markup::classify_shell, true)),
+    let classify: Option<Classify> = match grammar {
+        Grammar::Rust => Some(rust::classify),
+        Grammar::TypeScript | Grammar::JavaScript => Some(js_ts::classify),
+        Grammar::Go => Some(go::classify),
+        Grammar::C | Grammar::Cpp => Some(c_family::classify_c),
+        Grammar::Java | Grammar::CSharp => Some(c_family::classify_managed),
+        Grammar::Kotlin => Some(c_family::classify_kotlin),
+        Grammar::Zig => Some(c_family::classify_zig),
+        Grammar::Shell => Some(markup::classify_shell),
         _ => None,
     };
-    match (rules, grammar) {
-        (Some((classify, newline_ends)), _) => {
-            let mut scan = BraceScan::new(text, masked, classify, newline_ends, &mut builder);
-            scan.preprocessor = matches!(grammar, Grammar::C | Grammar::Cpp | Grammar::CSharp);
-            scan.type_lists = matches!(grammar, Grammar::TypeScript);
-            scan.run();
+    match (classify, grammar) {
+        (Some(classify), _) => {
+            BraceScan::new(grammar, text, masked, classify, &mut builder).run();
         }
         (None, Grammar::Python) => python::outline(text, masked, &mut builder),
         (None, _) => markup::outline(grammar, text, masked, &mut builder),
@@ -505,14 +501,10 @@ const MAX_TYPED_HEADER_LINES: u32 = 128;
 
 /// The delimiter-depth scanner for brace languages.
 struct BraceScan<'a, 'b> {
+    grammar: Grammar,
     text: &'a str,
     masked: &'a str,
     classify: Classify,
-    newline_ends: bool,
-    /// Lines starting with `#` are directives, never part of a header.
-    preprocessor: bool,
-    /// A `<...>` list may hold braces and line breaks of its own.
-    type_lists: bool,
     builder: &'b mut Builder<'a>,
     stack: Vec<Frame>,
     header_start: usize,
@@ -522,25 +514,49 @@ struct BraceScan<'a, 'b> {
 
 impl<'a, 'b> BraceScan<'a, 'b> {
     fn new(
+        grammar: Grammar,
         text: &'a str,
         masked: &'a str,
         classify: Classify,
-        newline_ends: bool,
         builder: &'b mut Builder<'a>,
     ) -> Self {
         Self {
+            grammar,
             text,
             masked,
             classify,
-            newline_ends,
-            preprocessor: false,
-            type_lists: false,
             builder,
             stack: Vec::new(),
             header_start: 0,
             header_lines: 0,
             paren: 0,
         }
+    }
+
+    fn newline_ends(&self) -> bool {
+        matches!(
+            self.grammar,
+            Grammar::TypeScript
+                | Grammar::JavaScript
+                | Grammar::Go
+                | Grammar::Kotlin
+                | Grammar::Shell
+        )
+    }
+
+    /// Lines starting with `#` are directives, never part of a header.
+    fn preprocessor(&self) -> bool {
+        matches!(self.grammar, Grammar::C | Grammar::Cpp | Grammar::CSharp)
+    }
+
+    /// A `<...>` list may hold braces and line breaks of its own.
+    fn type_lists(&self) -> bool {
+        matches!(self.grammar, Grammar::TypeScript)
+    }
+
+    /// `/` may close a regular-expression literal rather than divide.
+    fn regex_literals(&self) -> bool {
+        matches!(self.grammar, Grammar::TypeScript | Grammar::JavaScript)
     }
 
     fn run(mut self) {
@@ -595,7 +611,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
 
     /// Where `i` stands to the `<...>` type lists of the header in progress.
     fn type_list(&self, i: usize) -> js_ts::type_args::Position {
-        if self.type_lists {
+        if self.type_lists() {
             js_ts::type_args::position(self.masked, self.header_start, i)
         } else {
             js_ts::type_args::Position::Outside
@@ -611,7 +627,7 @@ impl<'a, 'b> BraceScan<'a, 'b> {
     fn too_long(&self, lines: u32, start: usize, at: usize) -> bool {
         lines > MAX_TYPED_HEADER_LINES
             || lines > MAX_HEADER_LINES
-                && !(self.type_lists && js_ts::type_args::holds_list(self.masked, start, at))
+                && !(self.type_lists() && js_ts::type_args::holds_list(self.masked, start, at))
     }
 
     fn open_block(&mut self, i: usize) {
@@ -677,11 +693,11 @@ impl<'a, 'b> BraceScan<'a, 'b> {
         self.header_lines += 1;
         let header = self.masked[self.header_start..i].trim();
         let directive = header.starts_with('#') && !header.ends_with('\\');
-        if self.preprocessor && self.paren == 0 && directive {
+        if self.preprocessor() && self.paren == 0 && directive {
             self.reset(i + 1);
             return;
         }
-        if self.newline_ends && self.paren == 0 && !self.continues(i) && !self.in_type_list(i) {
+        if self.newline_ends() && self.paren == 0 && !self.continues(i) && !self.in_type_list(i) {
             self.statement(i);
             return;
         }
@@ -702,15 +718,32 @@ impl<'a, 'b> BraceScan<'a, 'b> {
             .bytes()
             .find(|b| !b.is_ascii_whitespace())
             .unwrap_or(b';');
-        let closed = last == b'>'
-            && self.type_list(self.header_start + header.len() - 1)
-                == js_ts::type_args::Position::Closes;
+        let end = self.header_start + header.len() - 1;
+        let closed = (last == b'>' && self.type_list(end) == js_ts::type_args::Position::Closes)
+            || (last == b'/'
+                && self.regex_literals()
+                && lex::closes_regex(self.text, self.masked, end))
+            || is_postfix_end(header.as_bytes(), self.type_lists());
         (!closed && b",([{=+-*/%|&.<>:?!^~\\".contains(&last)) || b"{.)]?:=,|&".contains(&next)
     }
 
     fn reset(&mut self, at: usize) {
         self.header_start = at;
         self.header_lines = 0;
+    }
+}
+
+/// Whether `bytes` ends with a postfix operator (`x++`, `x--`, or TypeScript
+/// non-null `x!`) that completes an expression rather than continuing it.
+fn is_postfix_end(bytes: &[u8], type_lists: bool) -> bool {
+    match bytes {
+        [.., prev, b'+', b'+'] | [.., prev, b'-', b'-'] => {
+            !prev.is_ascii_whitespace() && !b",([{=+-*/%|&.<>:?!^~;".contains(prev)
+        }
+        [.., prev, b'!'] if type_lists => {
+            prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | b')' | b']')
+        }
+        _ => false,
     }
 }
 
