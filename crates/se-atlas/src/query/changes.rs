@@ -72,6 +72,8 @@ pub struct ChangeEntry {
     pub baseline_reset: bool,
     /// A summarised change's details, as stored.
     pub bulk_json: Option<String>,
+    /// Who made the change, as stored; `None` when nobody witnessed it.
+    pub author_json: Option<String>,
 }
 
 /// The oldest generation still held.
@@ -146,8 +148,9 @@ pub fn scoped_changes(
     let limit = super::page_limit(request.limit, DEFAULT_LIMIT, MAX_LIMIT);
     let mut select = conn.prepare_cached(
         "SELECT c.generation, c.ordinal, g.observed_unix_ms, c.kind, c.path, c.pointer_json,
-           c.baseline_reset, c.bulk_json
+           c.baseline_reset, c.bulk_json, a.hint_json
          FROM changes c JOIN generations g ON g.generation = c.generation
+         LEFT JOIN authors a ON a.generation = c.generation AND a.ordinal = 0
          WHERE (c.generation, c.ordinal) > (?1, ?2) AND c.generation <= ?3
          ORDER BY c.generation, c.ordinal LIMIT ?4",
     )?;
@@ -269,6 +272,7 @@ fn entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeEntry> {
             .and_then(|line| u32::try_from(line).ok()),
         baseline_reset: row.get(6)?,
         bulk_json: row.get(7)?,
+        author_json: row.get(8)?,
     })
 }
 

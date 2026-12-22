@@ -1,6 +1,10 @@
 //! Compact graph/history pages retain coverage and continuation labels.
 use super::*;
 use se_types::Page;
+
+/// The longest agent name shown with a change, in bytes.
+const MAX_AUTHOR: usize = 64;
+
 fn record(value: &RecordHit) -> String {
     format!(
         "{:?} {} \"{}\"",
@@ -314,14 +318,11 @@ pub fn changes(
             return finish(output, &answer.index, true, None, fit);
         }
     };
+    let now = crate::index::store::now_unix_ms();
     for change in value.items() {
         match change {
             CodeChange::Edit(edit) => {
-                let author = match &edit.author {
-                    AuthorHint::Captured { agent, .. } => format!("captured agent {agent}"),
-                    AuthorHint::Mixed { .. } => "mixed attribution".into(),
-                    AuthorHint::Unknown => "unattributed".into(),
-                };
+                let author = author(edit, now);
                 output.push_str(&format!(
                     "{} {:?} · {author}{}\n",
                     pointer(&edit.pointer),
@@ -353,6 +354,27 @@ pub fn changes(
             .as_ref(),
         fit,
     )
+}
+/// `edited by NAME 6m ago`, or that no single agent is known to have edited.
+fn author(edit: &CodeEdit, now_unix_ms: i64) -> String {
+    let name = match &edit.author {
+        AuthorHint::Captured { .. } | AuthorHint::Witnessed { .. } => edit.author.agent(),
+        AuthorHint::Mixed { .. } => return "mixed attribution".into(),
+        AuthorHint::Unknown => None,
+    };
+    let Some((_, name)) = name else {
+        return "unattributed".into();
+    };
+    let name = terminal::preview_line(name, MAX_AUTHOR, "…");
+    let Some(at) = edit.observed_unix_ms else {
+        return format!("edited by {name}");
+    };
+    let age = match now_unix_ms.saturating_sub(at).max(0) / 60_000 {
+        minutes @ 0..60 => format!("{minutes}m"),
+        minutes @ 60..2880 => format!("{}h", minutes / 60),
+        minutes => format!("{}d", minutes / 1440),
+    };
+    format!("edited by {name} {age} ago")
 }
 pub fn outline(
     answer: &Answer<Read<Outline>>,

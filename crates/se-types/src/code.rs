@@ -398,15 +398,39 @@ pub struct Impact {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum AuthorHint {
+    /// A provider reported this agent's edit of the file as succeeded, and the
+    /// change is the one seen when that edit completed.
     Captured {
         agent: AgentId,
+        /// The agent's name when it edited; a later rename is not applied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
         evidence: EventId,
+    },
+    /// This agent's edit hook named the file just before it changed, and no
+    /// other agent was about to edit it.
+    Witnessed {
+        agent: AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     Mixed {
         evidence: Vec<EventId>,
         omitted: Option<u64>,
     },
+    /// Nobody witnessed the edit, or the evidence names more than one agent.
     Unknown,
+}
+impl AuthorHint {
+    /// The one agent this change is attributed to, and the name to show.
+    pub fn agent(&self) -> Option<(&AgentId, &str)> {
+        match self {
+            Self::Captured { agent, name, .. } | Self::Witnessed { agent, name } => {
+                Some((agent, name.as_deref().unwrap_or(agent.as_str())))
+            }
+            Self::Mixed { .. } | Self::Unknown => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum ChangeKind {
@@ -432,6 +456,9 @@ pub struct CodeEdit {
     pub baseline_reset: bool,
     pub previous_hash: Option<ContentHash>,
     pub author: AuthorHint,
+    /// When the index observed the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_unix_ms: Option<i64>,
     pub dependents: DependentCount,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]

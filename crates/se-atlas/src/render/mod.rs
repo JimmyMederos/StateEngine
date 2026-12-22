@@ -351,8 +351,8 @@ pub fn resume(code: &ResumeCode) -> AtlasResult<String> {
                     kinds,
                     changes
                 ));
-                if let AuthorHint::Captured { agent, .. } = author {
-                    output.push_str(&format!(" by {agent}"));
+                if let Some((_, name)) = author.agent() {
+                    output.push_str(&format!(" by {}", escape(name)));
                 }
                 if *late_attribution {
                     output.push_str(" [late attribution]");

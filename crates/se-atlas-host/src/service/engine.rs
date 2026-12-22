@@ -390,7 +390,8 @@ impl<'a> Engine<'a> {
     }
 
     /// Index one path, retrying once a file that changed while it was read.
-    fn index(&mut self, path: &str) {
+    /// Returns the generation that recorded a change to its content.
+    fn index(&mut self, path: &str) -> Option<i64> {
         self.last_write = Instant::now();
         let outcome = (0..2).find_map(|_| {
             self.store
@@ -399,20 +400,25 @@ impl<'a> Engine<'a> {
         });
         if let Some(outcome) = outcome {
             self.failed.remove(path);
-            match outcome {
-                PathOutcome::Indexed(report) if report.created => self.discovered_by(1),
-                PathOutcome::Denied { removed: true }
-                | PathOutcome::Refused { removed: true }
-                | PathOutcome::Absent { removed: true } => self.discovered_by(-1),
-                _ => (),
-            }
-            return;
+            return match outcome {
+                PathOutcome::Indexed(report) => {
+                    self.discovered_by(i64::from(report.created));
+                    report.generation
+                }
+                PathOutcome::Denied { removed }
+                | PathOutcome::Refused { removed }
+                | PathOutcome::Absent { removed } => {
+                    self.discovered_by(-i64::from(removed));
+                    None
+                }
+            };
         }
         if self.source.check().is_err() {
             let msg = "the project folder was moved, replaced or removed".into();
             set_phase(self.shared, Phase::Failed(msg));
         }
         self.failed.insert(path.to_owned(), FailedOp::Index);
+        None
     }
 
     /// Drop one path's rows; it is no longer discovered.
@@ -628,7 +634,7 @@ impl<'a> Engine<'a> {
         if let Phase::Failed(reason) = &self.shared.progress()?.phase {
             return Err(crate::service::error::unavailable(reason));
         }
-        records::apply(self.store.connection(), &self.shared.spec.project, feed)
+        records::apply(self.store.connection(), self.shared, feed)
     }
 }
 
@@ -832,6 +838,7 @@ mod tests {
             path: "scratch.txt".to_owned(),
             change: Change::Removed,
             serial: 1,
+            since: Instant::now(),
         });
 
         let count = file_count(&engine.store, "scratch.txt")?;

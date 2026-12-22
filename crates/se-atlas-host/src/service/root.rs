@@ -1,6 +1,7 @@
 //! One registered worktree: its writer thread, its watcher, and the state
 //! both share with queries.
 use crate::service::{
+    authorship::Witnesses,
     dirty::{Change, DirtyPath, DirtySet},
     error::{index_error, poisoned},
     settle::Progress,
@@ -76,6 +77,7 @@ pub(crate) struct Shared {
     pub spec: RootSpec,
     pub source: OnceLock<Arc<IndexSourceRoot>>,
     pub dirty: Mutex<DirtySet>,
+    witnesses: Mutex<Witnesses>,
     pub progress: Mutex<Progress>,
     pub stopping: AtomicBool,
     prepared: AtomicBool,
@@ -94,6 +96,7 @@ impl Shared {
             spec,
             source: OnceLock::new(),
             dirty: Mutex::new(DirtySet::default()),
+            witnesses: Mutex::new(Witnesses::default()),
             progress: Mutex::new(Progress::default()),
             stopping: AtomicBool::new(false),
             prepared: AtomicBool::new(false),
@@ -109,6 +112,13 @@ impl Shared {
 
     pub fn dirty(&self) -> Result<MutexGuard<'_, DirtySet>> {
         self.dirty.lock().map_err(|_| poisoned("dirty set"))
+    }
+
+    /// Edit evidence; never held while another lock is taken or a store is used.
+    pub fn witnesses(&self) -> Result<MutexGuard<'_, Witnesses>> {
+        self.witnesses
+            .lock()
+            .map_err(|_| poisoned("edit witnesses"))
     }
 
     pub fn progress(&self) -> Result<MutexGuard<'_, Progress>> {

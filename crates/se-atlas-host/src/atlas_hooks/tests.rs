@@ -73,6 +73,7 @@ fn an_edit_heads_up_names_reach_and_recent_activity() {
         tests: vec!["tests/door.rs".into()],
         test_total: 1,
         message_mentions: 2,
+        edits: Vec::new(),
         others: vec![
             ("nell".into(), NOW - 4 * 60_000),
             ("nell".into(), NOW - 9 * 60_000),
@@ -105,6 +106,33 @@ fn an_edit_heads_up_names_reach_and_recent_activity() {
     );
 }
 
+const AGENT: &str = "ag_01890000-0000-7000-8000-000000000001";
+
+/// Protects: a witnessed edit shows without the record feed, only while it is
+/// recent and its age is known.
+#[test]
+fn a_witnessed_edit_is_named_while_it_is_recent() -> Result<()> {
+    const NOW: i64 = 1_800_000_000_000;
+    let edited = |name: &str, minutes: i64| -> Result<_> {
+        Ok(crate::service::RecentEdit {
+            agent: AGENT.parse()?,
+            name: name.into(),
+            at_unix_ms: NOW - minutes * 60_000,
+        })
+    };
+    let found = crate::service::HookEdit {
+        path: "src/door.rs".into(),
+        edits: vec![edited("Ada", 6)?, edited("Ben", 31)?],
+        ..Default::default()
+    };
+    assert_eq!(
+        edit::heads_up(&found, false, Some(NOW)).as_deref(),
+        Some("Atlas heads-up for src/door.rs: recent: Ada edited 6m ago")
+    );
+    assert_eq!(edit::heads_up(&found, true, None), None);
+    Ok(())
+}
+
 #[test]
 fn an_edit_with_no_reach_says_nothing() {
     const NOW: i64 = 1_800_000_000_000;
@@ -134,9 +162,16 @@ fn a_hostile_edit_heads_up_stays_sanitized_and_under_300_bytes() {
         tests: vec![long("test_one"), long("test_two"), long("test_three")],
         test_total: 9,
         message_mentions: 7,
+        edits: [("ada", 3), ("bo", 5)]
+            .map(|(name, minutes)| crate::service::RecentEdit {
+                agent: AGENT.parse().unwrap_or_else(|_| panic!("a valid agent ID")),
+                name: format!("{name}\u{202e}\x1b[31m_{}", "界".repeat(30)),
+                at_unix_ms: NOW - minutes * 60_000,
+            })
+            .into(),
         others: vec![
             (
-                format!("nell\u{202e}\x1b[31m_{}", "界".repeat(30)),
+                format!("Ada\u{202e}\x1b[31m_{}", "界".repeat(30)),
                 NOW - 60_000,
             ),
             (format!("milo\u{009b}_{}", "界".repeat(30)), NOW - 120_000),
@@ -145,7 +180,7 @@ fn a_hostile_edit_heads_up_stays_sanitized_and_under_300_bytes() {
     for counted in [true, false] {
         let text = edit::heads_up(&found, counted, Some(NOW)).unwrap_or_default();
         assert!(
-            !text.is_empty() && text.len() < 300 && text.len() <= edit::MAX_BYTES,
+            text.contains(": recent: ada") && text.len() < 300 && text.len() <= edit::MAX_BYTES,
             "heads-up length {} out of bounds: {text:?}",
             text.len()
         );

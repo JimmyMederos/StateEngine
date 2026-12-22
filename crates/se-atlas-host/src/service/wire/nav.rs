@@ -496,6 +496,7 @@ mod tests {
                 path: "src/barrel.ts".to_owned(),
                 change: Change::Removed,
                 serial: 1,
+                since: std::time::Instant::now(),
             }],
             overflowed: false,
         };

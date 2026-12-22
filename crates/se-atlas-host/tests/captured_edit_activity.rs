@@ -202,6 +202,7 @@ fn transcript_text(
             content_revision: None,
         }]),
         outcome: Outcome::Succeeded,
+        completed_unix_ms: None,
     };
     let mut record = Record::new("captured-tool", None);
     record.position = observation.position.clone();

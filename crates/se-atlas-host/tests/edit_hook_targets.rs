@@ -318,12 +318,14 @@ mod consumer_heads_up {
     use se_types::{
         NativePath, ProjectId,
         code::{
-            AtlasActor, AtlasPrincipal, FeedRecord, IndexSummary, MentionTarget, RecordFeed,
+            AtlasActor, AtlasPrincipal, AtlasText as _, AuthorHint, CapturedEdit, ChangeBaseline,
+            CodeChange, CodeEdit, FeedRecord, IndexState, IndexSummary, MentionTarget, RecordFeed,
             RecordFeedChange, RecordKey, RecordKind, RecordPointer, RecordVisibility, RelativePath,
             RootId,
         },
     };
     use std::{
+        error::Error,
         sync::Arc,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
@@ -556,6 +558,152 @@ mod consumer_heads_up {
             assert_eq!(h.augment(owner_scope, "src/door.js")?, None);
         }
 
+        h.root.stop(STOP_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// The author of the newest change to `rel`, once one past `after` lands.
+    fn newest_author(h: &Harness, rel: &str, after: u64) -> Result<AuthorHint, Box<dyn Error>> {
+        wait_until(SETTLE_TIMEOUT, "the change to settle", || {
+            if h.root.summary()?.state != IndexState::Current {
+                return Ok(None);
+            }
+            Ok(edits(h, rel)?
+                .into_iter()
+                .rfind(|edit| edit.id.generation.0 > after)
+                .map(|edit| edit.author))
+        })
+    }
+
+    fn edits(h: &Harness, rel: &str) -> Result<Vec<CodeEdit>, Box<dyn Error>> {
+        let viewer = AtlasPrincipal::Agent(h.f.b.clone());
+        let since = ChangeBaseline::RelativeMillis(600_000);
+        let found = collect_all_changes(&h.root, since, &viewer, 50)?;
+        Ok(found
+            .items
+            .into_iter()
+            .filter_map(|change| match change {
+                CodeChange::Edit(edit) if edit.pointer.path.as_str() == rel => Some(*edit),
+                CodeChange::Edit(_) | CodeChange::Bulk(_) => None,
+            })
+            .collect())
+    }
+
+    fn generation(h: &Harness) -> Result<u64, Box<dyn Error>> {
+        Ok(h.root.summary()?.generation.map_or(0, |at| at.0))
+    }
+
+    /// Protects: an edit hook names the author only of a change that lands
+    /// alone; a manual change, a refused edit and rival edits name nobody.
+    #[test]
+    fn an_announced_edit_names_its_agent_once_the_file_changes() -> TestResult {
+        let h = Harness::start()?;
+        let (a, b) = (h.f.self_scope(&h.f.a), h.f.self_scope(&h.f.b));
+        let write = |rel: &str, text: &str| std::fs::write(h.spec.source.join(rel), text);
+
+        let start = generation(&h)?;
+        h.augment(a.clone(), "src/door.js")?;
+        write("src/door.js", "export function scan() { return 1; }\n")?;
+        let author = newest_author(&h, "src/door.js", start)?;
+        let Some((agent, name)) = author.agent() else {
+            return Err(format!("the hooked edit has no author: {author:?}").into());
+        };
+        assert_eq!(*agent, h.f.a);
+        assert!(matches!(author, AuthorHint::Witnessed { .. }), "{author:?}");
+        let told = h.augment(b.clone(), "src/door.js")?.ok_or("heads-up")?;
+        assert!(
+            told.contains(&format!("recent: {name} edited 0m ago")),
+            "{told}"
+        );
+        assert!(told.len() < 300, "{told}");
+        let own = h.augment(a.clone(), "src/door.js")?.unwrap_or_default();
+        assert!(!own.contains("edited"), "{own}");
+
+        let start = generation(&h)?;
+        write("src/alone.js", "export const alone = 2;\n")?;
+        assert_eq!(
+            newest_author(&h, "src/alone.js", start)?,
+            AuthorHint::Unknown
+        );
+
+        // Announced and never written: no change, and no author for another file.
+        h.augment(a.clone(), "src/user.js")?;
+        let start = generation(&h)?;
+        write("src/alone.js", "export const alone = 3;\n")?;
+        assert_eq!(
+            newest_author(&h, "src/alone.js", start)?,
+            AuthorHint::Unknown
+        );
+        assert!(edits(&h, "src/user.js")?.is_empty());
+
+        let start = generation(&h)?;
+        h.augment(a, "src/other.js")?;
+        h.augment(b, "src/other.js")?;
+        write("src/other.js", "import './door.js';\nlet both = 1;\n")?;
+        assert_eq!(
+            newest_author(&h, "src/other.js", start)?,
+            AuthorHint::Unknown
+        );
+        h.root.stop(STOP_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Protects: a captured edit claims the one change made when it completed,
+    /// however late it is captured, and never another change to that file.
+    #[test]
+    fn a_captured_edit_claims_only_the_change_at_its_completion() -> TestResult {
+        let h = Harness::start()?;
+        let start = generation(&h)?;
+        std::fs::write(
+            h.spec.source.join("src/door.js"),
+            "export const scan = 1;\n",
+        )?;
+        assert_eq!(
+            newest_author(&h, "src/door.js", start)?,
+            AuthorHint::Unknown
+        );
+        let at = edits(&h, "src/door.js")?
+            .last()
+            .and_then(|edit| edit.observed_unix_ms)
+            .ok_or("an observed time")?;
+        let feed = |after: u64, completed_unix_ms: i64| {
+            let edit = CapturedEdit {
+                project: h.f.project.clone(),
+                agent: h.f.a.clone(),
+                name: Some("Ada\u{202e}".into()),
+                evidence: event_id(after + 1)?,
+                completed_unix_ms,
+                paths: vec![RelativePath::new("src/door.js")?],
+            };
+            h.root.apply_feed(
+                RecordFeed {
+                    project: h.f.project.clone(),
+                    after: Some(event_id(after)?),
+                    through: event_id(after + 1)?,
+                    changes: vec![RecordFeedChange::Edited(edit)],
+                    complete: true,
+                },
+                SETTLE_TIMEOUT,
+            )
+        };
+        feed(11, at - 3_600_000)?;
+        assert_eq!(
+            newest_author(&h, "src/door.js", start)?,
+            AuthorHint::Unknown
+        );
+        feed(12, at - 100)?;
+        let author = newest_author(&h, "src/door.js", start)?;
+        assert!(
+            matches!(&author, AuthorHint::Captured { agent, evidence, .. }
+                if *agent == h.f.a && *evidence == event_id(13)?),
+            "{author:?}"
+        );
+        // The name reaches a model as prose, so it cannot reorder the line.
+        let told = h
+            .augment(h.f.self_scope(&h.f.b), "src/door.js")?
+            .ok_or("heads-up")?;
+        assert!(told.contains("recent: Ada"), "{told}");
+        assert!(!told.contains('\u{202e}'), "{told}");
         h.root.stop(STOP_TIMEOUT)?;
         Ok(())
     }

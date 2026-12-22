@@ -73,6 +73,7 @@ impl Tracker {
                     tool: ToolName::Unknown(r),
                     target: Target::Unknown(r),
                     outcome: Outcome::Unknown(r),
+                    completed_unix_ms: None,
                 });
                 over = true;
             }
@@ -95,6 +96,9 @@ impl Tracker {
                 tool: ToolName::Unknown(UnknownReason::UnmatchedIdentity),
                 target: Target::Unknown(UnknownReason::UnmatchedIdentity),
                 outcome: Outcome::Unknown(UnknownReason::Pending),
+                completed_unix_ms: (phase == Phase::Completed)
+                    .then(|| recorded_at(value))
+                    .flatten(),
             };
             if phase == Phase::Called {
                 fact.tool = tool(block.get("name"));

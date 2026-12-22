@@ -74,6 +74,36 @@ fn claude_joins_only_actual_ids_and_keeps_missing_or_conflicting_facts_unknown()
     ));
     Ok(())
 }
+/// Protects: a completion carries the transcript line's own time, a call or an
+/// unstamped line none, and a live notification still matches the rollout.
+#[test]
+fn a_completion_keeps_the_time_its_provider_recorded() -> Check {
+    let stamp = |mut line: Value| {
+        line["timestamp"] = json!("2026-11-20T09:30:00.450Z");
+        line
+    };
+    let at = Some(1_795_167_000_450);
+    let mut tracker = claude::Tracker::default();
+    let call = tracker.observe(&stamp(called("call-a", "a.rs")))?;
+    assert_eq!(call[0].completed_unix_ms, None);
+    let done = tracker.observe(&stamp(completed("call-a", false)))?;
+    assert_eq!(done[0].completed_unix_ms, at);
+    tracker.observe(&called("call-b", "b.rs"))?;
+    let bare = tracker.observe(&completed("call-b", false))?;
+    assert_eq!(bare[0].completed_unix_ms, None);
+
+    let item =
+        json!({"type":"fileChange","id":"item","status":"completed","changes":[{"path":"a.rs"}]});
+    let line = stamp(json!({"type":"event_msg","payload":{
+        "type":"item_completed","thread_id":"native","turn_id":"turn-actual","item":item}}));
+    let fact =
+        codex::decode(&serde_json::to_vec(&line)?, &"native".parse()?)?.ok_or("native tool")?;
+    assert_eq!(fact.completed_unix_ms, at);
+    let captured = observed(&fact)?;
+    assert_eq!(captured.completed_unix_ms, at);
+    assert!(notified(item)?.matches(&captured)?);
+    Ok(())
+}
 #[test]
 fn codex_preserves_item_call_namespaces_and_real_multi_path_outcomes() -> Check {
     let conversation = "native".parse()?;

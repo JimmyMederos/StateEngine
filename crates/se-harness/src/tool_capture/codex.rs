@@ -17,7 +17,12 @@ pub fn decode(bytes: &[u8], conversation: &ProviderSessionId) -> Result<Option<F
             "the bound Codex conversation",
         ));
     }
-    item(&payload["item"], payload.get("turn_id"))
+    Ok(
+        item(&payload["item"], payload.get("turn_id"))?.map(|fact| Fact {
+            completed_unix_ms: recorded_at(&value),
+            ..fact
+        }),
+    )
 }
 pub fn notification(value: &Value, conversation: &ProviderSessionId) -> Result<Option<Fact>> {
     if value.get("method").and_then(Value::as_str) != Some("item/completed") {
@@ -157,6 +162,8 @@ fn item(value: &Value, turn: Option<&Value>) -> Result<Option<Fact>> {
         tool,
         target,
         outcome,
+        // The live notification carries no record time; the rollout line does.
+        completed_unix_ms: None,
     }))
 }
 fn changed_paths(value: &Value) -> Target {

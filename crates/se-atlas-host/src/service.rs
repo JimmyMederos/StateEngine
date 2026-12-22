@@ -8,6 +8,7 @@
 //! thread; queries open read-only connections and never write.
 #![forbid(unsafe_code)]
 
+mod authorship;
 mod dirty;
 mod engine;
 mod error;
@@ -23,6 +24,8 @@ mod settle;
 mod watch;
 pub(crate) mod wire;
 
+pub(crate) use authorship::RecentEdit;
+pub(crate) use error::report;
 pub use filter::{Reported, classify};
 pub(crate) use read::HookEdit;
 pub use read::{HookRead, RecordCheck, STARTING};

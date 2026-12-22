@@ -29,6 +29,12 @@ impl Successful {
             _ => &[],
         }
     }
+    pub fn agent(&self) -> &se_types::AgentId {
+        &self.0.agent
+    }
+    pub fn completed_unix_ms(&self) -> Option<i64> {
+        self.0.completed_unix_ms
+    }
     pub fn key(&self) -> Result<RecordKey> {
         let id = (
             &self.0.session,

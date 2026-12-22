@@ -261,6 +261,24 @@ impl ChangeBaseline {
         }
     }
 }
+/// Unix milliseconds of a provider's `YYYY-MM-DDTHH:MM:SS[.fraction]Z`
+/// record time, or `None` for any other spelling.
+pub fn utc_millis(text: &str) -> Option<i64> {
+    let text = text.strip_suffix('Z')?;
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    if whole.len() != "YYYY-MM-DDTHH:MM:SS".len()
+        || fraction.is_empty()
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let millis = fraction
+        .bytes()
+        .chain(std::iter::repeat(b'0'))
+        .take(3)
+        .fold(0, |sum, digit| sum * 10 + i64::from(digit - b'0'));
+    iso_millis(whole)?.checked_add(millis)
+}
 /// `YYYY-MM-DD[THH:MM[:SS]][Z]`, read as UTC.
 fn iso_millis(text: &str) -> Option<i64> {
     let text = text.strip_suffix('Z').unwrap_or(text);
@@ -355,6 +373,31 @@ impl TryFrom<ScopeWire> for SearchScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_record_times_keep_their_milliseconds_or_refuse() {
+        let whole = utc_millis("2026-11-20T09:30:00Z");
+        assert_eq!(whole, Some(1_795_167_000_000));
+        assert_eq!(
+            utc_millis("2026-11-20T09:30:00.45Z"),
+            whole.map(|at| at + 450)
+        );
+        assert_eq!(
+            utc_millis("2026-11-20T09:30:00.4567Z"),
+            whole.map(|at| at + 456)
+        );
+        for other in [
+            "2026-11-20T09:30:00",
+            "2026-11-20T09:30:00+01:00",
+            "2026-11-20T09:30Z",
+            "2026-11-20T09:30:00.Z",
+            "2026-11-20T09:30:00.\u{0661}Z",
+            "Z",
+        ] {
+            assert_eq!(utc_millis(other), None, "{other}");
+        }
+    }
+
     #[test]
     fn absent_selector_filters_keep_the_pre_change_wire_shape()
     -> std::result::Result<(), Box<dyn std::error::Error>> {

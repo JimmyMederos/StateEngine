@@ -20,10 +20,11 @@
 //! ranges need not repeat intent targets: consumers may join known targets by ID.
 //! Parse explicit native paths/queries only; never infer edits from shell text.
 //!
-//! Atlas may use successful exact paths as activity. To assert authorship of the
-//! current content it must independently resolve that path within a registered
-//! root and match an observed content digest to the indexed digest. Without that
-//! witness, author remains unknown; opaque native revisions do not prove a match.
+//! Atlas may use successful exact paths as activity. To name the author of an
+//! indexed change it must independently resolve that path within a registered
+//! root and find exactly one change to it around `completed_unix_ms`, the
+//! provider's own completion time. Without that time or with rival evidence the
+//! author remains unknown; opaque native revisions do not prove a match.
 use super::Position;
 use se_store::{Provider, RecordId, SourceEvidence};
 use se_types::{AgentId, Result, SeError, SessionId};
@@ -125,6 +126,10 @@ pub struct Observation {
     pub tool: ToolName,
     pub target: Target,
     pub outcome: Outcome,
+    /// When the provider's own record says the call completed, in Unix
+    /// milliseconds. Capture may commit long after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_unix_ms: Option<i64>,
 }
 impl Observation {
     /// Call before committing each observation. CaptureRequest remains trusted
@@ -300,6 +305,7 @@ mod tests {
                 content_revision: None,
             }]),
             outcome: Outcome::Unknown(UnknownReason::Pending),
+            completed_unix_ms: None,
         };
         let check = |v: &Observation| {
             v.validate_binding(&session, &agent, Provider::Claude, source, &evidence)

@@ -168,18 +168,18 @@ fn feed_edit_change<R: Snapshot>(
         }
     };
     tool.validate_source(read, project)?;
-    let mut mentions = Vec::new();
+    let mut paths = Vec::new();
     if let Some(resolve) = &mut resolve {
         for path in tool.paths() {
-            if let Some(path) = resolve(path)? {
-                let target = MentionTarget::File(path);
-                if !mentions.contains(&target) {
-                    mentions.push(target);
-                }
+            if let Some(path) = resolve(path)?
+                && !paths.contains(&path)
+            {
+                paths.push(path);
             }
         }
     }
-    if !mentions.is_empty() {
+    if !paths.is_empty() {
+        let mentions = paths.iter().cloned().map(MentionTarget::File).collect();
         let record = FeedRecord {
             pointer: RecordPointer {
                 key: tool.key()?,
@@ -196,7 +196,22 @@ fn feed_edit_change<R: Snapshot>(
             mentions: bound_mentions(mentions),
         };
         record.validate()?;
+        // Captures from before the provider's time was kept prove no change.
+        let edited = tool
+            .completed_unix_ms()
+            .map(|completed_unix_ms| -> Result<_> {
+                Ok(CapturedEdit {
+                    project: project.clone(),
+                    agent: tool.agent().clone(),
+                    name: super::author_name(read, tool.agent())?,
+                    evidence: through.clone(),
+                    completed_unix_ms,
+                    paths,
+                })
+            })
+            .transpose()?;
         changes.push(RecordFeedChange::Upsert(record));
+        changes.extend(edited.map(RecordFeedChange::Edited));
     }
     Ok(())
 }

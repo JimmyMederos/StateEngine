@@ -85,7 +85,7 @@ impl Pending {
                 }
                 Ok(records::Fed::Indexing) => return self.back_off(pass, true),
                 Err(error) => {
-                    super::report("Code index record feed paused", &error);
+                    crate::service::report("Code index record feed paused", &error);
                     // A writer busy with its own batch is not a failed feed.
                     let summary = self.root.summary();
                     return self.back_off(pass, summary.is_ok_and(|s| records::busy(&s.state)));

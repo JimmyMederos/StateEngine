@@ -115,6 +115,8 @@ CREATE TABLE changes (
  PRIMARY KEY(generation,ordinal)
 ) STRICT;
 CREATE INDEX changes_file_generation ON changes(file_key,generation,ordinal);
+-- One row per witnessed generation, at its first change: a generation holds
+-- one file's changes. No row means nobody witnessed the edit.
 CREATE TABLE authors (
  generation INTEGER NOT NULL CHECK(generation>=0), ordinal INTEGER NOT NULL CHECK(ordinal>=0),
  resolved_at_generation INTEGER NOT NULL, hint_json TEXT NOT NULL CHECK(length(CAST(hint_json AS BLOB))<=2048),
