@@ -8,11 +8,12 @@ use se_core::{
     ops::delegate::{
         DelegateStartPlan, DelegateWorktreeReport, WorktreeChanges, WorktreeFile, WorktreeOutcome,
     },
+    project_row::{self, ProjectRow},
     store_error::store_error,
 };
 use se_repository::managed_worktree::{self as managed, Cleanup, ManagedWorktree, Settled};
-use se_store::{Admission, DelegateWorktree, EventBody, Snapshot};
-use se_types::{AgentId, ProjectId, Read, Result};
+use se_store::{Admission, DelegateWorktree, EventBody, ProjectionRecord, Snapshot};
+use se_types::{AgentId, ProjectId, Read, Result, SessionId};
 
 /// Managed worktrees live in the data home, never in the user's repository.
 const FOLDER: &str = "worktrees";
@@ -32,9 +33,9 @@ impl LaunchCoordinator {
         let (project, agent) = (plan.project.id.clone(), plan.agent_id.clone());
         let branch = format!("{}{}", se_store::DELEGATE_BRANCH_PREFIX, plan.name);
         self.on_pool(deadline, move || {
-            let base_sha = managed::head_commit(&root).map_err(refusal)?;
             let home = se_proc::canonicalize_path(&home)
                 .map_err(|cause| error("data home for delegate worktrees", cause))?;
+            let base_sha = managed::head_commit(&root, &home).map_err(refusal)?;
             Ok(Some(DelegateWorktree {
                 path: NativePath::from_local(
                     home.join(FOLDER)
@@ -142,17 +143,28 @@ impl LaunchCoordinator {
                 "delegated worker",
                 se_core::scope::COMMITTED_READ_RECOVERY,
             )?;
-            match control.latest_session {
-                Read::Absent { .. } => Ok(control.retired),
-                Read::Present { .. } => Ok(true),
-                Read::Unreadable { source, reason, .. } => {
-                    Err(se_core::scope::unreadable(&source, &reason))
-                }
-                Read::Unknown { what } => Err(se_core::scope::unreadable(
-                    "delegated worker session",
-                    &what,
-                )),
-            }
+            Ok(control.retired || newest_session(control.latest_session)?.is_some())
+        })
+        .await
+    }
+
+    /// The worker's newest session as the store has it now, in any state.
+    pub(in crate::process) async fn latest_session(
+        &self,
+        project: &ProjectId,
+        agent: &AgentId,
+        deadline: &Deadline,
+    ) -> Result<Option<SessionId>> {
+        let target = agent.clone();
+        self.read_as_owner(project, deadline, move |cx| {
+            let control = se_core::scope::require_present(
+                cx.read
+                    .control_target(target)
+                    .map_err(|cause| store_error(&cause))?,
+                "delegated worker",
+                se_core::scope::COMMITTED_READ_RECOVERY,
+            )?;
+            newest_session(control.latest_session)
         })
         .await
     }
@@ -186,22 +198,12 @@ impl LaunchCoordinator {
             let Some(worktree) = spec.worktree else {
                 return Ok(None);
             };
-            let project = se_core::scope::require_present(
-                cx.read
-                    .project(project_id)
-                    .map_err(|cause| store_error(&cause))?,
-                "delegation project",
-                se_core::scope::COMMITTED_READ_RECOVERY,
-            )?;
-            let root = match project.current.body {
-                EventBody::ProjectRegistered { roots, .. }
-                | EventBody::ProjectUpdated { roots, .. } => {
-                    roots.into_iter().next().map(|root| root.path)
-                }
-                EventBody::ProjectMoved { to, .. } => Some(to.path),
-                _ => None,
+            let root = match project_row::current(cx.read, project_id, "delegation project")? {
+                ProjectRow::Repository { roots, .. } => roots.into_iter().next(),
+                ProjectRow::CoordinationHome { .. } | ProjectRow::Removed { .. } => None,
             }
-            .ok_or_else(|| se_core::scope::missing_project_root("delegation project"))?;
+            .ok_or_else(|| se_core::scope::missing_project_root("delegation project"))?
+            .path;
             let managed = ManagedWorktree {
                 root: root.to_local()?,
                 path: worktree.path.to_local()?,
@@ -224,6 +226,30 @@ impl LaunchCoordinator {
         let admission: Admission = self.owner_project_admission(project);
         self.store.read(admission, deadline, work).await
     }
+}
+
+/// A session that cannot be read is never taken for no session.
+fn newest_session(latest: Read<ProjectionRecord>) -> Result<Option<SessionId>> {
+    const SUBJECT: &str = "delegated worker session";
+    let head = match latest {
+        Read::Absent { .. } => return Ok(None),
+        Read::Present { value } => value.current.body,
+        Read::Unreadable { source, reason, .. } => {
+            return Err(se_core::scope::unreadable(&source, &reason));
+        }
+        Read::Unknown { what } => return Err(se_core::scope::unreadable(SUBJECT, &what)),
+    };
+    let (EventBody::SessionPrepared { session, .. }
+    | EventBody::SessionActivated { session, .. }
+    | EventBody::SessionEnded { session, .. }
+    | EventBody::SessionRevoked { session, .. }) = head
+    else {
+        return Err(se_core::scope::unreadable(
+            SUBJECT,
+            "its newest record is not a session event",
+        ));
+    };
+    Ok(Some(session))
 }
 
 fn refusal(refused: managed::Refusal) -> se_types::SeError {

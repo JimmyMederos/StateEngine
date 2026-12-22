@@ -103,10 +103,16 @@ fn a_worktree_outside_the_delegate_branches_or_without_a_commit_is_refused() -> 
     let f = Fixture::new()?;
     let (mut store, lease) = f.direct()?;
     let commit = "0f".repeat(20);
+    let long = format!("se/delegate/{}", "a".repeat(65));
     for (branch, base) in [
         ("main", commit.as_str()),
         ("se/delegate/", &commit),
         ("se/delegate/a/b", &commit),
+        ("se/delegate/.", &commit),
+        ("se/delegate/..", &commit),
+        ("se/delegate/a\\b", &commit),
+        ("se/delegate/a\u{7}", &commit),
+        (&long, &commit),
         ("se/delegate/helper", "HEAD"),
         ("se/delegate/helper", &commit[..12]),
     ] {

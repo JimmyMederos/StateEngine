@@ -8,7 +8,7 @@
 use crate::{
     Flight, Reservations,
     backend::{describe, open_repository},
-    worktree::remove_worktree,
+    worktree::{record::prune_partial_record, remove_worktree},
     worktree_types::{WorktreeRemoveError, format_dir_op_err},
 };
 use git2::{
@@ -27,6 +27,9 @@ use std::{
 pub const MAX_LISTED_FILES: usize = 10;
 /// Files larger than this are listed without line counts.
 const MAX_COUNTED_FILE_BYTES: i64 = 512 * 1024;
+/// Every managed branch is below this name, as its registration requires.
+const BRANCH_PREFIX: &str = "se/delegate/";
+const MAX_NAME_BYTES: usize = 64;
 
 /// Creations and settlements in flight, by worktree path. A caller's deadline
 /// ends its wait, not the work, so a second caller is refused meanwhile.
@@ -115,9 +118,11 @@ pub enum Cleanup {
     Never,
 }
 
-/// The commit a worktree for `root` would start at. Reads only.
-pub fn head_commit(root: &Path) -> Result<String, Refusal> {
+/// The commit a worktree for `root`, kept below the data home `home`, would
+/// start at. Reads only, and refuses what [`create`] would refuse about either.
+pub fn head_commit(root: &Path, home: &Path) -> Result<String, Refusal> {
     let repository = open_top(root)?;
+    refuse_inside(&repository, home)?;
     let head = match repository.head() {
         Ok(head) => head,
         Err(error) if matches!(error.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
@@ -160,7 +165,11 @@ pub fn create(home: &Path, wanted: &ManagedWorktree, deadline: Instant) -> Resul
     let made = repository
         .worktree(name, &wanted.path, Some(&options))
         .map_err(|error| error.message().to_owned())
-        .and_then(|_| open_managed(&repository, wanted).map(|_| ()))
+        .and_then(|_| {
+            open_managed(&repository, wanted)?
+                .map(|_| ())
+                .ok_or_else(|| "worktree folder was not created".to_owned())
+        })
         .and_then(|()| {
             if Instant::now() < deadline {
                 Ok(())
@@ -224,10 +233,12 @@ fn settle_reserved(
                         note: drop_branch(&repository, recorded).err(),
                     });
                 }
-                // The folder is gone and only Git's record of it is left.
+                // The folder is gone and only Git's record of it is left, so
+                // the unchanged branch has nothing more to protect.
                 Err(error @ WorktreeRemoveError::PruneFailed { .. }) => {
+                    let branch = drop_branch(&repository, recorded);
                     return Ok(Settled::Cleaned {
-                        note: Some(error.summary()),
+                        note: both(Err(error.summary()), branch).err(),
                     });
                 }
                 Err(error) => reasons.push(format!("cleanup was refused: {}", error.summary())),
@@ -246,10 +257,13 @@ fn settle_absent(
 ) -> Result<Settled, String> {
     let name = admin_name(recorded).map_err(|refusal| refusal.reason)?;
     if registered(repository, name)? {
-        return Err(
-            "the worktree folder is gone but Git still lists it, so its changes cannot be read; its branch was kept"
-                .into(),
-        );
+        let branch = match branch_tip(repository, &recorded.branch)? {
+            Some(_) => "its branch was kept",
+            None => "its branch is gone too",
+        };
+        return Err(format!(
+            "the worktree folder is gone but Git still lists it, so its changes cannot be read; {branch}"
+        ));
     }
     match (branch_tip(repository, &recorded.branch)?, cleanup) {
         (None, _) => Ok(Settled::Gone { note: None }),
@@ -423,14 +437,20 @@ fn real(path: &Path) -> Result<PathBuf, Refusal> {
         .map_err(|error| Refusal::failed(&format!("cannot resolve {}", path.display()), error))
 }
 
-/// Git's own name for the worktree: the last part of its branch.
+/// Git's own name for the worktree: its branch below [`BRANCH_PREFIX`]. It
+/// also names a folder in Git's metadata, so it is one plain path part.
 fn admin_name(worktree: &ManagedWorktree) -> Result<&str, Refusal> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
     worktree
         .branch
-        .rsplit('/')
-        .next()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| Refusal::failed("worktree branch", "it has no name"))
+        .strip_prefix(BRANCH_PREFIX)
+        .filter(|name| (1..=MAX_NAME_BYTES).contains(&name.len()) && name.bytes().all(plain))
+        .ok_or_else(|| {
+            Refusal::failed(
+                "worktree branch",
+                "it must be se/delegate/ and 1 to 64 ASCII letters, digits, hyphens or underscores",
+            )
+        })
 }
 
 /// A worktree inside the repository would show up in the user's own status.
@@ -624,21 +644,24 @@ fn drop_branch(repository: &Repository, recorded: &ManagedWorktree) -> Result<()
 
 /// Take back a creation no agent ever ran in. Only here is an incomplete
 /// checkout removed by force, and the link, mount and nested-repository guard
-/// still applies.
+/// still applies. The branch is tried even when the folder or record stays.
 fn undo(repository: &Repository, wanted: &ManagedWorktree, name: &str) -> Result<(), String> {
-    match remove_worktree(&wanted.path, true) {
-        Ok(_) => {}
+    let folder = match remove_worktree(&wanted.path, true) {
+        Ok(_) => Ok(()),
         Err(WorktreeRemoveError::Absent { .. }) => {
-            let admin = repository.commondir().join("worktrees").join(name);
-            match std::fs::remove_dir(&admin) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("{}: {error}", admin.display())),
-            }
+            prune_partial_record(repository.commondir(), name, &wanted.path)
         }
-        Err(error) => return Err(error.summary()),
+        Err(error) => Err(error.summary()),
+    };
+    both(folder, drop_branch(repository, wanted))
+}
+
+/// Two independent steps' outcome, naming every one that failed.
+fn both(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+        (first, second) => first.and(second),
     }
-    drop_branch(repository, wanted)
 }
 
 fn reserve(worktree: &ManagedWorktree) -> Result<Flight, String> {
@@ -648,3 +671,6 @@ fn reserve(worktree: &ManagedWorktree) -> Result<Flight, String> {
         "an earlier creation or cleanup of this worktree is still running",
     )
 }
+
+#[cfg(test)]
+mod tests;

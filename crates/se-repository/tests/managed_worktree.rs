@@ -37,7 +37,7 @@ impl Case {
         let wanted = ManagedWorktree {
             path: home.join("worktrees").join("project").join("agent"),
             branch: "se/delegate/tmp-helper-0a1b2c3d".into(),
-            base: head_commit(&root).map_err(|refusal| refusal.reason)?,
+            base: head_commit(&root, &home).map_err(|refusal| refusal.reason)?,
             root,
         };
         Ok(Self { dir, home, wanted })
@@ -129,6 +129,28 @@ fn a_removal_cut_short_before_its_branch_is_finished_by_the_next_settlement() ->
     assert!(case.branch()?.is_some());
     assert_eq!(case.settle()?, Settled::Gone { note: None });
     assert!(case.branch()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_registry_shared_with_other_cleanups_never_costs_a_branch() -> TestResult {
+    let case = Case::made("shared")?;
+    let mut second = case.wanted.clone();
+    second.path.set_file_name("second");
+    second.branch = "se/delegate/tmp-second-4e5f6a7b".into();
+    create(&case.home, &second, soon()).map_err(|refusal| refusal.reason)?;
+    assert_eq!(case.settle()?, Settled::Cleaned { note: None });
+    assert!(case.branch()?.is_none() && exists(&second)?);
+
+    let registry = case.wanted.root.join(".git").join("worktrees");
+    let held = se_native_path::dir_ops::DirHandle::open_root(&registry)
+        .map_err(|error| format!("{error:?}"))?;
+    let settled = settle(&second, Cleanup::IfUntouched, soon())?;
+    assert_eq!(settled, Settled::Cleaned { note: None });
+    drop(held);
+    let repository = Repository::open(&case.wanted.root)?;
+    let branch = repository.find_branch(&second.branch, git2::BranchType::Local);
+    assert!(branch.is_err() && !second.path.exists());
     Ok(())
 }
 
@@ -255,7 +277,11 @@ fn roots_that_cannot_hold_an_isolated_worktree_are_refused() -> TestResult {
     let case = Case::new("roots")?;
     let plain = case.dir.join("plain");
     fs::create_dir(&plain)?;
-    let refusal = |root: &Path| head_commit(root).err().map(|refusal| refusal.reason);
+    let refusal = |root: &Path| {
+        head_commit(root, &case.home)
+            .err()
+            .map(|refusal| refusal.reason)
+    };
     assert!(refusal(&plain).is_some_and(|reason| reason.contains("not a Git repository")));
     Repository::init(&plain)?;
     assert!(refusal(&plain).is_some_and(|reason| reason.contains("no commit yet")));
@@ -267,6 +293,8 @@ fn roots_that_cannot_hold_an_isolated_worktree_are_refused() -> TestResult {
     nested.path = below.join("worktrees").join("p").join("a");
     let refused = create(&below, &nested, soon()).err().ok_or("nested")?;
     assert!(refused.reason.contains("inside the project's repository"));
+    let early = head_commit(&case.wanted.root, &below).err();
+    assert_eq!(early, Some(refused), "planning must refuse it too");
     let mut escaping = case.wanted.clone();
     escaping.path = case.home.join("..").join("escaped");
     assert!(create(&case.home, &escaping, soon()).is_err());
@@ -297,7 +325,7 @@ fn a_repository_with_a_tracked_link_is_kept_with_the_guards_reason() -> TestResu
     std::os::unix::fs::symlink("README.md", case.wanted.root.join("LINK.md"))?;
     commit(&Repository::open(&case.wanted.root)?, "HEAD")?;
     let mut wanted = case.wanted.clone();
-    wanted.base = head_commit(&wanted.root).map_err(|refusal| refusal.reason)?;
+    wanted.base = head_commit(&wanted.root, &case.home).map_err(|refusal| refusal.reason)?;
     create(&case.home, &wanted, soon()).map_err(|refusal| refusal.reason)?;
     match settle(&wanted, Cleanup::IfUntouched, soon())? {
         Settled::Kept { reasons, .. } => {

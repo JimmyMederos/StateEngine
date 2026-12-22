@@ -514,9 +514,11 @@ impl LaunchCoordinator {
                 format!("expired ephemeral agent {agent} still has live or unresolved work"),
             ));
         }
+        // The worker may have started a session since the sweep listed it.
+        let latest_session = self.latest_session(project, &agent, deadline).await?;
         // Expiry alone is silent, but a worktree must never be left unreported.
         if self.has_worktree(project, &agent, deadline).await?
-            && let Some(session) = &child.latest_session
+            && let Some(session) = &latest_session
             && self
                 .finish_ended_one_shot(
                     project,
@@ -556,7 +558,7 @@ impl LaunchCoordinator {
                     kernel,
                     agent,
                     RetirementReason::Expired,
-                    child.latest_session,
+                    latest_session,
                     cx,
                 )
             })

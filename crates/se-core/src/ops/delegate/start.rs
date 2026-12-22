@@ -292,7 +292,7 @@ fn new_launch(
 /// sandboxed profile that may write `.git` would reach every other worktree's
 /// metadata too. The host never grants that; it refuses before anything exists.
 /// Full bypass has no sandbox to widen, and configuration never pairs the two.
-fn require_worktree_profile(configuration: &ConfigFile, named_profile: &str) -> Result<()> {
+pub fn require_worktree_profile(configuration: &ConfigFile, named_profile: &str) -> Result<()> {
     let git_write = configuration
         .profiles
         .get(named_profile)

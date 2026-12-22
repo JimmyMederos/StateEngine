@@ -1,6 +1,8 @@
 //! Safe linked Git worktree removal with a non-following link/junction/mount guard.
+pub(crate) mod record;
+
 pub use crate::worktree_guard::parse_linux_mountinfo;
-use crate::worktree_guard::{prune_verified_admin_dir, remove_tree_no_follow, scan_tree_for_links};
+use crate::worktree_guard::{remove_tree_no_follow, scan_tree_for_links};
 use crate::worktree_types::{VerifiedWorktree, format_dir_op_err, late_prune_err};
 pub use crate::worktree_types::{WorktreeRemoveError, WorktreeRemoveReport};
 use git2::{Repository, RepositoryOpenFlags, StatusOptions, WorktreeLockStatus};
@@ -28,8 +30,14 @@ pub fn remove_worktree(
     let dir_identities = scan_tree_for_links(&verified)?;
     remove_tree_no_follow(&verified, &dir_identities)?;
     verify_gone(&verified)?;
-    prune_verified_admin_dir(&verified)
-        .map_err(|err| late_prune_err(&verified.worktree_name, err))?;
+    record::prune_admin_dir(&record::AdminDir {
+        registry: &verified.worktrees_parent,
+        name: &verified.worktree_name,
+        id: verified.admin_dir_id,
+        path: &verified.admin_dir,
+        worktree: &verified.canonical_root,
+    })
+    .map_err(|err| late_prune_err(&verified.worktree_name, err))?;
     let VerifiedWorktree {
         canonical_root,
         common_dir,
@@ -37,8 +45,13 @@ pub fn remove_worktree(
         worktree_name,
         ..
     } = verified;
-    drop(worktrees_parent);
-    drop_empty_registry(&common_dir, &worktree_name)?;
+    if let Err(reason) = record::drop_empty_registry(&common_dir, worktrees_parent) {
+        return Err(WorktreeRemoveError::PruneFailed {
+            worktree_name,
+            reason,
+            locked_path: None,
+        });
+    }
     Ok(WorktreeRemoveReport {
         path: canonical_root,
         worktree_name,
@@ -46,28 +59,6 @@ pub fn remove_worktree(
         forced: force,
         pruned: true,
     })
-}
-
-/// Remove `<common_dir>/worktrees` with its last entry, as Git does: a
-/// leftover empty folder still marks the clone as sharing its metadata.
-fn drop_empty_registry(common_dir: &Path, worktree_name: &str) -> Result<(), WorktreeRemoveError> {
-    let registry = common_dir.join("worktrees");
-    match std::fs::remove_dir(&registry) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(WorktreeRemoveError::PruneFailed {
-            worktree_name: worktree_name.to_owned(),
-            reason: format!("cannot remove the empty {}: {err}", registry.display()),
-            locked_path: None,
-        }),
-    }
 }
 
 /// Open `path` without following a final symlink or Windows reparse point,

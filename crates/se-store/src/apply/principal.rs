@@ -115,12 +115,18 @@ pub(super) fn register(
 }
 
 /// Cleanup acts on this record alone, so it may only ever name a branch the
-/// host makes for temporary agents and a complete commit ID.
+/// host makes for temporary agents and a complete commit ID. The name is also a
+/// folder in Git's metadata, so it is one plain path part.
 fn check_worktree(worktree: &DelegateWorktree) -> StoreResult<()> {
     let named = worktree
         .branch
         .strip_prefix(DELEGATE_BRANCH_PREFIX)
-        .is_some_and(|name| !name.is_empty() && name.len() <= 64 && !name.contains('/'));
+        .is_some_and(|name| {
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        });
     let commit = matches!(worktree.base_sha.len(), 40 | 64)
         && worktree.base_sha.bytes().all(|b| b.is_ascii_hexdigit());
     if !named || !commit {

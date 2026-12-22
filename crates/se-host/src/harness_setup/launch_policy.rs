@@ -88,8 +88,9 @@ pub(crate) fn verify_launch_config_unchanged(
 }
 
 /// Refuse worker creation at writer enqueue if live configuration revoked
-/// delegation policy, lowered `max_preset`, or broadened the worker's profile
-/// past its anchor's Owner-approved permissions.
+/// delegation policy, lowered `max_preset`, granted Git writes to a worker that
+/// gets its own worktree, or broadened the worker's profile past its anchor's
+/// Owner-approved permissions.
 pub(crate) fn verify_delegate_create_config(
     plan: &se_core::ops::delegate::DelegateStartPlan,
     actor: &se_store::Actor,
@@ -97,6 +98,9 @@ pub(crate) fn verify_delegate_create_config(
 ) -> Result<()> {
     let provider: se_config::config_policy::Provider = plan.stored_provider.into();
     let live_resolved = live.resolve_profile(&plan.named_profile, provider, true)?;
+    if plan.worktree {
+        se_core::ops::delegate::require_worktree_profile(live, &plan.named_profile)?;
+    }
     if plan.remote.is_some() || !matches!(actor, se_store::Actor::Human(_)) {
         live.require_within_max_preset(live_resolved.preset, "delegate.start")?;
     }
@@ -288,66 +292,77 @@ mod pinned_permission_tests {
         cfg
     }
 
+    const REVISION: Revision = Revision {
+        value: std::num::NonZeroU64::MIN,
+    };
+
+    /// A reviewed remote launch of the worker, as planned from one config.
+    struct Planned {
+        profile: Profile,
+        resolved: se_config::config_policy::ResolvedProfile,
+        review: se_types::remote::LaunchReview,
+    }
+
+    impl Planned {
+        fn new(cfg: &ConfigFile) -> Result<Self> {
+            let profile = worker_profile();
+            Ok(Self {
+                resolved: cfg.resolve_profile("worker", profile.provider.into(), true)?,
+                review: se_core::remote::launch_review(cfg, REVISION, &profile)?,
+                profile,
+            })
+        }
+
+        fn snapshot(&self) -> PlannedLaunchSnapshot<'_> {
+            PlannedLaunchSnapshot {
+                profile: &self.profile,
+                detach: true,
+                resolved: &self.resolved,
+                git_write: false,
+                reviewed: ReviewCheck::Direct {
+                    revision: Some(REVISION),
+                    review: &self.review,
+                },
+                delegation: DelegationCheck::Remote,
+                is_remote: true,
+            }
+        }
+    }
+
+    /// The default preset with one setting changed.
+    fn default_with(change: impl FnOnce(&mut ConfigProfile)) -> ConfigProfile {
+        let mut profile = ConfigProfile::for_preset(Preset::Default);
+        change(&mut profile);
+        profile
+    }
+
+    /// `cfg` with one profile replaced, as a live reload would leave it.
+    fn reloaded(cfg: &ConfigFile, name: &str, profile: ConfigProfile) -> ConfigFile {
+        let mut live = cfg.clone();
+        live.profiles.insert(name.into(), profile);
+        live
+    }
+
     #[test]
     fn launch_preparation_pins_permissions_preserves_captain_and_bounds_workers() -> Result<()> {
         let planned_cfg = base_config();
-        let profile = worker_profile();
-        let resolved = planned_cfg.resolve_profile("worker", profile.provider.into(), true)?;
-        let revision = Revision {
-            value: std::num::NonZeroU64::MIN,
-        };
-        let review = se_core::remote::launch_review(&planned_cfg, revision, &profile)?;
-        let snapshot = PlannedLaunchSnapshot {
-            profile: &profile,
-            detach: true,
-            resolved: &resolved,
-            git_write: false,
-            reviewed: ReviewCheck::Direct {
-                revision: Some(revision),
-                review: &review,
-            },
-            delegation: DelegationCheck::Remote,
-            is_remote: true,
-        };
+        let planned = Planned::new(&planned_cfg)?;
+        let resolved = &planned.resolved;
+        let snapshot = planned.snapshot();
         check_launch_config_unchanged(&snapshot, &planned_cfg)?;
-        let perms = crate::process::launch_util::launch_permissions_for(&resolved, true);
-        assert_eq!(
-            (
-                perms.preset,
-                perms.network,
-                perms.approval,
-                resolved.sandbox
-            ),
-            (
-                Preset::Default,
-                false,
-                ApprovalMode::NonInteractive,
-                EffectiveSandbox::WorkspaceWrite,
-            )
-        );
+        let perms = crate::process::launch_util::launch_permissions_for(resolved, true);
+        assert_eq!((perms.preset, perms.network), (Preset::Default, false));
+        assert_eq!(perms.approval, ApprovalMode::NonInteractive);
+        assert_eq!(resolved.sandbox, EffectiveSandbox::WorkspaceWrite);
         for broaden in [
-            ConfigProfile {
-                network: true,
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-            ConfigProfile {
-                preset: Some(Preset::Full),
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-            ConfigProfile {
-                git_write: true,
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
+            default_with(|p| p.network = true),
+            default_with(|p| p.preset = Some(Preset::Full)),
+            default_with(|p| p.git_write = true),
             ConfigProfile::for_preset(Preset::Full),
         ] {
-            let mut drifted = planned_cfg.clone();
-            drifted.profiles.insert("worker".into(), broaden);
-            let err = check_launch_config_unchanged(&snapshot, &drifted)
-                .err()
-                .ok_or_else(|| {
-                    se_core::scope::unreadable("config drift", "config drift must refuse")
-                })?;
-            assert!(matches!(err.body.detail(), Detail::StateConflict(_)));
+            let drifted = reloaded(&planned_cfg, "worker", broaden);
+            let refused = check_launch_config_unchanged(&snapshot, &drifted).err();
+            assert!(refused.is_some_and(|e| matches!(e.body.detail(), Detail::StateConflict(_))));
         }
         let mut revoked_allow = planned_cfg.clone();
         revoked_allow.delegation.remote_allow.clear();
@@ -361,24 +376,8 @@ mod pinned_permission_tests {
     #[test]
     fn captain_owner_seat_and_remote_worker_policy_bounds() -> Result<()> {
         let planned_cfg = base_config();
-        let profile = worker_profile();
-        let resolved = planned_cfg.resolve_profile("worker", profile.provider.into(), true)?;
-        let revision = Revision {
-            value: std::num::NonZeroU64::MIN,
-        };
-        let review = se_core::remote::launch_review(&planned_cfg, revision, &profile)?;
-        let snapshot = PlannedLaunchSnapshot {
-            profile: &profile,
-            detach: true,
-            resolved: &resolved,
-            git_write: false,
-            reviewed: ReviewCheck::Direct {
-                revision: Some(revision),
-                review: &review,
-            },
-            delegation: DelegationCheck::Remote,
-            is_remote: true,
-        };
+        let planned = Planned::new(&planned_cfg)?;
+        let (profile, review) = (&planned.profile, &planned.review);
         // Captain OwnerSeat exception succeeds without [delegation].allow and refuses on revoke.
         let mut cap_cfg = planned_cfg.clone();
         cap_cfg.delegation.allow.clear();
@@ -387,79 +386,106 @@ mod pinned_permission_tests {
             reviewed: ReviewCheck::None,
             delegation: DelegationCheck::OwnerSeat,
             is_remote: false,
-            ..snapshot
+            ..planned.snapshot()
         };
         check_launch_config_unchanged(&captain_snap, &cap_cfg)?;
         cap_cfg.delegation.allow_captain_owner_profiles = false;
         assert!(check_launch_config_unchanged(&captain_snap, &cap_cfg).is_err());
 
         // Remote delegated worker must stay within anchor's live & reviewed permissions.
-        let mut anchor_cfg = planned_cfg.clone();
-        anchor_cfg.profiles.insert(
-            "anchor".into(),
-            ConfigProfile {
-                network: true,
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-        );
+        let networked = || default_with(|p| p.network = true);
+        let anchor_cfg = reloaded(&planned_cfg, "anchor", networked());
         let anchor_profile = Profile {
             named_profile: "anchor".into(),
             ..profile.clone()
         };
-        let anchor_review = se_core::remote::launch_review(&anchor_cfg, revision, &anchor_profile)?;
-        let worker_snap = PlannedLaunchSnapshot {
-            reviewed: ReviewCheck::Worker {
-                revision: Some(revision),
-                anchor_profile: Some(&anchor_profile),
-                anchor: &anchor_review,
-                worker: Some(&review),
-            },
-            ..snapshot
+        let anchor_review = se_core::remote::launch_review(&anchor_cfg, REVISION, &anchor_profile)?;
+        let worker_launch = |worker, live: &ConfigFile| {
+            let worker_snap = PlannedLaunchSnapshot {
+                reviewed: ReviewCheck::Worker {
+                    revision: Some(REVISION),
+                    anchor_profile: Some(&anchor_profile),
+                    anchor: &anchor_review,
+                    worker,
+                },
+                ..planned.snapshot()
+            };
+            check_launch_config_unchanged(&worker_snap, live)
         };
-        check_launch_config_unchanged(&worker_snap, &anchor_cfg)?;
-        // Narrowing only the anchor's network permission on disk must refuse at both fences even if worker is unchanged.
-        let mut narrowed_anchor = anchor_cfg.clone();
-        narrowed_anchor
-            .profiles
-            .insert("anchor".into(), ConfigProfile::for_preset(Preset::Default));
-        assert!(check_launch_config_unchanged(&worker_snap, &narrowed_anchor).is_err());
-        check_remote_worker_create_config(
-            &profile,
-            &anchor_profile,
-            &anchor_review,
-            Some(review.access),
-            &anchor_cfg,
-        )?;
-        assert!(
+        let worker_create = |live: &ConfigFile| {
+            let access = Some(review.access);
             check_remote_worker_create_config(
-                &profile,
+                profile,
                 &anchor_profile,
                 &anchor_review,
-                Some(review.access),
-                &narrowed_anchor,
+                access,
+                live,
             )
-            .is_err()
-        );
-        // Broadening the worker's network permission must also refuse.
-        let mut net_worker = anchor_cfg.clone();
-        net_worker.profiles.insert(
-            "worker".into(),
-            ConfigProfile {
-                network: true,
-                ..ConfigProfile::for_preset(Preset::Default)
-            },
-        );
-        assert!(check_launch_config_unchanged(&worker_snap, &net_worker).is_err());
-        let missing_worker = PlannedLaunchSnapshot {
-            reviewed: ReviewCheck::Worker {
-                revision: Some(revision),
-                anchor_profile: Some(&anchor_profile),
-                anchor: &anchor_review,
-                worker: None,
-            },
-            ..snapshot
         };
-        assert!(check_launch_config_unchanged(&missing_worker, &anchor_cfg).is_err());
+        worker_launch(Some(review), &anchor_cfg)?;
+        // Narrowing only the anchor's network permission on disk must refuse at both fences even if worker is unchanged.
+        let narrowed = ConfigProfile::for_preset(Preset::Default);
+        let narrowed_anchor = reloaded(&anchor_cfg, "anchor", narrowed);
+        assert!(worker_launch(Some(review), &narrowed_anchor).is_err());
+        worker_create(&anchor_cfg)?;
+        assert!(worker_create(&narrowed_anchor).is_err());
+        // Broadening the worker's network permission must also refuse.
+        let net_worker = reloaded(&anchor_cfg, "worker", networked());
+        assert!(worker_launch(Some(review), &net_worker).is_err());
+        assert!(worker_launch(None, &anchor_cfg).is_err());
         Ok(())
+    }
+
+    fn worktree_plan() -> Result<se_core::ops::delegate::DelegateStartPlan> {
+        let at = 1_700_000_000_000;
+        let owner = se_types::HumanId::from_parts(at, [2; 10])?;
+        Ok(se_core::ops::delegate::DelegateStartPlan {
+            project: se_types::Named {
+                id: se_types::ProjectId::from_parts(at, [1; 10])?,
+                name: "demo".into(),
+            },
+            creator: se_store::Actor::Human(owner.clone()),
+            owner,
+            cwd: se_types::NativePath::from_local(std::env::temp_dir())?,
+            agent_id: se_types::AgentId::from_parts(at, [3; 10])?,
+            name: "tmp-helper-0a1b2c3d".into(),
+            role: "helper".into(),
+            provider: se_types::Provider::Claude,
+            stored_provider: Provider::Claude,
+            harness: None,
+            model: None,
+            named_profile: "worker".into(),
+            permission: PermissionProfile::WorkspaceWrite,
+            ephemeral: se_store::EphemeralSpec {
+                one_shot: true,
+                ttl_seconds: 600,
+                worktree: None,
+            },
+            worktree: true,
+            max_active_per_parent: 4,
+            max_depth: 1,
+            parent_profile: None,
+            composed_task: "work".into(),
+            handoff_included: false,
+            idempotency_key: se_types::IdempotencyKey::new("worktree-fence")?,
+            normalized_intent: Default::default(),
+            existing_agent: None,
+            remote: None,
+        })
+    }
+
+    #[test]
+    fn a_worktree_worker_is_refused_once_its_profile_gains_git_writes() -> Result<()> {
+        let mut plan = worktree_plan()?;
+        verify_delegate_create_config(&plan, &plan.creator, &base_config())?;
+        let git_write = default_with(|p| p.git_write = true);
+        let live = reloaded(&base_config(), "worker", git_write);
+        let refused = verify_delegate_create_config(&plan, &plan.creator, &live).err();
+        assert!(refused.is_some_and(|error| {
+            matches!(error.body.detail(), Detail::ConfigurationInvalid(found) if found.reason.contains("git_write"))
+        }));
+        // Without a worktree the same profile is an ordinary choice.
+        plan.worktree = false;
+        verify_delegate_create_config(&plan, &plan.creator, &live)
     }
 }

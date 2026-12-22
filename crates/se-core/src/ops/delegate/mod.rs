@@ -14,7 +14,10 @@ pub use proof::{DelegateWorktreeReport, WorktreeChanges, WorktreeFile, WorktreeO
 pub(crate) use start::{
     RemoteRequest, Requester, plan_worker, principal_is_ephemeral, require_delegate_authority,
 };
-pub use start::{committed_worker, create_ephemeral_batch, enforce_active_child_cap, plan_start};
+pub use start::{
+    committed_worker, create_ephemeral_batch, enforce_active_child_cap, plan_start,
+    require_worktree_profile,
+};
 
 use crate::{
     commit::{Cx, OpStep},

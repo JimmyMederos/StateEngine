@@ -25,6 +25,8 @@ use std::{
 
 const MAX_LABEL_BYTES: usize = 200;
 const MAX_REASON_BYTES: usize = 400;
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_FILES: usize = 10;
 const MAX_TOOL_NAMES: usize = 6;
 const TOOL_RECORDS: NonZeroU32 = NonZeroU32::MIN.saturating_add(255);
 const TOOL_BYTES: NonZeroU32 = NonZeroU32::MIN.saturating_add(256 * 1024 - 1);
@@ -135,7 +137,7 @@ impl DelegateWorktreeReport {
         if !changes.files.is_empty() {
             text.push_str("\nChanged files against the base commit:");
         }
-        for file in &changes.files {
+        for file in changes.files.iter().take(MAX_FILES) {
             text.push_str(&format!(
                 "\n  {} {}",
                 clip(&file.change, MAX_LABEL_BYTES),
@@ -145,8 +147,11 @@ impl DelegateWorktreeReport {
                 text.push_str(&format!(" (+{added} -{removed})"));
             }
         }
-        if changes.more_files > 0 {
-            text.push_str(&format!("\n  and {} more", changes.more_files));
+        let more_files = changes
+            .more_files
+            .saturating_add(changes.files.len().saturating_sub(MAX_FILES));
+        if more_files > 0 {
+            text.push_str(&format!("\n  and {more_files} more"));
         }
         let discard = changes.staged + changes.unstaged + changes.untracked + changes.ignored > 0;
         let review = self.command("git -C");
@@ -166,16 +171,18 @@ impl DelegateWorktreeReport {
     fn place(&self) -> String {
         format!(
             "Path: {}\nBranch: {}",
-            terminal::line(&self.path),
+            clip(&self.path, MAX_PATH_BYTES),
             clip(&self.branch, MAX_LABEL_BYTES)
         )
     }
 
-    /// A command on the worktree path, unless its spelling needed escaping and
-    /// a pasted copy would name another path.
+    /// A command on the worktree path, unless its spelling needed escaping or
+    /// shortening and a pasted copy would name another path.
     fn command(&self, prefix: &str) -> String {
         match AgentCommand::quoted_word(&self.path) {
-            Some(word) if terminal::line(&self.path) == self.path => format!("{prefix} {word}"),
+            Some(word) if clip(&self.path, MAX_PATH_BYTES) == self.path => {
+                format!("{prefix} {word}")
+            }
             Some(_) | None => format!("{prefix} <path above>"),
         }
     }
@@ -294,11 +301,7 @@ fn tools<R: Snapshot>(session: &SessionId, cx: &mut Cx<'_, R>) -> Result<String>
     }
     let least = if more || anonymous { "at least " } else { "" };
     if calls.is_empty() {
-        return Ok(if more || anonymous {
-            "tool calls were captured without a usable identity".into()
-        } else {
-            "no tool calls captured".into()
-        });
+        return Ok(uncounted(anonymous, more).into());
     }
     let mut names: BTreeMap<String, usize> = BTreeMap::new();
     for name in calls.values() {
@@ -326,6 +329,19 @@ fn tools<R: Snapshot>(session: &SessionId, cx: &mut Cx<'_, R>) -> Result<String>
         if calls.len() == 1 { "call" } else { "calls" },
         join(listed)
     ))
+}
+
+/// What to say when no call could be counted. Only a record of a call is
+/// evidence of one; metadata left unread (`more`) is not.
+fn uncounted(anonymous: bool, more: bool) -> &'static str {
+    match (anonymous, more) {
+        (true, false) => "tool calls were captured without a usable identity",
+        (true, true) => {
+            "tool calls were captured without a usable identity (older metadata truncated)"
+        }
+        (false, true) => "no tool calls in the newest metadata page (older metadata truncated)",
+        (false, false) => "no tool calls captured",
+    }
 }
 
 fn join(parts: impl Iterator<Item = String>) -> String {
@@ -391,5 +407,31 @@ mod tests {
         assert!(!text.lines().any(|line| line == "Worktree: cleaned"));
         assert!(text.contains("se worktree remove <path above>"), "{text}");
         assert!(text.len() < 2_000, "{}", text.len());
+    }
+
+    #[test]
+    fn text_bounds_a_report_from_any_caller() {
+        let mut report = retained(&format!("/home/{}", "p".repeat(9_000)), "src/lib.rs");
+        if let WorktreeOutcome::Retained { changes, .. } = &mut report.outcome {
+            changes.files = vec![changes.files[0].clone(); MAX_FILES + 3];
+        }
+        let text = report.text();
+        assert_eq!(text.matches("modified src/lib.rs").count(), MAX_FILES);
+        assert!(text.contains("and 7 more"), "{text}");
+        assert!(text.contains("se worktree remove <path above>"), "{text}");
+        assert!(text.len() < 3_000, "{}", text.len());
+    }
+
+    #[test]
+    fn unread_metadata_is_never_reported_as_a_tool_call() {
+        let truncated = uncounted(false, true);
+        assert!(truncated.starts_with("no tool calls in the newest metadata page"));
+        assert!(truncated.contains("truncated"));
+        assert_eq!(uncounted(false, false), "no tool calls captured");
+        for more in [false, true] {
+            let anonymous = uncounted(true, more);
+            assert!(anonymous.contains("without a usable identity"));
+            assert_eq!(anonymous.contains("truncated"), more);
+        }
     }
 }

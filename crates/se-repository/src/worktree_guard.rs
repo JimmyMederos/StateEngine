@@ -4,9 +4,7 @@ use crate::worktree_types::{
     VerifiedWorktree, WalkFindings, WorktreeRemoveError, format_delete_child_err,
     format_dir_op_err, late_guard_err, map_delete_err,
 };
-use se_native_path::dir_ops::{
-    ChildInfo, ChildKind, DeleteChildError, DirHandle, DirOpError, NodeId,
-};
+use se_native_path::dir_ops::{ChildInfo, ChildKind, DirHandle, DirOpError, NodeId};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -417,97 +415,29 @@ fn restore_dot_git(verified: &VerifiedWorktree, dot_git_bytes: &[u8]) -> (bool, 
     }
 }
 
-/// Handle-anchored deletion of a verified Git worktree admin directory
-/// (`<commondir>/worktrees/<name>`) through its retained parent handle.
-pub(crate) fn prune_verified_admin_dir(
-    verified: &VerifiedWorktree,
+/// Delete everything inside Git's record of a worktree through its held
+/// handle, re-checking before each deletion that `name` in `registry` is still
+/// that record.
+pub(crate) fn clear_admin_dir(
+    record: &DirHandle,
+    registry: &DirHandle,
+    name: &OsStr,
+    id: NodeId,
+    path: &Path,
 ) -> Result<(), WorktreeRemoveError> {
-    let prune_err = |reason: String| WorktreeRemoveError::PruneFailed {
-        worktree_name: verified.worktree_name.clone(),
-        reason,
-        locked_path: None,
-    };
-    let admin_anchor = [AncestorLink {
-        parent: &verified.worktrees_parent,
-        name: OsStr::new(&verified.worktree_name),
-        id: verified.admin_dir_id,
-        path: &verified.admin_dir,
+    let anchor = [AncestorLink {
+        parent: registry,
+        name,
+        id,
+        path,
     }];
-    let admin_handle = verified
-        .worktrees_parent
-        .open_child_dir(OsStr::new(&verified.worktree_name))
-        .map_err(|err| match err {
-            DirOpError::Link(kind) => WorktreeRemoveError::CustodyChanged {
-                path: verified.admin_dir.clone(),
-                reason: format!("worktree metadata directory became a {kind} before prune"),
-            },
-            other => prune_err(format!(
-                "cannot open worktree metadata directory: {}",
-                format_dir_op_err(&other)
-            )),
-        })?;
-    let (actual_id, is_mount_root) = admin_handle
-        .stat_self()
-        .map_err(|err| prune_err(format!("cannot stat worktree metadata directory: {err}")))?;
-    if is_mount_root || actual_id != verified.admin_dir_id {
-        return Err(WorktreeRemoveError::CustodyChanged {
-            path: verified.admin_dir.clone(),
-            reason: "worktree metadata directory changed identity before prune".to_owned(),
-        });
-    }
-    match admin_handle.inspect_child(OsStr::new("locked")) {
-        Err(DirOpError::NotFound) => {}
-        Ok(_) | Err(DirOpError::Link(_)) => {
-            return Err(WorktreeRemoveError::Locked {
-                path: verified.canonical_root.clone(),
-                reason: Some("worktree was locked before metadata prune".to_owned()),
-            });
-        }
-        Err(err) => {
-            return Err(prune_err(format!(
-                "cannot verify lock status before prune: {}",
-                format_dir_op_err(&err)
-            )));
-        }
-    }
-
-    let mut removed_any = false;
     let ctx = DeleteCtx {
-        root_id: actual_id,
+        root_id: id,
         expected_dirs: None,
         own_modules_dir: None,
         guard_nested_git: false,
     };
-    delete_dir_contents(
-        &admin_handle,
-        &verified.admin_dir,
-        0,
-        &admin_anchor,
-        &ctx,
-        false,
-        &mut removed_any,
-    )
-    .map_err(|err| prune_err(format!("failed clearing metadata directory: {err:?}")))?;
-    drop(admin_handle);
-
-    verified
-        .worktrees_parent
-        .remove_child_dir(
-            OsStr::new(&verified.worktree_name),
-            Some(verified.admin_dir_id),
-        )
-        .map_err(|err| match err {
-            DeleteChildError::IdentityMismatch | DeleteChildError::Link(_) => {
-                WorktreeRemoveError::CustodyChanged {
-                    path: verified.admin_dir.clone(),
-                    reason: "worktree metadata directory changed identity during prune".to_owned(),
-                }
-            }
-            DeleteChildError::ClearReadonlyFailed(e) => prune_err(format!(
-                "failed clearing readonly attribute on metadata directory: {e}"
-            )),
-            DeleteChildError::Io(e) => prune_err(e.to_string()),
-        })
+    delete_dir_contents(record, path, 0, &anchor, &ctx, false, &mut false)
 }
 
 fn open_verified_root(verified: &VerifiedWorktree) -> Result<DirHandle, WorktreeRemoveError> {
