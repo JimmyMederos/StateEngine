@@ -112,8 +112,9 @@ pub(crate) fn changes(
     // The listed change the page ends on once the item or byte limit cuts it.
     let mut cut = None;
     let mut last = None;
+    let redact_author = matches!(viewer, AtlasPrincipal::Remote(_));
     for entry in &found.entries {
-        let Some(change) = change(entry, at)? else {
+        let Some(change) = change(entry, at, redact_author)? else {
             continue;
         };
         let cost = size(&change) + 1;
@@ -220,7 +221,7 @@ fn hex(oid: &GitObjectId) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn change(entry: &ChangeEntry, at: Generation) -> Result<Option<CodeChange>> {
+fn change(entry: &ChangeEntry, at: Generation, redact_author: bool) -> Result<Option<CodeChange>> {
     let id = ChangeId {
         generation: Generation(u64::try_from(entry.generation).unwrap_or(0)),
         ordinal: u32::try_from(entry.ordinal).unwrap_or(u32::MAX),
@@ -248,10 +249,14 @@ fn change(entry: &ChangeEntry, at: Generation) -> Result<Option<CodeChange>> {
         kind,
         baseline_reset: entry.baseline_reset,
         previous_hash: None,
-        author: entry
-            .author_json
-            .as_deref()
-            .map_or(AuthorHint::Unknown, authorship::parse),
+        author: if redact_author {
+            AuthorHint::Unknown
+        } else {
+            entry
+                .author_json
+                .as_deref()
+                .map_or(AuthorHint::Unknown, authorship::parse)
+        },
         observed_unix_ms: Some(entry.observed_unix_ms),
         dependents: DependentCount {
             count: 0,

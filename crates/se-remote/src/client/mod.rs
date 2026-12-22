@@ -100,6 +100,18 @@ impl Client {
         request: RemoteRequest,
     ) -> Result<RemoteInvocation> {
         let invocation = call.invocation(&self.device, request)?;
+        if let RemoteRequest::Atlas(r) = &invocation.request {
+            if !self
+                .device
+                .scope
+                .allows_project(RemoteVerb::List, &r.project)
+            {
+                return Err(unavailable(
+                    "requested project is outside this device's exact saved scope",
+                ));
+            }
+            return Ok(invocation);
+        }
         let (verb, targets) = match &invocation.request {
             RemoteRequest::Launch(r) => (RemoteVerb::Launch, std::slice::from_ref(&r.target)),
             RemoteRequest::Stop(r) => (RemoteVerb::Stop, std::slice::from_ref(&r.target)),
@@ -110,6 +122,9 @@ impl Client {
             RemoteRequest::Reply(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
             RemoteRequest::Replies(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
             RemoteRequest::ResolveContact(r) => (RemoteVerb::Send, std::slice::from_ref(&r.target)),
+            RemoteRequest::Atlas(_) => {
+                return Err(unavailable("unexpected remote Atlas scope path"));
+            }
         };
         // Launch consent and stop authority live on the destination, separately
         // from the legacy saved scope. Asking never grants either.
@@ -258,6 +273,21 @@ impl RemoteClient for Client {
             match result {
                 Reply::List(value) if value.schema == RemoteListResult::SCHEMA => Ok(*value),
                 _ => Err(unavailable("remote list response type/schema mismatch")),
+            }
+        })
+    }
+    fn atlas(
+        &self,
+        call: RemoteCallContext,
+        request: RemoteAtlas,
+    ) -> RemoteFuture<'_, RemoteAtlasResult> {
+        Box::pin(async move {
+            let invocation = self.invocation(&call, RemoteRequest::Atlas(Box::new(request)))?;
+            let connection = self.connection().await?;
+            let result = connection.once(Arc::new(call), invocation).await?;
+            match result {
+                Reply::Atlas(value) if value.schema == RemoteAtlasResult::SCHEMA => Ok(*value),
+                _ => Err(unavailable("remote Atlas response type/schema mismatch")),
             }
         })
     }

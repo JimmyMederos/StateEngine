@@ -15,6 +15,7 @@ principal.
 | Operation | CLI | MCP | Authority/effect |
 | --- | --- | --- | --- |
 | `remote.list` | `remote list --host NAME` | `stateengine_remote_list` | Current machine session and admitted source; bounded discovery |
+| `remote.atlas` | `remote atlas SUBCOMMAND --host NAME --project PROJECT-ID` | `stateengine_remote_atlas` | Current machine session with `list` verb and project in scope (never coordination home); strictly read-only Atlas queries, max 49152-byte budget |
 | `remote.watch` | `remote watch --host NAME` | `stateengine_remote_watch` | Same authority; scoped bounded replay without inbox marks |
 | `client.watch` | `watch --target PROJECT-ID/AGENT-ID` | None | Native human authority; same selected view, bounded replay and renderer |
 | `remote.send` | `remote send --host NAME` | `stateengine_remote_send` | Exact target/session, stable origin and original request key; ordinary native mail |
@@ -327,7 +328,7 @@ With captain nudges on, an attached project's captain that sits idle on open ass
 This block is generated from the `ops!` registry in `crates/se-core/src/ops/mod.rs` and the design tables above; `cargo test` fails when it drifts from either source. Regenerate with `SE_OPS_INVENTORY_UPDATE=1 cargo test -p se-core --test ops_inventory_drift`.
 
 <!-- BEGIN GENERATED: ops-inventory (do not edit between the markers) -->
-Registered: 87 operations (79 core, 8 Atlas), 43 MCP tools (39 core, 4 Atlas). Planned: 5 operations, 1 MCP tool.
+Registered: 88 operations (80 core, 8 Atlas), 44 MCP tools (40 core, 4 Atlas). Planned: 5 operations, 1 MCP tool.
 
 | Operation | CLI | MCP tool | Auth | Effect |
 | --- | --- | --- | --- | --- |
@@ -342,6 +343,7 @@ Registered: 87 operations (79 core, 8 Atlas), 43 MCP tools (39 core, 4 Atlas). P
 | `client.watch` | watch | none | owner | read |
 | `remote.prepare_send` | none — Internal protected source IPC prepares CLI pending output; no remote capability or public tool. | none | either | read |
 | `remote.list` | remote list | `stateengine_remote_list` | either | read |
+| `remote.atlas` | remote atlas | `stateengine_remote_atlas` | either | read |
 | `remote.watch` | remote watch | `stateengine_remote_watch` | either | read |
 | `remote.launch` | remote launch | `stateengine_remote_launch` | either | write |
 | `remote.stop` | remote stop | `stateengine_remote_stop` | either | write |

@@ -29,7 +29,26 @@ pub(super) fn group(name: &str) -> Option<&'static str> {
 
 /// Operation summaries, keyed by catalogue name. A leaf that is itself the
 /// root entry (status, up, down, ...) takes its summary here.
+fn remote_command(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "client.watch" => "Watch live and durable agent activity with bounded waits",
+        "remote.list" => "List the agents allowed by a saved remote binding",
+        "remote.watch" => "Read one bounded live/durable page; disconnect never stops work",
+        "remote.launch" => "Start an existing Owner-approved remote agent with its saved profile",
+        "remote.stop" => "Stop a remote agent session that your remote launch started",
+        "remote.delegate" => {
+            "Start one bounded temporary worker beside an Owner-approved remote agent"
+        }
+        "remote.send" => "Send keyed direct mail to an exact remote agent session",
+        "remote.atlas" => "Query a paired remote project's Atlas index (read-only)",
+        _ => return None,
+    })
+}
+
 pub(super) fn command(name: &str) -> Option<&'static str> {
+    if let Some(summary) = remote_command(name) {
+        return Some(summary);
+    }
     Some(match name {
         "captain.set" => "Set the project captain",
         "captain.clear" => "Clear the project captain",
@@ -54,15 +73,7 @@ pub(super) fn command(name: &str) -> Option<&'static str> {
         "chief.dismiss" => "Dismiss one message to the Chief of Staff without reading it",
         "chief.escalate" => "As a project's captain, send mail up to the Chief of Staff",
         "identity.whoami" => "Show your bound identity, session and grants",
-        "client.watch" => "Watch live and durable agent activity with bounded waits",
-        "remote.list" => "List the agents allowed by a saved remote binding",
-        "remote.watch" => "Read one bounded live/durable page; disconnect never stops work",
-        "remote.launch" => "Start an existing Owner-approved remote agent with its saved profile",
-        "remote.stop" => "Stop a remote agent session that your remote launch started",
-        "remote.delegate" => {
-            "Start one bounded temporary worker beside an Owner-approved remote agent"
-        }
-        "remote.send" => "Send keyed direct mail to an exact remote agent session",
+
         "meta.help" => "Explain a command and its options",
         "meta.guide" => "List guide topics or read one named topic",
         "meta.schema" => "Show registered operation input and output schemas",

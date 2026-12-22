@@ -152,6 +152,118 @@ impl ReadPhase {
             pending: u64::try_from(pending).map_err(invalid)?,
         })
     }
+    /// Recheck the active remote grant, project scope, active repository state,
+    /// and coordination-home exclusion on this same finite SQLite pin, returning
+    /// the project's current registered roots for read-only Atlas execution.
+    pub fn remote_atlas_project(
+        &self,
+        grant_id: &RemoteGrantId,
+        authority_revision: Revision,
+        project: &se_types::ProjectId,
+        now: i64,
+    ) -> StoreResult<Vec<crate::Root>> {
+        ready(&self.info)?;
+        let grant = grant_at(&self.db, grant_id)?.ok_or_else(denied)?;
+        if grant.store != self.info.id
+            || grant.state != GrantState::Active
+            || grant.expires_at_us <= now
+            || grant.authority_revision != authority_revision
+            || !grant.scope.allows_project(RemoteVerb::List, project)
+        {
+            return Err(denied());
+        }
+        let p = crate::identity::key(&self.db, "project", project.as_str(), &[0], false)?;
+        let home = crate::chief::not_home_at(&self.db, "project_id")?;
+        let seq: Option<i64> = self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT last_seq FROM projects WHERE project_id=? AND state='active'{home}"
+                ),
+                [&p],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)?;
+        let seq = seq.ok_or_else(denied)?;
+        let event = crate::read::load_event(&self.db, seq, &self.info)?;
+        match event.body {
+            EventBody::ProjectRegistered { roots, .. }
+            | EventBody::ProjectUpdated { roots, .. } => Ok(roots),
+            EventBody::ProjectMoved { to, .. } => Ok(vec![to]),
+            EventBody::ProjectRemoved { .. }
+            | EventBody::CoordinationHomeCreated { .. }
+            | EventBody::ChiefDesignated { .. }
+            | EventBody::ProjectAttached { .. }
+            | EventBody::ProjectAttachmentRevoked { .. }
+            | EventBody::ChiefDirectiveRouted { .. }
+            | EventBody::ProjectCaptainChanged { .. }
+            | EventBody::CaptainMessageRouted { .. }
+            | EventBody::AssignmentOpened { .. }
+            | EventBody::AssignmentTransitioned { .. }
+            | EventBody::ChannelRecorded { .. }
+            | EventBody::RemoteSecurity { .. }
+            | EventBody::RemoteMessageAttributed { .. }
+            | EventBody::RemoteLaunchAttributed { .. }
+            | EventBody::RemoteDelegateAttributed { .. }
+            | EventBody::RemoteMailboxRecorded { .. }
+            | EventBody::PrincipalRegistered { .. }
+            | EventBody::PrincipalRenamed { .. }
+            | EventBody::AgentRetired { .. }
+            | EventBody::AliasImported { .. }
+            | EventBody::ProfileSaved { .. }
+            | EventBody::GrantRecorded { .. }
+            | EventBody::SessionPrepared { .. }
+            | EventBody::SessionActivated { .. }
+            | EventBody::SessionEnded { .. }
+            | EventBody::SessionRevoked { .. }
+            | EventBody::CredentialIssued { .. }
+            | EventBody::CredentialActivated { .. }
+            | EventBody::CredentialRotated { .. }
+            | EventBody::CredentialRevoked { .. }
+            | EventBody::MessageSent { .. }
+            | EventBody::WorkMessageSent { .. }
+            | EventBody::MessageDelivered { .. }
+            | EventBody::MessageRead { .. }
+            | EventBody::MessageDismissed { .. }
+            | EventBody::MessageSuperseded { .. }
+            | EventBody::DecisionProposed { .. }
+            | EventBody::DecisionRatified { .. }
+            | EventBody::DecisionRejected { .. }
+            | EventBody::DecisionRetracted { .. }
+            | EventBody::DecisionSuperseded { .. }
+            | EventBody::SessionTurn { .. }
+            | EventBody::SessionTurnPublished { .. }
+            | EventBody::CaptureSource { .. }
+            | EventBody::CaptureProgress { .. }
+            | EventBody::CaptureVerified { .. }
+            | EventBody::CaptureFailed { .. }
+            | EventBody::CaptureSuppressed { .. }
+            | EventBody::ProcessRegistered { .. }
+            | EventBody::ProcessTransition { .. }
+            | EventBody::WorkingStateSet { .. }
+            | EventBody::CursorRecorded { .. }
+            | EventBody::CursorAcknowledged { .. }
+            | EventBody::EffectRequested { .. }
+            | EventBody::EffectOffered { .. }
+            | EventBody::EffectSettled { .. }
+            | EventBody::IntegrationRecorded { .. }
+            | EventBody::RuntimeOwnerEstablished { .. }
+            | EventBody::RuntimeHandoverRecorded { .. }
+            | EventBody::BackupRecorded { .. }
+            | EventBody::ImportStarted { .. }
+            | EventBody::ImportProgress { .. }
+            | EventBody::ImportFinished { .. }
+            | EventBody::ImportUnreadable { .. }
+            | EventBody::LegacyRetained { .. }
+            | EventBody::TurnErased { .. }
+            | EventBody::MessageErased { .. }
+            | EventBody::ErasureRequested { .. }
+            | EventBody::ErasureCompleted { .. }
+            | EventBody::RecoveryRecorded { .. } => Err(denied()),
+        }
+    }
+
     pub fn remote_store_binding(&self, store: &StoreInfo, generation: u64) -> StoreResult<()> {
         ready(&self.info)?;
         if self.info.id != store.id || self.info.incarnation != store.incarnation {

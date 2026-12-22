@@ -47,6 +47,7 @@ impl Security {
         }
         let (verb, targets) = match &invocation.request {
             RemoteRequest::List(v) => (RemoteVerb::List, v.targets.as_slice()),
+            RemoteRequest::Atlas(_) => (RemoteVerb::List, &[][..]),
             RemoteRequest::Watch(v) => (RemoteVerb::Watch, v.targets.as_slice()),
             RemoteRequest::Send(v) => (RemoteVerb::Send, std::slice::from_ref(&v.target)),
             RemoteRequest::Launch(v) => (RemoteVerb::Launch, std::slice::from_ref(&v.target)),
@@ -105,6 +106,8 @@ impl Security {
                 phase.remote_launched_session(&attribution, &input.target, &input.session)
             })?;
             se_core::remote::authorize_stop(grant, input, &attribution, launched, now()?)?
+        } else if let RemoteRequest::Atlas(input) = &invocation.request {
+            self.authorize_atlas(grant, input)?
         } else {
             se_core::remote::authorize(grant, verb, targets, now()?)?
         };
@@ -132,6 +135,23 @@ impl Security {
             fence: device.fence.clone(),
             source_fences,
         })
+    }
+    fn authorize_atlas(
+        &self,
+        grant: GrantRecord,
+        input: &RemoteAtlas,
+    ) -> Result<se_core::remote::RemoteAdmission> {
+        let at = now()?;
+        let admission = se_core::remote::authorize_project(
+            grant.clone(),
+            RemoteVerb::List,
+            &input.project,
+            at,
+        )?;
+        self.store.read(|phase| {
+            phase.remote_atlas_project(&grant.grant, grant.authority_revision, &input.project, at)
+        })?;
+        Ok(admission)
     }
     pub fn output_fence<'a>(
         &self,

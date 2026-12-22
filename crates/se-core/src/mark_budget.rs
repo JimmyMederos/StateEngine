@@ -27,6 +27,7 @@ impl AnyOp {
             | Self::RemoteLaunch(_)
             | Self::RemoteStop(_)
             | Self::RemoteDelegate(_)
+            | Self::RemoteAtlas(_)
             | Self::RemoteSend(_)
             | Self::MetaVersion(_)
             | Self::MetaHelp(_)

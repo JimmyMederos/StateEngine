@@ -71,7 +71,8 @@ pub enum AtlasPrincipal {
     Human(HumanId),
     /// Identity-free access to project-visible records only.
     Guest,
-    /// Attribution only: remote grants do not authorize Atlas queries.
+    /// Paired remote machine principal: authorized on read-only remote Atlas
+    /// queries with project records and edit authorship excluded.
     Remote(crate::remote::RemotePrincipalId),
 }
 

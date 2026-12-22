@@ -262,6 +262,7 @@ pub enum RemoteRequest {
     Reply(RemoteSendReply),
     Replies(RemoteReplies),
     ResolveContact(RemoteResolveContact),
+    Atlas(Box<super::RemoteAtlas>),
 }
 impl RemoteRequest {
     pub fn validate(&self) -> Result<()> {
@@ -274,6 +275,7 @@ impl RemoteRequest {
             Self::Reply(v) => v.validate(),
             Self::Replies(v) => v.validate(),
             Self::ResolveContact(_) => Ok(()),
+            Self::Atlas(v) => v.validate(),
         }
     }
 }

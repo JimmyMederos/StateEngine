@@ -122,7 +122,8 @@ fn recent_edits(
 ) -> AtlasResult<Vec<RecentEditor>> {
     let own = match viewer {
         AtlasPrincipal::Agent(agent) => Some(agent),
-        AtlasPrincipal::Human(_) | AtlasPrincipal::Guest | AtlasPrincipal::Remote(_) => None,
+        AtlasPrincipal::Human(_) | AtlasPrincipal::Guest => None,
+        AtlasPrincipal::Remote(_) => return Ok(Vec::new()),
     };
     let mut paths: BTreeSet<&str> = changed.iter().map(|path| path.as_str()).collect();
     if let Read::Present { value } = &merged.data {

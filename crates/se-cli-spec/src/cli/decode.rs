@@ -82,9 +82,10 @@ pub fn from_matches_with_key(
             | "remote.launch"
             | "remote.stop"
             | "remote.delegate"
+            | "remote.atlas"
             | "client.watch"
     ) {
-        return super::remote::decode(meta.name, m, key);
+        return super::remote::decode(meta.name, &path, common.json, m, key);
     }
     let op = match meta.name {
         name if name.starts_with("atlas.") => atlas::decode(name, m, common.json)?,

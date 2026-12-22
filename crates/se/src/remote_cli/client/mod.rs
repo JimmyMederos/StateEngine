@@ -26,6 +26,16 @@ pub trait ClientPresentation {
         quiet: bool,
         stdout: &mut O,
     ) -> io::Result<u8>;
+    fn write_atlas_output<O: Write>(
+        &self,
+        value: &AnyOutput,
+        json: bool,
+        quiet: bool,
+        _atlas: &se_core::ops::AtlasOptions,
+        stdout: &mut O,
+    ) -> io::Result<u8> {
+        self.write_output(value, json, quiet, stdout)
+    }
     fn write_watch<O: Write>(
         &self,
         value: &AnyOutput,
@@ -259,16 +269,7 @@ pub fn run(
         }
         AnyOp::RemoteWatch(input) => watch(
             host,
-            (
-                se_core::ops::ClientWatchCall {
-                    request: input.request,
-                    target_selectors: Vec::new(),
-                    reader_id: input.reader_id,
-                    wait_ms: input.wait_ms,
-                    follow: input.follow,
-                },
-                Some(input.host),
-            ),
+            remote_watch_call(input),
             json,
             quiet,
             stdout,
@@ -278,11 +279,32 @@ pub fn run(
         AnyOp::ClientWatch(input) => {
             watch(host, (input, None), json, quiet, stdout, stderr, dispatch)
         }
-        operation => match dispatch(operation, &mut diagnostic) {
-            Ok(output) => host.write_output(&output, json, quiet, stdout),
-            Err(e) => error(&e, json, None, stderr),
-        },
+        operation => {
+            let atlas_options = operation.atlas_options();
+            match dispatch(operation, &mut diagnostic) {
+                Ok(output) => match atlas_options {
+                    Some(options) => {
+                        host.write_atlas_output(&output, json, quiet, &options, stdout)
+                    }
+                    None => host.write_output(&output, json, quiet, stdout),
+                },
+                Err(e) => error(&e, json, None, stderr),
+            }
+        }
     }
+}
+
+fn remote_watch_call(input: RemoteWatchCall) -> (se_core::ops::ClientWatchCall, Option<String>) {
+    (
+        se_core::ops::ClientWatchCall {
+            request: input.request,
+            target_selectors: Vec::new(),
+            reader_id: input.reader_id,
+            wait_ms: input.wait_ms,
+            follow: input.follow,
+        },
+        Some(input.host),
+    )
 }
 
 fn prepare_remote_send<'a>(

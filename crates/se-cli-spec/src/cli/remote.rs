@@ -1,6 +1,40 @@
 use super::*;
 use se_types::remote::*;
+const ATLAS_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("find", "atlas.find"),
+    ("inspect", "atlas.inspect"),
+    ("refs", "atlas.refs"),
+    ("impact", "atlas.impact"),
+    ("outline", "atlas.outline"),
+    ("map", "atlas.map"),
+    ("changes", "atlas.changes"),
+];
+
+pub(super) fn is_atlas_subcommand(name: &str) -> bool {
+    ATLAS_SUBCOMMANDS.iter().any(|(sub, _)| *sub == name)
+}
+
+fn atlas_command(mut c: Command) -> Command {
+    c = c.after_help(
+        "Pass --host <alias> and --project <project-id> on any subcommand. Discover destination project IDs with `se remote list --host <alias>`. Maximum remote --budget is 49152 bytes.",
+    );
+    for &(sub, atlas_name) in ATLAS_SUBCOMMANDS {
+        let leaf = super::atlas::command_for(atlas_name, bare_command(sub, ""), true)
+            .arg(value("host").required(true).help(
+                "Saved nonsecret remote host alias configured by the Owner; never a URL or key",
+            ))
+            .after_help(
+                "Requires --project <project-id> (exact destination project ID from `se remote list --host <alias>`). Maximum remote --budget is 49152 bytes.",
+            );
+        c = c.subcommand(leaf);
+    }
+    c
+}
+
 pub(super) fn command(name: &str, c: Command) -> Command {
+    if name == "remote.atlas" {
+        return atlas_command(c);
+    }
     let c =
         if name.starts_with("remote.") {
             c.arg(value("host").required(true).help(
@@ -119,9 +153,14 @@ pub fn parse_remote_target(text: &str) -> Result<RemoteTarget> {
 }
 pub(super) fn decode(
     name: &str,
+    path: &[String],
+    json: bool,
     m: &ArgMatches,
     key: impl FnOnce() -> Result<IdempotencyKey>,
 ) -> Result<AnyOp> {
+    if name == "remote.atlas" {
+        return decode_atlas(path, json, m);
+    }
     let host = if name.starts_with("remote.") {
         required(m, "host")?
     } else {
@@ -278,4 +317,216 @@ fn delegate(
             idempotency_key: key()?,
         },
     }))
+}
+
+fn decode_atlas(path: &[String], json: bool, m: &ArgMatches) -> Result<AnyOp> {
+    let sub = path.get(2).map(String::as_str).unwrap_or("");
+    let Some(&(_, atlas_name)) = ATLAS_SUBCOMMANDS.iter().find(|(name, _)| *name == sub) else {
+        return Err(SeError::invalid(
+            "remote atlas subcommand",
+            "find, inspect, refs, impact, outline, map or changes",
+        ));
+    };
+    let host = required(m, "host")?;
+    let project_raw = text(m, "project").ok_or_else(|| {
+        SeError::invalid(
+            "remote atlas --project",
+            &format!(
+                "an exact destination project ID; run `se remote list --host {host}` to list allowed destination project IDs"
+            ),
+        )
+    })?;
+    let project: se_types::ProjectId = project_raw.parse().map_err(|_| {
+        SeError::invalid(
+            "remote atlas --project",
+            &format!(
+                "an exact destination project ID (prj_...); run `se remote list --host {host}` to find it"
+            ),
+        )
+    })?;
+    let local = super::atlas::decode_for(atlas_name, m, json, true)?;
+    let query = match local {
+        AnyOp::AtlasFind(v) => RemoteAtlasQuery::Find {
+            query: v.query,
+            search_kind: v.kind,
+            paths: v.paths,
+            languages: v.languages,
+            mode: v.mode,
+            order: v.order,
+            full: v.full,
+            regex: v.regex,
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        AnyOp::AtlasInspect(v) => RemoteAtlasQuery::Inspect {
+            target: v.target,
+            section: v.section,
+            include_body: v.include_body,
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        AnyOp::AtlasRefs(v) => RemoteAtlasQuery::Refs {
+            target: v.target,
+            kinds: v.kinds,
+            include_name_only: v.include_name_only,
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        AnyOp::AtlasImpact(v) => RemoteAtlasQuery::Impact {
+            target: v.target,
+            diff: v.diff,
+            depth: v.depth,
+            include_name_only: v.include_name_only,
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        AnyOp::AtlasOutline(v) => RemoteAtlasQuery::Outline {
+            path: v.path,
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        AnyOp::AtlasMap(v) => RemoteAtlasQuery::Map {
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        AnyOp::AtlasChanges(v) => RemoteAtlasQuery::Changes {
+            since: v.since,
+            paths: v.paths,
+            languages: v.languages,
+            options: RemoteAtlasOptions::from(&v.options),
+        },
+        _ => {
+            return Err(SeError::invalid(
+                "remote atlas query",
+                "one of find, inspect, refs, impact, outline, map or changes",
+            ));
+        }
+    };
+    let op = AnyOp::RemoteAtlas(RemoteAtlasCall {
+        host,
+        request: Box::new(RemoteAtlas { project, query }),
+    });
+    op.validate()?;
+    Ok(op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cli_command, from_matches, selected_meta};
+
+    fn parse(args: &[&str]) -> Result<AnyOp> {
+        let matches = cli_command()
+            .try_get_matches_from(args)
+            .map_err(|e| SeError::invalid("cli", &e.to_string()))?;
+        from_matches(&matches)
+    }
+
+    fn assert_sub(sub_and_args: &[&str], expected: RemoteAtlasKind) -> Result<()> {
+        let prj = se_types::ProjectId::from_parts(1, [1; 10])?.to_string();
+        let mut argv = vec!["se", "remote", "atlas"];
+        argv.extend_from_slice(sub_and_args);
+        argv.extend_from_slice(&["--host", "box", "--project", &prj]);
+        let AnyOp::RemoteAtlas(call) = parse(&argv)? else {
+            return Err(SeError::invalid("test", "expected AnyOp::RemoteAtlas"));
+        };
+        assert_eq!(call.host, "box");
+        assert_eq!(call.request.project.to_string(), prj);
+        assert_eq!(call.request.query.kind(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_atlas_parses_all_seven_subcommands() -> Result<()> {
+        assert_sub(&["map"], RemoteAtlasKind::Map)?;
+        assert_sub(&["find", "Auth", "--regex"], RemoteAtlasKind::Find)?;
+        assert_sub(&["inspect", "Auth", "--no-body"], RemoteAtlasKind::Inspect)?;
+        assert_sub(&["refs", "Auth"], RemoteAtlasKind::Refs)?;
+        assert_sub(
+            &["impact", "--diff", "HEAD", "--require-complete"],
+            RemoteAtlasKind::Impact,
+        )?;
+        assert_sub(&["outline", "src/lib.rs"], RemoteAtlasKind::Outline)?;
+        assert_sub(&["changes", "10m"], RemoteAtlasKind::Changes)?;
+        Ok(())
+    }
+
+    #[test]
+    fn remote_atlas_enforces_project_budget_and_bare_help() -> Result<()> {
+        let prj = se_types::ProjectId::from_parts(1, [1; 10])?.to_string();
+        let missing = parse(&["se", "remote", "atlas", "map", "--host", "box"])
+            .err()
+            .ok_or_else(|| SeError::invalid("test", "expected missing project refusal"))?;
+        assert!(
+            missing.to_string().contains("se remote list --host box"),
+            "{missing}"
+        );
+
+        let oversized = parse(&[
+            "se",
+            "remote",
+            "atlas",
+            "map",
+            "--host",
+            "box",
+            "--project",
+            &prj,
+            "--budget",
+            "65536",
+        ])
+        .err()
+        .ok_or_else(|| SeError::invalid("test", "expected oversized budget refusal"))?;
+        assert!(oversized.to_string().contains("49152"), "{oversized}");
+
+        let bare = cli_command()
+            .try_get_matches_from(["se", "remote", "atlas"])
+            .map_err(|e| SeError::invalid("cli", &e.to_string()))?;
+        assert_eq!(selected_meta(&bare)?.name, "meta.help");
+
+        for record_kind in ["message", "working", "edit", "commit", "turn"] {
+            assert!(
+                parse(&[
+                    "se",
+                    "remote",
+                    "atlas",
+                    "find",
+                    "secret",
+                    "--kind",
+                    record_kind,
+                    "--require-complete",
+                    "--host",
+                    "box",
+                    "--project",
+                    &prj,
+                ])
+                .is_err(),
+                "remote atlas find --kind {record_kind} must be refused"
+            );
+        }
+
+        let mut root = cli_command();
+        let find_help = root
+            .find_subcommand_mut("remote")
+            .and_then(|c| c.find_subcommand_mut("atlas"))
+            .and_then(|c| c.find_subcommand_mut("find"))
+            .ok_or_else(|| SeError::invalid("test", "missing remote atlas find"))?
+            .render_long_help()
+            .to_string();
+        assert!(find_help.contains("49152"), "{find_help}");
+        assert!(!find_help.contains("262144"), "{find_help}");
+        assert!(
+            find_help.contains("[possible values: all, code, symbol, text, path]"),
+            "{find_help}"
+        );
+        for excluded in ["message", "working", "edit", "commit", "turn"] {
+            assert!(
+                !find_help.contains(&format!(", {excluded}")),
+                "remote find --help advertised excluded kind {excluded}: {find_help}"
+            );
+        }
+        let map_help = root
+            .find_subcommand_mut("remote")
+            .and_then(|c| c.find_subcommand_mut("atlas"))
+            .and_then(|c| c.find_subcommand_mut("map"))
+            .ok_or_else(|| SeError::invalid("test", "missing remote atlas map"))?
+            .render_long_help()
+            .to_string();
+        assert!(map_help.contains("49152"), "{map_help}");
+        assert!(!map_help.contains("262144"), "{map_help}");
+        Ok(())
+    }
 }

@@ -142,6 +142,11 @@ fn reply_to(m: &ArgMatches) -> Result<Option<se_types::MessageId>> {
 /// The project a `chief attach`/`chief revoke` positional selects. Naming it
 /// twice, with `-p` as well, is refused rather than silently preferring one.
 pub(super) fn selected_project(name: &str, m: &ArgMatches) -> Result<Option<String>> {
+    if name == "remote.atlas" {
+        // `--project` names the destination project ID on the paired remote host,
+        // never a local project selector.
+        return Ok(None);
+    }
     let flag = text(m, "project");
     if !matches!(name, "chief.attach" | "chief.revoke") {
         return Ok(flag);

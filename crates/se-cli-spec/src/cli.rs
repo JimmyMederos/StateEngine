@@ -262,7 +262,7 @@ fn input_command(name: &str, c: Command) -> Command {
         name if name.starts_with("atlas.") => atlas::command(name, c),
         name if name.starts_with("chief.") => chief::command(name, c),
         "remote.list" | "remote.watch" | "remote.send" | "remote.launch" | "remote.stop"
-        | "remote.delegate" | "client.watch" => remote_command(name, c),
+        | "remote.delegate" | "remote.atlas" | "client.watch" => remote_command(name, c),
         _ => c,
     };
     let c = input_command_meta(name, c);
@@ -695,6 +695,16 @@ pub fn selected_meta(matches: &ArgMatches) -> Result<&'static se_core::registry:
     }
     if path.len() == 2 && path[0] == "working-state" && path[1] == "get" {
         return Ok(&WorkingStateGet::META);
+    }
+    if path.len() == 2 && path[0] == "remote" && path[1] == "atlas" {
+        return Ok(&MetaHelp::META);
+    }
+    if path.len() == 3
+        && path[0] == "remote"
+        && path[1] == "atlas"
+        && remote::is_atlas_subcommand(&path[2])
+    {
+        return Ok(&RemoteAtlasCall::META);
     }
     let same_path = |meta: &se_core::registry::OpMeta| {
         matches!(meta.cli,

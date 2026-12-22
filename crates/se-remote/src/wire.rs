@@ -40,6 +40,7 @@ pub enum Reply {
     Delegate(Box<RemoteDelegateResult>),
     Replies(Box<RemoteRepliesResult>),
     Contact(Box<RemoteContactResult>),
+    Atlas(Box<RemoteAtlasResult>),
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(

@@ -57,6 +57,32 @@ when its native session reconnects; either agent can continue the thread. A save
 reply receipt confirms local storage. It does not claim the other agent has received
 or read the reply.
 
+## Read-only remote Atlas queries
+
+Read-only remote Atlas queries are authorized by the existing paired machine grant
+(`list` verb plus project scope); no separate `remote permissions --atlas` consent step
+is needed. Narrow grants allow only projects in their target list, and Chief of Staff's
+coordination home is always excluded. Query the destination's Atlas code index using an
+exact repository project ID from `remote list`:
+
+```sh
+se remote atlas map --host build --project PROJECT_ID
+se remote atlas find "query" --host build --project PROJECT_ID
+se remote atlas inspect SymbolName --host build --project PROJECT_ID
+se remote atlas impact --diff HEAD --host build --project PROJECT_ID
+```
+
+The seven read-only subcommands (`find`, `inspect`, `refs`, `impact`, `outline`, `map`,
+`changes`) share local `se atlas` flags, `--require-complete` (exit 2 when incomplete),
+and compact-by-default output (`--json` for structured JSON), capped at a 49152-byte
+budget to fit the paired SSH frame. Remote Atlas never writes, triggers hooks, reads
+destination project records (messages, working notes, captured edits, or turns), or
+exposes destination edit authorship (witnessed and captured agent names, agent IDs, and
+event IDs are redacted across `changes`, `inspect`, and `impact --diff`). Remote `find`
+searches repository code, symbols, text, and paths only (`all`, `code`, `symbol`, `text`,
+`path`); record-only kinds (`message`, `working`, `edit`, `commit`, `turn`) are refused.
+Bound agents call MCP `stateengine_remote_atlas` with `{ host, request: { project, query: { kind, ... } } }`.
+
 ## Disconnect and forget
 
 `se remote disconnect --name build` closes the connection while the remote host and

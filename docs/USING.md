@@ -175,7 +175,11 @@ the files most others import. From a shell, `se atlas inspect TARGET`,
 (default `HEAD`). They start the host if it is not
 running, and `se status` reports preparation and partial coverage. `se atlas changes` takes
 `--since` with a duration (`10m`), an ISO UTC time, a commit SHA, a cursor or Unix
-milliseconds, and `--in PATH` for one file's history.
+milliseconds, and `--in PATH` for one file's history. Over a paired remote connection,
+`se remote atlas <find|inspect|refs|impact|outline|map|changes> --host NAME --project PROJECT_ID`
+and MCP `stateengine_remote_atlas` run the same seven read-only queries against a remote
+repository project (capped at 49152 bytes, excluding project records, edit authorship, and
+the coordination home).
 
 A change reads `edited by NAME 6m ago` only when StateEngine witnessed that agent's edit:
 

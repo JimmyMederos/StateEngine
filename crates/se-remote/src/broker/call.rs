@@ -65,6 +65,12 @@ impl<B: Budget> RemoteBroker<B> {
                     .await?;
                 self.list(input, &b, source).await
             }
+            AnyOp::RemoteAtlas(input) => {
+                let b = self
+                    .resolve(&input.host, context(), admission, terminal, deadline)
+                    .await?;
+                self.atlas(input, &b, source).await
+            }
             AnyOp::RemoteWatch(input) => {
                 let b = self
                     .resolve(&input.host, context(), admission, terminal, deadline)
@@ -131,6 +137,39 @@ impl<B: Budget> RemoteBroker<B> {
         {
             return Err(refused(
                 "remote list returned a mismatched schema or target",
+            ));
+        }
+        Ok(result.body.into())
+    }
+    async fn atlas(
+        &self,
+        input: RemoteAtlasCall,
+        b: &Binding,
+        source: Option<&VerifiedSourceSession>,
+    ) -> Result<AnyOutput> {
+        let request = *input.request;
+        request.validate()?;
+        if !b
+            .config
+            .device
+            .scope
+            .allows_project(RemoteVerb::List, &request.project)
+        {
+            return Err(refused("requested project or verb is outside this grant"));
+        }
+        let call = call_context(source);
+        call.invocation(
+            &b.config.device,
+            RemoteRequest::Atlas(Box::new(request.clone())),
+        )?;
+        let client = self.connection(b, &call).await?;
+        let result = client.atlas(call_context(source), request.clone()).await?;
+        call.check_current()?;
+        check_size(&result, remote_atlas_wire_cap())?;
+        if result.schema != RemoteAtlasResult::SCHEMA || result.body.kind() != request.query.kind()
+        {
+            return Err(refused(
+                "remote Atlas returned a mismatched schema or query variant",
             ));
         }
         Ok(result.body.into())

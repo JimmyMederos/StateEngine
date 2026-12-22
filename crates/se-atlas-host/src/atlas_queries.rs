@@ -24,7 +24,8 @@ mod touched;
 pub use se_atlas::render::Surface;
 pub use se_mcp::compact;
 
-/// The admitted viewer; remote grants never read Atlas.
+/// The admitted local viewer; remote queries enter via `remote_owner_read`
+/// with project records and edit authorship excluded.
 pub(crate) fn principal(admission: &Admission) -> AtlasResult<AtlasPrincipal> {
     match &admission.actor {
         Actor::Agent(agent) => Ok(AtlasPrincipal::Agent(agent.clone())),
@@ -32,7 +33,7 @@ pub(crate) fn principal(admission: &Admission) -> AtlasResult<AtlasPrincipal> {
         Actor::Guest => Ok(AtlasPrincipal::Guest),
         Actor::Remote(_) => Err(SeError::invalid(
             "Atlas query principal",
-            "an admitted local Owner or agent; remote grants cover list, watch and send only",
+            "an admitted local Owner or agent; remote Atlas reads must use the read-only remote path",
         )),
         Actor::Chief(_) => Err(SeError::invalid(
             "Atlas query principal",
@@ -126,6 +127,77 @@ pub fn owner_read<R: Snapshot>(
     if !feed_current {
         note(&mut output, CoverageReason::RecordFeedLag);
     }
+    within_budget(request.options(), output)
+}
+
+/// Record gate for read-only remote Atlas queries: never reads local project
+/// messages, working notes, captured edits, or published turns.
+#[cfg(feature = "listener")]
+struct RemoteRecords;
+
+#[cfg(feature = "listener")]
+impl crate::service::RecordCheck for RemoteRecords {
+    fn hit(
+        &self,
+        _pointer: &RecordPointer,
+        _query: Option<&QueryText>,
+    ) -> se_types::Result<Read<RecordHit>> {
+        Ok(Read::Absent {
+            checked: "project records are excluded from remote Atlas queries".into(),
+        })
+    }
+}
+
+/// Execute one strictly read-only remote Atlas query against a destination
+/// project whose active repository roots were already verified in SQLite.
+/// Never triggers hooks, writes, or local project record reads.
+#[cfg(feature = "listener")]
+pub fn remote_owner_read(
+    owner: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+    request: &se_core::ops::AtlasRead,
+    roots: &[se_store::Root],
+    admission: &Admission,
+) -> AtlasResult<se_core::ops::AnyOutput> {
+    let viewer = match (
+        &admission.actor,
+        &admission.scope,
+        admission.session.as_ref(),
+    ) {
+        (Actor::Remote(principal), Scope::Project(_), None) => {
+            AtlasPrincipal::Remote(principal.clone())
+        }
+        (
+            Actor::Agent(_) | Actor::Human(_) | Actor::Guest | Actor::Chief(_) | Actor::Remote(_),
+            _,
+            _,
+        ) => {
+            return Err(SeError::invalid(
+                "remote Atlas query admission",
+                "a sessionless remote principal scoped to one verified destination project",
+            ));
+        }
+    };
+    let Scope::Project(project) = &admission.scope else {
+        return Err(SeError::invalid(
+            "remote Atlas query scope",
+            "one admitted registered project",
+        ));
+    };
+    let root = request.options().root.as_ref();
+    owner.observe_project(project, roots)?;
+    owner.request_interest(project, root)?;
+    let summary = owner.summary(project, root)?;
+    if &summary.project != project || root.is_some_and(|root| root != &summary.root) {
+        return Err(SeError::invalid(
+            "Atlas summary scope",
+            "the admitted project's selected registered root",
+        ));
+    }
+    if !readable(&summary) {
+        return within_budget(request.options(), unavailable(request, summary));
+    }
+    let engine = owner.engine(project, root)?;
+    let output = execute(&engine, request, &RemoteRecords, &viewer)?;
     within_budget(request.options(), output)
 }
 

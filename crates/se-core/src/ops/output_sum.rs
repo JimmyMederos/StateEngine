@@ -96,6 +96,7 @@ RemoteSend => RemoteSendCall, RemoteSendOutput;
 RemoteLaunch => RemoteLaunchCall, RemoteLaunchOutput;
 RemoteStop => RemoteStopCall, RemoteStopOutput;
 RemoteDelegate => RemoteDelegateCall, RemoteDelegateOutput;
+RemoteAtlas => RemoteAtlasCall, RemoteAtlasOutput;
 Resume => Resume, ResumeOutput;
 HandoffExport => HandoffExport, HandoffOutput;
 SessionContext => SessionContextRequest, SessionContextOutput;
