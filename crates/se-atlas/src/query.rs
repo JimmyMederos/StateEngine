@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod changes;
+pub mod cochange;
 mod covering;
 mod go_pkg;
 mod homonyms;
@@ -24,6 +25,7 @@ pub mod outline;
 mod reexports;
 pub mod refs;
 pub mod target;
+pub mod touched;
 
 pub use intra::{SAME_FILE_CALLERS, SameFileCallers, same_file_callers};
 pub(crate) use reexports::{

@@ -262,8 +262,10 @@ a conditional update into an unconditional overwrite.
         body: r#"Atlas is optional code navigation. Agents get four tools: stateengine_atlas_inspect,
 stateengine_atlas_find, stateengine_atlas_impact and stateengine_atlas_map. se atlas
 inspect, find, impact and map are the same calls from a shell; se atlas outline, refs
-and changes page one section further. Impact with diff: true (se atlas impact --diff)
-shows what your uncommitted changes reach.
+and changes page one section further. After editing, impact with diff: true (se atlas
+impact --diff) lists the symbols you touched, the callers to check, the tests to run and
+other agents' recent edits there. Files often changed together in Git history come last:
+a habit worth a look, not callers or tests.
 A query requires an installed, enabled controller; status reports unavailable,
 disabled, absent or updating rather than pretending results are empty.
 The native controller runs on Linux, Windows and macOS. Other compositions can report it

@@ -185,21 +185,30 @@ pub enum ImpactPlan {
     Target(ImpactQuery),
     Diff(DiffImpact),
 }
-/// The per-path query of a diff impact, all under the call's one budget.
+/// The per-path query of a diff impact. The call's budget bounds the combined
+/// answer, never one path's walk: rows cut there could not be told apart from
+/// room to spare.
 pub struct DiffImpact {
     pub base: String,
     depth: u8,
     include_name_only: bool,
     pub budget: QueryBudget,
 }
+/// `budget` with room for a whole walk, for an answer its reader fits later.
+pub fn walk(budget: QueryBudget) -> QueryBudget {
+    QueryBudget {
+        max_bytes: ATLAS_MAX_BYTES,
+        ..budget
+    }
+}
 impl DiffImpact {
-    pub fn query(&self, path: RelativePath) -> ImpactQuery {
+    pub fn query(&self, target: AtlasTarget) -> ImpactQuery {
         ImpactQuery {
-            target: AtlasTarget::File(path),
+            target,
             depth: self.depth,
             include_name_only: self.include_name_only,
             next: None,
-            budget: self.budget,
+            budget: walk(self.budget),
         }
     }
 }
@@ -651,6 +660,10 @@ pub struct AtlasImpactOutput {
     /// The changed paths a `diff` impact combines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<DiffScope>,
+    /// Files Git history changed with the target or the diff, apart from the
+    /// verified answer. Absent when the target has no single place in history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub co_changed: Option<CoChanged>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AtlasChangesOutput {

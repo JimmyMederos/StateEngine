@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 mod authorship;
+#[cfg(feature = "listener")]
+mod diff_reads;
 mod dirty;
 mod engine;
 mod error;

@@ -2,7 +2,7 @@
 //! empty byte range or a hop back to the dependent itself, and an unmeasured
 //! extent reads as unavailable rather than zero bytes.
 use se_atlas::render;
-use se_types::{ProjectId, Read, code::*};
+use se_types::{AgentId, ProjectId, Read, code::*};
 
 type Check = Result<(), Box<dyn std::error::Error>>;
 
@@ -255,13 +255,17 @@ fn a_diff_that_changed_nothing_claims_nothing_about_tests() -> Check {
         let scope = DiffScope {
             base: "HEAD".into(),
             paths,
-            more: false,
+            ..DiffScope::default()
         };
         let mut found = untested()?;
         if let Read::Present { value } = &mut found.data {
             value.dependents.clear();
         }
-        let page = render::diff_impact(&found, &scope, 65_536, render::Surface::Tool)?;
+        let beside = render::Beside {
+            diff: Some(&scope),
+            co_changed: None,
+        };
+        let page = render::impact_report(&found, beside, 65_536, render::Surface::Tool)?;
         Ok::<_, Box<dyn std::error::Error>>(page)
     };
     let clean = page(Vec::new())?;
@@ -272,5 +276,177 @@ fn a_diff_that_changed_nothing_claims_nothing_about_tests() -> Check {
     assert!(!clean.contains(NO_TESTS), "{clean}");
     let changed = page(vec![RelativePath::new("src/lib.rs")?])?;
     assert!(changed.contains(NO_TESTS), "{changed}");
+    Ok(())
+}
+
+type Made<T> = Result<T, Box<dyn std::error::Error>>;
+
+/// A diff of `files` files with something to say on every line of its head.
+fn busy_diff(files: usize, base: &str, stem: &str) -> Made<DiffScope> {
+    let path = |n: usize| RelativePath::new(format!("src/{stem}_{n:02}.rs"));
+    let paths = (0..files).map(path).collect::<Result<Vec<_>, _>>()?;
+    let mut scope = DiffScope {
+        base: base.into(),
+        more: true,
+        ..DiffScope::default()
+    };
+    // The first half was narrowed to symbols; the rest was read whole.
+    for (n, path) in paths.iter().enumerate().take(files / 2) {
+        scope.symbols.push(InspectCandidate {
+            name: format!("{stem}_symbol_{n:02}"),
+            kind: None,
+            path: path.clone(),
+            lines: (100, 220),
+            sig: None,
+        });
+        scope.removed.push(RemovedSymbol {
+            path: path.clone(),
+            name: format!("{stem}_removed_{n:02}"),
+            named_elsewhere: true,
+        });
+    }
+    for (n, path) in paths.iter().enumerate() {
+        scope.changed_tests.push(path.clone());
+        scope.edits.push(RecentEditor {
+            path: path.clone(),
+            agent: AgentId::from_parts(1, [3; 10])?,
+            name: format!("agent-{n}"),
+            observed_unix_ms: 0,
+        });
+    }
+    scope.edits.truncate(5);
+    scope.paths = paths;
+    Ok(scope)
+}
+
+fn reach(callers: u8, tests: u8) -> Made<Answer<Read<Impact>>> {
+    let rows = |stem: &str, count: u8| -> Made<Vec<Dependent>> {
+        (0..count)
+            .map(|n| {
+                let pointer = at(n, &format!("{stem}_{n:02}.rs"), None)?;
+                Ok(dependent(pointer, Vec::new()))
+            })
+            .collect()
+    };
+    answer(Impact {
+        dependents: rows("src/caller", callers)?,
+        tests: rows("tests/check", tests)?,
+        records: Vec::new(),
+        omitted_frontier: 0,
+        frontier_count_complete: true,
+        next: None,
+        complete: true,
+    })
+}
+
+fn habits() -> Made<CoChanged> {
+    let habit = |n: u32| -> Made<CoChange> {
+        Ok(CoChange {
+            path: RelativePath::new(format!("docs/{n}.md"))?,
+            commits: 9 - n,
+        })
+    };
+    Ok(CoChanged {
+        files: (0..8).map(habit).collect::<Made<_>>()?,
+        history_commits: 40,
+        history_complete: true,
+    })
+}
+
+/// Fit for `fitted` bytes as the service does, then render in `max`.
+fn report(
+    found: &mut Answer<Read<Impact>>,
+    scope: &DiffScope,
+    fitted: usize,
+    max: usize,
+    surface: render::Surface,
+) -> Made<String> {
+    let mut beside = habits()?;
+    render::fit_report(found, Some(scope), Some(&mut beside), fitted);
+    let beside = render::Beside {
+        diff: Some(scope),
+        co_changed: Some(&beside),
+    };
+    Ok(render::impact_report(found, beside, max, surface)?)
+}
+
+const HEAD_LINES: [&str; 6] = [
+    "diff against ",
+    "touched symbols: ",
+    "removed or renamed: ",
+    "whole files: ",
+    "changed tests to run: ",
+    "recent edits by others: ",
+];
+
+#[test]
+fn a_wide_diff_fits_every_budget_with_all_its_lines_and_its_callers() -> Check {
+    let long = "\u{e9}\u{4e2d}".repeat(40);
+    for scope in [
+        busy_diff(10, "HEAD", "transport_connection_handler")?,
+        busy_diff(32, &"b".repeat(200), &long)?,
+    ] {
+        for fitted in [768, 1024, 1200, 4096] {
+            // The command line renders in the whole budget, a tool call in
+            // the 256 bytes less that both are fitted for.
+            for (max, surface) in [
+                (fitted, render::Surface::Tool),
+                (fitted + 256, render::Surface::Cli),
+            ] {
+                let mut found = reach(30, 20)?;
+                // The longest index line an open index prints.
+                let coverage = &mut found.index.coverage;
+                (coverage.stale_files, coverage.partial_files) = (4_000, 4_000);
+                coverage.deferred_files = 4_000;
+                coverage.reasons = vec![
+                    CoverageReason::TimeLimit,
+                    CoverageReason::StaleSnapshot,
+                    CoverageReason::ReadFailure,
+                ];
+                let page = report(&mut found, &scope, fitted, max, surface)?;
+                assert!(page.len() <= max, "{} of {max}: {page}", page.len());
+                for line in HEAD_LINES {
+                    let count = page.lines().filter(|text| text.starts_with(line)).count();
+                    assert_eq!(count, 1, "{line} at {max}: {page}");
+                }
+                assert!(page.contains("src/caller_00.rs · 0 hops"), "{page}");
+                assert!(page.ends_with("some files unreadable\n"), "{page}");
+            }
+        }
+    }
+    // With room, the lines name what they always did.
+    let scope = busy_diff(10, "HEAD", "x")?;
+    let page = report(&mut reach(1, 1)?, &scope, 8192, 8192, render::Surface::Tool)?;
+    assert!(
+        page.starts_with(
+            "diff against HEAD: 10 changed files · src/x_00.rs, src/x_01.rs, src/x_02.rs, src/x_03.rs, src/x_04.rs, +5 and more not listed\n"
+        ),
+        "{page}"
+    );
+    Ok(())
+}
+
+#[test]
+fn companions_leave_a_compact_page_before_any_caller_or_test() -> Check {
+    let scope = busy_diff(7, "HEAD", "connection_handler")?;
+    let (mut with, mut without) = (0, 0);
+    for fitted in [768, 944, 1024, 1200] {
+        for rows in 0..24u8 {
+            for max in [fitted, fitted + 256] {
+                let mut found = reach(rows, rows)?;
+                let page = report(&mut found, &scope, fitted, max, render::Surface::Cli)?;
+                let callers = page.matches("src/caller_").count();
+                let kept = callers + page.matches("tests/check_").count();
+                if page.contains("changed together") {
+                    with += 1;
+                    assert_eq!(kept, usize::from(rows) * 2, "{fitted} in {max}: {page}");
+                } else {
+                    without += 1;
+                }
+                assert!(rows == 0 || kept > 0, "{page}");
+            }
+        }
+    }
+    assert!(with > 0 && without > 0, "{with} with, {without} without");
     Ok(())
 }

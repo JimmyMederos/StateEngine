@@ -20,7 +20,7 @@ const READER_GRACE: Duration = Duration::from_millis(250);
 
 type ReadResult = std::io::Result<(Vec<u8>, bool)>;
 
-pub(super) fn changed_paths(
+pub(crate) fn changed_paths(
     root: &Path,
     base: &str,
     max: usize,
@@ -50,9 +50,16 @@ pub(super) fn changed_paths(
     let mut found = ChangedPaths {
         paths: Vec::new(),
         more: false,
+        hunks: crate::Hunks::new(),
     };
     let mut seen = HashSet::new();
     collect_nul_paths(&diff_bytes, max, &mut found, &mut seen);
+    // Untracked files are listed after these and have no base to compare.
+    for path in found.paths.iter().take(super::hunks::MAX_FILES) {
+        if let Some(hunks) = file_hunks(root, base, path, deadline) {
+            found.hunks.insert(path.clone(), hunks);
+        }
+    }
     if found.more {
         return Ok(Some(found));
     }
@@ -66,6 +73,33 @@ pub(super) fn changed_paths(
     };
     collect_nul_paths(&untracked_bytes, max, &mut found, &mut seen);
     Ok(Some(found))
+}
+
+/// The changed lines of one modified text file. Any failure, the deadline
+/// included, leaves the file changed as a whole, which only widens the answer.
+fn file_hunks(root: &Path, base: &str, path: &str, deadline: Instant) -> Option<crate::FileHunks> {
+    let read = |args: &[&str]| run_git(root, args, deadline).ok().flatten();
+    let diff = read(&[
+        "--literal-pathspecs",
+        "diff",
+        "-U0",
+        "--inter-hunk-context=0",
+        "--diff-filter=M",
+        "--no-color",
+        "--no-renames",
+        "--relative",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+        base,
+        "--",
+        path,
+    ])?;
+    let runs = super::hunks::parse_unified(&diff)?;
+    let text = read(&["cat-file", "blob", &format!("{base}:./{path}")])?;
+    (text.len() <= super::hunks::MAX_BYTES)
+        .then(|| runs.over(text))
+        .flatten()
 }
 
 fn collect_nul_paths(
@@ -142,7 +176,7 @@ fn run_git(root: &Path, args: &[&str], deadline: Instant) -> Result<Option<Vec<u
     run_contained(spec, deadline)
 }
 
-pub(super) fn run_contained(
+pub(crate) fn run_contained(
     spec: ContainedChildSpec,
     deadline: Instant,
 ) -> Result<Option<Vec<u8>>, String> {

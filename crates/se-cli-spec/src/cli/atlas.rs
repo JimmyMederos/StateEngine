@@ -160,7 +160,7 @@ pub(super) fn command(name: &str, c: Command) -> Command {
                     .num_args(0..=1)
                     .default_missing_value("HEAD")
                     .value_name("BASE")
-                    .help("Instead of a target, every file changed since BASE (default HEAD), untracked included"),
+                    .help("Instead of a target, what changed since BASE (default HEAD), untracked files included"),
             )
             .arg(value("depth").default_value("2").help("Dependency hops to follow, 1..3"))
             .arg(toggle("include_name_only").long("include-name-only").help("Also list files that only mention the name, and tests matched by file name")),

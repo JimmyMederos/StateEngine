@@ -12,9 +12,13 @@ use se_types::{ProjectId, Read};
 use se_types::{SeError, code::*};
 
 #[cfg(feature = "listener")]
+mod beside;
+#[cfg(feature = "listener")]
 mod diff;
 #[cfg(feature = "listener")]
 mod inspect;
+#[cfg(feature = "listener")]
+mod touched;
 
 /// One presentation path for CLI and MCP. JSON remains the typed wire family.
 pub use se_atlas::render::Surface;
@@ -169,18 +173,30 @@ pub fn execute(
             answer: engine.refs(&input.query()?)?,
         }
         .into(),
-        AtlasRead::Impact(input) => match input.plan()? {
-            ImpactPlan::Target(query) => AtlasImpactOutput {
-                answer: engine.impact(&query, records)?,
-                diff: None,
-            },
-            ImpactPlan::Diff(diff) => {
-                let compact = input.options.format == AtlasFormat::Compact;
-                let max = compact.then(|| input.options.byte_budget.saturating_sub(256) as usize);
-                diff::impact(engine, &diff, records, max)?
-            }
+        AtlasRead::Impact(input) => {
+            let compact = input.options.format == AtlasFormat::Compact;
+            let compact_max =
+                compact.then(|| input.options.byte_budget.saturating_sub(256) as usize);
+            let (mut found, max_bytes) = match input.plan()? {
+                ImpactPlan::Target(mut query) => {
+                    let max_bytes = query.budget.max_bytes;
+                    // Walked whole, then trimmed once with what stands beside it.
+                    query.budget = se_core::ops::walk(query.budget);
+                    let found = AtlasImpactOutput {
+                        answer: engine.impact(&query, records)?,
+                        diff: None,
+                        co_changed: beside::target(engine, &query.target)?,
+                    };
+                    (found, max_bytes)
+                }
+                ImpactPlan::Diff(diff) => (
+                    diff::impact(engine, &diff, records, viewer)?,
+                    diff.budget.max_bytes,
+                ),
+            };
+            beside::fit(&mut found, compact_max, max_bytes as usize);
+            found.into()
         }
-        .into(),
         AtlasRead::Changes(input) => AtlasChangesOutput {
             answer: engine.changes(&input.query()?, viewer)?,
         }
@@ -325,6 +341,7 @@ fn unavailable(request: &se_core::ops::AtlasRead, index: IndexSummary) -> se_cor
         AtlasRead::Impact(_) => AtlasImpactOutput {
             answer: answer(index),
             diff: None,
+            co_changed: None,
         }
         .into(),
         AtlasRead::Changes(_) => AtlasChangesOutput {

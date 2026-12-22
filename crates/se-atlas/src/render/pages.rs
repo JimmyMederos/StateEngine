@@ -135,22 +135,17 @@ fn of(definition: Option<&RelativePath>) -> String {
     })
 }
 pub fn impact(answer: &Answer<Read<Impact>>, max: usize, surface: Surface) -> AtlasResult<String> {
-    impact_page(answer, Fit { max, surface }, true)
+    impact_page(answer, max, surface, true)
 }
-/// The combined impact of a diff: the changed paths, then what they reach.
-pub fn diff_impact(
+/// `targeted` is false when a diff changed nothing, so no target was walked,
+/// or changed a test itself, so an empty test list would read as untested.
+pub(super) fn impact_page(
     answer: &Answer<Read<Impact>>,
-    scope: &DiffScope,
     max: usize,
     surface: Surface,
+    targeted: bool,
 ) -> AtlasResult<String> {
-    let head = diff_scope(scope);
-    let max = max.saturating_sub(head.len());
-    let body = impact_page(answer, Fit { max, surface }, !scope.paths.is_empty())?;
-    Ok(head + &body)
-}
-/// `targeted` is false when a diff changed nothing, so no target was walked.
-fn impact_page(answer: &Answer<Read<Impact>>, fit: Fit, targeted: bool) -> AtlasResult<String> {
+    let fit = Fit { max, surface };
     let mut output = String::new();
     let value = match available(&answer.data) {
         Ok(value) => value,
@@ -369,12 +364,18 @@ fn author(edit: &CodeEdit, now_unix_ms: i64) -> String {
     let Some(at) = edit.observed_unix_ms else {
         return format!("edited by {name}");
     };
-    let age = match now_unix_ms.saturating_sub(at).max(0) / 60_000 {
+    format!(
+        "edited by {name} {} ago",
+        age(now_unix_ms.saturating_sub(at))
+    )
+}
+/// A past moment's age in its largest useful unit.
+pub(super) fn age(milliseconds: i64) -> String {
+    match milliseconds.max(0) / 60_000 {
         minutes @ 0..60 => format!("{minutes}m"),
         minutes @ 60..2880 => format!("{}h", minutes / 60),
         minutes => format!("{}d", minutes / 1440),
-    };
-    format!("edited by {name} {age} ago")
+    }
 }
 pub fn outline(
     answer: &Answer<Read<Outline>>,

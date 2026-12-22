@@ -3,13 +3,16 @@
 //! the reservation until it finishes, including after its receiver times out.
 #[path = "git2.rs"]
 mod backend;
-mod cli_diff;
+mod diff;
 mod fast_scan;
+mod history;
 mod index_format;
 mod registered_root;
 pub mod worktree;
 mod worktree_guard;
 mod worktree_types;
+pub use diff::hunks::{FileHunks, Hunks};
+pub use history::{CommitFiles, History, HistoryLimits, recent_history};
 pub use registered_root::registered_worktree;
 #[cfg(any(windows, target_os = "macos"))]
 mod watch_inventory;
@@ -116,6 +119,9 @@ pub struct ChangedPaths {
     pub paths: Vec<String>,
     /// More changed paths exist than were listed, or some were not UTF-8.
     pub more: bool,
+    /// The changed lines of modified text files among the first listed paths.
+    /// A path without them is new, deleted, binary, large or past the bound.
+    pub hunks: Hunks,
 }
 
 /// What `root`'s working tree changed against `base` (a branch, tag, commit
@@ -157,7 +163,7 @@ pub fn changed_paths(
     let (_flight, outcome) = outcome;
     match outcome {
         DiffOutcome::Found(found) => Ok(Some(found)),
-        DiffOutcome::CliFallback(reason) => cli_diff::changed_paths(root, base, max, deadline)
+        DiffOutcome::CliFallback(reason) => diff::cli::changed_paths(root, base, max, deadline)
             .map_err(|cli_err| format!("{reason}; {cli_err}")),
     }
 }
@@ -304,8 +310,8 @@ mod tests {
 ",
             )?;
             let deadline = Instant::now() + Duration::from_secs(10);
-            assert!(cli_diff::changed_paths(&root, "--exec=bad", 8, deadline).is_err());
-            Ok(cli_diff::changed_paths(&root, "HEAD", 8, deadline)?)
+            assert!(diff::cli::changed_paths(&root, "--exec=bad", 8, deadline).is_err());
+            Ok(diff::cli::changed_paths(&root, "HEAD", 8, deadline)?)
         })();
         std::fs::remove_dir_all(&root)?;
         let found = res?.ok_or("cli diff timed out")?;
@@ -348,7 +354,7 @@ mod tests {
             idx.write()?;
 
             let deadline = Instant::now() + Duration::from_secs(10);
-            Ok(cli_diff::changed_paths(&root, "HEAD", 8, deadline)?)
+            Ok(diff::cli::changed_paths(&root, "HEAD", 8, deadline)?)
         })();
         std::fs::remove_dir_all(&root)?;
         let found = res?.ok_or("cli diff timed out")?;
@@ -374,7 +380,7 @@ mod tests {
             env: Vec::new(),
         };
         let started = Instant::now();
-        let res = cli_diff::run_contained(spec, started + Duration::from_millis(200))?;
+        let res = diff::cli::run_contained(spec, started + Duration::from_millis(200))?;
         assert!(
             res.is_none(),
             "pipe-holding grandchild must time out cleanly"
@@ -640,7 +646,7 @@ mod tests {
             env: Vec::new(),
         };
         let started = Instant::now();
-        let res = cli_diff::run_contained(spec, started + Duration::from_millis(200));
+        let res = diff::cli::run_contained(spec, started + Duration::from_millis(200));
         let elapsed = started.elapsed();
         guard.finish(Duration::from_secs(5))?;
         let err = match res {

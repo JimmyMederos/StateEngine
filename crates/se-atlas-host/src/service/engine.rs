@@ -4,9 +4,10 @@
 //! first) and written path by path, with lazy delta compaction when due.
 //! Every long loop checks for a stop between files, so shutdown is prompt.
 mod batch;
+mod git;
 
 use crate::service::{
-    filter, githead,
+    filter,
     ignores::Ignores,
     records,
     root::{FeedReceipt, Msg, Shared},
@@ -43,8 +44,6 @@ const UNWATCHED_RECONCILE: Duration = Duration::from_secs(30);
 const RETRY_FAILED: Duration = Duration::from_secs(10);
 /// The longest a failed relink waits before its next attempt.
 const RELINK_RETRY_MAX: Duration = Duration::from_secs(600);
-/// The longest a head change waits for Git to release its index lock.
-const HEAD_LOCK_WAIT: Duration = Duration::from_secs(2);
 
 type Outcome<T> = std::result::Result<T, String>;
 
@@ -120,6 +119,7 @@ struct Engine<'a> {
     head: Option<Vec<u8>>,
     /// When a head change began waiting for Git's index lock.
     head_waiting: Option<Instant>,
+    history: git::History,
     last_write: Instant,
     last_reconcile: Instant,
     last_retry: Instant,
@@ -179,6 +179,7 @@ impl<'a> Engine<'a> {
             watcher: None,
             head: None,
             head_waiting: None,
+            history: git::History::Settled,
             last_write: Instant::now(),
             last_reconcile: Instant::now(),
             last_retry: Instant::now(),
@@ -506,6 +507,8 @@ impl<'a> Engine<'a> {
             self.refresh();
         } else if pending {
             self.flush();
+        } else if self.history.is_due() {
+            self.read_history();
         } else {
             self.compact();
         }
@@ -608,26 +611,6 @@ impl<'a> Engine<'a> {
     fn relink_due(&self) -> bool {
         self.relink_retry
             .is_some_and(|(at, _)| Instant::now() >= at)
-    }
-
-    /// Record the commit `HEAD` names, once Git has let go of its index lock
-    /// or [`HEAD_LOCK_WAIT`] has passed.
-    fn record_head(&mut self) {
-        let source = &self.shared.spec.source;
-        if githead::busy(source) {
-            let since = *self.head_waiting.get_or_insert_with(Instant::now);
-            if since.elapsed() < HEAD_LOCK_WAIT {
-                return;
-            }
-        }
-        self.head_waiting = None;
-        let Some(oid) = githead::head(source) else {
-            return;
-        };
-        if self.head.as_ref() != Some(&oid) && self.store.record_commit(&oid).is_ok() {
-            self.head = Some(oid);
-            self.refresh();
-        }
     }
 
     fn feed(&mut self, feed: &se_types::code::RecordFeed) -> se_types::Result<FeedReceipt> {
