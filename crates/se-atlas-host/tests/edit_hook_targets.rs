@@ -437,6 +437,7 @@ mod consumer_heads_up {
             repo.write("src/alone.js", "export const alone = 1;\n")?;
             let state = TempDir::new("edit-hook-consumer-state")?;
             let spec = RootSpec {
+                worktree: None,
                 project: f.project.clone(),
                 root: root_id(5)?,
                 source: std::fs::canonicalize(repo.path())?,

@@ -167,7 +167,7 @@ impl<'a> Engine<'a> {
         };
         let (store, rebuild) = Store::open(&shared.db(), &identity)
             .map_err(|e| format!("cannot open atlas.db: {e}"))?;
-        let _ = shared.source.set(source.clone());
+        shared.set_source(source.clone());
         let mut engine = Self {
             shared,
             store,
@@ -658,6 +658,7 @@ mod tests {
         let scratch = Scratch(path);
         std::fs::create_dir(scratch.0.join("source"))?;
         let (shared, _mailbox) = Shared::new(RootSpec {
+            worktree: None,
             project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
             source: scratch.0.join("source"),

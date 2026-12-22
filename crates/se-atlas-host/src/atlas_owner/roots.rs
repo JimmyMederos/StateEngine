@@ -46,14 +46,16 @@ impl Scan {
             ));
         }
         for record in page.into_items() {
-            match record.current.body {
+            let registered = match record.current.body {
                 EventBody::ProjectRegistered { project, roots, .. }
                 | EventBody::ProjectUpdated { project, roots, .. } => {
                     service.register(&project, specs(&project, &roots, &service.home)?)?;
+                    project
                 }
                 EventBody::ProjectMoved { project, to, .. } => {
                     let roots = std::slice::from_ref(&to);
                     service.register(&project, specs(&project, roots, &service.home)?)?;
+                    project
                 }
                 _ => {
                     return Err(SeError::invalid(
@@ -61,7 +63,8 @@ impl Scan {
                         "a committed active project head",
                     ));
                 }
-            }
+            };
+            service.restore_worktrees(host, &registered)?;
         }
         Ok(complete)
     }
@@ -93,6 +96,7 @@ pub(super) fn specs(
                 ));
             }
             Ok(RootSpec {
+                worktree: None,
                 project: project.clone(),
                 directory: home.join(project.as_str()).join(id.as_str()),
                 root: id,

@@ -170,7 +170,7 @@ impl Root {
         let Some(source) = self.shared.source() else {
             return Ok(false);
         };
-        Ok(reconcile::stat(source, path)
+        Ok(reconcile::stat(&source, path)
             .map_err(|e| index_error(&e))?
             .is_some())
     }
@@ -226,7 +226,7 @@ impl Root {
                 let ([symbol, ..], [file]) = (&found.definitions[..], &found.files[..]) else {
                     return Ok(None);
                 };
-                let local = match source {
+                let local = match &source {
                     // A capped list may leave out some of the symbol's own
                     // impl blocks, which would then read as its callers.
                     Some(source) if !found.definitions_capped => {
@@ -282,7 +282,7 @@ impl Root {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
-        if reconcile::stat(source, path)
+        if reconcile::stat(&source, path)
             .map_err(|e| index_error(&e))?
             .is_none()
         {
@@ -351,7 +351,7 @@ impl Root {
         let Some(source) = self.shared.source() else {
             return Ok(None);
         };
-        match reconcile::stat(source, path).map_err(|e| index_error(&e))? {
+        match reconcile::stat(&source, path).map_err(|e| index_error(&e))? {
             Some((size, _)) if size >= HOOK_OUTLINE_BYTES => {}
             _ => return Ok(None),
         }
@@ -409,6 +409,7 @@ mod tests {
             project: "prj_01890000-0000-7000-8000-000000000001".parse()?,
             root: "aroot_01890000-0000-7000-8000-000000000002".parse()?,
             memory: None,
+            worktree: None,
             epoch: None,
             generation: None,
             state,

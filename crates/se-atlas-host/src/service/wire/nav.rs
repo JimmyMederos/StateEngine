@@ -142,7 +142,7 @@ pub(crate) fn refs(
         deadline: query.budget.work,
     };
     let found = shared.with_reader(|reader| {
-        se_atlas::query::refs::refs(reader, source, &request).map_err(|e| index_error(&e))
+        se_atlas::query::refs::refs(reader, &source, &request).map_err(|e| index_error(&e))
     })?;
     let refs = match unresolved(index, found, &query.target)? {
         Ok(refs) => refs,
@@ -271,12 +271,8 @@ pub(crate) fn impact(
     };
     let source = shared.source();
     let found = shared.with_reader(|reader| {
-        se_atlas::query::impact::impact_with_source(
-            reader,
-            source.map(std::sync::Arc::as_ref),
-            &request,
-        )
-        .map_err(|e| index_error(&e))
+        se_atlas::query::impact::impact_with_source(reader, source.as_deref(), &request)
+            .map_err(|e| index_error(&e))
     })?;
     let found = match unresolved(index, found, &query.target)? {
         Ok(found) => found,

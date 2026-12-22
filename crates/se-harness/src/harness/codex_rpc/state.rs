@@ -34,6 +34,7 @@ pub(super) struct State {
     pub canonical_bytes: usize,
     pub(super) capture_overflow: Option<se_types::ErrorBody>,
     pub failure: Option<se_types::ErrorBody>,
+    pub(super) host_close: settle::HostClose,
     pub(super) pending_approvals: BTreeMap<String, super::approval::PendingCodexApproval>,
 }
 #[derive(Default)]
@@ -93,6 +94,12 @@ impl Binding {
         if let Some(error) = &state.failure {
             return Err(error.clone().into());
         }
+        if state.end_expected() {
+            return Err(SeError::invalid(
+                "Codex transport",
+                "a connection this host has not closed",
+            ));
+        }
         Ok(state.active_turn.clone())
     }
     pub fn capture_overflow(&self) -> Result<Option<se_types::ErrorBody>> {
@@ -138,6 +145,7 @@ impl Binding {
             state.progress.terminal_with("failed", category);
             state.failure.get_or_insert_with(|| error.body.clone());
             state.pending_approvals.clear();
+            state.host_close.failed();
             for (_, reply) in std::mem::take(&mut state.pending) {
                 let _ = reply.send(Err(SeError::from(error.body.clone()).into()));
             }

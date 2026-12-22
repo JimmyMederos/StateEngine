@@ -1,6 +1,6 @@
 //! Per-worktree record feed scheduling. A stalled writer cannot borrow the
 //! short continuation delay of another writer that is making progress.
-use super::{AtlasHost, FEED_AGAIN, FEED_PASS, HumanId, Pass, ProjectId, Root, records};
+use super::{AtlasHost, FEED_AGAIN, FEED_PASS, HumanId, Pass, ProjectId, Root, RootId, records};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -43,6 +43,11 @@ impl Queue {
                     retry: None,
                 }),
         );
+    }
+
+    /// Drop a closing root now, not at the next pass.
+    pub(super) fn forget(&mut self, root: &RootId) {
+        self.0.retain(|pending| &pending.root.spec().root != root);
     }
 
     pub(super) fn advance(&mut self, host: &dyn AtlasHost, owner: &HumanId, pass: &mut Pass) {

@@ -6,9 +6,10 @@ use crate::service::{HookRead, Root};
 use crate::{
     atlas_queries::{principal, readable, request_project},
     atlas_runtime::{read_port::AtlasOwnerPort, record_fence::RecordFeedTicket},
+    delegate_worktree::{agent, own_root},
 };
 use se_core::ops::{AtlasAugment, AtlasHookOutput, AtlasHookTarget};
-use se_store::{Actor, Admission, Scope, Snapshot};
+use se_store::{Admission, Scope, Snapshot};
 use se_types::{AgentId, Result, code::*};
 
 pub fn owner_augment<R: Snapshot>(
@@ -18,10 +19,7 @@ pub fn owner_augment<R: Snapshot>(
     read: &mut R,
     admission: &Admission,
 ) -> Result<AtlasHookOutput> {
-    let editor = match &admission.actor {
-        Actor::Agent(agent) => Some(agent),
-        Actor::Human(_) | Actor::Guest | Actor::Remote(_) | Actor::Chief(_) => None,
-    };
+    let editor = agent(admission);
     owner_augment_for(owner, ticket, input, read, admission, editor)
 }
 
@@ -70,7 +68,12 @@ fn augment_v5<R: Snapshot>(
     let Scope::Project(project) = &admission.scope else {
         return Ok(None);
     };
-    let root = input.root.as_ref();
+    // The caller's own worktree, so its edits there are matched and noted.
+    let root = match &input.root {
+        Some(root) => Some(root.clone()),
+        None => own_root(owner, read, project, editor)?,
+    };
+    let root = root.as_ref();
     request_project(owner, read, project, root)?;
     if let (AtlasHookTarget::Edit(path), Some(editor)) = (&input.target, editor) {
         let engine = owner.engine(project, root)?;

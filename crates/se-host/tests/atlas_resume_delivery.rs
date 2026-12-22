@@ -20,6 +20,7 @@ use std::io::Write;
 fn index(f: &Fixture) -> Result<IndexSummary, Box<dyn std::error::Error>> {
     Ok(IndexSummary {
         memory: None,
+        worktree: None,
         project: f.project.clone(),
         root: RootId::from_parts(1, [2; 10])?,
         epoch: Some(CacheEpoch::from_parts(1, [3; 10])?),

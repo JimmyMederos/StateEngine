@@ -70,12 +70,12 @@ pub(crate) fn find(
         None => 0,
     };
     shared.with_reader(|reader| {
-        let outcome = se_atlas::search::search(reader, source, &request(query, offset))
+        let outcome = se_atlas::search::search(reader, &source, &request(query, offset))
             .map_err(|error| index_error(&error))?;
         let view = View {
             shared,
             reader,
-            source,
+            source: &source,
             index,
             dirty,
         };

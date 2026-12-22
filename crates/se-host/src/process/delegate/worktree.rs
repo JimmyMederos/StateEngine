@@ -8,7 +8,6 @@ use se_core::{
     ops::delegate::{
         DelegateStartPlan, DelegateWorktreeReport, WorktreeChanges, WorktreeFile, WorktreeOutcome,
     },
-    project_row::{self, ProjectRow},
     store_error::store_error,
 };
 use se_repository::managed_worktree::{self as managed, Cleanup, ManagedWorktree, Settled};
@@ -67,15 +66,27 @@ impl LaunchCoordinator {
             return Ok(Some(recorded));
         }
         let (home, until) = (self.options.home.clone(), deadline.at());
+        let atlas = self.atlas.clone();
+        let (project, agent) = (project.clone(), agent.clone());
         self.on_pool(deadline, move || {
-            if !newly_created
-                && managed::exists(&wanted).map_err(|cause| error("delegate worktree", cause))?
-            {
-                return Ok(());
+            let made = !newly_created
+                && managed::exists(&wanted).map_err(|cause| error("delegate worktree", cause))?;
+            if !made {
+                let home = se_proc::canonicalize_path(&home)
+                    .map_err(|cause| error("data home for delegate worktrees", cause))?;
+                managed::create(&home, &wanted, until).map_err(refusal)?;
             }
-            let home = se_proc::canonicalize_path(&home)
-                .map_err(|cause| error("data home for delegate worktrees", cause))?;
-            managed::create(&home, &wanted, until).map_err(refusal)
+            // Indexed before its agent asks. The agent's own first query tries
+            // again, so a failure here never stops the launch.
+            if atlas.is_installed()
+                && let Err(failure) = atlas.observe_worktree(&project, &agent, &wanted)
+            {
+                diagnostic!(
+                    "Atlas has not indexed {agent}'s worktree yet: {}",
+                    failure.body
+                );
+            }
+            Ok(())
         })
         .await?;
         Ok(Some(recorded))
@@ -97,8 +108,20 @@ impl LaunchCoordinator {
         // Leave the caller time to record the outcome.
         let bound = deadline.stage(deadline.remaining()? / 2)?;
         let (target, until) = (recorded.clone(), bound.at());
+        let (atlas, project) = (self.atlas.clone(), project.clone());
         let settled = self
-            .on_pool(&bound, move || Ok(managed::settle(&target, cleanup, until)))
+            .on_pool(&bound, move || {
+                // The worker has stopped, so its index goes first: an open
+                // watch or folder handle would keep Windows from removing the
+                // worktree. A look that raced the first release is ended by
+                // the second, once the folder is gone.
+                release_index(&atlas, &project, &target, until);
+                let settled = managed::settle(&target, cleanup, until);
+                if matches!(settled, Ok(Settled::Cleaned { .. } | Settled::Gone { .. })) {
+                    release_index(&atlas, &project, &target, until);
+                }
+                Ok(settled)
+            })
             .await;
         let outcome = match settled {
             Ok(Ok(settled)) => outcome(settled),
@@ -179,38 +202,7 @@ impl LaunchCoordinator {
     ) -> Result<Option<(DelegateWorktree, ManagedWorktree)>> {
         let (project_id, target) = (project.clone(), agent.clone());
         self.read_as_owner(project, deadline, move |cx| {
-            let record = se_core::scope::require_present(
-                cx.read
-                    .principal(se_store::Actor::Agent(target))
-                    .map_err(|cause| store_error(&cause))?,
-                "delegated worker",
-                se_core::scope::COMMITTED_READ_RECOVERY,
-            )?;
-            let EventBody::PrincipalRegistered {
-                ephemeral: Some(spec),
-                ..
-            } = record
-                .original
-                .map_or(record.current.body, |first| first.body)
-            else {
-                return Ok(None);
-            };
-            let Some(worktree) = spec.worktree else {
-                return Ok(None);
-            };
-            let root = match project_row::current(cx.read, project_id, "delegation project")? {
-                ProjectRow::Repository { roots, .. } => roots.into_iter().next(),
-                ProjectRow::CoordinationHome { .. } | ProjectRow::Removed { .. } => None,
-            }
-            .ok_or_else(|| se_core::scope::missing_project_root("delegation project"))?
-            .path;
-            let managed = ManagedWorktree {
-                root: root.to_local()?,
-                path: worktree.path.to_local()?,
-                branch: worktree.branch.clone(),
-                base: worktree.base_sha.clone(),
-            };
-            Ok(Some((worktree, managed)))
+            se_atlas_host::delegate_worktree::recorded(cx.read, &project_id, &target)
         })
         .await
     }
@@ -225,6 +217,26 @@ impl LaunchCoordinator {
     ) -> Result<T> {
         let admission: Admission = self.owner_project_admission(project);
         self.store.read(admission, deadline, work).await
+    }
+}
+
+/// Longest a settlement waits for the worktree's index to close.
+const INDEX_RELEASE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The Atlas owner retries what does not finish here, so a worker's result
+/// never waits on its index.
+fn release_index(
+    atlas: &crate::atlas_runtime::read_port::AtlasOwnerPort,
+    project: &ProjectId,
+    worktree: &ManagedWorktree,
+    until: std::time::Instant,
+) {
+    let bound = until.min(std::time::Instant::now() + INDEX_RELEASE);
+    if let Err(failure) = atlas.release_worktree(project, worktree, bound) {
+        diagnostic!(
+            "A finished worktree's Atlas index is still closing: {}",
+            failure.body
+        );
     }
 }
 

@@ -54,6 +54,7 @@ fn packet(value: Outline, lines: (u32, u32), surface: Surface) -> Outcome<String
         state: IndexState::Current,
         coverage: Coverage::default(),
         memory: None,
+        worktree: None,
     };
     let definition = InspectCandidate {
         name: "target".into(),

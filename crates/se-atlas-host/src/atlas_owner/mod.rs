@@ -6,11 +6,12 @@ mod feed;
 mod read;
 pub mod records;
 mod roots;
+mod worktrees;
 use crate::host::AtlasHost;
 use crate::service::{Root, RootSpec, report};
 use se_core::store_error::store_error;
 use se_store::{Actor, Admission, Scope, Snapshot};
-use se_types::{HumanId, ProjectId, Result, SeError, code::RootId};
+use se_types::{AgentId, HumanId, ProjectId, Result, SeError, code::RootId};
 use std::{
     any::Any,
     path::PathBuf,
@@ -25,15 +26,39 @@ pub struct Service {
     enabled: bool,
     interests: Arc<crate::atlas_runtime::record_fence::RecordFeedFence>,
     roots: Mutex<Vec<Registered>>,
+    /// Released worktrees whose writer or index folder is not gone yet.
+    closing: Mutex<Vec<worktrees::Closing>>,
     /// Projects whose committed records may not all be in their engines.
     feeding: Mutex<Vec<ProjectId>>,
+    /// Lock order everywhere: this, then `roots`, then `closing`.
     pending_feed: Mutex<feed::Queue>,
+}
+
+/// Why a worktree is registered, and so what ends its registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RootOrigin {
+    /// One of the project's saved roots, for as long as the catalogue lists it.
+    Project,
+    /// A temporary agent's own worktree, until it is settled or that agent
+    /// retires. The catalogue never lists it, so a scan never ends it.
+    DelegateWorktree(AgentId),
 }
 
 /// One registered worktree; `root` is absent while Atlas is disabled.
 struct Registered {
     spec: RootSpec,
+    origin: RootOrigin,
     root: Option<Arc<Root>>,
+}
+
+impl Registered {
+    fn is_saved_root_of(&self, project: &ProjectId) -> bool {
+        &self.spec.project == project
+            && match self.origin {
+                RootOrigin::Project => true,
+                RootOrigin::DelegateWorktree(_) => false,
+            }
+    }
 }
 
 /// Bound for stopping one replaced worktree's writer.
@@ -56,6 +81,7 @@ impl Service {
             enabled,
             interests,
             roots: Mutex::new(Vec::new()),
+            closing: Mutex::new(Vec::new()),
             feeding: Mutex::new(Vec::new()),
             pending_feed: Mutex::new(feed::Queue::default()),
         }))
@@ -65,8 +91,18 @@ impl Service {
         self.roots.lock().map_err(|_| busy())
     }
 
-    /// Make `specs` the project's worktrees, starting new engines and
-    /// stopping ones whose worktree left or moved. True when anything changed.
+    /// Start `spec`'s engine, or none while Atlas is disabled.
+    fn start_root(&self, spec: &RootSpec) -> Result<Option<Arc<Root>>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+        let interests = self.interests.clone();
+        Root::start_notifying(spec.clone(), move || interests.wake_owner()).map(Some)
+    }
+
+    /// Make `specs` the project's saved roots, starting new engines and
+    /// stopping ones whose root left or moved. Temporary agents' worktrees
+    /// are left alone. True when anything changed.
     fn register(&self, project: &ProjectId, specs: Vec<RootSpec>) -> Result<bool> {
         let mut retired = Vec::new();
         let mut failed = None;
@@ -75,7 +111,7 @@ impl Service {
             let before = roots.len();
             let mut changed = false;
             roots.retain_mut(|registered| {
-                let keep = &registered.spec.project != project
+                let keep = !registered.is_saved_root_of(project)
                     || specs.iter().any(|spec| spec == &registered.spec);
                 if !keep {
                     changed = true;
@@ -87,20 +123,16 @@ impl Service {
                 if roots.iter().any(|registered| registered.spec == spec) {
                     continue;
                 }
-                let root = if self.enabled {
-                    let interests = self.interests.clone();
-                    match Root::start_notifying(spec.clone(), move || interests.wake_owner()) {
-                        Ok(root) => Some(root),
-                        Err(error) => {
-                            // Retired writers still stop below.
-                            failed.get_or_insert(error);
-                            continue;
-                        }
+                let root = match self.start_root(&spec) {
+                    Ok(root) => root,
+                    Err(error) => {
+                        // Retired writers still stop below.
+                        failed.get_or_insert(error);
+                        continue;
                     }
-                } else {
-                    None
                 };
-                roots.push(Registered { spec, root });
+                let origin = RootOrigin::Project;
+                roots.push(Registered { spec, origin, root });
                 changed = true;
             }
             changed || roots.len() != before
@@ -116,7 +148,8 @@ impl Service {
         failed.map_or(Ok(changed), Err)
     }
 
-    /// The project's selected worktree.
+    /// The project's selected worktree. A temporary agent's worktree is only
+    /// ever selected by its ID, never as the project's one default root.
     fn select(
         &self,
         project: &ProjectId,
@@ -124,15 +157,12 @@ impl Service {
     ) -> Result<(RootSpec, Option<Arc<Root>>)> {
         let roots = self.roots()?;
         let mut matching = roots.iter().filter(|registered| {
-            &registered.spec.project == project
-                && selected.is_none_or(|id| id == &registered.spec.root)
-        });
-        let first = matching.next().ok_or_else(|| {
-            SeError::invalid(
-                "Atlas query root",
-                "a current registered worktree of this project",
+            selected.map_or_else(
+                || registered.is_saved_root_of(project),
+                |id| &registered.spec.project == project && id == &registered.spec.root,
             )
-        })?;
+        });
+        let first = matching.next().ok_or_else(not_registered)?;
         if matching.next().is_some() {
             return Err(SeError::invalid(
                 "Atlas query root",
@@ -149,6 +179,13 @@ impl Service {
             .filter_map(|registered| registered.root.clone())
             .collect())
     }
+}
+
+fn not_registered() -> SeError {
+    SeError::invalid(
+        "Atlas query root",
+        "a current registered worktree of this project",
+    )
 }
 
 fn busy() -> SeError {
@@ -272,9 +309,15 @@ impl Service {
         if pass.rescan {
             pass.schedule(Instant::now() + FEED_AGAIN);
         }
+        // Read before the feed queue is taken: a failed read keeps it queued.
+        let changed = self.feeding.lock().map_err(|_| busy())?.clone();
+        self.close_retired(host, &changed)?;
+        self.finish_closing(&mut pass)?;
+        // The queue first: a root released after this look waits for this pass
+        // and then leaves the queue, so it is never queued again.
+        let mut pending = self.pending_feed.lock().map_err(|_| busy())?;
         let started = self.started()?;
         let waiting = std::mem::take(&mut *self.feeding.lock().map_err(|_| busy())?);
-        let mut pending = self.pending_feed.lock().map_err(|_| busy())?;
         pending.update(&started, &waiting);
         pending.advance(host, &self.owner, &mut pass);
         Ok(pass)
@@ -299,7 +342,8 @@ impl Service {
         host.run_owned(
             remaining,
             Box::new(move || {
-                let started = self.started()?;
+                let mut started = self.started()?;
+                started.extend(self.closing_roots()?);
                 for root in &started {
                     root.signal_stop();
                 }

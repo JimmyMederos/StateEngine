@@ -19,6 +19,8 @@ use se_types::{Read, code::*, terminal};
 /// Hits shown under one file; the rest of that file's hits on the page are
 /// counted, so one noisy file cannot fill the screen.
 pub const HITS_PER_FILE: usize = 3;
+/// The longest worktree folder an index line shows in full.
+const WORKTREE_BYTES: usize = 256;
 /// One line of untrusted text: controls, BiDi and invisible characters escaped.
 pub fn escape(text: &str) -> String {
     terminal::line(text).into_owned()
@@ -441,6 +443,11 @@ fn footer(index: &IndexSummary) -> String {
             CoverageReason::RetentionGap => " · retained since the oldest kept change",
             _ => continue,
         });
+    }
+    // Named on every answer: this folder, not the project's own checkout.
+    if let Some(worktree) = &index.worktree {
+        line.push_str(" · worktree ");
+        line.push_str(&terminal::preview_line(&worktree.path, WORKTREE_BYTES, "…"));
     }
     line.push('\n');
     line

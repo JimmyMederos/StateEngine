@@ -527,6 +527,21 @@ impl Harness for CodexHarness {
         Box::pin(async move {
             let binding = bound(binding)?;
             let conversation = binding.conversation()?;
+            if let settle::HostClose::Closed {
+                unconfirmed_cleanup,
+            } = binding.host_close()?
+            {
+                // An earlier attempt closed this connection. Only the native
+                // stop is left, and what that attempt could not confirm.
+                return Ok(ProviderInterrupt {
+                    conversation,
+                    requested: true,
+                    unconfirmed_cleanup,
+                    vendor_event: Read::Absent {
+                        checked: "the host already closed this connection".into(),
+                    },
+                });
+            }
             let active = binding.active_turn()?;
             // One grace budget bounds the whole stop: the interrupt takes at
             // most a third, so the asks that leave the shared server's thread
@@ -569,6 +584,7 @@ impl Harness for CodexHarness {
                     unconfirmed.join(" and ")
                 )
             });
+            let closing = binding.begin_close()?;
             let closed = binding
                 .sender
                 .lock()
@@ -587,6 +603,7 @@ impl Harness for CodexHarness {
                     None => failure,
                 });
             }
+            closing.sent(unconfirmed_cleanup.clone())?;
             Ok(ProviderInterrupt { conversation, requested: true, unconfirmed_cleanup, vendor_event: active.map_or_else(|| Read::Absent { checked: "no active vendor turn; native process exit remains independently required".into() }, |value| Read::Present { value }) })
         })
     }
@@ -671,13 +688,16 @@ impl AdapterBinding for Arc<Binding> {
             capture_pending: changed,
             ..Default::default()
         };
-        let has_approvals = self
-            .state
-            .lock()
-            .is_ok_and(|s| s.pending_approvals.values().any(|a| !a.responded));
-        match self.active_turn() {
-            Ok(turn) => observed.idle = Some(turn.is_none() && !has_approvals),
-            Err(error) => observed.failure = Some(error.body),
+        let Ok(state) = self.state.lock() else {
+            observed.failure = Some(poisoned().body);
+            return observed;
+        };
+        if let Some(failure) = &state.failure {
+            observed.failure = Some(failure.clone());
+        } else if !state.end_expected() {
+            // Closed after its last turn is neither working nor failed.
+            let asking = state.pending_approvals.values().any(|a| !a.responded);
+            observed.idle = Some(state.active_turn.is_none() && !asking);
         }
         observed
     }

@@ -2,6 +2,7 @@
 //! query starts a build; registering a worktree only starts its writer.
 use super::*;
 use crate::atlas_runtime::read_port::AtlasReadPort;
+use se_repository::managed_worktree::ManagedWorktree;
 use se_types::code::{Coverage, IndexState, IndexSummary};
 
 impl Service {
@@ -14,6 +15,7 @@ impl Service {
             state: IndexState::Disabled,
             coverage: Coverage::default(),
             memory: None,
+            worktree: spec.worktree.clone(),
         }
     }
 }
@@ -31,6 +33,33 @@ impl AtlasReadPort for Service {
         Ok(())
     }
 
+    fn observe_worktree(
+        &self,
+        project: &ProjectId,
+        agent: &AgentId,
+        worktree: &ManagedWorktree,
+    ) -> Result<RootId> {
+        self.register_worktree(project, agent, worktree)
+    }
+
+    fn release_worktree(
+        &self,
+        project: &ProjectId,
+        worktree: &ManagedWorktree,
+        until: Instant,
+    ) -> Result<()> {
+        self.discard_worktree(project, worktree, until)
+    }
+
+    fn require_saved_root(&self, project: &ProjectId, root: &RootId) -> Result<()> {
+        let roots = self.roots()?;
+        let saved = |known: &Registered| known.is_saved_root_of(project);
+        if roots.iter().any(|r| saved(r) && &r.spec.root == root) {
+            return Ok(());
+        }
+        Err(not_registered())
+    }
+
     fn request_interest(&self, project: &ProjectId, _root: Option<&RootId>) -> Result<()> {
         if self.enabled {
             self.interests.interest(project)?;
@@ -46,7 +75,7 @@ impl AtlasReadPort for Service {
         let registered = self
             .roots()?
             .iter()
-            .any(|registered| &registered.spec.project == project);
+            .any(|registered| registered.is_saved_root_of(project));
         if !registered {
             return Ok(se_types::Read::Unknown {
                 what: "Atlas has not observed this project's registration yet; a query starts indexing and status shows progress.".into(),

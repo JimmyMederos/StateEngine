@@ -9,12 +9,12 @@ use crate::service::{
 use se_atlas::index::{custody::IndexSourceRoot, store::Reader};
 use se_types::{
     ProjectId, Result,
-    code::{CacheEpoch, IndexSummary, RecordFeed, RootId},
+    code::{CacheEpoch, DescribedWorktree, IndexSummary, RecordFeed, RootId},
 };
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender, SyncSender},
     },
@@ -31,6 +31,8 @@ pub struct RootSpec {
     pub source: PathBuf,
     /// A directory owned by this root alone; the store lives inside it.
     pub directory: PathBuf,
+    /// Set when `source` is a temporary agent's worktree; answers name it.
+    pub worktree: Option<DescribedWorktree>,
 }
 
 /// What a record feed batch did.
@@ -75,7 +77,9 @@ pub(crate) struct ReaderPool {
 
 pub(crate) struct Shared {
     pub spec: RootSpec,
-    pub source: OnceLock<Arc<IndexSourceRoot>>,
+    /// The open project folder, from the store's opening until the root is
+    /// closed. Windows cannot remove a folder while a handle on it is open.
+    source: Mutex<Option<Arc<IndexSourceRoot>>>,
     pub dirty: Mutex<DirtySet>,
     witnesses: Mutex<Witnesses>,
     pub progress: Mutex<Progress>,
@@ -94,7 +98,7 @@ impl Shared {
         let (sender, receiver) = mpsc::channel();
         let shared = Arc::new(Shared {
             spec,
-            source: OnceLock::new(),
+            source: Mutex::new(None),
             dirty: Mutex::new(DirtySet::default()),
             witnesses: Mutex::new(Witnesses::default()),
             progress: Mutex::new(Progress::default()),
@@ -152,6 +156,7 @@ impl Shared {
             state: progress.state(&dirty),
             coverage: progress.coverage(&dirty),
             memory: None,
+            worktree: self.spec.worktree.clone(),
         };
         let paths = Dirty {
             paths: dirty.snapshot(),
@@ -200,8 +205,17 @@ impl Shared {
         }
     }
 
-    pub fn source(&self) -> Option<&Arc<IndexSourceRoot>> {
-        self.source.get()
+    pub fn source(&self) -> Option<Arc<IndexSourceRoot>> {
+        self.source_slot().clone()
+    }
+
+    pub fn set_source(&self, source: Arc<IndexSourceRoot>) {
+        *self.source_slot() = Some(source);
+    }
+
+    /// Every hold is one whole read or write, so poison cannot tear the slot.
+    fn source_slot(&self) -> MutexGuard<'_, Option<Arc<IndexSourceRoot>>> {
+        self.source.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -281,6 +295,20 @@ impl Root {
     pub fn signal_stop(&self) {
         self.shared.stopping.store(true, Ordering::Release);
         self.shared.send(Msg::Stop);
+    }
+
+    /// Close a stopped root's idle store connections and its project folder, so
+    /// both folders can be deleted while something still holds this root.
+    #[cfg(all(
+        feature = "listener",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    pub(crate) fn close_handles(&self) -> Result<()> {
+        self.shared.source_slot().take();
+        let mut pool = self.shared.readers.lock();
+        pool.as_mut()
+            .map(|pool| pool.idle.clear())
+            .map_err(|_| poisoned("reader pool"))
     }
 
     /// Wait until `until` for a signalled writer. A writer still running at

@@ -464,7 +464,7 @@ impl Thread<'_> {
             return false;
         };
         filter::classify_directory(path) == Reported::Source
-            && self.ignores.ignored_directory(source, path)
+            && self.ignores.ignored_directory(&source, path)
     }
 
     /// Notifications on Linux and macOS carry the directory bit.
@@ -622,6 +622,7 @@ mod tests {
         let source = std::env::current_dir()?.canonicalize()?;
         let root = NativeSourceRoot::open(&source)?;
         let (shared, mailbox) = Shared::new(RootSpec {
+            worktree: None,
             project: ProjectId::from_parts(1_700_000_000_000, [1; 10])?,
             root: RootId::from_parts(1_700_000_000_000, [2; 10])?,
             source: source.clone(),

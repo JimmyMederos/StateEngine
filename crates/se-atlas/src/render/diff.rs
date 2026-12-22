@@ -14,6 +14,10 @@ const LINE_BYTES: usize = 384;
 const LINE_ITEMS: usize = 5;
 /// The longest path or name shown in full.
 const NAME_BYTES: usize = 96;
+/// Digits of a worktree's base commit shown.
+const BASE_BYTES: usize = 12;
+/// The fewest digits read as a shortened commit hash.
+const SHORT_HASH: usize = 7;
 /// The longest agent name shown with an edit.
 const AGENT_BYTES: usize = 48;
 
@@ -42,7 +46,11 @@ pub fn fit_report(
         Read::Present { value } => impact_rows(value),
         Read::Absent { .. } | Read::Unknown { .. } | Read::Unreadable { .. } => 0,
     };
-    let head = diff.map_or(0, |scope| diff_scope(scope, head_room(max)).len());
+    let head = diff.map_or(0, |scope| {
+        // The CLI's hint is the longer spelling, so this fits either surface.
+        let base = worktree_base(answer, scope, Surface::Cli);
+        diff_scope(scope, base, head_room(max)).len()
+    });
     let found = rows(answer);
     fit_impact(answer, max.saturating_sub(head));
     if rows(answer) < found
@@ -67,7 +75,8 @@ pub fn impact_report(
     let mut body = impact_page(answer, max, surface, targeted)?;
     let room = max.saturating_sub(body.len());
     let head = beside.diff.map_or_else(String::new, |scope| {
-        diff_scope(scope, room.min(head_room(max)))
+        let base = worktree_base(answer, scope, surface);
+        diff_scope(scope, base, room.min(head_room(max)))
     });
     if let Some(found) = beside.co_changed {
         let section = co_changed(found, room.saturating_sub(head.len()));
@@ -78,6 +87,37 @@ pub fn impact_report(
         }
     }
     Ok(head + &body)
+}
+
+/// In a temporary agent's worktree, how to cover the commits made there: a
+/// diff against `HEAD` leaves them out, so on its own it reads as no change.
+fn worktree_base(
+    answer: &Answer<Read<Impact>>,
+    scope: &DiffScope,
+    surface: Surface,
+) -> Option<String> {
+    let base = &answer.index.worktree.as_ref()?.base;
+    if names_commit(&scope.base, base) {
+        return None;
+    }
+    let base = preview_line(base, BASE_BYTES, "");
+    let ask = match surface {
+        Surface::Cli => format!("--diff {base}"),
+        Surface::Tool => format!("diff \"{base}\""),
+    };
+    Some(format!(
+        "this worktree started at {base}; {ask} covers its commits too"
+    ))
+}
+
+/// Whether `asked` is `commit`'s hash, in full or shortened as Git shortens
+/// one. A shorter or other spelling may be a branch or tag.
+fn names_commit(asked: &str, commit: &str) -> bool {
+    asked.len() >= SHORT_HASH
+        && asked.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && commit
+            .get(..asked.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(asked))
 }
 
 /// The companions that fit in `room` bytes under their heading, or nothing.
@@ -111,7 +151,8 @@ fn co_changed(found: &CoChanged, room: usize) -> String {
 /// What a diff changed in at most `max` bytes, one bounded line per fact: the
 /// paths, the symbols touched in them, the tests among them and who else
 /// edited what it reaches.
-fn diff_scope(scope: &DiffScope, max: usize) -> String {
+/// `base` is [`worktree_base`]'s line, when there is one.
+fn diff_scope(scope: &DiffScope, base: Option<String>, max: usize) -> String {
     let name = |text: &str| preview_line(text, NAME_BYTES, "…");
     let path = |path: &RelativePath| name(path.as_str());
     let paths: Vec<String> = scope.paths.iter().map(path).collect();
@@ -131,6 +172,12 @@ fn diff_scope(scope: &DiffScope, max: usize) -> String {
         items: paths,
         tail: more,
     }];
+    lines.extend(base.map(|label| Line {
+        label,
+        separator: "",
+        items: Vec::new(),
+        tail: "",
+    }));
     let symbols: Vec<String> = scope
         .symbols
         .iter()

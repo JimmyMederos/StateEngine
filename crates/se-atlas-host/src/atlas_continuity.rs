@@ -5,6 +5,7 @@ use crate::atlas_runtime::{
     read_slot::Bounded,
     record_fence::RecordFeedTicket,
 };
+use crate::delegate_worktree::{agent, own_root};
 use crate::service::wire::records::exceeded;
 use se_store::{Actor, Admission, Scope, SqliteSnapshot};
 use se_types::{Read, Result, SeError, code::*};
@@ -15,6 +16,7 @@ pub(crate) fn source(
     ticket: Option<RecordFeedTicket>,
     read: &mut SqliteSnapshot,
     admission: &Admission,
+    root: Viewed,
 ) -> Result<ResumeCode> {
     let started = Instant::now();
     let (Scope::Project(project), Actor::Agent(viewer)) = (&admission.scope, &admission.actor)
@@ -24,8 +26,9 @@ pub(crate) fn source(
             "the verified project agent and active session",
         ));
     };
-    crate::atlas_queries::request_project(owner, read, project, None)?;
-    let index = owner.summary(project, None)?;
+    let root = root.map_err(SeError::from)?;
+    crate::atlas_queries::request_project(owner, read, project, root.as_ref())?;
+    let index = owner.summary(project, root.as_ref())?;
     if &index.project != project {
         return Err(SeError::invalid(
             "Atlas continuity project",
@@ -131,6 +134,7 @@ const MAP_DEADLINE: Duration = Duration::from_millis(50);
 fn orientation(
     owner: &AtlasOwnerPort,
     admission: &Admission,
+    root: Viewed,
     assignments: Vec<AssignmentLink>,
     more_assignments: bool,
 ) -> Orientation {
@@ -144,8 +148,11 @@ fn orientation(
     };
     let deadline = Instant::now() + MAP_DEADLINE;
     let bound = project.clone();
-    let (map, map_note) = match owner.within(deadline, move |port| read_map(port, &bound, deadline))
-    {
+    let read = move |port: &dyn AtlasReadPort| match root {
+        Ok(root) => read_map(port, &bound, root.as_ref(), deadline),
+        Err(error) => (None, Some(format!("unreadable: {}", error.message()))),
+    };
+    let (map, map_note) = match owner.within(deadline, read) {
         Bounded::Done(found) => found,
         Bounded::Late => (None, Some("over its map time budget".into())),
         Bounded::Busy => (
@@ -165,9 +172,10 @@ fn orientation(
 fn read_map(
     port: &dyn AtlasReadPort,
     project: &se_types::ProjectId,
+    root: Option<&RootId>,
     deadline: Instant,
 ) -> (Option<RepoMap>, Option<String>) {
-    match port.summary(project, None) {
+    match port.summary(project, root) {
         Ok(summary) if crate::atlas_queries::readable(&summary) => {
             match port
                 .engine(project, Some(&summary.root))
@@ -187,6 +195,15 @@ fn read_map(
         ),
         Err(error) => (None, Some(format!("unreadable: {}", error.body.message()))),
     }
+}
+/// The root an agent's code context is about, or why its own cannot be read.
+/// The code context and the map, read apart, both use it.
+type Viewed = std::result::Result<Option<RootId>, se_types::ErrorBody>;
+fn viewed(owner: &AtlasOwnerPort, read: &mut SqliteSnapshot, admission: &Admission) -> Viewed {
+    let Scope::Project(project) = &admission.scope else {
+        return Ok(None);
+    };
+    own_root(owner, read, project, agent(admission)).map_err(|error| error.body)
 }
 fn held_assignments(
     read: &mut SqliteSnapshot,
@@ -224,7 +241,8 @@ pub fn attach(
     ) {
         return Ok(());
     }
-    let source = source(owner, ticket, read, admission);
+    let root = viewed(owner, read, admission);
+    let source = source(owner, ticket, read, admission, root.clone());
     match output {
         se_core::ops::AnyOutput::Resume(value) => {
             match source {
@@ -241,7 +259,7 @@ pub fn attach(
                     600,
                 )?,
             }
-            let orientation = orientation(owner, admission, Vec::new(), false);
+            let orientation = orientation(owner, admission, root, Vec::new(), false);
             se_core::orientation::attach_resume(&mut value.value, orientation)?;
         }
         se_core::ops::AnyOutput::SessionContext(value) => {
@@ -270,7 +288,7 @@ pub fn attach(
             let (assignments, more) = held_assignments(read, admission, viewer);
             se_core::orientation::attach_context(
                 &mut value.value,
-                orientation(owner, admission, assignments, more),
+                orientation(owner, admission, root, assignments, more),
                 bytes,
             )?;
         }
@@ -294,7 +312,9 @@ pub fn attach_model(
             "one bound project and agent",
         ));
     };
-    let source = source(owner, ticket, read, admission).map_err(|error| failed(&error));
+    let root = viewed(owner, read, admission);
+    let source =
+        source(owner, ticket, read, admission, root.clone()).map_err(|error| failed(&error));
     // The current linked consumer has no acknowledgement for this section.
     // Preserve its cursor instead of equating returning a future with delivery.
     drop(se_core::atlas_resume::attach_model_input(
@@ -303,7 +323,7 @@ pub fn attach_model(
     let (assignments, more) = held_assignments(read, admission, viewer);
     se_core::orientation::attach_model_input(
         text,
-        orientation(owner, admission, assignments, more),
+        orientation(owner, admission, root, assignments, more),
         maximum,
     )
 }

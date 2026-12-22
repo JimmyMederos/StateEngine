@@ -70,6 +70,7 @@ fn atlas_tools_and_cli_routes_share_closed_bounded_inputs() -> Check {
 fn answer() -> std::result::Result<AnyOutput, Box<dyn std::error::Error>> {
     let index = IndexSummary {
         memory: None,
+        worktree: None,
         project: se_types::ProjectId::from_parts(1, [1; 10])?,
         root: RootId::from_parts(1, [2; 10])?,
         epoch: Some(CacheEpoch::from_parts(1, [3; 10])?),

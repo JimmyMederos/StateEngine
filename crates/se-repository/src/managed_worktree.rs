@@ -190,6 +190,12 @@ pub fn create(home: &Path, wanted: &ManagedWorktree, deadline: Instant) -> Resul
 /// worktree. `Ok(false)` means nothing is at its path.
 pub fn exists(recorded: &ManagedWorktree) -> Result<bool, String> {
     let _flight = reserve(recorded)?;
+    is_linked(recorded)
+}
+
+/// As [`exists`], for a reader of a finished worktree. It holds no
+/// reservation, so it never makes a settlement of the same path refuse.
+pub fn is_linked(recorded: &ManagedWorktree) -> Result<bool, String> {
     let repository = open_top(&recorded.root).map_err(|refusal| refusal.reason)?;
     open_managed(&repository, recorded).map(|found| found.is_some())
 }

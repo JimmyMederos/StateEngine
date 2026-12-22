@@ -21,6 +21,7 @@ fn answer<T>(data: Read<T>) -> Result<Answer<Read<T>>, Box<dyn std::error::Error
                 "watch_activation_attempts":0,"watch_limited_activations":0,"reasons":[]
             }))?,
             memory: None,
+            worktree: None,
         },
         snapshot_advanced: false,
         epoch_retired: false,
