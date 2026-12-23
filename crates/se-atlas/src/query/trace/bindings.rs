@@ -515,14 +515,13 @@ pub(super) fn expression_end(grammar: Grammar, text: &str, from: usize) -> usize
                 }
             }
             b'i' if !by_line && word_before(text, at + 2).0 == "if" => chosen = true,
+            // Of `let .. else`, unless of `let x = if a { .. } else { .. }`.
             b'e' if !by_line
                 && word_before(text, at + 4).0 == "else"
-                && byte_at(text, skip_ws(text, at + 4)) == b'{' =>
+                && byte_at(text, skip_ws(text, at + 4)) == b'{'
+                && !std::mem::take(&mut chosen) =>
             {
-                // Of `let x = if a { .. } else { .. }`, or of `let .. else`.
-                if !std::mem::take(&mut chosen) {
-                    return at;
-                }
+                return at;
             }
             _ => {}
         }

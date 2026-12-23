@@ -22,7 +22,7 @@ use crate::index::{
     Result,
     extract::{Grammar, SymbolKind},
 };
-use std::{collections::HashSet, rc::Rc};
+use std::rc::Rc;
 
 /// What stands before the dot of a member use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,37 +342,47 @@ impl Code<'_> {
         if member && matches!(self.receiver(source, before - 1, fuel)?, Receiver::Outside) {
             return Ok(Value::Outside);
         }
-        // `Vec::new()` or `new Map()`: a constructor names its type even when
-        // no declaration of it is indexed.
-        let written = match how {
-            How::New => Some(name),
-            _ if form == Form::Path => {
-                let path = super::site::qualifiers(text, start);
-                let last = path.last().copied();
-                if source.grammar == Grammar::Rust
-                    && let Some(wrapper) = last.filter(|last| listed(WRAPS, last))
-                {
-                    let held = self.value(source, close, fuel)?;
-                    return Ok(match held {
-                        // `Arc::clone(&held)` gives what it is given.
-                        Value::Written(held) if name == "new" => Value::Written(Written {
-                            text: format!("{wrapper}<{}>", held.text),
-                            file: held.file,
-                        }),
-                        other => other,
-                    });
-                }
-                last.filter(|last| last.starts_with(|c: char| c.is_uppercase()))
-            }
-            _ => None,
+        self.constructed(source, &site, close, fuel)
+    }
+
+    /// What a call to nothing indexed gives, when it is a constructor:
+    /// `Vec::new()` and `new Map()` name their type.
+    fn constructed(
+        &mut self,
+        source: &Rc<Source>,
+        site: &Site,
+        close: usize,
+        fuel: u8,
+    ) -> Result<Value> {
+        let text = source.masked();
+        let name = text.get(site.at..site.end).unwrap_or("");
+        let path = match site.form {
+            Form::Path => super::site::qualifiers(text, site.at),
+            Form::Bare | Form::Member { .. } => Vec::new(),
         };
-        Ok(match written {
-            Some(name) => Value::Written(Written {
+        let last = path.last().copied();
+        if source.grammar == Grammar::Rust
+            && let Some(wrapper) = last.filter(|last| listed(WRAPS, last))
+        {
+            return Ok(match self.value(source, close, fuel)? {
+                // `Arc::clone(&held)` gives what it is given.
+                Value::Written(held) if name == "new" => Value::Written(Written {
+                    text: format!("{wrapper}<{}>", held.text),
+                    file: held.file,
+                }),
+                other => other,
+            });
+        }
+        let written = match site.how {
+            How::New => Some(name),
+            _ => last.filter(|last| last.starts_with(|c: char| c.is_uppercase())),
+        };
+        Ok(written.map_or(Value::Unknown, |name| {
+            Value::Written(Written {
                 text: name.to_owned(),
                 file: source.id,
-            }),
-            None => Value::Unknown,
-        })
+            })
+        }))
     }
 
     /// `given` with the callee's own generic parameter replaced by what the
@@ -597,87 +607,6 @@ impl Code<'_> {
             }
         }
         Ok(Value::Unknown)
-    }
-
-    /// The module a dotted path written in `file` names: `a.b` as imported,
-    /// or a namespace and what it passes on.
-    pub(super) fn dotted_module(&mut self, file: i64, path: &str) -> Result<Option<i64>> {
-        if let Some(found) = self.imports_of(file)?.and_then(|i| i.module(path)) {
-            return Ok(Some(found));
-        }
-        let mut at = file;
-        for (index, step) in path.split('.').enumerate() {
-            let bound = self.bound(at, step)?;
-            let direct = bound.iter().find_map(|bound| match bound {
-                Bound::Module { file } => Some(*file),
-                _ => None,
-            });
-            let passed = bound.iter().find_map(|bound| match bound {
-                Bound::Name { file, name } => Some((*file, name.clone())),
-                _ => None,
-            });
-            let next = match (direct, passed) {
-                (Some(file), _) => Some(file),
-                (None, Some((file, name))) => self.submodule(file, &name)?,
-                (None, None) if index > 0 => self.submodule(at, step)?,
-                (None, None) => None,
-            };
-            let Some(next) = next else {
-                return Ok(None);
-            };
-            at = next;
-        }
-        Ok(Some(at))
-    }
-
-    /// The module `package` declares, imports or passes on as `name`. Files
-    /// that pass each other's names on are each looked in once.
-    pub(super) fn submodule(&mut self, package: i64, name: &str) -> Result<Option<i64>> {
-        let mut seen: HashSet<(i64, String)> = HashSet::new();
-        let mut open = vec![(package, name.to_owned())];
-        while let Some((package, name)) = open.pop() {
-            if self.sources.expired() || !seen.insert((package, name.clone())) {
-                continue;
-            }
-            let path = self.defs.path(package)?;
-            if let Some(folder) = path.strip_suffix("__init__.py") {
-                for path in [
-                    format!("{folder}{name}.py"),
-                    format!("{folder}{name}/__init__.py"),
-                ] {
-                    if let Some(file) = self.defs.file_at(&path)? {
-                        return Ok(Some(file));
-                    }
-                }
-                continue;
-            }
-            let Some(imports) = self.imports_of(package)? else {
-                continue;
-            };
-            // `export * as name from`, or a namespace import passed on. What
-            // it exports under the name comes before what it imports, and
-            // both before what it passes on whole.
-            open.extend(
-                imports
-                    .export_globs
-                    .iter()
-                    .rev()
-                    .map(|from| (*from, name.clone())),
-            );
-            let mut bound = imports.exported(&name).to_vec();
-            bound.extend_from_slice(&self.bound(package, &name)?);
-            for bound in bound {
-                match bound {
-                    Bound::Module { file } => return Ok(Some(file)),
-                    Bound::Name { file, name } if file != package => {
-                        open.push((file, name));
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// The type of a constant or static `name` declared in `file`.

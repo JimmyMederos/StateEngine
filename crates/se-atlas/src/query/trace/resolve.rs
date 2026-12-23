@@ -106,6 +106,9 @@ impl Reached {
     }
 }
 
+/// A file, a name wanted of it, and whether what it keeps private counts.
+pub(super) type Asked = (i64, String, bool);
+
 /// Everything one trace has read, and the lookups it repeats.
 pub(super) struct Code<'a> {
     pub sources: Sources<'a>,
@@ -113,7 +116,7 @@ pub(super) struct Code<'a> {
     pub(super) snapshot: &'a ReadSnapshot<'a>,
     pub(super) modules: Modules,
     imports: HashMap<i64, Option<Rc<Imports>>>,
-    pub(super) passed_on: HashMap<(i64, String, bool), Rc<[Rc<Def>]>>,
+    pub(super) passed_on: HashMap<Asked, Rc<[Rc<Def>]>>,
     pub(super) traits: HashMap<String, Rc<HashSet<String>>>,
     pub(super) used: HashMap<i64, Rc<HashSet<String>>>,
     /// Methods by the type they were asked of, its file and their name.
@@ -309,7 +312,7 @@ impl<'a> Code<'a> {
         if !here.is_empty() && !script {
             return Ok(Reached::settled(here));
         }
-        let found = self.from_globs(source.id, name)?;
+        let found = self.all_globbed(source.id, name)?;
         if !found.is_empty() {
             return Ok(Reached::settled(found));
         }

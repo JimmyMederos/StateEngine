@@ -269,6 +269,87 @@ impl Code<'_> {
         Ok(false)
     }
 
+    /// The module a dotted path written in `file` names: `a.b` as imported,
+    /// or a namespace and what it passes on.
+    pub(super) fn dotted_module(&mut self, file: i64, path: &str) -> Result<Option<i64>> {
+        if let Some(found) = self.imports_of(file)?.and_then(|i| i.module(path)) {
+            return Ok(Some(found));
+        }
+        let mut at = file;
+        for (index, step) in path.split('.').enumerate() {
+            let bound = self.bound(at, step)?;
+            let direct = bound.iter().find_map(|bound| match bound {
+                Bound::Module { file } => Some(*file),
+                _ => None,
+            });
+            let passed = bound.iter().find_map(|bound| match bound {
+                Bound::Name { file, name } => Some((*file, name.clone())),
+                _ => None,
+            });
+            let next = match (direct, passed) {
+                (Some(file), _) => Some(file),
+                (None, Some((file, name))) => self.submodule(file, &name)?,
+                (None, None) if index > 0 => self.submodule(at, step)?,
+                (None, None) => None,
+            };
+            let Some(next) = next else {
+                return Ok(None);
+            };
+            at = next;
+        }
+        Ok(Some(at))
+    }
+
+    /// The module `package` declares, imports or passes on as `name`. Files
+    /// that pass each other's names on are each looked in once.
+    pub(super) fn submodule(&mut self, package: i64, name: &str) -> Result<Option<i64>> {
+        let mut seen: HashSet<(i64, String)> = HashSet::new();
+        let mut open = vec![(package, name.to_owned())];
+        while let Some((package, name)) = open.pop() {
+            if self.sources.expired() || !seen.insert((package, name.clone())) {
+                continue;
+            }
+            let path = self.defs.path(package)?;
+            if let Some(folder) = path.strip_suffix("__init__.py") {
+                for path in [
+                    format!("{folder}{name}.py"),
+                    format!("{folder}{name}/__init__.py"),
+                ] {
+                    if let Some(file) = self.defs.file_at(&path)? {
+                        return Ok(Some(file));
+                    }
+                }
+                continue;
+            }
+            let Some(imports) = self.imports_of(package)? else {
+                continue;
+            };
+            // `export * as name from`, or a namespace import passed on. What
+            // it exports under the name comes before what it imports, and
+            // both before what it passes on whole.
+            open.extend(
+                imports
+                    .export_globs
+                    .iter()
+                    .rev()
+                    .map(|from| (*from, name.clone())),
+            );
+            let mut bound = imports.exported(&name).to_vec();
+            bound.extend_from_slice(&self.bound(package, &name)?);
+            for bound in bound {
+                match bound {
+                    Bound::Module { file } => return Ok(Some(file)),
+                    Bound::Name { file, name } if file != package => {
+                        open.push((file, name));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether the first word of `path` is a crate or module the index does
     /// not hold.
     pub(super) fn foreign(&mut self, file: i64, path: &[&str]) -> Result<bool> {

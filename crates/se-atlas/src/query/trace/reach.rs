@@ -35,7 +35,7 @@ impl Code<'_> {
         let bound = self.bound(file, name)?;
         let mut found = self.follow(&bound)?;
         if found.is_empty() {
-            found = self.from_globs(file, name)?;
+            found = self.all_globbed(file, name)?;
         }
         found.retain(|def| def.is_type());
         if !found.is_empty() {
@@ -72,7 +72,7 @@ impl Code<'_> {
     }
 
     /// What `file` gets as `name` by importing everything of others.
-    pub(super) fn from_globs(&mut self, file: i64, name: &str) -> Result<Vec<Rc<Def>>> {
+    pub(super) fn all_globbed(&mut self, file: i64, name: &str) -> Result<Vec<Rc<Def>>> {
         self.globbed(file, name, MAX_PASSES + 1, true)
     }
 
