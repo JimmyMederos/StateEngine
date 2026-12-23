@@ -28,6 +28,14 @@ pub(super) enum Bound {
     Outside,
 }
 
+/// Rust's `use path::*`.
+#[derive(Debug)]
+pub(super) struct GlobUse {
+    pub path: String,
+    /// Written `pub`: whoever brings this file's names in gets these too.
+    pub public: bool,
+}
+
 /// One file's import table.
 #[derive(Debug, Default)]
 pub(super) struct Imports {
@@ -40,7 +48,7 @@ pub(super) struct Imports {
     pub export_globs: Vec<i64>,
     /// Rust: local name to the paths `use` gives it, and glob paths.
     uses: HashMap<String, Vec<String>>,
-    glob_uses: Vec<String>,
+    glob_uses: Vec<GlobUse>,
     /// Rust: the files of each `mod` declared here.
     pub(super) mods: HashMap<String, Vec<i64>>,
     /// Module spelling as written to the file it reaches.
@@ -109,7 +117,7 @@ impl Imports {
         self.uses.get(name).map_or(&[], Vec::as_slice)
     }
 
-    pub fn glob_uses(&self) -> &[String] {
+    pub fn glob_uses(&self) -> &[GlobUse] {
         &self.glob_uses
     }
 
@@ -140,7 +148,7 @@ impl Imports {
     /// a name is looked up.
     fn rust(&mut self, source: &Source, edges: &[Edge]) {
         for (at, statement) in source.imports() {
-            let Some((_, tree)) = statement.split_once("use ") else {
+            let Some((shown, tree)) = statement.split_once("use ") else {
                 continue;
             };
             let tree = normalize_rust_tree(tree.trim_end().trim_end_matches(';'));
@@ -151,7 +159,10 @@ impl Imports {
                 let path = outward(&leaf.path, inline);
                 let (module, item) = path.rsplit_once("::").unwrap_or(("", &path));
                 if item == "*" {
-                    self.glob_uses.push(module.to_owned());
+                    self.glob_uses.push(GlobUse {
+                        path: module.to_owned(),
+                        public: shown.contains("pub"),
+                    });
                     continue;
                 }
                 let local = leaf.alias.as_deref().unwrap_or(item).to_owned();

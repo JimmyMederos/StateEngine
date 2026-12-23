@@ -249,6 +249,7 @@ impl Code<'_> {
             .cloned()
             .collect();
         let near = self.packages_used(source)?;
+        let far = defs.clone();
         let defs: Vec<Rc<Def>> = defs
             .into_iter()
             .filter(|def| {
@@ -268,6 +269,13 @@ impl Code<'_> {
                     ..Reached::possible(defs)
                 },
                 false => Reached::possible(near),
+            });
+        }
+        if defs.is_empty() {
+            // Not a likely call of one far away, but not none either.
+            return Ok(Reached {
+                guess: !far.is_empty(),
+                ..Reached::possible(far)
             });
         }
         Ok(Reached {

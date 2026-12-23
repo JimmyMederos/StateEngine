@@ -34,11 +34,8 @@ impl Code<'_> {
         }
         let bound = self.bound(file, name)?;
         let mut found = self.follow(&bound)?;
-        for &glob in self.globs(file)?.iter() {
-            if !found.is_empty() {
-                break;
-            }
-            found = self.passed_on(glob, name)?.to_vec();
+        if found.is_empty() {
+            found = self.from_globs(file, name)?;
         }
         found.retain(|def| def.is_type());
         if !found.is_empty() {
@@ -71,11 +68,50 @@ impl Code<'_> {
 
     /// What `file` declares as `name`, or passes on from what it imports.
     pub(super) fn passed_on(&mut self, file: i64, name: &str) -> Result<Rc<[Rc<Def>]>> {
-        self.passed_within(file, name, MAX_PASSES)
+        self.passed_within(file, name, MAX_PASSES, true)
     }
 
-    fn passed_within(&mut self, file: i64, name: &str, left: usize) -> Result<Rc<[Rc<Def>]>> {
-        let key = (file, name.to_owned());
+    /// What `file` gets as `name` by importing everything of others.
+    pub(super) fn from_globs(&mut self, file: i64, name: &str) -> Result<Vec<Rc<Def>>> {
+        self.globbed(file, name, MAX_PASSES + 1, true)
+    }
+
+    /// `inside`: asked for `file` itself or a module it holds, which see what
+    /// it keeps private.
+    fn globbed(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Vec<Rc<Def>>> {
+        let mut out: Vec<Rc<Def>> = Vec::new();
+        let globs = self.globs(file)?;
+        let mut parents = 0;
+        for glob in globs.iter().filter(|glob| inside || glob.public) {
+            // A module that several files hold means each one's own.
+            if !out.is_empty() && !(glob.above && parents > 0) {
+                break;
+            }
+            let found = self.passed_within(glob.file, name, left - 1, glob.above)?;
+            parents += usize::from(glob.above && !found.is_empty());
+            for def in found.iter() {
+                if !out.iter().any(|known| known.id == def.id) {
+                    out.push(Rc::clone(def));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn passed_within(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Rc<[Rc<Def>]>> {
+        let key = (file, name.to_owned(), inside);
         if let Some(known) = self.passed_on.get(&key) {
             return Ok(Rc::clone(known));
         }
@@ -84,13 +120,19 @@ impl Code<'_> {
         }
         // Two files passing a name to each other end here.
         self.passed_on.insert(key.clone(), Rc::from([]));
-        let found = self.look_in(file, name, left)?;
+        let found = self.look_in(file, name, left, inside)?;
         let found: Rc<[Rc<Def>]> = found.into();
         self.passed_on.insert(key, Rc::clone(&found));
         Ok(found)
     }
 
-    fn look_in(&mut self, file: i64, name: &str, left: usize) -> Result<Vec<Rc<Def>>> {
+    fn look_in(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Vec<Rc<Def>>> {
         let path = self.defs.path(file)?;
         let grammar = Grammar::detect(&path).base();
         let own: Vec<Rc<Def>> = if name == "default" {
@@ -99,7 +141,9 @@ impl Code<'_> {
             let named = self.defs.named(name)?;
             let declared = named.iter().filter(|def| {
                 let same_package = grammar == Grammar::Go && dir_of(&def.path) == dir_of(&path);
-                def.owner.is_none() && (def.file == file || same_package)
+                def.owner.is_none()
+                    && (def.file == file || same_package)
+                    && (inside || !def.keeps_private())
             });
             declared.cloned().collect()
         };
@@ -127,17 +171,27 @@ impl Code<'_> {
                 Bound::Default { file } => (*file, "default"),
                 Bound::Module { .. } | Bound::Outside => continue,
             };
-            out.extend(self.passed_within(from, name, left - 1)?.iter().cloned());
+            out.extend(
+                self.passed_within(from, name, left - 1, true)?
+                    .iter()
+                    .cloned(),
+            );
         }
-        let globs: Rc<[i64]> = match script {
-            true => imports.export_globs.clone().into(),
-            false => self.globs(file)?,
-        };
-        for &from in globs.iter() {
-            if !out.is_empty() || name == "default" {
+        if name == "default" || !out.is_empty() {
+            return Ok(out);
+        }
+        if !script {
+            return self.globbed(file, name, left, inside);
+        }
+        for &from in &imports.export_globs {
+            out.extend(
+                self.passed_within(from, name, left - 1, true)?
+                    .iter()
+                    .cloned(),
+            );
+            if !out.is_empty() {
                 break;
             }
-            out.extend(self.passed_within(from, name, left - 1)?.iter().cloned());
         }
         Ok(out)
     }

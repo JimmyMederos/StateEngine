@@ -13,12 +13,22 @@ use std::{
 /// Modules and re-exports followed for one path.
 const MAX_STEPS: usize = 12;
 
+/// A file whose every name another brings into scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Glob {
+    pub file: i64,
+    /// Whoever brings in the other file's names gets these too.
+    pub public: bool,
+    /// It holds the other file as a module, which sees what it keeps private.
+    pub above: bool,
+}
+
 /// What module lookups have settled so far.
 #[derive(Default)]
 pub(super) struct Modules {
     bound: HashMap<(i64, String), Rc<[Bound]>>,
-    below: HashMap<(i64, String), Rc<[i64]>>,
-    globs: HashMap<i64, Rc<[i64]>>,
+    below: HashMap<(i64, String, bool), Rc<[i64]>>,
+    globs: HashMap<i64, Rc<[Glob]>>,
     parents: HashMap<i64, Rc<[i64]>>,
     namespaces: HashMap<(i64, String), Option<i64>>,
     /// Every library's root file by its crate name.
@@ -51,7 +61,7 @@ impl Code<'_> {
     }
 
     /// Files whose every name `file` brings into scope.
-    pub(super) fn globs(&mut self, file: i64) -> Result<Rc<[i64]>> {
+    pub(super) fn globs(&mut self, file: i64) -> Result<Rc<[Glob]>> {
         if let Some(known) = self.modules.globs.get(&file) {
             return Ok(Rc::clone(known));
         }
@@ -59,15 +69,31 @@ impl Code<'_> {
             return Ok(Rc::from([]));
         };
         self.modules.globs.insert(file, Rc::from([]));
-        let mut out = imports.globs.clone();
-        for path in imports.glob_uses() {
-            for found in self.module_at(file, &split(path))? {
-                if !out.contains(&found) && found != file {
-                    out.push(found);
+        let whole = imports.globs.iter().map(|&file| Glob {
+            file,
+            public: true,
+            above: false,
+        });
+        let mut out: Vec<Glob> = whole.collect();
+        for glob in imports.glob_uses() {
+            let steps = split(&glob.path);
+            let above = steps.iter().all(|step| *step == "super");
+            for found in self.module_at(file, &steps)? {
+                if found != file {
+                    let known = out.iter_mut().find(|known| known.file == found);
+                    let next = Glob {
+                        file: found,
+                        public: glob.public,
+                        above,
+                    };
+                    match known {
+                        Some(known) => known.public |= glob.public,
+                        None => out.push(next),
+                    }
                 }
             }
         }
-        let out: Rc<[i64]> = out.into();
+        let out: Rc<[Glob]> = out.into();
         self.modules.globs.insert(file, Rc::clone(&out));
         Ok(out)
     }
@@ -134,7 +160,7 @@ impl Code<'_> {
             "super" => self.parents_of(file)?.to_vec(),
             "crate" => vec![self.crate_root(file)?],
             name => {
-                let mut near = self.modules_below(file, name, MAX_STEPS)?.to_vec();
+                let mut near = self.modules_below(file, name, MAX_STEPS, true)?.to_vec();
                 if near.is_empty() {
                     near.extend(self.library(file, name)?);
                 }
@@ -146,7 +172,7 @@ impl Code<'_> {
             for file in at {
                 let found = match step {
                     "super" => self.parents_of(file)?,
-                    step => self.modules_below(file, step, MAX_STEPS)?,
+                    step => self.modules_below(file, step, MAX_STEPS, true)?,
                 };
                 next.extend(found.iter().copied());
             }
@@ -158,9 +184,15 @@ impl Code<'_> {
     }
 
     /// Modules in scope in `file` as `name`: declared there, imported, or
-    /// brought in by a glob.
-    fn modules_below(&mut self, file: i64, name: &str, left: usize) -> Result<Rc<[i64]>> {
-        let key = (file, name.to_owned());
+    /// brought in by a glob. From `inside` it, what it keeps private counts.
+    fn modules_below(
+        &mut self,
+        file: i64,
+        name: &str,
+        left: usize,
+        inside: bool,
+    ) -> Result<Rc<[i64]>> {
+        let key = (file, name.to_owned(), inside);
         if let Some(known) = self.modules.below.get(&key) {
             return Ok(Rc::clone(known));
         }
@@ -175,16 +207,16 @@ impl Code<'_> {
                 match bound {
                     Bound::Module { file } => out.push(*file),
                     Bound::Name { file: from, name } if *from != file => {
-                        out.extend(self.modules_below(*from, name, left - 1)?.iter());
+                        out.extend(self.modules_below(*from, name, left - 1, true)?.iter());
                     }
                     _ => {}
                 }
             }
-            for &from in self.globs(file)?.iter() {
-                if !out.is_empty() {
-                    break;
+            for from in self.globs(file)?.iter() {
+                if out.is_empty() && (inside || from.public) {
+                    let below = self.modules_below(from.file, name, left - 1, from.above)?;
+                    out.extend(below.iter());
                 }
-                out.extend(self.modules_below(from, name, left - 1)?.iter());
             }
         }
         if out.is_empty()

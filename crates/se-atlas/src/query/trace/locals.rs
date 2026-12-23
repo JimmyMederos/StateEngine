@@ -4,8 +4,9 @@
 //! for a function and a name: a long function asks for the same few names at
 //! every line.
 use super::{
-    bindings::{Binding, binds, expression_end},
+    bindings::{Binding, MAX_NESTED, binds, expression_end, loop_end},
     defs::script,
+    patterns::opener,
     resolve::Code,
     source::{Source, runs},
     text::{
@@ -22,13 +23,14 @@ const MAX_AROUND: usize = 16;
 /// guard or bounds between a parameter list and its body.
 const MAX_BACK: usize = 2_000;
 const MAX_HEADER: usize = 600;
-/// Brackets a pattern nests in at most.
-const MAX_NESTED: usize = 8;
 
 /// One place that gives a name a meaning.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Local {
     pub at: usize,
+    /// Where it starts meaning that: past the value it is given, which may
+    /// use the name in Rust and Go.
+    from: usize,
     /// Where it stops meaning that.
     pub until: usize,
     pub binding: Binding,
@@ -64,16 +66,7 @@ impl Code<'_> {
         let before = found.partition_point(|local| local.at < at);
         let mut before = found.get(..before)?.iter().rev();
         before
-            .find(|local| {
-                // `let name = name(..)`: the name is not bound yet there.
-                let own = match local.binding {
-                    Binding::Assigned(end) | Binding::Part(_, end) | Binding::Held(end) => {
-                        matches!(source.grammar, Grammar::Rust | Grammar::Go) && at < end
-                    }
-                    Binding::Typed(..) | Binding::Taken(..) | Binding::Opaque => false,
-                };
-                at < local.until && !own
-            })
+            .find(|local| local.from <= at && at < local.until)
             .copied()
     }
 
@@ -100,6 +93,9 @@ fn outermost(source: &Source, at: usize) -> Option<i64> {
 fn find(source: &Source, (from, to): (usize, usize), name: &str, budget: &Budget) -> Vec<Local> {
     let text = source.masked();
     let body = text.get(from..to).unwrap_or("");
+    if source.grammar == Grammar::Python && global(body, name) {
+        return Vec::new();
+    }
     let places = body.match_indices(name).take_while(|_| !budget.expired());
     let whole = places.filter_map(|(found, _)| {
         let at = from + found;
@@ -111,9 +107,72 @@ fn find(source: &Source, (from, to): (usize, usize), name: &str, budget: &Budget
         .filter_map(|(at, end)| {
             let binding = binds(source.grammar, text, at, end)?;
             let until = until(source, at, end).min(to);
-            Some(Local { at, until, binding })
+            let from = match binding {
+                _ if !matches!(source.grammar, Grammar::Rust | Grammar::Go) => at,
+                Binding::Assigned(end) | Binding::Part(_, end) | Binding::Held(end) => end,
+                _ if source.grammar == Grammar::Rust => given(text, at, end),
+                Binding::Typed(..) | Binding::Taken(..) | Binding::Opaque => at,
+            };
+            Some(Local {
+                at,
+                from,
+                until,
+                binding,
+            })
         })
         .collect()
+}
+
+/// Where the value ends that a Rust `let` or `for` gives the pattern holding
+/// `at..end`; the name's own place when there is none.
+fn given(text: &str, at: usize, end: usize) -> usize {
+    let (mut place, mut after) = (at, end);
+    for _ in 0..MAX_NESTED {
+        let mut next = skip_ws(text, after);
+        if byte_at(text, next) == b':' && byte_at(text, next + 1) != b':' {
+            // `let (a, name): (A, B) = ..`.
+            let rest = text.get(next..).unwrap_or("");
+            let rest = rest
+                .get(..rest.floor_char_boundary(MAX_HEADER))
+                .unwrap_or("");
+            next += ["=", ";", ","]
+                .iter()
+                .filter_map(|stop| top_level(rest, stop))
+                .min()
+                .unwrap_or(0);
+        }
+        if byte_at(text, next) == b'=' && !matches!(byte_at(text, next + 1), b'=' | b'>') {
+            // A plain `let` may go on after its value's `{ .. }`.
+            return match condition_end(text, place, next) {
+                Some(_) => loop_end(Grammar::Rust, text, next + 1),
+                None => expression_end(Grammar::Rust, text, next + 1),
+            };
+        }
+        if text.get(next..word_end(text, next)) == Some("in") {
+            return loop_end(Grammar::Rust, text, next);
+        }
+        let Some(open) = opener(text, place, MAX_BACK) else {
+            break;
+        };
+        let Some(close) = close_of(text, open) else {
+            break;
+        };
+        (place, after) = (open, close + 1);
+    }
+    at
+}
+
+/// Whether `global name` says the file's own is meant.
+fn global(body: &str, name: &str) -> bool {
+    let mut said = body.match_indices("global ").filter_map(|(at, word)| {
+        let alone = body
+            .get(..at)?
+            .trim_end_matches([' ', '\t'])
+            .ends_with('\n');
+        let names = body.get(at + word.len()..)?.split('\n').next()?;
+        alone.then_some(names)
+    });
+    said.any(|names| names.split(',').any(|one| one.trim() == name))
 }
 
 /// What an unclosed bracket before a name is.
@@ -293,7 +352,13 @@ fn condition_end(text: &str, place: usize, after: usize) -> Option<usize> {
     let head = text.get(from..place)?;
     let head = head.get(head.rfind([';', '{', '}']).map_or(0, |cut| cut + 1)..)?;
     let first = head.split_whitespace().next()?;
-    if !matches!(first, "if" | "while" | "for" | "else") && !first.starts_with('\'') {
+    let leads = matches!(first, "if" | "while" | "for" | "else") || first.starts_with('\'');
+    // `let x = if let ..`, `Ok(if let ..)`, `a && let ..`.
+    let tested = head.rfind("let ").is_some_and(|at| {
+        let before = head.get(..at).unwrap_or("").trim_end();
+        before.ends_with("&&") || matches!(word_before(before, before.len()).0, "if" | "while")
+    });
+    if !leads && !tested {
         return None;
     }
     let rest = text.get(after..)?;

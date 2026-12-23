@@ -113,7 +113,7 @@ pub(super) struct Code<'a> {
     pub(super) snapshot: &'a ReadSnapshot<'a>,
     pub(super) modules: Modules,
     imports: HashMap<i64, Option<Rc<Imports>>>,
-    pub(super) passed_on: HashMap<(i64, String), Rc<[Rc<Def>]>>,
+    pub(super) passed_on: HashMap<(i64, String, bool), Rc<[Rc<Def>]>>,
     pub(super) traits: HashMap<String, Rc<HashSet<String>>>,
     pub(super) used: HashMap<i64, Rc<HashSet<String>>>,
     /// Methods by the type they were asked of, its file and their name.
@@ -309,11 +309,9 @@ impl<'a> Code<'a> {
         if !here.is_empty() && !script {
             return Ok(Reached::settled(here));
         }
-        for &file in self.globs(source.id)?.iter() {
-            let found = self.passed_on(file, name)?;
-            if !found.is_empty() {
-                return Ok(Reached::settled(found.to_vec()));
-            }
+        let found = self.from_globs(source.id, name)?;
+        if !found.is_empty() {
+            return Ok(Reached::settled(found));
         }
         Ok(self.unimported(source, &named))
     }

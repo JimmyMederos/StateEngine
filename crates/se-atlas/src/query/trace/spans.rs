@@ -2,11 +2,14 @@
 //! spans; where several share a line, their places on it are read from the
 //! text. Asked once per use, so the answer is looked up, never searched for.
 use super::{
-    bindings::expression_end,
+    bindings::{MAX_NESTED, expression_end},
     defs::script,
+    patterns::{MAX_PATTERN, opener},
     site::is_use,
     source::{FileSymbol, holds, runs},
-    text::{byte_at, byte_before, close_of, generic_end, skip_ws, trim_back, word_end},
+    text::{
+        byte_at, byte_before, close_of, generic_end, skip_ws, trim_back, word_before, word_end,
+    },
 };
 use crate::index::extract::Grammar;
 use std::{
@@ -124,7 +127,15 @@ impl Spans {
             let found = name.and_then(|name| {
                 taken.insert(name);
                 let from = name + symbol.name.len();
-                Some((name, code_end(listing, from, whole.1)?))
+                // Of `const { a, b } = made(..)` one holds the lines of it.
+                let to = match unpacked_end(listing, name) {
+                    Some(end) if end > listing.end_of(symbol.line) => {
+                        let alone = symbol.end_line == symbol.line;
+                        if alone { from } else { end.min(whole.1) }
+                    }
+                    _ => code_end(listing, from, whole.1)?,
+                };
+                Some((name, to))
             });
             match found {
                 Some((name, to)) => {
@@ -193,6 +204,25 @@ fn named_at(
     let free = places.iter().copied().filter(|at| !taken.contains(at));
     let mut declared = free.filter(|at| !is_use(listing.grammar, listing.masked, *at, at + length));
     declared.next()
+}
+
+/// Where the value ends that the pattern naming something at `at` takes
+/// apart: `const { a, b: name } = value`.
+fn unpacked_end(listing: Listing<'_>, at: usize) -> Option<usize> {
+    let (grammar, text) = (listing.grammar, listing.masked);
+    if !script(grammar) {
+        return None;
+    }
+    let mut place = at;
+    for _ in 0..MAX_NESTED {
+        let open = opener(text, place, MAX_PATTERN)?;
+        if matches!(word_before(text, open).0, "const" | "let" | "var") {
+            let next = skip_ws(text, close_of(text, open)? + 1);
+            return (byte_at(text, next) == b'=').then(|| expression_end(grammar, text, next + 1));
+        }
+        place = open;
+    }
+    None
 }
 
 /// Where the code of a declaration ends whose name ends at `from`, looked
@@ -339,6 +369,12 @@ mod tests {
                 "fn a() {\n  ?\n  fn b() {\n    ?\n  }\n  ?\n}\n",
                 &[("a", 1, 7), ("b", 3, 5)],
                 &["a", "b", "a"],
+            ),
+            (
+                Grammar::TypeScript,
+                "const { a: b, c } = make({\n  init: () => ?,\n})\n?",
+                &[("b", 1, 3), ("c", 1, 1)],
+                &["b", "-"],
             ),
         ] {
             assert_eq!(owners(grammar, text, declared), wanted, "{text}");

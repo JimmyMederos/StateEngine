@@ -533,7 +533,7 @@ impl<'a> Sources<'a> {
             let text = match text {
                 Fetched::Text(text, idle) => {
                     unused.insert(wanted.id, idle);
-                    text
+                    *text
                 }
                 Fetched::Unreadable => {
                     self.reads.unreadable += 1;
@@ -586,7 +586,7 @@ impl<'a> Sources<'a> {
 
 enum Fetched {
     /// With the names asked about that it does not use.
-    Text(Text, Vec<String>),
+    Text(Box<Text>, Vec<String>),
     Unreadable,
     OutOfTime,
 }
@@ -667,7 +667,7 @@ fn read_some(
                 text.moved = moved;
                 text.partial = source.prefix_only;
                 let unused = text.look_for(file.names.clone(), used);
-                Fetched::Text(text, unused)
+                Fetched::Text(Box::new(text), unused)
             }
             Ok(GuardedRead::Absent | GuardedRead::Denied | GuardedRead::Refused) | Err(_) => {
                 Fetched::Unreadable

@@ -103,6 +103,16 @@ impl Def {
         )
     }
 
+    /// Whether a Rust file does not offer it to the files that hold it.
+    pub fn keeps_private(&self) -> bool {
+        const LEADS: &[&str] = &[
+            "fn ", "async ", "unsafe ", "extern ", "const ", "static ", "struct ", "enum ",
+            "trait ", "type ",
+        ];
+        let sig = self.sig.trim_start();
+        self.grammar == Grammar::Rust && LEADS.iter().any(|lead| sig.starts_with(lead))
+    }
+
     /// `Owner::name`, or the plain name of a free function.
     pub fn shown(&self) -> String {
         match &self.owner {

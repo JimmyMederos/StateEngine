@@ -131,6 +131,10 @@ impl Code<'_> {
         }
         let types = self.types_named(&name, written.file)?;
         let Some(first) = types.first() else {
+            // `T` stands for whatever type it is given.
+            if is_parameter(&name) {
+                return Ok(Receiver::Unknown);
+            }
             let namespace =
                 script(source.grammar) && self.namespace(written.file, &name)?.is_some();
             return Ok(match namespace {
@@ -712,6 +716,17 @@ impl Code<'_> {
             Value::Unknown
         })
     }
+}
+
+/// Whether a name nothing declares is spelled as a generic parameter: `T`,
+/// `K2`, `TProps`.
+fn is_parameter(name: &str) -> bool {
+    let mut chars = name.chars();
+    let first = chars.next();
+    let rest = chars.as_str();
+    first.is_some_and(|c| c.is_ascii_uppercase())
+        && (rest.chars().all(|c| c.is_ascii_digit())
+            || first == Some('T') && rest.starts_with(|c: char| c.is_ascii_uppercase()))
 }
 
 /// The generic parameter of `def` its returned type is, or holds.

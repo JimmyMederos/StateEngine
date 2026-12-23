@@ -13,6 +13,8 @@ use crate::index::extract::Grammar;
 
 /// Bytes back that the list or pattern holding a name is looked for in.
 const MAX_LIST: usize = 2_000;
+/// Brackets a pattern nests in at most.
+pub(super) const MAX_NESTED: usize = 8;
 
 /// How a name was given its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +40,8 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
     let before = trim_back(text, at);
     let last = byte_before(text, before);
     let (word, word_at) = word_before(text, at);
-    if last == b'.' || last == b':' && byte_before(text, before - 1) == b':' {
+    let rest = script(grammar) && text.get(..before).is_some_and(|head| head.ends_with("..."));
+    if last == b'.' && !rest || last == b':' && byte_before(text, before - 1) == b':' {
         return None;
     }
     let after = skip_ws(text, end);
@@ -55,8 +58,12 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
         grammar,
         Grammar::Python | Grammar::Java | Grammar::CSharp | Grammar::Cpp | Grammar::C
     );
+    // `{ a: 1, name: Value }` gives a field a value.
+    let listed = matches!(last, b'(' | b',' | b'|' | b'*')
+        && (!script(grammar)
+            || opener(text, at, MAX_LIST).is_some_and(|open| byte_at(text, open) == b'('));
     if let Some((from, to)) = typed(grammar, text, at, end)
-        && (led || anywhere || matches!(last, b'(' | b',' | b'|' | b'*'))
+        && (led || anywhere || listed)
         && (grammar != Grammar::Rust || word.is_empty() || led)
     {
         return Some(Binding::Typed(from, to));
@@ -116,7 +123,6 @@ pub(super) fn binds(grammar: Grammar, text: &str, at: usize, end: usize) -> Opti
 /// Whether the name stands in a pattern that takes a value apart, so it is
 /// bound to something whose type is not written there.
 fn destructured(grammar: Grammar, text: &str, at: usize, next: u8) -> bool {
-    const MAX_NESTED: usize = 6;
     if grammar == Grammar::Python {
         return target(text, at);
     }
@@ -178,15 +184,42 @@ fn target(text: &str, at: usize) -> bool {
         Some(names) => (names, rest.find(" in ")),
         None => (before.trim_start(), rest.find('=')),
     };
+    let compared = looped.is_none() && end.is_some_and(|end| byte_at(rest, end + 1) == b'=');
     let several = names.contains(',') || rest.find(',').is_some_and(|comma| Some(comma) < end);
-    let joined = names.ends_with('.');
+    let Some(others) = end.and_then(|end| rest.get(..end)) else {
+        return false;
+    };
     several
-        && !joined
-        && names.chars().all(plain)
-        && end.and_then(|end| rest.get(..end)).is_some_and(|rest| {
-            // `f(a, b) = ..` assigns nothing.
-            rest.chars().all(plain) && !rest.contains('.')
-        })
+        && !compared
+        && !names.ends_with('.')
+        // `f(a, b) = ..` assigns nothing.
+        && !others.contains('.')
+        && names.chars().chain(others.chars()).all(plain)
+        // `f(a, key=1)` passes one, on its own line too.
+        && !calls(names)
+        && !calls(others)
+        && (looped.is_some() || !continued(text, line))
+}
+
+/// Whether a `(` there follows a name.
+fn calls(text: &str) -> bool {
+    let mut opens = text.match_indices('(');
+    opens.any(|(open, _)| ident_byte(byte_before(text, trim_back(text, open))))
+}
+
+/// Whether the line starting at `line` goes on inside a bracket opened above.
+fn continued(text: &str, line: usize) -> bool {
+    let mut depth = 0usize;
+    let above = text.as_bytes().get(line.saturating_sub(MAX_LIST)..line);
+    for byte in above.unwrap_or_default().iter().rev() {
+        match byte {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => return true,
+            b'(' | b'[' | b'{' => depth -= 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// `let (a, name) = expression`, `const [name] = ..` or Go's `a, name := ..`.
@@ -269,9 +302,7 @@ fn parameter(grammar: Grammar, text: &str, at: usize, before: usize, next: u8) -
         };
         // `(a): Type => ..` ends in a type, not a parameter.
         let lone = arrow(word_end(text, at)) && !matches!(last, b':' | b'>' | b'|' | b'&' | b'.');
-        let listed = matches!(last, b'(' | b',' | b'{' | b'.' | b':')
-            && matches!(next, b')' | b',' | b'}' | b'=' | b':' | b'?');
-        return lone || (listed && enclosing_list(text, at).is_some_and(|list| takes(text, list)));
+        return lone || named_in(text, at, next).is_some_and(|list| takes(text, list));
     }
     if grammar == Grammar::Go {
         let typed = ident_byte(next) || matches!(next, b'*' | b'[' | b'.' | b',' | b')');
@@ -297,6 +328,35 @@ fn parameter(grammar: Grammar, text: &str, at: usize, before: usize, next: u8) -
         return matches!(last, b'(' | b',' | b'*') && word_before(text, name_at).0 == "def";
     }
     false
+}
+
+/// The brackets of the script list that takes a value under the name at `at`,
+/// alone or in a pattern: not `(a: Name)` or `(a: { name: string })`.
+fn named_in(text: &str, at: usize, next: u8) -> Option<(usize, usize)> {
+    let (mut place, mut next) = (at, next);
+    for _ in 0..MAX_NESTED {
+        let open = opener(text, place, MAX_LIST)?;
+        let before = byte_before(text, trim_back(text, place));
+        let named = match byte_at(text, open) {
+            b'(' => {
+                matches!(before, b'(' | b',' | b'.')
+                    && matches!(next, b')' | b',' | b'=' | b':' | b'?')
+            }
+            b'{' => {
+                matches!(before, b'{' | b',' | b':' | b'.') && matches!(next, b',' | b'}' | b'=')
+            }
+            _ => matches!(before, b'[' | b',' | b'.') && matches!(next, b',' | b']' | b'='),
+        };
+        if !named {
+            return None;
+        }
+        let close = close_of(text, open)?;
+        if byte_at(text, open) == b'(' {
+            return Some((open, close));
+        }
+        (place, next) = (open, byte_at(text, skip_ws(text, close + 1)));
+    }
+    None
 }
 
 /// Whether the brackets are a script function's parameter list, or hold what
@@ -462,7 +522,7 @@ pub(super) fn expression_end(grammar: Grammar, text: &str, from: usize) -> usize
 }
 
 /// The end of a loop's or condition's expression: where its block opens.
-fn loop_end(grammar: Grammar, text: &str, from: usize) -> usize {
+pub(super) fn loop_end(grammar: Grammar, text: &str, from: usize) -> usize {
     let rest = text.get(from..).unwrap_or("");
     let rest = rest.get(..rest.floor_char_boundary(2_000)).unwrap_or(rest);
     let stops: &[&str] = match grammar {

@@ -15,7 +15,7 @@ use crate::index::{Result, extract::Grammar};
 use std::rc::Rc;
 
 /// Bytes a pattern, or the head of a `match`, is looked for in.
-const MAX_PATTERN: usize = 600;
+pub(super) const MAX_PATTERN: usize = 600;
 const MAX_ARMS: usize = 12_000;
 
 /// Where the path of the pattern holding the name at `at` ends:

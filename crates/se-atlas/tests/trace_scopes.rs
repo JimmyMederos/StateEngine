@@ -91,6 +91,14 @@ export class Panel { save() { return 1 } }
 export class Caller { run() { return save() } } // hit
 export class Taker { run(save: any) { return save() } }
 export function passes() { return run(save) } // hit
+export function rest(...save: any[]) { return save() }
+export function kept({ save: mine }: any) { return save() } // hit
+export function shaped(o?: { save?: boolean }) { return save() } // hit
+export function shapes(o: { a: number, save: Other }) { return save() } // hit
+export function filled() { drop({ a: 1, save: Other }); return save() } // hit
+export function pairs([first, save]: any[]) { return save() }
+export function preset({ first = save }: any) { return first } // hit
+export function usual({ first, save = 1 }: any) { return save() }
 export type Props = { save(): void; other: (save: number) => void }
 ",
     )
@@ -113,6 +121,13 @@ pub fn itself() -> u8 { let save = save(1); save } // hit
 pub fn later() -> u8 { let save = pick(); save(1) }
 pub fn arms(v: K) -> u8 { match v { K::A(save) => save(1), K::B => 0 } }
 pub fn other(v: K) -> u8 { match v { K::A(save) => 1, K::B => save(1) } } // hit
+pub fn taken() -> u8 { let Some((a, save)) = save(1) else { return 0 }; a } // hit
+pub fn tested() -> u8 { if let Some((a, save)) = save(1) { return a; } 0 } // hit
+pub fn within() -> u8 { if let Some((a, save)) = pick() { return save(1); } 0 }
+pub fn valued() -> u8 { let a = if let Some((b, save)) = pick() { save(1) } else { 0 }; a }
+pub fn named() -> u8 { let Kept { save } = save(1); 0 } // hit
+pub fn typed() -> u8 { let (a, save): (u8, u8) = save(1); a } // hit
+pub fn walked() -> u8 { for (a, save) in save(1) { drop(a); } 0 } // hit
 pub fn looped(v: Vec<F>) -> u8 { for save in v { save(1); } 0 }
 pub fn past(v: Vec<F>) -> u8 { for save in v { drop(1); } save(1) } // hit
 ",
@@ -159,8 +174,52 @@ def opened(xs):
 
 def passes(xs):
     return map(save, xs)  # hit
+
+def keyed(xs, by=None):
+    return save(xs, key=by)  # hit
+
+def after(xs, by=None):
+    drop(xs, key=by)
+    return save(xs)  # hit
+
+def spread(xs):
+    drop(
+        save, key=xs)  # hit
+
+def beyond(xs):
+    drop(
+        save.name, key=xs)
+    return save(xs)  # hit
+
+def grouped(xs):
+    (first, save) = xs
+    return save()
+
+def compared(xs):
+    drop(xs), save == 1
+    return save(xs)  # hit
+
+def swapped(make):
+    global save
+    save = make()
+    return save()  # hit
 ",
     )
+}
+
+/// The defaults of a function's own header give its name no other meaning.
+#[test]
+fn a_python_function_with_defaults_calls_itself() -> TestResult {
+    let repo = TestRepo::build(
+        "trace-itself",
+        &[(
+            "walk.py",
+            "def walk(node, depth=0):\n    for child in node:\n        walk(child, depth + 1)\n",
+        )],
+    )?;
+    let found = asked(&repo, None, Some("walk"))?;
+    assert_eq!(listed(&found), ["walk.py:3 walk>walk"]);
+    Ok(())
 }
 
 #[test]
@@ -266,5 +325,72 @@ export function theirs(c: axios.Client) { return c.loadRows() }
             "web/use.ts:5 made>Store.loadRows",
         ]
     );
+    Ok(())
+}
+
+/// What one call builds and several names take apart is the code of the one
+/// name whose lines hold it.
+#[test]
+fn a_value_taken_apart_keeps_the_calls_that_build_it() -> TestResult {
+    let repo = TestRepo::build(
+        "trace-taken-apart",
+        &[(
+            "web/file.ts",
+            r"export function load() { return 1 }
+export const { use: useFile, provider: FileProvider } = make({
+  init: () => {
+    return load()
+  },
+})
+",
+        )],
+    )?;
+    let into = asked(&repo, None, Some("load"))?;
+    assert_eq!(listed(&into), ["web/file.ts:4 useFile>load"]);
+    let out = asked(&repo, Some("useFile"), None)?;
+    assert_eq!(listed(&out), ["web/file.ts:4 useFile>load"]);
+    Ok(())
+}
+
+/// A file that several others hold as a module sees each one's names, and
+/// hands none of them to another.
+#[test]
+fn a_shared_module_passes_no_private_names_on() -> TestResult {
+    let shared = "mod shared;\nuse shared::*;\n";
+    let repo = TestRepo::build(
+        "trace-shared-module",
+        &[
+            ("src/lib.rs", ""),
+            (
+                "tests/one.rs",
+                &format!("{shared}fn kernel() -> u8 {{ 1 }}\nfn uses_one() {{ kernel(); }}\n"),
+            ),
+            (
+                "tests/two.rs",
+                &format!("{shared}mod own;\nuse own::*;\nfn uses_two() {{ kernel(); help(); }}\n"),
+            ),
+            ("tests/own.rs", "pub fn kernel() -> u8 { 2 }\n"),
+            (
+                "tests/shared/mod.rs",
+                "use super::*;\npub fn help() { kernel(); }\nfn kept() {}\n",
+            ),
+        ],
+    )?;
+    let callers = |of: &str| -> Outcome<Vec<String>> { Ok(listed(&asked(&repo, None, Some(of))?)) };
+    assert_eq!(
+        callers("tests/one.rs:3")?,
+        [
+            "?tests/shared/mod.rs:2 help>kernel",
+            "tests/one.rs:4 uses_one>kernel",
+        ]
+    );
+    assert_eq!(
+        callers("tests/own.rs:1")?,
+        [
+            "?tests/shared/mod.rs:2 help>kernel",
+            "tests/two.rs:5 uses_two>kernel",
+        ]
+    );
+    assert_eq!(callers("help")?, ["tests/two.rs:5 uses_two>help"]);
     Ok(())
 }
