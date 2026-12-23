@@ -1,16 +1,17 @@
 //! Closed read-only remote Atlas query/response wire values.
 //! Only these read-only query families exist here; status, reindex,
 //! hooks, and writes are structurally absent.
-use super::{REMOTE_FRAME_BYTES, RemoteResponse};
+mod answer;
+pub use answer::*;
+
+use super::REMOTE_FRAME_BYTES;
 use crate::{
-    Page, ProjectId, Read, Result, SeError,
+    ProjectId, Result, SeError,
     code::{
         ATLAS_FIND_PAGE, ATLAS_LIST_PAGE, ATLAS_OUTLINE_PAGE, ATLAS_TRACE_DEPTH, ATLAS_TRACE_PAGE,
-        Answer, AtlasCursor, AtlasFormat, AtlasTarget, AtlasValidation as _, ChangeBaseline,
-        CoChanged, CodeChange, DiffScope, Impact, InspectFocus, InspectSection, Language, Outline,
-        QueryText, ReferenceHit, ReferenceKind, RelativePath, RepoCoverage, RepoMap, RootId,
-        SearchKind, SearchMode, SearchOrder, SearchResults, SymbolSelector, Trace,
-        Validate as AtlasValidate,
+        AtlasCursor, AtlasFormat, AtlasTarget, AtlasValidation as _, ChangeBaseline,
+        InspectSection, Language, QueryText, ReferenceKind, RelativePath, RootId, SearchKind,
+        SearchMode, SearchOrder, SymbolSelector, Validate as AtlasValidate,
     },
 };
 use schemars::JsonSchema;
@@ -556,122 +557,6 @@ impl RemoteAtlas {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasFindOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<SearchResults>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasInspectOutput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus: Option<InspectFocus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outline: Option<Answer<Read<Outline>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub refs: Option<Answer<Read<Page<ReferenceHit>>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub impact: Option<Answer<Read<Impact>>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changes: Option<Answer<Read<Page<CodeChange>>>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasRefsOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<Page<ReferenceHit>>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasImpactOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<Impact>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diff: Option<DiffScope>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub co_changed: Option<CoChanged>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasOutlineOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<Outline>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasMapOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<RepoMap>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasChangesOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<Page<CodeChange>>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasTraceOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<Trace>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RemoteAtlasCoverageOutput {
-    #[serde(flatten)]
-    pub answer: Answer<Read<RepoCoverage>>,
-}
-
-/// Closed typed response body matching one `RemoteAtlasQuery` variant.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    content = "data",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
-pub enum RemoteAtlasBody {
-    Find(RemoteAtlasFindOutput),
-    Inspect(Box<RemoteAtlasInspectOutput>),
-    Refs(RemoteAtlasRefsOutput),
-    Impact(Box<RemoteAtlasImpactOutput>),
-    Outline(RemoteAtlasOutlineOutput),
-    Map(RemoteAtlasMapOutput),
-    Changes(RemoteAtlasChangesOutput),
-    Trace(RemoteAtlasTraceOutput),
-    Coverage(RemoteAtlasCoverageOutput),
-}
-
-impl RemoteAtlasBody {
-    pub fn kind(&self) -> RemoteAtlasKind {
-        match self {
-            Self::Find(_) => RemoteAtlasKind::Find,
-            Self::Inspect(_) => RemoteAtlasKind::Inspect,
-            Self::Refs(_) => RemoteAtlasKind::Refs,
-            Self::Impact(_) => RemoteAtlasKind::Impact,
-            Self::Outline(_) => RemoteAtlasKind::Outline,
-            Self::Map(_) => RemoteAtlasKind::Map,
-            Self::Changes(_) => RemoteAtlasKind::Changes,
-            Self::Trace(_) => RemoteAtlasKind::Trace,
-            Self::Coverage(_) => RemoteAtlasKind::Coverage,
-        }
-    }
-}
-
-pub type RemoteAtlasResult = RemoteResponse<RemoteAtlasBody>;
-impl RemoteAtlasResult {
-    pub const SCHEMA: &str = "stateengine.remote-atlas/v1";
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,6 +723,47 @@ mod tests {
                 .ok_or_else(|| SeError::invalid("test", &format!("{bad} must be refused")))?;
             assert!(error.to_string().contains(why), "{bad}: {error}");
         }
+        Ok(())
+    }
+
+    /// How `Outline::link` reaches a paired machine from before it existed.
+    #[test]
+    fn an_answer_may_say_more_than_this_version_knows() -> Result<()> {
+        let reply = serde_json::json!({
+            "schema": RemoteAtlasResult::SCHEMA,
+            "kind": "outline",
+            "data": {
+                "index": {
+                    "project": project(5)?,
+                    "root": "aroot_01890000-0000-7000-8000-000000000002",
+                    "epoch": null,
+                    "generation": null,
+                    "state": "Current",
+                    "coverage": crate::code::Coverage::default(),
+                },
+                "snapshot_advanced": false,
+                "epoch_retired": false,
+                "data": { "state": "present", "value": {
+                    "file": {
+                        "file": "01".repeat(16),
+                        "path": "src/alias.rs",
+                        "span": null,
+                        "content_hash": null,
+                        "freshness": "Current",
+                    },
+                    "language": null,
+                    "coverage": "Indexed",
+                    "symbols": [],
+                    "records": [],
+                    "complete": true,
+                    "next": null,
+                    "from_a_newer_version": true,
+                }},
+            },
+        });
+        let found: RemoteAtlasResult = serde_json::from_value(reply)
+            .map_err(|e| SeError::invalid("test parse", &e.to_string()))?;
+        assert_eq!(found.body.kind(), RemoteAtlasKind::Outline);
         Ok(())
     }
 
