@@ -30,7 +30,8 @@ pub struct AtlasOptions {
     pub root: Option<RootId>,
     #[serde(default)]
     pub cursor: Option<AtlasCursor>,
-    /// Page size; defaults: find 20, refs/impact/changes 50, outline 300.
+    /// Page size; defaults: find 20 (8 for guesses from a description),
+    /// refs/impact/changes 50, outline 300.
     /// Inspect applies it as every section's cap (defaults 100, 20, 20, 10).
     #[serde(default)]
     pub limit: Option<u16>,
@@ -92,6 +93,7 @@ impl AtlasFind {
             full: self.full,
             regex: self.regex,
             next: self.options.cursor.clone(),
+            guesses: self.options.limit.is_none().then_some(ATLAS_GUESS_PAGE),
             budget: {
                 let mut budget = self.options.budget(ATLAS_FIND_PAGE)?;
                 if self.options.format == AtlasFormat::Compact
@@ -710,7 +712,9 @@ impl super::AnyOutput {
     /// Atlas exits: any real hit is 0 in every index state, and an empty answer
     /// is 0 only when complete. `require_complete` makes any gap 2, even with
     /// hits. Pagination is never a gap: a page or byte limit leaves a cursor,
-    /// not missing results. Loose fallback guesses are never real hits.
+    /// not missing results; but a page that guesses fill was made before the
+    /// words themselves were looked for, and is one. Loose fallback guesses are
+    /// never real hits.
     pub fn atlas_exit(&self, require_complete: bool) -> Option<u8> {
         Some(match self {
             Self::AtlasAsk(v) => ask::ask_exit(&v.value, require_complete),

@@ -2,6 +2,10 @@
 //! line that counts every match, and one that says what was not read and why.
 use super::*;
 
+/// The longest declaration a guess shows, and the longest owner.
+const GUESS_BYTES: usize = 90;
+const OWNER_BYTES: usize = 60;
+
 pub fn search(
     answer: &Answer<Read<SearchResults>>,
     max_bytes: usize,
@@ -77,7 +81,7 @@ fn results(
     if let Some(total) = value
         .text
         .as_ref()
-        .and_then(|stats| total(value, stats, gap))
+        .and_then(|stats| total(value, stats, gap, surface))
     {
         output.push_str(&total);
     }
@@ -115,8 +119,14 @@ fn guesses_only(stats: Option<&TextSearchStats>) -> bool {
 
 /// Every match counted, how many are shown, and files with no text to match.
 /// Suggestions are not matches and have no total; guesses have their own.
-fn total(value: &SearchResults, stats: &TextSearchStats, gap: bool) -> Option<String> {
-    let shown = value.page.items().len();
+fn total(
+    value: &SearchResults,
+    stats: &TextSearchStats,
+    gap: bool,
+    surface: Surface,
+) -> Option<String> {
+    let items = value.page.items();
+    let shown = items.len();
     let guesses = counted(u64::from(stats.guesses), "guess", "guesses");
     if value.fallback_from.is_some() || (stats.matches == 0 && stats.guesses == 0) {
         return None;
@@ -141,7 +151,16 @@ fn total(value: &SearchResults, stats: &TextSearchStats, gap: bool) -> Option<St
     }
     if stats.omitted_matches > 0 {
         let more = stats.omitted_matches;
-        line.push_str(&format!("; showing {shown}, {more} more ranked lower"));
+        if items.last().is_some_and(|hit| hit.reason.related) {
+            let all = (shown as u64 + more).min(u64::from(ATLAS_FIND_PAGE.1));
+            let limit = match surface {
+                Surface::Cli => "--limit",
+                Surface::Tool => "limit",
+            };
+            line.push_str(&format!("; {more} more fit less well: {limit} {all}"));
+        } else {
+            line.push_str(&format!("; showing {shown}, {more} more ranked lower"));
+        }
     }
     let skipped = [
         (stats.binary_files, "binary"),
@@ -343,13 +362,28 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
         Some(span) => format!("L{}", extent(span)),
         None => "file".to_owned(),
     };
-    let name = escape(&code.name);
+    let name = if hit.reason.related {
+        terminal::preview_line(&code.name, GUESS_BYTES, "…")
+    } else {
+        escape(&code.name)
+    };
+    // Every guess is a definition; only other hits need telling apart.
+    let label = if hit.reason.related {
+        ""
+    } else {
+        "definition: "
+    };
     match (code.kind, &code.enclosing_name) {
+        // The owner first: `fn from(_: String) -> Self` says little alone.
+        (Some(_), Some(owner)) => {
+            let owner = terminal::preview_line(owner, OWNER_BYTES, "…");
+            format!("{place} in {owner}: {name}")
+        }
         // A signature says what it declares; a bare name needs its kind.
         (Some(_), _) if name.contains(char::is_whitespace) => {
-            format!("{place} definition: {name}")
+            format!("{place} {label}{name}")
         }
-        (Some(kind), _) => format!("{place} definition: {kind:?} {name}"),
+        (Some(kind), _) => format!("{place} {label}{kind:?} {name}"),
         (None, _) if code.method == FindMethod::MetadataFts && code.pointer.span.is_none() => {
             format!("{place} (path match)")
         }

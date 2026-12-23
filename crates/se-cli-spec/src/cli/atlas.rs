@@ -104,14 +104,14 @@ fn root(c: Command, remote: bool) -> Command {
         .arg(
             toggle("require_complete")
                 .long("require-complete")
-                .help("Exit 2 when the answer is incomplete or stale, even with hits"),
+                .help("Exit 2 when the answer is incomplete or stale, even with hits; a find page of guesses from a description counts as incomplete"),
         )
 }
 fn common(c: Command, remote: bool) -> Command {
     root(c, remote)
         .arg(value("cursor").help("Continue with the token a previous find, refs or changes page printed after more: --cursor (inspect takes it only with --section refs or changes)"))
         .arg(value("limit").help(
-            "Page size; find 20, refs/impact/changes 50, outline 300; inspect caps each section",
+            "Page size; find 20 (8 for guesses from a description), refs/impact/changes 50, outline 300; inspect caps each section",
         ))
         .arg(toggle("explain").help(
             "For find, show each hit's signal (definition, source, test, docs) and match evidence, and the rank order",

@@ -615,3 +615,75 @@ fn a_name_that_is_nowhere_is_answered_as_a_complete_no() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn a_page_of_guesses_is_a_floor_and_later_pages_reach_every_match() -> TestResult {
+    let mut files: Files = (0..30)
+        .map(|n| {
+            let text = format!(
+                "/// Shorten a long reply of child {n} to one screen.\n\
+                 pub fn clip_{n}(reply: &str) -> &str {{\n    reply\n}}\n"
+            );
+            (format!("src/clip_{n:02}.rs"), text)
+        })
+        .collect();
+    files.extend((0..70).map(|n| {
+        let text = format!("fn f{n}() {{\n    let x = \"shorten what is a reply too long\";\n}}\n");
+        (format!("src/m{n:03}.rs"), text)
+    }));
+    files.push(("src/whole.rs".into(), "// shorten long reply\n".into()));
+    files.push(("src/edited.rs".into(), "// nothing yet\n".into()));
+    let repo = build("guess-pages", &files)?;
+    // The index does not know this one yet, and it leads all the same.
+    repo.repo
+        .write("src/edited.rs", "// Shorten long reply!\n")?;
+    let mut request = request("shorten long reply");
+    request.changed = vec!["src/edited.rs".into()];
+    request.limit = 200;
+    let whole = run(&repo, &request)?;
+    assert!(
+        !whole.matches_at_least() && !whole.more_pages(),
+        "{whole:?}"
+    );
+    let guessed = |outcome: &SearchOutcome| {
+        let ideas = outcome
+            .hits
+            .iter()
+            .filter(|hit| hit.match_kind == MatchKind::Idea);
+        ideas.count()
+    };
+    assert!(guessed(&whole) >= 20, "{whole:?}");
+    let (mut paged, mut floors) = (Vec::new(), 0);
+    request.limit = 7;
+    loop {
+        let page = run(&repo, &request)?;
+        assert!(!page.stopped_early(), "{page:?}");
+        // Until the guesses run out, the matches are a floor and more come.
+        assert_eq!(page.matches_at_least(), page.ideas.matches_later);
+        if page.ideas.matches_later {
+            assert!(page.omitted_at_least && page.more_pages(), "{page:?}");
+            assert!(page.matches < whole.matches, "{page:?}");
+            floors += 1;
+        } else {
+            assert_eq!(page.matches, whole.matches);
+            assert_eq!(
+                page.omitted,
+                whole.hits.len() - paged.len() - page.hits.len()
+            );
+        }
+        paged.extend(page.hits.iter().cloned());
+        if !page.more_pages() {
+            break;
+        }
+        request.offset += page.hits.len();
+    }
+    assert!(floors >= 2, "no page ended among the guesses");
+    assert_eq!(paged, whole.hits, "pages are cut from one list");
+    let first: BTreeSet<&str> = paged[..2].iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(first, BTreeSet::from(["src/edited.rs", "src/whole.rs"]));
+    let lines = paged
+        .iter()
+        .filter(|hit| hit.path.starts_with("src/m") && hit.line == 2);
+    assert_eq!(lines.count(), 70);
+    Ok(())
+}

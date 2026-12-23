@@ -242,7 +242,7 @@ fn assemble(
     // The last page is where files that no page reads have to be admitted.
     let short = outcome.files_beyond_best > 0 && !outcome.more_pages();
     // Guesses alone are never the whole answer to what was asked.
-    let guessed = outcome.ideas.count > 0 && outcome.matches == 0;
+    let guessed = outcome.ideas.count > 0 && outcome.matches == 0 && !outcome.ideas.matches_later;
     let partly = outcome.stopped_early() || short || guessed;
     let shape = Shape {
         examined: Examined::of(partly, late),
@@ -348,12 +348,15 @@ fn finish(
     let mut empty = results(index, query, Vec::new(), Some(widest), 0, shape)?;
     empty.mode = SearchMode::Literal;
     empty.bodies_omitted = budget.max_results;
+    count_left(&mut empty, rows.len());
     let mut bytes = size(&answer(index, Read::Present { value: empty }));
     let (mut items, mut bodies_omitted) = (Vec::new(), 0u16);
     let mut body_bytes = 0usize;
     let mut stopped_at = None;
+    let mut guesses = query.guesses.map_or(usize::MAX, usize::from);
     for (at, row) in rows.iter().enumerate() {
-        if items.len() >= usize::from(budget.max_results) {
+        let guess = row.match_kind == MatchKind::Idea;
+        if items.len() >= usize::from(budget.max_results) || (guess && guesses == 0) {
             stopped_at = Some(at);
             break;
         }
@@ -402,6 +405,7 @@ fn finish(
             bodies_omitted += 1;
         }
         bytes += cost;
+        guesses -= usize::from(guess);
         items.push(hit);
     }
     let shown = stopped_at.unwrap_or(rows.len());
@@ -412,8 +416,16 @@ fn finish(
         .transpose()?;
     let mut value = results(index, query, items, next, bytes, shape)?;
     value.bodies_omitted = bodies_omitted;
+    count_left(&mut value, stopped_at.map_or(0, |at| rows.len() - at));
     value.validate()?;
     checked(answer(index, Read::Present { value }), query.budget)
+}
+
+/// Add the rows this page left out to those the search itself did.
+fn count_left(results: &mut SearchResults, left: usize) {
+    if let Some(stats) = &mut results.text {
+        stats.omitted_matches += left as u64;
+    }
 }
 
 fn results(
@@ -503,10 +515,11 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
             method: method(field, matched),
             accuracy: None,
             // An edit not yet indexed may have moved the outline's lines.
-            enclosing_name: if indexed && field == HitField::Body {
-                enclosing_name(view.conn, path, line)?
-            } else {
-                None
+            enclosing_name: match (indexed, field, matched) {
+                (true, HitField::Body, _) => enclosing_name(view.conn, path, line)?,
+                // Nobody asked for the name, so it has to say whose it is.
+                (true, _, MatchKind::Idea) => owner(view.conn, path, line)?,
+                _ => None,
             },
         }),
         reason: HitReason {
@@ -585,6 +598,32 @@ pub(crate) fn enclosing_name(conn: &Connection, path: &str, line: u32) -> Result
         };
         select.query_row(row, name).optional()
     })
+    .map_err(|e| sqlite(&e))
+}
+
+/// The type or `impl` block a definition belongs to, as declared.
+fn owner(conn: &Connection, path: &str, line: u32) -> Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT owner.kind, v.tok, owner.sig FROM sym s JOIN files f ON f.id = s.file
+         JOIN sym owner ON owner.id = s.parent JOIN vocab v ON v.id = owner.name
+         WHERE f.path=?1 AND s.line=?2 ORDER BY s.id LIMIT 1",
+    )
+    .and_then(|mut select| {
+        let named = |row: &rusqlite::Row<'_>| {
+            let (kind, lower, sig): (i64, String, Option<String>) =
+                (row.get(0)?, row.get(1)?, row.get(2)?);
+            let whole = sig.as_deref().and_then(|sig| sig.strip_prefix("impl"));
+            Ok(match V5Kind::from_code(kind) {
+                Some(V5Kind::Module | V5Kind::Namespace) | None => None,
+                Some(V5Kind::Impl) if whole.is_some() => sig,
+                Some(_) => Some(display_name(sig.as_deref(), &lower)),
+            })
+        };
+        select
+            .query_row(rusqlite::params![path, line], named)
+            .optional()
+    })
+    .map(Option::flatten)
     .map_err(|e| sqlite(&e))
 }
 
