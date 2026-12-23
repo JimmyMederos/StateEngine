@@ -1,4 +1,4 @@
-//! Functional languages, and those that prove things.
+//! Functional languages.
 use super::{
     DASHES, HASH, LexSpec, Shape, Spec, SymbolKind::*, def, ends, feature::*, none, one,
     trait_of::*,

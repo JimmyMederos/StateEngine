@@ -1,4 +1,4 @@
-//! Hardware description, assembly and device description.
+//! Hardware description and device description.
 use super::{
     C_LIKE, DASHES, LexSpec, Role, Shape, Spec, SymbolKind::*, def, ends, feature::*, none, one,
     trait_of::*, with,
