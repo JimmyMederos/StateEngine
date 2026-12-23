@@ -7,7 +7,7 @@
 //! kept, the rest are only counted. A definition is then the kept words
 //! between its first and last line, with the comment above it.
 use super::words::{Kinship, stem};
-use crate::index::extract::{Grammar, SymbolKind, lex, tokens};
+use crate::index::extract::{Grammar, SymbolKind, generic::Shape, lex, tokens};
 use std::{collections::HashMap, ops::Range};
 
 /// Lines of one function, and of one type, whose words are weighed.
@@ -137,23 +137,28 @@ enum Layer {
     Comment,
 }
 
-/// What opens a comment in the languages the lexer knows.
+/// What opens a comment in most languages, whichever one a file carries; the
+/// file's own language adds its marks.
 const COMMENT_MARKS: &[&str] = &["//", "/*", "#", "--", "<!--", "(*", "{-", ";", "%"];
 
 /// Tells the layer of each word in turn, from the text and its code alone.
 struct Layers<'t> {
     raw: &'t str,
     code: &'t [u8],
+    marks: Vec<&'static str>,
     /// Where the last word ended.
     end: usize,
     last: Layer,
 }
 
 impl<'t> Layers<'t> {
-    fn new(raw: &'t str, code: &'t str) -> Self {
+    fn new(raw: &'t str, code: &'t str, grammar: Grammar) -> Self {
+        let mut marks = lex::comment_marks(grammar);
+        marks.extend(COMMENT_MARKS);
         Self {
             raw,
             code: code.as_bytes(),
+            marks,
             end: 0,
             last: Layer::Code,
         }
@@ -179,9 +184,10 @@ impl<'t> Layers<'t> {
         let lead = self.raw.get(opening..at).unwrap_or("");
         let quoted = shown.is_some_and(|last| matches!(between[last], b'"' | b'\'' | b'`'))
             && !lead.starts_with(char::is_whitespace);
-        let marked = COMMENT_MARKS
-            .iter()
-            .any(|mark| lead.trim_start().starts_with(mark));
+        // A mark may end in letters, as `=begin` does, so it is looked for in
+        // what follows too.
+        let rest = self.raw.get(opening..).unwrap_or("").trim_start();
+        let marked = self.marks.iter().any(|mark| rest.starts_with(mark));
         if marked && !quoted {
             Layer::Comment
         } else {
@@ -253,9 +259,9 @@ impl<'t> Page<'t> {
         meanings: &Meanings,
         dictionary: &mut Dictionary,
     ) -> Self {
-        let grammar = Grammar::detect(path);
+        let grammar = Grammar::detect_in(path, raw);
         let code = lex::mask_for(grammar, raw);
-        let mut layers = Layers::new(raw, &code);
+        let mut layers = Layers::new(raw, &code, grammar);
         let lines = std::iter::once(0)
             .chain(raw.match_indices('\n').map(|(at, _)| at + 1))
             .collect();
@@ -349,6 +355,11 @@ impl<'t> Page<'t> {
         let start = self.start(first);
         let header = self.code.get(start..self.start(first + HEADER_LINES));
         let bytes = header.unwrap_or("").as_bytes();
+        // Without braces the declaration ends with its line.
+        let by_line = self
+            .grammar
+            .listed()
+            .is_some_and(|spec| spec.shape != Shape::Braces);
         let mut depth = 0usize;
         for (at, byte) in bytes.iter().enumerate() {
             let rest = bytes.get(at + 1..).unwrap_or(&[]);
@@ -361,6 +372,7 @@ impl<'t> Page<'t> {
                 b')' | b']' => depth = depth.saturating_sub(1),
                 _ if depth > 0 => {}
                 b'{' | b';' => return start + at,
+                b'\n' if by_line => return start + at,
                 b':' if ends_line() => return start + at,
                 b'=' if rest.first() == Some(&b'>') => return start + at,
                 b'=' if !function && rest.first() != Some(&b'=') => return start + at,
@@ -571,8 +583,9 @@ mod tests {
     #[test]
     fn comments_and_strings_are_told_apart() {
         let layers = |path: &str, text: &str| {
-            let code = lex::mask_for(Grammar::detect(path), text);
-            let mut layers = Layers::new(text, &code);
+            let grammar = Grammar::detect_in(path, text);
+            let code = lex::mask_for(grammar, text);
+            let mut layers = Layers::new(text, &code, grammar);
             let mut out = String::new();
             each_word(text, |at, word| {
                 out.push(match layers.of(at, word.len()) {
@@ -598,5 +611,8 @@ mod tests {
             "ccttcttn"
         );
         assert_eq!(layers("a.ts", "f(`a ${b} c`, '#d') // e\n"), "ctcttn");
+        assert_eq!(layers("a.lua", "-- a\nx = 'b' --[[ c ]]\n"), "nctn");
+        assert_eq!(layers("a.rb", "=begin\na\n=end\nx = 'b' # c\n"), "nnnctn");
+        assert_eq!(layers("a.vb", "' a b\nDim x = \"c\"\n"), "nncct");
     }
 }

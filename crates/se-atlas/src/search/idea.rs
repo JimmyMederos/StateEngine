@@ -287,7 +287,7 @@ fn meanings(terms: &[Term]) -> Meanings {
 }
 
 /// The definitions of a file a description can be about, by line.
-fn definitions(snapshot: &ReadSnapshot<'_>, file: i64) -> Result<Vec<Definition>> {
+fn definitions(snapshot: &ReadSnapshot<'_>, file: &Choice) -> Result<Vec<Definition>> {
     struct Row {
         id: i64,
         parent: Option<i64>,
@@ -302,7 +302,7 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: i64) -> Result<Vec<Definition>
          FROM sym s JOIN vocab v ON v.id = s.name WHERE s.file=?1 ORDER BY s.line, s.id",
     )?;
     let rows = select
-        .query_map([file], |row| {
+        .query_map([file.id], |row| {
             let lower: String = row.get(5)?;
             let header: Option<String> = row.get(6)?;
             Ok(Row {
@@ -319,7 +319,7 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: i64) -> Result<Vec<Definition>
     let by_id: HashMap<i64, usize> = rows.iter().enumerate().map(|(at, r)| (r.id, at)).collect();
     let mut out = Vec::new();
     for row in &rows {
-        let Some(kind) = row.kind.filter(|kind| answers(*kind)) else {
+        let Some(kind) = row.kind.filter(|kind| answers(*kind, file.headings)) else {
             continue;
         };
         let (mut owners, mut in_tests) = (Vec::new(), false);
@@ -356,8 +356,9 @@ fn definitions(snapshot: &ReadSnapshot<'_>, file: i64) -> Result<Vec<Definition>
 /// Kinds that can be the answer to a description. An enum value or a field
 /// is part of its type, which is offered instead, and an `impl` block or
 /// module is only a place where answers are.
-fn answers(kind: SymbolKind) -> bool {
+fn answers(kind: SymbolKind, headings: bool) -> bool {
     match kind {
+        SymbolKind::Section => headings,
         SymbolKind::Function
         | SymbolKind::Method
         | SymbolKind::Test
@@ -369,7 +370,6 @@ fn answers(kind: SymbolKind) -> bool {
         | SymbolKind::Const
         | SymbolKind::Variable
         | SymbolKind::Macro
-        | SymbolKind::Section
         | SymbolKind::Table
         | SymbolKind::Target
         | SymbolKind::Stage => true,
@@ -405,7 +405,7 @@ impl Task<'_> {
                     all.outcome.deadline_reached = true;
                     return Ok(());
                 }
-                let definitions = definitions(snapshot, file.id)?;
+                let definitions = definitions(snapshot, &file)?;
                 let path = file.path;
                 // Sending fails only when every worker is gone, which joining
                 // them reports.

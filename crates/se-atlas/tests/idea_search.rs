@@ -227,6 +227,66 @@ fn a_definition_is_read_in_the_encoding_it_was_indexed_in() -> TestResult {
 }
 
 #[test]
+fn code_in_any_language_leads_and_pages_and_data_stay_out() -> TestResult {
+    let words = "refund a customer after a failed delivery";
+    let page = format!("<html><body><h1 id=\"refund\">{words}</h1></body></html>\n");
+    let style = format!("/* {words} */\n.refund-customer {{ color: red; }}\n");
+    let rows = format!("{words},1\n").repeat(50);
+    let guide = format!("# Refund\n\nHow to {words}.\n");
+    let files = [
+        ("web/refund.html", page.as_str()),
+        ("web/refund.css", &style),
+        ("data/refund.csv", &rows),
+        ("docs/guide.md", &guide),
+        (
+            "lib/orders.rb",
+            "class Orders\n  # Pay the customer back when a delivery failed.\n\
+             \x20 def reimburse(order)\n    order.payment.reverse\n  end\n\n\
+             \x20 def ship(order)\n    carrier.send(order)\n  end\nend\n",
+        ),
+        (
+            "src/mailer.lua",
+            "-- Tell the warehouse that stock runs low.\n\
+             local function warn_stock(item)\n  post(\"warehouse\", item)\nend\n",
+        ),
+        (
+            "lib/audit.ex",
+            "defmodule Audit do\n  # Keep a trace of who changed a price.\n\
+             \x20 def record(user, price) do\n    Repo.insert(user, price)\n  end\nend\n",
+        ),
+        (
+            "tools/shrink.zz",
+            "// Make a picture smaller before it is uploaded.\n\
+             func halve(image) {\n  return scale(image, 0.5)\n}\n\n\
+             func upload(image) {\n  return send(image)\n}\n",
+        ),
+    ];
+    let repo = TestRepo::build("ideas-languages", &files)?;
+    for (query, path, line) in [
+        (words, "lib/orders.rb", 3),
+        ("notify warehouse of low stock", "src/mailer.lua", 2),
+        ("log the person changing prices", "lib/audit.ex", 3),
+        ("resize picture before upload", "tools/shrink.zz", 2),
+    ] {
+        let mut request = request(query);
+        request.ideas = Ideas::Only;
+        let hits = find(&repo, &request)?;
+        let first = hits.first().ok_or(query)?;
+        assert_eq!(place(first), (path.to_owned(), line), "{query}: {hits:#?}");
+        let code = |hit: &Hit| !hit.path.starts_with("web/") && !hit.path.starts_with("d");
+        assert!(hits.iter().all(code), "{query}: {hits:#?}");
+    }
+    let mut asked = request("guide to refund a customer");
+    asked.ideas = Ideas::Only;
+    let hits = find(&repo, &asked)?;
+    assert!(
+        hits.iter().any(|hit| hit.path == "docs/guide.md"),
+        "{hits:#?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_spent_deadline_says_so() -> TestResult {
     let repo = TestRepo::build("ideas-deadline", FILES)?;
     let mut request = request("auto approve file removal");

@@ -1,9 +1,12 @@
 //! Which files to read for a description: every indexed file scored by how
 //! many of its words, and how telling ones, stand for the description.
-use super::words::{Idea, Kinship, spellings};
+use super::{
+    answers,
+    words::{Idea, Kinship, spellings},
+};
 use crate::index::{
     Result,
-    extract::{Grammar, flags},
+    extract::{Grammar, SymbolKind, flags, generic::trait_of, is_prose_or_data},
     store::ReadSnapshot,
 };
 use crate::search::{Budget, Scope, fuzzy};
@@ -38,6 +41,9 @@ pub(super) struct Term {
 pub(super) struct Choice {
     pub id: i64,
     pub path: String,
+    /// Its headings can be the answer; those of a web page cannot, unless
+    /// the description asks for documents.
+    pub headings: bool,
 }
 
 /// What stage one found.
@@ -54,6 +60,7 @@ struct FileFacts {
     id: i64,
     path: String,
     size: u64,
+    headings: bool,
 }
 
 /// Saturation and length damping of a word's count in one file.
@@ -115,32 +122,53 @@ pub(super) fn choose(
             .total_cmp(&scores[*a])
             .then_with(|| files[*a].path.cmp(&files[*b].path))
     });
+    let ranked = ranked.iter().filter_map(|at| files.get(*at));
     Ok(Chosen {
         terms,
-        files: affordable(ranked.iter().filter_map(|at| files.get(*at))),
+        files: affordable(ranked, |file| defines(snapshot, file))?,
         cut: counts.cut,
     })
 }
 
-/// The best files that fit the read budget. One too large for what is left is
-/// passed over, so it never costs the files ranked below it.
-fn affordable<'f>(ranked: impl Iterator<Item = &'f FileFacts>) -> Vec<Choice> {
+/// The best files that fit the read budget and define something. One too
+/// large for what is left is passed over, so it never costs the files ranked
+/// below it.
+fn affordable<'f>(
+    ranked: impl Iterator<Item = &'f FileFacts>,
+    defines: impl Fn(&FileFacts) -> Result<bool>,
+) -> Result<Vec<Choice>> {
     let (large, usual): (Vec<_>, Vec<_>) = ranked.partition(|file| file.size > LARGE);
     let mut left = MAX_BYTES;
-    usual
-        .into_iter()
-        .chain(large)
-        .filter(|file| {
-            let fits = file.size <= left;
-            left -= if fits { file.size } else { 0 };
-            fits
-        })
-        .take(MAX_FILES)
-        .map(|file| Choice {
+    let mut out = Vec::new();
+    for file in usual.into_iter().chain(large) {
+        if out.len() == MAX_FILES {
+            break;
+        }
+        if file.size > left || !defines(file)? {
+            continue;
+        }
+        left -= file.size;
+        out.push(Choice {
             id: file.id,
             path: file.path.clone(),
-        })
-        .collect()
+            headings: file.headings,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether a file defines anything a description can be about.
+fn defines(snapshot: &ReadSnapshot<'_>, file: &FileFacts) -> Result<bool> {
+    let mut select = snapshot
+        .connection()
+        .prepare_cached("SELECT DISTINCT kind FROM sym WHERE file=?1")?;
+    let mut kinds = select.query([file.id])?;
+    while let Some(row) = kinds.next()? {
+        if SymbolKind::from_code(row.get(0)?).is_some_and(|kind| answers(kind, file.headings)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<FileFacts>> {
@@ -156,11 +184,9 @@ fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<
             continue;
         };
         let bits: u32 = row.get(4)?;
-        let wanted = match Grammar::detect(path) {
-            Grammar::Markdown | Grammar::Text => prose,
-            Grammar::Json | Grammar::Toml | Grammar::Yaml => false,
-            _ => true,
-        };
+        let grammar = Grammar::detect(path);
+        let wanted = !is_prose_or_data(path)
+            || (prose && matches!(grammar, Grammar::Markdown | Grammar::Text));
         if bits & (flags::BINARY | flags::MINIFIED | flags::LINK) != 0
             || !wanted
             || !scope.admits(path, lang)
@@ -171,6 +197,8 @@ fn facts(snapshot: &ReadSnapshot<'_>, scope: &Scope, prose: bool) -> Result<Vec<
             id: row.get(0)?,
             path: path.to_owned(),
             size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+            headings: prose
+                || !matches!(grammar, Grammar::Listed(spec) if spec.is(trait_of::ELEMENTS)),
         });
     }
     Ok(out)
