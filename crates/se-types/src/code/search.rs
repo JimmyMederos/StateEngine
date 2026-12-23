@@ -138,7 +138,12 @@ pub struct HitReason {
     /// Viewer-filtered count, never the unrestricted cached count.
     pub cited_messages: u32,
     pub text_only: bool,
+    /// The hit fits the query's meaning: a ranked guess, not a match of it.
     pub related: bool,
+    /// For a related hit, the query words it matched, each followed by the
+    /// word that stood for it when that was another one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<String>,
 }
 #[derive(
     Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
@@ -189,7 +194,7 @@ pub struct TextSearchStats {
     /// Left unread when the time limit passed.
     pub time_limited_files: u32,
     pub line_limited_files: u32,
-    /// Matches found that come after this page.
+    /// Matches, and guesses, that come after this page.
     pub omitted_matches: u64,
     /// Every match found, on this page or not.
     #[serde(default)]
@@ -197,6 +202,10 @@ pub struct TextSearchStats {
     /// There may be matches beyond those counted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub matches_at_least: bool,
+    /// Definitions offered because they fit the description, on this page or
+    /// not. They are guesses, counted apart from the matches.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub guesses: u32,
     /// Left unread because they hold only some of the query's several words.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub lower_ranked_files: u32,

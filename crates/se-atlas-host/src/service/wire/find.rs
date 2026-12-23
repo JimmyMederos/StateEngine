@@ -20,8 +20,8 @@ use se_atlas::index::{
     extract::{LanguageTag, SymbolKind as V5Kind, display_name},
 };
 use se_atlas::search::{
-    Hit, HitField, KindFilter, MAX_OFFSET, MatchKind, QueryMode, SEARCH_DEADLINE, SearchOutcome,
-    SearchRequest, hit_text,
+    Hit, HitField, Ideas, KindFilter, MAX_OFFSET, MatchKind, QueryMode, SEARCH_DEADLINE,
+    SearchOutcome, SearchRequest, hit_text,
 };
 use se_types::code::AtlasText as _;
 use se_types::{
@@ -186,6 +186,13 @@ fn request(query: &FindQuery, offset: usize) -> SearchRequest {
         QueryMode::Text
     };
     request.kind = filter(query.kind);
+    request.ideas = match query.mode {
+        None => Ideas::Auto,
+        Some(SearchMode::Related) => Ideas::Only,
+        Some(SearchMode::Exact | SearchMode::Literal | SearchMode::Phrase | SearchMode::Broad) => {
+            Ideas::Off
+        }
+    };
     request.in_paths = query
         .scope
         .paths
@@ -225,7 +232,8 @@ fn assemble(
     outcome: &SearchOutcome,
 ) -> Result<Answer<Read<SearchResults>>> {
     let mut index = view.index.clone();
-    if outcome.deadline_reached {
+    let late = outcome.deadline_reached || outcome.ideas.cut;
+    if late {
         index.note(CoverageReason::TimeLimit);
     }
     if view.behind > 0 {
@@ -233,10 +241,13 @@ fn assemble(
     }
     // The last page is where files that no page reads have to be admitted.
     let short = outcome.files_beyond_best > 0 && !outcome.more_pages();
+    // Guesses alone are never the whole answer to what was asked.
+    let guessed = outcome.ideas.count > 0 && outcome.matches == 0;
+    let partly = outcome.stopped_early() || short || guessed;
     let shape = Shape {
-        examined: Examined::of(outcome.stopped_early() || short, outcome.deadline_reached),
+        examined: Examined::of(partly, late),
         stats: stats(outcome, view),
-        matches: outcome.matches,
+        total: offset + outcome.hits.len() + outcome.omitted,
         more: outcome.more_pages(),
         guesses: false,
         offset,
@@ -246,7 +257,7 @@ fn assemble(
     }
     let rest = outcome.guesses.get(offset..).unwrap_or_default();
     let shape = Shape {
-        matches: outcome.guesses.len(),
+        total: outcome.guesses.len(),
         more: false,
         guesses: true,
         ..shape
@@ -278,7 +289,7 @@ struct Shape {
     examined: Examined,
     stats: TextSearchStats,
     /// Every hit there is to page through, as far as the search looked.
-    matches: usize,
+    total: usize,
     /// There are more hits than those handed to the page.
     more: bool,
     guesses: bool,
@@ -315,6 +326,7 @@ fn stats(outcome: &SearchOutcome, view: &View<'_>) -> TextSearchStats {
         omitted_matches: outcome.omitted as u64,
         matches: outcome.matches as u64,
         matches_at_least: outcome.matches_at_least(),
+        guesses: count(outcome.ideas.count),
         lower_ranked_files: count(outcome.files_passed_over + outcome.files_beyond_best),
     }
 }
@@ -413,7 +425,9 @@ fn results(
     shape: &Shape,
 ) -> Result<SearchResults> {
     let shown = shape.offset.saturating_add(items.len());
-    let left = shape.matches.saturating_sub(shown);
+    let left = shape.total.saturating_sub(shown);
+    // A guess further down may turn out to be one of the matches too.
+    let counted = !shape.stats.matches_at_least && shape.stats.guesses == 0;
     let mode = if shape.guesses {
         SearchMode::Broad
     } else if query.regex {
@@ -437,7 +451,7 @@ fn results(
                 examined: shape.examined,
                 bytes,
             },
-            (!shape.stats.matches_at_least).then_some(left as u64),
+            counted.then_some(left as u64),
         )?,
         truncated_candidates: Some(truncated),
         full: query.full,
@@ -502,7 +516,8 @@ fn search_hit(view: &View<'_>, full: bool, hit: &Hit) -> Result<SearchHit> {
             edited_by: None,
             cited_messages: 0,
             text_only: matches!(field, HitField::Body | HitField::Signature),
-            related: false,
+            related: matched == MatchKind::Idea,
+            matched: hit.words.clone(),
         },
         rank_version: RANK_VERSION,
         body,
@@ -514,6 +529,7 @@ fn mode_of(matched: MatchKind) -> SearchMode {
         MatchKind::Exact | MatchKind::Compact => SearchMode::Exact,
         MatchKind::Literal | MatchKind::Regex => SearchMode::Literal,
         MatchKind::Fuzzy { .. } | MatchKind::Partial | MatchKind::Guess => SearchMode::Broad,
+        MatchKind::Idea => SearchMode::Related,
     }
 }
 

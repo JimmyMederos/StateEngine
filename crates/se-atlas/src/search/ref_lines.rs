@@ -50,6 +50,18 @@ pub(crate) struct RefScanSpec<'a> {
     pub kinds: &'a [K],
 }
 
+impl RefScanSpec<'_> {
+    /// The byte where the first of the names stands in `code`.
+    fn first_name(&self, code: &str) -> usize {
+        let names = self.names.iter();
+        let at = names.filter_map(|&(name, case_exact, _)| {
+            let found = find_words(code, name, case_exact);
+            found.first().map(|(at, _)| *at)
+        });
+        at.min().unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LocalEntry {
     depth: i32,
@@ -162,13 +174,7 @@ pub(crate) fn scan_ref_file(
                 return false;
             };
             // Masked code keeps every byte where it was.
-            let names = spec.names.iter();
-            let at = names.filter_map(|&(name, case_exact, _)| {
-                find_words(code, name, case_exact)
-                    .first()
-                    .map(|(at, _)| *at)
-            });
-            emit(line, hit_text(raw, at.min().unwrap_or(0)), k);
+            emit(line, hit_text(raw, spec.first_name(code)), k);
             true
         },
     )

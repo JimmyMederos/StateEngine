@@ -17,6 +17,7 @@ pub(crate) struct FileRow {
     pub path: String,
     lang: String,
     pub content: Content,
+    pub size: u64,
 }
 
 /// What a row's flags say of the file's content.
@@ -50,12 +51,13 @@ impl<'c> FileRows<'c> {
         }
         let row = self
             .conn
-            .prepare_cached("SELECT path, lang, flags FROM files WHERE id=?1")?
+            .prepare_cached("SELECT path, lang, flags, coalesce(size, 0) FROM files WHERE id=?1")?
             .query_row([id], |row| {
                 Ok(FileRow {
                     path: row.get(0)?,
                     lang: row.get(1)?,
                     content: content(row.get(2)?),
+                    size: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
                 })
             })
             .optional()?
@@ -73,8 +75,9 @@ impl<'c> FileRows<'c> {
 
 /// Every indexed file in `scope`, in path order.
 pub(crate) fn all_files(conn: &Connection, scope: &Scope) -> Result<Vec<ScanFile>> {
-    let mut select =
-        conn.prepare_cached("SELECT id, path, lang, flags FROM files ORDER BY path")?;
+    let mut select = conn.prepare_cached(
+        "SELECT id, path, lang, flags, coalesce(size, 0) FROM files ORDER BY path",
+    )?;
     let mut rows = select.query([])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
@@ -85,6 +88,7 @@ pub(crate) fn all_files(conn: &Connection, scope: &Scope) -> Result<Vec<ScanFile
                 path: path.to_owned(),
                 live: false,
                 content: content(row.get(3)?),
+                size: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
             });
         }
     }

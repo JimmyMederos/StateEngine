@@ -52,6 +52,7 @@ fn results(
 ) -> AtlasResult<()> {
     let items = value.page.items();
     let loose = matches!(value.mode, SearchMode::Broad | SearchMode::Related);
+    let guesses = items.iter().any(|hit| hit.reason.related);
     match value.fallback_from {
         _ if items.is_empty() => output.push_str(none(value.page.window().complete())),
         // Loose words are suggestions; they never count as matches.
@@ -62,6 +63,8 @@ fn results(
             "[no {previous:?} matches; showing {:?}]\n",
             value.mode
         )),
+        None if guesses => output
+            .push_str("guesses fit the description, best first; each lists the words it matched\n"),
         None if loose => {
             output.push_str("closest matches (not every word, or another spelling):\n")
         }
@@ -96,7 +99,7 @@ fn results(
             "[partial: {}; narrow the query or its paths]\n",
             unread.join(", ")
         ));
-    } else if gap && !items.is_empty() {
+    } else if gap && !items.is_empty() && !guesses_only(value.text.as_ref()) {
         output.push_str("[partial: not every file was read; narrow the query or its paths]\n");
     }
     if explain {
@@ -105,11 +108,17 @@ fn results(
     Ok(())
 }
 
+/// Whether nothing holds the words and the answer is guesses alone.
+fn guesses_only(stats: Option<&TextSearchStats>) -> bool {
+    stats.is_some_and(|stats| stats.matches == 0 && stats.guesses > 0)
+}
+
 /// Every match counted, how many are shown, and files with no text to match.
-/// Suggestions are not matches and have no total.
+/// Suggestions are not matches and have no total; guesses have their own.
 fn total(value: &SearchResults, stats: &TextSearchStats, gap: bool) -> Option<String> {
     let shown = value.page.items().len();
-    if value.fallback_from.is_some() || stats.matches == 0 {
+    let guesses = counted(u64::from(stats.guesses), "guess", "guesses");
+    if value.fallback_from.is_some() || (stats.matches == 0 && stats.guesses == 0) {
         return None;
     }
     let floor = if stats.matches_at_least {
@@ -117,11 +126,19 @@ fn total(value: &SearchResults, stats: &TextSearchStats, gap: bool) -> Option<St
     } else {
         ""
     };
-    let mut line = format!(
-        "[{floor}{} in {}",
-        counted(stats.matches, "match", "matches"),
-        counted(u64::from(stats.matching_files), "file", "files"),
-    );
+    let mut line = match stats.matches {
+        // Without a full search for the words, nothing is said of them.
+        0 if stats.matches_at_least => format!("[{guesses}"),
+        0 => format!("[no matches; {guesses}"),
+        matches => format!(
+            "[{floor}{} in {}",
+            counted(matches, "match", "matches"),
+            counted(u64::from(stats.matching_files), "file", "files"),
+        ),
+    };
+    if stats.matches > 0 && stats.guesses > 0 {
+        line.push_str(&format!(", and {guesses}"));
+    }
     if stats.omitted_matches > 0 {
         let more = stats.omitted_matches;
         line.push_str(&format!("; showing {shown}, {more} more ranked lower"));
@@ -184,6 +201,8 @@ fn explain_summary(value: &SearchResults) -> String {
         && matches!(value.mode, SearchMode::Broad | SearchMode::Related)
     {
         "near-match spelling suggestions (did you mean)"
+    } else if items.iter().any(|hit| hit.reason.related) {
+        "live edits, exact names and lines, then guesses (words said by the name, comment, signature, text and code of each definition, rarer words a little more), then other word matches"
     } else {
         match (has_code, has_records) {
             (true, false) => {
@@ -343,7 +362,10 @@ fn target(hit: &SearchHit, with_path: bool) -> String {
 fn notes(hit: &SearchHit, page: SearchMode) -> String {
     let mut notes = String::new();
     let mode = hit.reason.mode;
-    if mode != page && matches!(mode, SearchMode::Broad | SearchMode::Related) {
+    if hit.reason.related {
+        let words = escape(&hit.reason.matched.join(", "));
+        notes.push_str(&format!(" · guess: {words}"));
+    } else if mode != page && matches!(mode, SearchMode::Broad | SearchMode::Related) {
         notes.push_str(" · near match");
     }
     if let Some(agent) = &hit.reason.edited_by {
@@ -357,9 +379,6 @@ fn notes(hit: &SearchHit, page: SearchMode) -> String {
             " · cited in {} recent msgs",
             hit.reason.cited_messages
         ));
-    }
-    if hit.reason.related {
-        notes.push_str(" · related");
     }
     if let HitTarget::Code(code) = &hit.target {
         match code.pointer.freshness {

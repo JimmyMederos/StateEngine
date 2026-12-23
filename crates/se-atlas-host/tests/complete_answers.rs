@@ -3,6 +3,7 @@
 //! that leaves files out.
 mod support;
 
+use se_atlas::render;
 use se_types::{
     Read,
     code::{AtlasCursor, AtlasTarget, HitTarget, IndexState, QueryText, RefsQuery, SearchKind},
@@ -177,5 +178,30 @@ fn a_whole_body_shows_the_matching_part_of_a_long_line() -> TestResult {
     };
     let span = code.pointer.span.as_ref().ok_or("no place")?;
     assert_eq!(span.start.byte_column as usize, at);
+    live.stop(STOP_TIMEOUT)
+}
+
+#[test]
+fn guesses_alone_are_counted_apart_and_never_called_complete() -> TestResult {
+    let source = "/// Whether a deletion may go ahead without asking.\n\
+                  pub fn silently_permitted(change: &Change) -> bool {\n    true\n}\n";
+    let mut live = LiveRoot::start("guesses-alone", &[("src/permission.rs", source)])?;
+    let root = live.root()?;
+    wait_current(root, SETTLE_TIMEOUT)?;
+    let query = find_query(
+        SearchKind::All,
+        "auto approve removal",
+        budget(10, 65_536)?,
+        None,
+    )?;
+    let answer = root.find(&query, &DenyAllRecords)?;
+    let text = render::search(&answer, 65_536, false, render::Surface::Cli)?;
+    let found = present(answer.data)?;
+    let stats = found.text.as_ref().ok_or("no counts")?;
+    assert!(found.page.items().iter().all(|hit| hit.reason.related));
+    assert_eq!((stats.matches, stats.guesses), (0, 1), "{found:?}");
+    assert!(!found.page.window().complete());
+    assert!(text.contains("[no matches; 1 guess]"), "{text}");
+    assert!(!text.contains("partial"), "{text}");
     live.stop(STOP_TIMEOUT)
 }

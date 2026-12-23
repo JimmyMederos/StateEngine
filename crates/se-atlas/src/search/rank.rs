@@ -7,7 +7,7 @@
 //! evidence and live idf, subtracts a field penalty, and adds bonuses for a
 //! full separator-stripped match and for matching every term.
 use crate::index::extract::SymbolKind;
-use crate::search::{Hit, HitField, HitSource, MatchKind, PageEnd};
+use crate::search::{Hit, HitField, HitSource, MatchKind, PageEnd, Slice};
 use std::{cmp::Reverse, collections::HashMap};
 
 /// What kind of place a hit is, best first: among hits with equal evidence,
@@ -175,6 +175,14 @@ impl Candidate {
         score
     }
 
+    /// What the hit's place says of it. A field or an enum value belongs to
+    /// the definition around it and is none of its own.
+    pub fn signal(&self) -> Signal {
+        let definition =
+            self.field == HitField::Symbol && !self.symbol_kind.is_some_and(SymbolKind::is_member);
+        Signal::of(&self.path, definition)
+    }
+
     /// Where this ranks, best first, given the [`Signal`] of its place; ties
     /// break by path and line.
     pub fn order(&self, signal: Signal) -> Order {
@@ -282,7 +290,7 @@ impl Candidates {
             .by_place
             .into_values()
             .map(|candidate| {
-                let signal = Signal::of(&candidate.path, candidate.field == HitField::Symbol);
+                let signal = candidate.signal();
                 (candidate.order(signal), candidate)
             })
             .collect();
@@ -295,30 +303,23 @@ impl Candidates {
     }
 }
 
-/// The page after the first `offset` hits that fits `limit` hits and
-/// `max_bytes`, and how it ended.
-pub(crate) fn page(
-    ranked: Vec<Candidate>,
-    offset: usize,
-    limit: usize,
-    max_bytes: usize,
-    source: HitSource,
-) -> (Vec<Hit>, PageEnd) {
-    let mut hits = Vec::new();
+/// The hits of `slice`, and how the page ended.
+pub(crate) fn page(ranked: impl IntoIterator<Item = Hit>, slice: Slice) -> (Vec<Hit>, PageEnd) {
+    let mut hits: Vec<Hit> = Vec::new();
     let mut bytes = 0usize;
     let mut end = PageEnd::Complete;
-    for candidate in ranked.into_iter().skip(offset) {
-        if hits.len() == limit {
+    for hit in ranked.into_iter().skip(slice.offset) {
+        if hits.len() == slice.limit {
             end = PageEnd::Limit;
             break;
         }
-        let cost = candidate.path.len() + candidate.text.len() + HIT_OVERHEAD;
-        if bytes + cost > max_bytes && !hits.is_empty() {
+        let cost = hit.path.len() + hit.text.len() + HIT_OVERHEAD;
+        if bytes + cost > slice.max_bytes && !hits.is_empty() {
             end = PageEnd::Bytes;
             break;
         }
         bytes += cost;
-        hits.push(to_hit(candidate, source));
+        hits.push(hit);
     }
     (hits, end)
 }
@@ -329,6 +330,7 @@ pub(crate) fn to_hit(candidate: Candidate, source: HitSource) -> Hit {
         match_kind: candidate.match_kind(),
         terms_matched: candidate.matched(),
         terms: candidate.terms.len(),
+        words: Vec::new(),
         path: candidate.path,
         line: candidate.line,
         column: u32::try_from(candidate.at.unwrap_or(0)).unwrap_or(u32::MAX),
@@ -416,7 +418,13 @@ mod tests {
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].field, HitField::Symbol);
         assert_eq!(ranked[0].matched(), 2);
-        let (hits, end) = page(ranked, 0, 20, 16_384, HitSource::Index);
+        let slice = Slice {
+            offset: 0,
+            limit: 20,
+            max_bytes: 16_384,
+        };
+        let hits = ranked.into_iter().map(|hit| to_hit(hit, HitSource::Index));
+        let (hits, end) = page(hits, slice);
         assert_eq!((hits.len(), end), (1, PageEnd::Complete));
         assert_eq!(hits[0].symbol_kind, Some(SymbolKind::Function));
     }

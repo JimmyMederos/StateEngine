@@ -174,6 +174,27 @@ pub(crate) fn mask_comments_for(grammar: Grammar, text: &str) -> String {
     masked(grammar, text, false)
 }
 
+/// What opens a comment in the grammar's own code.
+pub(crate) fn comment_marks(grammar: Grammar) -> Vec<&'static str> {
+    let Some(spec) = spec_for(grammar.base()) else {
+        return Vec::new();
+    };
+    let starts = spec
+        .start
+        .iter()
+        .map(|mark| mark.trim_start_matches(['|', '7']));
+    let blocks = spec
+        .blocks
+        .iter()
+        .map(|(open, _)| open.trim_start_matches('^'));
+    spec.line
+        .iter()
+        .copied()
+        .chain(starts)
+        .chain(blocks)
+        .collect()
+}
+
 fn masked(grammar: Grammar, text: &str, mask_strings: bool) -> String {
     if let Some(composed) = embed::mask(grammar, text, mask_strings) {
         return composed;

@@ -261,6 +261,7 @@ fn record_hit(value: RecordHit) -> SearchHit {
             cited_messages: 0,
             text_only: false,
             related: false,
+            matched: Vec::new(),
         },
         rank_version: RANK_VERSION,
         body: None,

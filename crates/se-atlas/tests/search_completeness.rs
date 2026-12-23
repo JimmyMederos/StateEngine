@@ -487,3 +487,43 @@ fn a_language_filter_reads_the_text_of_files_the_index_does_not_hold() -> TestRe
     }
     Ok(())
 }
+
+#[test]
+fn pages_of_a_description_reach_every_match_and_count_guesses_apart() -> TestResult {
+    let mut files: Files = (0..260)
+        .map(|n| {
+            let text = format!("fn f{n}() {{\n    let x = \"shorten reply\";\n}}\n");
+            (format!("src/m{n:03}.rs"), text)
+        })
+        .collect();
+    let helper = "/// Shorten the reply of a child to one screen.\nfn clip(text: &str) {}\n";
+    files.push(("src/clip.rs".into(), helper.into()));
+    let repo = build("description-pages", &files)?;
+    let mut request = request("shorten reply");
+    request.limit = 90;
+    let (mut seen, mut guessed) = (BTreeSet::new(), 0);
+    let first = run(&repo, &request)?;
+    assert!(first.ideas.count > 0 && !first.ideas.cut, "{first:?}");
+    loop {
+        let outcome = run(&repo, &request)?;
+        assert_eq!(
+            (outcome.matches, outcome.ideas),
+            (first.matches, first.ideas)
+        );
+        assert!(!outcome.matches_at_least(), "{outcome:?}");
+        for hit in &outcome.hits {
+            assert!(seen.insert((hit.path.clone(), hit.line)), "twice: {hit:?}");
+            guessed += usize::from(hit.match_kind == MatchKind::Idea);
+        }
+        if !outcome.more_pages() {
+            break;
+        }
+        request.offset += outcome.hits.len();
+    }
+    assert_eq!(guessed, first.ideas.count);
+    let lines = seen
+        .iter()
+        .filter(|(path, line)| path.starts_with("src/m") && *line == 2);
+    assert_eq!(lines.count(), 260);
+    Ok(())
+}

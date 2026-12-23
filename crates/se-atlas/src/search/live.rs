@@ -85,6 +85,7 @@ pub(crate) fn tree(
                 path,
                 live: known.is_none(),
                 content,
+                size: 0,
             }
         })
         .collect();

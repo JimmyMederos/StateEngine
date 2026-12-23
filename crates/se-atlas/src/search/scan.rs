@@ -36,12 +36,15 @@ const GROUP: usize = 16;
 const MAX_HELPERS: usize = 7;
 /// Files that keep one more thread busy.
 const FILES_PER_THREAD: usize = 12;
+/// A file larger than this is read after the others, and only when the time
+/// left covers it: a few data files would otherwise take all of it.
+const LARGE: u64 = 512 << 10;
 /// Files above this size are held one at a time in the whole process, so
 /// memory stays bounded however many of them there are.
-const LARGE_FILE: u64 = 4 << 20;
+const HUGE: u64 = 4 << 20;
 
-/// Whose turn it is to hold a large file.
-static LARGE: Mutex<()> = Mutex::new(());
+/// Whose turn it is to hold a huge file.
+static HUGE_TURN: Mutex<()> = Mutex::new(());
 
 /// One file to read.
 #[derive(Clone, Debug)]
@@ -52,6 +55,8 @@ pub(crate) struct ScanFile {
     /// from the file too.
     pub live: bool,
     pub content: Content,
+    /// Bytes it had when it was indexed; zero when that is not known.
+    pub size: u64,
 }
 
 /// What of a file can match besides its path.
@@ -172,6 +177,8 @@ struct Tally {
     absent: usize,
     refused: usize,
     failed: usize,
+    /// Large files the time left did not cover.
+    too_long: usize,
 }
 
 /// What one thread, or one group, read.
@@ -197,27 +204,50 @@ impl Part {
         tally.absent += more.absent;
         tally.refused += more.refused;
         tally.failed += more.failed;
+        tally.too_long += more.too_long;
     }
 
     fn files(&self) -> usize {
         let tally = &self.tally;
-        tally.read + tally.binary + tally.absent + tally.refused + tally.failed
+        tally.read + tally.binary + tally.absent + tally.refused + tally.failed + tally.too_long
     }
 }
 
-/// The files still to read, shared by every thread of a scan.
+/// The files still to read, shared by every thread of a scan: the usual ones
+/// in groups, then the large ones singly.
 struct Queue<'f> {
-    files: &'f [ScanFile],
+    usual: Vec<&'f ScanFile>,
+    large: Vec<&'f ScanFile>,
     next: AtomicUsize,
     /// The deadline passed with files left.
     late: AtomicBool,
 }
 
 impl<'f> Queue<'f> {
-    fn group(&self) -> Option<&'f [ScanFile]> {
-        let from = self.next.fetch_add(GROUP, Ordering::Relaxed);
-        let rest = self.files.get(from..).filter(|rest| !rest.is_empty())?;
-        Some(&rest[..rest.len().min(GROUP)])
+    fn new(files: &'f [ScanFile]) -> Self {
+        let (large, usual) = files.iter().partition(|file| file.size > LARGE);
+        Self {
+            usual,
+            large,
+            next: AtomicUsize::new(0),
+            late: AtomicBool::new(false),
+        }
+    }
+
+    /// The next files to read together, and whether they are the first.
+    fn group(&self) -> Option<(&[&'f ScanFile], bool)> {
+        let at = self.next.fetch_add(1, Ordering::Relaxed);
+        let groups = self.usual.len().div_ceil(GROUP);
+        let group = match at.checked_sub(groups) {
+            None => self.usual.chunks(GROUP).nth(at),
+            Some(at) => self.large.chunks(1).nth(at),
+        };
+        group.map(|group| (group, at == 0))
+    }
+
+    /// Threads worth starting beside the caller's.
+    fn helpers(&self) -> usize {
+        (self.usual.len() / FILES_PER_THREAD + self.large.len()).min(MAX_HELPERS)
     }
 }
 
@@ -225,12 +255,8 @@ impl Scan<'_> {
     /// Read `files` until all are read or the deadline passes, and count in
     /// `outcome` how each one ended.
     pub fn run(&self, files: &[ScanFile], outcome: &mut SearchOutcome) -> Best {
-        let queue = Queue {
-            files,
-            next: AtomicUsize::new(0),
-            late: AtomicBool::new(false),
-        };
-        let helpers = Helpers::take((files.len() / FILES_PER_THREAD).min(MAX_HELPERS));
+        let queue = Queue::new(files);
+        let helpers = Helpers::take(queue.helpers());
         let mut all = Part::new(self.keep);
         thread::scope(|scope| {
             // A helper that cannot start leaves its share to the others.
@@ -257,6 +283,8 @@ impl Scan<'_> {
         } else {
             all.tally.failed += left;
         }
+        outcome.deadline_reached |= all.tally.too_long > 0;
+        outcome.files_unread += all.tally.too_long;
         outcome.files_read += all.tally.read;
         outcome.files_partly_read += all.tally.partly;
         outcome.files_binary += all.tally.binary;
@@ -270,8 +298,14 @@ impl Scan<'_> {
         let mut part = Part::new(self.keep);
         let mut searcher = self.lines.searcher();
         while !queue.late.load(Ordering::Relaxed)
-            && let Some(group) = queue.group()
+            && let Some((group, first)) = queue.group()
         {
+            // One file too long for the time left ends only its own reading.
+            let covered = |size| size <= LARGE || self.budget.covers(size);
+            if !first && !group.iter().all(|file| covered(file.size)) {
+                part.tally.too_long += group.len();
+                continue;
+            }
             let read = self
                 .together(group, &mut searcher, &queue.late)
                 // A folder changed under the group: open each file afresh.
@@ -285,7 +319,7 @@ impl Scan<'_> {
     /// nothing read from them can be trusted.
     fn together(
         &self,
-        group: &[ScanFile],
+        group: &[&ScanFile],
         searcher: &mut Searcher,
         late: &AtomicBool,
     ) -> io::Result<Part> {
@@ -296,8 +330,8 @@ impl Scan<'_> {
                 break;
             }
             // The lock guards no data that a panic could tear.
-            let turn = || LARGE.lock().unwrap_or_else(PoisonError::into_inner);
-            let hold = |size| (size > LARGE_FILE).then(turn);
+            let turn = || HUGE_TURN.lock().unwrap_or_else(PoisonError::into_inner);
+            let hold = |size| (size > HUGE).then(turn);
             let (read, _held) = reads.read_holding(&file.path, hold)?;
             self.file(file, read, searcher, &mut part);
         }
@@ -305,7 +339,7 @@ impl Scan<'_> {
         Ok(part)
     }
 
-    fn singly(&self, group: &[ScanFile], searcher: &mut Searcher, late: &AtomicBool) -> Part {
+    fn singly(&self, group: &[&ScanFile], searcher: &mut Searcher, late: &AtomicBool) -> Part {
         let mut part = Part::new(self.keep);
         for file in group {
             if self.expired(late) {
@@ -431,7 +465,7 @@ impl<'a, 's> Found<'a, 's> {
             }
             held.retain(|hit| self.scan.text || hit.field == HitField::Symbol);
             for hit in held.into_values() {
-                let signal = Signal::of(&hit.path, hit.field == HitField::Symbol);
+                let signal = hit.signal();
                 let (order, path, line) = (hit.order(signal), hit.path.clone(), hit.line);
                 self.best.add(order, &path, line, || hit);
             }
@@ -468,5 +502,39 @@ impl Helpers {
 impl Drop for Helpers {
     fn drop(&mut self) {
         HELPERS_BUSY.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_files_come_last_and_one_at_a_time() {
+        let file = |id: i64, size: u64| ScanFile {
+            id,
+            path: id.to_string(),
+            live: false,
+            content: Content::Text,
+            size,
+        };
+        let mut files = vec![file(0, LARGE + 1), file(1, HUGE + 1)];
+        files.extend((2..20).map(|id| file(id, LARGE)));
+        let queue = Queue::new(&files);
+        let mut groups = Vec::new();
+        while let Some((group, first)) = queue.group() {
+            assert_eq!(first, groups.is_empty());
+            groups.push(group.iter().map(|file| file.id).collect::<Vec<_>>());
+        }
+        let usual: Vec<i64> = (2..18).collect();
+        assert_eq!(groups, [usual, vec![18, 19], vec![0], vec![1]]);
+    }
+
+    #[test]
+    fn a_large_file_is_read_only_when_the_time_left_covers_it() {
+        let budget = |ms| Budget::start(std::time::Duration::from_millis(ms));
+        assert!(!budget(0).covers(HUGE));
+        assert!(budget(0).covers(0));
+        assert!(budget(60_000).covers(HUGE));
     }
 }

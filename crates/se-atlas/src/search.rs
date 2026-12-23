@@ -27,6 +27,7 @@
 
 pub(crate) mod confirm;
 mod fuzzy;
+mod idea;
 mod index;
 mod live;
 mod narrow;
@@ -49,6 +50,7 @@ use crate::index::{
 };
 pub use confirm::{FileRead, hit_text};
 pub use fuzzy::spellings;
+pub use idea::Ideas;
 pub use rank::Signal;
 use std::time::{Duration, Instant};
 
@@ -92,6 +94,8 @@ pub struct SearchRequest {
     pub query: String,
     pub mode: QueryMode,
     pub kind: KindFilter,
+    /// Whether definitions that fit a description may answer.
+    pub ideas: Ideas,
     /// Root-relative path prefixes, matched on whole components; empty
     /// searches everywhere.
     pub in_paths: Vec<String>,
@@ -121,6 +125,7 @@ impl SearchRequest {
             query: query.into(),
             mode: QueryMode::Text,
             kind: KindFilter::All,
+            ideas: Ideas::Auto,
             in_paths: Vec::new(),
             languages: Vec::new(),
             changed: Vec::new(),
@@ -140,16 +145,36 @@ impl SearchRequest {
         }
     }
 
-    /// Hits up to the end of the page.
-    fn reach(&self) -> usize {
-        self.offset.min(MAX_OFFSET).saturating_add(self.limit())
-    }
-
     fn max_bytes(&self) -> usize {
         match self.max_bytes {
             0 => DEFAULT_MAX_BYTES,
             n => n.min(MAX_MAX_BYTES),
         }
+    }
+
+    fn slice(&self) -> Slice {
+        Slice {
+            offset: self.offset.min(MAX_OFFSET),
+            limit: self.limit(),
+            max_bytes: self.max_bytes(),
+        }
+    }
+}
+
+/// The part of the ranked hits one page holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Slice {
+    /// Hits before it.
+    pub offset: usize,
+    pub limit: usize,
+    /// Of paths and text; the first hit is kept whatever its size.
+    pub max_bytes: usize,
+}
+
+impl Slice {
+    /// Hits up to its end.
+    pub fn reach(&self) -> usize {
+        self.offset.saturating_add(self.limit)
     }
 }
 
@@ -198,6 +223,8 @@ pub enum MatchKind {
     /// A punctuated literal or phrase, confirmed in the line.
     Literal,
     Regex,
+    /// A definition that fits the description: a ranked guess.
+    Idea,
     /// A close spelling offered when nothing matched; never a real hit.
     Guess,
 }
@@ -209,6 +236,7 @@ impl MatchKind {
             Self::Compact => 95,
             Self::Fuzzy { distance } => 70u8.saturating_sub(distance.saturating_mul(5)),
             Self::Partial => 60,
+            Self::Idea => 50,
             Self::Guess => 0,
         }
     }
@@ -237,6 +265,9 @@ pub struct Hit {
     pub match_kind: MatchKind,
     pub terms_matched: usize,
     pub terms: usize,
+    /// For an idea, the query words it matched, each with the word that stood
+    /// for it when that was another one; empty for every other match.
+    pub words: Vec<String>,
     pub score: i64,
     pub source: HitSource,
 }
@@ -263,7 +294,10 @@ pub struct SearchOutcome {
     pub matches: usize,
     /// Files holding a match.
     pub matching_files: usize,
-    /// Matches found that come after the page.
+    /// Definitions offered because they fit the description, on the page or
+    /// not. They are guesses and never among [`Self::matches`].
+    pub ideas: Offered,
+    /// Matches found, and guesses, that come after the page.
     pub omitted: usize,
     /// True when there may be matches beyond those counted, because something
     /// was left unexamined: see [`SearchOutcome::stopped_early`].
@@ -294,6 +328,15 @@ pub struct SearchOutcome {
     pub scan_incomplete: bool,
     /// Why every file was scanned, when the index did not name the files.
     pub scan_reason: Option<ScanReason>,
+}
+
+/// The guesses made for a description.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Offered {
+    pub count: usize,
+    /// The deadline left files unread that are worth a guess. What is said of
+    /// the matches does not depend on it.
+    pub cut: bool,
 }
 
 /// Why a search read every file in scope.
@@ -370,6 +413,14 @@ impl Budget {
 
     pub fn expired(&self) -> bool {
         self.until.is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// Whether a file of `size` bytes can be read before the deadline.
+    pub fn covers(&self, size: u64) -> bool {
+        const BYTES_PER_MICROSECOND: u64 = 40;
+        let needed = Duration::from_micros(size / BYTES_PER_MICROSECOND);
+        self.until
+            .is_none_or(|until| until.saturating_duration_since(Instant::now()) >= needed)
     }
 
     /// The instant the deadline falls, for work that checks it itself.

@@ -16,13 +16,14 @@ use crate::index::{
 };
 use crate::search::{
     Budget, HitField, HitSource, KindFilter, PageEnd, ScanReason, Scope, SearchOutcome,
-    SearchRequest,
+    SearchRequest, Slice,
     confirm::Covers,
+    idea,
     index::Plan,
     live::{self, Progress},
     narrow::{self, Files, Tokens},
     query::{Literal, Parsed, Word},
-    rank::{self, Candidates},
+    rank::{self, Candidates, to_hit},
     read::{self, FileRows, tf_points},
     scan::{Best, Content, Scan, ScanFile},
     symbols,
@@ -50,13 +51,13 @@ pub(crate) fn run(
             Search::new(snapshot, root, request, budget, &plan, &[]).run(progress)
         }
         Parsed::Text { words, literals } => {
-            text(snapshot, root, request, &words, &literals, budget)
+            idea::text(snapshot, root, request, &words, &literals, budget)
         }
     }
 }
 
-/// Search for words and literals: as spelled first, then, for a single one
-/// spelled so nowhere, by close spellings and inside longer words.
+/// The hits of `slice` for words and literals: as spelled first, then, for a
+/// single one spelled so nowhere, by close spellings and inside longer words.
 pub(crate) fn text(
     snapshot: &ReadSnapshot<'_>,
     root: &IndexSourceRoot,
@@ -64,6 +65,7 @@ pub(crate) fn text(
     words: &[Word],
     literals: &[Literal],
     budget: &Budget,
+    slice: Slice,
 ) -> Result<SearchOutcome> {
     let progress = live::progress(snapshot.connection())?;
     let plan = if progress == Progress::Cold {
@@ -71,8 +73,11 @@ pub(crate) fn text(
     } else {
         Plan::text(snapshot, &request.query, words, literals)?
     };
-    let search =
-        |plan: &Plan| Search::new(snapshot, root, request, budget, plan, literals).run(progress);
+    let search = |plan: &Plan| {
+        let mut search = Search::new(snapshot, root, request, budget, plan, literals);
+        search.slice = slice;
+        search.run(progress)
+    };
     let spelled = plan.as_spelled();
     let outcome = search(spelled.as_ref().unwrap_or(&plan))?;
     // Without close spellings, a word no file may hold is nowhere at all.
@@ -96,6 +101,7 @@ struct Search<'a, 's> {
     outcome: SearchOutcome,
     /// Hits that need no reading: symbols and paths.
     found: Candidates,
+    slice: Slice,
 }
 
 /// Files that may hold at most `terms` of the query's terms, in the order to
@@ -125,6 +131,7 @@ impl<'a, 's> Search<'a, 's> {
             rows: FileRows::new(snapshot.connection()),
             outcome: SearchOutcome::default(),
             found: Candidates::default(),
+            slice: request.slice(),
         }
     }
 
@@ -149,6 +156,7 @@ impl<'a, 's> Search<'a, 's> {
                     id: known.unwrap_or(i64::MIN + fresh),
                     path: path.clone(),
                     live: true,
+                    size: 0,
                     content: if self.root.is_link(path)? {
                         Content::Link
                     } else {
@@ -331,6 +339,7 @@ impl<'a, 's> Search<'a, 's> {
                 path: row.path.clone(),
                 live: false,
                 content: row.content,
+                size: row.size,
             };
             match tiers.last_mut() {
                 Some(tier) if tier.terms == held.terms => tier.files.push(file),
@@ -419,7 +428,7 @@ impl<'a, 's> Search<'a, 's> {
 
     /// Read the tiers in order until the page cannot change any more.
     fn read(&mut self, tiers: Vec<Tier>) -> Result<Best> {
-        let keep = self.request.reach().saturating_add(1);
+        let keep = self.slice.reach().saturating_add(1);
         let mut best = Best::new(keep);
         if tiers.iter().all(|tier| tier.files.is_empty()) {
             return Ok(best);
@@ -440,7 +449,8 @@ impl<'a, 's> Search<'a, 's> {
                     .map(|tier| tier.files.len())
                     .sum::<usize>()
             };
-            if self.outcome.deadline_reached {
+            if self.budget.expired() {
+                self.outcome.deadline_reached = true;
                 self.outcome.files_unread += left();
                 break;
             }
@@ -468,7 +478,6 @@ impl<'a, 's> Search<'a, 's> {
 
     /// Cut the page, and offer close spellings when there is nothing to show.
     fn page(mut self, best: Best) -> Result<SearchOutcome> {
-        let request = self.request;
         let mut files: HashSet<i64> = self.found.values().map(|hit| hit.file).collect();
         files.extend(&best.files);
         self.outcome.matches = self.found.len() + best.hits;
@@ -476,14 +485,10 @@ impl<'a, 's> Search<'a, 's> {
         for hit in best.into_hits() {
             self.found.add(hit);
         }
-        let (hits, end) = rank::page(
-            self.found.into_ranked(),
-            request.offset,
-            request.limit(),
-            request.max_bytes(),
-            self.outcome.source,
-        );
-        let shown = request.offset.saturating_add(hits.len());
+        let source = self.outcome.source;
+        let ranked = self.found.into_ranked().into_iter();
+        let (hits, end) = rank::page(ranked.map(|hit| to_hit(hit, source)), self.slice);
+        let shown = self.slice.offset.saturating_add(hits.len());
         self.outcome.omitted = self.outcome.matches.saturating_sub(shown);
         self.outcome.page_end = match end {
             PageEnd::Complete if self.outcome.omitted > 0 => PageEnd::Limit,
