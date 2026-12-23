@@ -1673,6 +1673,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "memchr",
  "regex-syntax",
  "rusqlite",
  "se-native-path",

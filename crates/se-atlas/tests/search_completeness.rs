@@ -7,7 +7,8 @@ use se_atlas::index::{
     store::{Reader, Store, StoreIdentity},
 };
 use se_atlas::search::{
-    HitField, KindFilter, MatchKind, QueryMode, ScanReason, SearchOutcome, SearchRequest, search,
+    Hit, HitField, KindFilter, MatchKind, QueryMode, ScanReason, SearchOutcome, SearchRequest,
+    search,
 };
 use std::{collections::BTreeSet, time::Duration};
 use support::{TempDir, TestRepo, TestResult};
@@ -685,5 +686,45 @@ fn a_page_of_guesses_is_a_floor_and_later_pages_reach_every_match() -> TestResul
         .iter()
         .filter(|hit| hit.path.starts_with("src/m") && hit.line == 2);
     assert_eq!(lines.count(), 70);
+    Ok(())
+}
+
+#[test]
+fn a_reader_kept_open_finds_words_added_since_and_after_a_rebuild() -> TestResult {
+    let names = |word: &str, count: usize| -> Files {
+        (0..count)
+            .map(|n| (format!("src/f{n:02}.rs"), format!("fn {word}_{n}() {{}}\n")))
+            .collect()
+    };
+    let mut repo = build("kept-reader", &names("harbour", 40))?;
+    let kept = repo.reader()?;
+    // What the kept reader finds, once a reader opened just now agrees.
+    let found = |repo: &TestRepo, query: &str| -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let places = |reader: &Reader| -> se_atlas::index::Result<Vec<String>> {
+            let mut all = request(query);
+            all.limit = 100;
+            let outcome = search(reader, &repo.root, &all)?;
+            assert!(!outcome.matches_at_least(), "{query}: {outcome:?}");
+            let place = |hit: &Hit| format!("{}:{}", hit.path, hit.line);
+            Ok(outcome.hits.iter().map(place).collect())
+        };
+        let here = places(&kept)?;
+        assert_eq!(here, places(&repo.reader()?)?, "{query}");
+        Ok(here)
+    };
+    // `arbour_` stands inside words: only the list of words leads to it.
+    assert_eq!(found(&repo, "arbour_")?.len(), 40);
+    assert_eq!(found(&repo, "dded_later")?.len(), 0);
+    repo.edit("src/f00.rs", "fn was_added_later() {}\n")?;
+    assert_eq!(found(&repo, "arbour_")?.len(), 39);
+    assert_eq!(found(&repo, "dded_later")?.len(), 1);
+    // A rebuild gives the ids out again, to other words.
+    for (path, text) in names("lantern", 30) {
+        repo.repo.write(&path, &text)?;
+    }
+    repo.store.cold_build(&repo.root, &Default::default())?;
+    assert_eq!(found(&repo, "antern_")?.len(), 30);
+    assert_eq!(found(&repo, "arbour_")?.len(), 10);
+    assert_eq!(found(&repo, "dded_later")?.len(), 0);
     Ok(())
 }

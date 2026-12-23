@@ -10,9 +10,10 @@ use crate::search::{
 use rusqlite::{Connection, OptionalExtension};
 use std::{collections::HashMap, rc::Rc};
 
-/// Past this many files, their declarations are read in one pass over the
-/// index instead of file by file.
-const DECLARED_BY_FILE: usize = 256;
+/// When the files are more than one in this many, their declarations are read
+/// in one pass over the index: that costs six tenths of asking for each of
+/// all files in turn, however few are wanted.
+const DECLARED_IN_ONE_PASS: usize = 2;
 
 /// An indexed file's path and language, cached for one search.
 pub(crate) struct FileRow {
@@ -132,7 +133,12 @@ pub(crate) fn declared_lines(
     let declares =
         format!("COALESCE(kind, 0) NOT IN {MEMBER_KINDS} AND COALESCE(accuracy, 0) < 16");
     let mut out: HashMap<i64, Vec<u32>> = HashMap::new();
-    if files.len() > DECLARED_BY_FILE {
+    let all: usize = conn
+        .prepare_cached("SELECT count(*) FROM files")?
+        .query_row([], |row| row.get::<_, i64>(0))?
+        .try_into()
+        .unwrap_or(0);
+    if files.len() > all / DECLARED_IN_ONE_PASS {
         let mut select = conn.prepare_cached(&format!(
             "SELECT file, line FROM sym WHERE {declares} ORDER BY file, line"
         ))?;

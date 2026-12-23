@@ -8,10 +8,10 @@
 //! Every multi-statement read runs inside one deferred read transaction, so
 //! postings, deltas, the cold watermark and `file_tok` come from a single
 //! SQLite snapshot even while the writer compacts or finishes a cold build.
-use super::{current_database, open_connection, schema, still_current, varint};
+use super::{current_database, open_connection, schema, still_current, varint, words::Words};
 use crate::index::Result;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
-use std::{path::Path, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
 /// Opens retried when a rebuild reaps the epoch between pointer and open.
 const OPEN_ATTEMPTS: usize = 3;
@@ -21,17 +21,25 @@ const OPEN_ATTEMPTS: usize = 3;
 /// consistent but stale view, until it is reopened.
 pub struct Reader {
     conn: Connection,
+    words: Arc<Words>,
 }
 
 /// One consistent view of the store: every read through it sees the same
 /// committed state.
 pub struct ReadSnapshot<'r> {
     tx: Transaction<'r>,
+    words: &'r Words,
 }
 
 impl Reader {
     /// Open the current epoch of the store named by `path`.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::sharing(path, Arc::default())
+    }
+
+    /// As [`Self::open`], holding words in memory together with every other
+    /// reader given the same `words`.
+    pub fn sharing(path: &Path, words: Arc<Words>) -> Result<Self> {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -42,7 +50,7 @@ impl Reader {
                 Ok(conn)
             });
             match opened {
-                Ok(conn) => return Ok(Self { conn }),
+                Ok(conn) => return Ok(Self { conn, words }),
                 Err(_) if attempt < OPEN_ATTEMPTS && !still_current(&files, epoch)? => {}
                 Err(error) => return Err(error),
             }
@@ -55,7 +63,10 @@ impl Reader {
         let conn = Connection::open_in_memory()?;
         schema::create(&conn, &schema::StoreIdentity::default())?;
         schema::configure_reader(&conn)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            words: Arc::default(),
+        })
     }
 
     pub fn connection(&self) -> &Connection {
@@ -84,6 +95,7 @@ impl Reader {
     pub fn snapshot(&self) -> Result<ReadSnapshot<'_>> {
         Ok(ReadSnapshot {
             tx: Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?,
+            words: &self.words,
         })
     }
 
@@ -111,6 +123,17 @@ impl ReadSnapshot<'_> {
 
     pub fn token_id(&self, token: &str) -> Result<Option<i64>> {
         token_id(&self.tx, token)
+    }
+
+    /// The words containing each of `pieces`, at most `most` for each; `None`
+    /// when `late` says so first.
+    pub(crate) fn words_holding(
+        &self,
+        pieces: &[&str],
+        most: usize,
+        late: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Vec<i64>>>> {
+        self.words.holding(&self.tx, pieces, most, late)
     }
 
     pub fn read_postings(&self, tok: i64) -> Result<Vec<(i64, u32)>> {

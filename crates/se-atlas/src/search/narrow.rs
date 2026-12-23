@@ -4,8 +4,7 @@
 //! inside one indexed token, so the files that may hold it are the files of
 //! every vocabulary token containing it: `exact_host` is found through
 //! `exact_host`, `exact_host_only` and `net::exact_host`, never through files
-//! that merely hold `exact` and `host` apart. One pass over the vocabulary
-//! finds the tokens for every piece of a query at once.
+//! that merely hold `exact` and `host` apart.
 //!
 //! The answer is always a superset of the files that match, never a guess:
 //! a file whose words the index holds only in part is always in it.
@@ -24,8 +23,6 @@ const MAX_PIECE_TOKENS: usize = 8_192;
 const PIECES_USED: usize = 4;
 /// Few enough files that intersecting further saves no reading.
 const FEW_FILES: usize = 24;
-/// Vocabulary rows inspected between looks at the deadline.
-const VOCAB_CHUNK: i64 = 32_768;
 
 /// Files in id order with how often they use the text, for reading the
 /// densest first. `None` when any file may match.
@@ -37,8 +34,8 @@ pub(crate) struct Tokens {
 }
 
 impl Tokens {
-    /// Find the tokens of every piece in `needs` with one bounded pass, or
-    /// `None` when the deadline passed first.
+    /// Find the tokens of every piece in `needs`, or `None` when the deadline
+    /// passed first.
     pub fn find<'n>(
         snapshot: &ReadSnapshot<'_>,
         needs: impl Iterator<Item = &'n Need>,
@@ -46,34 +43,16 @@ impl Tokens {
     ) -> Result<Option<Self>> {
         let mut pieces = Vec::new();
         needs.for_each(|need| need.pieces(&mut pieces));
-        let mut ids: Vec<Vec<i64>> = vec![Vec::new(); pieces.len()];
-        if !pieces.is_empty() {
-            let conn = snapshot.connection();
-            let last: i64 = conn
-                .prepare_cached("SELECT coalesce(max(id), 0) FROM vocab")?
-                .query_row([], |row| row.get(0))?;
-            let mut select =
-                conn.prepare_cached("SELECT id, tok FROM vocab WHERE id > ?1 AND id <= ?2")?;
-            let letters_of: Vec<u32> = pieces.iter().map(|p| letters(p.as_bytes())).collect();
-            let mut from = 0i64;
-            while from < last {
-                if budget.expired() {
-                    return Ok(None);
-                }
-                let to = from.saturating_add(VOCAB_CHUNK);
-                let mut rows = select.query([from, to])?;
-                while let Some(row) = rows.next()? {
-                    let token = row.get_ref(1)?.as_bytes().unwrap_or_default();
-                    let has = letters(token);
-                    for ((piece, needs), ids) in pieces.iter().zip(&letters_of).zip(&mut ids) {
-                        if has & needs == *needs && holds(token, piece.as_bytes()) {
-                            ids.push(row.get(0)?);
-                        }
-                    }
-                }
-                from = to;
-            }
+        if pieces.is_empty() {
+            return Ok(Some(Self {
+                by_piece: HashMap::new(),
+            }));
         }
+        let late = || budget.expired();
+        // One more than is of any use, to know them for too many.
+        let Some(ids) = snapshot.words_holding(&pieces, MAX_PIECE_TOKENS + 1, &late)? else {
+            return Ok(None);
+        };
         let by_piece = pieces.into_iter().map(str::to_owned).zip(ids).collect();
         Ok(Some(Self { by_piece }))
     }
@@ -93,22 +72,6 @@ impl Tokens {
                 .fold(0usize, |sum, p| sum.saturating_add(self.cost(p))),
         }
     }
-}
-
-/// The set of bytes in `text`, folded to 32 kinds: a token lacking a kind of
-/// a piece cannot hold it, which one comparison settles for most tokens.
-fn letters(text: &[u8]) -> u32 {
-    text.iter().fold(0, |set, byte| set | 1 << (byte & 31))
-}
-
-fn holds(token: &[u8], piece: &[u8]) -> bool {
-    let Some((&first, rest)) = piece.split_first() else {
-        return true;
-    };
-    let Some(room) = token.len().checked_sub(piece.len()) else {
-        return false;
-    };
-    (0..=room).any(|at| token[at] == first && token[at + 1..].starts_with(rest))
 }
 
 /// Reads the files of tokens, each token once per query.
@@ -185,23 +148,4 @@ pub(crate) fn incomplete(conn: &Connection) -> Result<HashSet<i64>> {
     let mut select = conn.prepare_cached("SELECT id FROM files WHERE (flags & ?1) != 0")?;
     let ids = select.query_map([INCOMPLETE_WORDS], |row| row.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::holds;
-
-    #[test]
-    fn a_token_holds_a_piece_anywhere_inside_it() {
-        for (token, piece, held) in [
-            ("exact_host", "exact_host", true),
-            ("net::exact_host_only", "exact_host", true),
-            ("exact_hos", "exact_host", false),
-            ("hoshost", "host", true),
-            ("anything", "", true),
-            ("", "a", false),
-        ] {
-            assert_eq!(holds(token.as_bytes(), piece.as_bytes()), held, "{token}");
-        }
-    }
 }

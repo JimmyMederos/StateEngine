@@ -6,7 +6,10 @@ use crate::service::{
     error::{index_error, poisoned, sqlite},
     settle::Progress,
 };
-use se_atlas::index::{custody::IndexSourceRoot, store::Reader};
+use se_atlas::index::{
+    custody::IndexSourceRoot,
+    store::{Reader, Words},
+};
 use se_types::{
     ProjectId, Result,
     code::{CacheEpoch, DescribedWorktree, IndexState, IndexSummary, RecordFeed, RootId},
@@ -75,6 +78,8 @@ pub(crate) enum Msg {
 pub(crate) struct ReaderPool {
     epoch: Option<CacheEpoch>,
     idle: Vec<Reader>,
+    /// What every reader of this epoch searches words in.
+    words: Arc<Words>,
 }
 
 pub(crate) struct Shared {
@@ -182,17 +187,20 @@ impl Shared {
     /// is idle.
     pub fn reader(&self) -> Result<Reader> {
         let epoch = self.progress()?.epoch.clone();
-        {
+        let words = {
             let mut pool = self.readers.lock().map_err(|_| poisoned("reader pool"))?;
             if pool.epoch != epoch {
-                pool.idle.clear();
-                pool.epoch = epoch;
+                *pool = ReaderPool {
+                    epoch,
+                    ..ReaderPool::default()
+                };
             }
             if let Some(reader) = pool.idle.pop() {
                 return Ok(reader);
             }
-        }
-        Reader::open(&self.db()).map_err(|error| index_error(&error))
+            pool.words.clone()
+        };
+        Reader::sharing(&self.db(), words).map_err(|error| index_error(&error))
     }
 
     /// Run `read` on a pooled reader. A reader whose query failed is dropped,
@@ -331,7 +339,7 @@ impl Root {
         self.shared.source_slot().take();
         let mut pool = self.shared.readers.lock();
         pool.as_mut()
-            .map(|pool| pool.idle.clear())
+            .map(|pool| (pool.idle, pool.words) = Default::default())
             .map_err(|_| poisoned("reader pool"))
     }
 
